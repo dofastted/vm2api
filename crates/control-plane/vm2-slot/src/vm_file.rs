@@ -339,9 +339,11 @@ fn process_hook() -> &'static std::sync::RwLock<Option<Arc<dyn VmWriteHook>>> {
 
 static PROCESS_HOOK_FAILURES: AtomicU64 = AtomicU64::new(0);
 
-/// Install (or clear) the process-wide write hook (the PG write-through, at boot).
-pub fn set_process_write_hook(hook: Option<Arc<dyn VmWriteHook>>) {
-    *process_hook().write().unwrap_or_else(|p| p.into_inner()) = hook;
+/// Install (or clear) the process-wide write hook (the PG write-through, at boot); returns the
+/// one it replaces.
+pub fn set_process_write_hook(hook: Option<Arc<dyn VmWriteHook>>) -> Option<Arc<dyn VmWriteHook>> {
+    let mut current = process_hook().write().unwrap_or_else(|p| p.into_inner());
+    std::mem::replace(&mut *current, hook)
 }
 
 /// Swallowed failures of the process hook (writes outside a hooked [`VmStore`]).

@@ -3781,6 +3781,168 @@ async fn slow_key_read_keeps_the_keys_it_already_has() {
 }
 
 #[tokio::test]
+async fn blocked_quota_statements_end_in_time_in_pg_as_well() {
+    let Some(pg) = fixture().await else { return };
+    let pool = crate::build_pg_pool(&pg.url, 4).unwrap();
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Postgres(pool.clone()),
+        Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+        AuthStoreConfig::default(),
+    );
+    let locker = pg.pool.get().await.unwrap();
+    locker.batch_execute(LOADER_COLUMNS).await.unwrap();
+    let hash = auth.hash_api_key("sk-blocked");
+    locker
+        .execute("UPDATE api_keys SET key_hash=$1 WHERE id='k'", &[&hash])
+        .await
+        .unwrap();
+    let (held, client) = auth.prepare_request("k", "a", true).await.unwrap().unwrap();
+    drop(client);
+    locker
+        .batch_execute("BEGIN; LOCK TABLE api_keys, request_quota_holds IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let limit = Duration::from_secs(6);
+    let (by_hash, by_id, refund, confirm) = tokio::join!(
+        tokio::time::timeout(limit, auth.authenticate_api_key("sk-blocked")),
+        tokio::time::timeout(limit, auth.load_key_by_id_from_db("k")),
+        tokio::time::timeout(
+            limit,
+            super::request_quota::release(&pool, "k", "req:none", &auth.instance_id)
+        ),
+        tokio::time::timeout(limit, held.confirm_request_commit(None)),
+    );
+    let failed_in_time = [
+        matches!(by_hash, Ok(Err(StoreError::Database(_)))),
+        matches!(by_id, Ok(Err(StoreError::Database(_)))),
+        matches!(refund, Ok(Err(StoreError::Database(_)))),
+        matches!(confirm, Ok(Err(StoreError::Database(_)))),
+    ];
+    // PG learns of it a moment later.
+    let mut waiting = 0_i64;
+    for _ in 0..40 {
+        waiting = locker
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation IN
+                 (to_regclass('api_keys'), to_regclass('request_quota_holds'))",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waiting == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (mut busy, mut idle) = (0, Vec::new());
+    for _ in 0..pool.status().available {
+        let client = pool.get().await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"));
+        busy += usize::from(answer.await.is_err());
+        idle.push(client);
+    }
+    assert_eq!(
+        (failed_in_time, waiting, busy),
+        ([true; 4], 0, 0),
+        "by hash, by id, refund, confirmation; statements left in PG; busy clients in the pool"
+    );
+    drop(idle);
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    let key = auth.authenticate_api_key("sk-blocked").await.unwrap();
+    assert_eq!(key.unwrap().id.as_str(), "k");
+    drop((held, locker));
+    released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn panic_in_a_key_refresh_leaves_no_open_transaction_in_the_pool() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(LOADER_COLUMNS).await.unwrap();
+    // The loader expects text here and panics on the row, after BEGIN.
+    db.batch_execute(
+        "ALTER TABLE api_keys ALTER COLUMN window_5h_start TYPE integer USING NULL::integer",
+    )
+    .await
+    .unwrap();
+    let pool = crate::build_pg_pool(&pg.url, 2).unwrap();
+    let own = crate::auth::pg::BillingCheckout::get(&pool, None)
+        .await
+        .unwrap();
+    let refreshing = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let read = own.refresh(&pool, &["k".to_owned()]).await;
+            read.refresh_failed_ids
+        })
+    };
+    assert!(refreshing.await.unwrap_err().is_panic());
+    let next = pool.get().await.unwrap();
+    next.execute("INSERT INTO api_keys(id,key) VALUES ('next','stub3')", &[])
+        .await
+        .unwrap();
+    drop(next);
+    let written: i64 = db
+        .query_one("SELECT count(*) FROM api_keys WHERE id='next'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        written, 1,
+        "the next borrower wrote into a foreign transaction"
+    );
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn exit_refunds_the_other_holds_when_one_stays_blocked() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .execute(
+            "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id)
+             VALUES ('req:first','k','a',$1),('req:second','other','b',$1)",
+            &[&auth.instance_id],
+        )
+        .await
+        .unwrap();
+    let first = ("k".to_owned(), "req:first".to_owned());
+    let second = ("other".to_owned(), "req:second".to_owned());
+    auth.settlements
+        .refunds
+        .lock()
+        .extend([first.clone(), second]);
+    locker
+        .batch_execute(
+            "BEGIN; SELECT 1 FROM request_quota_holds WHERE op_id='req:first' FOR UPDATE",
+        )
+        .await
+        .unwrap();
+    let drain = auth.drain_billing_with_timeout(Duration::from_secs(5));
+    tokio::time::timeout(Duration::from_secs(6), drain)
+        .await
+        .expect("the drain passed its limit")
+        .unwrap();
+    let held: Vec<String> = locker
+        .query("SELECT op_id FROM request_quota_holds ORDER BY op_id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(held, ["req:first"]);
+    let left: Vec<_> = auth.settlements.refunds.lock().iter().cloned().collect();
+    assert_eq!(left, [first]);
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    drop(locker);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn drain_charges_a_bill_which_arrives_while_it_waits_for_a_refresh() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);

@@ -1,15 +1,7 @@
 //! Dashboard usage aggregator: rolls `usage_logs` up into `usage_dashboard_hourly`, `_daily`,
 //! `_hourly_users`, `_daily_users`, `_hourly_models`, `_hourly_accounts` under the PG advisory lock
-//! `vm2api_dashboard_aggregator_v1` (shared with Node, so both never run at once).
-//!
-//! Ports `src/lib/db/pg/dashboard-aggregator.mjs` whole: `readDashboardRollupStateAsync` (:99-140),
-//! `aggregateRangeInTx` (:142-491), `runChunkedBackfill` (:493-560), `markDashboardUsageDirty` /
-//! idle state (:583-609), `resetWatermarkBefore` (:611-676), `runDashboardAggregation` (:678-1018),
-//! `startDashboardAggregator` (:1020) as a vm2-jobs leader task (60 s, first run after 5 s); plus
-//! `_buildTotalsRollupQuery` (request-log.mjs:1782-1903) for `totalsAsync`.
-//!
-//! Everything runs on one `heavy` pool connection; the SQL text is Node's, byte for byte except
-//! the shared constants spelled out.
+//! `vm2api_dashboard_aggregator_v1`. Buckets are UTC hours and UTC days. A leader job runs a pass every
+//! 60 s (first after 5 s) on one `heavy` pool connection.
 
 use crate::usage::UsageDeps;
 use deadpool_postgres::GenericClient;
@@ -38,6 +30,8 @@ const IDLE_RECONCILE_MS: i64 = 5 * 60_000;
 const DEFAULT_BACKFILL_DAYS_PER_TICK: i64 = 7;
 const OUTBOX_RETENTION_HOURS: i64 = 24;
 const HOUR_MS: i64 = 3_600_000;
+/// Every pass recomputes this much before the watermark, so rows that land late still count.
+pub const LOOKBACK_MS: i64 = 2 * HOUR_MS;
 const DAY_MS: i64 = 86_400_000;
 
 /// Idle state of `runDashboardAggregation` (`localUsageDirty`, `lastReconcileAt`).
@@ -880,8 +874,13 @@ async fn run_locked(
         } else {
             p
         };
-        let lookback = base - 2 * HOUR_MS;
-        hourly_since = iso_from_ms(lookback.div_euclid(HOUR_MS) * HOUR_MS);
+        let lookback = base - LOOKBACK_MS;
+        let mut hour = lookback.div_euclid(HOUR_MS) * HOUR_MS;
+        // Hours that lost rows to retention cannot be rebuilt from `usage_logs`; keep their buckets.
+        if let (false, Some(pruned)) = (needs_backfill, pruned_ms) {
+            hour = hour.max((pruned + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS);
+        }
+        hourly_since = iso_from_ms(hour);
         daily_since = iso_from_ms(lookback.div_euclid(DAY_MS) * DAY_MS);
     }
     let latest = c

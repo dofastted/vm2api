@@ -17,7 +17,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
 })
 
 function chartData(): StatisticsData {
-  const totals = { cost: 1, requests: 1, tokens: 1 }
+  const totals = { actualCost: 1, requests: 1, tokens: 1 }
   return {
     range: 'today',
     resolution: 'hour',
@@ -30,7 +30,7 @@ function chartData(): StatisticsData {
       { id: 'beta', name: 'Beta', dataKey: 'beta' },
     ],
     metrics: {
-      cost: [{ date: '2026-11-20T16:00:00.000Z', alpha: 1, beta: 1 }],
+      actualCost: [{ date: '2026-11-20T16:00:00.000Z', alpha: 1, beta: 1 }],
       requests: [{ date: '2026-11-20T16:00:00.000Z', alpha: 1, beta: 1 }],
       tokens: [{ date: '2026-11-20T16:00:00.000Z', alpha: 1, beta: 1 }],
     },
@@ -38,7 +38,6 @@ function chartData(): StatisticsData {
     totals: {
       requests: 2,
       errors: 0,
-      cost: 2,
       actualCost: 2,
       tokens: 2,
       inputTokens: 2,
@@ -51,7 +50,7 @@ function chartData(): StatisticsData {
       avgDurationMs: null,
       avgTtftMs: null,
     },
-    deltas: { requests: null, cost: null, tokens: null },
+    detailSince: null,
   }
 }
 

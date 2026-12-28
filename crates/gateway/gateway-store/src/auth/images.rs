@@ -1,5 +1,7 @@
 //! Image holds are shared across gateways. Never keep a connection during inference.
+//! Callers limit these calls by dropping them, which closes the connection.
 use super::{WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, active_window_usage, ms_to_iso, pg};
+use crate::db::InUse;
 use crate::{ApiKeyAuthRecord, KeyMode, PgPool, UsageLogRow};
 use serde_json::Value;
 
@@ -59,7 +61,33 @@ pub async fn reserve_image(
     maximum: Option<i64>,
     ttl_ms: i64,
 ) -> Result<Option<i64>, ImageHoldError> {
-    let mut client = pool.get().await?;
+    let client = pool.get().await?;
+    reserve_image_with(client, key, id, quote, maximum, ttl_ms).await
+}
+
+/// [`reserve_image`] for a caller which has waited for the connection itself.
+pub async fn reserve_image_with(
+    client: deadpool_postgres::Client,
+    key: &ApiKeyAuthRecord,
+    id: &str,
+    quote: &Value,
+    maximum: Option<i64>,
+    ttl_ms: i64,
+) -> Result<Option<i64>, ImageHoldError> {
+    let mut client = InUse::new(client);
+    let reserved = reserve(&mut client, key, id, quote, maximum, ttl_ms).await;
+    drop(client.release());
+    reserved
+}
+
+async fn reserve(
+    client: &mut deadpool_postgres::Client,
+    key: &ApiKeyAuthRecord,
+    id: &str,
+    quote: &Value,
+    maximum: Option<i64>,
+    ttl_ms: i64,
+) -> Result<Option<i64>, ImageHoldError> {
     let tx = client.transaction().await?;
     let now = lock_key(&tx, &key.id).await?;
     let fresh = pg::load_api_key_pg_with_client(&tx, &key.id, true)
@@ -154,15 +182,17 @@ pub async fn reserve_image(
 pub async fn settle_image(pool: &PgPool, row: &UsageLogRow) -> Result<bool, ImageHoldError> {
     let key = row.api_key_id.as_deref().ok_or(Conflict)?;
     let evidence = serde_json::to_value(row).map_err(|_| Conflict)?;
-    pool.get()
-        .await?
+    let client = InUse::new(pool.get().await?);
+    let recorded = client
         .execute(
             "UPDATE image_billing_holds SET evidence=$3,
             deadline_at=LEAST(deadline_at,clock_timestamp()+interval '30 seconds')
           WHERE request_id=$1 AND api_key_id=$2 AND evidence IS NULL",
             &[&row.request_id, &key, &evidence],
         )
-        .await?;
+        .await;
+    drop(client.release());
+    recorded?;
     finish(pool, key, &row.request_id, Some(&evidence)).await
 }
 
@@ -172,7 +202,18 @@ async fn finish(
     id: &str,
     expected: Option<&Value>,
 ) -> Result<bool, ImageHoldError> {
-    let mut client = pool.get().await?;
+    let mut client = InUse::new(pool.get().await?);
+    let finished = finish_with(&mut client, key, id, expected).await;
+    drop(client.release());
+    finished
+}
+
+async fn finish_with(
+    client: &mut deadpool_postgres::Client,
+    key: &str,
+    id: &str,
+    expected: Option<&Value>,
+) -> Result<bool, ImageHoldError> {
     let tx = client.transaction().await?;
     let now = lock_key(&tx, key).await?;
     let hold = tx.query_opt("SELECT evidence,(reserved_usd*100000000)::bigint,deadline_at<=clock_timestamp(),quote
@@ -261,9 +302,11 @@ async fn finish(
 }
 
 pub async fn recover_image_holds(pool: &PgPool) -> Result<usize, ImageHoldError> {
-    let rows = pool.get().await?.query("SELECT api_key_id,request_id FROM image_billing_holds WHERE deadline_at<=clock_timestamp() ORDER BY deadline_at LIMIT 32", &[]).await?;
+    let client = InUse::new(pool.get().await?);
+    let rows = client.query("SELECT api_key_id,request_id FROM image_billing_holds WHERE deadline_at<=clock_timestamp() ORDER BY deadline_at LIMIT 32", &[]).await;
+    drop(client.release());
     let mut recovered = 0;
-    for row in rows {
+    for row in rows? {
         match finish(pool, row.get(0), row.get(1), None).await {
             Ok(done) => recovered += usize::from(done),
             Err(e) => {

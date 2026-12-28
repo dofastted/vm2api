@@ -268,7 +268,7 @@ function makeSession(overrides: Partial<ActiveSession> = {}): ActiveSession {
     lastStatus: 200,
     lastDurationMs: 1500,
     totalTokens: 4500,
-    totalCost: 0.05,
+    totalActualCost: 0.05,
     ...overrides,
   }
 }
@@ -359,7 +359,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       id: 'live_req_backend_dur',
       requestId: 'req_backend_dur',
       statusCode: null,
-      // 后端 usage-logs-view.mjs:765 对 in-flight 行始终返回当前计算后的 durationMs。
+      // 后端对 in-flight 行始终返回当前计算后的 durationMs。
       durationMs: 1200,
       ttftMs: 420,
       costUsd: null,

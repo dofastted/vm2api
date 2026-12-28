@@ -1,6 +1,7 @@
 use super::fixtures::TempDir;
 use super::fixtures::http::resp_json_and_status;
 use super::fixtures::pg::{TestPg, seed_e2e_pg};
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, request::Builder};
@@ -9,12 +10,14 @@ use gateway_bin::{
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    DbBackend, FleetSnapshotStore, KeyMode, VmRuntimeRecord, hmac_sha256_hex,
+    ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DbBackend, FleetSnapshotStore,
+    KeyMode, PgPool, StoreError, VmRuntimeRecord, build_pg_pool, hmac_sha256_hex,
     resolve_api_key_hash_secret,
 };
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 
 const IMAGE: &str = "sk-vm-image-test";
@@ -352,6 +355,27 @@ async fn migrated_store(pg: &TestPg) -> vm2_store::Store {
     )
 }
 
+/// One aggregator pass. Its advisory lock covers the database, not the schema, so tests that
+/// aggregate at the same time make each other skip.
+async fn aggregate(
+    deps: &vm2_panel::usage::UsageDeps,
+    state: &vm2_panel::aggregator::AggState,
+    full_backfill: bool,
+) -> vm2_panel::aggregator::AggResult {
+    use vm2_panel::aggregator::{AggOptions, run_aggregation};
+    loop {
+        let opts = AggOptions {
+            full_backfill,
+            ..Default::default()
+        };
+        let r = run_aggregation(deps, state, opts).await.unwrap();
+        if r.reason != Some("lock_busy") {
+            return r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Price provider usage, then replay settlement through the real PG writers and panel reads.
 /// Media uses the settled fixtures from the separate per-operation route tests.
 #[tokio::test]
@@ -631,21 +655,12 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
         .unwrap();
     check(
         "yesterday",
-        tomorrow["yesterdayCost"].as_f64().unwrap(),
+        tomorrow["yesterdayActualCost"].as_f64().unwrap(),
         expected_today,
     );
     for sealed in [false, true] {
         if sealed {
-            aggregator::run_aggregation(
-                &deps,
-                &aggregator::AggState::new(),
-                aggregator::AggOptions {
-                    full_backfill: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+            aggregate(&deps, &aggregator::AggState::new(), true).await;
             assert!(
                 aggregator::totals_from_rollup(&deps)
                     .await
@@ -696,7 +711,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
             );
             check(
                 "model",
-                chart["seriesTotals"][key]["cost"].as_f64().unwrap(),
+                chart["seriesTotals"][key]["actualCost"].as_f64().unwrap(),
                 debit,
             );
             check("account", account["total_cost"].as_f64().unwrap(), debit);
@@ -713,7 +728,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
         );
         check(
             "statistics",
-            chart["totals"]["cost"].as_f64().unwrap(),
+            chart["totals"]["actualCost"].as_f64().unwrap(),
             expected,
         );
         check(
@@ -722,12 +737,241 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
                 .as_object()
                 .unwrap()
                 .values()
-                .map(|v| v["cost"].as_f64().unwrap())
+                .map(|v| v["actualCost"].as_f64().unwrap())
                 .sum(),
             expected,
         );
     }
     drop(wired);
+    pg.cleanup().await;
+}
+
+/// Every range, dimension and scope of the statistics page adds up to `SUM(actual_cost)` of the same
+/// window: read from `usage_logs`, from the rollups, with a late row, and after retention.
+#[tokio::test]
+async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
+    use vm2_panel::{
+        aggregator::{self, AggState},
+        handlers::{statistics, usage_logs},
+        usage::UsageDeps,
+    };
+    const TZ: &str = "Asia/Shanghai";
+    const NOW: &str = "2026-12-17T03:20:00.000Z";
+    const WINDOWS: [(&str, &str); 4] = [
+        ("today", "2026-12-16T16:00:00.000Z"),
+        ("7days", "2026-12-10T16:00:00.000Z"),
+        ("30days", "2026-11-17T16:00:00.000Z"),
+        ("thisMonth", "2026-11-30T16:00:00.000Z"),
+    ];
+    const SCOPES: [(Option<&str>, &str); 3] = [
+        (None, "TRUE"),
+        (
+            Some("u1"),
+            "(user_id = 'u1' OR api_key_id = 'k1' OR vm_owner_user_id = 'u1')",
+        ),
+        (Some("keys:k0,k2"), "api_key_id IN ('k0', 'k2')"),
+    ];
+    fn near(path: &str, a: &Value, b: &Value) {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                assert!(x.keys().eq(y.keys()), "{path}: {a} vs {b}");
+                x.iter()
+                    .for_each(|(k, v)| near(&format!("{path}.{k}"), v, &y[k]));
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                assert_eq!(x.len(), y.len(), "{path}");
+                x.iter()
+                    .zip(y)
+                    .enumerate()
+                    .for_each(|(i, (v, w))| near(&format!("{path}[{i}]"), v, w));
+            }
+            _ => match (a.as_f64(), b.as_f64()) {
+                (Some(x), Some(y)) => assert!((x - y).abs() < 1e-6, "{path}: {x} vs {y}"),
+                _ => assert_eq!(a, b, "{path}"),
+            },
+        }
+    }
+    let sum = |rows: &Value, key: &str| -> f64 {
+        let add = |v: &Value| v[key].as_f64().unwrap();
+        match rows {
+            Value::Array(a) => a.iter().map(add).sum(),
+            v => v.as_object().unwrap().values().map(add).sum(),
+        }
+    };
+    let Some(pg) = TestPg::open("stats_reconcile").await else {
+        return;
+    };
+    let deps = UsageDeps::new(migrated_store(&pg).await);
+    let now = vm2_store::jscompat_local::parse_date_ms(NOW).unwrap();
+    let c = pg.pool.get().await.unwrap();
+    // One row every 47 minutes for 35 days, plus rows on both sides of the Shanghai day, the UTC day
+    // and the month start. `total_cost` never equals `actual_cost`.
+    c.batch_execute(&format!(
+        "INSERT INTO api_keys (id, key, user_id) VALUES ('k0','k0','u0'), ('k1','k1','u1'), ('k2','k2','u2');
+         INSERT INTO vms (id, name, owner_user_id, vm_json) VALUES ('vm-1','one','u1','{{}}'), ('vm-2','two','u2','{{}}');
+         INSERT INTO gemini_environment_owners (env_id, owner_user_id) VALUES ('env', 'u1');
+         INSERT INTO usage_logs (id, request_id, created_at, status, error_code, user_id, api_key_id, vm_id,
+           vm_owner_user_id, via, model, input_tokens, output_tokens, cache_read_tokens,
+           cache_creation_tokens, duration_ms, first_token_ms, total_cost, actual_cost)
+         SELECT 'r'||g, 'r'||g,
+           COALESCE((ARRAY['2026-12-16T16:00:00.000Z','2026-12-16T15:59:59.999Z','2026-12-17T00:00:00.000Z',
+             '2026-12-16T23:59:59.999Z','2026-11-30T16:00:00.000Z','2026-11-30T15:59:59.999Z'])[g],
+             to_char(to_timestamp({now} / 1000.0 - (g - 6) * 2820) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')),
+           CASE WHEN g % 17 = 0 THEN 502 WHEN g % 19 = 0 THEN NULL ELSE 200 END,
+           CASE WHEN g % 23 = 0 THEN 'upstream_error' END,
+           CASE WHEN g % 13 = 0 THEN NULL ELSE 'u'||(g % 3) END,
+           CASE WHEN g % 29 = 0 THEN NULL ELSE 'k'||(g / 3 % 3) END,
+           (ARRAY['vm-1','vm-2','env','gemini:env',NULL])[g % 5 + 1],
+           (ARRAY['u1','u2','u1','u1',NULL])[g % 5 + 1],
+           (ARRAY['crag-uds','crag-uds','gemini-images','craggemini','api-direct'])[g % 5 + 1],
+           CASE WHEN g % 31 = 0 THEN NULL WHEN g % 37 = 0 THEN '' ELSE 'model-'||(g % 11) END,
+           100 + g, 10 + g % 7, g % 300, g % 40, CASE WHEN g % 7 > 0 THEN 900 + g END,
+           CASE WHEN g % 9 > 0 THEN 80 + g % 50 END, 0.01 * (g % 97) + 0.5, 0.013 * (g % 89) + 0.0001 * g
+         FROM generate_series(1, 1070) g"
+    ))
+    .await
+    .unwrap();
+    let agg = AggState::new();
+    let mut before: Vec<Value> = Vec::new();
+    let mut month = Value::Null;
+    for phase in ["raw", "rollup", "late row", "retention", "re-aggregated"] {
+        match phase {
+            "rollup" => {
+                let r = aggregate(&deps, &agg, false).await;
+                // The late row below falls in an hour this pass has sealed.
+                assert_eq!(r.latest_at, "2026-12-17T02:33:00.000Z");
+            }
+            // Stored after its hour was rolled up, as an image that settles late is.
+            "late row" => c
+                .batch_execute(
+                    "INSERT INTO usage_logs (id, request_id, created_at, status, user_id, api_key_id, vm_id, via, model, total_cost, actual_cost)
+                     VALUES ('late', 'late', '2026-12-17T01:40:00.000Z', 200, 'u1', 'k1', 'env', 'gemini-images', 'model-3', 2, 7)",
+                )
+                .await
+                .unwrap(),
+            // Retention stops mid-hour (06:03 goes, 06:50 stays), then a reprice rewinds the watermark
+            // behind it.
+            "retention" => {
+                aggregate(&deps, &agg, false).await;
+                month = statistics::statistics_data(&deps, "thisMonth", "model", TZ, None, now)
+                    .await
+                    .unwrap();
+                c.batch_execute(
+                    "DELETE FROM usage_logs WHERE created_at < '2026-12-10T06:30:00.000Z';
+                     INSERT INTO settings (key, value) VALUES ('usage_logs_pruned_through', '\"2026-12-10T06:30:00.000Z\"')",
+                )
+                .await
+                .unwrap();
+                let since = vm2_store::jscompat_local::parse_date_ms("2026-12-10T00:00:00.000Z");
+                assert!(
+                    aggregator::reset_watermark_before(&deps, &agg, since)
+                        .await
+                        .unwrap()
+                );
+            }
+            "re-aggregated" => {
+                aggregate(&deps, &agg, false).await;
+            }
+            _ => {}
+        }
+        let pruned = matches!(phase, "retention" | "re-aggregated");
+        if pruned {
+            let kept = statistics::statistics_data(&deps, "thisMonth", "model", TZ, None, now)
+                .await
+                .unwrap();
+            near(phase, &kept, &month);
+        }
+        let mut seen: Vec<Value> = Vec::new();
+        for (owner, scope) in SCOPES {
+            for (range, since) in WINDOWS {
+                let row = c
+                    .query_one(
+                        &format!(
+                            "SELECT COALESCE(SUM(actual_cost), 0), COALESCE(SUM(total_cost), 0), COUNT(*)::float8
+                             FROM usage_logs WHERE created_at >= $1 AND created_at < $2 AND {scope}"
+                        ),
+                        &[&since, &NOW],
+                    )
+                    .await
+                    .unwrap();
+                let (actual, base, requests): (f64, f64, f64) =
+                    (row.get(0), row.get(1), row.get(2));
+                assert!((actual - base).abs() > 0.01);
+                let long = matches!(range, "30days" | "thisMonth");
+                if owner.is_none() {
+                    eprintln!(
+                        "{phase} {range}: requests={requests} actual={actual:.4} base={base:.4}"
+                    );
+                }
+                if range == "today" {
+                    let o = usage_logs::overview_data(&deps, TZ, owner, now)
+                        .await
+                        .unwrap();
+                    near("overview", &o["todayActualCost"], &json!(actual));
+                    near("overview", &o["todayRequests"], &json!(requests));
+                }
+                if owner != Some("keys:k0,k2") {
+                    let billed =
+                        statistics::billing_data(&deps, owner, Some(since), Some(NOW), true).await;
+                    near(
+                        "billing",
+                        &billed.unwrap()["totals"]["cost_usd"],
+                        &json!(actual),
+                    );
+                }
+                for dim in ["user", "key", "model", "vm"] {
+                    let at = format!("{phase} {owner:?} {range} {dim}");
+                    let chart = statistics::statistics_data(&deps, range, dim, TZ, owner, now)
+                        .await
+                        .unwrap();
+                    let board =
+                        statistics::leaderboard_data(&deps, range, dim, 100, TZ, owner, now)
+                            .await
+                            .unwrap();
+                    let rolled = owner.is_none() && dim == "model";
+                    let partial = pruned && long && !rolled;
+                    assert_eq!(chart["detailSince"].is_string(), partial, "{at}");
+                    assert_eq!(board["detailSince"].is_string(), partial, "{at}");
+                    // The rollup outlives the rows, so there it is checked against `month` above.
+                    if !(pruned && long && rolled) {
+                        let (series, entries) = (&chart["seriesTotals"], &board["entries"]);
+                        near(&at, &json!(sum(series, "actualCost")), &json!(actual));
+                        near(&at, &json!(sum(series, "requests")), &json!(requests));
+                        near(&at, &json!(sum(entries, "totalActualCost")), &json!(actual));
+                        near(&at, &json!(sum(entries, "totalCost")), &json!(base));
+                        near(&at, &json!(sum(entries, "totalRequests")), &json!(requests));
+                    }
+                    if !(pruned && long && owner.is_none()) {
+                        near(&at, &chart["totals"]["actualCost"], &json!(actual));
+                    }
+                    let points: f64 = chart["metrics"]["actualCost"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|p| p.as_object().unwrap().values().filter_map(Value::as_f64))
+                        .sum();
+                    let series = sum(&chart["seriesTotals"], "actualCost");
+                    near(&at, &json!(points), &json!(series));
+                    if dim == "vm" {
+                        let ids: Vec<&str> = board["entries"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|e| e["id"].as_str().unwrap())
+                            .collect();
+                        assert!(ids.contains(&"gemini:env") && !ids.contains(&"env"), "{at}");
+                        assert_eq!(ids.contains(&"vm-2"), owner != Some("u1"), "{at}");
+                    }
+                    seen.push(json!([chart, board]));
+                }
+            }
+        }
+        if phase == "rollup" {
+            near(phase, &json!(seen), &json!(before));
+        }
+        before = seen;
+    }
+    drop(c);
     pg.cleanup().await;
 }
 
@@ -2365,6 +2609,13 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         drop(result);
         let log = wait_log(&id).await;
         assert_eq!(log["outcome"], "cancelled", "{log}");
+        let sql = format!(
+            "SELECT status::bigint, error_code, {} FROM usage_logs WHERE request_id=$1",
+            vm2_store::usage_health::sla_error_pred()
+        );
+        let row = db.query_one(&sql, &[&id]).await.unwrap();
+        let noted: (i64, String, bool) = (row.get(0), row.get(1), row.get(2));
+        assert_eq!(noted, (499, "client_cancelled".to_owned(), false));
         assert_eq!(log["delivered_images"], u32::from(stream));
         assert_eq!(log["charged_requests"], u32::from(stream));
         assert_eq!(log["actual_usd"], expected);
@@ -2569,86 +2820,195 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     pg.cleanup().await;
 }
 
-#[tokio::test]
-async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
-    use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
-    use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::{TcpListener, TcpStream};
-    let Some(pg) = TestPg::open("image_leave").await else {
-        return;
-    };
-    seed(&pg).await;
-    let tmp = TempDir::new("img-leave");
-    let mut wired = image_runtime(&pg, &tmp).await;
-    wire_image_clients(&mut wired, &tmp);
-    let engine = wired.dataplane.engine.clone();
-    image_topology(&engine, true);
-    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(handover.clone(), Some(wired.dataplane.clone()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            GatewayListener(listener),
-            build_gateway_router(state).into_make_service_with_connect_info::<GatewayConnection>(),
-        )
-        .await
-        .unwrap()
-    });
-    let db = pg.pool.get().await.unwrap();
-    // Stops a hold inside its COMMIT for as long as `gate` locks `committed`.
-    db.batch_execute(
-        "UPDATE api_keys SET rpm=0 WHERE id='images';
-         CREATE TABLE committed (request_id TEXT NOT NULL);
-         CREATE FUNCTION note_commit() RETURNS trigger LANGUAGE plpgsql SET lock_timeout=0 AS $$
-         BEGIN INSERT INTO committed VALUES (NEW.request_id); RETURN NULL; END $$;
-         CREATE CONSTRAINT TRIGGER note_commit AFTER INSERT ON image_billing_holds
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit()",
-    )
-    .await
-    .unwrap();
-    let gate = pg.pool.get().await.unwrap();
-    let close_gate = "BEGIN; LOCK TABLE committed IN SHARE MODE";
-    let blocked = "SELECT EXISTS (SELECT FROM pg_locks
-                   WHERE relation='committed'::regclass AND NOT granted)";
-    let wait = async |sql: &str| {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !db.query_one(sql, &[]).await.unwrap().get::<_, bool>(0) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("never true: {sql}"))
-    };
-    let body = json!({"model":"gpt-image-2.6-flare","prompt":"draw"});
+/// Image holds get their own connections here, so a test can count or occupy them.
+struct OwnBillingPool(Arc<dyn AuthStore>, PgPool);
 
-    gate.batch_execute(close_gate).await.unwrap();
-    let text = body.to_string();
-    let mut client = TcpStream::connect(addr).await.unwrap();
-    client
-        .write_all(
-            format!(
-                "POST /v1/images/generations HTTP/1.1\r\nhost: {addr}\r\n\
-                 authorization: Bearer {IMAGE}\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\n\r\n{text}",
-                text.len()
+#[async_trait]
+impl AuthStore for OwnBillingPool {
+    fn image_billing_pool(&self) -> Option<&PgPool> {
+        Some(&self.1)
+    }
+    async fn authenticate_api_key(
+        &self,
+        raw: &str,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        self.0.authenticate_api_key(raw).await
+    }
+    async fn acquire_concurrency(
+        &self,
+        key: &str,
+        max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.0.acquire_concurrency(key, max).await
+    }
+    async fn acquire_key_and_user_concurrency(
+        &self,
+        key: &str,
+        key_max: u32,
+        user: Option<&str>,
+        user_max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.0
+            .acquire_key_and_user_concurrency(key, key_max, user, user_max)
+            .await
+    }
+    async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+        self.0.record_billing_delta(delta).await
+    }
+}
+
+const CLOSE_GATE: &str = "BEGIN; LOCK TABLE committed IN SHARE MODE";
+const BLOCKED: &str = "SELECT EXISTS (SELECT FROM pg_locks
+                       WHERE relation='committed'::regclass AND NOT granted)";
+
+/// A served gateway. A hold stops inside its COMMIT for as long as `CLOSE_GATE` is in force.
+struct HoldGateway {
+    pg: TestPg,
+    tmp: TempDir,
+    wired: WiredGatewayRuntime,
+    handover: Arc<HandoverCoordinator>,
+    billing: PgPool,
+    addr: std::net::SocketAddr,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl HoldGateway {
+    async fn open(tag: &str) -> Option<Self> {
+        use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
+        let pg = TestPg::open(tag).await?;
+        seed(&pg).await;
+        let tmp = TempDir::new(tag);
+        let mut wired = image_runtime(&pg, &tmp).await;
+        wire_image_clients(&mut wired, &tmp);
+        image_topology(&wired.dataplane.engine, true);
+        let billing = build_pg_pool(&pg.url, 2).unwrap();
+        let auth = wired.dataplane.auth_store.clone();
+        wired.dataplane.auth_store = Arc::new(OwnBillingPool(auth, billing.clone()));
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let state = GatewayHttpState::new(handover.clone(), Some(wired.dataplane.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                GatewayListener(listener),
+                build_gateway_router(state)
+                    .into_make_service_with_connect_info::<GatewayConnection>(),
             )
-            .as_bytes(),
+            .await
+            .unwrap()
+        });
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "UPDATE api_keys SET rpm=0 WHERE id='images';
+             CREATE TABLE committed (request_id TEXT NOT NULL);
+             CREATE FUNCTION note_commit() RETURNS trigger LANGUAGE plpgsql SET lock_timeout=0 AS $$
+             BEGIN INSERT INTO committed VALUES (NEW.request_id); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER note_commit AFTER INSERT ON image_billing_holds
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit()",
         )
         .await
         .unwrap();
-    wait(blocked).await;
-    assert_eq!(engine.node_inflight("codex_vm:o"), 1);
-    drop(client);
-    // The request owns the lease, so its end shows that the gateway dropped the request.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while engine.node_inflight("codex_vm:o") != 0 {
+        drop(db);
+        Some(Self {
+            pg,
+            tmp,
+            wired,
+            handover,
+            billing,
+            addr,
+            server,
+        })
+    }
+
+    /// Sends one image request and leaves its answer unread.
+    async fn send(&self) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let text = json!({"model":"gpt-image-2.6-flare","prompt":"draw"}).to_string();
+        let mut client = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST /v1/images/generations HTTP/1.1\r\nhost: {}\r\n\
+                     authorization: Bearer {IMAGE}\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n{text}",
+                    self.addr,
+                    text.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn refused(&self, status: u16, code: &str) {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/v1/images/generations", self.addr))
+            .bearer_auth(IMAGE)
+            .json(&json!({"model":"gpt-image-2.6-flare","prompt":"draw"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{code}");
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["code"], code, "{error}");
+    }
+
+    async fn close(mut self) {
+        self.server.abort();
+        self.wired.stop_background_jobs();
+        self.pg.cleanup().await;
+    }
+}
+
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the gateway did not notice the disconnect");
+    .unwrap_or_else(|_| panic!("never true: {what}"))
+}
+
+/// Status, final state, error code, whether it counts as a service error, and the snapshot of
+/// the only request whose hold was committed.
+async fn committed_log(db: &PgPool) -> ((i64, String, String, bool), Value) {
+    let sql = format!(
+        "SELECT status::bigint, final_state, error_code, {}, image_billing_snapshot
+         FROM usage_logs JOIN committed USING (request_id)",
+        vm2_store::usage_health::sla_error_pred()
+    );
+    let db = db.get().await.unwrap();
+    let row = db.query_one(&sql, &[]).await.unwrap();
+    ((row.get(0), row.get(1), row.get(2), row.get(3)), row.get(4))
+}
+
+#[tokio::test]
+async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
+    let Some(gateway) = HoldGateway::open("image_leave").await else {
+        return;
+    };
+    let engine = gateway.wired.dataplane.engine.clone();
+    let handover = gateway.handover.clone();
+    let db = gateway.pg.pool.get().await.unwrap();
+    let gate = gateway.billing.get().await.unwrap();
+    let wait = async |sql: &str| {
+        until(sql, async || {
+            db.query_one(sql, &[]).await.unwrap().get::<_, bool>(0)
+        })
+        .await;
+    };
+    gate.batch_execute(CLOSE_GATE).await.unwrap();
+    let client = gateway.send().await;
+    wait(BLOCKED).await;
+    assert_eq!(engine.node_inflight("codex_vm:o"), 1);
+    drop(client);
+    // The request owns the lease, so its end shows that the gateway dropped the request.
+    until("the gateway noticed the disconnect", async || {
+        engine.node_inflight("codex_vm:o") == 0
+    })
+    .await;
     let tracked = handover.in_flight_count();
     gate.batch_execute("ROLLBACK").await.unwrap();
     wait("SELECT EXISTS (SELECT FROM committed)").await;
@@ -2673,56 +3033,125 @@ async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
     assert_eq!(row.get::<_, f64>(5), 0.0);
     // A graceful exit had to wait for the settlement.
     assert_eq!(tracked, 1);
-    let log: Value = db
-        .query_one(
-            "SELECT image_billing_snapshot FROM usage_logs JOIN committed USING (request_id)",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    let (noted, log) = committed_log(&gateway.billing).await;
     assert_eq!(log["delivered_images"], 0, "{log}");
     assert_eq!(log["charged_requests"], 0, "{log}");
     assert_eq!(log["actual_usd"], 0.0, "{log}");
+    // The same as for a client which leaves during the delivery, and no fault of the service.
+    let cancelled = (
+        499_i64,
+        "cancelled".to_owned(),
+        "client_cancelled".to_owned(),
+        false,
+    );
+    assert_eq!(noted, cancelled);
 
-    // The client still learns why a hold was refused, or that it took too long.
-    let http = reqwest::Client::new();
-    let refused = async |status: u16, code: &str| {
-        let response = http
-            .post(format!("http://{addr}/v1/images/generations"))
-            .bearer_auth(IMAGE)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status, "{code}");
-        let error: Value = response.json().await.unwrap();
-        assert_eq!(error["error"]["code"], code, "{error}");
-    };
+    // The client still learns why a hold was refused.
     db.batch_execute("UPDATE api_keys SET quota=0.03 WHERE id='images'")
         .await
         .unwrap();
-    refused(429, "quota_exhausted").await;
-    db.batch_execute("UPDATE api_keys SET quota=0 WHERE id='images'")
-        .await
-        .unwrap();
-    // A COMMIT which never answers must not keep the guards for good.
+    gateway.refused(429, "quota_exhausted").await;
+    drop((db, gate));
+    gateway.close().await;
+}
+
+#[tokio::test]
+async fn image_hold_of_a_timed_out_request_is_released_or_ended_in_pg() {
+    let Some(gateway) = HoldGateway::open("image_late").await else {
+        return;
+    };
+    let handover = &gateway.handover;
+    let auth = gateway.wired.dataplane.auth_store.clone();
+    let turn = async || {
+        auth.acquire_key_and_user_concurrency("images", 1, None, 0)
+            .await
+            .is_ok()
+    };
     std::fs::write(
-        tmp.path.join("routing.json"),
+        gateway.tmp.path.join("routing.json"),
         r#"{"failover":{"total_retry_deadline_ms":3000}}"#,
     )
     .unwrap();
-    wired.store.runtime_view.reload_routing_now();
-    gate.batch_execute(close_gate).await.unwrap();
-    refused(504, "gateway_timeout").await;
+    gateway.wired.store.runtime_view.reload_routing_now();
+    // One connection watches, the other one keeps the gate.
+    let db = gateway.pg.pool.get().await.unwrap();
+    let gate = gateway.pg.pool.get().await.unwrap();
+
+    // The hold is committed after the 504, but before its own limit of eight more seconds.
+    gate.batch_execute(CLOSE_GATE).await.unwrap();
+    gateway.refused(504, "gateway_timeout").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((handover.in_flight_count(), turn().await), (1, false));
+    gate.batch_execute("ROLLBACK").await.unwrap();
+    assert!(handover.wait_inflight_drain(Duration::from_secs(10)).await);
+    assert!(turn().await, "the key still counts the request");
+    let (noted, log) = committed_log(&gateway.billing).await;
+    let failed = (502_i64, "failed".to_owned(), "failed".to_owned(), true);
+    assert_eq!(noted, failed);
+    assert_eq!(log["charged_requests"], 0, "{log}");
+    assert_eq!(log["actual_usd"], 0.0, "{log}");
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM image_billing_holds), quota_used
+             FROM api_keys WHERE id='images'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, f64>(1)), (0, 0.0));
+
+    // A COMMIT which never answers must keep neither the guards nor its connection.
+    let before = gateway.billing.status().size;
+    gate.batch_execute(CLOSE_GATE).await.unwrap();
+    gateway.refused(504, "gateway_timeout").await;
     assert_eq!(handover.in_flight_count(), 1);
     assert!(handover.wait_inflight_drain(Duration::from_secs(20)).await);
-    wait(blocked).await;
+    let mut blocked = true;
+    for _ in 0..60 {
+        blocked = db.query_one(BLOCKED, &[]).await.unwrap().get(0);
+        if !blocked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let closed = before - gateway.billing.status().size;
+    assert_eq!((blocked, closed), (false, 1), "COMMIT left in PG, closed");
     gate.batch_execute("ROLLBACK").await.unwrap();
     drop((db, gate));
-    server.abort();
-    wired.stop_background_jobs();
-    pg.cleanup().await;
+    gateway.close().await;
+}
+
+#[tokio::test]
+async fn image_request_which_ended_leaves_the_queue_for_a_connection() {
+    let Some(gateway) = HoldGateway::open("image_queue").await else {
+        return;
+    };
+    let billing = &gateway.billing;
+    let busy = (billing.get().await.unwrap(), billing.get().await.unwrap());
+    let client = gateway.send().await;
+    until("the hold waits for a connection", async || {
+        billing.status().waiting == 1
+    })
+    .await;
+    assert!(gateway.handover.in_flight_count() > 0);
+    drop(client);
+    // The pool itself would let it wait for ten seconds.
+    let left = gateway.handover.wait_inflight_drain(Duration::from_secs(4));
+    assert!(left.await, "it still waits for a connection");
+    drop(busy);
+    let db = billing.get().await.unwrap();
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM image_billing_holds),
+                    (SELECT count(*) FROM committed), (SELECT count(*) FROM usage_logs)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let counts: [i64; 3] = std::array::from_fn(|i| row.get(i));
+    assert_eq!(counts, [0, 0, 0], "holds, committed holds, logs");
+    drop(db);
+    gateway.close().await;
 }
 
 #[tokio::test]

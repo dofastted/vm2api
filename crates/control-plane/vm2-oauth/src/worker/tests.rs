@@ -2,6 +2,7 @@ use super::credential::Credential;
 use super::*;
 use crate::journal::{self, JournalState};
 use crate::refresh::{EnsureOptions, FileLock, RefreshCoordinator, SlotRef, go_lock_path};
+use crate::reset_redeem::{ResetHost, ResetTransport, redeem_reset_credit};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -966,4 +967,150 @@ async fn usage_probe_routes_profile_via_crag_kernel_with_fallback() {
     let via_fallback = call_profile_get(&MockPorts { kernel_status: 404 }, &exec, 5000).await;
     assert_eq!(via_fallback["via"], "panel-worker");
     assert_eq!(via_fallback["body"]["account"]["uuid"], "from-fallback");
+}
+
+/// Reset-card redeems of one slot against the fixture's upstream.
+struct ResetRig {
+    fx: Fixture,
+    vm_id: String,
+    org: String,
+    /// The exit the redeem call finds instead of the slot's own.
+    redeem_exit: parking_lot::Mutex<Option<EgressView>>,
+}
+
+#[async_trait::async_trait]
+impl ResetTransport for ResetRig {
+    async fn call(&self, _: &str, op: &str, body: Option<&Value>, ms: u64) -> Result<Value, ()> {
+        let op = WorkerOp::parse(op).ok_or(())?;
+        let mut target = self.fx.target.clone();
+        if op == WorkerOp::ResetRedeem
+            && let Some(exit) = self.redeem_exit.lock().clone()
+        {
+            target.egress = exit;
+        }
+        let call = WorkerCall {
+            body: body.cloned(),
+            timeout_ms: Some(ms),
+            ..Default::default()
+        };
+        Ok(self.fx.executor.run_read_only(&target, op, &call).await)
+    }
+}
+
+impl ResetHost for ResetRig {
+    fn vm(&self, id: &str) -> Option<Value> {
+        Some(json!({"id": id, "claude": {"scopes": ["user:profile"]}}))
+    }
+    fn persist_credits(&self, _: &str, _: &Value) {}
+    fn state_path(&self) -> PathBuf {
+        self.fx.root.join("claude-reset-state.json")
+    }
+    fn now_ms(&self) -> i64 {
+        js::now_ms()
+    }
+}
+
+impl ResetRig {
+    /// The redeem leases are process-wide: every rig has its own slot and organization.
+    async fn new() -> Self {
+        Self {
+            fx: Fixture::new().await,
+            vm_id: format!("vm-{}", uuid::Uuid::new_v4()),
+            org: uuid::Uuid::new_v4().to_string(),
+            redeem_exit: parking_lot::Mutex::new(None),
+        }
+    }
+
+    async fn redeem(&self, key: &str) -> Value {
+        redeem_reset_credit(self, self, &self.vm_id, Some(key), &Value::Null, &|_| {}).await
+    }
+
+    async fn reply_profile(&self) {
+        let body = json!({"organization": {"uuid": self.org}}).to_string();
+        let request = self.fx.reply(200, &body).await;
+        assert!(request.starts_with("GET /api/oauth/profile "), "{request}");
+    }
+
+    async fn reply_status(&self) {
+        let body = json!({"cedar_ember": {
+            "eligible": true, "at_limit": true, "next_grant_id": "grant_1",
+            "grants": [{"id": "grant_1", "clears": ["five_hour"], "resets_left": 1, "usable_now": true}],
+        }});
+        let request = self.fx.reply(200, &body.to_string()).await;
+        assert!(request.contains("cedar_ember=1"), "{request}");
+    }
+
+    fn fences(&self) -> Value {
+        let state = fs::read(self.state_path()).unwrap();
+        serde_json::from_slice::<Value>(&state).unwrap()["fences"].clone()
+    }
+}
+
+/// The exit goes away between the queries and the redeem: nothing was sent, so nothing is locked.
+#[tokio::test]
+async fn redeem_without_an_exit_can_be_retried_at_once() {
+    let rig = ResetRig::new().await;
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refusing = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+    let queries = || async {
+        rig.reply_profile().await;
+        rig.reply_status().await;
+    };
+    let blocked = EgressView::Blocked("ipv6_disabled".into());
+    for (key, exit) in [
+        ("key-1", blocked.clone()),
+        ("key-2", EgressView::Bound(refusing)),
+    ] {
+        *rig.redeem_exit.lock() = Some(exit);
+        let (out, ()) = tokio::join!(rig.redeem(key), queries());
+        assert_eq!(
+            out["error"], "CLAUDE_RESET_PROXY_UNAVAILABLE",
+            "{key}: {out}"
+        );
+        assert_eq!(out["status"], 503, "{key}: {out}");
+        assert_eq!(rig.fences(), json!({}), "{key}");
+    }
+
+    *rig.redeem_exit.lock() = None;
+    let upstream = async {
+        queries().await;
+        let request = rig.fx.reply(200, r#"{"result":"reset"}"#).await;
+        assert!(request.starts_with("POST "), "{request}");
+        rig.reply_status().await;
+    };
+    let (out, ()) = tokio::join!(rig.redeem("key-1"), upstream);
+    assert_eq!(out["outcome"], "reset", "{out}");
+    assert_eq!(out["replayed"], false, "{out}");
+
+    // The fence of the earlier redeem comes back, not an empty place.
+    let before = rig.fences();
+    *rig.redeem_exit.lock() = Some(blocked);
+    let (out, ()) = tokio::join!(rig.redeem("key-3"), queries());
+    assert_eq!(out["error"], "CLAUDE_RESET_PROXY_UNAVAILABLE", "{out}");
+    assert_eq!(rig.fences(), before);
+    rig.fx.assert_idle().await;
+}
+
+/// A redeem that went out may have used the card: no second one, whatever the answer looked like.
+#[tokio::test]
+async fn redeem_with_a_lost_answer_stays_fenced() {
+    for answer in [None, Some(r#"{"error":{"code":"proxy_required"}}"#)] {
+        let rig = ResetRig::new().await;
+        let upstream = async {
+            rig.reply_profile().await;
+            rig.reply_status().await;
+            let (mut socket, request) = rig.fx.accept().await;
+            assert!(request.starts_with("POST "), "{request}");
+            if let Some(body) = answer {
+                respond(&mut socket, 502, "", body.as_bytes()).await;
+            }
+        };
+        let (out, ()) = tokio::join!(rig.redeem("key-1"), upstream);
+        assert_eq!(out["outcome"], "unknown", "{answer:?}: {out}");
+
+        let (out, ()) = tokio::join!(rig.redeem("key-2"), rig.reply_profile());
+        assert_eq!(out["error"], "CLAUDE_RESET_UNRESOLVED", "{answer:?}: {out}");
+        rig.fx.assert_idle().await;
+    }
 }

@@ -1,16 +1,13 @@
-//! `GET /api/panel/statistics` and `/statistics/leaderboard`.
+//! `GET /api/panel/statistics`, `/statistics/leaderboard` and `/billing`.
 //!
-//! Ports panel-routes.mjs:4900-4999 + `statsParams` (:640-655) and statistics-repo.mjs on its
-//! PostgreSQL path: `resolveWindow` / `bucketIndex` / `delta` / `leaderboardEntry` /
-//! `zeroLeaderboardEntry` / totals accumulators / `mergeModelLeaderboardRows` / `parseWatermarkRow`
-//! (:76-381), `_scopePg` / `_ownedGeminiVmIdsAsync` / `_ownedVmFilterPgAsync` /
-//! `_splitDailyAndHourlyRanges` (:408-522), `_totalsTailRowAsync` / `_totalsFromPreAggAsync` /
-//! `_modelSeriesFromPreAggAsync` / `_modelLeaderboardFromPreAggAsync` / `_totalsAsync` /
-//! `_namesAsync` / `_vmSlotMetaAsync` / `statisticsAsync` / `leaderboardAsync` (:1216-1757).
-//! Pre-aggregated rollups are read whenever the aggregator's watermark covers the window.
+//! `actualCost` / `totalActualCost` is the settled charge (`usage_logs.actual_cost`); `totalCost` is
+//! the base price before multipliers (`usage_logs.total_cost`). Unscoped totals and the model
+//! dimension read the UTC rollups for hours the aggregator has finished with and `usage_logs` for the
+//! rest. Every other dimension and every owner scope reads `usage_logs` only.
 
 use super::RequestMeta;
-use super::usage_logs::{PROMPT_TOKENS_SQL, success_pred};
+use super::usage_logs::{PROMPT_TOKENS_SQL, owner_pred_pg, success_pred};
+use crate::aggregator::{LOOKBACK_MS, read_rollup_state};
 use crate::auth::AuthContext;
 use crate::logview::{self, NameIds, num};
 use crate::pgrow::rows_json;
@@ -32,7 +29,7 @@ use tokio_postgres::types::ToSql;
 use vm2_store::jscompat_local::{
     iso_from_ms, js_trim, math_round, number_value, parse_date_ms, to_js_string, to_number,
 };
-use vm2_store::usage_logs_view::error_pred;
+use vm2_store::usage_logs_view::{KEY_SCOPE_PREFIX, error_pred};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -46,14 +43,22 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-pub const STATS_RANGES: [&str; 4] = ["today", "7days", "30days", "thisMonth"];
-pub const STATS_DIMENSIONS: [&str; 4] = ["user", "key", "model", "vm"];
-pub const USER_ROLE_DIMENSIONS: [&str; 3] = ["key", "model", "vm"];
+const STATS_RANGES: [&str; 4] = ["today", "7days", "30days", "thisMonth"];
+const STATS_DIMENSIONS: [&str; 4] = ["user", "key", "model", "vm"];
+const USER_ROLE_DIMENSIONS: [&str; 3] = ["key", "model", "vm"];
 const MAX_SERIES: usize = 8;
 const OTHERS_ID: &str = "__others__";
 const OTHERS_NAME: &str = "其他";
 const NONE_ID: &str = "__none__";
 const NONE_NAME: &str = "未知";
+/// `NONE_ID` in an owner's `vm` dimension: their spend on slots they do not own.
+const NOT_OWNED_NAME: &str = "其他槽位";
+/// Response metric → row column.
+const METRICS: [(&str, &str); 3] = [
+    ("actualCost", "actual_cost"),
+    ("requests", "requests"),
+    ("tokens", "tokens"),
+];
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const LEADERBOARD_DEFAULT: i64 = 20;
@@ -96,8 +101,8 @@ fn text_casts(sql: &str) -> String {
         .replace("::date", "::text::date")
 }
 
-/// `resolveWindow(range, tz, now)`.
-pub fn resolve_window(range: &str, tz: &str, now: i64) -> (i64, i64, &'static str, Vec<i64>) {
+/// `(since, until, resolution, bucket starts)` of a range, on calendar days of `tz`.
+fn resolve_window(range: &str, tz: &str, now: i64) -> (i64, i64, &'static str, Vec<i64>) {
     let today = crate::tz::zoned_day_start_ms(tz, now, 0);
     if range == "today" {
         let mut b = Vec::new();
@@ -147,14 +152,6 @@ fn bucket_index(buckets: &[i64], ms: i64) -> usize {
     lo
 }
 
-fn delta(cur: f64, prev: f64) -> Value {
-    if prev > 0.0 {
-        number_value((cur - prev) / prev)
-    } else {
-        Value::Null
-    }
-}
-
 fn avg_or_null(v: Option<&Value>) -> Value {
     match v {
         None | Some(Value::Null) => Value::Null,
@@ -170,18 +167,20 @@ fn leaderboard_entry(row: &Value, id: &str, name: &str) -> Map<String, Value> {
         g("cache_read_tokens"),
         g("cache_creation_tokens"),
     );
-    let requests = g("requests");
+    let (requests, errors) = (g("requests"), g("errors"));
+    // The rollup stores requests and errors only, so success is the remainder on both read paths.
+    let success = (requests - errors).max(0.0);
     let prompt = g("prompt_tokens");
     let mut m = Map::new();
     m.insert("id".into(), json!(id));
     m.insert("name".into(), json!(name));
     m.insert("totalRequests".into(), number_value(requests));
-    m.insert("successRequests".into(), number_value(g("success")));
-    m.insert("errorRequests".into(), number_value(g("errors")));
+    m.insert("successRequests".into(), number_value(success));
+    m.insert("errorRequests".into(), number_value(errors));
     m.insert(
         "successRate".into(),
         number_value(if requests > 0.0 {
-            g("success") / requests
+            success / requests
         } else {
             0.0
         }),
@@ -285,7 +284,6 @@ impl Acc {
         json!({
             "requests": number_value(g("requests")),
             "errors": number_value(g("errors")),
-            "cost": number_value(g("actual_cost")),
             "actualCost": number_value(g("actual_cost")),
             "tokens": number_value(g("input_tokens") + g("output_tokens") + g("cache_read_tokens") + g("cache_creation_tokens")),
             "inputTokens": number_value(g("input_tokens")),
@@ -301,53 +299,22 @@ impl Acc {
     }
 }
 
-/// `finalizeTotalsRow(row)`.
-fn finalize_totals_row(r: &Value) -> Value {
-    let g = |k: &str| num(r.get(k));
-    let (i, o, cr, cc, p) = (
-        g("input_tokens"),
-        g("output_tokens"),
-        g("cache_read_tokens"),
-        g("cache_creation_tokens"),
-        g("prompt_tokens"),
-    );
-    json!({
-        "requests": number_value(g("requests")),
-        "errors": number_value(g("errors")),
-        "cost": number_value(g("actual_cost")),
-        "actualCost": number_value(g("actual_cost")),
-        "tokens": number_value(i + o + cr + cc),
-        "inputTokens": number_value(i),
-        "outputTokens": number_value(o),
-        "cacheReadTokens": number_value(cr),
-        "cacheCreationTokens": number_value(cc),
-        "cacheCreation5mTokens": number_value(g("cache_creation_5m_tokens")),
-        "cacheCreation1hTokens": number_value(g("cache_creation_1h_tokens")),
-        "cacheHitRate": number_value(if p > 0.0 { (cr / p).min(1.0) } else { 0.0 }),
-        "avgDurationMs": avg_or_null(r.get("avg_duration_ms")),
-        "avgTtftMs": avg_or_null(r.get("avg_ttft_ms")),
-    })
-}
-
-/// `parseWatermarkRow` → sealed hour.
-async fn read_watermark(d: &UsageDeps) -> Option<i64> {
-    let rows = q(
-        d,
-        "SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1",
-        &Vec::new(),
+/// `(end of the rollup hours to read, usage_logs_pruned_through)`. The aggregator recomputes its last
+/// `LOOKBACK_MS` on every pass because rows can land late (an image is stamped when it starts and
+/// stored when it settles), so those hours are read from `usage_logs` unless retention removed them.
+async fn rollup_bounds(d: &UsageDeps) -> (Option<i64>, Option<i64>) {
+    let Ok(c) = d.store.db().heavy().await else {
+        return (None, None);
+    };
+    let st = read_rollup_state(&c).await.unwrap_or_default();
+    let pruned = st.pruned_through_ms;
+    let kept_from = pruned.map_or(i64::MIN, |p| {
+        (p + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS
+    });
+    (
+        st.sealed_hour_ms.map(|h| (h - LOOKBACK_MS).max(kept_from)),
+        pruned,
     )
-    .await
-    .ok()?;
-    let raw = rows
-        .first()?
-        .get("last_aggregated_at")
-        .map(to_js_string)
-        .unwrap_or_default();
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    parse_date_ms(raw).map(|ms| ms.div_euclid(HOUR_MS) * HOUR_MS)
 }
 
 /// (full UTC days as `[start, end)` dates, edge hour ranges).
@@ -376,7 +343,7 @@ fn split_ranges(start: i64, end: i64) -> SplitRanges {
     (daily, hourly)
 }
 
-fn tail_sql() -> String {
+fn raw_totals_sql(cond: &str) -> String {
     format!(
         "SELECT COUNT(*) AS requests,
               COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
@@ -392,10 +359,20 @@ fn tail_sql() -> String {
               COUNT(duration_ms) AS duration_count,
               COALESCE(SUM(first_token_ms), 0) AS total_ttft_ms,
               COUNT(first_token_ms) AS ttft_count
-       FROM usage_logs
-       WHERE created_at >= $1 AND created_at < $2",
+       FROM usage_logs {cond}",
         error_pred()
     )
+}
+
+async fn raw_totals(
+    d: &UsageDeps,
+    since: i64,
+    until: i64,
+    owner: Option<&str>,
+) -> Result<Value, String> {
+    let (cond, p) = scope_pg(since, until, owner);
+    let rows = q(d, &raw_totals_sql(&cond), &p).await?;
+    Ok(rows.into_iter().next().unwrap_or(Value::Null))
 }
 
 const PRE_TOTAL_COLS: &str = "COALESCE(SUM(total_requests), 0) AS total_requests,
@@ -412,7 +389,7 @@ const PRE_TOTAL_COLS: &str = "COALESCE(SUM(total_requests), 0) AS total_requests
                       COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
                       COALESCE(SUM(ttft_count), 0) AS ttft_count";
 
-/// `_totalsFromPreAggAsync(pool, since, until, wm)`.
+/// Window totals from the rollups plus `usage_logs` at the edges; `None` when no rollup hour fits.
 async fn totals_from_pre_agg(
     d: &UsageDeps,
     since: i64,
@@ -455,29 +432,11 @@ async fn totals_from_pre_agg(
         pre_parts.push(r.into_iter().next().unwrap_or(Value::Null));
     }
     if since < pre_start {
-        let r = q(
-            d,
-            &tail_sql(),
-            &vec![
-                Box::new(iso_from_ms(since)),
-                Box::new(iso_from_ms(pre_start)),
-            ],
-        )
-        .await
-        .ok()?;
-        tail_parts.push(r.into_iter().next().unwrap_or(Value::Null));
+        tail_parts.push(raw_totals(d, since, pre_start, None).await.ok()?);
     }
     if pre_end < until {
-        let r = q(
-            d,
-            &tail_sql(),
-            &vec![Box::new(iso_from_ms(pre_end)), Box::new(iso_from_ms(until))],
-        )
-        .await
-        .ok()?;
-        tail_parts.push(r.into_iter().next().unwrap_or(Value::Null));
+        tail_parts.push(raw_totals(d, pre_end, until, None).await.ok()?);
     }
-    // Node adds the parts in task order: daily, hourly edges, then the tails.
     for p in &pre_parts {
         if !p.is_null() {
             acc.add_pre(p);
@@ -491,24 +450,15 @@ async fn totals_from_pre_agg(
     Some(acc.finalize())
 }
 
-/// `_scopePg(since, until, owner, extra)`.
-fn scope_pg(
-    since: i64,
-    until: i64,
-    owner: Option<&str>,
-    extra: Option<(String, Params)>,
-) -> (String, Params) {
-    let mut wh = vec!["created_at >= $1".to_owned(), "created_at < $2".to_owned()];
+/// `WHERE` clause of a window and an optional owner scope (same predicate as the log page).
+fn scope_pg(since: i64, until: i64, owner: Option<&str>) -> (String, Params) {
+    let mut cond = "WHERE created_at >= $1 AND created_at < $2".to_owned();
     let mut p: Params = vec![Box::new(iso_from_ms(since)), Box::new(iso_from_ms(until))];
-    if let Some(o) = owner.map(js_trim).filter(|o| !o.is_empty()) {
-        wh.push("(user_id = $3 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $3 AND deleted_at IS NULL) OR vm_owner_user_id = $3)".into());
-        p.push(Box::new(o.to_owned()));
+    if let Some((sql, id)) = owner_pred_pg(owner, 3) {
+        cond.push_str(&format!(" AND {sql}"));
+        p.push(Box::new(id));
     }
-    if let Some((sql, ep)) = extra {
-        wh.push(sql);
-        p.extend(ep);
-    }
-    (format!("WHERE {}", wh.join(" AND ")), p)
+    (cond, p)
 }
 
 async fn owned_gemini_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
@@ -531,66 +481,53 @@ async fn owned_gemini_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     }
 }
 
-/// `_ownedVmFilterPgAsync(pool, owner, startIndex)`.
-async fn owned_vm_filter(
-    d: &UsageDeps,
-    owner: Option<&str>,
-    start: usize,
-) -> Option<(String, Params)> {
-    let owner = owner.map(js_trim).filter(|o| !o.is_empty())?.to_owned();
-    let gem = owned_gemini_ids(d, &owner).await;
-    let po = format!("${start}");
-    if !gem.is_empty() {
-        let pg = format!("${}", start + 1);
-        return Some((
-            format!(
-                "(vm_id IN (SELECT id FROM vms WHERE owner_user_id = {po}) OR {} = ANY({pg}::text[]))",
-                canonical_vm_sql()
-            ),
-            vec![Box::new(owner), Box::new(gem)],
-        ));
-    }
-    Some((
-        format!("vm_id IN (SELECT id FROM vms WHERE owner_user_id = {po})"),
-        vec![Box::new(owner)],
-    ))
+/// The owner whose slots a `vm` dimension is limited to. A key scope owns no slots and sees the ids
+/// its own requests used.
+fn slot_owner<'a>(dim: &str, owner: Option<&'a str>) -> Option<&'a str> {
+    owner.filter(|o| dim == "vm" && !o.starts_with(KEY_SCOPE_PREFIX))
 }
 
-/// `_totalsAsync(pool, since, until, owner, wm)`.
+/// SQL of the grouped id. An owner's `vm` dimension names only the slots they own; the rest of their
+/// spend stays in the result under an empty id, so the dimension still adds up to their total.
+async fn dimension_sql(
+    d: &UsageDeps,
+    dim: &str,
+    owner: Option<&str>,
+    params: &mut Params,
+) -> String {
+    let col = dimension_column(dim);
+    let Some(owner) = slot_owner(dim, owner) else {
+        return col.to_owned();
+    };
+    let gem = owned_gemini_ids(d, owner).await;
+    params.push(Box::new(owner.to_owned()));
+    params.push(Box::new(gem));
+    let n = params.len();
+    format!(
+        "CASE WHEN vm_id IN (SELECT id FROM vms WHERE owner_user_id = ${}) OR {col} = ANY(${n}::text[]) THEN {col} END",
+        n - 1
+    )
+}
+
+/// Totals of a window; owner scopes always read `usage_logs`.
 async fn totals(
     d: &UsageDeps,
     since: i64,
     until: i64,
     owner: Option<&str>,
-    wm: Option<i64>,
+    sealed: Option<i64>,
 ) -> Result<Value, String> {
     if owner.is_none() {
-        if let Some(fast) = totals_from_pre_agg(d, since, until, wm).await {
+        if let Some(fast) = totals_from_pre_agg(d, since, until, sealed).await {
             return Ok(fast);
         }
     }
-    let (cond, p) = scope_pg(since, until, owner, None);
-    let sql = format!(
-        "SELECT COUNT(*) AS requests,
-              COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
-              COALESCE(SUM(actual_cost), 0) AS actual_cost,
-              COALESCE(SUM(input_tokens), 0) AS input_tokens,
-              COALESCE(SUM(output_tokens), 0) AS output_tokens,
-              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-              COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
-              COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
-              COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-              AVG(duration_ms) AS avg_duration_ms,
-              AVG(first_token_ms) AS avg_ttft_ms
-       FROM usage_logs {cond}",
-        error_pred()
-    );
-    let rows = q(d, &sql, &p).await?;
-    Ok(finalize_totals_row(rows.first().unwrap_or(&Value::Null)))
+    let mut acc = Acc::default();
+    acc.add_tail(&raw_totals(d, since, until, owner).await?);
+    Ok(acc.finalize())
 }
 
-/// `_namesAsync(pool, dimension, ids)`.
+/// Display names of a dimension's ids.
 async fn names_for(
     d: &UsageDeps,
     dim: &str,
@@ -626,7 +563,7 @@ async fn names_for(
     })
 }
 
-/// `_vmSlotMetaAsync(pool, ids)` → id → (code, email).
+/// Slot id → (code, email).
 async fn vm_slot_meta(d: &UsageDeps, ids: &[String]) -> HashMap<String, (Value, Value)> {
     let real: Vec<String> = ids
         .iter()
@@ -663,9 +600,9 @@ async fn vm_slot_meta(d: &UsageDeps, ids: &[String]) -> HashMap<String, (Value, 
     out
 }
 
-fn name_of(names: &HashMap<String, String>, id: &str) -> String {
+fn name_of(names: &HashMap<String, String>, id: &str, none: &str) -> String {
     if id == NONE_ID {
-        NONE_NAME.to_owned()
+        none.to_owned()
     } else {
         names.get(id).cloned().unwrap_or_else(|| id.to_owned())
     }
@@ -675,7 +612,15 @@ fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     super::usage_logs::locale_compare(a, b)
 }
 
-/// `statisticsAsync({ range, dimension, tz, owner_user_id, now })`.
+/// Start of what `usage_logs` still holds, when a window read from it begins earlier.
+fn detail_since(from_rollup: bool, pruned: Option<i64>, since: i64) -> Value {
+    match pruned.filter(|p| !from_rollup && *p > since) {
+        Some(p) => json!(iso_from_ms(p)),
+        None => Value::Null,
+    }
+}
+
+/// `data` of `GET /api/panel/statistics`.
 pub async fn statistics_data(
     d: &UsageDeps,
     range: &str,
@@ -686,52 +631,36 @@ pub async fn statistics_data(
 ) -> Result<Value, String> {
     let zone = crate::tz::report_timezone(tz);
     let (since, until, resolution, buckets) = resolve_window(range, &zone, now);
-    let col = dimension_column(dim);
-    let owner_set = owner.map(js_trim).is_some_and(|o| !o.is_empty());
-    let offset = if owner_set { 4 } else { 3 };
-    let extra = if dim == "vm" {
-        owned_vm_filter(d, owner, offset).await
+    let owner = owner.map(js_trim).filter(|o| !o.is_empty());
+    let (sealed, pruned) = rollup_bounds(d).await;
+    let sealed = sealed.filter(|_| owner.is_none());
+    let pre = if dim == "model" {
+        model_series_from_pre_agg(d, since, until, &buckets, sealed).await
     } else {
         None
     };
-    let wm = if owner_set {
-        None
-    } else {
-        read_watermark(d).await
+    let detail_since = detail_since(pre.is_some(), pruned, since);
+    let none = match slot_owner(dim, owner) {
+        Some(_) => NOT_OWNED_NAME,
+        None => NONE_NAME,
     };
-    let rows = {
-        let pre = if dim == "model" && !owner_set {
-            model_series_from_pre_agg(d, since, until, &buckets, wm).await
-        } else {
-            None
-        };
-        match pre {
-            Some(r) => r,
-            None => {
-                let (cond, p) = scope_pg(since, until, owner, extra);
-                let sql = format!(
-                    "SELECT {col} AS sid, {PG_SLOT_SQL} AS slot,
+    let rows = match pre {
+        Some(r) => r,
+        None => {
+            let (cond, mut p) = scope_pg(since, until, owner);
+            let col = dimension_sql(d, dim, owner, &mut p).await;
+            let sql = format!(
+                "SELECT {col} AS sid, {PG_SLOT_SQL} AS slot,
                 COUNT(*) AS requests,
-                COALESCE(SUM(actual_cost), 0) AS cost,
+                COALESCE(SUM(actual_cost), 0) AS actual_cost,
                 COALESCE(SUM({TOKENS_SQL}), 0) AS tokens
          FROM usage_logs {cond}
-         GROUP BY sid, slot"
-                );
-                q(d, &sql, &p).await?
-            }
+         GROUP BY 1, 2"
+            );
+            q(d, &sql, &p).await?
         }
     };
-    let (cur, prev) = tokio::join!(
-        totals(d, since, until, if owner_set { owner } else { None }, wm),
-        totals(
-            d,
-            since - (until - since),
-            since,
-            if owner_set { owner } else { None },
-            wm
-        ),
-    );
-    let (cur, prev) = (cur?, prev?);
+    let totals = totals(d, since, until, owner, sealed).await?;
     let mut volume: Vec<(String, f64, f64, f64)> = Vec::new();
     let mut idx_of: HashMap<String, usize> = HashMap::new();
     let mut row_ids = Vec::with_capacity(rows.len());
@@ -745,7 +674,7 @@ pub async fn statistics_data(
             volume.push((id.clone(), 0.0, 0.0, 0.0));
             volume.len() - 1
         });
-        volume[i].1 += num(r.get("cost"));
+        volume[i].1 += num(r.get("actual_cost"));
         volume[i].2 += num(r.get("requests"));
         volume[i].3 += num(r.get("tokens"));
         row_ids.push(id);
@@ -777,7 +706,7 @@ pub async fn statistics_data(
             let m = meta.get(id);
             let name = m
                 .and_then(|(c, _)| c.as_str().map(str::to_owned))
-                .unwrap_or_else(|| name_of(&names, id));
+                .unwrap_or_else(|| name_of(&names, id, none));
             let mut o = Map::new();
             o.insert("id".into(), json!(id));
             o.insert("name".into(), json!(name));
@@ -804,8 +733,7 @@ pub async fn statistics_data(
         .map(|s| (to_js_string(&s["id"]), to_js_string(&s["dataKey"])))
         .collect();
     let others = key_of.get(OTHERS_ID).cloned();
-    let metric_names = ["cost", "requests", "tokens"];
-    let mut metrics: Vec<Vec<Map<String, Value>>> = metric_names
+    let mut metrics: Vec<Vec<Map<String, Value>>> = METRICS
         .iter()
         .map(|_| {
             buckets
@@ -825,7 +753,7 @@ pub async fn statistics_data(
         .iter()
         .map(|s| (to_js_string(&s["dataKey"]), [0.0; 3]))
         .collect();
-    let mut sums: Vec<Vec<HashMap<String, f64>>> = metric_names
+    let mut sums: Vec<Vec<HashMap<String, f64>>> = METRICS
         .iter()
         .map(|_| vec![HashMap::new(); buckets.len()])
         .collect();
@@ -840,8 +768,8 @@ pub async fn statistics_data(
         } else {
             bucket_index(&buckets, ms)
         };
-        for (mi, m) in metric_names.iter().enumerate() {
-            let v = num(r.get(*m));
+        for (mi, (_, col)) in METRICS.iter().enumerate() {
+            let v = num(r.get(*col));
             *sums[mi][idx].entry(key.clone()).or_insert(0.0) += v;
             if let Some(t) = totals_by_key.iter_mut().find(|(k, _)| *k == key) {
                 t.1[mi] += v;
@@ -856,7 +784,7 @@ pub async fn statistics_data(
         }
     }
     let mut metrics_obj = Map::new();
-    for (mi, m) in metric_names.iter().enumerate() {
+    for (mi, (m, _)) in METRICS.iter().enumerate() {
         metrics_obj.insert(
             (*m).into(),
             Value::Array(metrics[mi].drain(..).map(Value::Object).collect()),
@@ -864,9 +792,8 @@ pub async fn statistics_data(
     }
     let mut st = Map::new();
     for (k, v) in totals_by_key {
-        st.insert(k, json!({ "cost": number_value(v[0]), "requests": number_value(v[1]), "tokens": number_value(v[2]) }));
+        st.insert(k, json!({ "actualCost": number_value(v[0]), "requests": number_value(v[1]), "tokens": number_value(v[2]) }));
     }
-    let g = |v: &Value, k: &str| num(v.get(k));
     Ok(json!({
         "range": range,
         "resolution": resolution,
@@ -877,24 +804,20 @@ pub async fn statistics_data(
         "series": series,
         "metrics": metrics_obj,
         "seriesTotals": st,
-        "totals": cur,
-        "deltas": {
-            "requests": delta(g(&cur, "requests"), g(&prev, "requests")),
-            "cost": delta(g(&cur, "cost"), g(&prev, "cost")),
-            "tokens": delta(g(&cur, "tokens"), g(&prev, "tokens")),
-        },
+        "totals": totals,
+        "detailSince": detail_since,
     }))
 }
 
-/// `_modelSeriesFromPreAggAsync`.
+/// Hourly model rows from the rollup, plus `usage_logs` after `sealed`.
 async fn model_series_from_pre_agg(
     d: &UsageDeps,
     since: i64,
     until: i64,
     buckets: &[i64],
-    wm: Option<i64>,
+    sealed: Option<i64>,
 ) -> Option<Vec<Value>> {
-    let sealed = wm?;
+    let sealed = sealed?;
     if since % HOUR_MS != 0 || buckets.iter().any(|b| b % HOUR_MS != 0) {
         return None;
     }
@@ -906,7 +829,7 @@ async fn model_series_from_pre_agg(
         "SELECT CASE WHEN model = '__unknown__' THEN NULL ELSE model END AS sid,
                 to_char(bucket_start AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI') AS slot,
                 total_requests AS requests,
-                actual_cost AS cost,
+                actual_cost,
                 (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS tokens
          FROM usage_dashboard_hourly_models
          WHERE bucket_start >= $1::timestamptz AND bucket_start < $2::timestamptz",
@@ -922,7 +845,7 @@ async fn model_series_from_pre_agg(
         let tail = format!(
             "SELECT model AS sid, {PG_SLOT_SQL} AS slot,
                       COUNT(*) AS requests,
-                      COALESCE(SUM(actual_cost), 0) AS cost,
+                      COALESCE(SUM(actual_cost), 0) AS actual_cost,
                       COALESCE(SUM({TOKENS_SQL}), 0) AS tokens
                FROM usage_logs
                WHERE created_at >= $1 AND created_at < $2
@@ -941,15 +864,15 @@ async fn model_series_from_pre_agg(
     Some(rows)
 }
 
-/// `_modelLeaderboardFromPreAggAsync` + `mergeModelLeaderboardRows`.
+/// Model leaderboard rows from the rollup merged with `usage_logs` after `sealed`.
 async fn model_leaderboard_from_pre_agg(
     d: &UsageDeps,
     since: i64,
     until: i64,
     limit: usize,
-    wm: Option<i64>,
+    sealed: Option<i64>,
 ) -> Option<Vec<Value>> {
-    let sealed = wm?;
+    let sealed = sealed?;
     if since % HOUR_MS != 0 {
         return None;
     }
@@ -988,7 +911,6 @@ async fn model_leaderboard_from_pre_agg(
         let sql = format!(
             "SELECT COALESCE(model, '') AS sid,
                       COUNT(*) AS requests,
-                      COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS success,
                       COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
                       COALESCE(SUM(input_tokens), 0) AS input_tokens,
                       COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -1006,7 +928,6 @@ async fn model_leaderboard_from_pre_agg(
                FROM usage_logs
                WHERE created_at >= $1 AND created_at < $2
                GROUP BY COALESCE(model, '')",
-            success_pred(),
             error_pred()
         );
         q(
@@ -1019,9 +940,8 @@ async fn model_leaderboard_from_pre_agg(
     } else {
         Vec::new()
     };
-    const K: [&str; 16] = [
+    const K: [&str; 15] = [
         "requests",
-        "success",
         "errors",
         "input_tokens",
         "output_tokens",
@@ -1038,11 +958,11 @@ async fn model_leaderboard_from_pre_agg(
         "ttft_count",
     ];
     let mut order: Vec<String> = Vec::new();
-    let mut merged: HashMap<String, [f64; 16]> = HashMap::new();
-    fn ensure(merged: &mut HashMap<String, [f64; 16]>, order: &mut Vec<String>, sid: &str) {
+    let mut merged: HashMap<String, [f64; 15]> = HashMap::new();
+    fn ensure(merged: &mut HashMap<String, [f64; 15]>, order: &mut Vec<String>, sid: &str) {
         if !merged.contains_key(sid) {
             order.push(sid.to_owned());
-            merged.insert(sid.to_owned(), [0.0; 16]);
+            merged.insert(sid.to_owned(), [0.0; 15]);
         }
     }
     let sid_of = |r: &Value| match r.get("sid") {
@@ -1053,16 +973,14 @@ async fn model_leaderboard_from_pre_agg(
         let sid = sid_of(r);
         ensure(&mut merged, &mut order, &sid);
         let g = |k: &str| num(r.get(k));
-        let (reqs, errs) = (g("requests"), g("errors"));
         let (i, cr, cc) = (
             g("input_tokens"),
             g("cache_read_tokens"),
             g("cache_creation_tokens"),
         );
         let add = [
-            reqs,
-            (reqs - errs).max(0.0),
-            errs,
+            g("requests"),
+            g("errors"),
             i,
             g("output_tokens"),
             cr,
@@ -1092,7 +1010,7 @@ async fn model_leaderboard_from_pre_agg(
             }
         }
     }
-    let mut out: Vec<(String, [f64; 16])> = order
+    let mut out: Vec<(String, [f64; 15])> = order
         .into_iter()
         .map(|s| {
             let v = merged[&s];
@@ -1100,8 +1018,8 @@ async fn model_leaderboard_from_pre_agg(
         })
         .collect();
     out.sort_by(|a, b| {
-        b.1[11]
-            .partial_cmp(&a.1[11])
+        b.1[10]
+            .partial_cmp(&a.1[10])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(
                 b.1[0]
@@ -1121,16 +1039,16 @@ async fn model_leaderboard_from_pre_agg(
                 }
                 m.insert(
                     "avg_duration_ms".into(),
-                    if v[13] > 0.0 {
-                        number_value(v[12] / v[13])
+                    if v[12] > 0.0 {
+                        number_value(v[11] / v[12])
                     } else {
                         Value::Null
                     },
                 );
                 m.insert(
                     "avg_ttft_ms".into(),
-                    if v[15] > 0.0 {
-                        number_value(v[14] / v[15])
+                    if v[14] > 0.0 {
+                        number_value(v[13] / v[14])
                     } else {
                         Value::Null
                     },
@@ -1141,7 +1059,7 @@ async fn model_leaderboard_from_pre_agg(
     )
 }
 
-/// `leaderboardAsync({ range, scope, limit, tz, owner_user_id, now })`.
+/// `data` of `GET /api/panel/statistics/leaderboard`.
 pub async fn leaderboard_data(
     d: &UsageDeps,
     range: &str,
@@ -1154,25 +1072,23 @@ pub async fn leaderboard_data(
     let zone = crate::tz::report_timezone(tz);
     let n = limit.clamp(1, LEADERBOARD_MAX) as usize;
     let (since, until, _, _) = resolve_window(range, &zone, now);
-    let col = dimension_column(scope);
-    let owner_set = owner.map(js_trim).is_some_and(|o| !o.is_empty());
-    let list_owned = scope == "vm" && owner.is_some_and(|o| !o.is_empty());
-    let extra = if list_owned {
-        owned_vm_filter(d, owner, if owner_set { 4 } else { 3 }).await
+    let owner = owner.map(js_trim).filter(|o| !o.is_empty());
+    let list_owned = slot_owner(scope, owner).is_some();
+    let none = if list_owned {
+        NOT_OWNED_NAME
+    } else {
+        NONE_NAME
+    };
+    let (sealed, pruned) = rollup_bounds(d).await;
+    let mut rows = if scope == "model" && owner.is_none() {
+        model_leaderboard_from_pre_agg(d, since, until, n, sealed).await
     } else {
         None
     };
-    let wm = if scope == "model" && owner.is_none_or(str::is_empty) {
-        read_watermark(d).await
-    } else {
-        None
-    };
-    let mut rows = match wm {
-        Some(_) => model_leaderboard_from_pre_agg(d, since, until, n, wm).await,
-        None => None,
-    };
+    let detail_since = detail_since(rows.is_some(), pruned, since);
     if rows.is_none() {
-        let (cond, mut p) = scope_pg(since, until, owner, extra);
+        let (cond, mut p) = scope_pg(since, until, owner);
+        let col = dimension_sql(d, scope, owner, &mut p).await;
         let limit_clause = if list_owned {
             String::new()
         } else {
@@ -1182,7 +1098,6 @@ pub async fn leaderboard_data(
         let sql = format!(
             "SELECT COALESCE({col}, '') AS sid,
                 COUNT(*) AS requests,
-                COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS success,
                 COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0) AS errors,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -1196,10 +1111,9 @@ pub async fn leaderboard_data(
                 AVG(duration_ms) AS avg_duration_ms,
                 AVG(first_token_ms) AS avg_ttft_ms
          FROM usage_logs {cond}
-         GROUP BY COALESCE({col}, '')
+         GROUP BY 1
          ORDER BY actual_cost DESC, requests DESC
          {limit_clause}",
-            success_pred(),
             error_pred()
         );
         rows = Some(q(d, &sql, &p).await?);
@@ -1228,7 +1142,7 @@ pub async fn leaderboard_data(
             let m = meta.get(id);
             let name = m
                 .and_then(|(c, _)| c.as_str().map(str::to_owned))
-                .unwrap_or_else(|| name_of(&names, id));
+                .unwrap_or_else(|| name_of(&names, id, none));
             let mut e = leaderboard_entry(r, id, &name);
             if scope == "vm" && id != NONE_ID {
                 e.insert(
@@ -1328,11 +1242,11 @@ pub async fn leaderboard_data(
         entries.truncate(n);
     }
     Ok(
-        json!({ "scope": scope, "range": range, "tz": zone, "entries": entries.into_iter().map(Value::Object).collect::<Vec<_>>() }),
+        json!({ "scope": scope, "range": range, "tz": zone, "detailSince": detail_since, "entries": entries.into_iter().map(Value::Object).collect::<Vec<_>>() }),
     )
 }
 
-/// `statsParams(req, u, dimensionKey)`.
+/// `(range, dimension, tz, owner)` of the query string; tenants may not group by user.
 fn stats_params(
     auth: &AuthContext,
     q: &Query,
@@ -1525,7 +1439,7 @@ async fn leaderboard(
 
 // ------------------------------------------------------------------------------ billing
 
-/// `GET /api/panel/billing` (panel-routes.mjs:5002-5072) → `ownerBillingAsync` (usage-logs-repo.mjs:3112-3236).
+/// `data` of `GET /api/panel/billing`: `cost_usd` is the settled charge, `official_cost_usd` the base price.
 pub async fn billing_data(
     d: &UsageDeps,
     owner: Option<&str>,

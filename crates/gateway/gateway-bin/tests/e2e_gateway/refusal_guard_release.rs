@@ -109,7 +109,8 @@ struct Harness {
 
 impl Harness {
     async fn open(tag: &str, category: &str, confidence: f64) -> Option<Self> {
-        let pg = TestPg::open(tag).await?;
+        // Every ban, guard and cooldown written here is a NOTIFY to the whole database.
+        let pg = TestPg::open_own_database(tag).await?;
         seed_e2e_pg(&pg.pool, "sk-guard-release", "http://127.0.0.1:9").await;
         let adjudicator = adjudicator(category, confidence).await;
         // A device cooldown turns requests away only while the policy mode is on.

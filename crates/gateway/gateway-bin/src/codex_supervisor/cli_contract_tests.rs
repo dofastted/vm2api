@@ -2811,3 +2811,23 @@ async fn startup_recovery_resumes_once_the_peer_load_file_stops_changing() {
         assert_eq!(argv_log.exists(), recovers, "{tag}");
     }
 }
+
+#[tokio::test]
+async fn slow_per_slot_kernels_stop_together() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("slow-stop");
+    let sup = per_slot_supervisor(&root.0, Path::new("/nonexistent"));
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    for id in ["vm-a", "vm-b", "vm-c"] {
+        sup.own_stubborn_per_slot_kernel(id);
+    }
+    let started = Instant::now();
+    sup.stop_all_codex_kernels().await;
+    let took = started.elapsed();
+    assert!(sup.per_slot.lock().is_empty());
+    let one = Duration::from_millis(PER_SLOT_STOP_TERM_MS);
+    assert!(
+        took >= one && took < one * 2,
+        "one kernel takes {one:?}, three took {took:?}"
+    );
+}

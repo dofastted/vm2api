@@ -54,7 +54,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                 activeSessions: 2,
                 rpm: 10,
                 todayRequests: 42,
-                todayCost: 1.5,
+                todayActualCost: 1.5,
                 todayAvgDurationMs: 120,
               },
               isLoading: false,
@@ -79,11 +79,10 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                 until: '2026-12-20T00:00:00Z',
                 series: [],
                 seriesTotals: {},
-                metrics: { cost: [], requests: [], tokens: [] },
+                metrics: { actualCost: [], requests: [], tokens: [] },
                 totals: {
                   requests: 0,
                   errors: 0,
-                  cost: 0,
                   actualCost: 0,
                   tokens: 0,
                   inputTokens: 0,
@@ -96,7 +95,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                   avgDurationMs: null,
                   avgTtftMs: null,
                 },
-                deltas: { requests: null, cost: null, tokens: null },
+                detailSince: null,
               },
               isLoading: false,
               isPlaceholderData: false,
@@ -269,15 +268,6 @@ describe('statistics chunk loader failure recovery & fallback UI (P2⑤)', () =>
     expect(loader.getResolvedStatisticsAreaChart()).toBe(FakeChart)
 
     loader.resetStatisticsAreaChartLoaderForTest()
-  })
-
-  it('renders error fallback UI with retry button when chart chunk fails to load', async () => {
-    const { ChartChunkFallback } = await import('./statistics-chart-card')
-    const html = renderToStaticMarkup(
-      <ChartChunkFallback height={240} onRetry={() => {}} />
-    )
-    expect(html).toContain('图表组件加载失败')
-    expect(html).toContain('重试')
   })
 })
 

@@ -38,6 +38,7 @@ pub trait BootPort: Send + Sync {
     fn reserved_on(&self, node_id: &str, except_vm: &str) -> f64;
     /// The image the target must hold (`slotImageSpec(...).ref` for KVM).
     fn expected_image(&self, vm: &JsObject) -> String;
+    /// The pool's IPv6 switch now; a pool that stays busy counts as off.
     fn ipv6_enabled(&self) -> bool {
         false
     }
@@ -120,7 +121,9 @@ impl NodeMigrationOps {
         }
         if !same {
             let proxy = crate::js::to_serde(vm.get("proxy").unwrap_or(&JsValue::Null));
-            assert_migration_proxy(&proxy, self.boot.ipv6_enabled())?;
+            let ipv6 = vm2_slot::socks::proxy_blocked_reason(vm.get("proxy"), false).is_some()
+                && self.boot.ipv6_enabled();
+            assert_migration_proxy(&proxy, ipv6)?;
         }
         let name = container_name(&vm_id);
         let Some(info) = inspect(&source, &name).await? else {

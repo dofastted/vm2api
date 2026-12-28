@@ -39,7 +39,9 @@ function snapshot(name: string): StatisticsData {
       { id: 'model-b', name: `${name}-对照`, dataKey: 'model-b' },
     ],
     metrics: {
-      cost: [{ date: '2026-11-21T00:00:00.000Z', 'model-a': 2, 'model-b': 1 }],
+      actualCost: [
+        { date: '2026-11-21T00:00:00.000Z', 'model-a': 2, 'model-b': 1 },
+      ],
       requests: [
         { date: '2026-11-21T00:00:00.000Z', 'model-a': 1, 'model-b': 1 },
       ],
@@ -48,13 +50,12 @@ function snapshot(name: string): StatisticsData {
       ],
     },
     seriesTotals: {
-      'model-a': { cost: 2, requests: 1, tokens: 10 },
-      'model-b': { cost: 1, requests: 1, tokens: 4 },
+      'model-a': { actualCost: 2, requests: 1, tokens: 10 },
+      'model-b': { actualCost: 1, requests: 1, tokens: 4 },
     },
     totals: {
       requests: 1,
       errors: 0,
-      cost: 2,
       actualCost: 2,
       tokens: 10,
       inputTokens: 4,
@@ -67,7 +68,7 @@ function snapshot(name: string): StatisticsData {
       avgDurationMs: null,
       avgTtftMs: null,
     },
-    deltas: { requests: null, cost: null, tokens: null },
+    detailSince: null,
   }
 }
 

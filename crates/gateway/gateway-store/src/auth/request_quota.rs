@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 // A negative hint only. Lost invalidation can delay a retry by at most this TTL.
 // Never grant a unit from Redis, including during failover or a circuit break.
@@ -103,24 +104,54 @@ pub(super) async fn release(
     op: &str,
     owner: &str,
 ) -> Result<(), StoreError> {
-    let limit = crate::db::LOCKED_QUERY_TIMEOUT;
-    let db = tokio::time::timeout(limit, pool.get())
+    release_before(None, pool, key, op, owner).await
+}
+
+/// PG ends the refund this much earlier than its caller stops waiting for it.
+const REFUND_REPLY_MARGIN: Duration = Duration::from_millis(500);
+
+/// `exit` can only shorten the usual limits.
+async fn release_before(
+    exit: Option<Instant>,
+    pool: &PgPool,
+    key: &str,
+    op: &str,
+    owner: &str,
+) -> Result<(), StoreError> {
+    let limit = || {
+        let usual = Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        exit.map_or(usual, |exit| usual.min(exit))
+    };
+    let mut db = timeout_at(limit(), pool.get())
         .await
         .map_err(db_error)?
         .map_err(db_error)?;
-    let deleted = tokio::time::timeout(
-        limit,
-        db.execute(
+    let end = limit();
+    let in_pg = end
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(REFUND_REPLY_MARGIN)
+        .as_millis();
+    // Zero would switch the limit off.
+    if in_pg == 0 {
+        return Err(db_error("no time left for the refund"));
+    }
+    let in_pg = format!("SET LOCAL statement_timeout={in_pg}");
+    let refund = async {
+        let tx = db.transaction().await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key, &op, &owner];
+        let delete = tx.execute(
             "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
-            &[&key, &op, &owner],
-        ),
-    )
-    .await;
-    let Ok(deleted) = deleted else {
+            params,
+        );
+        tokio::try_join!(biased; tx.batch_execute(&in_pg), delete)?;
+        tx.commit().await
+    };
+    let refunded = timeout_at(end, refund).await;
+    let Ok(refunded) = refunded else {
         drop(deadpool_postgres::Object::take(db));
         return Err(db_error("refund timed out"));
     };
-    deleted.map(drop).map_err(db_error)
+    refunded.map_err(db_error)
 }
 
 impl Drop for RequestHold {
@@ -182,27 +213,33 @@ impl GatewayAuthStore {
             .request_hold
             .as_ref()
             .ok_or_else(|| db_error("missing operation"))?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let db = self.db.pool().get().await.map_err(db_error)?;
-            let confirmed = db
-                .query_opt(
-                    "SELECT 1 FROM request_quota_holds
+        let timed_out = || db_error("request commit confirmation timed out");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let db = timeout_at(deadline, self.db.pool().get())
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(db_error)?;
+        let confirmed = timeout_at(
+            deadline,
+            db.query_opt(
+                "SELECT 1 FROM request_quota_holds
                  WHERE op_id=$1 AND api_key_id=$2 AND owner_id=$3 AND terminal_delta IS NULL
                    AND (($4::text IS NULL AND prepare_until > clock_timestamp()
                          AND dispatch_intent_at IS NULL AND scheduler_request_id IS NULL)
                      OR ($4 IS NOT NULL AND scheduler_request_id=$4
                          AND dispatch_intent_at IS NOT NULL AND prepare_until IS NULL))",
-                    &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
-                )
-                .await
-                .map_err(db_error)?;
-            if confirmed.is_none() {
-                return Err(db_error("request commit could not be confirmed"));
-            }
-            Ok(db)
-        })
-        .await
-        .map_err(|_| db_error("request commit confirmation timed out"))?
+                &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
+            ),
+        )
+        .await;
+        let Ok(confirmed) = confirmed else {
+            crate::db::abandon(db);
+            return Err(timed_out());
+        };
+        if confirmed.map_err(db_error)?.is_none() {
+            return Err(db_error("request commit could not be confirmed"));
+        }
+        Ok(db)
     }
 
     #[cfg(test)]
@@ -628,9 +665,12 @@ impl GatewayAuthStore {
                         &[&siblings, &key, &self.instance_id],
                     ),
                 )
-                .await
-                .map_err(|_| db_error("batch confirmation timed out"))?
-                .map_err(db_error)?;
+                .await;
+                let Ok(check) = check else {
+                    crate::db::abandon(db);
+                    return Err(db_error("batch confirmation timed out"));
+                };
+                let check = check.map_err(db_error)?;
                 if check.get::<_, i64>(0) != siblings.len() as i64 {
                     return Err(db_error("batch commit could not be confirmed"));
                 }
@@ -902,19 +942,29 @@ impl GatewayAuthStore {
 
     /// Repeat refunds which failed while PG was away. An entry leaves the list
     /// only after its DELETE, which never touches a hold with a bill.
-    pub(super) async fn retry_refunds(&self) {
-        let started = std::time::Instant::now();
-        while started.elapsed() < crate::db::LOCKED_QUERY_TIMEOUT {
+    /// Before an exit, until `exit`, there is no next round: each entry then
+    /// gets one try, whatever happened to those before it.
+    pub(super) async fn retry_refunds(&self, exit: Option<Instant>) {
+        let end = exit.unwrap_or_else(|| Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT);
+        let mut tries = match exit {
+            Some(_) => self.settlements.refunds.lock().len(),
+            None => usize::MAX,
+        };
+        while tries > 0 && Instant::now() < end {
+            tries -= 1;
             let next = self.settlements.refunds.lock().front().cloned();
             let Some(next) = next else { return };
-            let released = release(self.db.pool(), &next.0, &next.1, &self.instance_id).await;
+            let (key, op) = &next;
+            let released = release_before(exit, self.db.pool(), key, op, &self.instance_id).await;
             let mut refunds = self.settlements.refunds.lock();
             refunds.retain(|refund| *refund != next);
             if let Err(err) = released {
                 tracing::warn!(%err, "request hold release failed again");
                 // One blocked row must not stop the others in the next round.
                 refunds.push_back(next);
-                return;
+                if exit.is_none() {
+                    return;
+                }
             }
         }
     }
