@@ -38,10 +38,14 @@ started() {
 case $cmd in
 inspect)
   name=\${!#}
+  # unreadable: that many looks fail. The text is what Docker 29 says while its daemon is away.
   if [[ -e $S/unreadable ]]; then
-    rm "$S/unreadable"
-    exit 130
+    left=$(<"$S/unreadable")
+    if ((left > 1)); then echo $((left - 1)) >"$S/unreadable"; else rm "$S/unreadable"; fi
+    echo "failed to connect to the docker API at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: no such file or directory" >&2
+    exit 1
   fi
+  [[ $STUB_STARTED_AT != fails || $2 != '{{.State.StartedAt}}' ]] || exit 1
   if [[ -e $S/exiting/$name ]]; then
     left=$(<"$S/exiting/$name")
     if ((left > 0)); then
@@ -96,7 +100,8 @@ stop | restart)
     # The command is over, the container is not: Ctrl-C ends only the CLI, and the daemon goes on;
     # or the daemon gave up waiting for the exit, and then it does not start the container either.
     echo 3 >"$S/exiting/$name"
-    [[ $STUB_END == fails ]] && exit 1
+    [[ $STUB_END != away ]] || echo 4 >"$S/unreadable"
+    [[ $STUB_END == early ]] || exit 1
     [[ $cmd != restart ]] || touch "$S/restarting"
     exit 130
   fi
@@ -123,7 +128,7 @@ kill)
   if [[ $sig == TERM && $STUB_TERM == unreadable ]]; then
     # Exits soon, and Ctrl-C hits the next look at it.
     echo 3 >"$S/exiting/$name"
-    touch "$S/unreadable"
+    echo 1 >"$S/unreadable"
   fi
   [[ $sig != HUP ]] || echo '{"msg":"[egress] exit helper refresh finished","report":{"ok":true}}' >>"$S/logs-$name"
   if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
@@ -315,6 +320,8 @@ test('bg-deploy.sh does not take a container which is still exiting for one it s
     [[], { STUB_END: 'early' }], // Ctrl-C during the last wait
     [[], { STUB_END: 'fails' }],
     [[], { STUB_TERM: 'unreadable' }], // Ctrl-C during a look at the container
+    [[], { STUB_END: 'away' }], // the daemon itself restarts, which is not a missing container
+    [[], { STUB_TERM: 'exits', STUB_STARTED_AT: 'fails' }], // its first run is unknown
     [[], { STUB_END: 'fails', STUB_START: 'fails' }, /FAILED: vm2api-blue does not start; the service is down/],
     [['--restart'], { STUB_UP: 'fails', STUB_END: 'early' }],
     [['--restart'], { STUB_UP: 'fails', STUB_END: 'fails' }],
@@ -341,7 +348,9 @@ test('bg-deploy.sh does not take a container which is still exiting for one it s
         assert.equal(finalRun(state, 'vm2api-blue'), null)
         assert.match(log, down)
       } else {
-        assert.match(finalRun(state, 'vm2api-blue') ?? 'down', /^id-0 run-/, `started again\n${log}`)
+        // The new colour was the first run, unless it could not be created.
+        const run = args.length ? 'id-0 run-1' : 'id-0 run-2'
+        assert.equal(finalRun(state, 'vm2api-blue') ?? 'down', run, `started again, and only once\n${log}`)
         assert.doesNotMatch(log, /the service is down/)
       }
       assert.equal(fs.readFileSync(path.join(state, 'policy-vm2api-blue'), 'utf8'), 'unless-stopped\n')
@@ -351,11 +360,13 @@ test('bg-deploy.sh does not take a container which is still exiting for one it s
 
 test('bg-deploy.sh --restart signals once, waits, and leaves time to settle after the second signal', (t) => {
   for (const [grace, term, waits, stop, warns] of [
-    [undefined, 'ignored', 80, 20, false], // 100s in all, as before
-    ['30', 'ignored', 10, 20, false],
-    ['12', 'ignored', 0, 12, false], // too short to wait: settle at once
-    ['11', 'ignored', 0, 11, true], // too short to settle
-    [undefined, 'exits', 0, null, false],
+    [undefined, 'ignored', 80, 20], // 100s in all, as before
+    ['30', 'ignored', 10, 20],
+    ['12', 'ignored', 0, 12], // too short to wait: settle at once
+    ['11', 'ignored', 0, 11, 'BG_RESTART_GRACE=11 is below 12s'], // too short to settle
+    // A rollback has already stopped the service when it gets here, so a typo must not end the script.
+    ['100s', 'ignored', 80, 20, 'BG_RESTART_GRACE=100s is not a number of seconds; using 100'],
+    [undefined, 'exits', 0, null],
   ]) {
     const { state, project, env } = bgDeployStubs(t)
     fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
@@ -385,8 +396,23 @@ test('bg-deploy.sh --restart signals once, waits, and leaves time to settle afte
       assert.ok(first < second && second < up, label)
     }
     const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
-    assert.equal(/WARNING: BG_RESTART_GRACE=11 is below 12s/.test(log), warns, label)
+    assert.deepEqual(log.match(/(?<=WARNING: )BG_RESTART_GRACE=.*?(?=; unfinished|$)/gm), warns ? [warns] : null, label)
   }
+})
+
+test('bg-deploy.sh --status works with a bad BG_RESTART_GRACE and writes nothing to the log', (t) => {
+  const { bin, project, env } = bgDeployStubs(t)
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+  fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const res = spawnSync('bash', [BG_DEPLOY, '--status'], {
+    env: { ...env, BG_RESTART_GRACE: '100s' },
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^active=blue /)
+  assert.match(res.stderr, /BG_RESTART_GRACE=100s is not a number of seconds/)
+  assert.equal(fs.existsSync(path.join(project, 'bluegreen', 'deploy.log')), false)
 })
 
 test('bg-deploy.sh --restart brings the old container back when the new one cannot be created', (t) => {
