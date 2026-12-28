@@ -699,7 +699,8 @@ pub(super) async fn ensure_billing_ops_table_pg(
     }
     client
         .batch_execute(
-            "DO $$
+            "SET LOCAL statement_timeout='2500ms';
+             DO $$
              BEGIN
                CREATE TABLE IF NOT EXISTS billing_applied_ops (
                  op_id TEXT PRIMARY KEY,

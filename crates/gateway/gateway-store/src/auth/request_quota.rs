@@ -13,6 +13,9 @@ use std::time::Duration;
 // A negative hint only. Lost invalidation can delay a retry by at most this TTL.
 // Never grant a unit from Redis, including during failover or a circuit break.
 const FULL_HINT_MS: u64 = 250;
+/// No further charge starts after it, so that a round normally ends within the
+/// lease of its rows. If one does not, a repeat still charges only once.
+const RECOVERY_BUDGET: Duration = Duration::from_secs(5);
 
 mod batch;
 mod intent;
@@ -99,14 +102,24 @@ pub(super) async fn release(
     op: &str,
     owner: &str,
 ) -> Result<(), StoreError> {
-    let db = pool.get().await.map_err(db_error)?;
-    db.execute(
-        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
-        &[&key, &op, &owner],
+    let limit = crate::db::LOCKED_QUERY_TIMEOUT;
+    let db = tokio::time::timeout(limit, pool.get())
+        .await
+        .map_err(db_error)?
+        .map_err(db_error)?;
+    let deleted = tokio::time::timeout(
+        limit,
+        db.execute(
+            "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
+            &[&key, &op, &owner],
+        ),
     )
-    .await
-    .map_err(db_error)?;
-    Ok(())
+    .await;
+    let Ok(deleted) = deleted else {
+        drop(deadpool_postgres::Object::take(db));
+        return Err(db_error("refund timed out"));
+    };
+    deleted.map(drop).map_err(db_error)
 }
 
 impl Drop for RequestHold {
@@ -131,11 +144,7 @@ impl Drop for RequestHold {
                 if backoff > 0 {
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
-                if matches!(
-                    tokio::time::timeout(Duration::from_secs(3), release(&pool, &key, &op, &owner))
-                        .await,
-                    Ok(Ok(()))
-                ) {
+                if release(&pool, &key, &op, &owner).await.is_ok() {
                     if let Some(mut conn) = cache.state_redis_connection() {
                         let _: Option<i64> = cache
                             .state_redis_op(async {
@@ -804,28 +813,21 @@ impl GatewayAuthStore {
     // A second process can finish accounting, never resend the upstream request.
     // retry_at is a scheduling lease only. A late worker still has to consume
     // the exact same (key, op) in the idempotent billing transaction.
+    //
+    // Every step has its own limit and closes a connection which exceeds it.
+    // Never cancel this from outside: that returns a busy one to the pool.
     pub(super) async fn recover_requests(&self) -> Result<usize, StoreError> {
-        let db = self.db.pool().get().await.map_err(db_error)?;
-        let rows = db
-            .query(
-                "WITH expired AS (
-            SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
-            ORDER BY prepare_until LIMIT 64 FOR UPDATE SKIP LOCKED
-        ), reclaimed AS (
-            DELETE FROM request_quota_holds USING expired e WHERE request_quota_holds.op_id=e.op_id
-        ), due AS (
-            SELECT op_id FROM request_quota_holds WHERE recover_after <= statement_timestamp()
-            ORDER BY recover_after LIMIT 32 FOR UPDATE SKIP LOCKED
-        ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
-          FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",
-                &[],
-            )
-            .await
-            .map_err(db_error)?;
-        drop(db);
+        let rows = self.claim_due_requests().await?;
+        let started = std::time::Instant::now();
         let mut applied = 0;
         let mut failed = false;
         for row in rows {
+            // The rest is due again once its lease has expired.
+            if started.elapsed() >= RECOVERY_BUDGET
+                || self.settlements.stopping.load(Ordering::Acquire)
+            {
+                break;
+            }
             let op: String = row.get(0);
             let key: String = row.get(1);
             let Ok(delta) = serde_json::from_str::<AccumulatedBillingDelta>(row.get(2)) else {
@@ -840,16 +842,19 @@ impl GatewayAuthStore {
             }
             let ops = [(op, delta)];
             let now = current_time_ms();
-            match self
-                .commit_billing_ops_to_db(&ops, &ms_to_iso(now), true)
-                .await
-            {
-                Ok(keys) => {
-                    applied += keys.len();
+            let mut checkout = None;
+            let result = self
+                .commit_part(&ops, &ms_to_iso(now), true, &mut checkout)
+                .await;
+            drop(checkout);
+            match result {
+                Ok(committed) => {
+                    applied += committed.keys.len();
                     self.apply_cache_and_retire_after_commit(&[key], &ops, now, true)
                         .await;
                 }
                 Err(err) => {
+                    let err = StoreError::from(err);
                     tracing::warn!(%err,"terminal settlement retained for retry");
                     failed = true;
                 }
@@ -859,5 +864,35 @@ impl GatewayAuthStore {
             return Err(db_error("incomplete request recovery"));
         }
         Ok(applied)
+    }
+
+    async fn claim_due_requests(&self) -> Result<Vec<tokio_postgres::Row>, StoreError> {
+        let mut db = self.db.pool().get().await.map_err(db_error)?;
+        let claim = async {
+            let tx = db.transaction().await?;
+            let limit = tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL);
+            let claim = tx.query(
+                "WITH expired AS (
+            SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
+            ORDER BY prepare_until LIMIT 64 FOR UPDATE SKIP LOCKED
+        ), reclaimed AS (
+            DELETE FROM request_quota_holds USING expired e WHERE request_quota_holds.op_id=e.op_id
+        ), due AS (
+            SELECT op_id FROM request_quota_holds WHERE recover_after <= statement_timestamp()
+            ORDER BY recover_after LIMIT 32 FOR UPDATE SKIP LOCKED
+        ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
+          FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",
+                &[],
+            );
+            let (_, rows) = tokio::try_join!(biased; limit, claim)?;
+            tx.commit().await?;
+            Ok::<_, tokio_postgres::Error>(rows)
+        };
+        let claimed = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, claim).await;
+        let Ok(claimed) = claimed else {
+            drop(deadpool_postgres::Object::take(db));
+            return Err(db_error("recovery claim timed out"));
+        };
+        claimed.map_err(db_error)
     }
 }

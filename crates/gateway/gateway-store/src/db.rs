@@ -31,6 +31,13 @@ use tokio_rustls::TlsConnector;
 const DEFAULT_PG_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_PG_RECYCLE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_KEEPALIVE_IDLE_SECS: u64 = 30;
+/// Linux closes a TCP connection whose data, or whose keepalive probe, stays
+/// unacknowledged for this long. The kernel of the server acknowledges, so a
+/// slow query does not count. Without it unanswered data is resent for about
+/// 15 minutes. It has to leave room for several probes after the idle time:
+/// once it has passed, a single lost probe closes a healthy idle connection.
+const PG_TCP_USER_TIMEOUT: Duration = Duration::from_secs(45);
+const PG_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_PG_APPLICATION_NAME: &str = "vm2api-gateway";
 /// Longest wait for a query behind a lock which other requests need, equal to
 /// the settlement's `statement_timeout`. A dead connection never answers, so PG
@@ -38,6 +45,9 @@ const DEFAULT_PG_APPLICATION_NAME: &str = "vm2api-gateway";
 /// busy pool is no failed query. Close the connection afterwards, since the
 /// pool would hand it to the next caller.
 pub(crate) const LOCKED_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// The same limit inside PG, which would otherwise keep a query nobody waits
+/// for. A little shorter: when PG answers in time, the connection stays usable.
+pub(crate) const LIMIT_STATEMENT_SQL: &str = "SET LOCAL statement_timeout='2500ms'";
 
 /// Production PostgreSQL 18 pool and TCP keepalive tuning options.
 #[derive(Clone, Debug)]
@@ -208,6 +218,12 @@ pub fn parse_pg_connection(
     pg_cfg.connect_timeout(opts.connect_timeout);
     pg_cfg.keepalives(opts.keepalives);
     pg_cfg.keepalives_idle(opts.keepalives_idle);
+    if pg_cfg.get_keepalives_interval().is_none() {
+        pg_cfg.keepalives_interval(PG_KEEPALIVE_INTERVAL);
+    }
+    if pg_cfg.get_tcp_user_timeout().is_none() {
+        pg_cfg.tcp_user_timeout(PG_TCP_USER_TIMEOUT);
+    }
     if !opts.application_name.is_empty() {
         pg_cfg.application_name(&opts.application_name);
     }

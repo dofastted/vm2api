@@ -21,7 +21,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 struct InFlightFlushGuard {
@@ -167,6 +167,8 @@ pub(super) struct Settlements {
     pub(super) backlog: AtomicUsize,
     refused: AtomicU64,
     refused_by_key: AtomicU64,
+    /// The flusher has stopped. A running recovery starts no further charge.
+    pub(super) stopping: AtomicBool,
 }
 
 #[derive(Default)]
@@ -337,6 +339,7 @@ impl GatewayAuthStore {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let store = Arc::clone(self);
+        store.settlements.stopping.store(false, Ordering::Release);
         let tick = interval.max(Duration::from_millis(50));
         let batch = batch_size.max(1);
         tokio::spawn(async move {
@@ -344,14 +347,20 @@ impl GatewayAuthStore {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut recovery = tokio::time::interval(Duration::from_secs(5));
             recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut recovering: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 tokio::select! {
                     _ = recovery.tick() => {
                         if *shutdown.borrow() { break; }
-                        match tokio::time::timeout(Duration::from_secs(2),store.recover_requests()).await {
-                            Ok(Ok(_)) => (),
-                            Ok(Err(err)) => tracing::warn!(%err,"request recovery failed"),
-                            Err(_) => tracing::warn!("request recovery timed out"),
+                        // A task of its own: a stuck connection must delay
+                        // neither the charges below nor the exit.
+                        if recovering.as_ref().is_none_or(|task| task.is_finished()) {
+                            let store = Arc::clone(&store);
+                            recovering = Some(tokio::spawn(async move {
+                                if let Err(err) = store.recover_requests().await {
+                                    tracing::warn!(%err,"request recovery failed");
+                                }
+                            }));
                         }
                     }
                     _ = ticker.tick() => {
@@ -369,6 +378,8 @@ impl GatewayAuthStore {
                     }
                 }
             }
+            // The recovery ends by itself after the charge it is busy with.
+            store.settlements.stopping.store(true, Ordering::Release);
         })
     }
 
@@ -1095,6 +1106,7 @@ impl GatewayAuthStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn commit_billing_ops_to_db(
         &self,
         ops: &[(String, AccumulatedBillingDelta)],
@@ -1668,7 +1680,7 @@ impl GatewayAuthStore {
         settled
     }
 
-    async fn commit_part(
+    pub(super) async fn commit_part(
         &self,
         part: &[(String, AccumulatedBillingDelta)],
         now_iso_str: &str,
