@@ -2503,6 +2503,141 @@ const ISOLATION_IDS: [&str; 3] = [
     "019a5f3c-1d2e-7abc-8def-0123456789ad",
 ];
 
+#[tokio::test]
+async fn codex_resume_after_disconnect_before_and_after_output() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    async fn run(after_output: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (runner, api_key, _) = codex_two_slot_runner(
+            url.clone(),
+            url,
+            Arc::new(scheduler_core::SystemClock),
+            true,
+        );
+        let (sent, mut hits) = tokio::sync::mpsc::channel(4);
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let end = finish.clone();
+        let server = tokio::spawn(async move {
+            // Three expected dispatches plus a trap for an accidental resend.
+            for turn in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (sent, end) = (sent.clone(), end.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0; 8192];
+                    assert!(socket.read(&mut buf).await.unwrap() > 0);
+                    let mut head = format!(
+                        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{turn}\",\"status\":\"in_progress\"}}}}\n\n"
+                    );
+                    if after_output || turn > 0 {
+                        head.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n");
+                    }
+                    let tail = format!(
+                        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{turn}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}}}\n\n"
+                    );
+                    let len = head.len() + tail.len();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{head}").as_bytes()).await.unwrap();
+                    sent.send(turn).await.unwrap();
+                    if turn == 0 {
+                        let _ = socket.read(&mut buf).await;
+                        return;
+                    }
+                    if turn == 1 {
+                        end.notified().await;
+                    }
+                    socket.write_all(tail.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let request = |id: &str, text: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("session-id", HeaderValue::from_static(ISOLATION_IDS[0]));
+            let mut body = json!({"model":"gpt-5.4", "stream":true, "input":[{"role":"user","content":text.repeat(20)}]});
+            if after_output {
+                body["store"] = json!(false);
+                if id == "resume" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        json!({"role":"assistant", "content":"hello"}),
+                        json!({"role":"user", "content":"continue"}),
+                    ]);
+                }
+            }
+            UnifiedRequestContext {
+                request_id: id.into(),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                headers,
+                raw_body: Bytes::from(body.to_string()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+        {
+            let mut first = Box::pin(runner.execute_unified(request("first", "original question")));
+            if after_output {
+                let UnifiedExecutionOutcome::Stream(mut stream) = first.await.unwrap() else {
+                    panic!()
+                };
+                while !String::from_utf8_lossy(&stream.body_rx.recv().await.unwrap())
+                    .contains("hello")
+                {}
+                assert_eq!(hits.recv().await, Some(0));
+            } else {
+                tokio::select! {
+                    out = &mut first => panic!("unexpected output {out:?}"),
+                    hit = hits.recv() => assert_eq!(hit, Some(0)),
+                }
+            }
+        }
+        while runner.engine().health().active_leases != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runner.engine().health().active_session_gates, 0);
+        let UnifiedExecutionOutcome::Stream(mut holder) = runner
+            .execute_unified(request("holder", "different question"))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(hits.recv().await, Some(1));
+        assert_eq!(runner.engine().health().active_session_gates, 1);
+        let started = Instant::now();
+        let UnifiedExecutionOutcome::Stream(mut next) = timeout(
+            Duration::from_secs(1),
+            runner.execute_unified(request("resume", "original question")),
+        )
+        .await
+        .expect("resume blocked by the other turn")
+        .unwrap() else {
+            panic!()
+        };
+        eprintln!(
+            "after_output={after_output} loopback resume {:?}",
+            started.elapsed()
+        );
+        assert_eq!(hits.recv().await, Some(2));
+        assert_ne!(holder.selected_node, next.selected_node);
+        while next.body_rx.recv().await.is_some() {}
+        assert_eq!(runner.engine().health().active_leases, 1);
+        finish.notify_one();
+        while holder.body_rx.recv().await.is_some() {}
+        assert_eq!(runner.engine().health().active_leases, 0);
+        assert_eq!(runner.engine().health().active_session_gates, 0);
+        assert!(hits.try_recv().is_err());
+        server.abort();
+    }
+    for after_output in [false, true] {
+        timeout(Duration::from_secs(5), run(after_output))
+            .await
+            .unwrap();
+    }
+}
+
 /// Sends two turns of one fixed client session under `key` through a fresh runner and returns
 /// what the serving account received. `switch` makes the first account answer 429.
 async fn codex_isolation_turns(

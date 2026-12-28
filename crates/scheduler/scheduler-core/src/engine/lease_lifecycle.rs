@@ -832,7 +832,45 @@ impl SchedulerEngine {
         let Some(lease) = lease else {
             return false;
         };
+        self.finish_release(lease, outcome, failure, ttft_ms, expired_at)
+    }
 
+    /// Only a downstream cancellation during a live Codex turn can create a resume.
+    /// A timeout, rejected draft or duplicate release must never arm the next request.
+    pub fn cancel_codex_turn(&self, lease_id: &str, history: [u8; 32]) -> bool {
+        let Some(lease) = self.take_lease(lease_id, None) else {
+            return false;
+        };
+        if let Some((key, _)) = &lease.gate_hold
+            && lease.node_type == NodeType::CodexVm
+            && !lease.strict_session_overflow
+            && !key.api_key_id.is_empty()
+        {
+            const LIMIT: usize = 4096;
+            let now = self.now_ms();
+            let mut turns = self.cancelled_turns.lock();
+            if turns.len() < LIMIT || turns.contains_key(key) {
+                turns.insert(
+                    key.clone(),
+                    super::CancelledTurn {
+                        history,
+                        expires_at_ms: now.saturating_add(10_000),
+                    },
+                );
+            }
+        }
+        self.finish_release(lease, ReleaseOutcome::Aborted, None, None, None)
+    }
+
+    fn finish_release(
+        &self,
+        lease: ActiveLease,
+        outcome: ReleaseOutcome,
+        failure: Option<&FailureReport>,
+        ttft_ms: Option<u64>,
+        expired_at: Option<u64>,
+    ) -> bool {
+        let lease_id = &lease.lease_id;
         let now = self.now_ms();
         let failed_probe_ts =
             if lease.is_probe_one && !lease.committed && outcome != ReleaseOutcome::Ok {

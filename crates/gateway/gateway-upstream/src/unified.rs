@@ -1036,6 +1036,7 @@ impl FailoverRunner {
                 )));
             }
             // Acquire on attempt 1, or switch on subsequent failover attempts.
+            let mut codex_turn = None;
             let (acquired, attempt_allowed_node_keys) = if let Some((prev_guard, prev_acq)) =
                 active_lease.take()
             {
@@ -1175,10 +1176,18 @@ impl FailoverRunner {
                     && acq_req.parent_session_id.is_none()
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
+                codex_turn = acq_req_ctx.codex_turn(
+                    &acq_req,
+                    is_auxiliary_or_side_call || is_auto_mode_classifier,
+                );
                 tracing::debug!(target: "gateway_dispatch::scheduler_start", request_id = %ctx.request_id);
                 match self
                     .engine()
-                    .acquire_with_deadline(acq_req, Some(tokio::time::Instant::from_std(deadline)))
+                    .acquire_with_codex_turn(
+                        acq_req,
+                        tokio::time::Instant::from_std(deadline),
+                        codex_turn,
+                    )
                     .await
                 {
                     Ok(acq) => {
@@ -2296,6 +2305,16 @@ impl FailoverRunner {
                 tracing::debug!(target: "gateway_dispatch::handoff", request_id = %ctx.request_id,
                     ingress_us = ingress_started_at.map(|start| start.elapsed().as_micros() as u64),
                     node = %node.node_key, lease = %acquired.lease_id);
+                let turn_history = match (target_channel, codex_turn) {
+                    (
+                        TargetChannel::CodexOAuth,
+                        Some(scheduler_core::engine::CodexTurn::Text { current, .. }),
+                    ) => Some(current),
+                    _ => None,
+                };
+                if let Some((guard, _)) = &mut active_lease {
+                    guard.codex_turn = turn_history;
+                }
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     self.dispatch_built_attempt_with_sub_key(
@@ -2335,6 +2354,9 @@ impl FailoverRunner {
                     .into()),
                 };
 
+                if let Some((guard, _)) = &mut active_lease {
+                    guard.codex_turn = None;
+                }
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
                     match dispatched {
                         Ok(tuple) => tuple,
@@ -5832,6 +5854,9 @@ impl FailoverRunner {
                     }
 
                     // --- Streaming Client (`stream = true`) with `holdWriter` pre-commit guard ---
+                    if let Some((guard, _)) = &mut active_lease {
+                        guard.codex_turn = turn_history;
+                    }
                     let hold_res = hold_until_first_stream_commit_with_cancel(
                         &mut diagnostics,
                         &mut up_stream,
@@ -5856,6 +5881,9 @@ impl FailoverRunner {
                     ) = match hold_res {
                         Ok(v) => v,
                         Err(err) => {
+                            if let Some((guard, _)) = &mut active_lease {
+                                guard.codex_turn = None;
+                            }
                             cancel_state.reset_attempt_observed_billing();
                             let codex_zero_output = (target_channel == TargetChannel::CodexOAuth)
                                 .then(|| {

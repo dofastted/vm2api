@@ -26,6 +26,7 @@ use super::{
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
     trim_compact_flat_draft, validate_gemini_tool_history_strictly_paired,
 };
+use scheduler_core::engine::CodexTurn;
 
 pub(super) fn is_model_only_from_overlay(
     snap: &scheduler_core::snapshot::IndexedSnapshot,
@@ -39,7 +40,13 @@ pub(super) fn is_model_only_from_overlay(
 
 // Only inline text history can move without resolving response, tool or file ownership.
 fn self_contained_responses_history(body: &Value) -> bool {
-    if body.get("store") != Some(&Value::Bool(false))
+    body.get("store") == Some(&Value::Bool(false))
+        && body["input"].is_array()
+        && inline_text_history(body)
+}
+
+fn inline_text_history(body: &Value) -> bool {
+    if body.get("store").is_some_and(|v| v != false)
         || body.get("generate").is_some_and(|v| v != true)
         || body.get("background").is_some_and(|v| v != false)
         || body.get("tools").is_some_and(|tools| {
@@ -65,7 +72,9 @@ fn self_contained_responses_history(body: &Value) -> bool {
         return false;
     }
     let Some(items) = body.get("input").and_then(Value::as_array) else {
-        return false;
+        return body["input"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty());
     };
     let mut saw_user = false;
     for item in items {
@@ -102,6 +111,58 @@ fn self_contained_responses_history(body: &Value) -> bool {
     items.last().is_some_and(|item| item["role"] == "user")
 }
 
+impl AcquireRequestBuildCtx<'_> {
+    pub(super) fn codex_turn(&self, req: &AcquireRequest, auxiliary: bool) -> Option<CodexTurn> {
+        use sha2::{Digest, Sha256};
+        let body = self.inbound_body_json;
+        if req.skip_session_gate
+            || self.model_family != ModelFamily::Openai
+            || self.inbound_proto != WireProtocol::OpenAiResponses
+        {
+            return None;
+        }
+        if self.has_previous_response_id
+            || self.is_tool_continuation
+            || self.has_trailing_tool_results
+            || self.codex_slot_pin.is_some()
+            || self.ctx.headers.contains_key("x-codex-turn-state")
+            || (!req.self_contained_responses && !inline_text_history(body))
+        {
+            return Some(CodexTurn::Serial);
+        }
+        if auxiliary
+            || req.attempt_no != 1
+            || !self.facts.stream
+            || self.effective_parent_session_id.is_some()
+        {
+            return None;
+        }
+        // Only the digest survives cancellation. A retry can repeat the input or
+        // append partial assistant output and a new user message to that history.
+        let mut history = Sha256::new();
+        serde_json::to_writer(
+            &mut history,
+            &(self.machine_id, self.sched_model, &body["instructions"]),
+        )
+        .ok()?;
+        let mut previous = None;
+        if let Some(items) = body["input"].as_array() {
+            for (i, item) in items.iter().enumerate() {
+                serde_json::to_writer(&mut history, item).ok()?;
+                if item["role"] == "user" && i + 1 < items.len() {
+                    previous = Some(history.clone().finalize().into());
+                }
+            }
+        } else {
+            serde_json::to_writer(&mut history, &body["input"]).ok()?;
+        }
+        Some(CodexTurn::Text {
+            current: history.finalize().into(),
+            previous,
+        })
+    }
+}
+
 #[test]
 fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
     use serde_json::json;
@@ -111,6 +172,10 @@ fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
     };
     let mut body = json!({"store":false, "tools":[{"type":"function","name":"lookup"}], "input":[message("developer"), message("developer"), message("user")]});
     assert!(self_contained_responses_history(&body));
+    for text in [json!({"input":"retry"}), json!({"input":[message("user")]})] {
+        assert!(inline_text_history(&text));
+        assert!(!self_contained_responses_history(&text));
+    }
     body["input"].as_array_mut().unwrap().extend([
         json!({"role":"assistant", "content":[{"type":"output_text","text":"answer"}]}),
         message("user"),
@@ -132,6 +197,7 @@ fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         assert!(!self_contained_responses_history(&invalid));
+        assert!(!inline_text_history(&invalid));
     }
     for item in [
         json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
@@ -142,6 +208,7 @@ fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
         let mut invalid = body.clone();
         invalid["input"].as_array_mut().unwrap().insert(3, item);
         assert!(!self_contained_responses_history(&invalid));
+        assert!(!inline_text_history(&invalid));
     }
 }
 

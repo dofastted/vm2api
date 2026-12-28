@@ -1,5 +1,5 @@
 use super::{
-    SELECTION_PROBE_LIMIT, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan,
+    CodexTurn, SELECTION_PROBE_LIMIT, SchedulerEngine, SelectionProbeBudget, WaitablePoolPlan,
     combine_req_deadline, compute_dynamic_retry_after, remaining_deadline_ms,
 };
 use crate::admission::{self, AdmittedCandidate};
@@ -153,12 +153,22 @@ impl SchedulerEngine {
         req: AcquireRequest,
         explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
-        self.acquire_inner(req, false, explicit_deadline).await
+        self.acquire_inner(req, false, explicit_deadline, None)
+            .await
+    }
+
+    pub async fn acquire_with_codex_turn(
+        &self,
+        req: AcquireRequest,
+        deadline: tokio::time::Instant,
+        turn: Option<CodexTurn>,
+    ) -> Result<AcquireResponse, ScheduleError> {
+        self.acquire_inner(req, false, Some(deadline), turn).await
     }
 
     /// `/internal/v1/schedule/explain` (strictly read-only dry-run; never blocks SessionGate).
     pub async fn explain(&self, req: AcquireRequest) -> Result<ExplainResponse, ScheduleError> {
-        match self.acquire_inner(req, true, None).await {
+        match self.acquire_inner(req, true, None, None).await {
             Ok(resp) => Ok(ExplainResponse {
                 ok: true,
                 selected_node: Some(resp.selected_node),
@@ -349,11 +359,31 @@ impl SchedulerEngine {
         retained.then_some((root, path))
     }
 
+    // Consume even on an uncontended retry. Another turn with the same session
+    // but different history cannot take this one-shot hint.
+    fn take_cancelled_turn(&self, key: &ScopedSessionKey, turn: Option<CodexTurn>) -> bool {
+        let Some(CodexTurn::Text { current, previous }) = turn else {
+            return false;
+        };
+        let now = self.now_ms();
+        let mut turns = self.cancelled_turns.lock();
+        let Some(cancelled) = turns.get(key) else {
+            return false;
+        };
+        if cancelled.history != current && Some(cancelled.history) != previous {
+            return false;
+        }
+        let live = cancelled.expires_at_ms > now;
+        turns.remove(key);
+        live
+    }
+
     async fn acquire_inner(
         &self,
-        req: AcquireRequest,
+        mut req: AcquireRequest,
         dry_run: bool,
         explicit_deadline: Option<tokio::time::Instant>,
+        turn: Option<CodexTurn>,
     ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
         let req_deadline = combine_req_deadline(explicit_deadline, req.max_wait_ms);
@@ -432,6 +462,20 @@ impl SchedulerEngine {
             && has_session_id
         {
             const SESSION_GATE_OVERFLOW_WAIT_CAP_MS: u64 = 15_000;
+            let responses =
+                req.model_family == ModelFamily::Openai && req.protocol == "openai_responses";
+            let serial = responses
+                && (matches!(turn, Some(CodexTurn::Serial))
+                    || req.is_tool_continuation
+                    || req.has_trailing_tool_results
+                    || req.codex_response_node.is_some());
+            let resuming = responses
+                && !serial
+                && req.attempt_no == 1
+                && !req.input_audio
+                && req.parent_session_id.is_none()
+                && self.take_cancelled_turn(&gate_key, turn);
+            req.self_contained_responses |= resuming;
             let gate_rem = remaining_deadline_ms(req_deadline);
             let g = if gate_rem == Some(0) {
                 match self.session_gates.try_acquire(&gate_key) {
@@ -454,7 +498,7 @@ impl SchedulerEngine {
                     None => gate_timeout_ms,
                 };
                 let allow_gate_overflow =
-                    start_pool.session_overflow_policy != SessionOverflowPolicy::Strict;
+                    !serial && start_pool.session_overflow_policy != SessionOverflowPolicy::Strict;
                 let normal_wait_ms = if allow_gate_overflow {
                     timeout_ms.min(SESSION_GATE_OVERFLOW_WAIT_CAP_MS)
                 } else {
@@ -462,6 +506,9 @@ impl SchedulerEngine {
                 };
                 let first_wait_ms = self
                     .early_spill_wait_ms(&snap, start_pool, &gate_key, &req)
+                    .filter(|_| allow_gate_overflow)
+                    // Keep the normal FIFO enqueue and the mandatory switch buffer.
+                    .map(|wait| if resuming { 1 } else { wait })
                     .filter(|wait| {
                         wait.saturating_add(start_pool.slot_switch_enqueue_buffer_ms.max(1))
                             < normal_wait_ms
@@ -1021,7 +1068,7 @@ impl SchedulerEngine {
         );
         if codex {
             // Same-session FIFO, not Scenario C (other sessions occupying a sticky node).
-            // WaitThenSpill always grants the full grace period, even on a reused stand-in.
+            // Only a matched cancellation can shorten this grace period.
             return admitted
                 .iter()
                 .any(|candidate| {
@@ -1825,10 +1872,15 @@ impl SchedulerEngine {
                 );
             // Recheck after the FIFO grace period and switch buffer. Losing a free seat
             // must resume FIFO, not select a degraded account or a fallback pool early.
-            if session_gate_overflow_node.is_some() && req.self_contained_responses {
-                admitted.retain(|candidate| {
-                    cur_pool.id == start_pool.id && Self::healthy_codex_stand_in(candidate)
-                });
+            if let Some(holder) = &session_gate_overflow_node
+                && req.self_contained_responses
+            {
+                let still_busy = cur_pool.id == start_pool.id
+                    && start_pool.session_overflow_policy != SessionOverflowPolicy::Strict
+                    && self
+                        .find_session_gate_holder(&s_key)
+                        .is_some_and(|(_, _, node, committed, _, _)| committed && node == *holder);
+                admitted.retain(|candidate| still_busy && Self::healthy_codex_stand_in(candidate));
             }
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
