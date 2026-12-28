@@ -2052,6 +2052,84 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
+    #[tokio::test]
+    async fn singleflight_dropped_caller_still_completes_and_clears_inflight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut opts = gateway_store::PgPoolOptions::default();
+        opts.connect_timeout = std::time::Duration::from_millis(200);
+        opts.create_timeout = std::time::Duration::from_millis(200);
+        opts.wait_timeout = std::time::Duration::from_millis(200);
+        let pool =
+            gateway_store::build_pg_pool_with_options("postgres://127.0.0.1:1/unused", &opts)
+                .expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::new(store));
+        let stats = BillingStats::new(usage);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let finished_scan = Arc::new(AtomicBool::new(false));
+        let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(parking_lot::Mutex::new(Some(release_rx)));
+        {
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            let finished_scan = finished_scan.clone();
+            stats.set_slot_accounts(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                finished_scan.store(true, Ordering::SeqCst);
+                vec![("vm-1".to_owned(), "acct-a".to_owned())]
+            }));
+        }
+
+        // Start a singleflight compute and drop its sole caller mid-flight (simulating an HTTP
+        // disconnect or outer timeout while PG transactions are in flight).
+        let caller = {
+            let stats = stats.clone();
+            tokio::spawn(async move {
+                let _ = stats
+                    .singleflight(
+                        "dropped-key",
+                        Arc::new(Vec::new()),
+                        1_000,
+                        false,
+                        SlotFold::Slots,
+                    )
+                    .await;
+            })
+        };
+        entered_rx.await.expect("singleflight entered compute_with");
+        assert!(stats.inflight.lock().contains_key("dropped-key"));
+        caller.abort();
+        let _ = caller.await;
+
+        // Release the blocked step: the flight must still run to completion on its own task and
+        // remove itself from `inflight` instead of staying frozen forever holding PG connections.
+        release_tx.send(()).expect("release slot_accounts");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while stats.inflight.lock().contains_key("dropped-key") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropped singleflight caller left orphaned entry frozen in BillingStats::inflight"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(finished_scan.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn health_query_minute_bucket_is_anchored_to_utc() {
         // `SUBSTR(created_at, 1, 16)` drops the `Z`; casting it bare would read it in the PG
@@ -2691,6 +2769,21 @@ enum SlotFold {
     None,
 }
 
+struct InflightGuard {
+    stats: Arc<BillingStats>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut g = self.stats.inflight.lock();
+        if g.get(&self.key).is_some_and(|(s, _)| *s == self.seq) {
+            g.remove(&self.key);
+        }
+    }
+}
+
 impl BillingStats {
     pub fn new(usage: Arc<UsageDeps>) -> Arc<Self> {
         Arc::new(Self {
@@ -2848,16 +2941,26 @@ impl BillingStats {
                     + 1;
                 let me = self.clone();
                 let k = key.to_owned();
-                let f: Flight = async move {
-                    let r = me
-                        .compute_with(&windows, now, bypass, fold)
+                // Run the compute on its own task so dropping the sole caller (HTTP disconnect or
+                // outer timeout) never leaves a lazy `Shared` future parked in `self.inflight`
+                // holding open PostgreSQL transactions and pool connections forever.
+                // Registered in `self.inflight` below before releasing `g`, so `InflightGuard`
+                // always observes and removes its own entry on normal exit, error, or panic.
+                let task = crate::swr::spawn_load(async move {
+                    let _guard = InflightGuard {
+                        stats: me.clone(),
+                        key: k,
+                        seq,
+                    };
+                    me.compute_with(&windows, now, bypass, fold)
                         .await
-                        .map(Arc::new);
-                    let mut g = me.inflight.lock();
-                    if g.get(&k).is_some_and(|(s, _)| *s == seq) {
-                        g.remove(&k);
+                        .map(Arc::new)
+                });
+                let f: Flight = async move {
+                    match task.await {
+                        Ok(r) => r,
+                        Err(e) => Err(format!("billing stats task failed: {e}")),
                     }
-                    r
                 }
                 .boxed()
                 .shared();
