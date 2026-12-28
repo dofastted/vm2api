@@ -90,18 +90,22 @@ fn image_topology(engine: &SchedulerEngine, mixed: bool) {
             n["plan_tier"] = json!("plus");
         }
     }
-    let version = engine.config_snapshot().config_version() + 1;
-    assert!(
-        engine
-            .sync_config(scheduler_proto::ConfigSyncRequest {
-                config_version: version,
-                config_snapshot: serde_json::from_value(
-                    json!({"config_version":version,"pools":pools,"nodes":nodes})
-                )
-                .unwrap(),
-            })
-            .applied
-    );
+    // AFO holds a hot-added Codex slot to one request at a time for 15 minutes. These tests need
+    // warm slots, so empty the engine first and load the topology as its initial one.
+    for (pools, nodes) in [(json!([]), json!([])), (pools, json!(nodes))] {
+        let version = engine.config_snapshot().config_version() + 1;
+        assert!(
+            engine
+                .sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version: version,
+                    config_snapshot: serde_json::from_value(
+                        json!({"config_version":version,"pools":pools,"nodes":nodes})
+                    )
+                    .unwrap(),
+                })
+                .applied
+        );
+    }
 }
 
 /// Production shape, built by the real `vm2-schedcfg` builder: no `scheduler_pools` rows, a
@@ -421,7 +425,8 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
             200,
             true,
             json!({"input_tokens":200000,"output_tokens":10000}),
-            4.5,
+            // AFO bills Gemini OAuth carbon at 1x.
+            1.5,
         ),
         (
             "gemini-3.1-flash-image",

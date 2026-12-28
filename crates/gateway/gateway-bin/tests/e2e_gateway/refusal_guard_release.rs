@@ -123,6 +123,18 @@ impl Harness {
         let db = StoreDatabase::Postgres(pg.pool.clone());
         let risk =
             RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        // AFO leaves the refusal learner off unless the policy turns it on.
+        pg.pool
+            .get()
+            .await
+            .expect("pg client")
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('risk_audit_policy', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&json!({ "auto_backfill_enabled": true }).to_string()],
+            )
+            .await
+            .expect("set risk audit policy");
         set_jev(&pg, &risk, &jev).await;
         let store = Vm2RiskStore::new(db, cache);
         let root = TempDir::new("vm2-guard-release");

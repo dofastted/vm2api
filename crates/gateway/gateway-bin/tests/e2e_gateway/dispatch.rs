@@ -454,18 +454,27 @@ async fn unlimited_ingress_keeps_caller_id_out_of_leases_and_logs() {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&body).contains("message_stop"));
     }
-    wired
-        .store
-        .logs
-        .drain(Duration::from_secs(5))
-        .await
-        .unwrap();
-    let count: i64 = pg.pool.get().await.unwrap().query_one(
-        "SELECT count(DISTINCT request_id) FROM usage_logs JOIN request_attempts USING(request_id)
-         WHERE request_id=ANY($1)", &[&ids]
-    ).await.unwrap().get(0);
-    assert_eq!(count, 2);
-    assert_eq!(engine.health().active_leases, 0);
+    // EOF goes out before the lease release and the log write, so wait for both.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            wired
+                .store
+                .logs
+                .flush_pending(Duration::from_secs(5))
+                .await
+                .unwrap();
+            let count: i64 = pg.pool.get().await.unwrap().query_one(
+                "SELECT count(DISTINCT request_id) FROM usage_logs JOIN request_attempts USING(request_id)
+                 WHERE request_id=ANY($1)", &[&ids]
+            ).await.unwrap().get(0);
+            if count == 2 && engine.health().active_leases == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both streams must release their lease and write a usage log");
     wired.stop_background_jobs();
     task.abort();
     drop(wired);

@@ -1143,7 +1143,7 @@ mod tests {
     async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
         with_price_store(async |panel| {
             let carbon = panel.resolve("gemini-4-carbon-high").unwrap();
-            assert_eq!(carbon["oauth_multiplier"], 3.0);
+            assert_eq!(carbon["oauth_multiplier"], 1.0);
             assert_eq!(panel.resolve("gpt-5.4").unwrap()["oauth_multiplier"], 1.0);
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
             for key in ["fake-model", "openai/FAKE", "*/*"] {
