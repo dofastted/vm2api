@@ -1642,7 +1642,9 @@ async fn handle_audio_transcriptions_inner(
         &form.model,
         &routing.raw,
     ) {
-        return super::codex_transcribe::handle_codex_transcription(
+        // Boxed: this ~20 KiB future would otherwise sit inline in the request
+        // handler's stack frame, which every gateway request pays for.
+        return Box::pin(super::codex_transcribe::handle_codex_transcription(
             state,
             dp,
             req_id,
@@ -1652,7 +1654,7 @@ async fn handle_audio_transcriptions_inner(
             mime,
             duration,
             &routing.raw,
-        )
+        ))
         .await;
     }
 
