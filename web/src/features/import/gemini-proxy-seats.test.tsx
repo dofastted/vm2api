@@ -185,7 +185,7 @@ function client(
   proxies: GeminiProxy[],
   environments: { id: string; name: string; proxy_id: string }[],
   /** null = an older server that does not report the cap */
-  bindLimitGemini: number | null = 1
+  bindLimit: number | null = 1
 ) {
   const c = new QueryClient()
   c.setQueryData(['panel', 'me'], { role: 'admin' })
@@ -201,8 +201,8 @@ function client(
   })
   c.setQueryData(['panel', 'proxies'], {
     proxies,
-    ...(bindLimitGemini != null
-      ? { config: { bind_limit_gemini: bindLimitGemini } }
+    ...(bindLimit != null
+      ? { config: { bind_limit: bindLimit, bind_limit_gemini: 1 } }
       : {}),
   })
   return c
@@ -231,6 +231,11 @@ test('the create form only offers rows with a free Gemini seat', () => {
   expect(allTaken).toContain(
     '每条代理的 Gemini 环境名额都已占用（每条 1 个）。'
   )
+
+  const shared = renderCreateForm(
+    client([row('px-shared')], [env('gemini-a', 'px-shared')], 5)
+  )
+  expect(shared).toContain('value="px-shared"')
 
   // An older server without the cap keeps every row and shows no seat note.
   const oldServer = renderCreateForm(

@@ -1225,8 +1225,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let (rows, cfg) = PgProxyPersistence::load(store)
         .await
         .map_err(|e| format!("kin-gateway: proxy pool load failed: {e}"))?;
-    let mut pool = ProxyPool::load(&rows, cfg.as_ref(), clock.now_ms());
-    pool.pool.vm_platform_of = slot_platform_of(vm_store.clone());
+    let pool = ProxyPool::load(&rows, cfg.as_ref(), clock.now_ms());
     let persistence = Arc::new(PgProxyPersistence::new(
         store.clone(),
         pool.rows(),
@@ -1427,14 +1426,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
         }
     }
     out
-}
-
-/// The platform of a slot record: every bind path applies the per-proxy limit of that platform.
-fn slot_platform_of(vm_store: Arc<VmStore>) -> vm2_slot::exit::VmPlatformOf {
-    Box::new(move |id| {
-        let vm = vm_store.read(id).ok().flatten()?;
-        Some(vm2_slot::exit_control::slot_bind_platform(&vm))
-    })
 }
 
 #[cfg(test)]

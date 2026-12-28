@@ -31,35 +31,13 @@ use crate::socks::proxy_blocked_reason;
 pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
-pub const CODEX_BIND_LIMIT_DEFAULT: f64 = 1.0;
-pub const GEMINI_BIND_LIMIT_DEFAULT: f64 = 1.0;
 
-/// Slot platform used when enforcing per-platform proxy binding limits
-/// (`bind_limit_codex`, `bind_limit_gemini`, falling back to global `bind_limit`).
+/// Slot platform reported in bind error details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindPlatform {
     Claude,
     Codex,
     Gemini,
-}
-
-/// Clamp a per-platform bind limit (`bind_limit_codex` allows `0..=32`, `bind_limit_gemini` `1..=32`).
-/// Null or empty string falls back to `fallback`.
-pub fn clamp_platform_bind_limit(value: &JsValue, min: f64, fallback: f64) -> f64 {
-    if matches!(value, JsValue::Null) || matches!(value, JsValue::String(s) if s.trim().is_empty())
-    {
-        return fallback;
-    }
-    let n = match value {
-        JsValue::Number(n) => *n,
-        JsValue::String(s) => jsjson::js_string_to_number(s),
-        JsValue::Bool(b) => f64::from(u8::from(*b)),
-        _ => f64::NAN,
-    };
-    if !n.is_finite() || n.fract() != 0.0 || n < min || n > BIND_LIMIT_MAX {
-        return fallback;
-    }
-    n
 }
 
 /// Parse `proxies.retired_for` from a `JsValue` (JSON string, array, or single object).
@@ -94,7 +72,6 @@ pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
         JsValue::Number(n) => *n,
         JsValue::String(s) => jsjson::js_string_to_number(s),
         JsValue::Bool(b) => f64::from(u8::from(*b)),
-        JsValue::Null => 0.0,
         _ => f64::NAN,
     };
     if !n.is_finite() || n.fract() != 0.0 {
@@ -207,8 +184,6 @@ pub enum BindError {
 #[derive(Clone, Debug, Default)]
 pub struct PoolConfig {
     pub bind_limit: JsValue,
-    pub bind_limit_codex: JsValue,
-    pub bind_limit_gemini: JsValue,
     pub ipv6_enabled: bool,
     /// Rows kept for degraded accounts (`degraded_pool_ids`): never auto-allocated.
     pub degraded_pool_ids: Vec<String>,
@@ -218,10 +193,6 @@ pub struct PoolConfig {
 /// objects so every column the store package persists survives untouched.
 /// `vmNodeOf(vmId)`: the cluster node a slot runs on.
 pub type VmNodeOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
-/// Optional platform classifier (`vmId` -> `BindPlatform`) so `ProxyPool::bind()`
-/// enforces `bind_limit_codex` / `bind_limit_gemini` when platform metadata is available.
-pub type VmPlatformOf = Box<dyn Fn(&str) -> Option<BindPlatform> + Send + Sync>;
 
 pub trait ProxyEligibility: Send + Sync {
     fn reserved(&self, _proxy: &JsObject, _owner: Option<&str>) -> bool {
@@ -235,8 +206,6 @@ pub struct ProxyPool {
     pub config: PoolConfig,
     /// `vmNodeOf(vmId)` — the cluster node a slot runs on.
     pub vm_node_of: VmNodeOf,
-    /// Optional platform resolver for `vmId`; when unset (`None`), falls back to global `bind_limit`.
-    pub vm_platform_of: VmPlatformOf,
     /// Clock for rows created on the fly (`created_at`).
     pub now_ms: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -265,7 +234,6 @@ impl ProxyPool {
             rows,
             config,
             vm_node_of: Box::new(|_| None),
-            vm_platform_of: Box::new(|_| None),
             now_ms: Box::new(|| {
                 use crate::util::Clock as _;
                 crate::util::SystemClock.now_ms()
@@ -277,71 +245,12 @@ impl ProxyPool {
         clamp_bind_limit(&self.config.bind_limit, MAX_VMS_PER_PROXY)
     }
 
-    pub fn bind_limit_codex(&self) -> f64 {
-        clamp_platform_bind_limit(&self.config.bind_limit_codex, 0.0, CODEX_BIND_LIMIT_DEFAULT)
-    }
-
-    pub fn bind_limit_gemini(&self) -> f64 {
-        clamp_platform_bind_limit(
-            &self.config.bind_limit_gemini,
-            BIND_LIMIT_MIN,
-            GEMINI_BIND_LIMIT_DEFAULT,
-        )
-    }
-
-    pub fn bind_limit_for(&self, platform: Option<BindPlatform>) -> f64 {
-        match platform {
-            Some(BindPlatform::Codex) => self.bind_limit_codex(),
-            Some(BindPlatform::Gemini) => self.bind_limit_gemini(),
-            Some(BindPlatform::Claude) | None => self.bind_limit(),
+    fn check_bind_capacity(&self, own: &[String]) -> Result<(), BindError> {
+        let max = self.bind_limit() as u32;
+        if own.len() >= max as usize {
+            return Err(BindError::BindLimit { max });
         }
-    }
-
-    /// Slots of `own` that count against the limit of `platform`. A slot of unknown platform counts:
-    /// it may be the one that holds the exclusive seat.
-    fn same_platform_count<F>(own: &[String], platform: BindPlatform, classify: &F) -> usize
-    where
-        F: Fn(&str) -> Option<BindPlatform>,
-    {
-        own.iter()
-            .filter(|id| classify(id).is_none_or(|other| other == platform))
-            .count()
-    }
-
-    fn check_bind_capacity<F>(
-        &self,
-        own: &[String],
-        platform: Option<BindPlatform>,
-        classify: &F,
-    ) -> Result<(), BindError>
-    where
-        F: Fn(&str) -> Option<BindPlatform>,
-    {
-        let global_limit = self.bind_limit();
-        match platform {
-            Some(p @ (BindPlatform::Codex | BindPlatform::Gemini)) => {
-                let plat_limit = self.bind_limit_for(Some(p));
-                if Self::same_platform_count(own, p, classify) as f64 >= plat_limit {
-                    return Err(BindError::BindLimit {
-                        max: plat_limit as u32,
-                    });
-                }
-                if own.len() as f64 >= global_limit {
-                    return Err(BindError::BindLimit {
-                        max: global_limit as u32,
-                    });
-                }
-                Ok(())
-            }
-            Some(BindPlatform::Claude) | None => {
-                if own.len() as f64 >= global_limit {
-                    return Err(BindError::BindLimit {
-                        max: global_limit as u32,
-                    });
-                }
-                Ok(())
-            }
-        }
+        Ok(())
     }
 
     fn blocked(&self, row: &JsObject) -> Option<&'static str> {
@@ -426,30 +335,12 @@ impl ProxyPool {
     }
 
     /// `bind(proxyId, vmId, { force })` — explicit (re)bind; moves the slot off any other row.
-    /// Uses `self.vm_platform_of` when configured to enforce per-platform bind limits
-    /// (`bind_limit_codex` / `bind_limit_gemini`), falling back to global `bind_limit` otherwise.
     pub fn bind(
         &mut self,
         proxy_id: &str,
         vm_id: &str,
         force: bool,
     ) -> Result<JsObject, BindError> {
-        let vm = jsjson::js_trim(vm_id);
-        let platform = (!vm.is_empty())
-            .then(|| (self.vm_platform_of)(vm))
-            .flatten();
-        self.bind_with_platform(proxy_id, vm_id, force, platform)
-    }
-
-    /// Explicit bind with an explicit target `platform`, falling back to `self.vm_platform_of`
-    /// to classify already-bound slots on the target proxy.
-    pub fn bind_with_platform(
-        &mut self,
-        proxy_id: &str,
-        vm_id: &str,
-        force: bool,
-        platform: Option<BindPlatform>,
-    ) -> Result<JsObject, BindError> {
         let vm = jsjson::js_trim(vm_id).to_string();
         let mut proxy_id = proxy_id.to_string();
         if is_local_egress_id(&proxy_id) && !vm.is_empty() {
@@ -469,51 +360,7 @@ impl ProxyPool {
         }
         let own = bound_vm_ids_of(p);
         if !force && !own.contains(&vm) {
-            let effective_platform = platform.or_else(|| (self.vm_platform_of)(&vm));
-            let classify = |id: &str| (self.vm_platform_of)(id);
-            self.check_bind_capacity(&own, effective_platform, &classify)?;
-        }
-        self.commit_bind(idx, &vm, own);
-        Ok(self.rows[idx].clone())
-    }
-
-    /// Explicit bind where the caller supplies a custom platform classifier for both the
-    /// incoming slot and any already-bound slots on the proxy row.
-    pub fn bind_with_classifier<F>(
-        &mut self,
-        proxy_id: &str,
-        vm_id: &str,
-        force: bool,
-        platform: Option<BindPlatform>,
-        classify: F,
-    ) -> Result<JsObject, BindError>
-    where
-        F: Fn(&str) -> Option<BindPlatform>,
-    {
-        let vm = jsjson::js_trim(vm_id).to_string();
-        let mut proxy_id = proxy_id.to_string();
-        if is_local_egress_id(&proxy_id) && !vm.is_empty() {
-            let node = self.node_of(&vm);
-            proxy_id = self.resolve_local_target(&proxy_id, node.as_deref())?;
-        }
-        let idx = self.row_index(&proxy_id).ok_or(BindError::NotFound)?;
-        let p = &self.rows[idx];
-        if !force && (!enabled(p) || status(p) == "dead") {
-            return Err(BindError::Disabled);
-        }
-        if let Some(b) = self.blocked(p) {
-            return Err(BindError::Blocked(b.into()));
-        }
-        if vm.is_empty() {
-            return Err(BindError::VmIdRequired);
-        }
-        let own = bound_vm_ids_of(p);
-        if !force && !own.contains(&vm) {
-            let effective_platform = platform
-                .or_else(|| classify(&vm))
-                .or_else(|| (self.vm_platform_of)(&vm));
-            let combined = |id: &str| classify(id).or_else(|| (self.vm_platform_of)(id));
-            self.check_bind_capacity(&own, effective_platform, &combined)?;
+            self.check_bind_capacity(&own)?;
         }
         self.commit_bind(idx, &vm, own);
         Ok(self.rows[idx].clone())
@@ -597,18 +444,10 @@ impl ProxyPool {
         self.blocked(p).is_none()
     }
 
-    /// Slots of `platform` a controller-local, platform-owned create can still bind: on one
-    /// picked row (the `bind` rules), or over every row auto-allocation may use.
-    pub fn open_seats(&self, proxy_id: Option<&str>, platform: BindPlatform) -> usize {
-        let free = |p: &JsObject| {
-            let own = bound_vm_ids_of(p);
-            let mut room = self.bind_limit() - own.len() as f64;
-            if platform != BindPlatform::Claude {
-                let used = Self::same_platform_count(&own, platform, &self.vm_platform_of);
-                room = room.min(self.bind_limit_for(Some(platform)) - used as f64);
-            }
-            room.max(0.0) as usize
-        };
+    /// Free slots on a picked row or across all rows eligible for automatic allocation.
+    pub fn open_seats(&self, proxy_id: Option<&str>) -> usize {
+        let limit = self.bind_limit() as usize;
+        let free = |p: &JsObject| limit.saturating_sub(bound_vm_ids_of(p).len());
         match proxy_id {
             Some(id) => self
                 .row(id)
@@ -652,34 +491,6 @@ impl ProxyPool {
         forbidden_subnets: &std::collections::HashSet<String>,
         forbid_datacenter: bool,
     ) -> Option<JsObject> {
-        let platform = (self.vm_platform_of)(vm_id);
-        self.allocate_for_vm_with_filter_and_platform(
-            vm_id,
-            owner_user_id,
-            allow_platform_fallback,
-            forbidden_subnets,
-            forbid_datacenter,
-            platform,
-            |_| None,
-        )
-    }
-
-    /// Like `allocate_for_vm_with_filter`, additionally enforcing per-platform exclusivity
-    /// limits (`bind_limit_codex` / `bind_limit_gemini`) using `platform` and `classify`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn allocate_for_vm_with_filter_and_platform<F>(
-        &mut self,
-        vm_id: &str,
-        owner_user_id: Option<&str>,
-        allow_platform_fallback: bool,
-        forbidden_subnets: &std::collections::HashSet<String>,
-        forbid_datacenter: bool,
-        platform: Option<BindPlatform>,
-        classify: F,
-    ) -> Option<JsObject>
-    where
-        F: Fn(&str) -> Option<BindPlatform>,
-    {
         if vm_id.is_empty() {
             return None;
         }
@@ -711,16 +522,12 @@ impl ProxyPool {
         }) {
             return Some(existing.clone());
         }
-        let effective_platform = platform
-            .or_else(|| classify(vm_id))
-            .or_else(|| (self.vm_platform_of)(vm_id));
         let node = self.node_of(vm_id);
         let local_target = local_egress_id_for_node(node.as_deref().unwrap_or(""));
         if local_target != LOCAL_EGRESS_ID && self.row_index(LOCAL_EGRESS_ID).is_some() {
             let n = local_egress_node_id(&local_target);
             self.ensure_local_for_node(n.as_deref());
         }
-        let combined = |id: &str| classify(id).or_else(|| (self.vm_platform_of)(id));
         let isp_tier = |p: &JsObject| {
             crate::proxy_risk::classify_proxy_isp_tier(
                 p.get("geo_isp").and_then(JsValue::as_str),
@@ -756,9 +563,7 @@ impl ProxyPool {
                 }
             }
             self.allocatable(p, owner.as_deref(), &local_target)
-                && self
-                    .check_bind_capacity(&bound_vm_ids_of(p), effective_platform, &combined)
-                    .is_ok()
+                && self.check_bind_capacity(&bound_vm_ids_of(p)).is_ok()
         };
         let mut candidates: Vec<&JsObject> = self
             .rows
@@ -784,8 +589,7 @@ impl ProxyPool {
                 .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
         });
         let pick = str_or_empty(candidates.first()?.get("id"));
-        self.bind_with_classifier(&pick, vm_id, false, effective_platform, classify)
-            .ok()
+        self.bind(&pick, vm_id, false).ok()
     }
 }
 
@@ -838,61 +642,48 @@ mod risk_alloc_tests {
     }
 
     #[test]
-    fn pool_config_of_forwards_platform_bind_limits_and_enforces_codex_gemini_exclusivity() {
+    fn pool_load_and_update_mirror_only_the_global_limit() {
+        let legacy = JsObject::new()
+            .with("bind_limit_codex", 1.0)
+            .with("bind_limit_gemini", 1.0);
+        let mut pool = crate::proxy_pool::Pool::load(&[], Some(&legacy), 0);
+        for (patch, expected) in [
+            (legacy.clone(), MAX_VMS_PER_PROXY),
+            (legacy.with("bind_limit", 8.0), 8.0),
+            (JsObject::new().with("bind_limit", 1.0), 1.0),
+        ] {
+            pool.update_config(&patch).unwrap();
+            assert_eq!(pool.pool.bind_limit(), expected);
+            for key in ["bind_limit", "bind_limit_codex", "bind_limit_gemini"] {
+                assert_eq!(pool.config.get(key), Some(&JsValue::from(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_platform_limits_do_not_reduce_shared_bind_capacity() {
         let mut cfg_js = crate::proxy_pool::default_pool_config();
         cfg_js.set("bind_limit", 5.0);
         cfg_js.set("bind_limit_codex", 1.0);
         cfg_js.set("bind_limit_gemini", 1.0);
-        let parsed = crate::proxy_pool::pool_config_of(&cfg_js);
-        assert_eq!(parsed.bind_limit, JsValue::from(5.0));
-        assert_eq!(parsed.bind_limit_codex, JsValue::from(1.0));
-        assert_eq!(parsed.bind_limit_gemini, JsValue::from(1.0));
-
-        // Codex 1:1 exclusivity via vm_platform_of on ProxyPool::bind().
-        let mut pool = ProxyPool::new(
-            vec![mk_proxy("px-1", "198.18.0.10", "AT&T Enterprises, LLC")],
-            parsed.clone(),
+        let mut loaded = crate::proxy_pool::Pool::load(
+            &[mk_proxy("px-1", "198.18.0.10", "AT&T Enterprises, LLC")],
+            Some(&cfg_js),
+            0,
         );
-        pool.vm_platform_of = Box::new(|id| {
-            if id.starts_with("codex-") {
-                Some(BindPlatform::Codex)
-            } else if id.starts_with("gem-") {
-                Some(BindPlatform::Gemini)
-            } else if id.starts_with("claude-") {
-                Some(BindPlatform::Claude)
-            } else {
-                None
-            }
-        });
-
+        let pool = &mut loaded.pool;
         assert!(pool.bind("px-1", "codex-1", false).is_ok());
-        assert_eq!(
-            pool.bind("px-1", "codex-2", false),
-            Err(BindError::BindLimit { max: 1 })
-        );
-        // Gemini on the same proxy has its own 1:1 cap, second Gemini is rejected.
+        pool.bind("px-1", "codex-2", false).unwrap();
         assert!(pool.bind("px-1", "gem-1", false).is_ok());
-        assert_eq!(
-            pool.bind("px-1", "gem-2", false),
-            Err(BindError::BindLimit { max: 1 })
-        );
-        // Claude still follows global bind_limit (5).
+        assert!(pool.allocate_for_vm("gem-2", None, false).is_some());
         assert!(pool.bind("px-1", "claude-1", false).is_ok());
-        assert!(pool.bind("px-1", "claude-2", false).is_ok());
-        assert!(pool.bind("px-1", "claude-3", false).is_ok());
-        // Now total bound is 5 == global bind_limit -> 6th slot rejected.
+        assert_eq!(pool.open_seats(None), 0);
+        assert!(pool.allocate_for_vm("gem-3", None, false).is_none());
         assert_eq!(
-            pool.bind("px-1", "claude-4", false),
+            pool.bind("px-1", "codex-3", false),
             Err(BindError::BindLimit { max: 5 })
         );
-
-        // Legacy callers without platform info fall back to global bind_limit.
-        let mut legacy_pool = ProxyPool::new(
-            vec![mk_proxy("px-2", "198.18.0.11", "AT&T Enterprises, LLC")],
-            parsed,
-        );
-        assert!(legacy_pool.bind("px-2", "vm-1", false).is_ok());
-        assert!(legacy_pool.bind("px-2", "vm-2", false).is_ok());
+        pool.bind("px-1", "codex-1", false).unwrap();
     }
 }
 
@@ -1289,8 +1080,8 @@ mod proxy_geo_tests {
             },
         );
         let id = |r: Option<JsObject>| r.map(|r| str_or_empty(r.get("id")));
-        assert_eq!(pool.open_seats(None, BindPlatform::Claude), 2);
-        assert_eq!(pool.open_seats(Some("kept"), BindPlatform::Claude), 1);
+        assert_eq!(pool.open_seats(None), 2);
+        assert_eq!(pool.open_seats(Some("kept")), 1);
         // The slot already on the row stays there; new slots go elsewhere until none is left.
         assert_eq!(
             id(pool.allocate_for_vm("vm-a", None, true)).as_deref(),
@@ -1325,24 +1116,13 @@ mod proxy_geo_tests {
                 ..PoolConfig::default()
             },
         );
-        let claude = BindPlatform::Claude;
-        assert_eq!(pool.open_seats(None, claude), 3);
-        assert_eq!(pool.open_seats(Some("p1"), claude), 1);
-        assert_eq!(pool.open_seats(Some("dead"), claude), 0);
-        assert_eq!(pool.open_seats(Some("missing"), claude), 0);
-
-        // A Codex slot takes the only Codex seat of a row; a Claude slot leaves it open.
-        let codex = BindPlatform::Codex;
-        for (bound, open) in [(BindPlatform::Codex, 0), (BindPlatform::Claude, 1)] {
-            pool.vm_platform_of = Box::new(move |id| (id == "vm-a").then_some(bound));
-            assert_eq!(pool.open_seats(Some("p1"), codex), open);
-            assert_eq!(pool.open_seats(None, codex), open + 1);
-            assert_eq!(
-                pool.check_bind_capacity(&["vm-a".to_owned()], Some(codex), &pool.vm_platform_of)
-                    .is_ok(),
-                open > 0
-            );
-        }
+        assert_eq!(pool.open_seats(None), 3);
+        assert_eq!(pool.open_seats(Some("p1")), 1);
+        assert_eq!(pool.open_seats(Some("dead")), 0);
+        assert_eq!(pool.open_seats(Some("missing")), 0);
+        pool.bind("p1", "vm-b", false).unwrap();
+        assert_eq!(pool.open_seats(Some("p1")), 0);
+        assert_eq!(pool.open_seats(None), 2);
     }
 
     #[test]
@@ -1377,7 +1157,7 @@ mod proxy_geo_tests {
     }
 
     #[test]
-    fn allocate_for_vm_with_filter_and_platform_rejects_cross_tenant_existing_binding() {
+    fn allocate_for_vm_with_filter_rejects_cross_tenant_existing_binding() {
         let mut pool = ProxyPool::new(
             vec![
                 obj(
@@ -1391,15 +1171,7 @@ mod proxy_geo_tests {
         );
         let empty = std::collections::HashSet::new();
         let allocated = pool
-            .allocate_for_vm_with_filter_and_platform(
-                "vm-b",
-                Some("user-b"),
-                false,
-                &empty,
-                false,
-                Some(BindPlatform::Claude),
-                |_| Some(BindPlatform::Claude),
-            )
+            .allocate_for_vm_with_filter("vm-b", Some("user-b"), false, &empty, false)
             .expect("should allocate tenant-b's own proxy rather than cross-tenant existing");
         assert_eq!(str_or_empty(allocated.get("id")), "px-tenant-b");
 
@@ -1412,15 +1184,7 @@ mod proxy_geo_tests {
         );
         assert!(
             pool2
-                .allocate_for_vm_with_filter_and_platform(
-                    "vm-plat",
-                    None,
-                    true,
-                    &empty,
-                    false,
-                    Some(BindPlatform::Claude),
-                    |_| Some(BindPlatform::Claude),
-                )
+                .allocate_for_vm_with_filter("vm-plat", None, true, &empty, false,)
                 .is_none(),
             "platform VM must not reuse tenant-owned proxy"
         );

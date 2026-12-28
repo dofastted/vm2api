@@ -127,7 +127,7 @@ export function ProxyList({
   selection?: ProxyBatchSelection
   /**
    * Gemini 表：每条代理的 Gemini 环境名额与绑在上面的 Gemini 环境。不给就不显示
-   * （非管理员、旧后端没有 `bind_limit_gemini`、或 Gemini 宿主不可用）。
+   * （非管理员、旧后端没有 `bind_limit`、或 Gemini 宿主不可用）。
    */
   gemini?: {
     seats: GeminiSeats
