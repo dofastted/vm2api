@@ -37,6 +37,8 @@ const KEY: &str = "sk-stream-quota-e2e";
 
 #[path = "dispatch.rs"]
 mod dispatch;
+#[path = "nonstream.rs"]
+mod nonstream;
 
 // Run the same wired gateway as the dataplane E2E, once per OS process. Only the
 // upstream is mocked. Each process owns its engine, pools, local cache and tasks.

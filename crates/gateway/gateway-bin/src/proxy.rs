@@ -257,6 +257,10 @@ async fn handle_gateway_request(
     let clock = tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG)
         .then(std::time::Instant::now);
     let mut timing = CredentialTiming::default();
+    // A client can finish its upload while the key lookup is still pending.
+    let auth_watch = classify_inbound_http_route(req.method(), req.uri()).and_then(|_| {
+        crate::image_transport::GatewayConnection::defer_eof(req.version(), req.extensions())
+    });
     let image_key = match image_key::check_credentials(
         &state,
         req.headers(),
@@ -274,6 +278,7 @@ async fn handle_gateway_request(
         Ok(None) => None,
         Err(resp) => return resp,
     };
+    drop(auth_watch);
     if let Some(start) = clock {
         timing.checked_us = start.elapsed().as_micros() as u64;
         req.extensions_mut().insert(timing);
