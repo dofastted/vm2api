@@ -580,12 +580,35 @@ fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Per-frame Codex window, independent of the handshake and the sticky session id.
+#[derive(Clone, Copy)]
+pub(super) struct CodexWindow {
+    thread: uuid::Uuid,
+    number: u64,
+}
+
+impl CodexWindow {
+    pub(super) fn from_frame(body: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let meta = body.get("client_metadata")?;
+        let (thread, number) = meta.get("x-codex-window-id")?.as_str()?.rsplit_once(':')?;
+        if meta.get("thread_id")?.as_str()? != thread || !number.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            thread: thread.parse().ok()?,
+            number: number.parse().ok()?,
+        })
+    }
+}
+
 pub(crate) struct WsConnectionReplay {
     max_items: usize,
     max_bytes: usize,
     items: HashMap<String, WsReplaySnapshot>,
     order: VecDeque<String>,
     latest_global: Option<(String, gateway_upstream::ResponseMetadata)>,
+    pub(super) last_codex_window: Option<CodexWindow>,
     total_bytes: usize,
 }
 
@@ -597,6 +620,7 @@ impl WsConnectionReplay {
             items: HashMap::new(),
             order: VecDeque::new(),
             latest_global: None,
+            last_codex_window: None,
             total_bytes: 0,
         }
     }
@@ -696,6 +720,37 @@ impl WsConnectionReplay {
         self.latest_global = Some((id, metadata));
     }
 
+    /// Codex may summarize on a separate socket, then send an ordinary developer/user
+    /// history on this one. A window change alone must not drop tool results or deltas.
+    pub(super) fn is_codex_replacement(
+        &self,
+        body: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        let Some(previous) = self.last_codex_window else {
+            return false;
+        };
+        let Some(current) = CodexWindow::from_frame(body) else {
+            return false;
+        };
+        if current.thread != previous.thread || current.number <= previous.number {
+            return false;
+        }
+        let Some(items) = body.get("input").and_then(serde_json::Value::as_array) else {
+            return false;
+        };
+        let mut developer = false;
+        let mut user = false;
+        for item in items {
+            match (item["type"].as_str(), item["role"].as_str()) {
+                (Some("additional_tools"), Some("developer")) => {}
+                (Some("message"), Some("developer")) => developer = true,
+                (Some("message"), Some("user")) => user = true,
+                _ => return false,
+            }
+        }
+        developer && user
+    }
+
     pub(super) fn implicit_global(
         &self,
         body: &serde_json::Map<String, serde_json::Value>,
@@ -770,7 +825,10 @@ impl WsConnectionReplay {
                 if !already_full {
                     authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, last_snap, true);
+                    // Keep the authorized owner and chain id, but not the old window.
+                    if !self.is_codex_replacement(body) {
+                        expand_ws_previous_response(body, last_snap, true);
+                    }
                     return Ok(chain_sid);
                 }
             }

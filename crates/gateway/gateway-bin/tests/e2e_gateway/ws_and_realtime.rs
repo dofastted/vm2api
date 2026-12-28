@@ -2382,6 +2382,68 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         gw_task.abort();
     }
 
+    // Codex can replace history on a live socket after summarizing on another socket.
+    // Keep the upgrade window fixed and inspect the actual requests to the mock kernel.
+    {
+        let thread = uuid::Uuid::new_v4().to_string();
+        let (gw_task, mut tcp) = open_raw_responses_ws_with_headers(
+            ws_state.clone(),
+            &raw_key,
+            &format!("x-codex-window-id: {thread}:0\r\n"),
+        )
+        .await;
+        let full = |text: &str| {
+            json!([
+                {"type":"additional_tools","role":"developer","tools":[]},
+                {"type":"message","role":"developer","content":"Be concise"},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+            ])
+        };
+        let mut cache_key = None;
+        for (window, input) in [
+            (0, full("before_compact")),
+            (1, full("summary_one")),
+            (1, json!("follow_up_one")),
+            (2, full("summary_two")),
+            (2, json!("follow_up_two")),
+        ] {
+            let frame = json!({
+                "type":"response.create","model":"gpt-5.4","prompt_cache_key":thread,
+                "client_metadata":{"thread_id":thread,"session_id":thread,
+                    "x-codex-window-id":format!("{thread}:{window}")},
+                "input":input
+            });
+            rfc6455_write_masked_text(&mut tcp, &frame.to_string()).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event: Value =
+                        serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                    assert_ne!(event["type"], "error", "{event}");
+                    if event["type"] == "response.completed" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("missing response.completed");
+            let bodies = captured_bodies.lock().unwrap();
+            let sent = &bodies.last().unwrap()["body"];
+            let key = sent["prompt_cache_key"].as_str().unwrap();
+            assert_eq!(
+                cache_key.get_or_insert_with(|| key.to_owned()).as_str(),
+                key
+            );
+            let text = sent["input"].to_string();
+            let marker = ["before_compact", "summary_one", "summary_two"][window];
+            assert_eq!(text.matches(marker).count(), 1, "{text}");
+            assert_eq!(text.contains("before_compact"), window == 0);
+            assert_eq!(text.contains("summary_one"), window == 1);
+            assert_eq!(text.contains("follow_up_one"), input == "follow_up_one");
+            assert_eq!(text.contains("follow_up_two"), input == "follow_up_two");
+        }
+        gw_task.abort();
+    }
+
     // 4. Workspace metadata in the upgrade header and in the frame. The switch is read again on
     //    every turn, so a saved setting reaches a connection that is already open.
     {
