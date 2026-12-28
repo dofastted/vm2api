@@ -4123,11 +4123,30 @@ fn codex_item_frames(index: usize, item: &Value) -> Vec<Value> {
         "reasoning" => {
             added["summary"] = json!([]);
             for (field, event) in [
-                ("content", "response.reasoning_text.delta"),
-                ("summary", "response.reasoning_summary_text.delta"),
+                ("content", "response.reasoning_text"),
+                ("summary", "response.reasoning_summary_text"),
             ] {
                 for (n, part) in item[field].as_array().into_iter().flatten().enumerate() {
-                    deltas(&mut frames, event, n, part["text"].as_str().unwrap());
+                    let at = |event: &str| {
+                        json!({"type": event, "output_index": index, "item_id": id,
+                        "content_index": n, "summary_index": n})
+                    };
+                    let is_summary = field == "summary";
+                    if is_summary {
+                        let mut opened = at("response.reasoning_summary_part.added");
+                        opened["part"] = json!({"type": "summary_text", "text": ""});
+                        frames.push(opened);
+                    }
+                    let text = part["text"].as_str().unwrap();
+                    deltas(&mut frames, &format!("{event}.delta"), n, text);
+                    let mut text_done = at(&format!("{event}.done"));
+                    text_done["text"] = json!(text);
+                    frames.push(text_done);
+                    if is_summary {
+                        let mut part_done = at("response.reasoning_summary_part.done");
+                        part_done["part"] = part.clone();
+                        frames.push(part_done);
+                    }
                 }
             }
         }
@@ -4518,6 +4537,38 @@ fn codex_deltas_reach_the_client_before_their_item_is_done() {
                 .unwrap();
         assert!(delta < done, "{}: {kinds:?}", item["id"]);
         from = done + 1;
+    }
+}
+
+/// When each item opens, finishes its arguments and closes, in the order the frames say so.
+fn codex_item_lifecycle<'a>(frames: impl IntoIterator<Item = &'a Value>) -> Vec<(String, String)> {
+    frames
+        .into_iter()
+        .filter_map(|frame| {
+            let id = match frame["type"].as_str()? {
+                "response.output_item.added" | "response.output_item.done" => &frame["item"]["id"],
+                "response.function_call_arguments.done"
+                | "response.custom_tool_call_input.done" => &frame["item_id"],
+                _ => return None,
+            };
+            Some((frame["type"].as_str()?.to_owned(), id.as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn codex_items_open_and_close_in_upstream_order() {
+    let mut frames = codex_turn_frames(&codex_replay_items("order"), json!([]));
+    for overlap in [false, true] {
+        if overlap {
+            overlap_codex_calls(&mut frames);
+        }
+        let client = codex_responses_client_frames("acct-order", &frames);
+        assert_eq!(
+            codex_item_lifecycle(client.iter().flatten()),
+            codex_item_lifecycle(&frames),
+            "overlap={overlap}"
+        );
     }
 }
 
