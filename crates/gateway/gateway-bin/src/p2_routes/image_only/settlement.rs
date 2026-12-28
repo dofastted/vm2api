@@ -170,6 +170,7 @@ impl Settlement {
             // this, and the guards keep a graceful exit waiting meanwhile.
             let mut delay = Duration::from_millis(250);
             loop {
+                tracing::debug!(target: "diag::settle", step = "attempt", request_id = row.request_id);
                 match tokio::time::timeout(ATTEMPT_MAX, settle_image(&pool, &row)).await {
                     Ok(Ok(inserted)) => {
                         if inserted {

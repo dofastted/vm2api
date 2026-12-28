@@ -1,0 +1,144 @@
+# Diagnostic branch only, never merged: what does the image bridge test wait for?
+#   A  the test alone
+#   B  with the refusal-guard tests on the same database
+#   C  with the stop tests on the same database
+#   D  as B, on another database (same CPU load, no foreign NOTIFY)
+#   E  as C, on another database
+#   F  the whole e2e binary, as the real job runs it
+#   G  as B, with the fix (each refusal-guard test has its own database)
+#   H  as F, with the fix
+name: diag-image-bridge
+
+on:
+  push:
+    branches: [chore/diag-image-bridge-stall]
+
+permissions:
+  contents: read
+
+jobs:
+  # Same job ID as in test.yml, so the dev build cache is found.
+  rust-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+        with:
+          workspaces: .
+          save-if: false
+      - name: build the e2e binary
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-run --test e2e_gateway_integration --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "e2e_gateway_integration") | .executable // empty' \
+            | tail -1 > /tmp/bin
+          mkdir -p diag-bin
+          cp "$(cat /tmp/bin)" diag-bin/e2e
+          cp target/debug/kin-gateway diag-bin/kin-gateway
+          strip --strip-debug diag-bin/*
+          tar czf diag-bin.tgz diag-bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: diag-bin
+          path: diag-bin.tgz
+          retention-days: 3
+
+  sample:
+    needs: rust-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { group: A, samples: 12, side: '', db: main, fixed: '' }
+          - { group: B, samples: 24, side: refusal, db: main, fixed: '' }
+          - { group: C, samples: 24, side: stop, db: main, fixed: '' }
+          - { group: D, samples: 24, side: refusal, db: other, fixed: '' }
+          - { group: E, samples: 24, side: stop, db: other, fixed: '' }
+          - { group: F, samples: 20, side: whole, db: main, fixed: '' }
+          - { group: G, samples: 24, side: refusal, db: main, fixed: '1' }
+          - { group: H, samples: 20, side: whole, db: main, fixed: '1' }
+    services:
+      postgres:
+        image: postgres:18-alpine
+        command: -c max_locks_per_transaction=512 -c log_lock_waits=on -c deadlock_timeout=200ms -c log_min_duration_statement=300
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PG_MAIN: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+      PG_OTHER: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api_other
+      SIDE: ${{ matrix.side }}
+      SIDE_DB: ${{ matrix.db }}
+      SAMPLES: ${{ matrix.samples }}
+      FIXED: ${{ matrix.fixed }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: diag-bin
+      - name: sample
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -u
+          tar xzf diag-bin.tgz
+          # The tests look for the gateway where it was built.
+          mkdir -p target/debug && cp diag-bin/kin-gateway target/debug/kin-gateway
+          BIN=$PWD/diag-bin/e2e; OUT=/tmp/diag; mkdir -p "$OUT"
+          TEST=e2e_gateway::image_keys::image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_writes
+          psql "$PG_MAIN" -X -c 'CREATE DATABASE vm2api_other'
+          if [ -n "$FIXED" ]; then export DIAG_OWN_DB=1; fi
+          cd crates/gateway/gateway-bin
+          threads=$(( $(nproc) - 1 )); echo "nproc=$(nproc) side threads=$threads"
+          (while [ ! -e /tmp/stop ]; do
+            psql "$PG_MAIN" -X -At -F ' | ' -c "SELECT clock_timestamp()::time(3), datname, pid, application_name, state,
+              wait_event_type, wait_event, (clock_timestamp()-state_change)::text, left(regexp_replace(query,'\s+',' ','g'),90)
+              FROM pg_stat_activity WHERE backend_type='client backend' AND state <> 'idle' AND pid <> pg_backend_pid()"
+            sleep 0.5
+          done) > "$OUT/activity.txt" 2>&1 &
+          background() {
+            local url=$PG_MAIN; if [ "$SIDE_DB" = other ]; then url=$PG_OTHER; fi
+            local tests="legitimate_ a_repeated_refusal verdict_before refusal_stays"
+            if [ "$SIDE" = stop ]; then tests="request_quota::stop_settles request_quota::second_stop"; fi
+            while [ ! -e /tmp/stop ]; do
+              s=$(date +%s%3N)
+              VM2API_TEST_PG_URL=$url "$BIN" $tests --test-threads="$threads" > /tmp/side.log 2>&1 \
+                || cp /tmp/side.log "$OUT/side-failed-$s.log"
+              echo "$(( $(date +%s%3N) - s )) ms $(grep 'test result' /tmp/side.log)" >> "$OUT/side.txt"
+            done
+          }
+          if [ -n "$SIDE" ] && [ "$SIDE" != whole ]; then background & sleep 3; fi
+          for i in $(seq -w "$SAMPLES"); do
+            pick="--exact $TEST"; if [ "$SIDE" = whole ]; then pick=""; fi
+            E2E_DIAG_LOG=$OUT/gateway-$i.log VM2API_TEST_PG_URL=$PG_MAIN "$BIN" $pick > "$OUT/run-$i.log" 2>&1 \
+              || echo "sample $i failed"
+            echo "$i $(grep 'test result' "$OUT/run-$i.log" | tail -1)"
+          done
+          touch /tmp/stop; wait
+          [ -e "$OUT/side.txt" ] && cat "$OUT/side.txt"
+          psql "$PG_MAIN" -X -c "SELECT count(*) AS databases_left FROM pg_database WHERE datname LIKE 'e2e%'"
+          docker logs "$PG_CONTAINER" > "$OUT/postgres.log" 2>&1
+          true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-${{ matrix.group }}
+          path: /tmp/diag
+          retention-days: 7

@@ -1942,6 +1942,15 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
     use std::time::Duration;
     use tokio::net::{TcpListener, UnixListener};
+    // Diagnostic branch only. The thread name in each line tells the tests of one process apart.
+    if let Ok(path) = std::env::var("E2E_DIAG_LOG") {
+        let log = std::fs::File::create(path).unwrap();
+        tracing_subscriber::fmt()
+            .with_env_filter("warn,diag=debug")
+            .with_thread_names(true)
+            .with_writer(std::sync::Mutex::new(log))
+            .init();
+    }
     let Some(pg) = TestPg::open("image_bridge").await else {
         return;
     };
@@ -2023,6 +2032,18 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     if std::env::var_os("TEST_REDIS_URL").is_some() {
         assert!(wired.store.health_stats().redis_connected);
     }
+    let probed = wired.store.db.pool().clone();
+    tokio::spawn(async move {
+        loop {
+            let at = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let late_ms = (at.elapsed().as_millis() as u64).saturating_sub(50);
+            let s = probed.status();
+            if late_ms > 50 || s.waiting > 0 {
+                tracing::debug!(target: "diag::lag", late_ms, size = s.size, available = s.available, waiting = s.waiting);
+            }
+        }
+    });
     // Advertised capability still requires complete usage evidence in the delivered response.
     wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), true));
     wire_image_clients(&mut wired, &tmp);
@@ -2067,7 +2088,9 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     );
     let mut ids = std::collections::HashSet::new();
     let wait_log = async |id: &str| {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // Diagnostic branch only: 60 seconds instead of 10, so that a whole stall is measured.
+        let began = std::time::Instant::now();
+        let log = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 if let Some(row) = db
                     .query_opt(
@@ -2082,8 +2105,9 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap()
+        .await;
+        tracing::debug!(target: "diag::wait", ms = began.elapsed().as_millis() as u64, found = log.is_ok(), id);
+        log.unwrap()
     };
     let gpt = "gpt-image-2.6-flare";
     let image = "images/generations";
@@ -2247,11 +2271,13 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         outage_ids.push(id.to_owned());
         response.bytes().await.unwrap();
     }
+    tracing::debug!(target: "diag::mark", step = "away");
     tokio::time::sleep(Duration::from_secs(17)).await;
     assert_eq!(used().await, before);
     db.batch_execute("ALTER TABLE image_holds_away RENAME TO image_billing_holds")
         .await
         .unwrap();
+    tracing::debug!(target: "diag::mark", step = "restored");
     for (id, delivered) in outage_ids.iter().zip([1, 0]) {
         let log = wait_log(id).await;
         assert_eq!(log["delivered_images"], delivered, "{log}");
@@ -2419,6 +2445,7 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         missing.json::<Value>().await.unwrap()["error"]["code"],
         "image_price_unavailable"
     );
+    tracing::debug!(target: "diag::mark", step = "end");
     drop(db);
     server.abort();
     a.abort();

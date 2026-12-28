@@ -154,8 +154,10 @@ pub async fn reserve_image(
 pub async fn settle_image(pool: &PgPool, row: &UsageLogRow) -> Result<bool, ImageHoldError> {
     let key = row.api_key_id.as_deref().ok_or(Conflict)?;
     let evidence = serde_json::to_value(row).map_err(|_| Conflict)?;
-    pool.get()
-        .await?
+    let began = std::time::Instant::now();
+    let client = pool.get().await?;
+    tracing::debug!(target: "diag::settle", step = "evidence_conn", us = began.elapsed().as_micros() as u64);
+    client
         .execute(
             "UPDATE image_billing_holds SET evidence=$3,
             deadline_at=LEAST(deadline_at,clock_timestamp()+interval '30 seconds')
@@ -163,7 +165,11 @@ pub async fn settle_image(pool: &PgPool, row: &UsageLogRow) -> Result<bool, Imag
             &[&row.request_id, &key, &evidence],
         )
         .await?;
-    finish(pool, key, &row.request_id, Some(&evidence)).await
+    drop(client);
+    tracing::debug!(target: "diag::settle", step = "evidence_done", us = began.elapsed().as_micros() as u64);
+    let done = finish(pool, key, &row.request_id, Some(&evidence)).await;
+    tracing::debug!(target: "diag::settle", step = "finished", us = began.elapsed().as_micros() as u64, ok = done.is_ok());
+    done
 }
 
 async fn finish(
