@@ -199,9 +199,15 @@ if [[ $r == leader ]]; then echo '{"status":"ok"}'; else echo "{\\"status\\":\\"
 
 function bgDeployStubs(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-deploy-stub-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const bin = path.join(root, 'bin')
   const state = path.join(root, 'state')
+  // A script which is still held has to end first: without the directory it would go on without the stubs.
+  const held = []
+  t.after(async () => {
+    fs.writeFileSync(path.join(state, 'go'), '')
+    await Promise.all(held)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const project = path.join(root, 'project')
   const containers = ['running', 'stopped', 'exiting'].map((dir) => path.join(state, dir))
   for (const dir of [bin, ...containers, path.join(project, 'bluegreen')]) {
@@ -218,10 +224,12 @@ function bgDeployStubs(t) {
   Object.assign(env, {
     PATH: `${bin}:${process.env.PATH}`,
     STUB_STATE: state,
+    // Whatever gets past the stub must not reach a real daemon.
+    DOCKER_HOST: 'unix:///nonexistent/docker.sock',
     BG_PROJECT_DIR: project,
     BG_STATE_DIR: path.join(project, 'bluegreen'),
   })
-  return { root, bin, state, project, env }
+  return { root, bin, state, project, env, held }
 }
 
 /** What a container is once everything the script left behind has happened: its run, or null when it is down. */
@@ -653,11 +661,11 @@ async function until(what, check) {
 }
 
 /** Start the script and leave it in the docker command which matches `hold`. */
-async function startHeld(t, state, env, args, hold) {
+async function startHeld({ state, env, held }, args, hold) {
   const child = spawn('bash', [BG_DEPLOY, ...args], { env: { ...env, STUB_HOLD: hold }, stdio: 'ignore' })
   const exited = once(child, 'exit')
-  const release = () => fs.existsSync(state) && fs.writeFileSync(path.join(state, 'go'), '')
-  t.after(release)
+  held.push(exited)
+  const release = () => fs.writeFileSync(path.join(state, 'go'), '')
   await until(`docker ${hold}`, () => fs.existsSync(path.join(state, 'held')))
   return { child, exited, release }
 }
@@ -677,7 +685,7 @@ test('bg-deploy.sh refuses to start, and a rollback does as well, while a restar
   const { bin, state, project, env } = stubs
   blueRuns(stubs)
   fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-  const { exited, release } = await startHeld(t, state, env, ['--restart'], ' up -d ')
+  const { exited, release } = await startHeld(stubs, ['--restart'], ' up -d ')
   const files = [path.join(state, 'calls'), path.join(project, '.env'), path.join(project, 'bluegreen', 'deploy.log')]
   const read = () => files.map((file) => fs.readFileSync(file, 'utf8'))
   const before = read()
@@ -704,7 +712,7 @@ test('bg-deploy.sh is still refused when the script was killed but its critical 
   const stubs = bgDeployStubs(t)
   const { state, env } = stubs
   blueRuns(stubs)
-  const { child, exited, release } = await startHeld(t, state, env, ['--restart'], ' up -d ')
+  const { child, exited, release } = await startHeld(stubs, ['--restart'], ' up -d ')
   child.kill('SIGKILL')
   await exited
   const restart = () => spawnSync('bash', [BG_DEPLOY, '--restart'], { env, encoding: 'utf8', timeout: 20_000 })
@@ -725,7 +733,7 @@ test('bg-deploy.sh can restart while an earlier deploy still watches the drain',
   fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
   Object.assign(env, { BG_HAPROXY_STATE: path.join(state, 'server-state'), STUB_USR1: 'released' })
   Object.assign(env, { STUB_USR2: 'activated', STUB_TERM: 'exits' })
-  const { exited, release } = await startHeld(t, state, env, [], 'docker wait vm2api-blue')
+  const { exited, release } = await startHeld(stubs, [], 'docker wait vm2api-blue')
   assert.deepEqual(await exited, [0, null])
   const res = spawnSync('bash', [BG_DEPLOY, '--restart'], { env, encoding: 'utf8', timeout: 20_000 })
   assert.equal(res.status, 0, res.stderr)

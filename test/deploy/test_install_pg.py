@@ -2035,7 +2035,8 @@ esac
         make_exe(self.root / "bin/curl", "#!/bin/sh\necho '{\"status\":\"ok\"}'\n")
         make_exe(self.root / "bin/sleep", "#!/bin/sh\nexit 0\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith(("BG_", "VM2API_", "COMPOSE_"))}
-        env.update(FIXTURE=str(self.root), PATH=f"{self.root / 'bin'}:{env['PATH']}")
+        # Whatever gets past the stand-in must not reach a real daemon.
+        env.update(FIXTURE=str(self.root), DOCKER_HOST="unix:///nonexistent/docker.sock", PATH=f"{self.root / 'bin'}:{env['PATH']}")
         calls = self.root / "calls"
         rollback = ["bash", str(REPLACE_PG), "--dir", str(self.root), "--rollback"]
         with subprocess.Popen(rollback, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as running:
