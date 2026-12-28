@@ -2269,7 +2269,7 @@ impl FailoverRunner {
         if nodes.len() > 1 {
             // Members of one workspace share its account ID.
             let home = session_node();
-            let model = input.facts.requested_model.as_str();
+            let model = input.effective_routing_model;
             nodes.sort_by_cached_key(|node| {
                 let cooling = engine.attempt_cooldown_until(node, model, None, None);
                 (cooling, Some(node) != home.as_ref(), node.clone())

@@ -2505,6 +2505,7 @@ impl SealedUpstream {
 /// has a `tag` of its own.
 struct SealedRig {
     tag: String,
+    model: &'static str,
     a: SealedUpstream,
     b: SealedUpstream,
     clock: Arc<scheduler_core::ManualClock>,
@@ -2615,6 +2616,7 @@ impl SealedRig {
         .with_codex_client(Arc::new(codex));
         Self {
             tag: tag.to_owned(),
+            model: "gpt-5.4",
             a,
             b,
             clock,
@@ -2658,7 +2660,7 @@ impl SealedRig {
             .headers
             .insert("session-id", session.parse().unwrap());
         request.raw_body = Bytes::from(
-            json!({"model": "gpt-5.4", "stream": true, "prompt_cache_key": session,
+            json!({"model": self.model, "stream": true, "prompt_cache_key": session,
                 "input": input})
             .to_string(),
         );
@@ -3093,29 +3095,26 @@ pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() 
     let ok = got.0 == 200 && rig.b.got(&blob) == (1, 1) && rig.a.got("") == (0, 0);
     faults.check(&rig, "own account", ok, &got);
 
-    // Two slots of one workspace: either may have it, and the limited one is left alone.
-    let team = |cfg: &mut Value| cfg["accounts"] = json!({"a": "acct-team", "b": "acct-team"});
-    let rig = SealedRig::new("team", None, team, vec![]).await;
-    let (_, blob, history) = sealed_histories("team").remove(0);
-    let key = rig.key();
-    let got = rig.send(&key, "s", &history).await;
-    faults.check(
-        &rig,
-        "first",
-        got.0 == 200 && rig.a.got(&blob) == (1, 1),
-        &got,
-    );
-    rig.a.answers(429);
-    let got = rig.send(&key, "s", &history).await;
-    faults.check(
-        &rig,
-        "limited",
-        got.0 == 429 && rig.b.got("") == (0, 0),
-        &got,
-    );
-    let got = rig.send(&key, "s", &history).await;
-    let moved = rig.a.got("") == (2, 2) && rig.b.got(&blob) == (1, 1);
-    faults.check(&rig, "other slot", got.0 == 200 && moved, &got);
+    // Two slots of one workspace: either may have it, and the limited one is left alone. The
+    // scheduler knows a mapped model by the name it is mapped to.
+    for model in ["gpt-5.4", "codex-auto-review"] {
+        let tag = format!("team-{model}");
+        let team = |cfg: &mut Value| cfg["accounts"] = json!({"a": "acct-team", "b": "acct-team"});
+        let mut rig = SealedRig::new(&tag, None, team, vec![]).await;
+        rig.model = model;
+        let (_, blob, history) = sealed_histories(&tag).remove(0);
+        let key = rig.key();
+        let got = rig.send(&key, "s", &history).await;
+        let ok = got.0 == 200 && rig.a.got(&blob) == (1, 1);
+        faults.check(&rig, "first", ok, &got);
+        rig.a.answers(429);
+        let got = rig.send(&key, "s", &history).await;
+        let ok = got.0 == 429 && rig.b.got("") == (0, 0);
+        faults.check(&rig, "limited", ok, &got);
+        let got = rig.send(&key, "s", &history).await;
+        let moved = rig.a.got("") == (2, 2) && rig.b.got(&blob) == (1, 1);
+        faults.check(&rig, "other slot", got.0 == 200 && moved, &got);
+    }
     faults.none();
 }
 
