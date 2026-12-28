@@ -475,26 +475,7 @@ pub fn assemble_native_anthropic_message_from_sse_with_id_map(
                     provider_usage = Some(u.clone());
                 }
             }
-            "error" => {
-                let err_obj = obj.get("error").and_then(Value::as_object).unwrap_or(obj);
-                let raw_code = err_obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api_error");
-                let msg_text = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream Anthropic stream error")
-                    .to_owned();
-                let (status, retryable) = classify_anthropic_stream_error_code(raw_code);
-                return Err(CanonicalStreamError {
-                    is_context_length_exceeded: is_context_length_exceeded_message(&msg_text),
-                    code: CompactString::from(raw_code),
-                    message: msg_text,
-                    status,
-                    retryable,
-                });
-            }
+            "error" => return Err(crate::anthropic_sse_error(&parsed)),
             "message_start" => {
                 if let Some(msg_obj) = obj.get("message").and_then(Value::as_object) {
                     let mut m = msg_obj.clone();

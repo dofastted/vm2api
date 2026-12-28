@@ -1671,9 +1671,11 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
 
     let is_ctx =
         raw_code == "context_length_exceeded" || is_context_length_exceeded_message(&message);
-    let invalid_request =
-        is_ctx || err_type == "invalid_request_error" || raw_code == "invalid_request";
+    let invalid_request = is_ctx
+        || err_type == "invalid_request_error"
+        || matches!(raw_code, "invalid_request" | "upstream_invalid_request");
     let status = match raw_code {
+        _ if !codex_oauth && let Some(status) = responses_error_status(val) => status,
         _ if !codex_oauth && invalid_request => 400,
         "authentication_error" | "authentication" => 401,
         "permission_denied" | "permission_error" | "permission" => 403,
@@ -1684,7 +1686,10 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
         _ if !codex_oauth => 502,
         _ => codex_stream_error_status(val, raw_code, err_type, invalid_request),
     };
-    let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
+    let retryable = (matches!(status, 429 | 502 | 503 | 504)
+        || (status == 400
+            && err_obj.is_some_and(|e| e.get("retryable") == Some(&Value::Bool(true)))))
+        && !is_ctx;
 
     CanonicalStreamError {
         code: CompactString::new(raw_code),
@@ -1693,6 +1698,21 @@ fn extract_responses_stream_error(val: &Value, codex_oauth: bool) -> CanonicalSt
         retryable,
         is_context_length_exceeded: is_ctx,
     }
+}
+
+fn responses_error_status(frame: &Value) -> Option<u16> {
+    // `response.status` is normally the lifecycle string "failed", not an HTTP status.
+    [
+        frame,
+        &frame["error"],
+        &frame["response"]["error"],
+        &frame["response"],
+    ]
+    .into_iter()
+    .flat_map(|obj| [&obj["status"], &obj["status_code"]])
+    .filter_map(Value::as_u64)
+    .find(|s| (400..600).contains(s))
+    .map(|status| status as u16)
 }
 
 fn codex_stream_error_status(frame: &Value, code: &str, kind: &str, invalid_request: bool) -> u16 {
@@ -1716,19 +1736,8 @@ fn codex_stream_error_status(frame: &Value, code: &str, kind: &str, invalid_requ
     }) {
         return 502;
     }
-    // `response.status` is normally the lifecycle string "failed", not an HTTP status.
-    let wire_status = [
-        frame,
-        &frame["error"],
-        &frame["response"]["error"],
-        &frame["response"],
-    ]
-    .into_iter()
-    .flat_map(|obj| [&obj["status"], &obj["status_code"]])
-    .filter_map(Value::as_u64)
-    .find(|s| (400..600).contains(s));
-    match wire_status {
-        Some(status @ (400 | 413 | 415 | 422)) => return status as u16,
+    match responses_error_status(frame) {
+        Some(status @ (400 | 413 | 415 | 422)) => return status,
         Some(_) => return 502,
         None => {}
     }
