@@ -608,7 +608,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
             debit,
         );
         let key = stats.key_usage_stats(Some(model), 7.0).await.unwrap();
-        let slot = slot_usage::cost_by_model(&store, Some(model), None)
+        let slot = slot_usage::cost_by_model(&store, Some(model), None, None)
             .await
             .unwrap();
         let usage = wired

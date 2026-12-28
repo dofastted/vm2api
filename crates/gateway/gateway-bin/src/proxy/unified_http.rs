@@ -452,6 +452,8 @@ async fn handle_unified_http_inner(
         }
     };
 
+    let watch =
+        crate::image_transport::GatewayConnection::defer_eof(parts.version, &parts.extensions);
     tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
@@ -535,6 +537,13 @@ async fn handle_unified_http_inner(
     };
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let keepalive_plan = ingress.keepalive(&routing_snap.raw, panel_diagnostics);
+    if keepalive_plan.is_some() {
+        drop(watch);
+    } else if let Some(watch) = &watch {
+        // Keep exec owned by Hyper. A transport error drops admission, the
+        // scheduler lease and ClientCancelDropGuard together, even pre-commit.
+        watch.watch_disconnect();
+    }
     // With pre-first-byte keepalive the client is never silent, so the 55s silent cap does not
     // apply; the runner narrows this outer bound per model family (Gemini first-byte budget).
     let ingress_deadline_ms = if keepalive_plan.is_some() {

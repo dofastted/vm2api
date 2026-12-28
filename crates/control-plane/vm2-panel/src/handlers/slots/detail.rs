@@ -3,8 +3,8 @@
 //! status and kernel health. Live facts come from [`DetailFacts`] (slot data source).
 
 use super::billing::{
-    apply_cost_fields, apply_lifetime_usage, index_billing_accounts, index_lifetime_accounts,
-    lookup_billing, scoped_billing_uuid,
+    apply_cost_fields, apply_lifetime_usage, clear_account_counters, cost_since_change,
+    index_billing_accounts, index_lifetime_accounts, lookup_billing, scoped_billing_uuid,
 };
 use super::js::{Obj, at, num, number_or0, or_null, string, truthy};
 use super::quota::quota_from_account;
@@ -47,6 +47,8 @@ pub struct BillingScope {
     pub closed_windows: Vec<(&'static str, Value, f64)>,
     /// The billing aggregate has a cost row for the slot (`lookupBilling(...)` truthy).
     pub has_cost: bool,
+    /// The caller is a tenant and the slot changed tenants: when (ms; `Some(None)` = unknown).
+    pub owner_change: Option<Option<i64>>,
     /// The drawer's clock (`Date.now()` of the build; `vmUsageStats` reads the Shanghai day
     /// start from it, the closed windows were picked with it).
     pub now: f64,
@@ -153,8 +155,13 @@ pub fn detail_billing_scope(
             ));
         }
     }
+    let since_change = cost_since_change(inputs, &summary);
+    let owner_change = since_change
+        .as_ref()
+        .and_then(|_| inputs.billing_restarted.get(&string(summary.get("id"))))
+        .copied();
     // Legacy VM-keyed snapshots lack the Codex organization carried by the list summary.
-    let has_cost = inputs
+    let has_shared_cost = inputs
         .billing
         .as_ref()
         .filter(|b| truthy(Some(b)))
@@ -166,7 +173,8 @@ pub fn detail_billing_scope(
         vm_id: summary.get("id").filter(|v| truthy(Some(v))).cloned(),
         account_id,
         closed_windows,
-        has_cost,
+        has_cost: since_change.map_or(has_shared_cost, |(cost, _)| cost.is_some()),
+        owner_change,
         now,
     }
 }
@@ -636,14 +644,26 @@ pub fn build_vm_detail(
             json!({ "ok": false, "error": { "type": "not_found_error", "code": "vm_not_found", "message": format!("VM '{id}' not found") } }),
         ));
     };
-    let (lc, mut summary, acc) =
+    let (lc, mut summary, mut acc) =
         detail_summary(raw, inputs, facts, role, owner_user_id, has_tracker, now);
     let billing = inputs.billing.as_ref().filter(|b| truthy(Some(b)));
-    let cost = billing.and_then(|b| {
-        let idx = index_billing_accounts(b);
-        lookup_billing(&idx, &summary).cloned()
-    });
-    let covered = billing.and_then(|b| b.get("log_coverage_start")).cloned();
+    let (cost, covered) = match cost_since_change(inputs, &summary) {
+        Some(since_change) => {
+            for v in [Some(&mut summary), acc.as_mut()].into_iter().flatten() {
+                if let Value::Object(m) = v {
+                    clear_account_counters(m);
+                }
+            }
+            since_change
+        }
+        None => (
+            billing.and_then(|b| {
+                let idx = index_billing_accounts(b);
+                lookup_billing(&idx, &summary).cloned()
+            }),
+            billing.and_then(|b| b.get("log_coverage_start")).cloned(),
+        ),
+    };
     if let Value::Object(m) = &mut summary {
         apply_cost_fields(m, cost.as_ref(), covered.as_ref(), now);
         if let Some(lifetime) = billing.and_then(index_lifetime_accounts) {
