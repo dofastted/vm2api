@@ -389,12 +389,13 @@ recreate() { # recreate <color>
 # --bootstrap：从停单容器到 blue 接上流量。单容器先只停不删，blue 起不来时靠它退回。
 # 停着的单容器不挡 blue：容器名和 compose 项目不同，端口随进程释放，docker stop 之后重启策略也不会再拉起它
 bootstrap() {
-  local single=0 container up=0
+  local single=0 container up=0 out=$LOG detach= by_hand
   STOP_LAST=100
   STOPPED_RUN=$(docker inspect -f '{{.State.StartedAt}}' "$BG_NAME" 2>/dev/null) && single=1
   container=$(cat "$BG_STATE_DIR/container" 2>/dev/null) || container=
-  touch data/run/bg-active-blue
+  # 标记最后建：前面失败时单容器没有动过，有标记它以后重启会被拒绝
   point_container blue
+  touch data/run/bg-active-blue
   # Only stop/remove the single control-plane container; never run `docker compose down`,
   # which would also stop local postgres/redis containers required by blue/green colors.
   [[ $single == 0 ]] || docker stop -t 100 "$BG_NAME" >/dev/null 2>&1 || true
@@ -408,7 +409,8 @@ bootstrap() {
     # 先停 blue、删标记：blue 会占着数据目录锁，有标记时单容器拒绝启动。blue 只停不删，留着日志
     docker stop -t 20 "$(cname blue)" >/dev/null 2>&1 || dc blue down --timeout 5 || true
     rm -f data/run/bg-active-blue
-    if [[ -n $container ]]; then echo "$container" >"$BG_STATE_DIR/container"; else rm -f "$BG_STATE_DIR/container"; fi
+    if [[ -n $container ]]; then echo "$container" >"$BG_STATE_DIR/container"; else rm -f "$BG_STATE_DIR/container"; fi ||
+      log "could not restore $BG_STATE_DIR/container; it should contain: ${container:-nothing, remove it}"
     if start_again ""; then
       log "started $BG_NAME again; this install is a single container as before"
     else
@@ -420,10 +422,15 @@ bootstrap() {
   [[ $single == 0 ]] || docker rm -f "$BG_NAME" >/dev/null 2>&1 || true
   if ! hap_has_colors; then
     log "starting haproxy with $BG_HAPROXY_CFG"
+    by_hand="blue is running. Fix haproxy and start it yourself; do not run --bootstrap again"
+    { : >>"$out"; } 2>/dev/null || out=/dev/null
+    # 脱离终端：在后台进程组里读终端会被挂起，要密码时应当直接报错。这里不是进程组组长，setsid 不会 fork，退出码是命令自己的
+    ! command -v setsid >/dev/null || detach=setsid
     # 它可能留下常驻进程：不能继承锁和被忽略的信号（之后 kill 不掉），也不能占着 uninterrupted 的输出管道，否则等不到结束
-    (trap - INT TERM HUP PIPE TTOU; $BG_HAPROXY_RELOAD) >>"$LOG" 2>&1 9>&- || { log "FAILED: $BG_HAPROXY_RELOAD; its output is in $LOG"; exit 1; }
+    (trap - INT TERM HUP PIPE TTOU; $detach $BG_HAPROXY_RELOAD) >>"$out" 2>&1 9>&- ||
+      { log "FAILED: $BG_HAPROXY_RELOAD (its output is in $out). $by_hand"; exit 1; }
     for _ in $(seq 1 20); do hap_has_colors && break; sleep 0.5; done
-    hap_has_colors || { log "FAILED: haproxy admin socket $BG_HAPROXY_SOCK has no blue/green servers"; exit 1; }
+    hap_has_colors || { log "FAILED: haproxy admin socket $BG_HAPROXY_SOCK has no blue/green servers. $by_hand"; exit 1; }
   fi
   hap_set blue ready
   hap_set green maint

@@ -63,7 +63,7 @@ echo 'BG_HOST=203.0.113.10' > bluegreen/bg.env
 deploy/bluegreen/bg-deploy.sh --bootstrap
 ```
 
-`--bootstrap` 校验 haproxy 配置，停掉单容器，以 `vm2api-blue` 启动，再启动（或重载）haproxy 并指向 blue。这一次会中断一次。从停单容器起，按 Ctrl-C 或断开 SSH 也会做完。单容器等 blue 正常后才删；blue 起不来时会停掉 blue，重新启动单容器，原因看 `docker logs vm2api-blue`。
+`--bootstrap` 校验 haproxy 配置，停掉单容器，以 `vm2api-blue` 启动，再启动（或重载）haproxy 并指向 blue。这一次会中断一次。从停单容器起，按 Ctrl-C 或断开 SSH 也会做完。单容器等 blue 正常后才删；blue 起不来时会停掉 blue，重新启动单容器，原因看 `docker logs vm2api-blue`。要用 root 执行：启动 haproxy 的命令脱离终端运行，不能输密码，它的输出在 `bluegreen/deploy.log`。blue 正常但 haproxy 起不来时，修好后直接启动 haproxy，不用重跑 `--bootstrap`。
 
 ## 配置
 
