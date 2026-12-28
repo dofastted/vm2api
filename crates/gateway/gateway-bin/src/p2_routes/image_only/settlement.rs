@@ -10,6 +10,8 @@ static SETTLEMENT_SLOTS: Semaphore = Semaphore::const_new(512);
 /// How long a hold without evidence outlives its request. Recovery releases it
 /// uncharged after that, so a database outage up to this long loses no charge.
 const EVIDENCE_GRACE: Duration = Duration::from_secs(600);
+/// Longest wait for one settlement attempt. A hold gets as long past its request.
+const ATTEMPT_MAX: Duration = Duration::from_secs(8);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
 pub(super) struct Settlement {
@@ -67,15 +69,6 @@ impl Settlement {
         snapshot["quality"] = req.body["quality"].clone();
         snapshot["size"] = req.body["size"].clone();
         snapshot["reference_count"] = json!(references);
-        let reserved = reserve_image(&pool, key, id, &snapshot, max, ttl)
-            .await
-            .map_err(|e| match e {
-                ImageHoldError::Budget => error(429, "quota_exhausted"),
-                ImageHoldError::Requests => error(429, "api_key_quota_exhausted"),
-                ImageHoldError::Window => error(429, "rate_limit_exceeded"),
-                ImageHoldError::Changed => error(403, "image_key_policy_changed"),
-                _ => unavailable(),
-            })?;
         let google = req.model.provider == ImageProvider::Google;
         let model = Some(req.model.id.to_owned());
         let vm_id = if google {
@@ -128,14 +121,46 @@ impl Settlement {
             price_source: Some(quote.price_source.clone()),
             price_version: quote.price_version.clone(),
             rate_multiplier: Some(quote.rate_multiplier),
-            image_billing_snapshot: Some(snapshot),
+            image_billing_snapshot: Some(snapshot.clone()),
             ..Default::default()
         };
         let (terminal, rx) = oneshot::channel::<UsageLogRow>();
         let log_sink = dp.log_sink.clone();
         let observability = dp.observability.clone();
+        let mut bill = Self {
+            quote,
+            row,
+            usage: None,
+            reserved: None,
+            terminal: Some(terminal),
+            outcome: "failed",
+            started,
+        };
+        let key = key.clone();
+        let id = id.to_owned();
+        let (reply, held) = oneshot::channel::<Result<Self, ImageHoldError>>();
+        // The hold can commit after its request is gone, so one task owns both the
+        // hold and its settlement.
         tokio::spawn(async move {
-            let _guards = (slot, permit, inflight);
+            let guards = (slot, permit, inflight);
+            // A dead connection never answers. The limit is later than the request's
+            // own, which reports the timeout to the client.
+            let hold = reserve_image(&pool, &key, &id, &snapshot, max, ttl);
+            match tokio::time::timeout_at(deadline + ATTEMPT_MAX, hold)
+                .await
+                .unwrap_or(Err(ImageHoldError::Unavailable))
+            {
+                Ok(reserved) => {
+                    bill.reserved = reserved;
+                    // Without a request to take it, the bill drops and settles at zero.
+                    let _ = reply.send(Ok(bill));
+                }
+                Err(e) => {
+                    drop(guards);
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            }
             // `Drop` always reports, so this cannot outlive the request.
             let Ok(row) = rx.await else {
                 tracing::error!("image terminal evidence unavailable");
@@ -145,8 +170,7 @@ impl Settlement {
             // this, and the guards keep a graceful exit waiting meanwhile.
             let mut delay = Duration::from_millis(250);
             loop {
-                match tokio::time::timeout(Duration::from_secs(8), settle_image(&pool, &row)).await
-                {
+                match tokio::time::timeout(ATTEMPT_MAX, settle_image(&pool, &row)).await {
                     Ok(Ok(inserted)) => {
                         if inserted {
                             let at = current_time_ms();
@@ -177,15 +201,15 @@ impl Settlement {
                 delay = (delay * 2).min(RETRY_MAX);
             }
         });
-        Ok(Self {
-            quote,
-            row,
-            usage: None,
-            reserved,
-            terminal: Some(terminal),
-            outcome: "failed",
-            started,
-        })
+        held.await
+            .unwrap_or(Err(ImageHoldError::Unavailable))
+            .map_err(|e| match e {
+                ImageHoldError::Budget => error(429, "quota_exhausted"),
+                ImageHoldError::Requests => error(429, "api_key_quota_exhausted"),
+                ImageHoldError::Window => error(429, "rate_limit_exceeded"),
+                ImageHoldError::Changed => error(403, "image_key_policy_changed"),
+                _ => unavailable(),
+            })
     }
 
     pub fn check_budget(&mut self, count: u32) -> Result<(), Response> {
