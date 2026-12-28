@@ -467,7 +467,9 @@ impl GatewayAuthStore {
                 return true;
             }
             drop(exp);
-            self.l2_stale_until.remove(key_hash);
+            // A newer mark may have come in since.
+            self.l2_stale_until
+                .remove_if(key_hash, |_, until| *until <= now);
         }
         false
     }

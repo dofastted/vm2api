@@ -1176,6 +1176,15 @@ pub(super) async fn refresh_api_keys_pg(
     }
 }
 
+/// Begins or ends the transaction which carries the limit for PG. COMMIT also
+/// ends a transaction which has failed.
+async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreError> {
+    client
+        .batch_execute(sql)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))
+}
+
 /// One limit for all keys. After it the client is closed and not returned.
 /// Keys which were read in time still count: a key without a known hash makes
 /// the caller drop the cached records of every key.
@@ -1184,6 +1193,8 @@ async fn refresh_with_client(
     key_ids: &[String],
 ) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
     let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let begin = format!("BEGIN; {}", crate::db::LIMIT_STATEMENT_SQL);
+    let mut begun = false;
     let mut client = Some(client);
     let mut refreshed = Vec::with_capacity(key_ids.len());
     let mut refresh_failed_ids = Vec::new();
@@ -1196,8 +1207,24 @@ async fn refresh_with_client(
             refresh_failed_ids.push(id.clone());
             continue;
         };
-        let read = load_api_key_pg_with_client(open, id, true);
+        let read = async {
+            let limit = async {
+                if begun {
+                    return Ok(());
+                }
+                run(open, &begin).await
+            };
+            // Sent together, so the limit costs no round trip of its own.
+            let load = load_api_key_pg_with_client(open, id, true);
+            let read = tokio::try_join!(biased; limit, load);
+            if read.is_err() {
+                // PG refuses everything else in a failed transaction.
+                run(open, "COMMIT").await?;
+            }
+            read.map(|((), record)| record)
+        };
         let read = tokio::time::timeout_at(deadline, read).await;
+        begun = matches!(read, Ok(Ok(_)));
         match read {
             Ok(Ok(Some(rec))) => refreshed.push(rec),
             Ok(Ok(None)) => {}
@@ -1218,6 +1245,13 @@ async fn refresh_with_client(
                 drop(client.take().map(deadpool_postgres::Object::take));
                 refresh_failed_ids.push(id.clone());
             }
+        }
+    }
+    if begun && let Some(open) = &client {
+        let ended = tokio::time::timeout_at(deadline, run(open, "COMMIT")).await;
+        if !matches!(ended, Ok(Ok(()))) {
+            // Every key is read. Only the connection is in doubt.
+            drop(client.take().map(deadpool_postgres::Object::take));
         }
     }
     let applied = AppliedBillingBatch {
