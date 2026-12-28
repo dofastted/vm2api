@@ -1133,6 +1133,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "schedule_level_manual",
             manual_schedule_level_of(Some(vm))
+                .filter(|_| !is_codex)
                 .map(num)
                 .unwrap_or(Value::Null),
         )

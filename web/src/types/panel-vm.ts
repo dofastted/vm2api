@@ -1016,7 +1016,7 @@ export type Vm = {
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
-  schedule_level_mode?: 'auto' | 'manual'
+  schedule_level_mode?: 'auto' | 'manual' | 'fixed'
   /** 所属统一分组池列表（前端聚合或后端附带）。 */
   pools?: PoolBriefRef[]
   /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
@@ -1208,6 +1208,7 @@ export type PoolSeatLive = Pick<
   active_sessions?: number
   /** Rust 调度器当前生效权重等级（1–10，自动模式实时投影）。 */
   weight_tier?: number
+  openai_degraded?: boolean
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
 }

@@ -2638,6 +2638,19 @@ async fn codex_resume_after_disconnect_before_and_after_output() {
     }
 }
 
+// Codex ignores manual tiers. Without a weekly reset both slots tie, so the
+// second turn can rotate to B before A returns the scripted 429 or 503.
+pub(super) fn prefer_codex_slot_a(engine: &scheduler_core::SchedulerEngine) {
+    engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+        source: scheduler_proto::TelemetrySource::ControlPlane,
+        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+            node_key: "codex_vm:cvm-a".into(),
+            codex_weight_reset_7d_at_ms: Some(engine.now_ms() + 36 * 3_600_000),
+            ..Default::default()
+        }],
+    });
+}
+
 /// Sends two turns of one fixed client session under `key` through a fresh runner and returns
 /// what the serving account received. `switch` makes the first account answer 429.
 async fn codex_isolation_turns(
@@ -2724,6 +2737,8 @@ async fn codex_isolation_turns(
         }),
     );
     api_key.id = key.into();
+
+    prefer_codex_slot_a(runner.engine());
 
     let [session, thread, parent] = ISOLATION_IDS;
     let window = format!("{thread}:2");
@@ -3472,6 +3487,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
 
     let (runner, api_key, bans) =
         codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock), true);
+    prefer_codex_slot_a(runner.engine());
     let mut hdrs = HeaderMap::new();
     hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sw-1"));
     hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));

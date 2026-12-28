@@ -566,6 +566,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
         s.insert("rpm".into(), json!(rpm));
     }
     for field in [
+        "openai_degraded",
+        "quota_reset_7d_at_ms",
         "online_sessions",
         "held_sessions",
         "effective_max_concurrency",

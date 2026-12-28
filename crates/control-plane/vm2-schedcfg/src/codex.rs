@@ -13,7 +13,7 @@ use crate::claude::{
     is_soft_quota_temp_park_reason, normalize_model_allowlist, temp_unschedulable_state,
 };
 use crate::codex_quota_record::{self, FieldValue, newest_codex_reading};
-use crate::credential_weight::resolve_credential_schedule_level;
+use crate::credential_weight::automatic_schedule_level;
 use crate::js::{
     Js, clamp_int, coalesce, is_integer_number, is_nullish, n, opt_num, optional_positive_int,
     path, positive_int_or_null, prop, to_js_string, to_number, truthy,
@@ -1266,26 +1266,26 @@ fn quota_reset_7d_at(vm: &Value, now: f64) -> Option<f64> {
     fallback
 }
 
-/// `codexScheduleLevel(vm, now, undefined, { resetPriority, fallbackResetAt })`
-/// (codex-slot-pool.mjs:143) → `(level, auto)`. `vm` = the merged slot; `fallback_reset_at` = the
-/// engine's live `quota_reset_7d_at_ms` (`liveResetByKey.get(node_key) ?? null`).
+/// Same boundary as the monitor's `needs_recovery`. A probe result alone is inconclusive.
+pub fn needs_recovery(state: &Value) -> bool {
+    state["status"] == "degraded" || state["restricted"] == true
+}
+
+/// Codex always follows the weekly clock unless the plugin verdict fixes it at one.
 pub fn codex_schedule_level(
     vm: &Value,
     now: f64,
-    reset_priority: bool,
-    fallback_reset_at: Option<f64>,
+    _reset_priority: bool,
+    live_reset_at: Option<f64>,
 ) -> (f64, bool) {
-    let local = quota_reset_7d_at(vm, now);
-    let reset = match local {
-        Some(l) if l > now => n(l),
-        _ => match fallback_reset_at {
-            Some(f) => n(f),
-            None => opt_num(local),
-        },
-    };
-    // `manualLevel: vm?.schedule_level_manual ?? undefined`
-    let manual = prop(Some(vm), "schedule_level_manual").filter(|m| !m.is_null());
-    resolve_credential_schedule_level(vm, manual, None, Some(&reset), now, reset_priority)
+    if vm.get("openai_degradation").is_some_and(needs_recovery) {
+        return (1.0, false);
+    }
+    let reset = live_reset_at.or_else(|| quota_reset_7d_at(vm, now));
+    (
+        automatic_schedule_level(Some(&opt_num(reset)), now, true),
+        true,
+    )
 }
 
 // ------------------------------------------------------------------ scheduler-runtime.mjs
@@ -1661,7 +1661,7 @@ pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
 /// - `acct`: `findAccountForVm(vm, acctLookup)` ([`crate::claude::find_account_for_vm`]; the merge
 ///   does not touch the keys it reads, so the raw slot gives the same answer).
 /// - `live_reset_7d_ms`: `liveResetByKey.get("codex_vm:<id>")` (engine live
-///   `quota_reset_7d_at_ms` when `> 0`), used only when the slot's own 7d reset is not in the future.
+///   `quota_reset_7d_at_ms` when `> 0`), preferred over the persisted snapshot.
 /// - `runtime`: Node's `#resolveCodexRuntime(vm.id, schedSnap)` (scheduler-runtime.mjs:2635): the
 ///   decoded `codex_slot_runtime` row (`decodeCodexRuntimeRow`, db/repos/codex-runtime-repo.mjs:184;
 ///   `listAllCodexRuntimeAsync` :258 = `SELECT … FROM codex_slot_runtime ORDER BY vm_id`, every
@@ -1770,7 +1770,7 @@ pub fn build_codex_node(
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
 
-    let auto_reset = auto && ctx.reset_priority;
+    let auto_reset = auto;
     let mut node = Map::new();
     node.insert("node_key".into(), json!(node_key));
     node.insert("node_type".into(), json!("codex_vm"));
@@ -2004,6 +2004,12 @@ pub fn codex_telemetry_update(
     if let Some(used) = daily_sessions_used {
         m.insert("daily_sessions_used".into(), json!(used));
     }
+    // ControlPlane omits dynamic quota. Carry only the fallback ranking clock, never
+    // write these persisted samples into the data plane's admission windows.
+    m.insert(
+        "codex_weight_reset_7d_at_ms".into(),
+        json!(quota_reset_7d_at(vm, now).unwrap_or(0.0) as u64),
+    );
     if !omit_dynamic_quota {
         let mut q = codex_quota_details(vm, acct);
         let picked = newest_codex_reading(raw_vm, runtime, now as u64);
@@ -2436,6 +2442,47 @@ mod codex_credits_tests {
     }
 
     #[test]
+    fn codex_schedule_level_ignores_history_and_requires_a_future_week() {
+        let now = 1_800_000_000_000.0;
+        let day = 86_400_000.0;
+        let mut vm = json!({"policy":{"priority":10}, "schedule_level_manual":9,
+            "reset_5h":now+1000.0,"utilization_7d":0.98,"plan_type":"plus"});
+        for priority in [false, true] {
+            for delta in [None, Some(-1.0), Some(0.0), Some(9.0 * day)] {
+                assert_eq!(
+                    codex_schedule_level(&vm, now, priority, delta.map(|d| now + d)),
+                    (1.0, true)
+                );
+            }
+            for d in 1..=7 {
+                let reset = now + f64::from(d) * day;
+                for (ms, expected) in [
+                    (reset - 1.0, 8 - d),
+                    (reset, (7 - d).max(1)),
+                    (reset + 1.0, (7 - d).max(1)),
+                ] {
+                    assert_eq!(
+                        codex_schedule_level(&vm, now, priority, Some(ms)),
+                        (f64::from(expected), true)
+                    );
+                }
+            }
+        }
+        vm["reset_7d"] = json!(now + day);
+        for (status, restricted, expected) in [
+            ("unknown", false, 6.0),
+            ("degraded", false, 1.0),
+            ("degraded", true, 1.0),
+            ("normal", true, 1.0),
+            ("normal", false, 6.0),
+        ] {
+            vm["openai_degradation"] =
+                json!({"status":status,"restricted":restricted,"last_probe_result":"degraded"});
+            assert_eq!(codex_schedule_level(&vm, now, false, None).0, expected);
+        }
+    }
+
+    #[test]
     fn codex_sql_reset_7d_backfills_extra_and_drives_auto_weight_tier() {
         let now = 1_800_000_000_000.0;
         let reset_7d =
@@ -2481,9 +2528,9 @@ mod codex_credits_tests {
 
         ctx.reset_priority = false;
         let off = build_codex_node(&vm, Some(&rt), 0, None, None, &ctx).expect("codex node off");
-        assert_eq!(off.node["weight_tier_mode"], json!("manual"));
-        assert_eq!(off.node["weight_tier"], json!(1));
-        assert_eq!(off.node["auto_weight_tier"], Value::Null);
+        assert_eq!(off.node["weight_tier_mode"], json!("auto7d_reset"));
+        assert_eq!(off.node["weight_tier"], json!(5));
+        assert_eq!(off.node["auto_weight_tier"], json!(5));
     }
 
     #[test]

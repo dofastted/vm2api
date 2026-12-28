@@ -500,7 +500,7 @@ function scheduler(v: VendorId): SettingPage {
     ]),
     more: groups([
       G('账号', [
-        S('快重置的账号先用', p('reset_priority')),
+        !o && S('快重置的账号先用', p('reset_priority')),
         N(
           '主会话上限',
           p('max_primary_sessions'),

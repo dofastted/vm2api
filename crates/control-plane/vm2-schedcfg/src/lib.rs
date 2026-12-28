@@ -269,7 +269,7 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         default_subagents: None,
     };
     let codex_ctx = claude::SlotCtx {
-        reset_priority: codex["reset_priority"] != false,
+        reset_priority: true,
         default_primary_sessions: optional_positive_int(codex.get("max_primary_sessions")),
         default_subagents: codex["max_subagents_per_session"].as_f64(),
         ..slot_ctx
@@ -289,6 +289,18 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
                 .get(&claude::format_node_key("codex_vm", &id))
                 .copied();
             let runtime = input.codex_runtime.get(&id);
+            let mut marked;
+            let vm = if input
+                .openai_degraded
+                .as_ref()
+                .is_some_and(|states| states.contains_key(&id))
+            {
+                marked = vm.clone();
+                marked["openai_degradation"] = json!({"status":"degraded"});
+                &marked
+            } else {
+                vm
+            };
             if let Some(out) = codex::build_codex_node(vm, runtime, i, acct, live_reset, &codex_ctx)
             {
                 if let Some(version) = codex::grant_version(vm) {
@@ -511,10 +523,9 @@ pub struct TopologyInput {
     pub manifest_fs: ManifestFsHandle,
     /// Cached kernel health per slot id (`peekRustHealth(…, 60_000)`), `None` = no cache.
     pub kernel_health: Option<Map<String, Value>>,
-    /// Codex slot ids currently placed into `openai_degraded` restriction in PG
-    /// (`plugin_slot_states.restricted = TRUE`). `None` when PG was unavailable so telemetry
-    /// sync does not wipe live restriction state.
-    pub openai_degraded_restricted_vm_ids: Option<std::collections::HashSet<String>>,
+    /// Slots awaiting recovery, mapped to the independent admission restriction bit.
+    /// An unavailable schema must not clear either live decision.
+    pub openai_degraded: Option<std::collections::HashMap<String, bool>>,
     /// The config version to stamp.
     pub config_version: u64,
     /// `Date.now()`.

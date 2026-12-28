@@ -13,8 +13,8 @@ use super::js::{
     string_or_empty, trim, truthy,
 };
 use super::quota::{
-    GATE_OPEN, apply_vm_quota_config, apply_vm_quota_policy, codex_weekly_reset_ms, gate_zone,
-    hard_block_of, infer_claude_tier, parse_reset_ms, quota_from_account, quota_gate_of,
+    GATE_OPEN, apply_vm_quota_config, apply_vm_quota_policy, gate_zone, hard_block_of,
+    infer_claude_tier, parse_reset_ms, quota_from_account, quota_gate_of,
     resolve_credential_schedule_level_with_reset, resolve_tier_policy, slot_denies_fable_for_plan,
     vm_quota_view,
 };
@@ -1604,6 +1604,9 @@ pub fn enrich_vm_with(
     }
     let vid = string(v.get("id"));
     let is_codex = super::summary::is_codex_vm_val(&v);
+    if is_codex {
+        v["schedule_level_manual"] = Value::Null;
+    }
     let mut open_ai_global =
         super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
     open_ai_global["max_concurrency"] = vm2_core::routing::capacity::row(
@@ -1670,9 +1673,6 @@ pub fn enrich_vm_with(
     let live_reset_7d_ms = at(live_node, "quota_reset_7d_at_ms")
         .and_then(Value::as_f64)
         .filter(|ms| ms.is_finite() && *ms > 0.0);
-    let live_weight_tier = at(live_node, "weight_tier")
-        .and_then(Value::as_f64)
-        .filter(|wt| wt.is_finite() && (1.0..=7.0).contains(wt));
     let raw_penalty = i.node_penalties.get(&vid);
     let node_penalty = raw_penalty.filter(|p| {
         !truthy(p.get("node_type"))
@@ -1689,25 +1689,7 @@ pub fn enrich_vm_with(
         path(Some(&v), &["policy", "priority"]),
     ]);
     let (level, level_mode) = if is_codex {
-        let codex_reset = codex_weekly_reset_ms(&v, now);
-        let (mut lvl, mode) = resolve_credential_schedule_level_with_reset(
-            manual_level_v,
-            None,
-            codex_reset,
-            live_reset_7d_ms,
-            reset_priority,
-            now,
-        );
-        if mode == "auto"
-            && reset_priority
-            && codex_reset.filter(|&ms| ms > now).is_none()
-            && live_reset_7d_ms.filter(|&ms| ms > now).is_none()
-        {
-            if let Some(wt) = live_weight_tier {
-                lvl = wt;
-            }
-        }
-        (lvl, mode)
+        super::quota::codex_weight(Some(&v), i.openai_degradation.get(&vid), live_node, now)
     } else {
         let vm_reset = {
             let ms = parse_reset_ms(v.get("reset_7d"));
@@ -3471,6 +3453,52 @@ mod codex_computer_profile_tests {
     }
 
     #[test]
+    fn codex_list_and_detail_follow_the_same_verdict_and_clock() {
+        use crate::handlers::slots::{detail, list};
+        let now = 1_800_000_000_000.0;
+        let raw = json!({"id":"cx", "platform":"openai", "codex":{}, "policy":{"priority":9,"weight":17}});
+        let mut inputs = ListInputs::default();
+        inputs.live_nodes.insert(
+            "codex_vm:cx".into(),
+            json!({"quota_reset_7d_at_ms":now+36.0*3_600_000.0,"restricted":true}),
+        );
+        for (status, tier, mode) in [
+            ("unknown", 6, "auto"),
+            ("degraded", 1, "fixed"),
+            ("normal", 6, "auto"),
+        ] {
+            inputs
+                .openai_degradation
+                .insert("cx".into(), json!({"status":status,"restricted":false}));
+            let list = list::build_vm_list(
+                std::slice::from_ref(&raw),
+                &inputs,
+                crate::acl::PanelRole::Admin,
+                None,
+                now,
+            );
+            let detail = detail::build_vm_detail(
+                "cx",
+                Some(&raw),
+                &[],
+                &inputs,
+                &detail::DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                now,
+            )
+            .unwrap();
+            for row in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                assert_eq!(row["schedule_level"], tier);
+                assert_eq!(row["schedule_level_mode"], mode);
+                assert!(row["schedule_level_manual"].is_null());
+                assert_eq!(row["weight"], 17);
+            }
+        }
+    }
+
+    #[test]
     fn codex_auto_schedule_level_uses_codex_reset_7d_and_live_fallback() {
         let now = 1_800_000_000_000.0;
         let reset_2d = super::super::js::iso(now + 2.5 * 86_400_000.0);
@@ -3501,7 +3529,7 @@ mod codex_computer_profile_tests {
         assert_eq!(out_live["schedule_level"], json!(7));
         assert_eq!(out_live["schedule_level_mode"], json!("auto"));
 
-        // Manual override takes precedence.
+        // Neither legacy manual settings nor the old switch can disable weekly ranking.
         let codex_manual = json!({
             "id": "vm-c-man",
             "platform": "openai",
@@ -3510,14 +3538,37 @@ mod codex_computer_profile_tests {
             "codex_usage": { "limits": { "reset_7d_at": reset_2d } }
         });
         let out_man = enrich_vm(&codex_manual, &i, "admin", now);
-        assert_eq!(out_man["schedule_level"], json!(9));
-        assert_eq!(out_man["schedule_level_mode"], json!("manual"));
+        assert_eq!(out_man["schedule_level"], json!(5));
+        assert_eq!(out_man["schedule_level_mode"], json!("auto"));
+        assert!(out_man["schedule_level_manual"].is_null());
 
-        // reset_priority = false flattens auto to 1.
         i.routing = json!({ "pool": { "reset_priority": false } });
         let out_off = enrich_vm(&codex, &i, "admin", now);
-        assert_eq!(out_off["schedule_level"], json!(1));
+        assert_eq!(out_off["schedule_level"], json!(5));
         assert_eq!(out_off["schedule_level_mode"], json!("auto"));
+        for restricted in [false, true] {
+            i.openai_degradation.insert(
+                "vm-c-live".into(),
+                json!({"status":"degraded", "restricted":restricted}),
+            );
+            let fixed = enrich_vm(&codex_live_only, &i, "admin", now);
+            assert_eq!(fixed["schedule_level"], 1);
+            assert_eq!(fixed["schedule_level_mode"], "fixed");
+        }
+        i.openai_degradation.insert(
+            "vm-c-live".into(),
+            json!({"status":"normal","last_probe_result":"degraded"}),
+        );
+        assert_eq!(
+            enrich_vm(&codex_live_only, &i, "admin", now)["schedule_level"],
+            7
+        );
+        i.live_nodes
+            .insert("codex_vm:vm-c-live".into(), json!({"weight_tier":7}));
+        assert_eq!(
+            enrich_vm(&codex_live_only, &i, "admin", now)["schedule_level"],
+            1
+        );
     }
 
     #[test]

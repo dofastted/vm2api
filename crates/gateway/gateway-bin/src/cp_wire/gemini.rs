@@ -3274,6 +3274,7 @@ mod tests {
             session_queue_depth: 0,
             recent_rpm: 0,
             weight_tier: 5,
+            openai_degraded: None,
             sub_weight: 0,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,

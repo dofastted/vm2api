@@ -187,15 +187,29 @@ fn parse_active_hours(raw: &Value) -> Result<Value, String> {
 }
 
 /// `parseScheduleLevelInput(value)`.
-pub(crate) fn parse_schedule_level(v: &Value) -> Result<Value, String> {
+pub(crate) fn parse_schedule_level(v: &Value, is_codex: bool) -> Result<Value, String> {
     if v.is_null() || trim(&super::js::string(Some(v))).to_lowercase() == "auto" {
         return Ok(Value::Null);
+    }
+    if is_codex {
+        return Err("Codex schedule_level is managed automatically".into());
     }
     let n = number(Some(v));
     if n.fract() != 0.0 || !(1.0..=10.0).contains(&n) {
         return Err("schedule_level must be an integer from 1 to 10, null, or \"auto\"".into());
     }
     Ok(num(n))
+}
+
+#[test]
+fn single_slot_priorities_are_read_only_for_codex() {
+    for level in [json!(1), json!(7), json!("10")] {
+        assert!(parse_schedule_level(&level, true).is_err());
+        assert!(parse_schedule_level(&level, false).is_ok());
+    }
+    for level in [Value::Null, json!("auto")] {
+        assert_eq!(parse_schedule_level(&level, true), Ok(Value::Null));
+    }
 }
 
 /// `parseVmQuotaOverride(raw)`.
@@ -643,7 +657,8 @@ async fn run_patch(
         }
     }
     let level = if has_level {
-        match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null)) {
+        match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null), is_codex) {
+            Ok(_) if is_codex => None,
             Ok(v) => Some(v),
             Err(m) => return bad(&m),
         }

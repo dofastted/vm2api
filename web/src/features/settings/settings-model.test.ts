@@ -147,9 +147,9 @@ describe('settings registry', () => {
     const paths = pathsOf(v)
     const only = ONLY[v]
     const wanted = [
-      ...[...SCHEDULER, ...only.scheduler].map(
-        (key) => `vendors.${v}.scheduler.${key}`
-      ),
+      ...[...SCHEDULER, ...only.scheduler]
+        .filter((key) => v !== 'openai' || key !== 'reset_priority')
+        .map((key) => `vendors.${v}.scheduler.${key}`),
       ...[...SESSION, ...only.session].map(
         (key) => `vendors.${v}.session.${key}`
       ),

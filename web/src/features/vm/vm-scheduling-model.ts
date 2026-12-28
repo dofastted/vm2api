@@ -208,7 +208,9 @@ export function draftOf(vm: Vm): Draft {
       value: Number(vm.max_sessions ?? inherited?.max_sessions ?? 0),
     },
     level:
-      vm.schedule_level_mode === 'manual' && Number(vm.schedule_level) >= 1
+      !isCodexVm(vm) &&
+      vm.schedule_level_mode === 'manual' &&
+      Number(vm.schedule_level) >= 1
         ? Number(vm.schedule_level)
         : 'auto',
     weight: (() => {
@@ -289,7 +291,7 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
   knob('max_rpm', draft.rpm, before.rpm)
   if (isCodexVm(vm)) knob('max_sessions', draft.sessions, before.sessions)
   if (isCodexVm(vm)) knob('ws_warm_target', draft.warm, before.warm)
-  if (draft.level !== before.level) {
+  if (!isCodexVm(vm) && draft.level !== before.level) {
     body.schedule_level = draft.level === 'auto' ? null : draft.level
   }
   if (

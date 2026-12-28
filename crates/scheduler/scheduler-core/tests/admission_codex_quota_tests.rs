@@ -638,6 +638,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
                 node_key: CompactString::const_new("codex_vm:oai_t9"),
                 quota_util_5h_pct: Some(85.0),
                 quota_reset_5h_at_ms: Some(Some(t0_ms + 60_000)),
+                quota_reset_7d_at_ms: Some(Some(t0_ms + 3_600_000)),
                 ..Default::default()
             },
         ],
@@ -674,7 +675,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         vec![UnavailableReason::LicenseInvalid]
     );
 
-    // OpenAI Codex: Tier-9 quota-gated stays Available+restricted(QuotaGateReached) sunk below Tier-8!
+    // The 5h gate still sinks the higher weekly tier below its unrestricted peer.
     let oai = live.main_pools.get(&MainPoolKind::Openai).unwrap();
     assert_eq!(oai.strategy, IntraTierStrategy::Fill);
     assert_eq!(oai.available_count, 2);
@@ -1800,6 +1801,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
                 node_key: CompactString::const_new("codex_vm:c_t9"),
                 quota_util_5h_pct: Some(0.0),
                 quota_util_7d_pct: Some(91.0),
+                quota_reset_7d_at_ms: Some(Some(t0_ms + 3_600_000)),
                 ..Default::default()
             },
             NodeTelemetryUpdate {

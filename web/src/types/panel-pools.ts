@@ -69,7 +69,7 @@ export type MemberRole = 'active' | 'standby'
 
 export type PoolBindingMode = 'strict_pool' | 'legacy_scope'
 
-export type WeightTierMode = 'manual' | 'auto_7d_reset' | 'auto'
+export type WeightTierMode = 'manual' | 'auto_7d_reset' | 'auto' | 'fixed'
 
 export type SchedulerPoolMember = {
   pool_id?: string
