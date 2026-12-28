@@ -1,6 +1,6 @@
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import type { VmProxySnap } from '@/types/panel-vm'
-import { type ApiError, api, isApiError } from '@/lib/api'
+import { ApiError, api, isApiError } from '@/lib/api'
 import type { ProxyScheme } from '@/features/proxies/proxy-scheme'
 import {
   proxyBindLimit,
@@ -155,18 +155,37 @@ function rejectedText(error: ApiError, proxies: VmProxySnap[]): string {
   }
 }
 
-/** 只提交增减，由接口套用到当前名单，不覆盖别处同时做的修改。 */
+/**
+ * 只提交增减，由接口套用到当前名单，不覆盖别处同时做的修改。
+ * 旧版后端不认识这两个字段，会返回成功和原名单，所以要核对返回的名单。
+ */
 export async function changeDegradedPool({
   add = [],
   remove = [],
 }: DegradedPoolChange) {
-  return api('/api/panel/proxies/config', {
-    method: 'PUT',
-    body: JSON.stringify({
-      degraded_pool_add: add,
-      degraded_pool_remove: remove,
-    }),
-  })
+  const saved = await api<ProxyPoolPayload['config']>(
+    '/api/panel/proxies/config',
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        degraded_pool_add: add,
+        degraded_pool_remove: remove,
+      }),
+    }
+  )
+  const ids = saved?.degraded_pool_ids
+  // 接口会去掉编号首尾的空格和空编号；先移除再加入，两边都有的编号会留下。
+  const added = add.map((id) => id.trim()).filter(Boolean)
+  const removed = remove
+    .map((id) => id.trim())
+    .filter((id) => !added.includes(id))
+  if (
+    !ids ||
+    added.some((id) => !ids.includes(id)) ||
+    removed.some((id) => ids.includes(id))
+  )
+    throw new ApiError('返回的名单和这次修改不一致，请刷新页面后重试', 200)
+  return saved
 }
 
 export type DegradedPoolImport = {
