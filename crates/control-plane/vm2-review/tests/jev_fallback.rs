@@ -621,7 +621,7 @@ fn scripted(
 }
 
 const PRIMARY: &str = "https://api.typesafe.ai/v1/systemone";
-const BACKUP: &str = "https://heyroute.ai/v1/chat/completions";
+const BACKUP: &str = "https://example.com/v1/chat/completions";
 
 async fn ask(client: &JevClient, text: &str, cfg: &Value) -> Verdict {
     client

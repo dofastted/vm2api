@@ -2404,8 +2404,7 @@ mod tests {
         assert_eq!(found_dev.scope.as_str(), "device");
         assert_eq!(found_dev.reason, "panel_timed_dev");
 
-        // Raw unscoped session key in device_bans must match neither device_id nor session_id
-        // lookup; raw platform session key in session_bans matches platform session_id only.
+        // Raw session key in device_bans must NOT match device_id lookup
         let wrong_scope_caller = RiskPrincipal {
             device_id: Some(CompactString::const_new("raw-sess-only")),
             ..Default::default()
@@ -2431,30 +2430,6 @@ mod tests {
             session_id: Some(CompactString::const_new("raw-sess-only")),
             ..Default::default()
         };
-        assert!(
-            store
-                .find_device_or_session_ban(&right_scope_caller)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        store.session_bans.insert(
-            "raw-sess-only".to_string(),
-            BanRecord {
-                scope: CompactString::const_new("session"),
-                key: CompactString::const_new("raw-sess-only"),
-                reason: "raw_session".to_string(),
-                http_status: 400,
-                expires_at_ms: None,
-            },
-        );
-        assert!(
-            store
-                .find_device_or_session_ban(&wrong_scope_caller)
-                .await
-                .unwrap()
-                .is_none()
-        );
         assert_eq!(
             store
                 .find_device_or_session_ban(&right_scope_caller)

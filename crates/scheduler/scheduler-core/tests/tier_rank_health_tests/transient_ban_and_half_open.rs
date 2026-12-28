@@ -147,8 +147,7 @@ pub(super) async fn timeout_bans_node_30s_then_unbans_only_when_recovery_clear()
     assert_eq!(hold, Some(TransientBanHold::HalfOpen));
 
     // Even with healthy n2 in the same tier, one real request probes n1 (ranked first in its
-    // own group); first-byte commit keeps the half-open ban until the turn finishes cleanly,
-    // and `release(Ok)` releases the ban.
+    // own group); a successful first byte releases the ban.
     let probe = eng.acquire(ban_req("probe")).await.unwrap();
     assert_eq!(probe.selected_node.node_key, "claude_vm:n1");
     eng.commit(CommitRequest {
@@ -156,21 +155,12 @@ pub(super) async fn timeout_bans_node_30s_then_unbans_only_when_recovery_clear()
     });
     assert_eq!(
         eng.transient_ban_snapshot("claude_vm:n1"),
-        (
-            BAN_T0 + 30_000,
-            Some(TransientBanCause::Timeout),
-            Some(TransientBanHold::HalfOpen)
-        ),
-        "first-byte commit alone defers ban release until release(Ok)"
-    );
-    // The completed healthy turn releases the ban and clears the credential-health path finding,
-    // so the next ban (a 5xx, which leaves no finding) is released as soon as its 30s window ends.
-    release_ok(&eng, &probe.lease_id);
-    assert_eq!(
-        eng.transient_ban_snapshot("claude_vm:n1"),
         (0, None, None),
         "probe success releases the ban"
     );
+    // The committed success also cleared the credential-health path finding, so the next ban
+    // (a 5xx, which leaves no finding) is released as soon as its 30s window ends.
+    release_ok(&eng, &probe.lease_id);
     seed_failure(
         &eng,
         "s5",

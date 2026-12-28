@@ -907,7 +907,7 @@ pub fn jev_scope_configured(jev: Option<&JevConfig>) -> bool {
 /// Whether any account of `platform` (`claude`, `gpt`, `google`, `api`) can be in scope.
 pub fn jev_scope_waits(jev: Option<&JevConfig>, platform: &str) -> bool {
     let Some(j) = jev else {
-        return matches!(platform, "claude" | "google");
+        return platform == "claude";
     };
     if !jev_scope_configured(jev) {
         return match platform {
@@ -927,7 +927,7 @@ pub fn jev_scope_waits(jev: Option<&JevConfig>, platform: &str) -> bool {
 }
 
 /// The one account-scope decision: the gate, the upstream write-back and the panel all use it.
-/// AFO defaults to Anthropic and Google accounts;
+/// With nothing configured only Anthropic accounts are in scope (plus the platforms switched on);
 /// a configured scope is a strict union of `platform:plan`, `platform:all` and named accounts.
 /// No account context matches nothing.
 pub fn jev_account_in_scope(jev: Option<&JevConfig>, account: Option<&Value>) -> bool {
@@ -972,25 +972,23 @@ mod tests {
     }
 
     #[test]
-    fn empty_scope_defaults_to_anthropic_and_google_and_respects_switches() {
+    fn empty_scope_covers_only_anthropic_until_a_platform_is_switched_on() {
         let claude = json!({"id": "vm-1", "platform": "anthropic"});
         let gpt = json!({"id": "vm-2", "platform": "openai", "plan_type": "plus"});
         let google = json!({"id": "gem-1", "platform": "google"});
         let api = json!({"id": "ep-1", "platform": "api"});
         let c = cfg(json!({"enabled": true}));
         assert!(hits(&c, claude.clone()));
-        assert!(hits(&c, google.clone()));
-        assert!(jev_account_in_scope(None, Some(&js(google.clone()))));
-        for other in [&gpt, &api] {
+        for other in [&gpt, &google, &api] {
             assert!(!hits(&c, other.clone()), "{other}");
         }
         assert!(!jev_account_in_scope(Some(&c), None));
 
-        let c = cfg(json!({"google_platform_enabled": false}));
-        assert!(!hits(&c, google.clone()) && hits(&c, claude.clone()));
+        let c = cfg(json!({"google_platform_enabled": true}));
+        assert!(hits(&c, google.clone()) && hits(&c, claude.clone()));
         assert!(!hits(&c, gpt.clone()) && !hits(&c, api.clone()));
         let c = cfg(json!({"openai_platform_enabled": true}));
-        assert!(hits(&c, gpt) && hits(&c, google) && !hits(&c, api));
+        assert!(hits(&c, gpt) && !hits(&c, google) && !hits(&c, api));
     }
 
     #[test]
