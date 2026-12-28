@@ -11989,9 +11989,6 @@ class Host:
                         stop(identifier)
                     except (OSError, subprocess.SubprocessError):
                         failed = True
-            # Daemon request threads may exit between snapshot and fsync.
-            if seq := getattr(self, "_save_seq", 0):
-                self._flush_saved_state(seq, self.environments)
         if failed:
             raise RuntimeError("Gemini child cleanup failed")
 
@@ -12081,10 +12078,9 @@ class Host:
         with self.lock:
             self._cleanup_locked()
 
-    def _cleanup_locked(self, steps=None, deadline=None, *, probe=True, probe_live=None):
-        effective_probe = probe if probe_live is None else probe_live
+    def _cleanup_locked(self, steps=None, deadline=None, *, probe=True):
         if steps is None:
-            steps = self._cleanup_steps_locked(probe=effective_probe)
+            steps = self._cleanup_steps_locked(probe=probe)
         for _ in steps:
             if deadline is not None and time.monotonic() >= deadline:
                 return steps
