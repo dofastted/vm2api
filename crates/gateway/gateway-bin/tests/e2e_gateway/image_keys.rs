@@ -1,6 +1,7 @@
 use super::fixtures::TempDir;
 use super::fixtures::http::resp_json_and_status;
 use super::fixtures::pg::{TestPg, seed_e2e_pg};
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, request::Builder};
@@ -9,12 +10,14 @@ use gateway_bin::{
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    DbBackend, FleetSnapshotStore, KeyMode, VmRuntimeRecord, hmac_sha256_hex,
+    ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DbBackend, FleetSnapshotStore,
+    KeyMode, PgPool, StoreError, VmRuntimeRecord, build_pg_pool, hmac_sha256_hex,
     resolve_api_key_hash_secret,
 };
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 
 const IMAGE: &str = "sk-vm-image-test";
@@ -2365,6 +2368,13 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         drop(result);
         let log = wait_log(&id).await;
         assert_eq!(log["outcome"], "cancelled", "{log}");
+        let sql = format!(
+            "SELECT status::bigint, error_code, {} FROM usage_logs WHERE request_id=$1",
+            vm2_store::usage_health::sla_error_pred()
+        );
+        let row = db.query_one(&sql, &[&id]).await.unwrap();
+        let noted: (i64, String, bool) = (row.get(0), row.get(1), row.get(2));
+        assert_eq!(noted, (499, "client_cancelled".to_owned(), false));
         assert_eq!(log["delivered_images"], u32::from(stream));
         assert_eq!(log["charged_requests"], u32::from(stream));
         assert_eq!(log["actual_usd"], expected);
@@ -2569,86 +2579,195 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     pg.cleanup().await;
 }
 
-#[tokio::test]
-async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
-    use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
-    use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::{TcpListener, TcpStream};
-    let Some(pg) = TestPg::open("image_leave").await else {
-        return;
-    };
-    seed(&pg).await;
-    let tmp = TempDir::new("img-leave");
-    let mut wired = image_runtime(&pg, &tmp).await;
-    wire_image_clients(&mut wired, &tmp);
-    let engine = wired.dataplane.engine.clone();
-    image_topology(&engine, true);
-    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(handover.clone(), Some(wired.dataplane.clone()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            GatewayListener(listener),
-            build_gateway_router(state).into_make_service_with_connect_info::<GatewayConnection>(),
-        )
-        .await
-        .unwrap()
-    });
-    let db = pg.pool.get().await.unwrap();
-    // Stops a hold inside its COMMIT for as long as `gate` locks `committed`.
-    db.batch_execute(
-        "UPDATE api_keys SET rpm=0 WHERE id='images';
-         CREATE TABLE committed (request_id TEXT NOT NULL);
-         CREATE FUNCTION note_commit() RETURNS trigger LANGUAGE plpgsql SET lock_timeout=0 AS $$
-         BEGIN INSERT INTO committed VALUES (NEW.request_id); RETURN NULL; END $$;
-         CREATE CONSTRAINT TRIGGER note_commit AFTER INSERT ON image_billing_holds
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit()",
-    )
-    .await
-    .unwrap();
-    let gate = pg.pool.get().await.unwrap();
-    let close_gate = "BEGIN; LOCK TABLE committed IN SHARE MODE";
-    let blocked = "SELECT EXISTS (SELECT FROM pg_locks
-                   WHERE relation='committed'::regclass AND NOT granted)";
-    let wait = async |sql: &str| {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !db.query_one(sql, &[]).await.unwrap().get::<_, bool>(0) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("never true: {sql}"))
-    };
-    let body = json!({"model":"gpt-image-2.6-flare","prompt":"draw"});
+/// Image holds get their own connections here, so a test can count or occupy them.
+struct OwnBillingPool(Arc<dyn AuthStore>, PgPool);
 
-    gate.batch_execute(close_gate).await.unwrap();
-    let text = body.to_string();
-    let mut client = TcpStream::connect(addr).await.unwrap();
-    client
-        .write_all(
-            format!(
-                "POST /v1/images/generations HTTP/1.1\r\nhost: {addr}\r\n\
-                 authorization: Bearer {IMAGE}\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\n\r\n{text}",
-                text.len()
+#[async_trait]
+impl AuthStore for OwnBillingPool {
+    fn image_billing_pool(&self) -> Option<&PgPool> {
+        Some(&self.1)
+    }
+    async fn authenticate_api_key(
+        &self,
+        raw: &str,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        self.0.authenticate_api_key(raw).await
+    }
+    async fn acquire_concurrency(
+        &self,
+        key: &str,
+        max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.0.acquire_concurrency(key, max).await
+    }
+    async fn acquire_key_and_user_concurrency(
+        &self,
+        key: &str,
+        key_max: u32,
+        user: Option<&str>,
+        user_max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.0
+            .acquire_key_and_user_concurrency(key, key_max, user, user_max)
+            .await
+    }
+    async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+        self.0.record_billing_delta(delta).await
+    }
+}
+
+const CLOSE_GATE: &str = "BEGIN; LOCK TABLE committed IN SHARE MODE";
+const BLOCKED: &str = "SELECT EXISTS (SELECT FROM pg_locks
+                       WHERE relation='committed'::regclass AND NOT granted)";
+
+/// A served gateway. A hold stops inside its COMMIT for as long as `CLOSE_GATE` is in force.
+struct HoldGateway {
+    pg: TestPg,
+    tmp: TempDir,
+    wired: WiredGatewayRuntime,
+    handover: Arc<HandoverCoordinator>,
+    billing: PgPool,
+    addr: std::net::SocketAddr,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl HoldGateway {
+    async fn open(tag: &str) -> Option<Self> {
+        use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
+        let pg = TestPg::open(tag).await?;
+        seed(&pg).await;
+        let tmp = TempDir::new(tag);
+        let mut wired = image_runtime(&pg, &tmp).await;
+        wire_image_clients(&mut wired, &tmp);
+        image_topology(&wired.dataplane.engine, true);
+        let billing = build_pg_pool(&pg.url, 2).unwrap();
+        let auth = wired.dataplane.auth_store.clone();
+        wired.dataplane.auth_store = Arc::new(OwnBillingPool(auth, billing.clone()));
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let state = GatewayHttpState::new(handover.clone(), Some(wired.dataplane.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                GatewayListener(listener),
+                build_gateway_router(state)
+                    .into_make_service_with_connect_info::<GatewayConnection>(),
             )
-            .as_bytes(),
+            .await
+            .unwrap()
+        });
+        let db = pg.pool.get().await.unwrap();
+        db.batch_execute(
+            "UPDATE api_keys SET rpm=0 WHERE id='images';
+             CREATE TABLE committed (request_id TEXT NOT NULL);
+             CREATE FUNCTION note_commit() RETURNS trigger LANGUAGE plpgsql SET lock_timeout=0 AS $$
+             BEGIN INSERT INTO committed VALUES (NEW.request_id); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER note_commit AFTER INSERT ON image_billing_holds
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit()",
         )
         .await
         .unwrap();
-    wait(blocked).await;
-    assert_eq!(engine.node_inflight("codex_vm:o"), 1);
-    drop(client);
-    // The request owns the lease, so its end shows that the gateway dropped the request.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while engine.node_inflight("codex_vm:o") != 0 {
+        drop(db);
+        Some(Self {
+            pg,
+            tmp,
+            wired,
+            handover,
+            billing,
+            addr,
+            server,
+        })
+    }
+
+    /// Sends one image request and leaves its answer unread.
+    async fn send(&self) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let text = json!({"model":"gpt-image-2.6-flare","prompt":"draw"}).to_string();
+        let mut client = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST /v1/images/generations HTTP/1.1\r\nhost: {}\r\n\
+                     authorization: Bearer {IMAGE}\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n{text}",
+                    self.addr,
+                    text.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn refused(&self, status: u16, code: &str) {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/v1/images/generations", self.addr))
+            .bearer_auth(IMAGE)
+            .json(&json!({"model":"gpt-image-2.6-flare","prompt":"draw"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{code}");
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["code"], code, "{error}");
+    }
+
+    async fn close(mut self) {
+        self.server.abort();
+        self.wired.stop_background_jobs();
+        self.pg.cleanup().await;
+    }
+}
+
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the gateway did not notice the disconnect");
+    .unwrap_or_else(|_| panic!("never true: {what}"))
+}
+
+/// Status, final state, error code, whether it counts as a service error, and the snapshot of
+/// the only request whose hold was committed.
+async fn committed_log(db: &PgPool) -> ((i64, String, String, bool), Value) {
+    let sql = format!(
+        "SELECT status::bigint, final_state, error_code, {}, image_billing_snapshot
+         FROM usage_logs JOIN committed USING (request_id)",
+        vm2_store::usage_health::sla_error_pred()
+    );
+    let db = db.get().await.unwrap();
+    let row = db.query_one(&sql, &[]).await.unwrap();
+    ((row.get(0), row.get(1), row.get(2), row.get(3)), row.get(4))
+}
+
+#[tokio::test]
+async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
+    let Some(gateway) = HoldGateway::open("image_leave").await else {
+        return;
+    };
+    let engine = gateway.wired.dataplane.engine.clone();
+    let handover = gateway.handover.clone();
+    let db = gateway.pg.pool.get().await.unwrap();
+    let gate = gateway.billing.get().await.unwrap();
+    let wait = async |sql: &str| {
+        until(sql, async || {
+            db.query_one(sql, &[]).await.unwrap().get::<_, bool>(0)
+        })
+        .await;
+    };
+    gate.batch_execute(CLOSE_GATE).await.unwrap();
+    let client = gateway.send().await;
+    wait(BLOCKED).await;
+    assert_eq!(engine.node_inflight("codex_vm:o"), 1);
+    drop(client);
+    // The request owns the lease, so its end shows that the gateway dropped the request.
+    until("the gateway noticed the disconnect", async || {
+        engine.node_inflight("codex_vm:o") == 0
+    })
+    .await;
     let tracked = handover.in_flight_count();
     gate.batch_execute("ROLLBACK").await.unwrap();
     wait("SELECT EXISTS (SELECT FROM committed)").await;
@@ -2673,56 +2792,125 @@ async fn image_hold_is_released_when_the_client_leaves_during_its_commit() {
     assert_eq!(row.get::<_, f64>(5), 0.0);
     // A graceful exit had to wait for the settlement.
     assert_eq!(tracked, 1);
-    let log: Value = db
-        .query_one(
-            "SELECT image_billing_snapshot FROM usage_logs JOIN committed USING (request_id)",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    let (noted, log) = committed_log(&gateway.billing).await;
     assert_eq!(log["delivered_images"], 0, "{log}");
     assert_eq!(log["charged_requests"], 0, "{log}");
     assert_eq!(log["actual_usd"], 0.0, "{log}");
+    // The same as for a client which leaves during the delivery, and no fault of the service.
+    let cancelled = (
+        499_i64,
+        "cancelled".to_owned(),
+        "client_cancelled".to_owned(),
+        false,
+    );
+    assert_eq!(noted, cancelled);
 
-    // The client still learns why a hold was refused, or that it took too long.
-    let http = reqwest::Client::new();
-    let refused = async |status: u16, code: &str| {
-        let response = http
-            .post(format!("http://{addr}/v1/images/generations"))
-            .bearer_auth(IMAGE)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status, "{code}");
-        let error: Value = response.json().await.unwrap();
-        assert_eq!(error["error"]["code"], code, "{error}");
-    };
+    // The client still learns why a hold was refused.
     db.batch_execute("UPDATE api_keys SET quota=0.03 WHERE id='images'")
         .await
         .unwrap();
-    refused(429, "quota_exhausted").await;
-    db.batch_execute("UPDATE api_keys SET quota=0 WHERE id='images'")
-        .await
-        .unwrap();
-    // A COMMIT which never answers must not keep the guards for good.
+    gateway.refused(429, "quota_exhausted").await;
+    drop((db, gate));
+    gateway.close().await;
+}
+
+#[tokio::test]
+async fn image_hold_of_a_timed_out_request_is_released_or_ended_in_pg() {
+    let Some(gateway) = HoldGateway::open("image_late").await else {
+        return;
+    };
+    let handover = &gateway.handover;
+    let auth = gateway.wired.dataplane.auth_store.clone();
+    let turn = async || {
+        auth.acquire_key_and_user_concurrency("images", 1, None, 0)
+            .await
+            .is_ok()
+    };
     std::fs::write(
-        tmp.path.join("routing.json"),
+        gateway.tmp.path.join("routing.json"),
         r#"{"failover":{"total_retry_deadline_ms":3000}}"#,
     )
     .unwrap();
-    wired.store.runtime_view.reload_routing_now();
-    gate.batch_execute(close_gate).await.unwrap();
-    refused(504, "gateway_timeout").await;
+    gateway.wired.store.runtime_view.reload_routing_now();
+    // One connection watches, the other one keeps the gate.
+    let db = gateway.pg.pool.get().await.unwrap();
+    let gate = gateway.pg.pool.get().await.unwrap();
+
+    // The hold is committed after the 504, but before its own limit of eight more seconds.
+    gate.batch_execute(CLOSE_GATE).await.unwrap();
+    gateway.refused(504, "gateway_timeout").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((handover.in_flight_count(), turn().await), (1, false));
+    gate.batch_execute("ROLLBACK").await.unwrap();
+    assert!(handover.wait_inflight_drain(Duration::from_secs(10)).await);
+    assert!(turn().await, "the key still counts the request");
+    let (noted, log) = committed_log(&gateway.billing).await;
+    let failed = (502_i64, "failed".to_owned(), "failed".to_owned(), true);
+    assert_eq!(noted, failed);
+    assert_eq!(log["charged_requests"], 0, "{log}");
+    assert_eq!(log["actual_usd"], 0.0, "{log}");
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM image_billing_holds), quota_used
+             FROM api_keys WHERE id='images'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, f64>(1)), (0, 0.0));
+
+    // A COMMIT which never answers must keep neither the guards nor its connection.
+    let before = gateway.billing.status().size;
+    gate.batch_execute(CLOSE_GATE).await.unwrap();
+    gateway.refused(504, "gateway_timeout").await;
     assert_eq!(handover.in_flight_count(), 1);
     assert!(handover.wait_inflight_drain(Duration::from_secs(20)).await);
-    wait(blocked).await;
+    let mut blocked = true;
+    for _ in 0..60 {
+        blocked = db.query_one(BLOCKED, &[]).await.unwrap().get(0);
+        if !blocked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let closed = before - gateway.billing.status().size;
+    assert_eq!((blocked, closed), (false, 1), "COMMIT left in PG, closed");
     gate.batch_execute("ROLLBACK").await.unwrap();
     drop((db, gate));
-    server.abort();
-    wired.stop_background_jobs();
-    pg.cleanup().await;
+    gateway.close().await;
+}
+
+#[tokio::test]
+async fn image_request_which_ended_leaves_the_queue_for_a_connection() {
+    let Some(gateway) = HoldGateway::open("image_queue").await else {
+        return;
+    };
+    let billing = &gateway.billing;
+    let busy = (billing.get().await.unwrap(), billing.get().await.unwrap());
+    let client = gateway.send().await;
+    until("the hold waits for a connection", async || {
+        billing.status().waiting == 1
+    })
+    .await;
+    assert_eq!(gateway.handover.in_flight_count(), 1);
+    drop(client);
+    // The pool itself would let it wait for ten seconds.
+    let left = gateway.handover.wait_inflight_drain(Duration::from_secs(4));
+    assert!(left.await, "it still waits for a connection");
+    drop(busy);
+    let db = billing.get().await.unwrap();
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM image_billing_holds),
+                    (SELECT count(*) FROM committed), (SELECT count(*) FROM usage_logs)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let counts: [i64; 3] = std::array::from_fn(|i| row.get(i));
+    assert_eq!(counts, [0, 0, 0], "holds, committed holds, logs");
+    drop(db);
+    gateway.close().await;
 }
 
 #[tokio::test]
