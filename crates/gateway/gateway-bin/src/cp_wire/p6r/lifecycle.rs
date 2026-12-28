@@ -705,4 +705,64 @@ mod tests {
             [(&*id, "revoked", "imported"), (&*id, "revoked", "revoked")]
         );
     }
+
+    /// During a handover both instances hold the slot's row, and only one of them hears of its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_ended_by_another_instance_is_not_active_again() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let (pool, store) = codex_store(&url).await;
+        let tracker = LifecycleTracker::new();
+        let flusher = FlusherLifecycleStore(vm2_store::flushers::LifecycleFlusher::new(store));
+        tracker.call(import("old"));
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+        // The other instance ends it.
+        let at = "2026-01-01T00:00:00.000Z";
+        let ended = pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE credential_lifecycles SET status = 'swapped', last_state = 'swapped',
+                    ended_at = $1, end_reason = 'account_swapped', active_since = NULL, updated_at = $1
+                 WHERE slot_id = 'old' AND active_since IS NOT NULL",
+                &[&at],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ended, 1);
+
+        // This one still has it active, and writes a new row and its event in the same batch.
+        tracker.call(TrackerCall::CredentialRefresh {
+            slot_id: "old".into(),
+            provider: "openai".into(),
+            ok: true,
+        });
+        tracker.call(import("new"));
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+
+        let c = pool.get().await.unwrap();
+        let old = c
+            .query_one(
+                "SELECT status, ended_at, active_since, updated_at FROM credential_lifecycles
+                 WHERE slot_id = 'old'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let new = c
+            .query_one(
+                "SELECT l.status, e.event_type FROM credential_lifecycles l
+                 JOIN credential_lifecycle_events e USING (lifecycle_id) WHERE l.slot_id = 'new'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!((new.get(0), new.get(1)), ("active", "imported"));
+        assert_eq!(
+            (old.get(0), old.get(1), old.get(2), old.get(3)),
+            ("swapped", Some(at), None::<&str>, at)
+        );
+    }
 }

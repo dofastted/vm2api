@@ -3779,6 +3779,79 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
 }
 
 #[tokio::test]
+async fn cancelled_scheduler_drain_ends_in_pg_and_closes_its_connection() {
+    let Some(pg) = TestPg::open("drain_cut").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        daily_session_creations: vec![scheduler_proto::DailySessionCreationDto {
+            platform: CompactString::const_new("anthropic"),
+            account_key: CompactString::const_new("acc-1"),
+            day_key: CompactString::const_new("2026-12-08"),
+            session_id: CompactString::const_new("sess-cut"),
+            vm_id: CompactString::const_new("vm1"),
+            created_at_ms: 50_000,
+        }],
+        ..Default::default()
+    };
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE vm_daily_session_creations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let waiting = async || -> i64 {
+        locker
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                 WHERE relation=to_regclass('vm_daily_session_creations') AND NOT granted",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let mut persist = Box::pin(store.persist_drain_outcome(&batch));
+    let reached = async {
+        while waiting().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut persist => panic!("the drain did not wait for the lock"),
+        () = reached => {}
+    }
+    drop(persist);
+    // PG learns of it a moment later.
+    for _ in 0..40 {
+        if waiting().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (mut busy, mut idle) = (0, Vec::new());
+    for _ in 0..pg.pool.status().available {
+        let client = pg.pool.get().await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"));
+        busy += usize::from(answer.await.is_err());
+        idle.push(client);
+    }
+    assert_eq!(
+        (waiting().await, busy),
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    drop(idle);
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    // Nobody acknowledged the batch, so it comes again and is new to PG.
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 1);
+    drop(locker);
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn credential_health_states_persist_drain_and_load_roundtrip() {
     let Some(pg) = TestPg::open("cred_health").await else {
         return;

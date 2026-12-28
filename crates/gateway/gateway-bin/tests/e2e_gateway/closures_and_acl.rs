@@ -1117,6 +1117,7 @@ pub(crate) async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e
 /// fresh `SchedulerEngine` + `WiredGatewayRuntime::open` without Node push.
 #[cfg(unix)]
 pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e() {
+    use gateway_store::{CredentialLifecycleDelta, SidebandObservabilitySink as _};
     use scheduler_proto::{
         AcquireRequest, ApiKeyScope, CommitRequest, ModelFamily, PoolBindingMode, ReleaseOutcome,
         ReleaseRequest, StickyQuery,
@@ -1324,16 +1325,41 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
         "committed sticky binding must produce a dirty delta before SIGTERM"
     );
 
+    // The usage flush waits for a lock and must not use up the time of the scheduler state.
+    let locker = pg.pool.get().await.unwrap();
+    for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+        if name.contains("credential_lifecycle") {
+            locker.batch_execute(sql).await.unwrap();
+        }
+    }
+    locker
+        .batch_execute("BEGIN; LOCK TABLE credential_lifecycles IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    wired1
+        .store
+        .observability
+        .record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "ep1".into(),
+            provider: "anthropic".into(),
+            is_success: true,
+            http_status: 200,
+            ..Default::default()
+        });
+
     let handover = HandoverCoordinator::new(GatewayRole::Leader, None);
-    handover
-        .finalize_sigterm_with_persistence(
-            Some(&wired1.dataplane.log_sink),
-            Some(&wired1.store.auth),
-            Some(&engine1),
-            Some(&wired1.store.scheduler_store),
-            Some(&wired1.store.observability),
-        )
-        .await;
+    let mut last = Box::pin(handover.finalize_sigterm_with_persistence(
+        Some(&wired1.dataplane.log_sink),
+        Some(&wired1.store.auth),
+        Some(&engine1),
+        Some(&wired1.store.scheduler_store),
+        Some(&wired1.store.observability),
+    ));
+    let stopped = tokio::time::timeout(Duration::from_secs(3), &mut last).await;
+    assert!(
+        stopped.is_err(),
+        "the usage flush did not wait for the lock"
+    );
     assert_eq!(
         engine1.health().dirty_deltas,
         0,
@@ -1353,6 +1379,9 @@ pub(crate) async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hyd
             .get(0)
     };
     assert_eq!(persisted_count, 1);
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    last.await;
+    drop(locker);
 
     // Instance 2 (cold restart): opens SAME PostgreSQL schema -> auto-hydrates sticky binding at startup!
     let engine2 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
