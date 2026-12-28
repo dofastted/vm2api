@@ -3943,3 +3943,791 @@ fn quota_and_metadata_frames_leave_the_responses_stream_replayable() {
         .unwrap();
     assert!(decoder.has_started_output());
 }
+
+/// `ResponseItem` as official Codex (`rust-v0.174.0`, `protocol/src/models.rs`) deserializes and
+/// replays it: anything not listed here never comes back on the next turn.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CodexClientItem {
+    Message {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        role: String,
+        content: Vec<CodexClientContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
+    },
+    Reasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        summary: Vec<CodexClientReasoningPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<CodexClientReasoningPart>>,
+        encrypted_content: Option<String>,
+    },
+    FunctionCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        arguments: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_function_args: Option<Vec<String>>,
+        call_id: String,
+    },
+    CustomToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        call_id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        input: String,
+    },
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CodexClientContent {
+    OutputText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotations: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logprobs: Option<Vec<Value>>,
+    },
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CodexClientReasoningPart {
+    SummaryText { text: String },
+    ReasoningText { text: String },
+}
+
+/// What the Codex kernel compares before it sends only the increment
+/// (`kin-codex-kernel`, `continuation/history.rs::fields`), with the same normalization.
+fn codex_history_fields(item: &Value) -> Value {
+    let kind = item["type"].as_str().unwrap();
+    let fields: &[&str] = match kind {
+        "message" => &[
+            "encrypted_content",
+            "status",
+            "id",
+            "role",
+            "content",
+            "phase",
+        ],
+        "reasoning" => &["id", "summary", "content", "encrypted_content"],
+        "function_call" => &[
+            "encrypted_content",
+            "status",
+            "id",
+            "name",
+            "namespace",
+            "arguments",
+            "encrypted_function_args",
+            "call_id",
+        ],
+        "custom_tool_call" => &[
+            "encrypted_content",
+            "id",
+            "status",
+            "call_id",
+            "name",
+            "namespace",
+            "input",
+        ],
+        other => panic!("unexpected item {other}"),
+    };
+    let or_empty = |value: &Value| match value {
+        Value::Null => json!([]),
+        value => value.clone(),
+    };
+    let mut out = json!({ "type": kind });
+    for field in fields {
+        out[*field] = match (kind, *field, &item[*field]) {
+            (_, "status", status) if kind != "reasoning" && status == "completed" => Value::Null,
+            ("message", "content", parts) => parts
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| {
+                    json!({
+                        "type": part["type"],
+                        "text": part["text"],
+                        "annotations": or_empty(&part["annotations"]),
+                        "logprobs": or_empty(&part["logprobs"]),
+                    })
+                })
+                .collect(),
+            ("reasoning", "content", content) => or_empty(content),
+            (_, _, value) => value.clone(),
+        };
+    }
+    out
+}
+
+/// The frames Codex sends for one finished output item, deltas split so nothing arrives whole.
+fn codex_item_frames(index: usize, item: &Value) -> Vec<Value> {
+    let id = &item["id"];
+    let mut added = item.clone();
+    let added_obj = added.as_object_mut().unwrap();
+    added_obj.remove("encrypted_content");
+    added_obj.remove("encrypted_function_args");
+    let mut frames = Vec::new();
+    let deltas = |frames: &mut Vec<Value>, event: &str, part: usize, text: &str| {
+        let mid = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map_or(0, |(at, _)| at);
+        for piece in [&text[..mid], &text[mid..]] {
+            if !piece.is_empty() {
+                frames.push(json!({"type": event, "output_index": index, "item_id": id,
+                    "content_index": part, "summary_index": part, "delta": piece}));
+            }
+        }
+    };
+    match item["type"].as_str().unwrap() {
+        "message" => {
+            added["content"] = json!([]);
+            added["status"] = json!("in_progress");
+            for (n, part) in item["content"].as_array().unwrap().iter().enumerate() {
+                let at = |event: &str| json!({"type": event, "output_index": index, "item_id": id, "content_index": n});
+                let text = part["text"].as_str().unwrap();
+                let mut opened = at("response.content_part.added");
+                opened["part"] = json!({"type": "output_text", "text": "", "annotations": []});
+                frames.push(opened);
+                deltas(&mut frames, "response.output_text.delta", n, text);
+                let mut text_done = at("response.output_text.done");
+                text_done["text"] = json!(text);
+                frames.push(text_done);
+                let mut part_done = at("response.content_part.done");
+                part_done["part"] = part.clone();
+                frames.push(part_done);
+            }
+        }
+        "reasoning" => {
+            added["summary"] = json!([]);
+            for (field, event) in [
+                ("content", "response.reasoning_text.delta"),
+                ("summary", "response.reasoning_summary_text.delta"),
+            ] {
+                for (n, part) in item[field].as_array().into_iter().flatten().enumerate() {
+                    deltas(&mut frames, event, n, part["text"].as_str().unwrap());
+                }
+            }
+        }
+        kind => {
+            let (field, event) = if kind == "custom_tool_call" {
+                ("input", "response.custom_tool_call_input")
+            } else {
+                ("arguments", "response.function_call_arguments")
+            };
+            let raw = item[field].as_str().unwrap();
+            added[field] = json!("");
+            added["status"] = json!("in_progress");
+            deltas(&mut frames, &format!("{event}.delta"), 0, raw);
+            frames.push(
+                json!({"type": format!("{event}.done"), "output_index": index,
+                "item_id": id, (field): raw}),
+            );
+        }
+    }
+    frames.insert(
+        0,
+        json!({"type": "response.output_item.added", "output_index": index, "item": added}),
+    );
+    frames.push(json!({"type": "response.output_item.done", "output_index": index, "item": item}));
+    frames
+}
+
+fn codex_turn_frames(items: &[Value], terminal_output: Value) -> Vec<Value> {
+    let mut frames = vec![json!({"type": "response.created",
+        "response": {"id": "resp_replay", "model": "gpt-6.3-astra"}})];
+    for (index, item) in items.iter().enumerate() {
+        frames.extend(codex_item_frames(index, item));
+    }
+    frames.push(json!({"type": "response.completed", "response": {
+        "id": "resp_replay", "status": "completed", "output": terminal_output}}));
+    frames
+}
+
+/// Parallel calls: the second one runs between the first one's arguments and its finished item.
+fn overlap_codex_calls(frames: &mut [Value]) {
+    let done = |id: &str| {
+        frames
+            .iter()
+            .position(|f| f["type"] == "response.output_item.done" && f["item"]["id"] == id)
+            .unwrap()
+    };
+    let (first, second) = (done("fc_sealed_args"), done("fc_plain_args"));
+    frames[first..second].rotate_left(1);
+}
+
+/// Decodes upstream frames and returns, per upstream frame, the Responses frames the client got.
+fn codex_responses_client_frames(account: &str, frames: &[Value]) -> Vec<Vec<Value>> {
+    use gateway_proto::wire::{
+        ClientStreamEncoder as _, openai_responses::OpenAiResponsesStreamEncoder,
+    };
+    let mut decoder = ResponsesUpstreamEventDecoder::for_codex(account);
+    let mut encoder = OpenAiResponsesStreamEncoder::new_sse();
+    frames
+        .iter()
+        .map(|frame| {
+            let mut events = Vec::new();
+            decoder
+                .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+                .unwrap();
+            let mut sse = bytes::BytesMut::new();
+            for event in events {
+                encoder.encode(event, &mut sse).unwrap();
+            }
+            std::str::from_utf8(&sse)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+/// Official Codex builds its history from `output_item.done` only.
+fn codex_client_history(client_frames: &[Vec<Value>]) -> Vec<Value> {
+    client_frames
+        .iter()
+        .flatten()
+        .filter(|frame| frame["type"] == "response.output_item.done")
+        .map(|frame| {
+            let item: CodexClientItem = serde_json::from_value(frame["item"].clone()).unwrap();
+            serde_json::to_value(item).unwrap()
+        })
+        .collect()
+}
+
+/// Sends `history` as the next turn and returns the `input` the gateway puts on the wire.
+fn codex_next_turn_input(history: &[Value], ctx: &SlotContext) -> Vec<Value> {
+    use gateway_proto::wire::{InboundParser as _, openai_responses::OpenAiResponsesWireParser};
+    let mut input = vec![json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "go"}]})];
+    input.extend(history.iter().cloned());
+    for item in history {
+        let output_kind = match item["type"].as_str() {
+            Some("function_call") => "function_call_output",
+            Some("custom_tool_call") => "custom_tool_call_output",
+            _ => continue,
+        };
+        input.push(json!({"type": output_kind, "call_id": item["call_id"], "output": "ok"}));
+    }
+    let body = json!({"model": "gpt-6.3-astra", "input": input, "store": false, "stream": true});
+    let request = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let out = CodexOAuthBuilder::new()
+        .with_envelope_config(CodexKernelEnvelopeConfig {
+            raw_inbound_body: Some(body),
+            ..CodexKernelEnvelopeConfig::default()
+        })
+        .fill(&AttemptDraft::from_shared(Arc::new(request)), ctx)
+        .unwrap();
+    assert!(out.payload.is_raw_passthrough());
+    let sent = out.transport_envelope.unwrap()["body"]["input"].clone();
+    sent.as_array().unwrap().clone()
+}
+
+fn codex_slot(account: &str) -> SlotContext {
+    let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "replay-slot");
+    ctx.account_id = account.into();
+    ctx
+}
+
+fn codex_replay_items(tag: &str) -> Vec<Value> {
+    let sealed = |kind: &str| format!("gAAAAA-{tag}-{kind}");
+    vec![
+        json!({"type": "reasoning", "id": "rs_sealed", "encrypted_content": sealed("reasoning"),
+            "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Check"}]}),
+        json!({"type": "message", "id": "msg_parts", "role": "assistant", "status": "completed",
+        "phase": "commentary", "encrypted_content": sealed("message"),
+        "content": [
+            {"type": "output_text", "text": "第一段。", "annotations": [], "logprobs": []},
+            {"type": "output_text", "text": "Second part",
+                "annotations": [
+                    {"type": "url_citation", "start_index": 0, "end_index": 6, "url": "https://example.com", "title": "t"},
+                    {"type": "future_citation", "index": 3}
+                ],
+                "logprobs": [{"token": "Second", "logprob": -0.1, "bytes": [83], "top_logprobs": []}]}
+        ]}),
+        json!({"type": "function_call", "id": "fc_sealed_args", "call_id": "call_1", "status": "completed",
+            "namespace": "collaboration", "name": "send_message",
+            "arguments": json!({"target": "worker", "message": sealed("args")}).to_string(),
+            "encrypted_function_args": ["message"], "encrypted_content": sealed("function")}),
+        json!({"type": "function_call", "id": "fc_plain_args", "call_id": "call_2", "status": "completed",
+            "namespace": "collaboration", "name": "send_message",
+            "arguments": "{\"target\":\"worker\",\"message\":\"hi\"}", "encrypted_function_args": []}),
+        json!({"type": "function_call", "id": "fc_no_field", "call_id": "call_3", "status": "completed",
+            "name": "lookup", "arguments": "{\"q\": 1}"}),
+        json!({"type": "custom_tool_call", "id": "ctc_sealed", "call_id": "call_4", "status": "completed",
+            "name": "exec", "input": "echo \"hi\"\n", "encrypted_content": sealed("custom")}),
+    ]
+}
+
+fn assert_codex_history_matches(upstream: &[Value], sent: &[Value], case: &str) {
+    let mismatches: Vec<String> = upstream
+        .iter()
+        .filter_map(|item| {
+            let want = codex_history_fields(item);
+            let got = sent
+                .iter()
+                .find(|sent| sent["id"] == item["id"])
+                .map_or(Value::Null, codex_history_fields);
+            (got != want).then(|| format!("{}\n  upstream {want}\n  replayed {got}", item["id"]))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{case}: replayed history differs from what the upstream produced:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn codex_output_items_replay_with_every_field_the_kernel_compares() {
+    let items = codex_replay_items("replay");
+    for (case, terminal_output, overlap) in [
+        ("empty terminal output", json!([]), false),
+        ("terminal output repeats every item", json!(items), false),
+        ("parallel calls overlap", json!([]), true),
+    ] {
+        let mut frames = codex_turn_frames(&items, terminal_output);
+        if overlap {
+            overlap_codex_calls(&mut frames);
+        }
+        let client = codex_responses_client_frames("acct-replay", &frames);
+        let history = codex_client_history(&client);
+        let ids: Vec<&Value> = history.iter().map(|item| &item["id"]).collect();
+        let upstream_ids: Vec<&Value> = items.iter().map(|item| &item["id"]).collect();
+        assert_eq!(ids, upstream_ids, "{case}");
+        let sent = codex_next_turn_input(&history, &codex_slot("acct-replay"));
+        assert_codex_history_matches(&items, &sent, case);
+        let completed = client.last().unwrap().last().unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_codex_history_matches(&items, output, case);
+    }
+}
+
+#[test]
+fn codex_output_items_replay_unusual_but_valid_shapes() {
+    let items = [
+        json!({"type": "function_call", "id": "fc_empty", "call_id": "call_empty",
+            "status": "completed", "name": "ping", "arguments": ""}),
+        json!({"type": "function_call", "id": "fc_cut", "call_id": "call_cut",
+            "status": "incomplete", "name": "ping", "arguments": "{\"a\":"}),
+        json!({"type": "custom_tool_call", "id": "ctc_cut", "call_id": "call_cut",
+            "status": "incomplete", "name": "exec", "input": ""}),
+        json!({"type": "message", "id": "msg_cut", "role": "assistant", "status": "incomplete",
+            "content": [{"type": "output_text", "text": "cut", "annotations": []}]}),
+        json!({"type": "reasoning", "id": "rs_open", "summary": [
+            {"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Check"}]}),
+        json!({"type": "reasoning", "id": "rs_blank", "encrypted_content": "gAAAAA-blank-part",
+            "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": ""}]}),
+    ];
+    let mut replayed = Vec::new();
+    for item in &items {
+        let frames = codex_turn_frames(std::slice::from_ref(item), json!([]));
+        let history = codex_client_history(&codex_responses_client_frames("acct-shapes", &frames));
+        replayed.extend(codex_next_turn_input(&history, &codex_slot("acct-shapes")));
+    }
+    assert_codex_history_matches(&items, &replayed, "unusual shapes");
+}
+
+/// The upstream takes reasoning input only with an empty `content`. A client that is handed the raw
+/// text replays it, and once the sealed blob is stripped nothing downstream removes it any more.
+#[test]
+fn codex_raw_reasoning_text_never_returns_as_reasoning_content() {
+    let raw = json!({"type": "reasoning", "id": "rs_raw", "encrypted_content": "gAAAAA-raw-reasoning",
+        "summary": [{"type": "summary_text", "text": "Short"}],
+        "content": [{"type": "reasoning_text", "text": "Long"}]});
+    let mut unsealed = raw.clone();
+    unsealed
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_content");
+    let mut switched = codex_slot("acct-other");
+    switched.slot_switched = true;
+    for item in [raw, unsealed] {
+        let frames = codex_turn_frames(std::slice::from_ref(&item), json!([]));
+        let history = codex_client_history(&codex_responses_client_frames("acct-raw", &frames));
+        // Still visible to the user, as summary text.
+        assert_eq!(
+            history[0]["summary"],
+            json!([{"type": "summary_text", "text": "LongShort"}])
+        );
+        for ctx in [codex_slot("acct-raw"), switched.clone()] {
+            let sent = codex_next_turn_input(&history, &ctx);
+            let sent = sent.iter().find(|i| i["id"] == "rs_raw").unwrap();
+            assert!(sent.get("content").is_none(), "{sent}");
+        }
+    }
+}
+
+/// Masking, redaction or truncation may change the text on its way out. The upstream original must
+/// not bring the hidden text back, nor may a sealed field be paired with text it does not cover.
+#[test]
+fn codex_items_whose_text_changed_on_the_way_out_keep_the_rebuilt_shape() {
+    use gateway_proto::wire::{
+        ClientStreamEncoder as _, openai_responses::OpenAiResponsesStreamEncoder,
+    };
+    let item = |raw: Value| {
+        let mut raw = raw;
+        raw["encrypted_content"] = json!("gAAAAA-covers-secret");
+        raw
+    };
+    let mut frames = codex_turn_frames(
+        &[
+            item(
+                json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "a secret"}, {"type": "output_text", "text": "b"}]}),
+            ),
+            item(
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "send",
+                "arguments": "{\"message\":\"secret\"}", "encrypted_function_args": ["message"]}),
+            ),
+            item(
+                json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_2", "name": "exec",
+                "input": "secret"}),
+            ),
+        ],
+        json!([]),
+    );
+    // Raw reasoning that never streamed was never masked either.
+    let unseen = json!({"type": "response.output_item.done", "output_index": 3, "item": {
+        "type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan"}],
+        "content": [{"type": "reasoning_text", "text": "secret"}]}});
+    frames.insert(frames.len() - 1, unseen);
+
+    let mut decoder = ResponsesUpstreamEventDecoder::for_codex("acct-masked");
+    let mut events = Vec::new();
+    for frame in &frames {
+        // Whole words per delta, so the stand-in mask below sees them.
+        let mut frame = frame.clone();
+        if frame["type"].as_str().unwrap().ends_with(".delta") {
+            continue;
+        }
+        if let Some(added) = frame
+            .get_mut("item")
+            .filter(|item| item["status"] == "in_progress")
+        {
+            added["encrypted_content"] = Value::Null;
+        }
+        decoder
+            .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+            .unwrap();
+    }
+    let mut encoder = OpenAiResponsesStreamEncoder::new_sse();
+    let mut sse = bytes::BytesMut::new();
+    for mut event in events {
+        match &mut event {
+            FlatStreamEvent::TextDelta { text, .. } => *text = text.replace("secret", "***"),
+            FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } => {
+                *partial_json = partial_json.replace("secret", "***");
+            }
+            _ => {}
+        }
+        encoder.encode(event, &mut sse).unwrap();
+    }
+    let sse = std::str::from_utf8(&sse).unwrap();
+    assert_eq!(sse.matches("event: response.output_item.done").count(), 4);
+    assert!(sse.contains("a ***b"));
+    for hidden in ["secret", "gAAAAA", "encrypted_function_args"] {
+        assert!(!sse.contains(hidden), "{hidden} in {sse}");
+    }
+}
+
+#[test]
+fn codex_finished_call_still_reaches_the_client_when_the_turn_fails() {
+    let items = codex_replay_items("failed");
+    let mut frames = codex_turn_frames(&items[2..3], json!([]));
+    frames.truncate(frames.len() - 2);
+    assert_eq!(
+        frames.last().unwrap()["type"],
+        "response.function_call_arguments.done"
+    );
+    frames.push(json!({"type": "response.failed",
+        "response": {"error": {"code": "server_error", "message": "boom"}}}));
+    let client = codex_responses_client_frames("acct-failed", &frames);
+    let tail: Vec<&Value> = client.last().unwrap().iter().map(|f| &f["type"]).collect();
+    assert_eq!(tail, ["response.output_item.done", "response.failed"]);
+    assert_eq!(
+        codex_client_history(&client)[0]["arguments"],
+        items[2]["arguments"]
+    );
+}
+
+#[test]
+fn codex_deltas_reach_the_client_before_their_item_is_done() {
+    let items = codex_replay_items("live");
+    let frames = codex_turn_frames(&items, json!([]));
+    let client = codex_responses_client_frames("acct-live", &frames);
+    let kinds: Vec<&str> = client
+        .iter()
+        .flatten()
+        .filter_map(|frame| frame["type"].as_str())
+        .collect();
+    let mut from = 0;
+    for item in &items {
+        let index = frames
+            .iter()
+            .position(|f| {
+                f["type"] == "response.output_item.added" && f["item"]["id"] == item["id"]
+            })
+            .unwrap();
+        let first_delta = (index..)
+            .find(|&at| frames[at]["type"].as_str().unwrap().ends_with(".delta"))
+            .unwrap();
+        // The delta leaves with the very upstream frame that carried it.
+        let live = client[first_delta].last().unwrap();
+        assert_eq!(
+            live["delta"], frames[first_delta]["delta"],
+            "{}",
+            item["id"]
+        );
+        assert_eq!(live["item_id"], item["id"]);
+        let delta = from
+            + kinds[from..]
+                .iter()
+                .position(|k| k.ends_with(".delta"))
+                .unwrap();
+        let done = from
+            + kinds[from..]
+                .iter()
+                .position(|k| *k == "response.output_item.done")
+                .unwrap();
+        assert!(delta < done, "{}: {kinds:?}", item["id"]);
+        from = done + 1;
+    }
+}
+
+#[test]
+fn codex_terminal_replay_neither_repeats_nor_replaces_finished_items() {
+    let mut items = codex_replay_items("terminal");
+    // A closing message stays open on the client side until the terminal event itself.
+    items.push(
+        json!({"type": "message", "id": "msg_last", "role": "assistant", "status": "completed",
+        "phase": "final_answer", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}),
+    );
+    // The gateway has no Responses output for this item, so client indexes run behind upstream ones.
+    let skipped = json!({"type": "local_shell_call", "id": "lsh_1", "call_id": "call_sh",
+        "status": "completed", "action": {"type": "exec", "command": ["ls"]}});
+    let mut upstream = items.clone();
+    upstream.insert(2, skipped);
+    let mut frames = vec![json!({"type": "response.created",
+        "response": {"id": "resp_replay", "model": "gpt-6.3-astra"}})];
+    for (index, item) in upstream.iter().enumerate() {
+        if item["type"] == "local_shell_call" {
+            frames.push(
+                json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+            );
+        } else {
+            frames.extend(codex_item_frames(index, item));
+        }
+    }
+    let mut repeated = upstream.clone();
+    for item in &mut repeated {
+        item["encrypted_content"] = json!("gAAAAA-terminal-differs");
+    }
+    frames.push(json!({"type": "response.completed", "response": {
+        "id": "resp_replay", "status": "completed", "output": repeated}}));
+
+    let client = codex_responses_client_frames("acct-terminal", &frames);
+    let history = codex_client_history(&client);
+    assert_eq!(history.len(), items.len());
+    assert_codex_history_matches(&items, &history, "terminal replay");
+}
+
+#[test]
+fn codex_sealed_output_fields_return_only_to_the_account_that_issued_them() {
+    let items = codex_replay_items("owner");
+    let client = codex_responses_client_frames("acct-owner", &codex_turn_frames(&items, json!([])));
+    let history = codex_client_history(&client);
+
+    let same = codex_next_turn_input(&history, &codex_slot("acct-owner"));
+    assert_codex_history_matches(&items, &same, "same account");
+
+    let mut switched = codex_slot("acct-other");
+    switched.slot_switched = true;
+    let mut purified = codex_slot("acct-other");
+    purified.session_purified = true;
+    for ctx in [codex_slot("acct-other"), switched, purified] {
+        let sent = codex_next_turn_input(&history, &ctx);
+        let find = |id: &str| sent.iter().find(|item| item["id"] == id).unwrap();
+        for item in &sent {
+            assert!(item.get("encrypted_content").is_none(), "leaked: {item}");
+        }
+        assert!(
+            find("fc_sealed_args")
+                .get("encrypted_function_args")
+                .is_none()
+        );
+        // An empty list seals nothing; it only says the message was sent in the clear.
+        assert_eq!(find("fc_plain_args")["encrypted_function_args"], json!([]));
+        assert_eq!(find("msg_parts")["content"], history[1]["content"]);
+        for call in ["call_1", "call_2", "call_3", "call_4"] {
+            let kinds: Vec<&str> = sent
+                .iter()
+                .filter(|item| item["call_id"] == call)
+                .filter_map(|item| item["type"].as_str())
+                .collect();
+            assert_eq!(kinds.len(), 2, "{call}: {kinds:?}");
+        }
+    }
+
+    // Each field alone, on a session nobody marked as switched: only its own recorded owner can
+    // tell, with no reasoning blob nearby to give the history away.
+    let fields = ["encrypted_content", "encrypted_function_args"];
+    for (id, field) in [
+        ("msg_parts", fields[0]),
+        ("fc_sealed_args", fields[0]),
+        ("fc_sealed_args", fields[1]),
+        ("ctc_sealed", fields[0]),
+    ] {
+        let mut item = history.iter().find(|i| i["id"] == id).unwrap().clone();
+        item.as_object_mut()
+            .unwrap()
+            .retain(|key, _| key == field || !fields.contains(&key.as_str()));
+        for (account, kept) in [("acct-owner", true), ("acct-other", false)] {
+            let sent = codex_next_turn_input(std::slice::from_ref(&item), &codex_slot(account));
+            let sent = sent.iter().find(|i| i["id"] == id).unwrap();
+            assert_eq!(sent.get(field).is_some(), kept, "{id} {field} on {account}");
+        }
+    }
+}
+
+#[test]
+fn codex_sealed_output_fields_with_unknown_owner_follow_the_reasoning_rule() {
+    use gateway_proto::wire::openai_responses::mark_codex_encrypted_content_invalid;
+
+    let sealed = |history: &[Value]| -> Vec<bool> {
+        history
+            .iter()
+            .filter(|item| item["type"] != "reasoning")
+            .map(|item| {
+                item.get("encrypted_content").is_some()
+                    || item["encrypted_function_args"] == json!(["message"])
+            })
+            .collect()
+    };
+    // Never decoded here, as after a gateway restart: nobody recorded who issued these.
+    let history = codex_replay_items("unknown");
+    let kept = codex_next_turn_input(&history, &codex_slot("acct-any"));
+    assert_codex_history_matches(&history, &kept, "unknown owner, same session");
+
+    let mut switched = codex_slot("acct-any");
+    switched.slot_switched = true;
+    assert!(!sealed(&codex_next_turn_input(&history, &switched)).contains(&true));
+
+    // The list names a parameter that is not there: no ciphertext to look up, so the session decides.
+    let unnamed = json!({"type": "function_call", "id": "fc_unnamed", "call_id": "call_unnamed",
+        "name": "send_message", "arguments": "{}", "encrypted_function_args": ["message"]});
+    for (ctx, kept) in [(codex_slot("acct-any"), true), (switched.clone(), false)] {
+        let sent = codex_next_turn_input(std::slice::from_ref(&unnamed), &ctx);
+        assert_eq!(sealed(&sent).contains(&true), kept);
+    }
+
+    // The upstream refused this history, and only its reasoning blob gets marked for the retry.
+    mark_codex_encrypted_content_invalid(history[0]["encrypted_content"].as_str().unwrap());
+    assert!(!sealed(&codex_next_turn_input(&history, &codex_slot("acct-any"))).contains(&true));
+
+    // A sealed message without text has nothing left to send.
+    let mut empty = json!({"type": "message", "id": "msg_empty", "role": "assistant",
+        "content": [], "encrypted_content": "gAAAAA-unknown-empty"});
+    let sent = codex_next_turn_input(std::slice::from_ref(&empty), &switched);
+    assert!(sent.iter().all(|item| item["id"] != "msg_empty"));
+    empty["content"] = json!([{"type": "output_text", "text": "kept"}]);
+    let sent = codex_next_turn_input(std::slice::from_ref(&empty), &switched);
+    assert!(sent.iter().any(|item| item["id"] == "msg_empty"));
+}
+
+#[test]
+fn codex_item_fidelity_leaves_other_client_protocols_unchanged() {
+    use gateway_proto::wire::ClientStreamEncoder;
+    use gateway_proto::wire::anthropic::AnthropicStreamEncoder;
+    use gateway_proto::wire::gemini::GeminiStreamEncoder;
+    use gateway_proto::wire::openai_chat::OpenAiChatStreamEncoder;
+
+    let items = codex_replay_items("protocols");
+    let mut frames = codex_turn_frames(&items, json!(items));
+    overlap_codex_calls(&mut frames);
+
+    // `new()` is the API-direct decoder, which this path never touches.
+    let run = |mut decoder: ResponsesUpstreamEventDecoder,
+               encoder: &mut dyn ClientStreamEncoder|
+     -> Vec<Vec<Value>> {
+        frames
+            .iter()
+            .map(|frame| {
+                let mut events = Vec::new();
+                decoder
+                    .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+                    .unwrap();
+                let mut sse = bytes::BytesMut::new();
+                for event in events {
+                    encoder.encode(event, &mut sse).unwrap();
+                }
+                std::str::from_utf8(&sse)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .map(|mut value| {
+                        value.as_object_mut().unwrap().remove("created");
+                        value
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let encoders: [fn() -> Box<dyn ClientStreamEncoder>; 3] = [
+        || Box::new(OpenAiChatStreamEncoder::new()),
+        || Box::new(AnthropicStreamEncoder::new()),
+        || Box::new(GeminiStreamEncoder::new(true)),
+    ];
+    for make in encoders {
+        let codex = run(
+            ResponsesUpstreamEventDecoder::for_codex("acct-protocols"),
+            make().as_mut(),
+        );
+        let direct = run(ResponsesUpstreamEventDecoder::new(), make().as_mut());
+        assert!(codex.iter().flatten().count() > items.len());
+        assert_eq!(codex, direct);
+    }
+
+    // The API-direct decoder hands no original to the Responses encoder either.
+    let mut direct = ResponsesUpstreamEventDecoder::new().with_account_id("acct-protocols");
+    let mut events = Vec::new();
+    for frame in &frames {
+        direct
+            .decode_chunk(frame["type"].as_str(), &frame.to_string(), &mut events)
+            .unwrap();
+    }
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        FlatStreamEvent::ItemMeta {
+            upstream_item: Some(_),
+            ..
+        }
+    )));
+}

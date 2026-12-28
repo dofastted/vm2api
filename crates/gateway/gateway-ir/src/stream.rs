@@ -213,7 +213,20 @@ pub enum FlatStreamEvent {
         revised_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         has_output_logprobs: bool,
+        /// Codex upstream only; every encoder except the Responses one ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_item: Option<UpstreamItem>,
     },
+}
+
+/// The upstream Responses item behind a flat block. The Codex kernel sends only the increment when
+/// the client replays each item as issued, so the Responses encoder needs the original.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamItem {
+    /// `output_item.done` is still to come, possibly after `ToolCallEnd`.
+    Pending,
+    Done(Box<Value>),
 }
 
 impl FlatStreamEvent {
@@ -537,6 +550,7 @@ impl FlatResultCollector {
                 item_id,
                 revised_prompt,
                 has_output_logprobs,
+                upstream_item: _,
             } => {
                 if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
                     self.item_meta_ids.entry(index).or_insert(id);

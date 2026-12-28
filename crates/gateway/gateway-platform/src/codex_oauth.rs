@@ -23,8 +23,8 @@ use gateway_ir::{
     extract_custom_tool_raw_input,
 };
 use gateway_proto::wire::openai_responses::{
-    codex_encrypted_content_allowed_on_account, is_responses_video_item,
-    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
+    codex_encrypted_content_allowed_on_account, codex_sealed_function_args,
+    is_responses_video_item, sanitize_codex_client_metadata_map, serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::ser::SerializeMap;
@@ -2065,6 +2065,45 @@ fn is_responses_video_state(item: &Value) -> bool {
     item["type"] == "input_video_reference" || is_responses_video_item(item)
 }
 
+/// Drops the sealed fields `account` did not issue from a replayed message or tool call, under the
+/// ownership rule of `reasoning.encrypted_content`. A tool call always stays, paired with its output.
+/// Returns `false` when nothing but the sealed content was there to send.
+fn strip_foreign_sealed_fields(item: &mut Value, account: &str, foreign_history: bool) -> bool {
+    let allowed =
+        |enc: &str| codex_encrypted_content_allowed_on_account(enc, account, foreign_history);
+    let content_sealed = item["encrypted_content"]
+        .as_str()
+        .is_some_and(|enc| !allowed(enc));
+    // An empty list says the arguments are plain text; it seals nothing.
+    let args_sealed = item["encrypted_function_args"]
+        .as_array()
+        .is_some_and(|names| !names.is_empty())
+        && {
+            let args = codex_sealed_function_args(item);
+            (args.is_empty() && foreign_history) || !args.iter().all(|arg| allowed(arg))
+        };
+    let Some(obj) = item.as_object_mut() else {
+        return true;
+    };
+    if args_sealed {
+        obj.remove("encrypted_function_args");
+    }
+    if content_sealed {
+        obj.remove("encrypted_content");
+        let is_call = matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("function_call" | "custom_tool_call")
+        );
+        let has_content = match obj.get("content") {
+            Some(Value::Array(parts)) => !parts.is_empty(),
+            Some(Value::String(text)) => !text.is_empty(),
+            _ => false,
+        };
+        return is_call || has_content;
+    }
+    true
+}
+
 fn sanitize_native_codex_input_items(
     items: &mut Vec<Value>,
     ctx: &SlotContext,
@@ -2073,6 +2112,16 @@ fn sanitize_native_codex_input_items(
     target_scope: &str,
     force_compatible_tools: bool,
 ) {
+    let account = ctx.account_id.as_str();
+    // One blob this account cannot read means the history came from elsewhere, so unrecorded blobs
+    // are not trusted either. The `invalid_encrypted_content` retry marks reasoning blobs only.
+    let foreign_history = switched_or_purified
+        || items.iter().any(|item| {
+            item["encrypted_content"].as_str().is_some_and(|enc| {
+                !enc.trim().is_empty()
+                    && !codex_encrypted_content_allowed_on_account(enc, account, false)
+            })
+        });
     items.retain_mut(|item| {
         if is_gateway_marked_gemini_reasoning_item_raw(item) {
             return false;
@@ -2126,6 +2175,9 @@ fn sanitize_native_codex_input_items(
                         }
                     }
                 }
+            }
+            None | Some("message" | "function_call" | "custom_tool_call") => {
+                return strip_foreign_sealed_fields(item, account, foreign_history);
             }
             Some("additional_tools") => {
                 if let Some(Value::Array(tools)) = obj.get_mut("tools") {
