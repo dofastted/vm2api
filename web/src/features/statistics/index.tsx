@@ -153,7 +153,7 @@ function StatisticsDashboard({
               className='min-h-[120px]'
               comparisons={vsYesterday(
                 overview?.todayActualCost,
-                overview?.yesterdayCost
+                overview?.yesterdayActualCost
               )}
             />
             <BentoMetricCard

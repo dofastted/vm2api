@@ -15,7 +15,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         return {
           isLoading: false,
           error: null,
-          data: { todayCost: 12.5, todayActualCost: 18.75, yesterdayCost: 10 },
+          data: { todayActualCost: 18.75, yesterdayActualCost: 10 },
         }
       }
       return { isLoading: false, error: null, data: { role: 'admin' } }
@@ -33,9 +33,17 @@ vi.mock('./bento', () => ({
   BentoGrid: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }))
 vi.mock('./metric-card', () => ({
-  BentoMetricCard: ({ title, value }: { title: string; value: number }) => (
+  BentoMetricCard: ({
+    title,
+    value,
+    comparisons,
+  }: {
+    title: string
+    value: number
+    comparisons?: { value: number }[]
+  }) => (
     <div>
-      {title}:{value}
+      {title}:{value}:{comparisons?.[0]?.value}
     </div>
   ),
 }))
@@ -46,9 +54,8 @@ vi.mock('./statistics-chart-card', () => ({ StatisticsChartCard: () => null }))
 vi.mock('./tenant-usage', () => ({ TenantUsage: () => null }))
 
 describe('statistics today cost basis', () => {
-  it('shows what was charged even when the base price differs', () => {
+  it('compares what was charged today with what was charged yesterday', () => {
     const html = renderToStaticMarkup(<StatisticsPage />)
-    expect(html).toContain('今日实扣:18.75')
-    expect(html).not.toContain('12.5')
+    expect(html).toContain('今日实扣:18.75:88')
   })
 })

@@ -443,7 +443,8 @@ export type ActiveSession = {
   lastStatus: number | null
   lastDurationMs: number | null
   totalTokens: number
-  totalCost: number
+  /** 窗口内实扣。 */
+  totalActualCost: number
   /** 该会话当前是否有进行中的请求。 */
   in_progress?: boolean
   inProgress?: boolean
@@ -472,7 +473,7 @@ export type UsageLogsOverview = {
   /** 近 1 分钟请求数。 */
   rpm: number
   todayRequests: number
-  todayCost: number
+  /** 今日实扣。 */
   todayActualCost: number
   todayErrors: number
   todayTokens: number
@@ -488,6 +489,6 @@ export type UsageLogsOverview = {
   todayAvgTtftMs: number | null
   /** 昨日同一时刻之前的累计，用于「较昨日同期」。 */
   yesterdayRequests: number
-  yesterdayCost: number
+  yesterdayActualCost: number
   yesterdayAvgDurationMs: number | null
 }
