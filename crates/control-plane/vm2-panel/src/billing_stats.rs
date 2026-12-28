@@ -2055,10 +2055,12 @@ mod tests {
     #[tokio::test]
     async fn singleflight_dropped_caller_still_completes_and_clears_inflight() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mut opts = gateway_store::PgPoolOptions::default();
-        opts.connect_timeout = std::time::Duration::from_millis(200);
-        opts.create_timeout = std::time::Duration::from_millis(200);
-        opts.wait_timeout = std::time::Duration::from_millis(200);
+        let opts = gateway_store::PgPoolOptions {
+            connect_timeout: std::time::Duration::from_millis(200),
+            create_timeout: std::time::Duration::from_millis(200),
+            wait_timeout: std::time::Duration::from_millis(200),
+            ..Default::default()
+        };
         let pool =
             gateway_store::build_pg_pool_with_options("postgres://127.0.0.1:1/unused", &opts)
                 .expect("pool");
