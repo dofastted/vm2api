@@ -23,15 +23,15 @@ use gateway_ir::{
     extract_custom_tool_raw_input,
 };
 use gateway_proto::wire::openai_responses::{
-    codex_encrypted_content_allowed_on_account, codex_encrypted_content_owner_key,
-    codex_sealed_arg_names, codex_sealed_function_args, is_responses_video_item,
-    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
+    claim_codex_ciphertext, codex_ciphertext_claim, codex_encrypted_content_allowed_on_account,
+    codex_encrypted_content_owner, codex_sealed_arg_names, decode_compaction_summary,
+    is_compaction_block_type, is_responses_video_item, sanitize_codex_client_metadata_map,
+    serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
-use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -739,6 +739,7 @@ impl CodexOAuthBuilder {
                 })]);
             }
             if let Some(items) = input_val.as_array_mut() {
+                refuse_foreign_ciphertext(items, draft.tools(), ctx)?;
                 sanitize_native_codex_input_items(
                     items,
                     ctx,
@@ -746,7 +747,7 @@ impl CodexOAuthBuilder {
                     self.unfit_cache.as_deref(),
                     target_scope,
                     force_compatible_tools,
-                )?;
+                );
             }
         }
 
@@ -919,7 +920,7 @@ impl CodexOAuthBuilder {
                 instructions_kept,
                 Some(ctx),
             );
-            withhold_foreign_args_from_rebuilt_input(&mut input, draft, ctx)?;
+            refuse_foreign_ciphertext(&flat_ciphertext_items(draft), draft.tools(), ctx)?;
             normalize_codex_input_items_compat(&mut input);
 
             let mut tools = build_codex_function_tools(
@@ -2070,141 +2071,155 @@ fn is_responses_video_state(item: &Value) -> bool {
     item["type"] == "input_video_reference" || is_responses_video_item(item)
 }
 
-/// Stands in for a sealed tool argument the target account may not receive.
-const CODEX_SEALED_ARG_PLACEHOLDER: &str =
-    "encrypted content omitted because it is no longer available";
-
-/// Whether `raw` is on record as sealed for another account, or as refused by the upstream.
-fn is_known_foreign_blob(raw: &str, account: &str) -> bool {
-    !codex_encrypted_content_allowed_on_account(raw, account, false)
-        && codex_encrypted_content_owner_key(raw).is_some()
+/// Ciphertext of `item` that cannot be taken out without changing what the item says: arguments its
+/// tool requires, parts of a message or tool result, a compaction summary. The flag tells of a label
+/// that names a parameter which is not there: some ciphertext is in `arguments`, nobody knows where.
+///
+/// Only markers count, never the look of a string: a type, the `encrypted_function_args` label, or
+/// the issuer on record. Official Codex drops the label for a provider not named "OpenAI", and takes
+/// a parameter declared `"encrypted": true` for ciphertext unless the label is there and empty.
+fn inseparable_ciphertext(item: &Value, tools: &[FlatToolDef]) -> (Vec<String>, bool) {
+    let mut found: Vec<String> = [&item["content"], &item["output"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|part| part["type"] == "encrypted_content")
+        .filter_map(|part| part["encrypted_content"].as_str())
+        .map(str::to_owned)
+        .collect();
+    let mut unlocated = false;
+    let kind = item["type"].as_str().unwrap_or_default();
+    if is_compaction_block_type(kind) || kind == "context_compaction" {
+        // A summary the gateway wrote itself is readable text.
+        let sealed = item["encrypted_content"].as_str();
+        let sealed = sealed.filter(|enc| decode_compaction_summary(enc).is_none());
+        found.extend(sealed.map(str::to_owned));
+    } else if kind == "function_call" {
+        let label = codex_sealed_arg_names(item);
+        let raw = item["arguments"].as_str().unwrap_or_default();
+        let args = serde_json::from_str::<Map<String, Value>>(raw).ok();
+        let nothing_sent = raw.trim().is_empty() || args.as_ref().is_some_and(Map::is_empty);
+        let args = args.unwrap_or_default();
+        unlocated = !nothing_sent && (label.iter().flatten()).any(|name| !args.contains_key(name));
+        let names = label.unwrap_or_else(|| declared_encrypted_params(item, tools));
+        for (name, value) in args {
+            let text = match value {
+                Value::String(text) => text,
+                value => value.to_string(),
+            };
+            if names.contains(&name) || codex_encrypted_content_owner(&text).is_some() {
+                found.push(text);
+            }
+        }
+    }
+    found.retain(|sealed| !sealed.trim().is_empty());
+    (found, unlocated)
 }
 
-/// Replaces the sealed `arguments` values of a `function_call` that `account` may not receive, under
-/// the ownership rule of `reasoning.encrypted_content`. Every other argument keeps its exact text.
+fn declared_encrypted_params(call: &Value, tools: &[FlatToolDef]) -> Vec<String> {
+    let name = call["name"].as_str();
+    let namespace = call["namespace"].as_str().filter(|ns| *ns != "functions");
+    let tool = tools.iter().find(|tool| match namespace {
+        None => Some(tool.name.as_str()) == name,
+        Some(_) => {
+            tool.namespace.as_deref() == namespace && tool.namespace_raw_name.as_deref() == name
+        }
+    });
+    let params = tool.and_then(|tool| tool.input_schema["properties"].as_object());
+    params
+        .into_iter()
+        .flatten()
+        .filter(|(_, schema)| schema["encrypted"] == true)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Refuses a history holding [`inseparable_ciphertext`] that is not `ctx`'s account to receive, under
+/// the ownership rule of `reasoning.encrypted_content`: the issuer on record, and without one only a
+/// session that never moved and holds nothing from another account.
 ///
-/// `encrypted_function_args` says which values are sealed. Official Codex drops that label for a
-/// provider not named "OpenAI", so a value on record for another account counts without it. Fails
-/// when a label from elsewhere points at nothing: the ciphertext is then somewhere unknown.
-fn withhold_foreign_args(
-    item: &mut Value,
-    account: &str,
-    foreign_history: bool,
+/// The scheduler marks a session for good once it has moved or an account has failed it, and nobody
+/// records what the servers behind a tool issue. Two things keep such a session usable: what it sends
+/// without a recorded issuer is tied to that account, and the account that issued the latest item on
+/// record, having been sent everything before it, is where the session lives now.
+fn refuse_foreign_ciphertext(
+    items: &[Value],
+    tools: &[FlatToolDef],
+    ctx: &SlotContext,
 ) -> Result<(), BuildError> {
-    if item["type"] != "function_call" {
-        return Ok(());
+    let account = ctx.account_id.trim();
+    let holder =
+        |blob: &str| codex_encrypted_content_owner(blob).or_else(|| codex_ciphertext_claim(blob));
+    let mut sealed = Vec::new();
+    let mut any_unlocated = false;
+    let mut foreign_history = ctx.slot_switched || ctx.session_purified;
+    let mut latest_issuer = None;
+    for item in items {
+        let (found, unlocated) = inseparable_ciphertext(item, tools);
+        any_unlocated |= unlocated;
+        let own_field = item["encrypted_content"].as_str();
+        for blob in own_field
+            .into_iter()
+            .chain(found.iter().map(String::as_str))
+        {
+            foreign_history |= holder(blob).is_some_and(|holder| holder != account);
+            latest_issuer = codex_encrypted_content_owner(blob).or(latest_issuer);
+        }
+        sealed.extend(found);
     }
-    let mut names = codex_sealed_arg_names(item);
-    let raw = item["arguments"].as_str().unwrap_or_default();
-    let args = serde_json::from_str::<Map<String, Value>>(raw).ok();
-    let nothing_sent = raw.trim().is_empty() || args.as_ref().is_some_and(Map::is_empty);
-    let args = args.unwrap_or_default();
-    if foreign_history && !nothing_sent && names.iter().any(|name| !args.contains_key(name)) {
+    let lives_here = !ctx.slot_switched && latest_issuer.is_some_and(|issuer| issuer == account);
+    let unrecorded_allowed = !foreign_history || lives_here;
+    let allowed =
+        |blob: &String| holder(blob).map_or(unrecorded_allowed, |holder| holder == account);
+    if (any_unlocated && !unrecorded_allowed) || !sealed.iter().all(allowed) {
         return Err(BuildError::InvalidDraft(
-            "a tool call carries encrypted arguments that cannot be separated from its plain ones; \
-             start a new conversation"
+            "this conversation holds encrypted content that only the account it came from can read, \
+             and this request went to another one; do not resend it, start a new conversation"
                 .to_owned(),
         ));
     }
-    let withheld: HashSet<&String> = args
-        .iter()
-        .filter(|(name, value)| {
-            let labelled = names.contains(name);
-            let text = match value {
-                Value::String(text) => text.clone(),
-                value if labelled => value.to_string(),
-                _ => return false,
-            };
-            is_known_foreign_blob(&text, account)
-                || (labelled
-                    && foreign_history
-                    && !codex_encrypted_content_allowed_on_account(&text, account, true))
-        })
-        .map(|(name, _)| name)
-        .collect();
-    let rewritten = if withheld.is_empty() {
-        None
-    } else {
-        // Raw values, so numbers beyond `f64` survive the rewrite.
-        let texts: HashMap<String, Box<RawValue>> = serde_json::from_str(raw)?;
-        let placeholder = to_raw_value(CODEX_SEALED_ARG_PLACEHOLDER)?;
-        let mut out = Vec::with_capacity(raw.len());
-        serde_json::Serializer::new(&mut out).collect_map(args.keys().map(|name| {
-            let text = texts.get(name).filter(|_| !withheld.contains(name));
-            (name, text.unwrap_or(&placeholder))
-        }))?;
-        Some(String::from_utf8_lossy(&out).into_owned())
-    };
-    // The label keeps naming what is still sealed; an empty one says "all plain text".
-    let labelled = names.len();
-    names.retain(|name| !withheld.contains(name) && !(foreign_history && nothing_sent));
-    if names.len() != labelled {
-        item["encrypted_function_args"] = json!(names);
-    }
-    if let Some(rewritten) = rewritten {
-        item["arguments"] = Value::String(rewritten);
+    for blob in &sealed {
+        if codex_encrypted_content_owner(blob).is_none() {
+            claim_codex_ciphertext(blob, account);
+        }
     }
     Ok(())
 }
 
-/// [`withhold_foreign_args`] for `input` rebuilt from the flat IR, which carries the labels aside.
-fn withhold_foreign_args_from_rebuilt_input(
-    input: &mut [Value],
-    draft: &AttemptDraft,
-    ctx: &SlotContext,
-) -> Result<(), BuildError> {
-    let account = ctx.account_id.as_str();
-    let labels: HashMap<&str, &Vec<String>> = draft
-        .passthrough()
-        .sealed_tool_args
-        .iter()
-        .map(|(call_id, names)| (draft.id_map.to_upstream_tool_id(call_id), names))
-        .collect();
-    for item in input.iter_mut().filter(|i| i["type"] == "function_call") {
-        if let Some(names) = item["call_id"].as_str().and_then(|id| labels.get(id)) {
-            item["encrypted_function_args"] = json!(names);
-        }
-    }
-    let foreign_history = ctx.slot_switched
-        || ctx.session_purified
-        || has_foreign_sealed_args(input, account)
-        || draft.items().iter().any(|item| {
-            let FlatBlock::Thinking { sealed, .. } = &item.block else {
-                return false;
-            };
-            match sealed {
+/// What [`refuse_foreign_ciphertext`] looks at, for `input` rebuilt from the flat IR. Parsing already
+/// dropped sealed message and tool result parts, and the rebuild drops foreign sealed items.
+fn flat_ciphertext_items(draft: &AttemptDraft) -> Vec<Value> {
+    let labels = &draft.passthrough().sealed_tool_args;
+    let blocks = draft.items().iter().map(|item| &item.block);
+    blocks
+        .filter_map(|block| match block {
+            FlatBlock::ToolCall {
+                call_id,
+                name,
+                args_json,
+                ..
+            } => Some(
+                json!({"type": "function_call", "name": name, "arguments": args_json,
+                "encrypted_function_args": labels.get(call_id)}),
+            ),
+            FlatBlock::Thinking { sealed, .. } => match sealed {
                 Some(SealedBlob::ResponsesEncryptedContent {
                     encrypted_content, ..
-                }) => is_known_foreign_blob(encrypted_content, account),
-                Some(SealedBlob::Opaque { payload, .. }) => payload["encrypted_content"]
-                    .as_str()
-                    .is_some_and(|enc| is_known_foreign_blob(enc, account)),
-                _ => false,
-            }
-        });
-    for item in input {
-        withhold_foreign_args(item, account, foreign_history)?;
-        // The rebuilt shape never carried the label; it only served the check above.
-        if item["type"] == "function_call"
-            && let Some(obj) = item.as_object_mut()
-        {
-            obj.remove("encrypted_function_args");
-        }
-    }
-    Ok(())
+                }) => Some(json!({"type": "reasoning", "encrypted_content": encrypted_content})),
+                Some(SealedBlob::Opaque { payload, .. }) => {
+                    let sealed = &payload["encrypted_content"];
+                    Some(json!({"type": "reasoning", "encrypted_content": sealed}))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
-fn has_foreign_sealed_args(items: &[Value], account: &str) -> bool {
-    items.iter().any(|item| {
-        codex_sealed_function_args(item)
-            .iter()
-            .any(|arg| is_known_foreign_blob(arg, account))
-    })
-}
-
-/// Drops the `encrypted_content` `account` did not issue from a replayed message or tool call, under
-/// the ownership rule of `reasoning.encrypted_content`. A tool call always stays, paired with its
-/// output. Returns `false` when nothing but the sealed content was there to send.
+/// Drops the `encrypted_content` `account` did not issue from a replayed message or call, under the
+/// ownership rule of `reasoning.encrypted_content`. Official Codex leaves the field out of these
+/// items at times. Returns `false` for a message with nothing else to send.
 fn strip_foreign_sealed_content(item: &mut Value, account: &str, foreign_history: bool) -> bool {
     let content_sealed = item["encrypted_content"].as_str().is_some_and(|enc| {
         !codex_encrypted_content_allowed_on_account(enc, account, foreign_history)
@@ -2214,16 +2229,16 @@ fn strip_foreign_sealed_content(item: &mut Value, account: &str, foreign_history
     };
     if content_sealed {
         obj.remove("encrypted_content");
-        let is_call = matches!(
+        let is_message = matches!(
             obj.get("type").and_then(Value::as_str),
-            Some("function_call" | "custom_tool_call")
+            None | Some("message")
         );
         let has_content = match obj.get("content") {
             Some(Value::Array(parts)) => !parts.is_empty(),
             Some(Value::String(text)) => !text.is_empty(),
             _ => false,
         };
-        return is_call || has_content;
+        return !is_message || has_content;
     }
     true
 }
@@ -2235,12 +2250,11 @@ fn sanitize_native_codex_input_items(
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
     force_compatible_tools: bool,
-) -> Result<(), BuildError> {
+) {
     let account = ctx.account_id.as_str();
     // One blob this account cannot read means the history came from elsewhere, so unrecorded blobs
     // are not trusted either. The `invalid_encrypted_content` retry marks reasoning blobs only.
     let foreign_history = switched_or_purified
-        || has_foreign_sealed_args(items, account)
         || items.iter().any(|item| {
             item["encrypted_content"].as_str().is_some_and(|enc| {
                 !enc.trim().is_empty()
@@ -2301,7 +2315,16 @@ fn sanitize_native_codex_input_items(
                     }
                 }
             }
-            None | Some("message" | "function_call" | "custom_tool_call") => {
+            None
+            | Some(
+                "message"
+                | "function_call"
+                | "custom_tool_call"
+                | "tool_search_call"
+                | "web_search_call"
+                | "image_generation_call"
+                | "local_shell_call",
+            ) => {
                 return strip_foreign_sealed_content(item, account, foreign_history);
             }
             Some("additional_tools") => {
@@ -2324,11 +2347,7 @@ fn sanitize_native_codex_input_items(
         }
         true
     });
-    for item in items.iter_mut() {
-        withhold_foreign_args(item, account, foreign_history)?;
-    }
     normalize_codex_input_items_compat(items);
-    Ok(())
 }
 
 /// Validates canonical 8-4-4-4-12 hexadecimal UUID format (`codex-kernel/contract/config.rs`).

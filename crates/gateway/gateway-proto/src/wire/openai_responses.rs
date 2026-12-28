@@ -61,6 +61,22 @@ struct CodexEncryptedOwnerRegistry {
     order: VecDeque<String>,
 }
 
+impl CodexEncryptedOwnerRegistry {
+    fn insert(&mut self, key: String, account: &str) {
+        let known = self
+            .owners
+            .insert(key.clone(), CompactString::from(account));
+        if known.is_none() {
+            if self.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.owners.remove(&oldest);
+            }
+            self.order.push_back(key);
+        }
+    }
+}
+
 #[derive(Default)]
 struct CodexEncryptedInvalidRegistry {
     keys: HashSet<String>,
@@ -68,6 +84,10 @@ struct CodexEncryptedInvalidRegistry {
 }
 
 static CODEX_ENCRYPTED_CONTENT_OWNERS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+/// Ciphertext nobody recorded the issuer of, by the account it was first sent to.
+static CODEX_CIPHERTEXT_CLAIMS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
 
 static INVALID_CODEX_ENCRYPTED_CONTENT: LazyLock<RwLock<CodexEncryptedInvalidRegistry>> =
@@ -98,16 +118,7 @@ pub fn record_codex_encrypted_content_owner(raw_enc: &str, account_id: &str) {
         }
     }
     if let Ok(mut guard) = CODEX_ENCRYPTED_CONTENT_OWNERS.write() {
-        let existed = guard.owners.contains_key(&key);
-        guard.owners.insert(key.clone(), CompactString::from(acct));
-        if !existed {
-            if guard.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES {
-                if let Some(oldest) = guard.order.pop_front() {
-                    guard.owners.remove(&oldest);
-                }
-            }
-            guard.order.push_back(key);
-        }
+        guard.insert(key, acct);
     }
 }
 
@@ -116,6 +127,12 @@ pub fn mark_codex_encrypted_content_invalid(raw_enc: &str) {
     let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
         return;
     };
+    // The account it was sent to could not read it, so it may belong to another one.
+    if let Ok(mut claims) = CODEX_CIPHERTEXT_CLAIMS.write()
+        && claims.owners.remove(&key).is_some()
+    {
+        claims.order.retain(|claimed| *claimed != key);
+    }
     if let Ok(guard) = INVALID_CODEX_ENCRYPTED_CONTENT.read() {
         if guard.keys.contains(&key) {
             return;
@@ -151,20 +168,43 @@ pub fn codex_encrypted_content_allowed_on_account(
             return false;
         }
     }
-    let owner = CODEX_ENCRYPTED_CONTENT_OWNERS
-        .read()
-        .ok()
-        .and_then(|g| g.owners.get(&key).cloned());
-    match owner {
+    match codex_encrypted_content_owner(raw_enc) {
         Some(issuing) => issuing.as_str() == target_account_id.trim(),
         None => !switched_or_purified,
     }
 }
 
+/// The account on record as the issuer of `raw_enc`.
+pub fn codex_encrypted_content_owner(raw_enc: &str) -> Option<CompactString> {
+    let key = codex_encrypted_content_owner_key(raw_enc)?;
+    let registry = CODEX_ENCRYPTED_CONTENT_OWNERS.read().ok()?;
+    registry.owners.get(&key).cloned()
+}
+
+/// Ties ciphertext without a recorded issuer to the account it is sent to, unless it is tied already.
+/// Kept apart from the issuers: the markers it was found by come from the client.
+pub fn claim_codex_ciphertext(raw_enc: &str, account_id: &str) {
+    let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(mut claims) = CODEX_CIPHERTEXT_CLAIMS.write()
+        && !claims.owners.contains_key(&key)
+    {
+        claims.insert(key, account_id.trim());
+    }
+}
+
+/// The account [`claim_codex_ciphertext`] tied `raw_enc` to.
+pub fn codex_ciphertext_claim(raw_enc: &str) -> Option<CompactString> {
+    let key = codex_encrypted_content_owner_key(raw_enc)?;
+    let claims = CODEX_CIPHERTEXT_CLAIMS.read().ok()?;
+    claims.owners.get(&key).cloned()
+}
+
 /// Sealed values of a `function_call`: `encrypted_function_args` only names the parameters, their
 /// ciphertext sits in `arguments`.
 pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
-    let names = codex_sealed_arg_names(item);
+    let names = codex_sealed_arg_names(item).unwrap_or_default();
     if names.is_empty() {
         return Vec::new();
     }
@@ -179,11 +219,10 @@ pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The parameters a `function_call` labels as sealed.
-pub fn codex_sealed_arg_names(item: &Value) -> Vec<String> {
-    let names = item["encrypted_function_args"].as_array();
-    let names = names.into_iter().flatten().filter_map(Value::as_str);
-    names.map(str::to_owned).collect()
+/// The parameters a `function_call` labels as sealed; `None` without a label.
+pub fn codex_sealed_arg_names(item: &Value) -> Option<Vec<String>> {
+    let names = item["encrypted_function_args"].as_array()?.iter();
+    Some(names.filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 /// Cross-account auth/identity keys always stripped inside Codex `client_metadata`
@@ -1351,8 +1390,7 @@ fn parse_responses_input_items(
                     serde_json::to_string(&json!({ "input": raw_input }))
                         .unwrap_or_else(|_| "{}".to_owned())
                 } else {
-                    let sealed = codex_sealed_arg_names(item_val);
-                    if !sealed.is_empty() {
+                    if let Some(sealed) = codex_sealed_arg_names(item_val) {
                         req.passthrough
                             .sealed_tool_args
                             .entry(call_id.clone())

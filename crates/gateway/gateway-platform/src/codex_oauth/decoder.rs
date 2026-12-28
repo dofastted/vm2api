@@ -249,14 +249,6 @@ impl ResponsesUpstreamEventDecoder {
         if !self.codex_oauth || !self.upstream_items_sent.insert(index) {
             return;
         }
-        if let Some(account) = self.origin_account_id.as_deref() {
-            if let Some(sealed) = item["encrypted_content"].as_str() {
-                record_codex_encrypted_content_owner(sealed, account);
-            }
-            for sealed in codex_sealed_function_args(item) {
-                record_codex_encrypted_content_owner(&sealed, account);
-            }
-        }
         out.push(FlatStreamEvent::ItemMeta {
             index,
             item_id: None,
@@ -590,6 +582,14 @@ impl ResponsesUpstreamEventDecoder {
             .filter(|s| !s.is_empty());
         let idx_key = output_index.map(|i| format!("out:{i}"));
         let id_key = item_id.map(|id| format!("id:{id}"));
+        if is_done && let Some(account) = self.origin_account_id.as_deref() {
+            if let Some(sealed) = item["encrypted_content"].as_str() {
+                record_codex_encrypted_content_owner(sealed, account);
+            }
+            for sealed in codex_sealed_function_args(item) {
+                record_codex_encrypted_content_owner(&sealed, account);
+            }
+        }
 
         match item_type {
             "reasoning" => {
@@ -651,9 +651,6 @@ impl ResponsesUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(acct) = self.origin_account_id.as_deref() {
-                        record_codex_encrypted_content_owner(enc, acct);
-                    }
                     if !self.reasoning_slots[r_idx].sealed_emitted {
                         self.ensure_message_started(out);
                         self.reasoning_slots[r_idx].sealed_emitted = true;
@@ -819,9 +816,6 @@ impl ResponsesUpstreamEventDecoder {
                 else {
                     return;
                 };
-                if let Some(account) = self.origin_account_id.as_deref() {
-                    record_codex_encrypted_content_owner(content, account);
-                }
                 let mut hash = DefaultHasher::new();
                 content.hash(&mut hash);
                 if !self.compactions_sent.insert(hash.finish()) {
