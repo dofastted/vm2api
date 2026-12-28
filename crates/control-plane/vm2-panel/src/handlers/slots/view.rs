@@ -72,9 +72,13 @@ pub struct ListInputs {
     pub slot_identities: Option<HashMap<String, Value>>,
     /// `lifecycleTracker.prefetchSlotLifecycleSummariesAsync`; `None` = no tracker (field omitted).
     pub lifecycles: Option<HashMap<String, Value>>,
-    /// Slots that changed tenants with their account unchanged: only their current lifecycle
-    /// counts, archived account totals include the previous tenant's spend.
-    pub billing_restarted: std::collections::HashSet<String>,
+    /// Slots that changed tenants with their account unchanged, and when (ms; `None` = unknown):
+    /// only their current lifecycle counts, archived account totals include the previous tenant's
+    /// spend.
+    pub billing_restarted: HashMap<String, Option<i64>>,
+    /// Set when the caller is a tenant and `billing_restarted` has slots of theirs: `{ accounts }`
+    /// counted since the change, replacing [`Self::billing`] for those slots (`Null` = unknown).
+    pub billing_since_change: Option<Value>,
     /// `dailySessionGate.statusForVm(vm, now)` results by vm id (`None` = no live gate).
     pub daily_sessions: Option<HashMap<String, Value>>,
     /// Kernel watchdog faults (`kernelFaults`) by vm id.
@@ -2349,7 +2353,7 @@ pub fn enrich_vm_with(
     if let Some(h) = &ex.history {
         o.set("credential_history", h.clone());
     }
-    if i.billing_restarted.contains(&vid) {
+    if i.billing_restarted.contains_key(&vid) {
         o.set("billing_restarted", true).set(
             "lifetime_usage",
             json!({ "cost": 0, "tokens": 0, "requests": 0 }),

@@ -628,7 +628,11 @@ mod tests {
             })
             .into();
         let (shown, restarted) = slot_lifecycles(&store, &records).await.unwrap();
-        let mut restarted: Vec<_> = restarted.into_iter().collect();
+        // And from when a tenant's own usage counts: "back" changed hands twice.
+        let since = |slot: &str| restarted[slot].expect(slot);
+        assert!(since("sold") < since("back"), "{restarted:?}");
+        assert!(since("back") <= vm2_oauth::js::now_ms());
+        let mut restarted: Vec<_> = restarted.into_keys().collect();
         restarted.sort();
         assert_eq!(restarted, ["back", "empty", "sold"]);
         assert_eq!(shown["sold"]["total_cost"], json!(3));
@@ -638,7 +642,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(shown["kept"], Value::Null);
-        assert!(restarted.contains("kept"));
+        assert_eq!(restarted["kept"], None);
         fs::remove_dir_all(root).unwrap();
     }
 
