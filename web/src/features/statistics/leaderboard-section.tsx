@@ -39,6 +39,7 @@ import {
   COARSE_TAP,
   STATS_RANGES,
   cacheHitClass,
+  detailSinceNote,
   formatTtft,
 } from './stats-format'
 
@@ -272,6 +273,9 @@ export function LeaderboardSection({
   const loading = board.isLoading || board.isPlaceholderData
   const err = Boolean(board.error && !board.data)
   const empty = PERIOD_EMPTY[period] ?? '暂无数据'
+  const partialNote = loading
+    ? null
+    : detailSinceNote(board.data?.detailSince, tz)
 
   const boardBody = (
     <>
@@ -295,6 +299,9 @@ export function LeaderboardSection({
         ))}
       </div>
 
+      {partialNote ? (
+        <p className='mb-3 text-xs text-muted-foreground'>{partialNote}</p>
+      ) : null}
       {loading || err || sorted.length === 0 ? (
         <Card
           role={loading ? 'status' : undefined}

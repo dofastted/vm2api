@@ -14,7 +14,7 @@ function renderPanel(data?: { total: number; sessions: unknown[] }) {
     defaultOptions: { queries: { retry: false } },
   })
   if (data) {
-    client.setQueryData(activeSessionsQueryOptions(5, 12).queryKey, {
+    client.setQueryData(activeSessionsQueryOptions().queryKey, {
       minutes: 5,
       oneOffTotal: 0,
       ...data,
@@ -39,7 +39,7 @@ describe('live sessions log link', () => {
   it('shows a confirmed total beside the title and links to unfiltered logs', () => {
     const html = renderPanel({ total: 1, sessions: [session] })
     expect(html).toContain('>活跃 Session<')
-    expect(html).toContain('近 5 分钟 · 共 1 个')
+    expect(html).toContain('近 5 分钟（含进行中）· 共 1 个')
     expect(html).toContain('>查看请求日志<')
     expect(html).not.toContain('查看全部')
   })
@@ -53,12 +53,12 @@ describe('live sessions log link', () => {
 
   it('states when the visible list is shorter than the five-minute total', () => {
     const html = renderPanel({ total: 14, sessions: [session] })
-    expect(html).toContain('近 5 分钟 · 共 14 个 · 显示 1 个')
+    expect(html).toContain('近 5 分钟（含进行中）· 共 14 个 · 显示 1 个')
   })
 
   it('shows zero only for a successful empty snapshot', () => {
     const html = renderPanel({ total: 0, sessions: [] })
-    expect(html).toContain('近 5 分钟 · 共 0 个')
+    expect(html).toContain('近 5 分钟（含进行中）· 共 0 个')
     expect(html).not.toContain('· 显示')
     expect(html).toContain('暂无活跃 Session')
     expect(html).not.toContain('查看请求日志')

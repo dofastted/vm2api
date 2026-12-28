@@ -1,11 +1,5 @@
-//! In-flight / just-finished requests for the log page: the in-process path of Node's
-//! `LiveLogCache` (`src/lib/cache/live-log-cache.mjs`; no Redis in vm2d, a single process sees every
-//! request) — `startRequest` / `updatePhase` / `finishRequest` (local maps), `listLiveAndRecent`,
-//! `getInflightCount`, `getActiveSessionCounts`, `clearLocal` — plus the readers in
-//! usage-logs-view.mjs that merge them into the page: `normalizeLiveRawEntry`,
-//! `matchAndNormalizeLiveEntry`, `entryBelongsToOwner`, `liveEntryToUsageLogRow`,
-//! `_mergePageWithLive` and the live overlay of
-//! `activeSessionsAsync` / `overviewAsync` (:2694-2840, :2990-3038).
+//! In-flight / just-finished requests for the log page, and the readers that merge them into log pages
+//! and into the active-session list.
 //!
 //! The data plane publishes into [`LiveLogs`] (`start` / `update_phase` / `finish`); the panel only
 //! reads. Everything is O(entries) under a short mutex, never awaited while held.
@@ -412,7 +406,7 @@ impl LiveLogs {
         by_id.into_values().collect()
     }
 
-    /// `GET /api-keys`'s `liveInflightByKey` (panel-routes.mjs:3655): the first 500 live rows
+    /// In-flight counts of `GET /api-keys`: the first 500 live rows
     /// (`listLiveAndRecent({ limit: 500, includeRecent: false })`), counted per `api_key_id`.
     pub fn inflight_by_key(&self, now: i64) -> std::collections::HashMap<String, u64> {
         let mut out = std::collections::HashMap::new();
@@ -1515,7 +1509,7 @@ pub async fn overlay_active_sessions(
                 "lastStatus": null,
                 "lastDurationMs": (now - last_ms).max(0),
                 "totalTokens": 0,
-                "totalCost": 0,
+                "totalActualCost": 0,
                 "in_progress": true,
                 "inProgress": true,
                 "inflight_count": count,
@@ -1537,29 +1531,6 @@ pub async fn overlay_active_sessions(
         "oneOffTotal": vm2_store::jscompat_local::number_value(num(base.get("oneOffTotal"))),
         "sessions": overlaid,
     })
-}
-
-/// `loadInflight()` of `overviewAsync`.
-pub async fn inflight_count(d: &UsageDeps, owner: Option<&str>, now: i64) -> usize {
-    let owner = owner.map(js_trim).filter(|o| !o.is_empty());
-    let Some(owner) = owner else {
-        return d.live.inflight_count(now);
-    };
-    let entries = d.live.list_live_and_recent(500, false, now);
-    if entries.is_empty() {
-        return 0;
-    }
-    let keys: HashSet<String> = crate::handlers::usage_logs::owner_key_ids(d, owner)
-        .await
-        .into_iter()
-        .collect();
-    entries
-        .iter()
-        .filter(|e| {
-            e.get("in_flight") == Some(&Value::Bool(true))
-                && entry_belongs_to_owner(e, Some(owner), &keys)
-        })
-        .count()
 }
 
 #[cfg(test)]

@@ -268,7 +268,7 @@ function makeSession(overrides: Partial<ActiveSession> = {}): ActiveSession {
     lastStatus: 200,
     lastDurationMs: 1500,
     totalTokens: 4500,
-    totalCost: 0.05,
+    totalActualCost: 0.05,
     ...overrides,
   }
 }

@@ -352,6 +352,27 @@ async fn migrated_store(pg: &TestPg) -> vm2_store::Store {
     )
 }
 
+/// One aggregator pass. Its advisory lock covers the database, not the schema, so tests that
+/// aggregate at the same time make each other skip.
+async fn aggregate(
+    deps: &vm2_panel::usage::UsageDeps,
+    state: &vm2_panel::aggregator::AggState,
+    full_backfill: bool,
+) -> vm2_panel::aggregator::AggResult {
+    use vm2_panel::aggregator::{AggOptions, run_aggregation};
+    loop {
+        let opts = AggOptions {
+            full_backfill,
+            ..Default::default()
+        };
+        let r = run_aggregation(deps, state, opts).await.unwrap();
+        if r.reason != Some("lock_busy") {
+            return r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Price provider usage, then replay settlement through the real PG writers and panel reads.
 /// Media uses the settled fixtures from the separate per-operation route tests.
 #[tokio::test]
@@ -631,21 +652,12 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
         .unwrap();
     check(
         "yesterday",
-        tomorrow["yesterdayCost"].as_f64().unwrap(),
+        tomorrow["yesterdayActualCost"].as_f64().unwrap(),
         expected_today,
     );
     for sealed in [false, true] {
         if sealed {
-            aggregator::run_aggregation(
-                &deps,
-                &aggregator::AggState::new(),
-                aggregator::AggOptions {
-                    full_backfill: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+            aggregate(&deps, &aggregator::AggState::new(), true).await;
             assert!(
                 aggregator::totals_from_rollup(&deps)
                     .await
@@ -696,7 +708,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
             );
             check(
                 "model",
-                chart["seriesTotals"][key]["cost"].as_f64().unwrap(),
+                chart["seriesTotals"][key]["actualCost"].as_f64().unwrap(),
                 debit,
             );
             check("account", account["total_cost"].as_f64().unwrap(), debit);
@@ -713,7 +725,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
         );
         check(
             "statistics",
-            chart["totals"]["cost"].as_f64().unwrap(),
+            chart["totals"]["actualCost"].as_f64().unwrap(),
             expected,
         );
         check(
@@ -722,12 +734,241 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
                 .as_object()
                 .unwrap()
                 .values()
-                .map(|v| v["cost"].as_f64().unwrap())
+                .map(|v| v["actualCost"].as_f64().unwrap())
                 .sum(),
             expected,
         );
     }
     drop(wired);
+    pg.cleanup().await;
+}
+
+/// Every range, dimension and scope of the statistics page adds up to `SUM(actual_cost)` of the same
+/// window: read from `usage_logs`, from the rollups, with a late row, and after retention.
+#[tokio::test]
+async fn statistics_reconcile_with_usage_logs_across_rollup_boundaries() {
+    use vm2_panel::{
+        aggregator::{self, AggState},
+        handlers::{statistics, usage_logs},
+        usage::UsageDeps,
+    };
+    const TZ: &str = "Asia/Shanghai";
+    const NOW: &str = "2026-12-17T03:20:00.000Z";
+    const WINDOWS: [(&str, &str); 4] = [
+        ("today", "2026-12-16T16:00:00.000Z"),
+        ("7days", "2026-12-10T16:00:00.000Z"),
+        ("30days", "2026-11-17T16:00:00.000Z"),
+        ("thisMonth", "2026-11-30T16:00:00.000Z"),
+    ];
+    const SCOPES: [(Option<&str>, &str); 3] = [
+        (None, "TRUE"),
+        (
+            Some("u1"),
+            "(user_id = 'u1' OR api_key_id = 'k1' OR vm_owner_user_id = 'u1')",
+        ),
+        (Some("keys:k0,k2"), "api_key_id IN ('k0', 'k2')"),
+    ];
+    fn near(path: &str, a: &Value, b: &Value) {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                assert!(x.keys().eq(y.keys()), "{path}: {a} vs {b}");
+                x.iter()
+                    .for_each(|(k, v)| near(&format!("{path}.{k}"), v, &y[k]));
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                assert_eq!(x.len(), y.len(), "{path}");
+                x.iter()
+                    .zip(y)
+                    .enumerate()
+                    .for_each(|(i, (v, w))| near(&format!("{path}[{i}]"), v, w));
+            }
+            _ => match (a.as_f64(), b.as_f64()) {
+                (Some(x), Some(y)) => assert!((x - y).abs() < 1e-6, "{path}: {x} vs {y}"),
+                _ => assert_eq!(a, b, "{path}"),
+            },
+        }
+    }
+    let sum = |rows: &Value, key: &str| -> f64 {
+        let add = |v: &Value| v[key].as_f64().unwrap();
+        match rows {
+            Value::Array(a) => a.iter().map(add).sum(),
+            v => v.as_object().unwrap().values().map(add).sum(),
+        }
+    };
+    let Some(pg) = TestPg::open("stats_reconcile").await else {
+        return;
+    };
+    let deps = UsageDeps::new(migrated_store(&pg).await);
+    let now = vm2_store::jscompat_local::parse_date_ms(NOW).unwrap();
+    let c = pg.pool.get().await.unwrap();
+    // One row every 47 minutes for 35 days, plus rows on both sides of the Shanghai day, the UTC day
+    // and the month start. `total_cost` never equals `actual_cost`.
+    c.batch_execute(&format!(
+        "INSERT INTO api_keys (id, key, user_id) VALUES ('k0','k0','u0'), ('k1','k1','u1'), ('k2','k2','u2');
+         INSERT INTO vms (id, name, owner_user_id, vm_json) VALUES ('vm-1','one','u1','{{}}'), ('vm-2','two','u2','{{}}');
+         INSERT INTO gemini_environment_owners (env_id, owner_user_id) VALUES ('env', 'u1');
+         INSERT INTO usage_logs (id, request_id, created_at, status, error_code, user_id, api_key_id, vm_id,
+           vm_owner_user_id, via, model, input_tokens, output_tokens, cache_read_tokens,
+           cache_creation_tokens, duration_ms, first_token_ms, total_cost, actual_cost)
+         SELECT 'r'||g, 'r'||g,
+           COALESCE((ARRAY['2026-12-16T16:00:00.000Z','2026-12-16T15:59:59.999Z','2026-12-17T00:00:00.000Z',
+             '2026-12-16T23:59:59.999Z','2026-11-30T16:00:00.000Z','2026-11-30T15:59:59.999Z'])[g],
+             to_char(to_timestamp({now} / 1000.0 - (g - 6) * 2820) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')),
+           CASE WHEN g % 17 = 0 THEN 502 WHEN g % 19 = 0 THEN NULL ELSE 200 END,
+           CASE WHEN g % 23 = 0 THEN 'upstream_error' END,
+           CASE WHEN g % 13 = 0 THEN NULL ELSE 'u'||(g % 3) END,
+           CASE WHEN g % 29 = 0 THEN NULL ELSE 'k'||(g / 3 % 3) END,
+           (ARRAY['vm-1','vm-2','env','gemini:env',NULL])[g % 5 + 1],
+           (ARRAY['u1','u2','u1','u1',NULL])[g % 5 + 1],
+           (ARRAY['crag-uds','crag-uds','gemini-images','craggemini','api-direct'])[g % 5 + 1],
+           CASE WHEN g % 31 = 0 THEN NULL WHEN g % 37 = 0 THEN '' ELSE 'model-'||(g % 11) END,
+           100 + g, 10 + g % 7, g % 300, g % 40, CASE WHEN g % 7 > 0 THEN 900 + g END,
+           CASE WHEN g % 9 > 0 THEN 80 + g % 50 END, 0.01 * (g % 97) + 0.5, 0.013 * (g % 89) + 0.0001 * g
+         FROM generate_series(1, 1070) g"
+    ))
+    .await
+    .unwrap();
+    let agg = AggState::new();
+    let mut before: Vec<Value> = Vec::new();
+    let mut month = Value::Null;
+    for phase in ["raw", "rollup", "late row", "retention", "re-aggregated"] {
+        match phase {
+            "rollup" => {
+                let r = aggregate(&deps, &agg, false).await;
+                // The late row below falls in an hour this pass has sealed.
+                assert_eq!(r.latest_at, "2026-12-17T02:33:00.000Z");
+            }
+            // Stored after its hour was rolled up, as an image that settles late is.
+            "late row" => c
+                .batch_execute(
+                    "INSERT INTO usage_logs (id, request_id, created_at, status, user_id, api_key_id, vm_id, via, model, total_cost, actual_cost)
+                     VALUES ('late', 'late', '2026-12-17T01:40:00.000Z', 200, 'u1', 'k1', 'env', 'gemini-images', 'model-3', 2, 7)",
+                )
+                .await
+                .unwrap(),
+            // Retention stops mid-hour (06:03 goes, 06:50 stays), then a reprice rewinds the watermark
+            // behind it.
+            "retention" => {
+                aggregate(&deps, &agg, false).await;
+                month = statistics::statistics_data(&deps, "thisMonth", "model", TZ, None, now)
+                    .await
+                    .unwrap();
+                c.batch_execute(
+                    "DELETE FROM usage_logs WHERE created_at < '2026-12-10T06:30:00.000Z';
+                     INSERT INTO settings (key, value) VALUES ('usage_logs_pruned_through', '\"2026-12-10T06:30:00.000Z\"')",
+                )
+                .await
+                .unwrap();
+                let since = vm2_store::jscompat_local::parse_date_ms("2026-12-10T00:00:00.000Z");
+                assert!(
+                    aggregator::reset_watermark_before(&deps, &agg, since)
+                        .await
+                        .unwrap()
+                );
+            }
+            "re-aggregated" => {
+                aggregate(&deps, &agg, false).await;
+            }
+            _ => {}
+        }
+        let pruned = matches!(phase, "retention" | "re-aggregated");
+        if pruned {
+            let kept = statistics::statistics_data(&deps, "thisMonth", "model", TZ, None, now)
+                .await
+                .unwrap();
+            near(phase, &kept, &month);
+        }
+        let mut seen: Vec<Value> = Vec::new();
+        for (owner, scope) in SCOPES {
+            for (range, since) in WINDOWS {
+                let row = c
+                    .query_one(
+                        &format!(
+                            "SELECT COALESCE(SUM(actual_cost), 0), COALESCE(SUM(total_cost), 0), COUNT(*)::float8
+                             FROM usage_logs WHERE created_at >= $1 AND created_at < $2 AND {scope}"
+                        ),
+                        &[&since, &NOW],
+                    )
+                    .await
+                    .unwrap();
+                let (actual, base, requests): (f64, f64, f64) =
+                    (row.get(0), row.get(1), row.get(2));
+                assert!((actual - base).abs() > 0.01);
+                let long = matches!(range, "30days" | "thisMonth");
+                if owner.is_none() {
+                    eprintln!(
+                        "{phase} {range}: requests={requests} actual={actual:.4} base={base:.4}"
+                    );
+                }
+                if range == "today" {
+                    let o = usage_logs::overview_data(&deps, TZ, owner, now)
+                        .await
+                        .unwrap();
+                    near("overview", &o["todayActualCost"], &json!(actual));
+                    near("overview", &o["todayRequests"], &json!(requests));
+                }
+                if owner != Some("keys:k0,k2") {
+                    let billed =
+                        statistics::billing_data(&deps, owner, Some(since), Some(NOW), true).await;
+                    near(
+                        "billing",
+                        &billed.unwrap()["totals"]["cost_usd"],
+                        &json!(actual),
+                    );
+                }
+                for dim in ["user", "key", "model", "vm"] {
+                    let at = format!("{phase} {owner:?} {range} {dim}");
+                    let chart = statistics::statistics_data(&deps, range, dim, TZ, owner, now)
+                        .await
+                        .unwrap();
+                    let board =
+                        statistics::leaderboard_data(&deps, range, dim, 100, TZ, owner, now)
+                            .await
+                            .unwrap();
+                    let rolled = owner.is_none() && dim == "model";
+                    let partial = pruned && long && !rolled;
+                    assert_eq!(chart["detailSince"].is_string(), partial, "{at}");
+                    assert_eq!(board["detailSince"].is_string(), partial, "{at}");
+                    // The rollup outlives the rows, so there it is checked against `month` above.
+                    if !(pruned && long && rolled) {
+                        let (series, entries) = (&chart["seriesTotals"], &board["entries"]);
+                        near(&at, &json!(sum(series, "actualCost")), &json!(actual));
+                        near(&at, &json!(sum(series, "requests")), &json!(requests));
+                        near(&at, &json!(sum(entries, "totalActualCost")), &json!(actual));
+                        near(&at, &json!(sum(entries, "totalCost")), &json!(base));
+                        near(&at, &json!(sum(entries, "totalRequests")), &json!(requests));
+                    }
+                    if !(pruned && long && owner.is_none()) {
+                        near(&at, &chart["totals"]["actualCost"], &json!(actual));
+                    }
+                    let points: f64 = chart["metrics"]["actualCost"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|p| p.as_object().unwrap().values().filter_map(Value::as_f64))
+                        .sum();
+                    let series = sum(&chart["seriesTotals"], "actualCost");
+                    near(&at, &json!(points), &json!(series));
+                    if dim == "vm" {
+                        let ids: Vec<&str> = board["entries"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|e| e["id"].as_str().unwrap())
+                            .collect();
+                        assert!(ids.contains(&"gemini:env") && !ids.contains(&"env"), "{at}");
+                        assert_eq!(ids.contains(&"vm-2"), owner != Some("u1"), "{at}");
+                    }
+                    seen.push(json!([chart, board]));
+                }
+            }
+        }
+        if phase == "rollup" {
+            near(phase, &json!(seen), &json!(before));
+        }
+        before = seen;
+    }
+    drop(c);
     pg.cleanup().await;
 }
 

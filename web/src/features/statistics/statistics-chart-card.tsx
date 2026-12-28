@@ -34,6 +34,7 @@ import {
 import {
   COARSE_TAP,
   STATS_RANGES,
+  detailSinceNote,
   formatBucketTitle,
   seriesColor,
 } from './stats-format'
@@ -43,7 +44,7 @@ const LazyChartTable = lazy(() => import('./statistics-chart-table'))
 // 模块加载时静默预热 recharts 分包，既避免阻塞 /statistics 首屏渲染，也不产生未捕获拒绝。
 void warmStatisticsAreaChart()
 
-export function ChartChunkFallback({
+function ChartChunkFallback({
   height,
   onRetry,
 }: {
@@ -157,7 +158,7 @@ class ChartChunkErrorBoundary extends Component<
 }
 
 const METRIC_TABS: { id: StatsMetric; label: string }[] = [
-  { id: 'cost', label: '总消耗金额' },
+  { id: 'actualCost', label: '实扣金额' },
   { id: 'requests', label: '总API调用次数' },
   { id: 'tokens', label: '总 Token 数' },
 ]
@@ -174,7 +175,7 @@ function seriesLabel(series: StatsSeries): string {
 }
 
 function formatMetric(metric: StatsMetric, value: number): string {
-  if (metric === 'cost') return formatCurrency(value)
+  if (metric === 'actualCost') return formatCurrency(value)
   if (metric === 'tokens') return formatTokenAmount(value)
   return value.toLocaleString()
 }
@@ -215,7 +216,7 @@ export function StatisticsChartCard({
   const queryClient = useContext(QueryClientContext)
   const [range, setRange] = useState<StatsRange>('today')
   const [dimension, setDimension] = useState<StatsDimension>(dimensions[0])
-  const [metric, setMetric] = useState<StatsMetric>('cost')
+  const [metric, setMetric] = useState<StatsMetric>('actualCost')
   const [chartMode, setChartMode] = useState<'overlay' | 'stacked'>('overlay')
   const [viewMode, setViewMode] = useState<'chart' | 'table'>('chart')
   // 记被隐藏的序列 id（而非已选）：5s 轮询带来的新序列默认可见，且 id 跨刷新稳定。
@@ -245,7 +246,8 @@ export function StatisticsChartCard({
   const hasUsage = (s: StatsSeries) => {
     const totals = totalsOf(s)
     return Boolean(
-      totals && (totals.cost > 0 || totals.requests > 0 || totals.tokens > 0)
+      totals &&
+      (totals.actualCost > 0 || totals.requests > 0 || totals.tokens > 0)
     )
   }
 
@@ -322,6 +324,7 @@ export function StatisticsChartCard({
   const resolution = data?.resolution ?? 'hour'
   const chartHeight = enableFilter ? 240 : 280
   const failed = Boolean(stats.error) && !stats.isPlaceholderData && !data
+  const partialNote = detailSinceNote(data?.detailSince, tz)
   const allVisible = hidden.size === 0
   const oneVisible = visible.length <= 1
 
@@ -506,6 +509,9 @@ export function StatisticsChartCard({
             formatMetric={formatMetric}
           />
         )}
+        {partialNote ? (
+          <p className='pt-2 text-xs text-muted-foreground'>{partialNote}</p>
+        ) : null}
         {stats.error && data ? (
           <p className='pt-2 text-xs text-destructive'>获取统计数据失败</p>
         ) : null}

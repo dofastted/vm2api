@@ -76,7 +76,9 @@ export function leaderboardQueryOptions(
   })
 }
 
-export function activeSessionsQueryOptions(_minutes = 5, limit = 12) {
+const LIVE_SESSIONS_SHOWN = 12
+
+export function activeSessionsQueryOptions() {
   return queryOptions({
     queryKey: [...STATS_KEY, 'active-sessions'] as const,
     queryFn: ({ signal }) =>
@@ -89,8 +91,8 @@ export function activeSessionsQueryOptions(_minutes = 5, limit = 12) {
     refetchInterval: (query) =>
       query.state.fetchStatus === 'idle' ? 5000 : false,
     select: (data: ActiveSessionsData): ActiveSessionsData =>
-      data.sessions.length > limit
-        ? { ...data, sessions: data.sessions.slice(0, limit) }
+      data.sessions.length > LIVE_SESSIONS_SHOWN
+        ? { ...data, sessions: data.sessions.slice(0, LIVE_SESSIONS_SHOWN) }
         : data,
   })
 }
