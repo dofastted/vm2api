@@ -772,6 +772,7 @@ pub fn migrations(
             vm_store: plane.vm_store.clone(),
         });
     };
+    let proxies = plane.proxies.clone();
     let boot = Arc::new(vm2_cluster::node_runtime::LifecycleBootPort {
         lifecycle: plane.lifecycle.clone(),
         runtime: node,
@@ -804,7 +805,9 @@ pub fn migrations(
                 .sum()
         }),
         allow_tcg: plane.allow_tcg,
-        ipv6_enabled: false,
+        ipv6_enabled: Arc::new(move || {
+            crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&proxies))
+        }),
         node_arches: vm2_cluster::preflight::AMD64,
     });
     let ops = Arc::new(vm2_cluster::node_migration::NodeMigrationOps {

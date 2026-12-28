@@ -27,6 +27,7 @@ Node 路径都指线上同版 `src/lib/`。
 | 13 | oauth-credentials.mjs:822 `resolveCredentialPublicMachineProfile`、:1343 `ensureVmSlotMachineProfile` | 内部读 CRAG manifest、生成机器画像 | 作为输入/钩子（`MachineProfileSource`、`PersistOptions.machine_profile`），由 vm2-slot（S2）提供 | 归属 S2；golden 比较时去掉 `machine_profile/timezone/locale/fingerprint` |
 | 15 | oauth-identity.mjs:189 `fetchOauthBootstrapAccount` | 导入时补全身份 | 当前导入路径沿用导入凭据提供的身份字段，刷新成功后可通过 profile 更新订阅信息 | 已移除无调用方的临时凭据探测函数 |
 | 14 | oauth-auth-url.mjs `exchangeAuthCode` 等 | `prepareSlotOAuth`（选控制面/槽内、解析出口）在本模块 | 作为输入 `AuthContext`（Controller{proxy_url} / Guest{…}），槽内执行走 `GuestExec` trait | 归属 vm2-slot；golden 校验了两条路径的 stdin/env/超时 |
+| 16 | claude-reset-credits.mjs `claim` | 兑换返回 `proxy_required` 也记为结果未知，该组织 24 小时内不能再兑换 | 进程内执行器只在请求发出前报 `proxy_required`（带 `transportError`）：恢复写入前的 fence，返回可重试的 503 `CLAUDE_RESET_PROXY_UNAVAILABLE`。其余结果不明的照旧保留 fence | 请求没有发出，不会重复兑换。`redeem_without_an_exit_can_be_retried_at_once`、`redeem_with_a_lost_answer_stays_fenced` |
 
 ## 三、未移植（留给后续或其它包）
 

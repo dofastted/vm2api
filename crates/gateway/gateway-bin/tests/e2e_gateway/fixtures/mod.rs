@@ -1,4 +1,6 @@
 pub(crate) mod http;
+#[cfg(unix)]
+pub(crate) mod node;
 pub(crate) mod pg;
 pub(crate) mod ws;
 
