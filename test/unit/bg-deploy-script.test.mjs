@@ -27,11 +27,38 @@ S=$STUB_STATE
 echo "docker $*" >>"$S/calls"
 cmd=$1
 shift
+# running/NAME and stopped/NAME hold "ID STARTED_AT" of the latest run. exiting/NAME: told to stop and
+# still up for that many more looks at it; restarting/NAME: the daemon starts it again after that.
+ended() { [[ ! -e $S/running/$1 ]] || mv "$S/running/$1" "$S/stopped/$1"; }
+started() {
+  echo run >>"$S/runs"
+  echo "id-0 run-$(grep -c . "$S/runs")" >"$S/running/$1"
+  rm -f "$S/stopped/$1" "$S/exiting/$1"
+}
 case $cmd in
 inspect)
-  [[ -e $S/running/\${!#} ]] || exit 1
-  # The running file holds what identifies this run of the container.
-  if [[ "$*" == *StartedAt* ]]; then cat "$S/running/\${!#}"; else echo true; fi
+  name=\${!#}
+  if [[ -e $S/unreadable ]]; then
+    rm "$S/unreadable"
+    exit 130
+  fi
+  if [[ -e $S/exiting/$name ]]; then
+    left=$(<"$S/exiting/$name")
+    if ((left > 0)); then
+      echo $((left - 1)) >"$S/exiting/$name"
+    else
+      rm "$S/exiting/$name"
+      ended "$name"
+      [[ ! -e $S/restarting ]] || { rm "$S/restarting" && started "$name"; }
+    fi
+  fi
+  up=false
+  [[ ! -e $S/running/$name ]] || up=true
+  run=$(cat "$S/running/$name" "$S/stopped/$name" 2>/dev/null)
+  [[ $up == true || -e $S/stopped/$name ]] || exit 1
+  out=\${2//'{{.State.Running}}'/$up}
+  out=\${out//'{{.Id}}'/\${run% *}}
+  echo "\${out//'{{.State.StartedAt}}'/\${run#* }}"
   ;;
 compose)
   name=
@@ -52,7 +79,7 @@ compose)
   down) rm -f "$S/running/$name" ;;
   up)
     [[ $STUB_UP != fails ]] || exit 1
-    touch "$S/running/$name"
+    started "$name"
     echo standby >"$S/role-$name"
     printf '%s\\n' '{"event":"vm2api-started"}' '{"event":"standby-warm"}' >>"$S/logs-$name"
     ;;
@@ -63,8 +90,27 @@ exec)
   ;;
 logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a closed pipe kills this process
 wait) ;;
-stop) rm -f "$S/running/\${!#}" ;;
-start) touch "$S/running/\${!#}" ;;
+stop | restart)
+  name=\${!#}
+  if [[ -n $STUB_END && -e $S/running/$name ]]; then
+    # The command is over, the container is not: Ctrl-C ends only the CLI, and the daemon goes on;
+    # or the daemon gave up waiting for the exit, and then it does not start the container either.
+    echo 3 >"$S/exiting/$name"
+    [[ $STUB_END == fails ]] && exit 1
+    [[ $cmd != restart ]] || touch "$S/restarting"
+    exit 130
+  fi
+  ended "$name"
+  [[ $cmd == stop ]] && exit 0
+  [[ $STUB_START != fails ]] || exit 1
+  started "$name"
+  ;;
+start)
+  # Like the daemon: nothing to do, and no error, while the container still runs.
+  [[ ! -e $S/running/\${!#} ]] || exit 0
+  [[ $STUB_START != fails ]] || exit 1
+  started "\${!#}"
+  ;;
 update)
   # The daemon refuses to switch the policy back on.
   [[ $STUB_UPDATE != fails || $1 != --restart=unless-stopped ]] || exit 1
@@ -73,7 +119,12 @@ update)
 kill)
   sig=\${1#--signal=}
   name=$2
-  [[ $sig != TERM || $STUB_TERM != exits ]] || rm -f "$S/running/$name"
+  [[ $sig != TERM || $STUB_TERM != exits ]] || ended "$name"
+  if [[ $sig == TERM && $STUB_TERM == unreadable ]]; then
+    # Exits soon, and Ctrl-C hits the next look at it.
+    echo 3 >"$S/exiting/$name"
+    touch "$S/unreadable"
+  fi
   [[ $sig != HUP ]] || echo '{"msg":"[egress] exit helper refresh finished","report":{"ok":true}}' >>"$S/logs-$name"
   if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
     # Started the handover, then stuck in the final flush: no handover-released within the window.
@@ -105,7 +156,8 @@ function bgDeployStubs(t) {
   const bin = path.join(root, 'bin')
   const state = path.join(root, 'state')
   const project = path.join(root, 'project')
-  for (const dir of [bin, path.join(state, 'running'), path.join(project, 'bluegreen')]) {
+  const containers = ['running', 'stopped', 'exiting'].map((dir) => path.join(state, dir))
+  for (const dir of [bin, ...containers, path.join(project, 'bluegreen')]) {
     fs.mkdirSync(dir, { recursive: true })
   }
   fs.writeFileSync(path.join(bin, 'docker'), STUB_DOCKER, { mode: 0o755 })
@@ -121,6 +173,13 @@ function bgDeployStubs(t) {
     BG_STATE_DIR: path.join(project, 'bluegreen'),
   })
   return { root, bin, state, project, env }
+}
+
+/** What a container is once everything the script left behind has happened: its run, or null when it is down. */
+function finalRun(state, name) {
+  if (fs.existsSync(path.join(state, 'exiting', name)) && !fs.existsSync(path.join(state, 'restarting'))) return null
+  const file = path.join(state, 'running', name)
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : null
 }
 
 test('bg-deploy.sh wait_log finds a match followed by more than a pipe buffer of log output', (t) => {
@@ -211,7 +270,7 @@ test('bg-deploy.sh lets the old leader settle its requests before it is started 
     const label = `usr1=${usr1} update=${update} term=${term}`
     fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
     fs.writeFileSync(path.join(project, 'bluegreen', 'draining'), 'id-0 earlier\n')
-    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
     fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
     fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
     const res = spawnSync('bash', [BG_DEPLOY], {
@@ -234,20 +293,59 @@ test('bg-deploy.sh lets the old leader settle its requests before it is started 
       [
         'docker update --restart=no vm2api-blue',
         'docker kill --signal=TERM vm2api-blue',
-        ...(term === 'exits' ? [] : ['docker stop -t 20 vm2api-blue']),
-        'docker update --restart=unless-stopped vm2api-blue',
-        'docker start vm2api-blue',
+        // One command for the daemon to stop and start it, so nothing is left to do if the script is cut off.
+        term === 'exits' ? 'docker start vm2api-blue' : 'docker restart -t 20 vm2api-blue',
+        ...Array(update === 'fails' ? 2 : 1).fill('docker update --restart=unless-stopped vm2api-blue'),
       ],
       label,
     )
     assert.match(log, message, label)
-    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-blue')), true, `${label}: old colour runs`)
+    assert.match(finalRun(state, 'vm2api-blue') ?? 'down', /^id-0 run-/, `${label}: old colour runs again`)
     if (update !== 'fails') {
       assert.equal(fs.readFileSync(path.join(state, 'policy-vm2api-blue'), 'utf8'), 'unless-stopped\n', label)
     }
     assert.equal(fs.readFileSync(path.join(project, 'bluegreen', 'active'), 'utf8'), 'blue\n', label)
     // Only a cutover writes this marker.
     assert.equal(fs.readFileSync(path.join(project, 'bluegreen', 'draining'), 'utf8'), 'id-0 earlier\n', label)
+  }
+})
+
+test('bg-deploy.sh does not take a container which is still exiting for one it started again', async (t) => {
+  for (const [args, stubs, down] of [
+    [[], { STUB_END: 'early' }], // Ctrl-C during the last wait
+    [[], { STUB_END: 'fails' }],
+    [[], { STUB_TERM: 'unreadable' }], // Ctrl-C during a look at the container
+    [[], { STUB_END: 'fails', STUB_START: 'fails' }, /FAILED: vm2api-blue does not start; the service is down/],
+    [['--restart'], { STUB_UP: 'fails', STUB_END: 'early' }],
+    [['--restart'], { STUB_UP: 'fails', STUB_END: 'fails' }],
+    [
+      ['--restart'],
+      { STUB_UP: 'fails', STUB_END: 'fails', STUB_START: 'fails' },
+      /FAILED: could not recreate blue and vm2api-blue does not start; the service is down/,
+    ],
+  ]) {
+    await t.test(JSON.stringify([args, stubs]), (t) => {
+      const { state, project, env } = bgDeployStubs(t)
+      fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+      fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
+      fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+      fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
+      const res = spawnSync('bash', [BG_DEPLOY, ...args], {
+        env: { ...env, STUB_USR1: 'released', ...stubs },
+        encoding: 'utf8',
+        timeout: 60_000,
+      })
+      const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+      assert.equal(res.status, 1, res.stderr)
+      if (down) {
+        assert.equal(finalRun(state, 'vm2api-blue'), null)
+        assert.match(log, down)
+      } else {
+        assert.match(finalRun(state, 'vm2api-blue') ?? 'down', /^id-0 run-/, `started again\n${log}`)
+        assert.doesNotMatch(log, /the service is down/)
+      }
+      assert.equal(fs.readFileSync(path.join(state, 'policy-vm2api-blue'), 'utf8'), 'unless-stopped\n')
+    })
   }
 })
 
@@ -261,7 +359,7 @@ test('bg-deploy.sh --restart signals once, waits, and leaves time to settle afte
   ]) {
     const { state, project, env } = bgDeployStubs(t)
     fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
-    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
     // Count the waits between the first signal and the next command that ends the container.
     fs.writeFileSync(path.join(env.PATH.split(':')[0], 'sleep'), '#!/bin/sh\necho "sleep $1" >>"$STUB_STATE/calls"\n', {
       mode: 0o755,
@@ -294,7 +392,7 @@ test('bg-deploy.sh --restart signals once, waits, and leaves time to settle afte
 test('bg-deploy.sh --restart brings the old container back when the new one cannot be created', (t) => {
   const { state, project, env } = bgDeployStubs(t)
   fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
-  fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+  fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
   const res = spawnSync('bash', [BG_DEPLOY, '--restart'], {
     env: { ...env, STUB_UP: 'fails' },
     encoding: 'utf8',
@@ -305,9 +403,9 @@ test('bg-deploy.sh --restart brings the old container back when the new one cann
   // The restart policy was switched off for the stop, so it has to come back as well.
   assert.match(
     calls,
-    / up -d .*\n(.*\n)*docker update --restart=unless-stopped vm2api-blue\ndocker start vm2api-blue\n/,
+    / up -d .*\n(.*\n)*docker start vm2api-blue\n(.*\n)*docker update --restart=unless-stopped vm2api-blue\n/,
   )
-  assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-blue')), true)
+  assert.match(finalRun(state, 'vm2api-blue') ?? 'down', /^id-0 run-/)
   assert.match(
     fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'),
     /FAILED: could not recreate blue; started vm2api-blue again/,

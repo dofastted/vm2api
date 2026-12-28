@@ -1784,38 +1784,106 @@ stop_control_plane docker ""
 ''')
         self.assertNotEqual(result.returncode, 0)
 
-    def test_bluegreen_stop_signals_twice_before_the_container_is_killed(self):
-        stop = '''
+    def run_bluegreen_rollback(self, **case):
+        """A whole rollback against a stand-in for the Docker daemon. `state` is "running STARTED_AT"."""
+        for name in ("events", "exiting", "policy"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "state").write_text("true first\n")
+        self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+        settings = "".join(f"{key}={value}\n" for key, value in case.items())
+        result = self.run_script(settings + '''
 eval "$ORIGINAL_STOP"
-running=true
+detect_bluegreen_active() { echo blue; }
 docker() {
+  local running started left
   echo "docker $*" >> "$INSTALL_DIR/events"
+  # Told to stop and still up for that many more looks at it.
+  if [ "$1" = inspect ] && [ -f "$INSTALL_DIR/exiting" ]; then
+    left=$(cat "$INSTALL_DIR/exiting")
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) > "$INSTALL_DIR/exiting"
+    else
+      rm "$INSTALL_DIR/exiting"
+      echo "false first" > "$INSTALL_DIR/state"
+    fi
+  fi
+  read -r running started < "$INSTALL_DIR/state"
   case "$1" in
-    inspect) echo "$running" ;;
-    kill) [ "$TERM_ENDS_IT" = 0 ] || running=false ;;
-    stop) return "$STOP_STATUS" ;;
+    inspect)
+      started="${3//'{{.State.StartedAt}}'/$started}"
+      echo "${started//'{{.State.Running}}'/$running}"
+      ;;
+    update) echo "$2" > "$INSTALL_DIR/policy" ;;
+    kill) [ "${TERM_ENDS_IT:-0}" = 0 ] || echo "false $started" > "$INSTALL_DIR/state" ;;
+    stop|restart)
+      if [ "$running" = true ] && [ "${END_FAILS:-0}" = 1 ]; then
+        echo 3 > "$INSTALL_DIR/exiting"
+        return 1
+      fi
+      [ "$1" = restart ] || [ "${CTRL_C_AT_STOP:-0}" = 0 ] || kill -INT $$
+      echo "false $started" > "$INSTALL_DIR/state"
+      [ "$1" = stop ] || docker start "$4"
+      ;;
+    start)
+      # Nothing to do, and no error, while the container still runs.
+      [ "$running" = false ] || return 0
+      [ "${START_FAILS:-0}" = 0 ] || return 1
+      echo "true again" > "$INSTALL_DIR/state"
+      ;;
   esac
 }
-sleep() { echo "sleep $*" >> "$INSTALL_DIR/events"; }
-stop_control_plane docker blue
-'''
-        first = ["docker update --restart=no vm2api-blue", "docker kill --signal=TERM vm2api-blue"]
-        # Leaves the policy as it was: whatever starts the container again may not set it.
-        policy = "docker update --restart=unless-stopped vm2api-blue"
-        for ends, status, waits, last in (
-            (0, 0, 40, [policy]),  # 60s in all, as before
-            (1, 0, 0, [policy]),
-            # The rollback stops here and changes nothing, so the service must go on.
-            (0, 1, 40, [policy, "docker start vm2api-blue"]),
-        ):
-            with self.subTest(ends=ends, status=status):
-                (self.root / "events").unlink(missing_ok=True)
-                result = self.run_script(f"TERM_ENDS_IT={ends} STOP_STATUS={status}\n{stop}")
-                self.assertEqual(result.returncode, status, result.stderr)
-                events = (self.root / "events").read_text().splitlines()
+sleep() {
+  echo "sleep $*" >> "$INSTALL_DIR/events"
+  [ "$(grep -c '^sleep' "$INSTALL_DIR/events")" != "${CTRL_C_AT_SLEEP:-0}" ] || kill -INT $$
+}
+do_rollback
+''')
+        # What becomes of a container which was still exiting when the script ended.
+        exiting = (self.root / "exiting").exists()
+        state = "false first" if exiting else (self.root / "state").read_text().strip()
+        return result, (self.root / "events").read_text().splitlines(), state
+
+    def test_bluegreen_stop_signals_twice_before_the_container_is_killed(self):
+        self.backup(identity=True)
+        for ends, waits in ((0, 40), (1, 0)):  # 60s in all, as before
+            with self.subTest(ends=ends):
+                result, events, state = self.run_bluegreen_rollback(TERM_ENDS_IT=ends)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(events.count("sleep 1"), waits)
-                self.assertEqual([e for e in events if not e.startswith(("sleep", "docker inspect"))],
-                                 [*first, "docker stop -t 20 vm2api-blue", *last])
+                self.assertEqual([e for e in events if not e.startswith(("sleep", "docker inspect"))], [
+                    "docker update --restart=no vm2api-blue",
+                    "docker kill --signal=TERM vm2api-blue",
+                    "docker stop -t 20 vm2api-blue",
+                    # Leaves the policy as it was: whatever starts the container again may not set it.
+                    "docker update --restart=unless-stopped vm2api-blue",
+                    "start",
+                ])
+                self.assertEqual(state, "false first")
+                self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
+
+    def test_bluegreen_rollback_that_cannot_stop_leaves_the_service_running(self):
+        self.backup(identity=True)
+        for label, case in (
+            ("the stop fails while the container still exits", {"END_FAILS": 1}),
+            ("Ctrl-C during the wait", {"CTRL_C_AT_SLEEP": 5}),
+            ("Ctrl-C during the wait, then the stop fails", {"CTRL_C_AT_SLEEP": 5, "END_FAILS": 1}),
+            ("Ctrl-C during the last stop", {"CTRL_C_AT_STOP": 1}),
+            ("it does not start again", {"END_FAILS": 1, "START_FAILS": 1}),
+        ):
+            with self.subTest(label):
+                result, events, state = self.run_bluegreen_rollback(**case)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("start", events)
+                self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+                self.assertEqual((self.root / "policy").read_text(), "--restart=unless-stopped\n")
+                if "START_FAILS" in case:
+                    self.assertEqual(state, "false first")
+                    self.assertIn("服务现在不可用", result.stderr)
+                    self.assertNotIn("已重新启动", result.stderr)
+                else:
+                    self.assertEqual(state, "true again")
+                    self.assertIn("已重新启动", result.stderr)
+                    self.assertEqual("已取消回滚" in result.stderr, any("CTRL_C" in key for key in case))
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",
