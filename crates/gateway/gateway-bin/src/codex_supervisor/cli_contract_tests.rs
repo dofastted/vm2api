@@ -1327,6 +1327,20 @@ async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
     );
     // Simulate a delayed callback and adoption by a fresh gateway with a stale snapshot.
     let before = fs::read(flag("puts")).unwrap();
+    // Losing the configured file must not let the delayed callback restore 10.
+    let path = sup.routing_file.as_ref().unwrap();
+    let saved = fs::read(path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        sup.reload_shared_warm_settings(&patch(10)).await["status"],
+        "failed"
+    );
+    fs::write(path, b"{").unwrap();
+    assert_eq!(
+        sup.reload_shared_warm_settings(&patch(10)).await["status"],
+        "failed"
+    );
+    fs::write(path, saved).unwrap();
     assert_eq!(
         sup.reload_shared_warm_settings(&patch(10)).await["effective"]["warm_account_limit"],
         50
@@ -2500,9 +2514,12 @@ async fn promoted_stream_finishes_after_old_gateway_and_kernel_exit() {
     let root = short_test_root("stream-bg");
     let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
     write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let routing_file = root.0.join("routing.json");
+    fs::write(&routing_file, b"{}").unwrap();
     let supervisor = |listen_port| {
         let mut sup = CodexKernelSupervisor::for_gateway(&crate::config::GatewayConfig {
             project_root: root.0.clone(),
+            routing_file: routing_file.clone(),
             bluegreen_enabled: true,
             listen_port,
             ..Default::default()
