@@ -1,5 +1,7 @@
 use super::*;
-use gateway_store::{ConcurrencyPermit, ImageHoldError, UsageLogRow, reserve_image, settle_image};
+use gateway_store::{
+    ConcurrencyPermit, ImageHoldError, UsageLogRow, reserve_image_with, settle_image,
+};
 use gateway_upstream::{
     ImageAmount, ImageBillingQuote, ImageTokens, format_utc_rfc3339_ms, group_id_for_log,
 };
@@ -20,8 +22,12 @@ pub(super) struct Settlement {
     pub usage: Option<ImageTokens>,
     reserved: Option<i64>,
     terminal: Option<oneshot::Sender<UsageLogRow>>,
+    /// "cancelled" whenever the request may be dropped while it waits.
     pub outcome: &'static str,
     started: Instant,
+    deadline: Instant,
+    /// When the request was dropped.
+    dropped: Option<Instant>,
 }
 
 impl Settlement {
@@ -135,24 +141,45 @@ impl Settlement {
             terminal: Some(terminal),
             outcome: "failed",
             started,
+            deadline,
+            dropped: None,
         };
         let key = key.clone();
         let id = id.to_owned();
-        let (reply, held) = oneshot::channel::<Result<Self, ImageHoldError>>();
+        let (mut reply, held) = oneshot::channel::<Result<Self, ImageHoldError>>();
         // The hold can commit after its request is gone, so one task owns both the
         // hold and its settlement.
         tokio::spawn(async move {
             let guards = (slot, permit, inflight);
             // A dead connection never answers. The limit is later than the request's
             // own, which reports the timeout to the client.
-            let hold = reserve_image(&pool, &key, &id, &snapshot, max, ttl);
-            match tokio::time::timeout_at(deadline + ATTEMPT_MAX, hold)
-                .await
-                .unwrap_or(Err(ImageHoldError::Unavailable))
-            {
+            let limit = deadline + ATTEMPT_MAX;
+            // Nothing is sent before there is a connection, so nothing is left behind.
+            let client = tokio::select! {
+                biased;
+                () = reply.closed() => return,
+                client = tokio::time::timeout_at(limit, pool.get()) => client,
+            };
+            let mut dropped = None;
+            let hold = async {
+                let client = client.map_err(|_| ImageHoldError::Unavailable)??;
+                reserve_image_with(client, &key, &id, &snapshot, max, ttl).await
+            };
+            let reserved = {
+                let mut hold = std::pin::pin!(tokio::time::timeout_at(limit, hold));
+                loop {
+                    tokio::select! {
+                        held = &mut hold => break held.unwrap_or(Err(ImageHoldError::Unavailable)),
+                        () = reply.closed(), if dropped.is_none() => dropped = Some(Instant::now()),
+                    }
+                }
+            };
+            match reserved {
                 Ok(reserved) => {
                     bill.reserved = reserved;
+                    bill.dropped = dropped;
                     // Without a request to take it, the bill drops and settles at zero.
+                    bill.outcome = "cancelled";
                     let _ = reply.send(Ok(bill));
                 }
                 Err(e) => {
@@ -203,6 +230,10 @@ impl Settlement {
         });
         held.await
             .unwrap_or(Err(ImageHoldError::Unavailable))
+            .map(|mut bill| {
+                bill.outcome = "failed";
+                bill
+            })
             .map_err(|e| match e {
                 ImageHoldError::Budget => error(429, "quota_exhausted"),
                 ImageHoldError::Requests => error(429, "api_key_quota_exhausted"),
@@ -270,6 +301,11 @@ impl Settlement {
                 self.outcome = "usage_incomplete";
             }
         }
+        // A request is dropped when its client leaves, or with a 504 at its deadline.
+        let late = self.dropped.unwrap_or_else(Instant::now) >= self.deadline;
+        if self.outcome == "cancelled" && late && self.dropped.is_some() {
+            self.outcome = "failed";
+        }
         let row = &mut self.row;
         let known = self.outcome != "usage_incomplete";
         row.total_cost = known.then_some(amount.base as f64 / 1e8);
@@ -283,7 +319,10 @@ impl Settlement {
             "image_budget_exceeded" => 429,
             _ => row.upstream_status.filter(|s| *s >= 400).unwrap_or(502),
         });
-        if self.outcome != "success" {
+        if self.outcome == "cancelled" && !late {
+            // The code of the other routes, which no statistic counts as a fault.
+            row.error_code = Some("client_cancelled".into());
+        } else if self.outcome != "success" {
             row.error_code = Some(self.outcome.into());
         }
         if let Some(u) = self.usage {
@@ -316,6 +355,7 @@ impl Settlement {
 
 impl Drop for Settlement {
     fn drop(&mut self) {
+        self.dropped.get_or_insert_with(Instant::now);
         self.finish(0);
     }
 }

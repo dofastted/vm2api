@@ -364,7 +364,7 @@ impl GatewayAuthStore {
                                 if let Err(err) = store.recover_requests().await {
                                     tracing::warn!(%err,"request recovery failed");
                                 }
-                                store.retry_refunds().await;
+                                store.retry_refunds(None).await;
                             }));
                         }
                     }
@@ -1833,7 +1833,7 @@ impl GatewayAuthStore {
         let deadline = tokio::time::Instant::now() + timeout;
         // A task of its own, since cancelling it could spoil a pooled connection.
         let store = self.clone_handle();
-        let refunding = tokio::spawn(async move { store.retry_refunds().await });
+        let refunding = tokio::spawn(async move { store.retry_refunds(Some(deadline)).await });
         let drained = self.drain_bills(deadline).await;
         let _ = tokio::time::timeout_at(deadline, refunding).await;
         let left = self.settlements.refunds.lock().len();
