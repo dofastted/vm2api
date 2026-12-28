@@ -165,9 +165,9 @@ impl QuotaFlusher {
                     let windows = std::mem::take(&mut st.windows).into_keys();
                     let skipped: BTreeSet<String> = accounts.chain(windows).collect();
                     if !skipped.is_empty() {
-                        tracing::info!(
+                        tracing::warn!(
                             accounts = skipped.len(),
-                            "quota rows not written after the handover"
+                            "account rows not written after the handover"
                         );
                     }
                 }
