@@ -20,6 +20,7 @@ pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
 pub mod scheduler_runtime;
+pub mod shutdown;
 pub mod telemetry;
 pub mod wiring;
 

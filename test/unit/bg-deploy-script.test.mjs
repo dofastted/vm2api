@@ -61,9 +61,11 @@ exec)
   ;;
 logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a closed pipe kills this process
 wait) ;;
+stop) rm -f "$S/running/\${!#}" ;;
 kill)
   sig=\${1#--signal=}
   name=$2
+  [[ $sig != TERM || $STUB_TERM != exits ]] || rm -f "$S/running/$name"
   [[ $sig != HUP ]] || echo '{"msg":"[egress] exit helper refresh finished","report":{"ok":true}}' >>"$S/logs-$name"
   if [[ $sig == USR1 && $STUB_USR1 == jobs-stopped ]]; then
     # Started the handover, then stuck in the final flush: no handover-released within the window.
@@ -191,6 +193,43 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
       // Never started handing over: it is still a full leader, so only the standby goes.
       assert.doesNotMatch(calls, /docker restart/, log)
       assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
+    }
+  }
+})
+
+test('bg-deploy.sh --restart signals once, waits, and leaves time to settle after the second signal', (t) => {
+  for (const [grace, term, waits, stop] of [
+    [undefined, 'ignored', 80, 20], // 100s in all, as before
+    ['30', 'ignored', 10, 20],
+    ['10', 'ignored', 0, 10], // too short to wait: settle at once
+    [undefined, 'exits', 0, null],
+  ]) {
+    const { state, project, env } = bgDeployStubs(t)
+    fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+    // Count the waits between the first signal and the next command that ends the container.
+    fs.writeFileSync(path.join(env.PATH.split(':')[0], 'sleep'), '#!/bin/sh\necho "sleep $1" >>"$STUB_STATE/calls"\n', {
+      mode: 0o755,
+    })
+    const res = spawnSync('bash', [BG_DEPLOY, '--restart'], {
+      env: { ...env, STUB_TERM: term, ...(grace && { BG_RESTART_GRACE: grace }) },
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
+    const label = `grace=${grace} term=${term}`
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`)
+    const calls = fs.readFileSync(path.join(state, 'calls'), 'utf8').split('\n')
+    const at = (re) => calls.findIndex((line) => re.test(line))
+    const policy = at(/^docker update --restart=no vm2api-blue$/)
+    const first = at(/^docker kill --signal=TERM vm2api-blue$/)
+    const second = at(/^docker stop /)
+    const up = at(/ up -d .*--force-recreate/)
+    assert.ok(policy >= 0 && policy < first && first < up, `${label}: ${calls.join('\n')}`)
+    assert.equal(calls.slice(first, up).filter((line) => line === 'sleep 1').length, waits, label)
+    if (stop === null) assert.equal(second, -1, label)
+    else {
+      assert.equal(calls[second], `docker stop -t ${stop} vm2api-blue`, label)
+      assert.ok(first < second && second < up, label)
     }
   }
 })
