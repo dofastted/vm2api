@@ -1023,6 +1023,107 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
+fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
+    let id = &item["id"];
+    // Only policy rows and their generated -fast aliases own this metadata. An API
+    // endpoint can publish an unrelated model under the same public id.
+    let meta = if item["source"] == "gpt-model-policy" {
+        let base = item.get("alias_of").unwrap_or(id);
+        base.as_str()
+            .map(|key| &policy["models"][key]["catalog"])
+            .unwrap_or(&Value::Null)
+    } else {
+        &Value::Null
+    };
+    // Sync stores just the effort names. Codex requires a description on every
+    // reasoning preset and service tier, and rejects unknown input modalities.
+    let levels: Vec<_> = meta["supported_reasoning_levels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|effort| json!({"effort": effort, "description": effort}))
+        .collect();
+    let tiers: Vec<_> = meta["service_tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier["id"].as_str()?;
+            let name = tier["name"].as_str()?;
+            Some(json!({
+                "id": id, "name": name,
+                "description": tier["description"].as_str().unwrap_or(name),
+            }))
+        })
+        .collect();
+    let mut modalities: Vec<_> = meta["input_modalities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| matches!(*s, "text" | "image" | "audio"))
+        .collect();
+    if modalities.is_empty() {
+        modalities.push("text");
+        if item["capabilities"]["image_input"]["supported"] == true {
+            modalities.push("image");
+        }
+    }
+    let visibility = meta["visibility"]
+        .as_str()
+        .filter(|v| matches!(*v, "list" | "hide" | "none"));
+    let context = meta["context_window"]
+        .as_i64()
+        .or_else(|| item["capabilities"]["context_window"].as_i64());
+    let priority = meta["priority"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or_else(|| i32::try_from(index).unwrap_or(i32::MAX));
+    json!({
+        "slug": id,
+        "display_name": item.get("display_name").filter(|v| v.is_string()).unwrap_or(id),
+        "description": meta["description"].as_str(),
+        "visibility": visibility.unwrap_or("list"),
+        "supported_in_api": meta["supported_in_api"].as_bool().unwrap_or(true),
+        "priority": priority,
+        "default_reasoning_level": meta["default_reasoning_level"].as_str().filter(|s| !s.is_empty()),
+        "supported_reasoning_levels": levels,
+        "service_tiers": tiers,
+        "input_modalities": modalities,
+        "context_window": context.filter(|n| *n > 0),
+        "max_context_window": meta["max_context_window"].as_i64().filter(|n| *n > 0),
+        "supports_search_tool": meta["supports_search_tool"].as_bool().unwrap_or(false),
+        "supports_parallel_tool_calls": meta["supports_parallel_tool_calls"].as_bool().unwrap_or(false),
+        "shell_type": "unified_exec",
+        "support_verbosity": false,
+        "truncation_policy": {"mode":"tokens", "limit":10000},
+        "experimental_supported_tools": [],
+        "base_instructions": "",
+    })
+}
+
+fn openai_models_list(uri: &Uri, catalog: Vec<Value>, gpt_policy: Option<&Value>) -> Value {
+    let mut body = json!({"object":"list"});
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(name, value)| name == "client_version" && !value.is_empty())
+    {
+        // Derive both formats from the same authorized rows, including an empty list.
+        let policy = gpt_policy.unwrap_or(&Value::Null);
+        body["models"] = catalog
+            .iter()
+            .enumerate()
+            .map(|(i, item)| codex_model_info(item, policy, i))
+            .collect();
+    }
+    body["data"] = Value::Array(catalog);
+    if gpt_policy.is_some() {
+        body["source"] = json!("model-policy");
+    }
+    body
+}
+
 pub(crate) async fn image_models_response(
     dp: &GatewayDataPlane,
     key: &ApiKeyAuthRecord,
@@ -1085,6 +1186,8 @@ pub(crate) async fn image_models_response(
         let items: Vec<_> = models.map(render).collect();
         let body = if google_only {
             json!({"models":items})
+        } else if matches!(route, ModelsEndpointRoute::ListOpenAi { .. }) {
+            openai_models_list(uri, items, None)
         } else {
             json!({"object":"list", "data":items})
         };
@@ -1699,11 +1802,7 @@ pub async fn handle_models_route(
                 "data": catalog,
             })
         } else {
-            json!({
-                "object": "list",
-                "data": catalog,
-                "source": "model-policy",
-            })
+            openai_models_list(uri, catalog, Some(&gpt_doc))
         }),
     )
         .into_response();
