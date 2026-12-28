@@ -109,10 +109,9 @@ pub async fn graceful_shutdown(
         if let Err(e) = auth.drain_billing_with_timeout(within(10, 3)).await {
             warn!(error = %e, "billing drain error during stop");
         }
-        match timeout(within(3, 2), auth.refund_unbilled_holds()).await {
-            Ok(Ok(refunded)) => info!(refunded, "returned the units of unbilled requests"),
-            Ok(Err(e)) => warn!(error = %e, "unbilled requests keep their units"),
-            Err(_) => warn!("unbilled requests keep their units: PostgreSQL is too slow"),
+        match auth.refund_unbilled_holds(within(3, 2)).await {
+            Ok(refunded) => info!(refunded, "returned the units of unbilled requests"),
+            Err(e) => warn!(error = %e, "unknown whether unbilled requests got their units back"),
         }
         // The rows of the requests which just ended.
         if let Err(e) = w.dataplane.log_sink.flush_pending(within(10, 1)).await {

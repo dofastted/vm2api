@@ -132,7 +132,8 @@ services:
     restart: unless-stopped
     init: true
     # Graceful shutdown budget: up to 30s in-flight drain (KIN_SHUTDOWN_DRAIN_TIMEOUT_MS) + 12s
-    # to settle what is left and exit (FINISH_BUDGET in shutdown.rs).
+    # to settle what is left and exit (FINISH_BUDGET in shutdown.rs). When you change either value,
+    # keep this at the drain time + 12s at least, better + 15s: Docker kills the container after it.
     stop_grace_period: ${VM2API_STOP_GRACE_PERIOD:-45s}
     network_mode: host
     depends_on:
