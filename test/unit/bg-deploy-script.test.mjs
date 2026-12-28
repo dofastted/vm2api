@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -41,6 +42,13 @@ echo "$line" >>"$S/calls"
 # The real CLI handles Ctrl-C itself, so it stops even where the script ignores the signal.
 interrupted() { [[ -z $STUB_INTERRUPT ]] || ! ctrl-c "$line" || exit 130; }
 [[ "$1 $*" == kill* || "$*" == *" up -d "* ]] || interrupted
+# Stays in the first command which matches STUB_HOLD until the test writes "go".
+if [[ -n $STUB_HOLD && $line == *$STUB_HOLD* ]] && mkdir "$S/held" 2>/dev/null; then
+  for ((i = 0; i < 1200; i++)); do
+    [[ -d $S/held && ! -e $S/go ]] || break
+    /bin/sleep 0.05
+  done
+fi
 [[ -z $STUB_FAIL || $line != "docker $STUB_FAIL"* ]] || exit 1
 cmd=$1
 shift
@@ -137,8 +145,11 @@ start)
   # Like the daemon: nothing to do, and no error, while the container still runs.
   [[ ! -e $S/running/\${!#} ]] || exit 0
   [[ $STUB_START != fails ]] || exit 1
+  # The entrypoint of a single container refuses to run next to a blue/green marker.
+  [[ \${!#} != vm2api || ! -e data/run/bg-active-blue ]] || exit 0
   started "\${!#}"
   ;;
+rm) rm -f "$S/running/\${!#}" "$S/stopped/\${!#}" ;;
 update)
   # The daemon refuses to switch the policy back on.
   [[ $STUB_UPDATE != fails || $1 != --restart=unless-stopped ]] || exit 1
@@ -181,7 +192,7 @@ port=\${!#}
 port=\${port##*:}
 port=\${port%%/*}
 if [[ $port == 8788 ]]; then name=vm2api-blue; else name=vm2api-green; fi
-[[ -e $STUB_STATE/running/$name ]] || exit 7
+[[ -e $STUB_STATE/running/$name && $STUB_HEALTH != fails ]] || exit 7
 r=$(cat "$STUB_STATE/role-$name" 2>/dev/null)
 if [[ $r == leader ]]; then echo '{"status":"ok"}'; else echo "{\\"status\\":\\"ok\\",\\"role\\":\\"$r\\"}"; fi
 `
@@ -630,5 +641,151 @@ test('bg-deploy.sh finishes, and writes deploy.log, when nobody reads its output
     const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
     assert.match(log, last, `${args} ended with ${res.status}`)
     assert.equal(res.status, 0, log)
+  }
+})
+
+async function until(what, check) {
+  for (let i = 0; i < 600; i++) {
+    if (check()) return
+    await delay(50)
+  }
+  assert.fail(`never happened: ${what}`)
+}
+
+/** Start the script and leave it in the docker command which matches `hold`. */
+async function startHeld(t, state, env, args, hold) {
+  const child = spawn('bash', [BG_DEPLOY, ...args], { env: { ...env, STUB_HOLD: hold }, stdio: 'ignore' })
+  const exited = once(child, 'exit')
+  const release = () => fs.existsSync(state) && fs.writeFileSync(path.join(state, 'go'), '')
+  t.after(release)
+  await until(`docker ${hold}`, () => fs.existsSync(path.join(state, 'held')))
+  return { child, exited, release }
+}
+
+const REFUSED = /still running.*nothing was changed[\s\S]*--status[\s\S]*deploy\.log[\s\S]*rollback-/
+
+function blueRuns({ state, project }) {
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+  fs.writeFileSync(path.join(project, '.env'), 'VM2API_DB_DRIVER=postgres\n')
+  fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
+  fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+  fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
+}
+
+test('bg-deploy.sh refuses to start, and a rollback does as well, while a restart is running', async (t) => {
+  const stubs = bgDeployStubs(t)
+  const { bin, state, project, env } = stubs
+  blueRuns(stubs)
+  fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const { exited, release } = await startHeld(t, state, env, ['--restart'], ' up -d ')
+  const files = [path.join(state, 'calls'), path.join(project, '.env'), path.join(project, 'bluegreen', 'deploy.log')]
+  const read = () => files.map((file) => fs.readFileSync(file, 'utf8'))
+  const before = read()
+  const run = (script, args) => spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 20_000 })
+  for (const args of [[], ['--wait'], ['--restart'], ['--cutover', 'blue', 'green'], ['--bootstrap']]) {
+    const res = run(BG_DEPLOY, args)
+    assert.notEqual(res.status, 0, `${args}`)
+    assert.match(res.stderr, REFUSED, `${args}`)
+    assert.deepEqual(read(), before, `${args}`)
+  }
+  const rollback = run(path.join(ROOT, 'deploy/replace-db-to-pg.sh'), ['--dir', project, '--rollback'])
+  assert.notEqual(rollback.status, 0)
+  assert.match(rollback.stderr, /还没做完.*什么都没有改[\s\S]*--status[\s\S]*deploy\.log[\s\S]*rollback-/)
+  assert.deepEqual(read(), before)
+  const status = run(BG_DEPLOY, ['--status'])
+  assert.equal(status.status, 0, status.stderr)
+  assert.match(status.stdout, /^active=blue /)
+  release()
+  assert.deepEqual(await exited, [0, null])
+  assert.equal(run(BG_DEPLOY, ['--restart']).status, 0, 'free again')
+})
+
+test('bg-deploy.sh is still refused when the script was killed but its critical part goes on', async (t) => {
+  const stubs = bgDeployStubs(t)
+  const { state, env } = stubs
+  blueRuns(stubs)
+  const { child, exited, release } = await startHeld(t, state, env, ['--restart'], ' up -d ')
+  child.kill('SIGKILL')
+  await exited
+  const restart = () => spawnSync('bash', [BG_DEPLOY, '--restart'], { env, encoding: 'utf8', timeout: 20_000 })
+  const refused = restart()
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, REFUSED)
+  release()
+  let last
+  await until('the lock is free again', () => !REFUSED.test((last = restart()).stderr))
+  assert.equal(last.status, 0, last.stderr)
+  assert.equal(finalRun(state, 'vm2api-blue'), 'id-0 run-2', 'the killed one finished, then one more')
+})
+
+test('bg-deploy.sh can restart while an earlier deploy still watches the drain', async (t) => {
+  const stubs = bgDeployStubs(t)
+  const { bin, state, project, env } = stubs
+  blueRuns(stubs)
+  fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  Object.assign(env, { BG_HAPROXY_STATE: path.join(state, 'server-state'), STUB_USR1: 'released' })
+  Object.assign(env, { STUB_USR2: 'activated', STUB_TERM: 'exits' })
+  const { exited, release } = await startHeld(t, state, env, [], 'docker wait vm2api-blue')
+  assert.deepEqual(await exited, [0, null])
+  const res = spawnSync('bash', [BG_DEPLOY, '--restart'], { env, encoding: 'utf8', timeout: 20_000 })
+  assert.equal(res.status, 0, res.stderr)
+  const log = () => fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+  assert.doesNotMatch(log(), /blue exited/, 'the watcher was still there')
+  release()
+  await until('the watcher is done', () => /exit helper refresh finished/.test(log()))
+})
+
+test('bg-deploy.sh --bootstrap leaves a control plane running when it is interrupted or blue does not come up', async (t) => {
+  for (const [interrupt, signal, stubs] of [
+    ['stop -t', 'INT'],
+    ['up -d', 'HUP'], // the single container is stopped, blue is not there yet
+    ['sleep 1', 'INT', { STUB_HEALTH: 'fails' }], // waiting for blue, which never answers
+    [null, null, { STUB_UP: 'fails' }],
+    [null, null, { STUB_HEALTH: 'fails', STUB_END: 'fails' }], // the single container is still exiting
+  ]) {
+    await t.test(`${signal} at ${interrupt} ${JSON.stringify(stubs ?? {})}`, async (t) => {
+      const { bin, state, project, env } = bgDeployStubs(t)
+      const file = (...names) => path.join(project, ...names)
+      fs.writeFileSync(path.join(state, 'running', 'vm2api'), 'id-0 first\n')
+      fs.writeFileSync(file('bluegreen', 'container'), 'vm2api\n')
+      fs.writeFileSync(path.join(bin, 'haproxy'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      // haproxy starts late, and stays: it must not keep the lock.
+      const socat = `#!/usr/bin/env bash
+read -r line
+[[ -e $STUB_STATE/haproxy ]] || exit 1
+[[ $line != show* ]] || printf '3 app %s 2 0\\n' '1 blue x' '2 green x'
+`
+      fs.writeFileSync(path.join(bin, 'socat'), socat, { mode: 0o755 })
+      const reload = '#!/usr/bin/env bash\n/bin/sleep 20 &\necho $! >"$STUB_STATE/haproxy"\n'
+      fs.writeFileSync(path.join(bin, 'reload'), reload, { mode: 0o755 })
+      t.after(() => {
+        const pid = path.join(state, 'haproxy')
+        if (fs.existsSync(pid)) process.kill(Number(fs.readFileSync(pid, 'utf8')))
+      })
+      fs.writeFileSync(file('haproxy.cfg'), '  server blue 127.0.0.1:8788\n  server green 127.0.0.1:8789\n')
+      Object.assign(env, { BG_HAPROXY_CFG: file('haproxy.cfg'), BG_HAPROXY_RELOAD: 'reload' })
+      env.BG_HAPROXY_STATE = path.join(state, 'server-state')
+      const run = (args, extra) =>
+        spawnSync('bash', [BG_DEPLOY, ...args], { env: { ...env, ...extra }, encoding: 'utf8', timeout: 30_000 })
+      if (interrupt) runInterrupted({ ...env, ...stubs }, ['--bootstrap'], interrupt, signal)
+      else assert.equal(run(['--bootstrap'], stubs).status, 1)
+      const log = fs.readFileSync(file('bluegreen', 'deploy.log'), 'utf8')
+      const running = fs.readdirSync(path.join(state, 'running'))
+      if (stubs) {
+        assert.deepEqual(running, ['vm2api'], log)
+        assert.equal(finalRun(state, 'vm2api') === 'id-0 first', false, 'stopped, then started again')
+        assert.match(log, /FAILED: .*\n.*started vm2api again/)
+        assert.equal(fs.existsSync(file('data', 'run', 'bg-active-blue')), false)
+        assert.equal(fs.existsSync(file('bluegreen', 'active')), false)
+        assert.equal(fs.readFileSync(file('bluegreen', 'container'), 'utf8'), 'vm2api\n')
+      } else {
+        assert.deepEqual(running, ['vm2api-blue'], log)
+        assert.equal(fs.existsSync(path.join(state, 'stopped', 'vm2api')), false, 'the single container is removed')
+        assert.match(log, /bootstrap done: blue/)
+        assert.equal(fs.readFileSync(file('bluegreen', 'container'), 'utf8'), 'vm2api-blue\n')
+        const next = run(['--restart'])
+        assert.equal(next.status, 0, next.stderr)
+      }
+    })
   }
 })
