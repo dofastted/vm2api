@@ -538,7 +538,8 @@ fn codex_401_402_403_strikes_and_transient_429_alignment() {
     // 2. 401 token_invalidated -> CredentialRevoked; generic 401 -> AuthRejected 10m. AFO buffers
     // `unauthorized_detail` as BanSuspected instead, see
     // `codex_unauthorized_detail_enters_ban_suspected_escalates_on_confirm_and_self_heals_on_200`.
-    for code in ["token_invalidated"] {
+    {
+        let code = "token_invalidated";
         let obs = codex::observe(
             origin(1_000),
             &codex::Evidence {
