@@ -167,6 +167,8 @@ pub(super) struct Settlements {
     pub(super) backlog: AtomicUsize,
     refused: AtomicU64,
     refused_by_key: AtomicU64,
+    /// `(key_id, op_id)` of holds which could not be released.
+    pub(super) refunds: parking_lot::Mutex<std::collections::VecDeque<(String, String)>>,
     /// The flusher has stopped. A running recovery starts no further charge.
     pub(super) stopping: AtomicBool,
 }
@@ -360,6 +362,7 @@ impl GatewayAuthStore {
                                 if let Err(err) = store.recover_requests().await {
                                     tracing::warn!(%err,"request recovery failed");
                                 }
+                                store.retry_refunds().await;
                             }));
                         }
                     }
@@ -1819,8 +1822,22 @@ impl GatewayAuthStore {
     /// Flush all pending dirty billing entries within `timeout` (graceful handover / shutdown).
     /// Charges every batch first, then waits for the cache refreshes with the time left.
     /// Retries transient DB errors and waits for in-flight flushes/handoffs until `timeout` expires.
+    /// Refunds which failed before get one more try meanwhile.
     pub async fn drain_billing_with_timeout(&self, timeout: Duration) -> Result<usize, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        // A task of its own, since cancelling it could spoil a pooled connection.
+        let store = self.clone_handle();
+        let refunding = tokio::spawn(async move { store.retry_refunds().await });
+        let drained = self.drain_bills(deadline).await;
+        let _ = tokio::time::timeout_at(deadline, refunding).await;
+        let left = self.settlements.refunds.lock().len();
+        if left > 0 {
+            tracing::error!(left, "request holds are still not released");
+        }
+        drained
+    }
+
+    async fn drain_bills(&self, deadline: tokio::time::Instant) -> Result<usize, StoreError> {
         let mut total = 0usize;
         let mut last_err: Option<StoreError> = None;
 

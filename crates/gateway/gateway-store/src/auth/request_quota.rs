@@ -78,6 +78,7 @@ pub(super) struct RequestHold {
     key_id: String,
     pool: PgPool,
     cache: Arc<GatewayCache>,
+    settlements: Arc<super::billing::Settlements>,
     claimed: AtomicBool,
     pub(super) outcome: tokio::sync::watch::Sender<SettlementOutcome>,
 }
@@ -132,9 +133,10 @@ impl Drop for RequestHold {
             tracing::error!("request hold retained at runtime shutdown");
             return;
         };
-        let (pool, cache, key, op, owner) = (
+        let (pool, cache, settlements, key, op, owner) = (
             self.pool.clone(),
             self.cache.clone(),
+            self.settlements.clone(),
             self.key_id.clone(),
             self.op_id.clone(),
             self.owner.clone(),
@@ -158,7 +160,8 @@ impl Drop for RequestHold {
                     return;
                 }
             }
-            tracing::error!(op_id = %op, "request hold release needs reconciliation");
+            tracing::error!(op_id = %op, "request hold release failed, the recovery repeats it");
+            settlements.refunds.lock().push_back((key, op));
         });
     }
 }
@@ -596,6 +599,7 @@ impl GatewayAuthStore {
                 key_id: key.clone(),
                 pool: self.db.pool().clone(),
                 cache: self.cache.clone(),
+                settlements: self.settlements.clone(),
                 claimed: AtomicBool::new(false),
                 outcome: tokio::sync::watch::channel(SettlementOutcome::Pending).0,
             })
@@ -894,5 +898,24 @@ impl GatewayAuthStore {
             return Err(db_error("recovery claim timed out"));
         };
         claimed.map_err(db_error)
+    }
+
+    /// Repeat refunds which failed while PG was away. An entry leaves the list
+    /// only after its DELETE, which never touches a hold with a bill.
+    pub(super) async fn retry_refunds(&self) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < crate::db::LOCKED_QUERY_TIMEOUT {
+            let next = self.settlements.refunds.lock().front().cloned();
+            let Some(next) = next else { return };
+            let released = release(self.db.pool(), &next.0, &next.1, &self.instance_id).await;
+            let mut refunds = self.settlements.refunds.lock();
+            refunds.retain(|refund| *refund != next);
+            if let Err(err) = released {
+                tracing::warn!(%err, "request hold release failed again");
+                // One blocked row must not stop the others in the next round.
+                refunds.push_back(next);
+                return;
+            }
+        }
     }
 }
