@@ -83,8 +83,8 @@ pub struct ResponsesUpstreamEventDecoder {
     compactions_sent: HashSet<u64>,
     callback_by_key: HashMap<String, u32>,
     pending_callbacks: HashMap<u32, Value>,
-    client_tool_search_calls: HashSet<String>,
-    completed_tool_search_outputs: HashSet<String>,
+    client_callback_calls: HashSet<String>,
+    completed_callback_outputs: HashSet<String>,
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
@@ -896,8 +896,13 @@ impl ResponsesUpstreamEventDecoder {
                 }
                 self.ensure_message_started(out);
                 let sealed = if is_done {
-                    if item_type == "tool_search_call"
-                        && payload["execution"].as_str() != Some("server")
+                    if let Some(family) = match item_type {
+                        "tool_search_call" => Some("tool_search"),
+                        "shell_call" => Some("shell_call"),
+                        "local_shell_call" => Some("local_shell_call"),
+                        "apply_patch_call" => Some("apply_patch_call"),
+                        _ => None,
+                    } && payload["execution"].as_str() != Some("server")
                         && !matches!(
                             payload["status"].as_str(),
                             Some("failed" | "incomplete" | "cancelled")
@@ -908,15 +913,21 @@ impl ResponsesUpstreamEventDecoder {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            self.client_tool_search_calls.insert(cid.to_owned());
+                            self.client_callback_calls.insert(format!("{family}:{cid}"));
                         }
-                    } else if item_type == "tool_search_output"
-                        && let Some(cid) = payload["call_id"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                    } else if let Some(family) = match item_type {
+                        "tool_search_output" => Some("tool_search"),
+                        "shell_call_output" => Some("shell_call"),
+                        "local_shell_call_output" => Some("local_shell_call"),
+                        "apply_patch_call_output" => Some("apply_patch_call"),
+                        _ => None,
+                    } && let Some(cid) = payload["call_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
-                        self.completed_tool_search_outputs.insert(cid.to_owned());
+                        self.completed_callback_outputs
+                            .insert(format!("{family}:{cid}"));
                     }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
@@ -1488,9 +1499,9 @@ impl ResponsesUpstreamEventDecoder {
 
                 let has_tool_call = self.saw_tool_call
                     || self
-                        .client_tool_search_calls
+                        .client_callback_calls
                         .iter()
-                        .any(|cid| !self.completed_tool_search_outputs.contains(cid));
+                        .any(|cid| !self.completed_callback_outputs.contains(cid));
                 let stop_reason = resolve_responses_stop_reason(ev_type, resp, has_tool_call);
                 self.emitted_stop = true;
                 self.terminated = true;

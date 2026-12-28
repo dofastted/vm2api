@@ -12,6 +12,7 @@
 pub mod anthropic;
 pub mod codex;
 pub mod gemini_waf;
+pub mod home_path_unify;
 pub mod redactor;
 
 use gateway_ir::{AttemptDraft, SlotContext};

@@ -2290,6 +2290,7 @@ pub fn persona(body: &Value) -> Vec<String> {
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");
     bool_field(&mut p, "preserve_pruned_tool_results");
+    bool_field(&mut p, "home_path_unify");
     if c.contains_key("preserve_thinking_signatures")
         && !is_bool(c.get("preserve_thinking_signatures"))
     {

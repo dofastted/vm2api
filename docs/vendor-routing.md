@@ -113,6 +113,7 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 |---|---|---|---|
 |compatibility.preserve_pruned_tool_results|A|false，布尔|订阅请求在脱敏前核对同密钥、明确会话及历史，官方原样转发和付费渠道豁免|
 |compatibility.tool_result_prune_cache_mib|A|32，16 / 32 / 64 / 128 MiB|工具历史内存缓存，单会话 2 MiB，单段 256 KiB，保留 1 小时|
+|compatibility.home_path_unify|A（入口）|true，布尔|在「设置 › Anthropic › 接入」启停。开启时，发往托管槽位（Anthropic CRAG/SHM、Codex OAuth、CRAGGemini）前将客户端 macOS、Linux、Windows 和 WSL 的 2 层家目录路径映射为目标槽位主目录，并在流式/非流式回复中自动还原；付费 API 直连与 Google 官方转发始终豁免。保存后热生效，缺省或 null 按 true 处理|
 |compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|仅 Anthropic 付费 API 直连。订阅请求沿用官方输出基线。思考预算不足时始终补到预算加 4096，随后仅在开启且为 floor 时应用 value 下限。preserve 和关闭均保留原有自动补足。允许部分 PUT，省略的键保留原值。旧 no_raise、raise 仅迁移读取|
 |codex.convert.completions_to_codex|O|true，布尔|`/v1/completions` 转 Codex，关闭返回 400 `protocol_not_allowed`，独立于 Chat|
 |codex.session_isolation_by_key|O|false，布尔|发往 Codex 账号前，把客户端自带的会话标识按 API Key 隔离|

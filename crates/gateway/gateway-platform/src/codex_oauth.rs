@@ -611,7 +611,10 @@ impl CodexOAuthBuilder {
             || ctx.redaction_enabled
             || !draft.id_map.tool_name_restore_map().is_empty()
             || draft.id_map.has_tool_param_rewrites()
-            || draft.id_map.has_text_rewrites()
+            || draft.id_map.has_redactions()
+            || draft.id_map.has_git_shas()
+            || draft.home_path_rewrote_text
+            || (!ctx.home_path_unify && draft.id_map.has_text_path_rewrites())
             || draft
                 .params()
                 .response_format

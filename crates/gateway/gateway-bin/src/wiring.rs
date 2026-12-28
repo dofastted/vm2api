@@ -1096,6 +1096,11 @@ trait TopologyDataPort: Send + Sync {
     fn routing_applied(&self, _snapshot: Arc<gateway_store::RoutingSnapshot>) {}
     fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>);
     fn set_gemini_models(&self, _models: HashMap<String, Arc<Vec<String>>>) {}
+    fn set_gemini_host_profiles(
+        &self,
+        _profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
+    ) {
+    }
     async fn load_pg(&self, day_key: &str) -> PgTopologyReads;
     async fn load_codex_daily_images_used(
         &self,
@@ -1125,6 +1130,13 @@ impl TopologyDataPort for StoreTopologyDataPort {
 
     fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
         self.store.runtime_view.set_gemini_models(models);
+    }
+
+    fn set_gemini_host_profiles(
+        &self,
+        profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
+    ) {
+        self.store.runtime_view.set_gemini_host_profiles(profiles);
     }
 
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -1277,6 +1289,7 @@ struct GatheredTopology {
     cluster_node_ids: HashSet<String>,
     gemini_retry: Option<(u64, u64)>,
     gemini_inventory_unavailable: bool,
+    gemini_host_profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
     /// Whether `input.codex_runtime` was read (an empty map then means no rows).
     codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
@@ -2035,6 +2048,20 @@ impl RustTopologyController {
 
         // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`
         // against the validated PG metadata.
+        let gemini_host_profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>> =
+            gemini_host_opt
+                .as_deref()
+                .map(|host| {
+                    host.environments
+                        .iter()
+                        .filter_map(|raw_env| {
+                            let id = raw_env.get("id")?.as_str()?;
+                            let profile = gateway_store::parse_gemini_env_host_profile(raw_env);
+                            Some((format!("gemini_env:{id}"), Arc::new(profile)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         let mut gemini_envs = project_gemini_envs_from_host(
             gemini_host_opt.as_deref(),
             &routing,
@@ -2179,6 +2206,7 @@ impl RustTopologyController {
             cluster_node_ids,
             gemini_retry,
             gemini_inventory_unavailable,
+            gemini_host_profiles,
             codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
         })
     }
@@ -2284,9 +2312,21 @@ impl RustTopologyController {
         self.inner.data_port.set_gemini_models(models.collect());
     }
 
+    /// Hand the runtime OS/home profile of every Gemini host environment (`POST /list`) to the
+    /// data plane. While the host cannot be read the last answer stays.
+    fn publish_gemini_host_profiles(&self, gathered: &GatheredTopology) {
+        if gathered.gemini_retry.is_some() {
+            return;
+        }
+        self.inner
+            .data_port
+            .set_gemini_host_profiles(gathered.gemini_host_profiles.clone());
+    }
+
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> Option<usize> {
         self.publish_scope_accounts(gathered);
         self.publish_gemini_models(gathered);
+        self.publish_gemini_host_profiles(gathered);
         let now_u64 = gathered.input.now_ms as u64;
         if diff {
             let current = self.inner.engine.config_snapshot();
@@ -6491,6 +6531,7 @@ mod tests {
         gemini_fetch_count: usize,
         last_gemini_timeout: Option<Duration>,
         scope_accounts: HashMap<String, Arc<Value>>,
+        gemini_host_profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
     }
 
     impl MockTopologyState {
@@ -6523,6 +6564,7 @@ mod tests {
                 gemini_fetch_count: 0,
                 last_gemini_timeout: None,
                 scope_accounts: HashMap::new(),
+                gemini_host_profiles: HashMap::new(),
             }
         }
     }
@@ -6560,6 +6602,13 @@ mod tests {
 
         fn set_scope_accounts(&self, accounts: HashMap<String, Arc<Value>>) {
             self.state.lock().scope_accounts = accounts;
+        }
+
+        fn set_gemini_host_profiles(
+            &self,
+            profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
+        ) {
+            self.state.lock().gemini_host_profiles = profiles;
         }
 
         fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
@@ -6651,6 +6700,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gemini_host_list_publishes_host_profiles_and_preserves_on_retry() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-topo-ghp-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+
+        let mut env_bwrap = make_test_gemini_env("g-bwrap");
+        env_bwrap["computer_profile"] = serde_json::json!({ "platform": "windows" });
+        let mut env_mac = make_test_gemini_env("g-mac");
+        env_mac["slot_os_family"] = serde_json::json!("darwin");
+        env_mac["slot_guest_home"] = serde_json::json!("/Users/mactech");
+        let mut env_win = make_test_gemini_env("g-win");
+        env_win["host_os"] = serde_json::json!("windows");
+        env_win["fingerprint"] = serde_json::json!({ "username": "wintech" });
+
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![env_bwrap, env_mac, env_win],
+                Vec::new(),
+                None,
+            )),
+        });
+        let (ctrl, _engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
+        assert!(ctrl.sync_topology("startup").await);
+
+        {
+            let profiles = &port.state.lock().gemini_host_profiles;
+            assert_eq!(
+                profiles["gemini_env:g-bwrap"].slot_os_family.as_deref(),
+                Some("linux")
+            );
+            assert_eq!(
+                profiles["gemini_env:g-bwrap"].slot_guest_home.as_deref(),
+                Some("/home/agy")
+            );
+            assert_eq!(
+                profiles["gemini_env:g-mac"].slot_os_family.as_deref(),
+                Some("darwin")
+            );
+            assert_eq!(
+                profiles["gemini_env:g-mac"].slot_guest_home.as_deref(),
+                Some("/Users/mactech")
+            );
+            assert_eq!(
+                profiles["gemini_env:g-win"].slot_os_family.as_deref(),
+                Some("win32")
+            );
+            assert_eq!(
+                profiles["gemini_env:g-win"].slot_guest_home.as_deref(),
+                Some(r"C:\Users\wintech")
+            );
+        }
+
+        // Transient host failure MUST preserve previously published profiles.
+        port.state.lock().gemini_fetch = GeminiHostListFetch::TransientError("timeout");
+        assert!(ctrl.sync_topology("retry").await);
+        {
+            let profiles = &port.state.lock().gemini_host_profiles;
+            assert_eq!(
+                profiles["gemini_env:g-mac"].slot_guest_home.as_deref(),
+                Some("/Users/mactech")
+            );
+            assert_eq!(
+                profiles["gemini_env:g-win"].slot_guest_home.as_deref(),
+                Some(r"C:\Users\wintech")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn p1_1_pg_owners_and_prefs_failure_fails_closed_preserving_live_snapshot() {
         let tmp = std::env::temp_dir().join(format!(
             "kin-topo-p11-{}-{}",
@@ -6680,6 +6803,9 @@ mod tests {
         assert!(ctrl.sync_topology("startup").await);
         let account = port.state.lock().scope_accounts["gemini_env:g-tenant"].clone();
         assert_eq!(account["id"], "g-tenant");
+        let prof = port.state.lock().gemini_host_profiles["gemini_env:g-tenant"].clone();
+        assert_eq!(prof.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(prof.slot_guest_home.as_deref(), Some("/home/agy"));
         let snap1 = engine.config_snapshot();
         let ver1 = snap1.config_version();
         let owner_of_node = |snap: &scheduler_core::snapshot::IndexedSnapshot, key: &str| {

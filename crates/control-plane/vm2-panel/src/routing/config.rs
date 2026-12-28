@@ -1122,6 +1122,8 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     );
     data["anthropic"]["thinking_signature_pool"] = Value::Object(tsp_proj);
     let compat = &mut data["compatibility"];
+    compat["home_path_unify"] =
+        json!(gateway_sanitize::home_path_unify::home_path_unify_from_routing(routing));
     compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
     compat["preserve_thinking_signatures_on_switch"] =
         json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
@@ -1260,6 +1262,16 @@ pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
             return Err("invalid compatibility".into());
         }
         doc["compatibility"]["min_max_tokens"] = limits;
+        changed = true;
+    }
+    if doc["compatibility"]
+        .get("home_path_unify")
+        .is_none_or(Value::is_null)
+    {
+        if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
+            return Err("invalid compatibility".into());
+        }
+        doc["compatibility"]["home_path_unify"] = Value::Bool(true);
         changed = true;
     }
     let hp = normalize_health_probe(doc.get("health_probe"));

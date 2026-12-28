@@ -225,6 +225,7 @@
     "preserve_thinking_signatures_on_switch": false,
     "tool_result_prune_cache_mib": 32,
     "materialize_remote_images": true,
+    "home_path_unify": true,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {

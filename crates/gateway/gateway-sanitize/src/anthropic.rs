@@ -4842,7 +4842,11 @@ impl AnthropicPreSanitizer {
         } else {
             None
         };
-        if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
+        if ctx.home_path_unify && !ctx.is_exempt_api_direct() {
+            let unified = crate::home_path_unify::apply_home_path_unification(draft, ctx);
+            outbound_cwd = unified.outbound_caller_cwd;
+            virtualized = unified.caller_cwd_changed;
+        } else if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
             let rewrote = self.apply_virtual_cwd_rewrite(
                 draft,
                 trimmed_vcwd,
@@ -4884,13 +4888,23 @@ impl AnthropicPreSanitizer {
         }
         // A `caller_paths_verbatim_v1` worker writes `# Memory` (`system[3]`) as exactly the
         // forwarded client directory, whatever OS the gateway resolved for the slot, so nothing
-        // needs restoring and no slot path is guessed (vm2api#4806).
+        // needs restoring and no slot path is guessed (vm2api#4806). When `home_path_unify` is
+        // active, the forwarded memory dir is also unified into the slot's 2-layer home root so
+        // the worker never sees a foreign caller home and `draft.id_map` restores it cleanly.
         // Older CRAG writes its own `# Memory` directory from the cwd it receives and the slot
         // home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare home
         // (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
         // aliases back to the client's memory directory whenever CRAG's path can differ.
         if crag_paths_verbatim {
-            draft.outbound_client_memory_dir = client_memory_dir;
+            draft.outbound_client_memory_dir = if ctx.home_path_unify {
+                client_memory_dir.map(|mem| {
+                    let rewritten =
+                        crate::home_path_unify::rewrite_standalone_path_for_slot(&mem, draft, ctx);
+                    gateway_ir::validate_caller_cwd(&rewritten).unwrap_or(mem)
+                })
+            } else {
+                client_memory_dir
+            };
         } else if let Some(client_mem) = client_memory_dir {
             let work_root = ctx.effective_work_root.as_deref();
             let guest_home = ctx.slot_guest_home.as_deref();

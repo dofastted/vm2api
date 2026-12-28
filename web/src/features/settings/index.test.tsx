@@ -314,6 +314,38 @@ describe('SettingsPage', () => {
     }
   })
 
+  it('toggles and saves compatibility.home_path_unify under Anthropic access settings', async () => {
+    const name = '统一家目录路径'
+    client.setQueryData(routingQueryOptions().queryKey, {
+      ...structuredClone(SERVER),
+      compatibility: { home_path_unify: true },
+    })
+    const before = render('anthropic-access')
+    expect(before).toContain(`data-switch="${name}" data-on="true"`)
+    expect(before).toContain('付费 API 直连与官方转发不受影响')
+
+    ui.switches.get(name)!(false)
+    render()
+    const disabled = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      ['/api/panel/routing', { compatibility: { home_path_unify: false } }],
+    ])
+    expect(disabled).toContain(`data-switch="${name}" data-on="false"`)
+
+    ui.switches.get(name)!(true)
+    render()
+    const reenabled = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      ['/api/panel/routing', { compatibility: { home_path_unify: false } }],
+      ['/api/panel/routing', { compatibility: { home_path_unify: true } }],
+    ])
+    expect(reenabled).toContain(`data-switch="${name}" data-on="true"`)
+
+    for (const tab of ['openai-access', 'google-access']) {
+      expect(render(tab)).not.toContain(name)
+    }
+  })
+
   it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
     render('openai-scheduler')
     expect(ui.leave?.('/overview')).toBe(false)
