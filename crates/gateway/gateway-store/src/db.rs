@@ -49,6 +49,76 @@ pub(crate) const LOCKED_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// for. A little shorter: when PG answers in time, the connection stays usable.
 pub(crate) const LIMIT_STATEMENT_SQL: &str = "SET LOCAL statement_timeout='2500ms'";
 
+/// Longest try to end a statement in PG. Nobody waits for it.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Closes a connection which may still run a statement nobody waits for, and
+/// asks PG in the background to end it. PG would not notice the closed
+/// connection while the statement waits for a lock.
+pub(crate) fn abandon(client: deadpool_postgres::Client) {
+    let running = client.cancel_token();
+    // Closed first: the request can then only hit what this client left.
+    drop(deadpool_postgres::Object::take(client));
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        let Some(tls) = cancel_tls() else { return };
+        let sent = tokio::time::timeout(CANCEL_TIMEOUT, running.cancel_query(tls)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            tracing::warn!("could not ask PostgreSQL to end an abandoned statement");
+        }
+    });
+}
+
+/// The driver only uses it where the closed connection was allowed to. It does
+/// not check the certificate: such a request carries no data and gets no answer.
+fn cancel_tls() -> Option<PgMakeTlsConnect> {
+    static TLS: std::sync::OnceLock<Option<PgMakeTlsConnect>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let ssl_mode = PgSslMode::Require;
+        let config = build_rustls_client_config(ssl_mode, None).ok()?;
+        Some(PgMakeTlsConnect { ssl_mode, config })
+    })
+    .clone()
+}
+
+/// A client in the middle of its work. Without [`InUse::release`], after a
+/// timeout, a cancelled caller or a panic, it does not go back to the pool.
+pub(crate) struct InUse(Option<deadpool_postgres::Client>);
+
+impl InUse {
+    pub(crate) fn new(client: deadpool_postgres::Client) -> Self {
+        Self(Some(client))
+    }
+
+    /// The work has ended, with whatever result.
+    pub(crate) fn release(mut self) -> deadpool_postgres::Client {
+        self.0.take().expect("only release and drop take it")
+    }
+}
+
+impl std::ops::Deref for InUse {
+    type Target = deadpool_postgres::Client;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("only release and drop take it")
+    }
+}
+
+impl std::ops::DerefMut for InUse {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("only release and drop take it")
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            abandon(client);
+        }
+    }
+}
+
 /// Production PostgreSQL 18 pool and TCP keepalive tuning options.
 #[derive(Clone, Debug)]
 pub struct PgPoolOptions {

@@ -763,7 +763,7 @@ impl GatewayAuthStore {
         let Ok(record) = read else {
             // Those who joined this read elect one of them for the next try,
             // on another connection.
-            drop(deadpool_postgres::Object::take(client));
+            crate::db::abandon(client);
             return Err(StoreError::Database("authentication read timed out".into()));
         };
         let record = record?;
