@@ -35,6 +35,7 @@ const SELECT_COLS: &str = "lifecycle_id, credential_key, provider, auth_method, 
 const EVENT_SELECT_COLS: &str = "event_id, idempotency_key, lifecycle_id, credential_key, provider, slot_id, \
      slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, created_at";
 
+/// An ended row never becomes active again: another instance may still hold its active version.
 const UPSERT_STRUCTURAL_SQL: &str = "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, \
      auth_method, slot_id, slot_code, external_account_id, email, status, loaded_at, first_used_at, last_used_at, \
      ended_at, end_reason, active_since, active_ms, last_state, refresh_count, refresh_fail_count, last_refreshed_at, \
@@ -60,7 +61,8 @@ const UPSERT_STRUCTURAL_SQL: &str = "INSERT INTO credential_lifecycles (lifecycl
      load_source = COALESCE(EXCLUDED.load_source, credential_lifecycles.load_source), \
      end_detail = COALESCE(EXCLUDED.end_detail, credential_lifecycles.end_detail), \
      actor = COALESCE(EXCLUDED.actor, credential_lifecycles.actor), \
-     last_reason = EXCLUDED.last_reason, last_detail = EXCLUDED.last_detail, updated_at = EXCLUDED.updated_at";
+     last_reason = EXCLUDED.last_reason, last_detail = EXCLUDED.last_detail, updated_at = EXCLUDED.updated_at \
+     WHERE credential_lifecycles.status = 'active' OR EXCLUDED.status <> 'active'";
 
 const APPLY_DELTAS_SQL: &str = "UPDATE credential_lifecycles AS t SET active_ms = t.active_ms + d.active_ms_delta, \
      refresh_count = t.refresh_count + d.refresh_count, refresh_fail_count = t.refresh_fail_count + d.refresh_fail_count, \
