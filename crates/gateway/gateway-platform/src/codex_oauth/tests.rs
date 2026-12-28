@@ -4238,8 +4238,9 @@ fn codex_client_history(client_frames: &[Vec<Value>]) -> Vec<Value> {
         .collect()
 }
 
-/// Sends `history` as the next turn and returns the `input` the gateway puts on the wire.
-fn codex_next_turn_input(history: &[Value], ctx: &SlotContext) -> Vec<Value> {
+/// Sends `history` as the next turn and returns the whole envelope the gateway puts on the wire.
+/// Redaction is one of the settings that make the gateway rebuild `input` instead of passing it on.
+fn codex_next_turn(history: &[Value], ctx: &SlotContext) -> Result<Value, BuildError> {
     use gateway_proto::wire::{InboundParser as _, openai_responses::OpenAiResponsesWireParser};
     let mut input = vec![json!({"type": "message", "role": "user",
         "content": [{"type": "input_text", "text": "go"}]})];
@@ -4261,11 +4262,15 @@ fn codex_next_turn_input(history: &[Value], ctx: &SlotContext) -> Vec<Value> {
             raw_inbound_body: Some(body),
             ..CodexKernelEnvelopeConfig::default()
         })
-        .fill(&AttemptDraft::from_shared(Arc::new(request)), ctx)
-        .unwrap();
-    assert!(out.payload.is_raw_passthrough());
-    let sent = out.transport_envelope.unwrap()["body"]["input"].clone();
-    sent.as_array().unwrap().clone()
+        .fill(&AttemptDraft::from_shared(Arc::new(request)), ctx)?;
+    assert_eq!(out.payload.is_raw_passthrough(), !ctx.redaction_enabled);
+    Ok(out.transport_envelope.unwrap())
+}
+
+/// The `input` of [`codex_next_turn`].
+fn codex_next_turn_input(history: &[Value], ctx: &SlotContext) -> Vec<Value> {
+    let sent = codex_next_turn(history, ctx).unwrap();
+    sent["body"]["input"].as_array().unwrap().clone()
 }
 
 fn codex_slot(account: &str) -> SlotContext {
@@ -4628,11 +4633,8 @@ fn codex_sealed_output_fields_return_only_to_the_account_that_issued_them() {
         for item in &sent {
             assert!(item.get("encrypted_content").is_none(), "leaked: {item}");
         }
-        assert!(
-            find("fc_sealed_args")
-                .get("encrypted_function_args")
-                .is_none()
-        );
+        // What replaced the ciphertext is plain text, and the label has to say so.
+        assert_eq!(find("fc_sealed_args")["encrypted_function_args"], json!([]));
         // An empty list seals nothing; it only says the message was sent in the clear.
         assert_eq!(find("fc_plain_args")["encrypted_function_args"], json!([]));
         assert_eq!(find("msg_parts")["content"], history[1]["content"]);
@@ -4662,7 +4664,9 @@ fn codex_sealed_output_fields_return_only_to_the_account_that_issued_them() {
         for (account, kept) in [("acct-owner", true), ("acct-other", false)] {
             let sent = codex_next_turn_input(std::slice::from_ref(&item), &codex_slot(account));
             let sent = sent.iter().find(|i| i["id"] == id).unwrap();
-            assert_eq!(sent.get(field).is_some(), kept, "{id} {field} on {account}");
+            // An empty label is no ciphertext: it says the arguments are plain text now.
+            let sealed = sent.get(field).is_some_and(|value| *value != json!([]));
+            assert_eq!(sealed, kept, "{id} {field} on {account}");
         }
     }
 }
@@ -4710,6 +4714,285 @@ fn codex_sealed_output_fields_with_unknown_owner_follow_the_reasoning_rule() {
     empty["content"] = json!([{"type": "output_text", "text": "kept"}]);
     let sent = codex_next_turn_input(std::slice::from_ref(&empty), &switched);
     assert!(sent.iter().any(|item| item["id"] == "msg_empty"));
+}
+
+/// What is wrong with the calls of `history` once sent on `ctx`: the ciphertext their labels name
+/// must arrive only when `kept`, and nothing else in a call may change either way.
+fn codex_sealed_argument_faults(
+    labelled: &[Value],
+    history: &[Value],
+    ctx: &SlotContext,
+    kept: bool,
+) -> Vec<String> {
+    use gateway_proto::wire::openai_responses::codex_sealed_function_args;
+    let envelope = match codex_next_turn(history, ctx) {
+        Ok(envelope) => envelope,
+        Err(err) => return vec![format!("refused: {err}")],
+    };
+    let wire = envelope.to_string();
+    let input = envelope["body"]["input"].as_array().unwrap();
+    let mut faults = Vec::new();
+    for call in labelled.iter().filter(|i| i["type"] == "function_call") {
+        let id = call["call_id"].as_str().unwrap();
+        let with_id: Vec<&Value> = input.iter().filter(|i| i["call_id"] == id).collect();
+        let kinds: Vec<&Value> = with_id.iter().map(|i| &i["type"]).collect();
+        if kinds != ["function_call", "function_call_output"] {
+            faults.push(format!("{id}: not paired: {kinds:?}"));
+            continue;
+        }
+        let sent = with_id[0];
+        if let Err(err) = serde_json::from_value::<CodexClientItem>(sent.clone()) {
+            faults.push(format!("{id}: not an official item: {err}"));
+        }
+        let sealed = codex_sealed_function_args(call);
+        for blob in &sealed {
+            if wire.contains(blob.as_str()) != kept {
+                faults.push(format!("{id}: ciphertext on the wire: {}", !kept));
+            }
+        }
+        if kept || sealed.is_empty() {
+            if sent["arguments"] != call["arguments"] {
+                faults.push(format!("{id}: arguments changed: {}", sent["arguments"]));
+            }
+            continue;
+        }
+        let parse = |item: &Value| -> Map<String, Value> {
+            serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap()
+        };
+        let (before, after) = (parse(call), parse(sent));
+        // Official tools require their sealed parameters, so each must stay, as a string.
+        if !before.keys().eq(after.keys()) {
+            faults.push(format!("{id}: parameters changed: {:?}", after.keys()));
+        }
+        for (name, value) in &before {
+            let is_sealed = value
+                .as_str()
+                .is_some_and(|v| sealed.iter().any(|s| s == v));
+            let ok = if is_sealed {
+                after.get(name).is_some_and(Value::is_string)
+            } else {
+                after.get(name) == Some(value)
+            };
+            if !ok {
+                faults.push(format!("{id}: {name} is now {:?}", after.get(name)));
+            }
+        }
+    }
+    faults
+}
+
+/// Official Codex clears the label, but not the ciphertext, for a provider not named "OpenAI".
+fn codex_without_labels(history: &[Value]) -> Vec<Value> {
+    let mut history = history.to_vec();
+    for item in &mut history {
+        let item = item.as_object_mut().unwrap();
+        item.remove("encrypted_function_args");
+        if item["type"] != "reasoning" {
+            item.remove("encrypted_content");
+        }
+    }
+    history
+}
+
+#[test]
+fn codex_sealed_arguments_reach_only_the_account_that_issued_them() {
+    let mut faults = Vec::new();
+    let mut check = |case: String, labelled: &[Value], history: &[Value], ctx, kept| {
+        for fault in codex_sealed_argument_faults(labelled, history, &ctx, kept) {
+            faults.push(format!("{case}: {fault}"));
+        }
+    };
+    let contexts = |owner: &str, rebuilt: bool| {
+        let slot = |account: &str| {
+            let mut ctx = codex_slot(account);
+            ctx.redaction_enabled = rebuilt;
+            ctx
+        };
+        let mut switched = slot("acct-args-other");
+        switched.slot_switched = true;
+        let mut purified = slot("acct-args-other");
+        purified.session_purified = true;
+        [
+            ("same account", slot(owner)),
+            ("other account", slot("acct-args-other")),
+            ("switched slot", switched),
+            ("purified session", purified),
+        ]
+    };
+    for (path, rebuilt) in [("passthrough", false), ("rebuilt", true)] {
+        // Issued through this gateway, so the owner is on record.
+        let items = codex_replay_items(&format!("args-{path}"));
+        let owner = format!("acct-args-{path}");
+        let history = codex_client_history(&codex_responses_client_frames(
+            &owner,
+            &codex_turn_frames(&items, json!([])),
+        ));
+        for (case, ctx) in contexts(&owner, rebuilt) {
+            let kept = case == "same account";
+            check(
+                format!("{path}, {case}"),
+                &items,
+                &history,
+                ctx.clone(),
+                kept,
+            );
+            let bare = codex_without_labels(&history);
+            check(
+                format!("{path}, {case}, label gone"),
+                &items,
+                &bare,
+                ctx,
+                kept,
+            );
+        }
+        // Never seen here, as after a restart: only the label tells, and the session decides.
+        let unknown = codex_replay_items(&format!("args-unknown-{path}"));
+        for (case, ctx) in contexts("acct-args-any", rebuilt) {
+            let kept = !(ctx.slot_switched || ctx.session_purified);
+            check(
+                format!("{path}, unknown owner, {case}"),
+                &unknown,
+                &unknown,
+                ctx,
+                kept,
+            );
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn codex_sealed_arguments_are_judged_one_value_at_a_time() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    let call = |id: &str, arguments: &str, names: Value| {
+        json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id,
+            "namespace": "collaboration", "name": "send_message",
+            "arguments": arguments, "encrypted_function_args": names})
+    };
+    for (account, blob) in [
+        ("acct-mix-a", "gAAAAA-mix-a"),
+        ("acct-mix-b", "gAAAAA-mix-b"),
+    ] {
+        record_codex_encrypted_content_owner(blob, account);
+    }
+    let history = [
+        // Plain text around the ciphertext, some of it lossy to reparse or looking sealed itself.
+        call(
+            "call_mixed",
+            r#"{"z": 12345678901234567890123, "a":"gAAAAA-mix-a","b":"gAAAAA-mix-b","rate":1.0,"note":"gAAAAA-just-text","deep":{"y":[1,null],"x":"\u00e9"}}"#,
+            json!(["a", "b"]),
+        ),
+        call(
+            "call_plain",
+            r#"{ "target":"w",  "message":"gAAAAA-plain-text" }"#,
+            json!([]),
+        ),
+    ];
+    for rebuilt in [false, true] {
+        for switched in [false, true] {
+            let mut ctx = codex_slot("acct-mix-b");
+            ctx.slot_switched = switched;
+            ctx.redaction_enabled = rebuilt;
+            let sent = codex_next_turn_input(&history, &ctx);
+            let calls: Vec<&Value> = sent
+                .iter()
+                .filter(|i| i["type"] == "function_call")
+                .collect();
+            assert_eq!(
+                calls[0]["arguments"],
+                r#"{"z":12345678901234567890123,"a":"encrypted content omitted because it is no longer available","b":"gAAAAA-mix-b","rate":1.0,"note":"gAAAAA-just-text","deep":{"y":[1,null],"x":"\u00e9"}}"#,
+                "rebuilt={rebuilt} switched={switched}"
+            );
+            assert_eq!(calls[1]["arguments"], history[1]["arguments"]);
+            // The rebuilt shape has never carried the label.
+            let labels = [json!(["b"]), json!([])].map(|names| (!rebuilt).then_some(names));
+            for (call, label) in calls.iter().zip(&labels) {
+                assert_eq!(call.get("encrypted_function_args"), label.as_ref());
+            }
+        }
+    }
+}
+
+/// One blob from another account makes the whole history foreign, so an unrecorded one goes too.
+#[test]
+fn codex_unrecorded_sealed_arguments_follow_the_rest_of_their_history() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    let call = |id: &str, blob: &str| {
+        json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "send_message",
+            "arguments": json!({"message": blob}).to_string(), "encrypted_function_args": ["message"]})
+    };
+    record_codex_encrypted_content_owner("gAAAAA-rest-known", "acct-rest-a");
+    let unrecorded = call("call_unrecorded", "gAAAAA-rest-unrecorded");
+    let known_reasoning = json!({"type": "reasoning", "id": "rs_rest", "encrypted_content": "gAAAAA-rest-known",
+        "summary": [{"type": "summary_text", "text": "Plan"}]});
+    for rebuilt in [false, true] {
+        for (case, first, account, kept) in [
+            (
+                "foreign call",
+                call("call_known", "gAAAAA-rest-known"),
+                "acct-rest-b",
+                false,
+            ),
+            (
+                "foreign reasoning",
+                known_reasoning.clone(),
+                "acct-rest-b",
+                false,
+            ),
+            (
+                "own call",
+                call("call_known", "gAAAAA-rest-known"),
+                "acct-rest-a",
+                true,
+            ),
+            (
+                "own reasoning",
+                known_reasoning.clone(),
+                "acct-rest-a",
+                true,
+            ),
+        ] {
+            let mut ctx = codex_slot(account);
+            ctx.redaction_enabled = rebuilt;
+            let sent = codex_next_turn(&[first, unrecorded.clone()], &ctx)
+                .unwrap()
+                .to_string();
+            for blob in ["gAAAAA-rest-known", "gAAAAA-rest-unrecorded"] {
+                assert_eq!(
+                    sent.contains(blob),
+                    kept,
+                    "{case}, rebuilt={rebuilt}: {blob}"
+                );
+            }
+        }
+    }
+}
+
+/// A label that points at nothing leaves ciphertext somewhere in `arguments`, nobody knows where.
+#[test]
+fn codex_sealed_arguments_that_cannot_be_separated_stay_with_their_account() {
+    for (case, arguments) in [
+        ("missing parameter", r#"{"target":"w","msg":"gAAAAA-lost"}"#),
+        ("cut short", r#"{"target":"w","message":"gAAAAA-lo"#),
+        ("not an object", r#"["gAAAAA-lost"]"#),
+    ] {
+        let history = [
+            json!({"type": "function_call", "id": "fc_lost", "call_id": "call_lost",
+            "name": "send_message", "arguments": arguments, "encrypted_function_args": ["message"]}),
+        ];
+        for rebuilt in [false, true] {
+            let mut ctx = codex_slot("acct-lost");
+            ctx.redaction_enabled = rebuilt;
+            assert!(
+                codex_next_turn(&history, &ctx).is_ok(),
+                "{case}, same session"
+            );
+            ctx.slot_switched = true;
+            let err = codex_next_turn(&history, &ctx).unwrap_err().to_string();
+            assert!(err.contains("start a new conversation"), "{case}: {err}");
+            assert!(!err.contains("gAAAAA"), "{case}: {err}");
+        }
+    }
 }
 
 #[test]

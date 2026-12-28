@@ -164,19 +164,26 @@ pub fn codex_encrypted_content_allowed_on_account(
 /// Sealed values of a `function_call`: `encrypted_function_args` only names the parameters, their
 /// ciphertext sits in `arguments`.
 pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
-    let names = item["encrypted_function_args"].as_array();
-    let Some(names) = names.filter(|names| !names.is_empty()) else {
+    let names = codex_sealed_arg_names(item);
+    if names.is_empty() {
         return Vec::new();
-    };
+    }
     let args: Value = item["arguments"]
         .as_str()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
     names
         .iter()
-        .filter_map(|name| args.get(name.as_str()?))
+        .filter_map(|name| args.get(name))
         .map(|arg| arg.as_str().map_or_else(|| arg.to_string(), str::to_owned))
         .collect()
+}
+
+/// The parameters a `function_call` labels as sealed.
+pub fn codex_sealed_arg_names(item: &Value) -> Vec<String> {
+    let names = item["encrypted_function_args"].as_array();
+    let names = names.into_iter().flatten().filter_map(Value::as_str);
+    names.map(str::to_owned).collect()
 }
 
 /// Cross-account auth/identity keys always stripped inside Codex `client_metadata`
@@ -1344,6 +1351,14 @@ fn parse_responses_input_items(
                     serde_json::to_string(&json!({ "input": raw_input }))
                         .unwrap_or_else(|_| "{}".to_owned())
                 } else {
+                    let sealed = codex_sealed_arg_names(item_val);
+                    if !sealed.is_empty() {
+                        req.passthrough
+                            .sealed_tool_args
+                            .entry(call_id.clone())
+                            .or_default()
+                            .extend(sealed);
+                    }
                     normalize_responses_arguments(iobj.get("arguments"))
                 };
 
