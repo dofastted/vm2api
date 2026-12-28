@@ -31,7 +31,9 @@
 #   BG_SERVICE          compose 服务名（默认 vm2api）
 #   BG_NAME             容器/项目名前缀（默认 vm2api → vm2api-blue / vm2api-green）
 #   BG_DRAIN_MS         旧实例最长排空毫秒（默认 3600000）
-#   BG_RESTART_GRACE    --restart 时等旧容器退出的秒数，超时强杀（默认 100）
+#   BG_RESTART_GRACE    --restart 时等旧容器退出的总秒数，超时强杀（默认 100）。先发一次停止信号等请求跑完，
+#                       最后 20 秒发第二次，让网关结束剩余请求并结算。不认第二次信号的旧版网关没有这层保护：
+#                       首次从旧版 --restart 时，到时没跑完的请求仍会被强杀
 #   BG_ADDITIVE_MIGRATIONS   1（默认）= PostgreSQL 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
 #   BG_MIGRATION_INDEX_MAX_ROWS   新迁移给已有表建索引时允许的最大行数（默认 100000）
 # 站点自己的额外挂载/环境（补丁、调试开关）放 <状态目录>/override.yml，存在就叠在最后。
@@ -61,6 +63,8 @@ BG_RESTART_GRACE=${BG_RESTART_GRACE:-100}
 BG_ADDITIVE_MIGRATIONS=${BG_ADDITIVE_MIGRATIONS:-1}
 BG_MIGRATION_INDEX_MAX_ROWS=${BG_MIGRATION_INDEX_MAX_ROWS:-100000}
 KIT_DIR=$BG_PROJECT_DIR/deploy/bluegreen
+# 第二次停止信号之后留给网关的秒数，要大于 shutdown.rs 的 FINISH_BUDGET
+SETTLE_GRACE=20
 
 cd "$BG_PROJECT_DIR"
 mkdir -p "$BG_STATE_DIR"
@@ -213,6 +217,22 @@ cutover() { # cutover <old> <new>
   docker kill --signal=TERM "$(cname "$old")" >/dev/null
 }
 
+# 第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，最后才强杀。
+stop_for_restart() { # stop_for_restart <color>
+  local c i last=$SETTLE_GRACE
+  c=$(cname "$1")
+  ((BG_RESTART_GRACE >= last)) || last=$BG_RESTART_GRACE
+  # 自己退出的容器不能被重启策略拉起来；随后的 up --force-recreate 按 compose 恢复策略
+  docker update --restart=no "$c" >/dev/null 2>&1 || true
+  docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
+  for ((i = BG_RESTART_GRACE - last; i > 0; i--)); do
+    alive "$1" || return 0
+    sleep 1
+  done
+  alive "$1" || return 0
+  docker stop -t "$last" "$c" >/dev/null 2>&1 || true
+}
+
 active=$(cat "$BG_STATE_DIR/active" 2>/dev/null || echo none)
 mode=${1:-}
 
@@ -241,7 +261,7 @@ case "$mode" in
   dc "$active" pull -q "$BG_SERVICE" || true
   node_preflight "$active"
   # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
-  docker stop -t "$BG_RESTART_GRACE" "$(cname "$active")" >/dev/null 2>&1 || true
+  stop_for_restart "$active"
   dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE"
   for _ in $(seq 1 180); do ready_for_traffic "$active" && break; sleep 1; done
   ready_for_traffic "$active" || { log "FAILED: $active did not come back; see docker logs $(cname "$active")"; exit 1; }

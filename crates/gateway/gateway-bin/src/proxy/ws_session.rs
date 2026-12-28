@@ -32,6 +32,7 @@ use gateway_upstream::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -476,7 +477,7 @@ pub(super) async fn handle_responses_websocket(
                 raw_token,
                 rate_limiter,
                 max_body_bytes,
-                inflight,
+                Arc::new(inflight),
             )
             .await;
         })
@@ -494,7 +495,7 @@ async fn run_responses_ws_session(
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
     max_body_bytes: usize,
-    _inflight: InflightGuard,
+    inflight: Arc<dyn std::any::Any + Send + Sync>,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
@@ -873,7 +874,15 @@ async fn run_responses_ws_session(
 
         let mut exec_fut = Box::pin(
             dp.failover
-                .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
+                // The turn may outlive this session: a stop waits for its settlement too.
+                .execute_unified_with_replay(
+                    u_ctx,
+                    None,
+                    None,
+                    Some(Arc::clone(&inflight)),
+                    None,
+                    metadata,
+                ),
         );
         let mut client_closed = false;
         let mut turn_cancelled = false;

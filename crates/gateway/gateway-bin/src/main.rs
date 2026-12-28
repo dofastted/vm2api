@@ -1,4 +1,4 @@
-use gateway_bin::shutdown::{StopSignals, graceful_shutdown};
+use gateway_bin::shutdown::{RUNTIME_STOP, StopSignals, graceful_shutdown};
 use gateway_bin::{
     ControlPlaneRuntime, DATAPLANE_MODE, DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState,
     GatewayRateLimiter, GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector,
@@ -72,7 +72,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .thread_name("kin-gw-worker")
         .build()?;
 
-    runtime.block_on(run_gateway(cfg, route_ownership))
+    let result = runtime.block_on(run_gateway(cfg, route_ownership));
+    // A plain drop waits for every blocking task, however long it takes.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    result
 }
 
 /// `applyPgMigrations` on boot for both roles, like Node's `openDatabaseAsync`: a leader and a
