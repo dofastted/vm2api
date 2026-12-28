@@ -615,13 +615,25 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     )
 
     const call = vi.mocked(api)
-    // The list changed elsewhere since the page loaded: px-new must survive.
-    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-v6', 'px-new'] })
+    call.mockClear()
+    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-new', 'px-a'] })
     await changeDegradedPool({ add: ['px-a'], remove: ['px-v6'] })
-    expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/config', {
-      method: 'PUT',
-      body: JSON.stringify({ degraded_pool_ids: ['px-new', 'px-a'] }),
-    })
+    // Only the change is sent, so a node someone else just added survives.
+    expect(call.mock.calls).toEqual([
+      [
+        '/api/panel/proxies/config',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            degraded_pool_add: ['px-a'],
+            degraded_pool_remove: ['px-v6'],
+          }),
+        },
+      ],
+    ])
+    // The server trims, drops blanks and repeats, and adds after removing.
+    call.mockResolvedValueOnce({ degraded_pool_ids: ['px-a'] })
+    await changeDegradedPool({ add: [' px-a ', 'px-a', ' '], remove: ['px-a'] })
     await importToDegradedPool('[2001:db8::2]:1080', 'socks5')
     expect(call).toHaveBeenLastCalledWith('/api/panel/proxies/import', {
       method: 'POST',
@@ -739,6 +751,21 @@ describe('/plugins openai-degraded dedicated proxy pool', () => {
     expect(captured.toast.error).toHaveBeenLastCalledWith(
       '保存名单失败：节点 192.0.2.1:1080 已从代理池删除，请重新选择'
     )
+
+    // An older server answers ok without applying the change.
+    for (const { answer, ...edit } of [
+      { add: ['px-a'], answer: { degraded_pool_ids: ['px-b'] } },
+      { remove: [' px-b '], answer: { degraded_pool_ids: ['px-b'] } },
+      { remove: ['px-b'], answer: {} },
+    ]) {
+      vi.mocked(api).mockResolvedValueOnce(answer)
+      const error = await changeDegradedPool(edit).catch((e: unknown) => e)
+      captured.toast.error.mockClear()
+      await settle(change.onError, error)
+      expect(captured.toast.error).toHaveBeenLastCalledWith(
+        '保存名单失败：返回的名单和这次修改不一致，请刷新页面后重试'
+      )
+    }
   })
 
   it('counts unreadable lines apart from repeated ones and keeps the dialog for them', () => {

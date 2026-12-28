@@ -91,6 +91,7 @@ impl vm2_oauth::client_sync::ClientSyncHooks for ConsoleCredHooks<'_> {
 /// and `POST /vms/:id/credentials/sync`, panel-routes.mjs:6227).
 pub(crate) async fn reconcile_slot_client_credentials(
     host: &Arc<HostPlane>,
+    proxies: &vm2_panel::handlers::proxies::ProxyService,
     refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     runtime: Option<&Arc<crate::cp_wire::slotexec::EngineSlotRuntime>>,
     vm: &Value,
@@ -102,13 +103,12 @@ pub(crate) async fn reconcile_slot_client_credentials(
         refresh,
         vm,
         // The refresh leaves through the slot's own exit (fail closed without one).
-        slot: crate::cp_wire::refresh_record::oauth_slot_ref(&host.project_root, vm).unwrap_or(
-            vm2_oauth::refresh::SlotRef {
+        slot: crate::cp_wire::refresh_record::oauth_slot_ref(&host.project_root, vm, proxies)
+            .unwrap_or(vm2_oauth::refresh::SlotRef {
                 vm_id: id.to_owned(),
                 home_dir: home.clone().unwrap_or_default(),
                 egress: vm2_oauth::worker::EgressView::Unbound,
-            },
-        ),
+            }),
         host,
         node: runtime.and_then(|r| r.node.get().cloned()),
     };
@@ -406,6 +406,7 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
             };
             Ok(reconcile_slot_client_credentials(
                 &self.host,
+                &self.proxies,
                 refresh,
                 self.runtime.as_ref(),
                 vm,

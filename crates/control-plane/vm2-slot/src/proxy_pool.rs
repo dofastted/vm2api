@@ -1061,18 +1061,40 @@ impl Pool {
         );
     }
 
-    /// The `degraded_pool_ids` patch: trimmed, without blanks and repeats. A new id must name a
+    /// The list after `patch`, `None` when the patch leaves it alone. `degraded_pool_ids`
+    /// replaces it; `degraded_pool_remove`, then `degraded_pool_add`, edit the list as it is
+    /// now, so two administrators keep each other's changes.
+    fn patched_degraded_pool(&self, patch: &JsObject) -> Result<Option<Vec<String>>, PoolError> {
+        let get = |key: &str| patch.get(key).filter(|v| !is_nullish(Some(v)));
+        let replace = get("degraded_pool_ids");
+        let remove = get("degraded_pool_remove");
+        let add = get("degraded_pool_add");
+        if replace.is_none() && remove.is_none() && add.is_none() {
+            return Ok(None);
+        }
+        let mut ids = match replace {
+            Some(v) => self.parse_degraded_pool_ids(v)?,
+            None => degraded_pool_ids_of(&self.config),
+        };
+        if let Some(v) = remove {
+            let gone = parse_id_list(v)?;
+            ids.retain(|id| !gone.contains(id));
+        }
+        if let Some(v) = add {
+            for id in self.parse_degraded_pool_ids(v)? {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// Ids to put on the list: trimmed, without blanks and repeats. A new id must name a
     /// non-local row; an id already on the list stays valid after its row was deleted.
     fn parse_degraded_pool_ids(&self, value: &JsValue) -> Result<Vec<String>, PoolError> {
-        let invalid = || PoolError::code("invalid_degraded_pool_ids");
-        let JsValue::Array(items) = value else {
-            return Err(invalid());
-        };
-        if items.iter().any(|v| !matches!(v, JsValue::String(_))) {
-            return Err(invalid());
-        }
         let current = degraded_pool_ids_of(&self.config);
-        let ids = id_list(items);
+        let ids = parse_id_list(value)?;
         for id in ids.iter().filter(|id| !current.contains(id)) {
             let code = match self.pool.row(id) {
                 None => "degraded_pool_proxy_not_found",
@@ -1421,10 +1443,7 @@ impl Pool {
                 return Err(with_range("invalid_bind_limit_gemini", 1.0, 32.0));
             }
         }
-        let degraded_pool = match patch.get("degraded_pool_ids") {
-            Some(v) if present("degraded_pool_ids") => Some(self.parse_degraded_pool_ids(v)?),
-            _ => None,
-        };
+        let degraded_pool = self.patched_degraded_pool(patch)?;
         if present("dns_primary") {
             let v = patch.get("dns_primary").cloned().unwrap_or(JsValue::Null);
             if !crate::egress::config::valid_dns_primary(&v) {
@@ -1779,6 +1798,16 @@ pub fn degraded_pool_ids_of(config: &JsObject) -> Vec<String> {
     match config.get("degraded_pool_ids") {
         Some(JsValue::Array(items)) => id_list(items),
         _ => Vec::new(),
+    }
+}
+
+/// A `degraded_pool_*` patch value: an array of strings.
+fn parse_id_list(value: &JsValue) -> Result<Vec<String>, PoolError> {
+    match value {
+        JsValue::Array(items) if items.iter().all(|v| matches!(v, JsValue::String(_))) => {
+            Ok(id_list(items))
+        }
+        _ => Err(PoolError::code("invalid_degraded_pool_ids")),
     }
 }
 
