@@ -895,13 +895,24 @@ impl GatewayAuthStore {
                 failed = true;
                 continue;
             }
+            // A split can still own this key long after the journal became
+            // due. Leave the lease to expire rather than queue behind it.
+            let mut keys = self.settlements.keys();
+            if keys.claim(&key).is_err() {
+                continue;
+            }
             let ops = [(op, delta)];
             let now = current_time_ms();
             let mut checkout = None;
             let result = self
-                .commit_part(&ops, &ms_to_iso(now), true, &mut checkout)
+                .commit_part(
+                    &ops,
+                    &ms_to_iso(now),
+                    super::billing::BillingCommit::Recovery,
+                    &mut checkout,
+                )
                 .await;
-            drop(checkout);
+            drop((checkout, keys));
             match result {
                 Ok(committed) => {
                     applied += committed.keys.len();
