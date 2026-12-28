@@ -419,8 +419,8 @@ bootstrap() {
   [[ $single == 0 ]] || docker rm -f "$BG_NAME" >/dev/null 2>&1 || true
   if ! hap_has_colors; then
     log "starting haproxy with $BG_HAPROXY_CFG"
-    # 它可能留下常驻进程：不能继承锁，也不能占着 uninterrupted 的输出管道，否则等不到结束
-    $BG_HAPROXY_RELOAD >>"$LOG" 2>&1 9>&- || { log "FAILED: $BG_HAPROXY_RELOAD; its output is in $LOG"; exit 1; }
+    # 它可能留下常驻进程：不能继承锁和被忽略的信号（之后 kill 不掉），也不能占着 uninterrupted 的输出管道，否则等不到结束
+    (trap - INT TERM HUP PIPE TTOU; $BG_HAPROXY_RELOAD) >>"$LOG" 2>&1 9>&- || { log "FAILED: $BG_HAPROXY_RELOAD; its output is in $LOG"; exit 1; }
     for _ in $(seq 1 20); do hap_has_colors && break; sleep 0.5; done
     hap_has_colors || { log "FAILED: haproxy admin socket $BG_HAPROXY_SOCK has no blue/green servers"; exit 1; }
   fi

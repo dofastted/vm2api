@@ -758,10 +758,6 @@ read -r line
       fs.writeFileSync(path.join(bin, 'socat'), socat, { mode: 0o755 })
       const reload = '#!/usr/bin/env bash\n/bin/sleep 20 &\necho $! >"$STUB_STATE/haproxy"\n'
       fs.writeFileSync(path.join(bin, 'reload'), reload, { mode: 0o755 })
-      t.after(() => {
-        const pid = path.join(state, 'haproxy')
-        if (fs.existsSync(pid)) process.kill(Number(fs.readFileSync(pid, 'utf8')))
-      })
       fs.writeFileSync(file('haproxy.cfg'), '  server blue 127.0.0.1:8788\n  server green 127.0.0.1:8789\n')
       Object.assign(env, { BG_HAPROXY_CFG: file('haproxy.cfg'), BG_HAPROXY_RELOAD: 'reload' })
       env.BG_HAPROXY_STATE = path.join(state, 'server-state')
@@ -769,6 +765,10 @@ read -r line
         spawnSync('bash', [BG_DEPLOY, ...args], { env: { ...env, ...extra }, encoding: 'utf8', timeout: 30_000 })
       if (interrupt) runInterrupted({ ...env, ...stubs }, ['--bootstrap'], interrupt, signal)
       else assert.equal(run(['--bootstrap'], stubs).status, 1)
+      // Read now: the directory is removed before this hook runs.
+      const pid = path.join(state, 'haproxy')
+      const haproxy = fs.existsSync(pid) && Number(fs.readFileSync(pid, 'utf8'))
+      t.after(() => haproxy && process.kill(haproxy))
       const log = fs.readFileSync(file('bluegreen', 'deploy.log'), 'utf8')
       const running = fs.readdirSync(path.join(state, 'running'))
       if (stubs) {
