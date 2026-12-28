@@ -570,27 +570,7 @@ impl FileSlotData {
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
         let t_billing = std::time::Instant::now();
         if let Some(b) = &self.billing {
-            let now = vm2_jscompat::time::now_millis();
-            let summaries: Vec<Value> = records
-                .iter()
-                .map(|r| {
-                    vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
-                        r,
-                        now,
-                        Some(&inputs.routing),
-                    )
-                })
-                .collect();
-            let accounts: Vec<Value> = inputs
-                .account_snapshot
-                .as_ref()
-                .and_then(|s| s.get("accounts"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let windows = vm2_panel::handlers::slots::billing::account_windows_for_billing(
-                &accounts, &summaries, now,
-            );
+            let windows = billing_windows(records, &inputs);
             inputs.billing = b.get(&windows, bypass).await.ok().map(|v| (*v).clone());
             inputs
                 .phase_ms
@@ -598,6 +578,32 @@ impl FileSlotData {
         }
         inputs
     }
+}
+
+/// The quota windows `records` are billed over.
+fn billing_windows(
+    records: &[Value],
+    inputs: &vm2_panel::handlers::slots::ListInputs,
+) -> Vec<Value> {
+    let now = vm2_jscompat::time::now_millis();
+    let summaries: Vec<Value> = records
+        .iter()
+        .map(|r| {
+            vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                r,
+                now,
+                Some(&inputs.routing),
+            )
+        })
+        .collect();
+    let accounts: Vec<Value> = inputs
+        .account_snapshot
+        .as_ref()
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    vm2_panel::handlers::slots::billing::account_windows_for_billing(&accounts, &summaries, now)
 }
 
 pub(crate) fn apply_codex_samples(
@@ -854,6 +860,38 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     ) {
         if let Some(st) = &self.store {
             vm2_panel::slot_usage::fill_detail_usage(st, scope, facts).await;
+        }
+    }
+
+    async fn billing_since_change(
+        &self,
+        records: &[Value],
+        inputs: &vm2_panel::handlers::slots::ListInputs,
+        bypass: bool,
+    ) -> Option<Value> {
+        let billing = self.billing.as_ref()?;
+        let cuts: Vec<_> = records
+            .iter()
+            .filter_map(|r| {
+                let vm = r.get("id")?.as_str()?;
+                let since_ms = (*inputs.billing_restarted.get(vm)?)?;
+                Some(vm2_panel::billing_stats::OwnerCut {
+                    vm: vm.to_owned(),
+                    since_ms,
+                })
+            })
+            .collect();
+        if cuts.is_empty() {
+            return None;
+        }
+        let mut windows = billing_windows(records, inputs);
+        windows.retain(|w| cuts.iter().any(|c| w["vm_id"] == c.vm.as_str()));
+        match billing.get_since_owner_change(&windows, cuts, bypass).await {
+            Ok(v) => Some((*v).clone()),
+            Err(error) => {
+                tracing::warn!(%error, "[billing] usage since the change of tenant unavailable");
+                None
+            }
         }
     }
 
