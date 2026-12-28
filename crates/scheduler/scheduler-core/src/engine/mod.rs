@@ -318,6 +318,12 @@ pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGran
 #[derive(Clone, Copy)]
 pub enum CodexTurn {
     Serial,
+    /// Full CLI messages may carry IDs. Never use them for cross-slot spill.
+    Cli {
+        current: [u8; 32],
+        prefix: Option<[u8; 32]>,
+        interrupted: bool,
+    },
     Text {
         current: [u8; 32],
         previous: Option<[u8; 32]>,
@@ -327,6 +333,10 @@ pub enum CodexTurn {
 struct CancelledTurn {
     history: [u8; 32],
     expires_at_ms: u64,
+    node: NodeKey,
+    grant: scheduler_proto::CodexGrant,
+    /// A completed resume can hand off once, only under the original live holder.
+    holder: Option<crate::GateToken>,
 }
 
 pub struct SchedulerEngine {

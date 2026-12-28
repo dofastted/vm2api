@@ -225,6 +225,37 @@ impl SchedulerEngine {
             ));
         }
         self.check_image_attempt(req, &hit.response.lease_id)?;
+        if hit.response.keep_session_pin && self.is_codex_branch(&hit.response.lease_id) {
+            let snap = self.config_snapshot();
+            let pool = snap.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
+            let node = &hit.response.selected_node.node_key;
+            if !self
+                .leases
+                .get(&hit.response.lease_id)
+                .is_some_and(|lease| {
+                    lease.session_key
+                        == ScopedSessionKey::for_api_key(
+                            &pool.id,
+                            req.model_family,
+                            &req.api_key_scope.api_key_id,
+                            &req.session_id,
+                        )
+                        && lease.model == req.model
+                        && lease.machine_id == req.machine_id
+                        && snap.codex_grant(node).as_ref() == Some(&lease.codex_grant)
+                })
+                || !snap.get_node(node).is_some_and(|cfg| {
+                    pool.members.iter().any(|member| {
+                        member.node_key == *node
+                            && admission::request_matches_static_node(pool, member, cfg, req)
+                    })
+                })
+            {
+                return Err(ScheduleError::Forbidden(
+                    "codex_branch_scope_conflict".into(),
+                ));
+            }
+        }
         let routes = &req.api_key_scope.resource_routes;
         if !routes.is_empty() {
             let id = &hit.response.resolved_pool_id;
@@ -370,12 +401,189 @@ impl SchedulerEngine {
         let Some(cancelled) = turns.get(key) else {
             return false;
         };
-        if cancelled.history != current && Some(cancelled.history) != previous {
+        if cancelled.holder.is_some()
+            || (cancelled.history != current && Some(cancelled.history) != previous)
+        {
             return false;
         }
         let live = cancelled.expires_at_ms > now;
         turns.remove(key);
         live
+    }
+
+    // Message IDs can name server output. The only parallel destination is the
+    // very same grant, on a separate kernel connection, with ordinary capacity.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_codex_branch(
+        &self,
+        snap: &IndexedSnapshot,
+        pool: &PoolConfig,
+        key: &ScopedSessionKey,
+        req: &AcquireRequest,
+        turn: CodexTurn,
+        started: Instant,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<AcquireResponse>, ScheduleError> {
+        let CodexTurn::Cli {
+            current,
+            prefix: Some(prefix),
+            interrupted,
+        } = turn
+        else {
+            return Ok(None);
+        };
+        let now = self.now_ms();
+        let proof = {
+            let mut turns = self.cancelled_turns.lock();
+            let Some(saved) = turns.get(key) else {
+                return Ok(None);
+            };
+            if saved.history != prefix || saved.holder.is_none() != interrupted {
+                return Ok(None);
+            }
+            // A matching uncontended request consumes the proof as well.
+            turns
+                .remove(key)
+                .expect("entry checked under the same lock")
+        };
+        if proof.expires_at_ms <= now
+            || pool.session_overflow_policy == SessionOverflowPolicy::Strict
+            || !pool.session_sticky_enabled
+            || req.is_admin_diagnostic
+            || req.jev_downgrade_pool_id.is_some()
+            || req.api_key_scope.image_model_ids.is_some()
+            || remaining_deadline_ms(deadline) == Some(0)
+            || !proof.grant.account_key.starts_with("openai:")
+            || snap.codex_grant(&proof.node).as_ref() != Some(&proof.grant)
+            || (!req.api_key_scope.resource_routes.is_empty()
+                && !req
+                    .api_key_scope
+                    .resource_routes
+                    .iter()
+                    .any(|route| route.pool_id == pool.id && route.node_keys.contains(&proof.node)))
+        {
+            return Ok(None);
+        }
+        let Some(holder) = self.session_gates.holder_without_waiters(key) else {
+            return Ok(None);
+        };
+        if proof.holder.is_some_and(|h| h != holder) {
+            return Ok(None);
+        }
+        let owns_gate = |lease: &super::ActiveLease| {
+            lease.committed
+                && !lease.strict_session_overflow
+                && lease.session_key == *key
+                && lease.node_key == proof.node
+                && lease.codex_grant == proof.grant
+                && lease
+                    .gate_hold
+                    .as_ref()
+                    .is_some_and(|(k, t)| k == key && *t == holder)
+                && lease.expires_at_ms > self.now_ms()
+        };
+        let Some(id) = self
+            .leases
+            .iter()
+            .find_map(|l| owns_gate(&l).then(|| l.lease_id.clone()))
+        else {
+            return Ok(None);
+        };
+        let (candidates, _, _) = admission::filter_members_detailed_with_recovery_window(
+            snap,
+            pool,
+            req,
+            &self.nodes,
+            Some(&self.daily_ledger),
+            Some(&self.daily_image_ledger),
+            now,
+            None,
+            None,
+            self.pool_last_probe_ts(&pool.id),
+            0,
+            false,
+            Some(&self.account_caps),
+        );
+        if self.reserved_headroom_blocks_request(req, &candidates, false) {
+            return Ok(None);
+        }
+        let Some(candidate) = candidates
+            .into_iter()
+            .find(|c| c.node_key == proof.node && Self::healthy_codex_stand_in(c))
+        else {
+            return Ok(None);
+        };
+        // The board and local CAS both consult this limit. A parallel branch
+        // cannot spend sticky overflow, evict seats, or join a capacity queue.
+        let mut node = candidate.node_cfg.clone();
+        node.capacity.sticky_overflow = 0;
+        let cand = AdmittedCandidate {
+            node_cfg: &node,
+            ..candidate
+        };
+        let mut explain = DecisionExplain::new(
+            &req.request_id,
+            snap.config_version(),
+            &req.origin_pool_id,
+            &pool.id,
+            &req.model,
+            false,
+            req.machine_id.is_some(),
+            req.session_id_source.clone(),
+        );
+        let mut budget = SelectionProbeBudget::default();
+        let reserve = self.try_reserve_candidate(
+            &mut budget,
+            &mut explain,
+            snap,
+            pool,
+            &cand,
+            req,
+            key,
+            false,
+            true,
+            false,
+            false,
+            now,
+        );
+        let slot = match deadline {
+            Some(until) => tokio::time::timeout_at(until, reserve)
+                .await
+                .map_err(|_| ScheduleError::SessionQueueTimeout)?,
+            None => reserve.await,
+        };
+        let mut slot = match slot {
+            Ok(Some(slot)) => slot,
+            Ok(None) | Err(ScheduleError::PoolExhausted { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if self.session_gates.holder_without_waiters(key) != Some(holder)
+            || !self.leases.get(&id).is_some_and(|l| owns_gate(&l))
+            || self.config_snapshot().config_version() != snap.config_version()
+            || remaining_deadline_ms(deadline) == Some(0)
+        {
+            self.rollback_reserved_slot(&slot);
+            return Ok(None);
+        }
+        slot.publication = crate::lease::SessionPublication::CodexBranch {
+            holder,
+            followup: interrupted.then_some(current),
+        };
+        explain.set_affinity(AffinityWhy::SessionHit, &proof.node);
+        Ok(Some(self.finalize_reserved_slot(
+            slot,
+            &node,
+            snap,
+            pool,
+            req,
+            true,
+            &mut None,
+            0,
+            explain,
+            false,
+            started,
+            SchedulerEventKind::LeaseAcquired,
+        )))
     }
 
     async fn acquire_inner(
@@ -464,8 +672,30 @@ impl SchedulerEngine {
             const SESSION_GATE_OVERFLOW_WAIT_CAP_MS: u64 = 15_000;
             let responses =
                 req.model_family == ModelFamily::Openai && req.protocol == "openai_responses";
+            if responses
+                && req.attempt_no == 1
+                && !req.is_tool_continuation
+                && !req.has_trailing_tool_results
+                && !req.input_audio
+                && req.codex_response_node.is_none()
+                && req.parent_session_id.is_none()
+                && let Some(cli @ CodexTurn::Cli { .. }) = turn
+                && let Some(reply) = self
+                    .try_codex_branch(
+                        &snap,
+                        start_pool,
+                        &gate_key,
+                        &req,
+                        cli,
+                        t_total,
+                        req_deadline,
+                    )
+                    .await?
+            {
+                return Ok(reply);
+            }
             let serial = responses
-                && (matches!(turn, Some(CodexTurn::Serial))
+                && (matches!(turn, Some(CodexTurn::Serial | CodexTurn::Cli { .. }))
                     || req.is_tool_continuation
                     || req.has_trailing_tool_results
                     || req.codex_response_node.is_some());
@@ -735,6 +965,13 @@ impl SchedulerEngine {
 
         // 1. Pop old lease, free ONLY its node slot, and re-arm its immutable GateHoldGuard.
         let (old_lease, gate_guard) = self.release_node_slot_keeping_gate(&req.release_lease_id)?;
+        if matches!(
+            *old_lease.lifecycle.lock(),
+            crate::lease::SessionPublication::CodexBranch { .. }
+        ) {
+            self.try_handoff_for_node(&old_lease.node_key);
+            return Err(ScheduleError::SessionInFlight);
+        }
 
         // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
         //    so any new cooldown/sink is already visible to woken waiters!

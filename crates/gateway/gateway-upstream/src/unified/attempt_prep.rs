@@ -111,6 +111,172 @@ fn inline_text_history(body: &Value) -> bool {
     items.last().is_some_and(|item| item["role"] == "user")
 }
 
+// Only declarations. A tool invocation, result, file or hosted resource is
+// never evidence that a second independent turn can run on this account.
+fn cli_declaration(tool: &Value) -> bool {
+    let function = |t: &Value| {
+        t["type"] == "function"
+            && t["name"].is_string()
+            && only_keys(
+                t,
+                &[
+                    "type",
+                    "name",
+                    "description",
+                    "parameters",
+                    "strict",
+                    "defer_loading",
+                ],
+            )
+    };
+    match tool["type"].as_str() {
+        Some("namespace") => {
+            only_keys(tool, &["type", "name", "description", "tools"])
+                && tool["name"].is_string()
+                && tool["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().all(function))
+        }
+        Some("web_search") => {
+            only_keys(tool, &["type", "external_web_access"])
+                && tool
+                    .get("external_web_access")
+                    .is_none_or(Value::is_boolean)
+        }
+        _ => function(tool),
+    }
+}
+
+fn only_keys(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| obj.keys().all(|k| keys.contains(&k.as_str())))
+}
+
+fn cli_message(item: &Value) -> bool {
+    let assistant = item["role"] == "assistant";
+    item["type"] == "message"
+        && only_keys(item, &["type", "id", "role", "status", "content"])
+        && matches!(
+            item["role"].as_str(),
+            Some("developer" | "system" | "user" | "assistant")
+        )
+        && item["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("msg_") && id.len() > 4)
+        && item.get("status").is_none_or(|s| s == "completed")
+        && item["content"].as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts.iter().all(|p| {
+                    only_keys(p, &["type", "text", "annotations"])
+                        && p["type"]
+                            == if assistant {
+                                "output_text"
+                            } else {
+                                "input_text"
+                            }
+                        && p["text"].as_str().is_some_and(|t| !t.is_empty())
+                        && p.get("annotations")
+                            .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty))
+                })
+        })
+}
+
+// Hash the unmodified, complete history, including message IDs. A marker
+// only identifies a prefix boundary. The scheduler must own a matching
+// one-shot cancellation for this authenticated key, pool, session and grant.
+fn cli_turn(
+    body: &Value,
+    owner: &str,
+    machine: Option<&CompactString>,
+    model: &str,
+) -> Option<CodexTurn> {
+    use sha2::{Digest, Sha256};
+    let items = body["input"].as_array()?;
+    let meta = &body["client_metadata"];
+    if owner.is_empty()
+        || body["store"] != false
+        || items.last()?["role"] != "user"
+        || !only_keys(
+            body,
+            &[
+                "model",
+                "stream",
+                "store",
+                "input",
+                "instructions",
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "reasoning",
+                "include",
+                "prompt_cache_key",
+                "client_metadata",
+                "service_tier",
+                "type",
+            ],
+        )
+        || body.get("type").is_some_and(|t| t != "response.create")
+        || body.get("tool_choice").is_some_and(|t| t != "auto")
+        || body.get("instructions").is_some_and(|i| !i.is_string())
+        || !only_keys(
+            meta,
+            &[
+                "session_id",
+                "thread_id",
+                "x-codex-window-id",
+                "x-codex-installation-id",
+                "x-codex-turn-metadata",
+                "turn_id",
+                "root_turn_id",
+                "originator",
+            ],
+        )
+        || !body["tools"].as_array()?.iter().all(cli_declaration)
+        || !items.iter().all(cli_message)
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            "codex-cli",
+            owner,
+            machine,
+            model,
+            meta["session_id"].as_str()?,
+            meta["thread_id"].as_str()?,
+            meta["x-codex-window-id"].as_str()?,
+            meta["x-codex-installation-id"].as_str()?,
+            &body["prompt_cache_key"],
+            &body["instructions"],
+            &body["tools"],
+        ),
+    )
+    .ok()?;
+    let mut prefix = None;
+    let mut interrupted = false;
+    for (i, item) in items.iter().enumerate() {
+        if i + 2 == items.len() && i > 0 && items[i - 1]["role"] == "user" {
+            interrupted = item["role"] == "user"
+                && item["content"].as_array()?.len() == 1
+                && item["content"][0]["text"].as_str().is_some_and(|text| {
+                    text.starts_with("<turn_aborted>\n") && text.ends_with("\n</turn_aborted>")
+                });
+            if interrupted || item["role"] == "assistant" {
+                prefix = Some(hash.clone().finalize().into());
+            }
+        }
+        serde_json::to_writer(&mut hash, item).ok()?;
+    }
+    Some(CodexTurn::Cli {
+        current: hash.finalize().into(),
+        prefix,
+        interrupted,
+    })
+}
+
 impl AcquireRequestBuildCtx<'_> {
     pub(super) fn codex_turn(&self, req: &AcquireRequest, auxiliary: bool) -> Option<CodexTurn> {
         use sha2::{Digest, Sha256};
@@ -126,8 +292,19 @@ impl AcquireRequestBuildCtx<'_> {
             || self.has_trailing_tool_results
             || self.codex_slot_pin.is_some()
             || self.ctx.headers.contains_key("x-codex-turn-state")
-            || (!req.self_contained_responses && !inline_text_history(body))
         {
+            return Some(CodexTurn::Serial);
+        }
+        if !req.self_contained_responses && !inline_text_history(body) {
+            if !auxiliary
+                && req.attempt_no == 1
+                && self.facts.stream
+                && self.effective_parent_session_id.is_none()
+                && let Some(owner) = self.ctx.api_key.owner_id.as_deref()
+                && let Some(turn) = cli_turn(body, owner, self.machine_id, self.sched_model)
+            {
+                return Some(turn);
+            }
             return Some(CodexTurn::Serial);
         }
         if auxiliary
@@ -161,6 +338,69 @@ impl AcquireRequestBuildCtx<'_> {
             previous,
         })
     }
+}
+
+#[test]
+fn cli_resume_fingerprints_the_full_history_without_rewriting_it() {
+    use serde_json::json;
+    let user = |id: &str, text: &str| json!({"type":"message","role":"user","id":id,"content":[{"type":"input_text","text":text}]});
+    let mut body = json!({"store":false,"stream":true,"input":[user("msg_first","question")],
+        "tools":[{"type":"namespace","name":"local","tools":[{"type":"function","name":"read"}]},{"type":"web_search","external_web_access":false}],
+        "client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"win","x-codex-installation-id":"install"}});
+    let classify = |value: &Value, owner: &str| cli_turn(value, owner, None, "gpt-5.4");
+    let Some(CodexTurn::Cli { current, .. }) = classify(&body, "caller") else {
+        panic!()
+    };
+    body["input"].as_array_mut().unwrap().extend([
+        user("msg_abort", "<turn_aborted>\ninterrupted\n</turn_aborted>"),
+        user("msg_next", "continue"),
+    ]);
+    let original = body.clone();
+    let matches = |value: &Value, owner: &str| matches!(classify(value,owner),Some(CodexTurn::Cli {prefix:Some(prefix),interrupted:true,..}) if prefix==current);
+    assert!(matches(&body, "caller"));
+    assert_eq!(body, original);
+    assert!(!matches(&body, "other"));
+    assert!(!inline_text_history(&body));
+    for path in [
+        "/client_metadata/thread_id",
+        "/client_metadata/x-codex-installation-id",
+        "/input/0/id",
+        "/input/0/content/0/text",
+        "/input/1/content/0/text",
+        "/tools/0/name",
+    ] {
+        let mut changed = body.clone();
+        *changed.pointer_mut(path).unwrap() = json!("msg_other");
+        assert!(!matches(&changed, "caller"), "{path}");
+    }
+    for extra in [
+        json!({"previous_response_id":"resp_other"}),
+        json!({"conversation":"c"}),
+        json!({"turn_state":"state"}),
+        json!({"encrypted_content":"opaque"}),
+        json!({"tools":[{"type":"namespace","name":"a","tools":[{"type":"file_search"}]}]}),
+        json!({"tools":[{"type":"web_search","id":"ws_1"}]}),
+    ] {
+        let mut invalid = body.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(classify(&invalid, "caller").is_none());
+    }
+    for item in [
+        json!({"type":"item_reference","id":"msg_other"}),
+        json!({"type":"function_call","call_id":"c"}),
+        json!({"type":"function_call_output","call_id":"c"}),
+        json!({"type":"web_search_call"}),
+        json!({"type":"reasoning","encrypted_content":"opaque"}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["input"].as_array_mut().unwrap().insert(1, item);
+        assert!(classify(&invalid, "caller").is_none());
+    }
+    body["client_metadata"]["x-codex-turn-state"] = json!("state");
+    assert!(classify(&body, "caller").is_none());
 }
 
 #[test]
