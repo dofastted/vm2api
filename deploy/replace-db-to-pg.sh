@@ -324,12 +324,79 @@ resolve_host_pg_module() {
   fi
 }
 
+# 蓝绿默认等请求最长 1 小时。第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，
+# 60 秒内不退出才强杀（与 bg-deploy.sh 的 stop_for_restart 相同）。
+# 停不掉，或等待期间按了 Ctrl-C（等于取消回滚）时返回非 0，并让原容器重新运行。
+stop_bluegreen() {
+  local c="$1" i rc=0 before cancelled=0
+  before="$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)" || true
+  trap 'cancelled=1' INT TERM HUP
+  # 自己退出的容器不能被重启策略拉起来
+  docker update --restart=no "$c" >/dev/null 2>&1 || true
+  docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
+  for ((i = 0; i < 40; i++)); do
+    [ "$cancelled" = 0 ] || break
+    [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || break
+    sleep 1
+  done
+  if [ "$cancelled" = 0 ]; then
+    docker stop -t 20 "$c" >/dev/null 2>&1 || rc=$?
+  fi
+  # 已停的容器不会因此启动；之后无论谁启动它，策略都在
+  [ "$rc$cancelled" != 00 ] || docker update --restart=unless-stopped "$c" >/dev/null 2>&1 || true
+  # PIPE：输出接了 `| tee` 时，Ctrl-C 会先结束 tee
+  trap '' INT TERM HUP PIPE
+  [ "$cancelled" = 0 ] || rc=130
+  if [ "$rc" != 0 ]; then
+    STOP_FAILURE="无法停止控制面，数据库和配置没有改动"
+    [ "$rc" != 130 ] || STOP_FAILURE="已取消回滚，数据库和配置没有改动"
+    info "回滚中止，正在重新启动控制面 $c ..."
+    if start_bluegreen_again "$c" "$before"; then
+      STOP_FAILURE+="；控制面 $c 已重新启动"
+    else
+      STOP_FAILURE+="；但控制面 $c 没能重新启动，服务现在不可用，请执行 docker start $c"
+    fi
+  fi
+  trap - INT TERM HUP PIPE
+  return "$rc"
+}
+
+# 停止信号已经发出，原容器迟早会退出，要重新启动它。Docker 命令可能先于容器结束，这时 docker start
+# 什么都不做却返回 0，所以只认“在运行，而且启动时间变了”（与 bg-deploy.sh 的 start_again 相同）。
+start_bluegreen_again() {
+  local c="$1" before="$2" i run retry=0 rc=1
+  for ((i = 0; i < 90; i++)); do
+    run="$(docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$c" 2>/dev/null)" || run=""
+    # 停之前没读到启动时间：第一次读到的（在运行或已经停了）就当作停之前的
+    [[ -n "$before" || -z "$run" ]] || before="${run#* }"
+    if [ -z "$run" ]; then
+      # 容器已经不在了，等也没用。连不上后台时的 no such file or directory 不算
+      [[ "$(docker inspect "$c" 2>&1)" != *"o such "@(object|container)* ]] || break
+    elif [[ "$run" == false* ]]; then
+      docker start "$c" >/dev/null 2>&1 || true
+    elif [ "$run" = "true $before" ]; then
+      if ((i >= retry)); then
+        docker restart -t 20 "$c" >/dev/null 2>&1 || true
+        retry=$((i + 45))
+      fi
+    else
+      rc=0
+      break
+    fi
+    sleep 1
+  done
+  docker update --restart=unless-stopped "$c" >/dev/null 2>&1 ||
+    docker update --restart=unless-stopped "$c" >/dev/null 2>&1 ||
+    warn "没能恢复 $c 的重启策略，请执行 docker update --restart=unless-stopped $c"
+  return "$rc"
+}
+
 stop_control_plane() {
   local mode="$1" bg_active="$2"
   if [ "$mode" = "systemd" ]; then
     systemctl stop "$SYSTEMD_UNIT"
   elif [ -n "$bg_active" ]; then
-    docker stop -t 60 "${SERVICE_NAME}-${bg_active}" 2>/dev/null
+    stop_bluegreen "${SERVICE_NAME}-${bg_active}"
   else
     compose_cmd stop "$SERVICE_NAME" 2>/dev/null || docker stop "$SERVICE_NAME" 2>/dev/null
   fi
@@ -622,7 +689,7 @@ do_rollback() {
   info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
 
   stop_control_plane "$mode" "$bg_active" || {
-    err "无法停止控制面，配置保持不变"; return 1;
+    err "${STOP_FAILURE:-无法停止控制面，配置保持不变；请用 --status 确认服务是否在运行}"; return 1;
   }
   # Recheck after stopping: another writer may have changed the source since preflight.
   if ! verify_rollback_sqlite "$latest_backup_dir" ||

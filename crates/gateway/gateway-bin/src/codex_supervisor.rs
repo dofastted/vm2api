@@ -638,6 +638,32 @@ impl CodexKernelSupervisor {
         self.mode = CodexKernelMode::PerSlot;
     }
 
+    /// Own a per-slot kernel that ignores SIGTERM, so its stop takes `PER_SLOT_STOP_TERM_MS`.
+    #[cfg(test)]
+    pub(crate) fn own_stubborn_per_slot_kernel(&self, vm_id: &str) {
+        use std::io::Read as _;
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Before that line the signal would still end it.
+        let mut ready = [0; 6];
+        let out = child.stdout.as_mut().unwrap();
+        out.read_exact(&mut ready).unwrap();
+        self.per_slot.lock().insert(
+            vm_id.to_owned(),
+            ManagedChild {
+                pid: child.id(),
+                child: Some(child),
+                bin_digest: None,
+                started_at_ms: now_ms(),
+                adopted: false,
+                socket_key: None,
+            },
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn use_shared_refresh_fixture(&mut self, run_dir: PathBuf) {
         let bin = self.project_root.join("mock-codex-kernel");
@@ -2818,10 +2844,14 @@ impl CodexKernelSupervisor {
 
     async fn stop_owned_per_slot_kernels(&self) {
         let vm_ids: Vec<String> = self.per_slot.lock().keys().cloned().collect();
-        for id in vm_ids {
-            // Shutdown guard: never stop detached per-slot processes we do not own.
-            let _ = self.stop_per_slot_codex_kernel_inner(&id, false).await;
-        }
+        // Together: one that ignores SIGTERM takes seconds, and the whole stop has only a few.
+        // Shutdown guard: never stop detached per-slot processes we do not own.
+        futures_util::future::join_all(
+            vm_ids
+                .iter()
+                .map(|id| self.stop_per_slot_codex_kernel_inner(id, false)),
+        )
+        .await;
     }
 
     /// Only a private color socket is safe to stop after our own requests drain.

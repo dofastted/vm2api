@@ -31,7 +31,7 @@
 #   BG_SERVICE          compose 服务名（默认 vm2api）
 #   BG_NAME             容器/项目名前缀（默认 vm2api → vm2api-blue / vm2api-green）
 #   BG_DRAIN_MS         旧实例最长排空毫秒（默认 3600000）
-#   BG_RESTART_GRACE    --restart 时等旧容器退出的总秒数，超时强杀（默认 100）。先发一次停止信号等请求跑完，
+#   BG_RESTART_GRACE    --restart 和部署失败后重启旧实例时，等旧容器退出的总秒数，超时强杀（默认 100）。先发一次停止信号等请求跑完，
 #                       最后 20 秒发第二次，让网关结束剩余请求并结算。不认第二次信号的旧版网关没有这层保护：
 #                       首次从旧版 --restart 时，到时没跑完的请求仍会被强杀。小于 12 秒不够结算，会打警告
 #   BG_ADDITIVE_MIGRATIONS   1（默认）= PostgreSQL 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
@@ -79,6 +79,12 @@ compose_args=(-f "$KIT_DIR/compose.bluegreen.yml")
 LOG=$BG_STATE_DIR/deploy.log
 
 log() { echo "[bg $(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
+# 只警告、不退出：replace-db-to-pg.sh --rollback 停了控制面才调用 --restart，在这里退出服务就停着
+if [[ ! $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]]; then
+  bad_grace="WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is not a number of seconds; using 100"
+  if [[ ${1:-} == --status ]]; then echo "$bad_grace" >&2; else log "$bad_grace" || true; fi
+  BG_RESTART_GRACE=100
+fi
 hap() { echo "$1" | socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK"; }
 hap_set() {
   # socat can exit 0 even when HAProxy rejects the command. Success is silent.
@@ -227,20 +233,78 @@ cutover() { # cutover <old> <new>
   echo "$run" >"$BG_STATE_DIR/draining"
 }
 
-# 第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，最后才强杀。
-stop_for_restart() { # stop_for_restart <color>
-  local c i last=$SETTLE_GRACE
+run_of() { docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$(cname "$1")" 2>/dev/null; }
+
+# 第一次信号让请求继续跑，等到容器退出或只剩最后 STOP_LAST 秒。第二次信号由随后的 docker stop / docker restart 发：
+# 网关马上结算剩余请求再退出，最后才强杀。
+# STOPPED_RUN 是停之前那次运行的启动时间，start_again 靠它分清“还没停”和“已经重新启动”。
+ask_to_stop() { # ask_to_stop <color>
+  local c i
   c=$(cname "$1")
-  ((BG_RESTART_GRACE >= last)) || last=$BG_RESTART_GRACE
-  # 自己退出的容器不能被重启策略拉起来；随后的 up --force-recreate 按 compose 恢复策略
-  docker update --restart=no "$c" >/dev/null 2>&1 || true
-  docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
-  for ((i = BG_RESTART_GRACE - last; i > 0; i--)); do
-    alive "$1" || return 0
+  STOP_LAST=$SETTLE_GRACE
+  ((BG_RESTART_GRACE >= MIN_SETTLE)) ||
+    log "WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is below ${MIN_SETTLE}s; unfinished requests may be killed before they are settled" || true
+  ((BG_RESTART_GRACE >= STOP_LAST)) || STOP_LAST=$BG_RESTART_GRACE
+  for i in 1 2 3; do
+    STOPPED_RUN=$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null) && break
     sleep 1
   done
-  alive "$1" || return 0
-  docker stop -t "$last" "$c" >/dev/null 2>&1 || true
+  # 自己退出的容器不能被重启策略拉起来；随后的 up --force-recreate 或 start_again 恢复策略
+  docker update --restart=no "$c" >/dev/null 2>&1 || true
+  docker kill --signal=TERM "$c" >/dev/null 2>&1 || true
+  [[ -n $STOPPED_RUN ]] || return 0
+  for ((i = BG_RESTART_GRACE - STOP_LAST; i > 0; i--)); do
+    # 查询失败（例如被 Ctrl-C 打断）不等于已经停了
+    [[ $(run_of "$1") != false* ]] || return 0
+    sleep 1
+  done
+}
+
+stop_for_restart() { # stop_for_restart <color>
+  ask_to_stop "$1"
+  [[ $(run_of "$1") == false* ]] || docker stop -t "$STOP_LAST" "$(cname "$1")" >/dev/null 2>&1 || true
+}
+
+# ask_to_stop / stop_for_restart 之后让原容器重新运行，恢复重启策略。
+# Docker 命令可能先于容器结束：命令行 27.0 起自己接管 Ctrl-C，trap '' 挡不住，而后台还在停容器。
+# 这时 docker start 什么都不做却返回 0，所以不看退出码，只认“在运行，而且启动时间变了”。
+start_again() { # start_again <color>
+  local c i run retry=0 rc=1
+  trap '' INT TERM HUP
+  c=$(cname "$1")
+  for ((i = 0; i < 90; i++)); do
+    run=$(run_of "$1") || run=
+    # 停之前没读到启动时间：第一次读到的（在运行或已经停了）就当作停之前的
+    [[ -n $STOPPED_RUN || -z $run ]] || STOPPED_RUN=${run#* }
+    if [[ -z $run ]]; then
+      # 容器已经不在了，等也没用。连不上后台时的 no such file or directory 不算
+      [[ $(docker inspect "$c" 2>&1) != *"o such "@(object|container)* ]] || break
+    elif [[ $run == false* ]]; then
+      docker start "$c" >/dev/null || true
+    elif [[ $run == "true $STOPPED_RUN" ]]; then
+      # 停和启由 Docker 后台一次做完，命令行被打断也不影响。45 秒还没停才再发一次
+      if ((i >= retry)); then
+        docker restart -t "$STOP_LAST" "$c" >/dev/null || true
+        retry=$((i + 45))
+      fi
+    else
+      rc=0
+      break
+    fi
+    sleep 1
+  done
+  # 等容器起来（或放弃）后再恢复：策略恢复不了也已经启动
+  docker update --restart=unless-stopped "$c" >/dev/null ||
+    docker update --restart=unless-stopped "$c" >/dev/null ||
+    log "FAILED: could not restore the restart policy of $c" || true
+  return "$rc"
+}
+
+# 部署失败后让旧实例重新做 leader。中途按 Ctrl-C 或断开 SSH 也要做完，否则旧实例停着没人启动。
+restart_as_leader() { # restart_as_leader <color>
+  trap '' INT TERM HUP
+  ask_to_stop "$1"
+  start_again "$1" || log "FAILED: $(cname "$1") does not start; the service is down"
 }
 
 active=$(cat "$BG_STATE_DIR/active" 2>/dev/null || echo none)
@@ -268,15 +332,13 @@ case "$mode" in
   alive "$other_c" && { echo "$(cname "$other_c") is still running (drain not finished); wait for it first" >&2; exit 1; }
   dc "$active" config -q || { echo "compose config for $active does not render" >&2; exit 1; }
   log "restart: $active in place (haproxy holds requests until it is back)"
-  ((BG_RESTART_GRACE >= MIN_SETTLE)) ||
-    log "WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is below ${MIN_SETTLE}s; unfinished requests may be killed before they are settled"
   dc "$active" pull -q "$BG_SERVICE" || true
   node_preflight "$active"
   # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
   stop_for_restart "$active"
   dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE" || {
     # 停之前关掉了重启策略。原容器还在就恢复策略并重新启动，不留着停机状态退出
-    if docker update --restart=unless-stopped "$(cname "$active")" >/dev/null && docker start "$(cname "$active")" >/dev/null; then
+    if start_again "$active"; then
       log "FAILED: could not recreate $active; started $(cname "$active") again, check --status"
     else
       log "FAILED: could not recreate $active and $(cname "$active") does not start; the service is down"
@@ -432,7 +494,7 @@ if ! wait_log "$(cname "$old")" "$since" '"event":"handover-released","ok":true'
   if [[ $(role "$old") == draining ]] || log_has "$(cname "$old")" "$since" '"event":"handover-(jobs-stopped|released)"'; then
     log "FAILED: $old did not release the lock cleanly; removing $new and restarting $old as leader"
     dc "$new" down --timeout 5 || true
-    docker restart -t 100 "$(cname "$old")"
+    restart_as_leader "$old"
     exit 1
   fi
   abort "$old did not react to SIGUSR1"
@@ -447,7 +509,7 @@ if ! wait_log "$(cname "$new")" "$since" '"event":"standby-activated"' 40; then
   rm -f "data/run/bg-active-$new"
   dc "$new" down --timeout 5 || true
   log "FAILED: $new did not activate; restarting $old as leader"
-  docker restart -t 100 "$(cname "$old")"
+  restart_as_leader "$old"
   exit 1
 fi
 log "$new is leader"
