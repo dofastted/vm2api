@@ -72,7 +72,7 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | `BG_HOST` | `127.0.0.1` | 探活和 haproxy 后端用的地址 |
 | `BG_BLUE_PORT` / `BG_GREEN_PORT` | `8788` / `8789` | 两个颜色的监听端口 |
 | `BG_DRAIN_MS` | `3600000` | 旧实例最长排空时间 |
-| `BG_RESTART_GRACE` | `100` | `--restart` 等旧容器退出的秒数 |
+| `BG_RESTART_GRACE` | `100` | `--restart` 和部署失败后重启旧实例时，等旧容器退出的总秒数，超时强杀；其中最后 20 秒留给结算，小于 12 秒不够结算，脚本会打警告；不是整数秒时打警告并按 100 处理（见下文「停止时没跑完的请求」） |
 | `BG_ADDITIVE_MIGRATIONS` | `1` | `0` = 有新迁移就要求 `--restart`，不做只加不改判断 |
 | `BG_MIGRATION_INDEX_MAX_ROWS` | `100000` | 新迁移给已有表建索引时允许的最大行数 |
 | `BG_NAME` | `vm2api` | 容器/项目名前缀（`vm2api-blue` / `vm2api-green`） |
@@ -85,9 +85,28 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | `BG_HAPROXY_RELOAD` | `systemctl reload-or-restart haproxy` | `--bootstrap` 启动/重载 haproxy 的命令 |
 | `BG_PROJECT_DIR` / `BG_STATE_DIR` | 脚本上两级 / `$BG_PROJECT_DIR/bluegreen` | 安装目录 / 状态目录 |
 
-站点自己的额外挂载、环境（补丁、调试开关）放 `bluegreen/override.yml`，存在就叠在最后。`bluegreen/` 下的 `active`、`container`、`deploy.log` 由脚本维护。
+站点自己的额外挂载、环境（补丁、调试开关）放 `bluegreen/override.yml`，存在就叠在最后。`bluegreen/` 下的 `active`、`container`、`draining`、`deploy.log` 由脚本维护。
 
 `deploy/bluegreen/` 里的脚本和 overlay 跟版本走：镜像部署执行 `install.sh upgrade` 时换成目标版本的（原文件备份为 `.bak`），不要在里面写站点设置。已有的 `haproxy.cfg.example` 不覆盖。
+
+## 停止时没跑完的请求
+
+网关收到停止信号后不再接新请求，已有请求最多再跑 `KIN_SHUTDOWN_DRAIN_TIMEOUT_MS`（单容器默认 30 秒，蓝绿为 `BG_DRAIN_MS`）。到时还没跑完的，网关主动断开，按客户端中途断开的规则结算：上游已报用量的扣一次，没报的不扣，占用的次数额度归还。
+
+进程什么时候退出：
+
+- 等到时间用完仍有请求没跑完：等待结束后 12 秒内退出。
+- 请求提前跑完：收尾最多用 12 秒加上没用完的等待时间，其中没用完的等待时间最多算 30 秒。
+- 两种情况从收到信号起都不超过「等待时间 + 12 秒」，单容器默认配置下总共不超过 42 秒。
+- 等待（排空）期间再收到一次停止信号：不再等，立即断开剩余请求并结算，12 秒内退出。对正在排空的旧颜色执行 `docker stop` 也算一次。重复执行 `--cutover` 不会给已经在排空的旧实例再发信号。
+
+**停止宽限至少要等于等待时间加 12 秒，建议加 15 秒**，否则 Docker 会在结算完之前强杀。单容器的宽限是 `VM2API_STOP_GRACE_PERIOD`（默认 45 秒），调大 `KIN_SHUTDOWN_DRAIN_TIMEOUT_MS` 时要一起调大。
+
+`--restart`、部署失败后重启旧实例，都是先发一次停止信号，留最后 20 秒发第二次，之后才强杀。`replace-db-to-pg.sh --rollback` 相同，总共 60 秒。**第二次信号要正在运行的旧容器支持才有用**：第一次从不支持的旧版本重启时，到时没跑完的请求仍会被强杀，可能漏扣、占住额度；从下一次重启起生效。正常蓝绿切换不受影响，旧实例照常排空。
+
+部署失败后重启旧实例时，脚本要看到旧容器在运行、而且启动时间变了，才算成功；这期间按 Ctrl-C 或断开 SSH 不影响它做完。等不到就在 `deploy.log` 写 `does not start; the service is down`，这时要手动 `docker start`。
+
+`replace-db-to-pg.sh --rollback` 等控制面停止期间按 Ctrl-C，等于取消回滚：不切库、不改配置，重新启动原容器。停止失败时也一样。最后的提示会写明控制面有没有重新启动。
 
 ## 失败与恢复
 
@@ -98,6 +117,7 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | 旧实例开始让权（已报 `handover-jobs-stopped`）但 20 秒内没报 `handover-released` | 删掉新颜色，**重启**旧实例做回 leader（中断一次） | 看旧实例日志；多半是数据库慢，落盘没在 20 秒内做完 |
 | 新实例没激活 | 同上 | 看新实例日志里的 `standby-activate-failed` |
 | haproxy 切不过去（重试 5 次） | `exit 3`：新实例已是 leader，旧实例 draining 但照常接流量（面板 503） | 修好 haproxy 后 `bg-deploy.sh --cutover <旧色> <新色>` |
+| `--restart` 时新容器建不起来 | 原容器还在就重新启动并恢复重启策略，`exit 1`；起不来时 `deploy.log` 里有 `the service is down` | 看 `deploy.log` 和 `--status`，修好后重跑 `--restart` |
 | 带需要停机的新迁移 | `exit 2`，什么都不动；日志写明是哪条语句 | `bg-deploy.sh --restart` |
 
 排查时看 `bluegreen/deploy.log`、`--status`，以及两个颜色日志里的事件：`standby-warm`、`handover-jobs-stopped`、`handover-released`、`standby-activated`、`handover-peer-gone`、`handover-exclusive`。
@@ -110,7 +130,11 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 
 ```bash
 c=$(cat bluegreen/active)
-BG_COLOR=$c docker compose -p vm2api-$c down --timeout 100
+docker update --restart=no vm2api-$c              # 自己退出后不要被重启策略拉起来
+docker kill --signal=TERM vm2api-$c               # 第一次信号：不再接新请求，已有请求继续跑
+timeout 80 docker wait vm2api-$c || true          # 最多等 80 秒；提前退出就提前往下走
+docker stop -t 20 vm2api-$c                       # 还没退出就发第二次信号：结算剩余请求，最多再等 20 秒
+BG_COLOR=$c docker compose -p vm2api-$c down
 sudo cp /etc/haproxy/haproxy.cfg.<备份> /etc/haproxy/haproxy.cfg   # 或停掉 haproxy，让单容器直接占对外端口
 rm -f data/run/bg-active-* bluegreen/active bluegreen/container
 docker compose up -d

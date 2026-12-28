@@ -40,6 +40,7 @@ mod request_quota;
 pub use request_quota::SettlementOutcome;
 mod self_usage;
 mod slot_lease;
+mod stop_refund;
 
 use billing::StagedOverlayOp;
 
@@ -467,7 +468,9 @@ impl GatewayAuthStore {
                 return true;
             }
             drop(exp);
-            self.l2_stale_until.remove(key_hash);
+            // A newer mark may have come in since.
+            self.l2_stale_until
+                .remove_if(key_hash, |_, until| *until <= now);
         }
         false
     }
@@ -564,30 +567,46 @@ impl GatewayAuthStore {
                 .and_then(|id| self.reservation_lanes.lane(&id));
             let (mut client, turn, donated) =
                 self.checkout_auth(leader.as_ref(), lane.as_deref()).await?;
-            ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready).await?;
-            // BEGIN does not establish the repeatable-read snapshot. Keep
-            // collecting readers and let settlement retire during this RTT.
-            let connected = Instant::now();
-            let snapshot_tx = client
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            let begun = Instant::now();
-            let _r = self.quota_consistency_lock.read().await;
-            let locked = Instant::now();
-            let tx = leader.as_ref().map(PendingCheckout::seal);
-            let epoch = self.cache.invalidate_epoch();
-            // Retirement waits for this guard, and new readers wait behind it.
-            let read = self.load_key_by_hash_with_applied_ops(snapshot_tx, hash);
-            let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
-            let Ok(snapshot) = read else {
+            let limit = crate::db::LOCKED_QUERY_TIMEOUT;
+            // Only a limit which has passed ends this block with an error.
+            let read = async {
+                let deadline = tokio::time::Instant::now() + limit;
+                let ready = ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready);
+                if let Err(err) = tokio::time::timeout_at(deadline, ready).await? {
+                    return Ok(Err(err));
+                }
+                // BEGIN does not establish the repeatable-read snapshot. Keep
+                // collecting readers and let settlement retire during this RTT.
+                let connected = Instant::now();
+                let begin = client
+                    .build_transaction()
+                    .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start();
+                let snapshot_tx = match tokio::time::timeout_at(deadline, begin).await? {
+                    Ok(snapshot_tx) => snapshot_tx,
+                    Err(err) => return Ok(Err(StoreError::Database(err.to_string()))),
+                };
+                let begun = Instant::now();
+                // Somebody else's read may be stuck here. It has its own limit
+                // and does not count against this connection.
+                let guard = self.quota_consistency_lock.read().await;
+                let locked = Instant::now();
+                let tx = leader.as_ref().map(PendingCheckout::seal);
+                let epoch = self.cache.invalidate_epoch();
+                // Retirement waits for this guard, and new readers wait behind it.
+                let read = self.load_key_by_hash_with_applied_ops(snapshot_tx, hash);
+                let read = tokio::time::timeout(limit, read).await?;
+                Ok::<_, tokio::time::error::Elapsed>(
+                    read.map(|snapshot| (snapshot, guard, tx, epoch, [connected, begun, locked])),
+                )
+            }
+            .await;
+            let Ok(read) = read else {
                 drop(deadpool_postgres::Object::take(client));
                 return Err(StoreError::Database("authentication read timed out".into()));
             };
-            let snapshot = snapshot?;
+            let (snapshot, _r, tx, epoch, [connected, begun, locked]) = read?;
             if !donated
                 && snapshot.is_some()
                 && let Some(lane) = lane
@@ -683,10 +702,8 @@ impl GatewayAuthStore {
                 .unwrap_or_default()
         };
         let predicted = hint.as_deref().map(pending_ids).unwrap_or_default();
-        // The caller stops waiting after the same time and closes the client.
-        // PG does not notice that, and would keep a blocked query and its backend.
         let limit = async {
-            tx.batch_execute("SET LOCAL statement_timeout='3s'")
+            tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL)
                 .await
                 .map_err(|e| StoreError::Database(e.to_string()))
         };
@@ -741,7 +758,15 @@ impl GatewayAuthStore {
         let (client, turn, _) = self.checkout_auth(leader.as_ref(), None).await?;
         let tx = leader.as_ref().map(PendingCheckout::seal);
         let checked_out = Instant::now();
-        let record = load_api_key_pg_with_client(&client, key_hash, false).await?;
+        let read = load_api_key_pg_with_client(&client, key_hash, false);
+        let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
+        let Ok(record) = read else {
+            // Those who joined this read elect one of them for the next try,
+            // on another connection.
+            crate::db::abandon(client);
+            return Err(StoreError::Database("authentication read timed out".into()));
+        };
+        let record = record?;
         drop(client);
         drop(turn);
         if let Some(tx) = tx

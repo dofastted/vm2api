@@ -1784,6 +1784,118 @@ stop_control_plane docker ""
 ''')
         self.assertNotEqual(result.returncode, 0)
 
+    def run_bluegreen_rollback(self, **case):
+        """A whole rollback against a stand-in for the Docker daemon. `state` is "running STARTED_AT"."""
+        for name in ("events", "exiting", "policy", "away"):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / "state").write_text("true first\n")
+        self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+        settings = "".join(f"{key}={value}\n" for key, value in case.items())
+        result = self.run_script(settings + '''
+eval "$ORIGINAL_STOP"
+detect_bluegreen_active() { echo blue; }
+docker() {
+  local running started left
+  echo "docker $*" >> "$INSTALL_DIR/events"
+  if [ "$1" = inspect ] && [ -s "$INSTALL_DIR/away" ]; then
+    # One look less until the daemon is back. The text is what Docker 29 says.
+    sed -i.bak 1d "$INSTALL_DIR/away"
+    echo "failed to connect to the docker API at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: no such file or directory" >&2
+    return 1
+  fi
+  [ "${STARTED_AT_FAILS:-0}" = 0 ] || [ "${3:-}" != '{{.State.StartedAt}}' ] || return 1
+  # Told to stop and still up for that many more looks at it.
+  if [ "$1" = inspect ] && [ -f "$INSTALL_DIR/exiting" ]; then
+    left=$(cat "$INSTALL_DIR/exiting")
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) > "$INSTALL_DIR/exiting"
+    else
+      rm "$INSTALL_DIR/exiting"
+      echo "false first" > "$INSTALL_DIR/state"
+    fi
+  fi
+  read -r running started < "$INSTALL_DIR/state"
+  case "$1" in
+    inspect)
+      started="${3//'{{.State.StartedAt}}'/$started}"
+      echo "${started//'{{.State.Running}}'/$running}"
+      ;;
+    update) echo "$2" > "$INSTALL_DIR/policy" ;;
+    kill) [ "${TERM_ENDS_IT:-0}" = 0 ] || echo "false $started" > "$INSTALL_DIR/state" ;;
+    stop|restart)
+      if [ "$running" = true ] && [ "${END_FAILS:-0}" = 1 ]; then
+        echo 3 > "$INSTALL_DIR/exiting"
+        [ "${DAEMON_AWAY:-0}" = 0 ] || printf '%s\n' 1 2 3 4 > "$INSTALL_DIR/away"
+        return 1
+      fi
+      [ "$1" = restart ] || [ "${CTRL_C_AT_STOP:-0}" = 0 ] || kill -INT $$
+      echo "false $started" > "$INSTALL_DIR/state"
+      [ "$1" = stop ] || docker start "$4"
+      ;;
+    start)
+      # Nothing to do, and no error, while the container still runs.
+      [ "$running" = false ] || return 0
+      [ "${START_FAILS:-0}" = 0 ] || return 1
+      echo "true again" > "$INSTALL_DIR/state"
+      ;;
+  esac
+}
+sleep() {
+  echo "sleep $*" >> "$INSTALL_DIR/events"
+  [ "$(grep -c '^sleep' "$INSTALL_DIR/events")" != "${CTRL_C_AT_SLEEP:-0}" ] || kill -INT $$
+}
+do_rollback
+''')
+        # What becomes of a container which was still exiting when the script ended.
+        exiting = (self.root / "exiting").exists()
+        state = "false first" if exiting else (self.root / "state").read_text().strip()
+        return result, (self.root / "events").read_text().splitlines(), state
+
+    def test_bluegreen_stop_signals_twice_before_the_container_is_killed(self):
+        self.backup(identity=True)
+        for ends, waits in ((0, 40), (1, 0)):  # 60s in all, as before
+            with self.subTest(ends=ends):
+                result, events, state = self.run_bluegreen_rollback(TERM_ENDS_IT=ends)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(events.count("sleep 1"), waits)
+                self.assertEqual([e for e in events if not e.startswith(("sleep", "docker inspect"))], [
+                    "docker update --restart=no vm2api-blue",
+                    "docker kill --signal=TERM vm2api-blue",
+                    "docker stop -t 20 vm2api-blue",
+                    # Leaves the policy as it was: whatever starts the container again may not set it.
+                    "docker update --restart=unless-stopped vm2api-blue",
+                    "start",
+                ])
+                self.assertEqual(state, "false first")
+                self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
+
+    def test_bluegreen_rollback_that_cannot_stop_leaves_the_service_running(self):
+        self.backup(identity=True)
+        for label, case in (
+            ("the stop fails while the container still exits", {"END_FAILS": 1}),
+            ("Ctrl-C during the wait", {"CTRL_C_AT_SLEEP": 5}),
+            ("Ctrl-C during the wait, then the stop fails", {"CTRL_C_AT_SLEEP": 5, "END_FAILS": 1}),
+            ("Ctrl-C during the last stop", {"CTRL_C_AT_STOP": 1}),
+            ("the daemon itself restarts", {"END_FAILS": 1, "DAEMON_AWAY": 1}),
+            ("Ctrl-C, and its first run is unknown", {"CTRL_C_AT_STOP": 1, "STARTED_AT_FAILS": 1}),
+            ("it does not start again", {"END_FAILS": 1, "START_FAILS": 1}),
+        ):
+            with self.subTest(label):
+                result, events, state = self.run_bluegreen_rollback(**case)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("start", events)
+                self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+                self.assertEqual((self.root / "policy").read_text(), "--restart=unless-stopped\n")
+                if "START_FAILS" in case:
+                    self.assertEqual(state, "false first")
+                    self.assertIn("服务现在不可用", result.stderr)
+                    self.assertNotIn("已重新启动", result.stderr)
+                else:
+                    self.assertEqual(state, "true again")
+                    self.assertEqual(events.count("docker start vm2api-blue"), 1)
+                    self.assertIn("已重新启动", result.stderr)
+                    self.assertEqual("已取消回滚" in result.stderr, any("CTRL_C" in key for key in case))
+
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",
                                         "-c", "user.email=fixture@invalid", *args], text=True).strip()

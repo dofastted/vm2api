@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  SERIES_PALETTE,
   formatBucketTick,
   formatBucketTitle,
   percentChange,
@@ -10,14 +9,13 @@ import {
 
 describe('seriesColor', () => {
   it('wraps around the 10-colour palette', () => {
-    expect(SERIES_PALETTE).toHaveLength(10)
     expect(seriesColor(0)).toBe('var(--chart-1)')
     expect(seriesColor(10)).toBe(seriesColor(0))
-    expect(seriesColor(13)).toBe(SERIES_PALETTE[3])
+    expect(seriesColor(13)).toBe('var(--chart-4)')
   })
 
   it('never yields undefined for a missing (-1) index', () => {
-    expect(seriesColor(-1)).toBe(SERIES_PALETTE[9])
+    expect(seriesColor(-1)).toBe(seriesColor(9))
   })
 })
 

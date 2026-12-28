@@ -239,6 +239,9 @@ pub type AfterCredentials = Arc<dyn Fn(&Value, bool) + Send + Sync>;
 /// Remote-grant projection of a cluster slot (S6c `ClusterRemoteGrant`).
 pub type RemoteGrantFn = Arc<dyn vm2_panel::p8::wiring::RemoteGrant>;
 
+/// `proxy_pool_config.ipv6_enabled` as the pool holds it now.
+pub type Ipv6EnabledFn = Arc<dyn Fn() -> BoxFut<'static, bool> + Send + Sync>;
+
 /// The production [`NodeBootEnv`].
 pub struct HostNodeBootEnv {
     pub env: SlotEnv,
@@ -255,7 +258,7 @@ pub struct HostNodeBootEnv {
     /// `resolveEgressBin({ cluster: true })` (`kin-proxy` or a custom program).
     pub egress_bin: PathBuf,
     pub pool_config: Option<vm2_slot::jscompat_local::json::JsObject>,
-    pub ipv6: bool,
+    pub ipv6: Ipv6EnabledFn,
     pub allow_tcg: bool,
     /// Persist `vm.machine` backfilled from a running KVM container.
     pub persist_machine: PersistMachine,
@@ -310,7 +313,7 @@ impl NodeBootEnv for HostNodeBootEnv {
     fn routing(&self) -> JsValue {
         self.ctx_routing()
     }
-    fn write_worker_files(&self, vm: &JsValue) -> Result<(), String> {
+    fn write_worker_files(&self, vm: &JsValue, ipv6: bool) -> Result<(), String> {
         let root = self.project_root.to_string_lossy().to_string();
         let routing = self.ctx_routing();
         let ctx = vm2_slot::kernel_config::KernelCtx {
@@ -337,7 +340,7 @@ impl NodeBootEnv for HostNodeBootEnv {
             &vm2_slot::kernel_config::WorkerOpts {
                 transparent: Some(true),
                 routing: Some(routing),
-                ipv6_enabled: self.ipv6,
+                ipv6_enabled: ipv6,
                 ..Default::default()
             },
             owner,
@@ -385,8 +388,8 @@ impl NodeBootEnv for HostNodeBootEnv {
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         self.pool_config.clone()
     }
-    fn ipv6_enabled(&self) -> bool {
-        self.ipv6
+    fn ipv6_enabled(&self) -> vm2_cluster::ssh::session::BoxFut<'_, bool> {
+        (self.ipv6)()
     }
     fn subscription_files(&self, vm: &JsValue) -> Option<SubscriptionFiles> {
         // `readCragClusterSubscription`: node Docker slots only.
@@ -707,7 +710,7 @@ mod tests {
             node_kvm,
             egress_bin: root.join("bin/kin-egress"),
             pool_config: None,
-            ipv6: false,
+            ipv6: Arc::new(|| Box::pin(async { false })),
             allow_tcg: false,
             persist_machine: Arc::new(|_, _| {}),
             after_credentials: Arc::new(|_, _| {}),

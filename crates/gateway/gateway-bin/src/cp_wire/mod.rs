@@ -40,7 +40,7 @@
 //!   feed, and the restart scheduler seed.
 //! - [`probe`]: real `ProbeLoop` (`HelperCheck`, `ClusterProbeNodes`, `on_cascade`) over `SlotPlane`.
 //! - [`refresh_record`]: whole-record OAuth refresh patching, pool IPv6 flag, dead-slot reap
-//!   config, and `oauth_slot_ref` / `refresh_slot_ref_with`.
+//!   config, and `oauth_slot_ref` / `refresh_slot_ref`.
 //! - [`release`]: `GitHubReleaseSource` (5-min TTL cache + deferred host upgrade) and
 //!   `GatewayCacheMetricsProvider` (dual-Redis L2 metrics for `dbmetrics`).
 //! - [`retention`]: `usage_logs` retention cleanup, `account_lifetime_usage_archive` archiving,

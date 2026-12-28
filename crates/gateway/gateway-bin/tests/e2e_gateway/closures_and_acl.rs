@@ -595,6 +595,124 @@ pub(crate) async fn migrated_cluster_node_without_a_live_link_is_offline() {
     pg.cleanup().await;
 }
 
+/// A node slot behind an IPv6 proxy starts exactly when the pool's IPv6 switch is on, without a
+/// restart of the control plane in between; the running slot then reloads.
+#[cfg(unix)]
+pub(crate) async fn node_slot_start_follows_the_ipv6_switch() {
+    use super::fixtures::node::NodeRig;
+    use vm2_cluster::node_boot::StartArgs;
+
+    let codex = json!({ "platform": "openai", "runtime": { "type": "docker" } });
+    let Some(rig) = NodeRig::open("node_ipv6_start", "vm-1", codex).await else {
+        return;
+    };
+    let node = rig.plane.runtime.node.get().unwrap().clone();
+    for (on, code) in [(false, Some("ipv6_disabled")), (true, None)] {
+        rig.set_ipv6(on).await;
+        let boot = node.start(&rig.record("vm-1"), &StartArgs::default()).await;
+        assert_eq!(boot.code.as_deref(), code, "ipv6 {on}: {boot:?}");
+        assert_eq!(boot.ok, on, "ipv6 {on}: {boot:?}");
+    }
+    let reload = node.reload_node(&rig.record("vm-1")).await;
+    assert!(reload.ok, "{reload:?}");
+    assert_eq!(reload.action, "reloaded", "{reload:?}");
+    rig.close().await;
+}
+
+/// A start that finds the pool busy waits for it instead of taking the switch for off, which
+/// would leave the account marked as failed to start.
+#[cfg(unix)]
+pub(crate) async fn node_slot_start_waits_for_a_busy_proxy_pool() {
+    use super::fixtures::node::NodeRig;
+    use vm2_slot::json_bridge::obj_to_serde;
+    use vm2_slot::lifecycle::power::RecoverOpts;
+
+    let codex = json!({ "platform": "openai", "runtime": { "type": "docker" } });
+    let Some(rig) = NodeRig::open("node_ipv6_busy", "vm-1", codex).await else {
+        return;
+    };
+    rig.set_ipv6(true).await;
+    *rig.node_a.during_prepare.lock() = Some(rig.hold_pool(Duration::from_secs(6)));
+    let opts = RecoverOpts {
+        internal: true,
+        ..Default::default()
+    };
+    let recovered = rig
+        .plane
+        .lifecycle
+        .recover_with("vm-1", opts)
+        .await
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    let report = Value::Object(obj_to_serde(&recovered.report));
+    let record = Value::Object(obj_to_serde(&rig.record("vm-1")));
+    let steps = &report["steps"];
+    let start = steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "start")
+        .unwrap_or_else(|| panic!("no start step: {steps}"));
+    assert_eq!(
+        start["ok"], true,
+        "{steps}, unschedulable: {}",
+        record["unschedulable"]
+    );
+    assert!(start["ms"].as_f64().unwrap() > 5_000.0, "{steps}");
+    assert_ne!(record["unschedulable"]["reason"], "runtime_start_failed");
+    assert_eq!(record["status"], "running");
+    rig.close().await;
+}
+
+/// The migration check reads the same switch; a pool that stays busy counts as off, in bounded
+/// time.
+#[cfg(unix)]
+pub(crate) async fn node_slot_migration_follows_the_ipv6_switch() {
+    use super::fixtures::node::NodeRig;
+
+    let kvm = json!({
+        "platform": "anthropic", "dataplane": "wrap", "runtime": { "type": "kvm" },
+    });
+    let Some(rig) = NodeRig::open("node_ipv6_move", "vm-2", kvm).await else {
+        return;
+    };
+    let registry = vm2_cluster::migration::Migrations::new();
+    let migrations = gateway_bin::cp_wire::p6::migrations(
+        &rig.plane,
+        rig.engine.clone(),
+        rig.routing.clone(),
+        vm2_slot::env::SlotEnv::empty(),
+        registry.clone(),
+    );
+    let refused = "请先绑定跨节点可用的 SOCKS 出口";
+    // The check after the exit: the fake node has no container to move.
+    let accepted = "原节点槽容器不存在";
+    for (on, busy, error) in [
+        (false, false, refused),
+        (true, true, refused),
+        (true, false, accepted),
+    ] {
+        rig.set_ipv6(on).await;
+        if busy {
+            rig.hold_pool(Duration::from_secs(12)).await;
+        }
+        migrations
+            .start("vm-2", &json!({ "target_node_id": "node-b" }), false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(9), async {
+            while registry.busy(&rig.plane.vm_store, "vm-2") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ipv6 {on}, busy {busy}: the check did not end"));
+        let job = migrations.job("vm-2").await.unwrap().unwrap();
+        assert_eq!(job["status"], "failed", "ipv6 {on}, busy {busy}: {job}");
+        assert_eq!(job["error"], error, "ipv6 {on}, busy {busy}: {job}");
+    }
+    rig.close().await;
+}
+
 /// Closure 1.2 E2E: `cluster_node_direct_links` DB load + hot cache-invalidation refresh into
 /// the shared `ClusterDirectDialer` wired across `CragUdsClient`, `CodexUdsClient`,
 /// `CragGeminiClient`, and `AgentSessionClient`.

@@ -531,7 +531,10 @@ pub(super) async fn stream_fixed(
 ) -> Result<Response, Response> {
     let mut eof = false;
     while !eof && reader.events.output.is_empty() {
-        eof = reader.advance(&mut bill).await?;
+        bill.outcome = "cancelled";
+        let read = reader.advance(&mut bill).await;
+        bill.outcome = "failed";
+        eof = read?;
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
     tokio::spawn(async move {

@@ -88,7 +88,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（默认近 1h SLA/TTFT）、`billing` |
+| GET | `/dashboard` | 总览：健康、KPI、`proxy_pool`、`ops`（近 1h SLA/TTFT）、`billing`。`summary` 的请求数、Token、缓存与费用都是 `usage_logs` 累计；用量查询失败时这些字段、`billing` 为 `null`，近 1h 查询失败时 `ops` 为 `null` |
 | GET | `/vms` | 列表（`has_token`、`cred_status`、`proxy_configured`、`can_import_credential`、`account_tier`、`schedule_level`、`schedule_level_mode`、`worker_credential`、Fable 轨；Codex 槽另带脱敏 `computer_profile` 与 `codex_kernel` 状态，用 ChatGPT 登录（SIWC）上号的槽另带 `siwc`，见「[SIWC 上号](#siwc-上号)」；Claude 行 `seats_used` / `seats_max` / `seat_sessions` / `queue_depth` / `inflight`）。`seats_used` 只数正在执行的主会话（含有子代理在执行的），排队的请求不计入；请求结束即释放，粘性 TTL 不占槽，重启后空闲会话也不占位；`seat_sessions` 是 `{ index, session_id, state, inflight, held_until }[]`，`state` 为 `active`（正在执行）或 `occupied`（只有排队的请求，不占位）。`held` 和非空的 `held_until` 只出现在 OpenAI 行的 `sessions.items` 里，表示空闲会话还在活跃对话窗口内；Claude 行不会出现。`queue_depth` 只数必须等这台 VM 的请求：同一会话里排在后面的请求，以及账号池里没有别的 VM 能接的请求。响应另带 `pool_queue: { global_queue_depth, queue_max }`：前者是各账号池排队请求数之和，后者是各池排队上限里最大的一个。`availability.key` 取值 `ok` / `drain` / `quota` / `cool` / `rest` / `off` / `bad` / `none`，`drain` = 临近闸线（仍接单），`rest` = 工作时段外休息中 |
 | GET | `/vms/create-options` | 创建默认规格、本机 KVM 探测和 `crag_supported`（本机 Linux amd64 能力，不表示可信包已下载）。 |
 | POST | `/vms/create` | `runtime_type` 支持 `"docker"` / `"kvm"` / `"host"`。OpenAI/Codex 槽默认 `runtime_type: "host"`（宿主机 Rust 内核，不创建容器、跳过 `kernel`/`machine`/节点放置校验，经 `kin-computer` 生成 Linux `x86_64` 物理档案 `data/computers/<id>/computer-profile.json` 并在响应返回脱敏 `computer_profile`），不接受 `dataplane`。Anthropic/Claude 槽仍限 `"docker"` / `"kvm"`，`kernel` 为客体系统，可选 `dataplane: "wrap"`（默认）或 `"crag"`（v2）；受支持的目标预装两套内核，包括 `start: false`，缺包返回 `409` 而不创建记录，选 CRAG 但无有效授权时仅创建停机槽并返回 `start_error` 提示先授权，不支持的目标显式选 CRAG 返回 `409 crag_v2_unsupported_placement`。 |
@@ -802,6 +802,8 @@ kin-egress 的 UDP DNS 与 TCP 一致：上游全部不可达或解析失败时�
 自定义 URL 必须以小写 `https://` 开头，百分号编码必须有效；域名大小写不受限制。设置会保留原 URL 字符串，不做隐式改写。
 
 `PUT /proxies/config` 的 `degraded_pool_ids`（字符串数组，默认空）：「OpenAI 降级检测」的专属代理池，每次整体替换。非空时，账号达到阈值自动换代理只在这些代理里选；都不可用时不换（`NO_ALT_PROXY`），不退回整个代理池。名单内的代理不参与新槽位和 Gemini 环境的自动分配，已有绑定和手动绑定不受影响。保存时去掉空项和重复项；`null` 或不传表示不修改，`[]` 表示清空。错误码：`invalid_degraded_pool_ids`（不是字符串数组）、`degraded_pool_proxy_not_found`（新编号不存在）、`degraded_pool_local_unsupported`（本地代理），后两个在 `details.proxy_id` 给出编号。删除代理不改名单，已在名单里的编号可以继续保存。
+
+只增减几个编号时用 `degraded_pool_add` 和 `degraded_pool_remove`（都是字符串数组，可以只传一个）：后端在代理池写锁内按当前名单先移除、再加入，多个管理员同时修改不会互相覆盖。`degraded_pool_add` 的校验和错误码与 `degraded_pool_ids` 相同；`degraded_pool_remove` 里不在名单中的编号忽略，不是字符串数组时返回 `invalid_degraded_pool_ids`。`null`、不传或 `[]` 表示没有增减。与 `degraded_pool_ids` 同时传时，先整体替换再套用增减。任何一项校验失败都不保存。响应里的 `degraded_pool_ids` 是保存后的名单。
 
 `POST /proxies/import` 的 `degraded_pool`（可选布尔，仅管理员会话有效，集成令牌传了不生效）：为 `true` 时，把新增的代理和重复行对应的已有代理都加入 `degraded_pool_ids`，与导入同一次保存；重复按地址加账密判断。响应的 `degraded_pool_added` 是这次新加入名单的数量；`matched_ids` 是重复行对应的代理编号（可能有重复，也可能是本次刚新增的代理），只在 `degraded_pool` 生效时返回。`skip_details` 里 `parse_failed` 的条目不含原始行。
 

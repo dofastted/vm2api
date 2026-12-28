@@ -1,16 +1,6 @@
 //! The older offset-paginated log surface: `GET /api/panel/request-logs`, `/request-logs/:id`,
 //! `/request-logs/:id/attempts`, `/request-logs/export` (CSV / NDJSON) and `/request-logs/stats`.
 //!
-//! Ports panel-routes.mjs:4497-4657, :4744-4779; request-log.mjs `snapshot` / `_mutedExclude` /
-//! `_dropMuted` / `queryNormal` / `exportRows` / `listDebug` / `getDebug` / `totalsAsync` /
-//! `aggregateAsync` / `_windowStatsPgAsync` / `EXPORT_COLUMNS` / `logsToCsv` / `logsToJsonl`
-//! (:982-1050, :1701-1760, :1905-1962, :2009-2286, :2334-2372, :2492-2552); usage-logs-repo.mjs
-//! `fromRow` / `vmIdMatchCond` / `belongsToOwner` / `getByRequestId` / `getDebug` / `listDebug` /
-//! `query` / `_aggregateQueryParts` (:324-362, :449-461, :606-624, :714-899); usage-logs-view.mjs
-//! `exportRow` / `exportRows` / `enrichExportRows` (:339-360, :955-966, :2052-2077);
-//! request-attempts-repo.mjs `rowToAttempt` (:16-109); refusal-evidence-logs-repo.mjs
-//! `getRefusalEvidence*` / `evidenceSummaryBelongsToOwner` (:464-525).
-//!
 //! The export is streamed: rows are fetched in pages of 500 and each page is encoded and sent
 //! before the next is read, so memory stays bounded by one page whatever the limit.
 
@@ -1726,8 +1716,15 @@ pub async fn window_stats(
     let counts = counts?.into_iter().next().unwrap_or(Value::Null);
     let minutes = minutes?;
     let by_model = by_model?;
-    let sticky = sticky.unwrap_or_default();
-    let errors = errors.unwrap_or_default();
+    // A failed side query is reported as null: an empty list would read as "no errors".
+    let optional = |name: &str, r: Result<Vec<Value>, String>| {
+        r.inspect_err(
+            |e| tracing::warn!(error = %e, query = name, "window stats side query failed"),
+        )
+        .ok()
+    };
+    let sticky = optional("sticky", sticky);
+    let errors = optional("errors", errors);
     let ingress_rows = ingress_rows.unwrap_or_default();
     let g = |k: &str| num(counts.get(k));
     let requests = g("requests");
@@ -1797,7 +1794,7 @@ pub async fn window_stats(
         })
     };
     let (mut selections, mut hits) = (0f64, 0f64);
-    for r in &sticky {
+    for r in sticky.iter().flatten() {
         let n = num(r.get("n"));
         selections += n;
         if r.get("selection_reason")
@@ -1820,26 +1817,35 @@ pub async fn window_stats(
             })
         })
         .collect();
-    let mut slot_map = std::collections::HashMap::new();
-    if !errors.is_empty() {
-        let vm_ids = logview::uniq_ids(
-            errors
-                .iter()
-                .map(|r| r.get("vm_id"))
-                .filter(|v| v.is_some_and(truthy)),
-        );
-        if !vm_ids.is_empty() {
-            if let Ok(m) = d.store.slot_identities().list_by_ids(&vm_ids).await {
+    let collection = match errors {
+        None => Value::Null,
+        Some(errors) => {
+            let mut slot_map = std::collections::HashMap::new();
+            let vm_ids = logview::uniq_ids(
+                errors
+                    .iter()
+                    .map(|r| r.get("vm_id"))
+                    .filter(|v| v.is_some_and(truthy)),
+            );
+            if !vm_ids.is_empty()
+                && let Ok(m) = d.store.slot_identities().list_by_ids(&vm_ids).await
+            {
                 for (k, v) in m {
                     slot_map.insert(k, v.slot_code);
                 }
             }
+            let mut c = ec::collect_errors(&errors, &slot_map);
+            if let Some(o) = c.as_object_mut() {
+                o.insert("ingress_hits".into(), Value::Array(ingress_hits));
+            }
+            c
         }
-    }
-    let mut collection = ec::collect_errors(&errors, &slot_map);
-    if let Some(o) = collection.as_object_mut() {
-        o.insert("ingress_hits".into(), Value::Array(ingress_hits));
-    }
+    };
+    let sticky_view = if sticky.is_some() {
+        json!({ "selections": number_value(selections), "hits": number_value(hits), "rate": if selections > 0.0 { number_value(hits / selections) } else { Value::Null } })
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "since": since_iso,
         "until": until_iso.clone().unwrap_or_else(|| iso_from_ms(now)),
@@ -1859,7 +1865,7 @@ pub async fn window_stats(
         "cache_creation_tokens": number_value(write),
         "prompt_tokens": cache.get("prompt_tokens").cloned().unwrap_or(Value::Null),
         "cache_hit_rate": cache.get("cache_hit_rate").cloned().unwrap_or(Value::Null),
-        "sticky": { "selections": number_value(selections), "hits": number_value(hits), "rate": if selections > 0.0 { number_value(hits / selections) } else { Value::Null } },
+        "sticky": sticky_view,
         "total_cost": number_value(g("total_cost")),
         "qps": {
             "current": number_value(last.map(|l| num(l.get("requests")) / 60.0).unwrap_or(0.0)),

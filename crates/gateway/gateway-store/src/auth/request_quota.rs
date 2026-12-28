@@ -9,10 +9,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 // A negative hint only. Lost invalidation can delay a retry by at most this TTL.
 // Never grant a unit from Redis, including during failover or a circuit break.
 const FULL_HINT_MS: u64 = 250;
+/// No further charge starts after it, so that a round normally ends within the
+/// lease of its rows. If one does not, a repeat still charges only once.
+const RECOVERY_BUDGET: Duration = Duration::from_secs(5);
 
 mod batch;
 mod intent;
@@ -75,6 +79,7 @@ pub(super) struct RequestHold {
     key_id: String,
     pool: PgPool,
     cache: Arc<GatewayCache>,
+    settlements: Arc<super::billing::Settlements>,
     claimed: AtomicBool,
     pub(super) outcome: tokio::sync::watch::Sender<SettlementOutcome>,
 }
@@ -99,14 +104,54 @@ pub(super) async fn release(
     op: &str,
     owner: &str,
 ) -> Result<(), StoreError> {
-    let db = pool.get().await.map_err(db_error)?;
-    db.execute(
-        "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
-        &[&key, &op, &owner],
-    )
-    .await
-    .map_err(db_error)?;
-    Ok(())
+    release_before(None, pool, key, op, owner).await
+}
+
+/// PG ends the refund this much earlier than its caller stops waiting for it.
+const REFUND_REPLY_MARGIN: Duration = Duration::from_millis(500);
+
+/// `exit` can only shorten the usual limits.
+async fn release_before(
+    exit: Option<Instant>,
+    pool: &PgPool,
+    key: &str,
+    op: &str,
+    owner: &str,
+) -> Result<(), StoreError> {
+    let limit = || {
+        let usual = Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        exit.map_or(usual, |exit| usual.min(exit))
+    };
+    let mut db = timeout_at(limit(), pool.get())
+        .await
+        .map_err(db_error)?
+        .map_err(db_error)?;
+    let end = limit();
+    let in_pg = end
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(REFUND_REPLY_MARGIN)
+        .as_millis();
+    // Zero would switch the limit off.
+    if in_pg == 0 {
+        return Err(db_error("no time left for the refund"));
+    }
+    let in_pg = format!("SET LOCAL statement_timeout={in_pg}");
+    let refund = async {
+        let tx = db.transaction().await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&key, &op, &owner];
+        let delete = tx.execute(
+            "DELETE FROM request_quota_holds WHERE api_key_id=$1 AND op_id=$2 AND owner_id=$3 AND terminal_delta IS NULL",
+            params,
+        );
+        tokio::try_join!(biased; tx.batch_execute(&in_pg), delete)?;
+        tx.commit().await
+    };
+    let refunded = timeout_at(end, refund).await;
+    let Ok(refunded) = refunded else {
+        drop(deadpool_postgres::Object::take(db));
+        return Err(db_error("refund timed out"));
+    };
+    refunded.map_err(db_error)
 }
 
 impl Drop for RequestHold {
@@ -119,9 +164,10 @@ impl Drop for RequestHold {
             tracing::error!("request hold retained at runtime shutdown");
             return;
         };
-        let (pool, cache, key, op, owner) = (
+        let (pool, cache, settlements, key, op, owner) = (
             self.pool.clone(),
             self.cache.clone(),
+            self.settlements.clone(),
             self.key_id.clone(),
             self.op_id.clone(),
             self.owner.clone(),
@@ -131,11 +177,7 @@ impl Drop for RequestHold {
                 if backoff > 0 {
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
-                if matches!(
-                    tokio::time::timeout(Duration::from_secs(3), release(&pool, &key, &op, &owner))
-                        .await,
-                    Ok(Ok(()))
-                ) {
+                if release(&pool, &key, &op, &owner).await.is_ok() {
                     if let Some(mut conn) = cache.state_redis_connection() {
                         let _: Option<i64> = cache
                             .state_redis_op(async {
@@ -149,7 +191,8 @@ impl Drop for RequestHold {
                     return;
                 }
             }
-            tracing::error!(op_id = %op, "request hold release needs reconciliation");
+            tracing::error!(op_id = %op, "request hold release failed, the recovery repeats it");
+            settlements.refunds.lock().push_back((key, op));
         });
     }
 }
@@ -170,27 +213,33 @@ impl GatewayAuthStore {
             .request_hold
             .as_ref()
             .ok_or_else(|| db_error("missing operation"))?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let db = self.db.pool().get().await.map_err(db_error)?;
-            let confirmed = db
-                .query_opt(
-                    "SELECT 1 FROM request_quota_holds
+        let timed_out = || db_error("request commit confirmation timed out");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let db = timeout_at(deadline, self.db.pool().get())
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(db_error)?;
+        let confirmed = timeout_at(
+            deadline,
+            db.query_opt(
+                "SELECT 1 FROM request_quota_holds
                  WHERE op_id=$1 AND api_key_id=$2 AND owner_id=$3 AND terminal_delta IS NULL
                    AND (($4::text IS NULL AND prepare_until > clock_timestamp()
                          AND dispatch_intent_at IS NULL AND scheduler_request_id IS NULL)
                      OR ($4 IS NOT NULL AND scheduler_request_id=$4
                          AND dispatch_intent_at IS NOT NULL AND prepare_until IS NULL))",
-                    &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
-                )
-                .await
-                .map_err(db_error)?;
-            if confirmed.is_none() {
-                return Err(db_error("request commit could not be confirmed"));
-            }
-            Ok(db)
-        })
-        .await
-        .map_err(|_| db_error("request commit confirmation timed out"))?
+                &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
+            ),
+        )
+        .await;
+        let Ok(confirmed) = confirmed else {
+            crate::db::abandon(db);
+            return Err(timed_out());
+        };
+        if confirmed.map_err(db_error)?.is_none() {
+            return Err(db_error("request commit could not be confirmed"));
+        }
+        Ok(db)
     }
 
     #[cfg(test)]
@@ -587,6 +636,7 @@ impl GatewayAuthStore {
                 key_id: key.clone(),
                 pool: self.db.pool().clone(),
                 cache: self.cache.clone(),
+                settlements: self.settlements.clone(),
                 claimed: AtomicBool::new(false),
                 outcome: tokio::sync::watch::channel(SettlementOutcome::Pending).0,
             })
@@ -615,9 +665,12 @@ impl GatewayAuthStore {
                         &[&siblings, &key, &self.instance_id],
                     ),
                 )
-                .await
-                .map_err(|_| db_error("batch confirmation timed out"))?
-                .map_err(db_error)?;
+                .await;
+                let Ok(check) = check else {
+                    crate::db::abandon(db);
+                    return Err(db_error("batch confirmation timed out"));
+                };
+                let check = check.map_err(db_error)?;
                 if check.get::<_, i64>(0) != siblings.len() as i64 {
                     return Err(db_error("batch commit could not be confirmed"));
                 }
@@ -804,28 +857,21 @@ impl GatewayAuthStore {
     // A second process can finish accounting, never resend the upstream request.
     // retry_at is a scheduling lease only. A late worker still has to consume
     // the exact same (key, op) in the idempotent billing transaction.
+    //
+    // Every step has its own limit and closes a connection which exceeds it.
+    // Never cancel this from outside: that returns a busy one to the pool.
     pub(super) async fn recover_requests(&self) -> Result<usize, StoreError> {
-        let db = self.db.pool().get().await.map_err(db_error)?;
-        let rows = db
-            .query(
-                "WITH expired AS (
-            SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
-            ORDER BY prepare_until LIMIT 64 FOR UPDATE SKIP LOCKED
-        ), reclaimed AS (
-            DELETE FROM request_quota_holds USING expired e WHERE request_quota_holds.op_id=e.op_id
-        ), due AS (
-            SELECT op_id FROM request_quota_holds WHERE recover_after <= statement_timestamp()
-            ORDER BY recover_after LIMIT 32 FOR UPDATE SKIP LOCKED
-        ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
-          FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",
-                &[],
-            )
-            .await
-            .map_err(db_error)?;
-        drop(db);
+        let rows = self.claim_due_requests().await?;
+        let started = std::time::Instant::now();
         let mut applied = 0;
         let mut failed = false;
         for row in rows {
+            // The rest is due again once its lease has expired.
+            if started.elapsed() >= RECOVERY_BUDGET
+                || self.settlements.stopping.load(Ordering::Acquire)
+            {
+                break;
+            }
             let op: String = row.get(0);
             let key: String = row.get(1);
             let Ok(delta) = serde_json::from_str::<AccumulatedBillingDelta>(row.get(2)) else {
@@ -840,16 +886,19 @@ impl GatewayAuthStore {
             }
             let ops = [(op, delta)];
             let now = current_time_ms();
-            match self
-                .commit_billing_ops_to_db(&ops, &ms_to_iso(now), true)
-                .await
-            {
-                Ok(keys) => {
-                    applied += keys.len();
+            let mut checkout = None;
+            let result = self
+                .commit_part(&ops, &ms_to_iso(now), true, &mut checkout)
+                .await;
+            drop(checkout);
+            match result {
+                Ok(committed) => {
+                    applied += committed.keys.len();
                     self.apply_cache_and_retire_after_commit(&[key], &ops, now, true)
                         .await;
                 }
                 Err(err) => {
+                    let err = StoreError::from(err);
                     tracing::warn!(%err,"terminal settlement retained for retry");
                     failed = true;
                 }
@@ -859,5 +908,64 @@ impl GatewayAuthStore {
             return Err(db_error("incomplete request recovery"));
         }
         Ok(applied)
+    }
+
+    async fn claim_due_requests(&self) -> Result<Vec<tokio_postgres::Row>, StoreError> {
+        let mut db = self.db.pool().get().await.map_err(db_error)?;
+        let claim = async {
+            let tx = db.transaction().await?;
+            let limit = tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL);
+            let claim = tx.query(
+                "WITH expired AS (
+            SELECT op_id FROM request_quota_holds WHERE prepare_until <= statement_timestamp()
+            ORDER BY prepare_until LIMIT 64 FOR UPDATE SKIP LOCKED
+        ), reclaimed AS (
+            DELETE FROM request_quota_holds USING expired e WHERE request_quota_holds.op_id=e.op_id
+        ), due AS (
+            SELECT op_id FROM request_quota_holds WHERE recover_after <= statement_timestamp()
+            ORDER BY recover_after LIMIT 32 FOR UPDATE SKIP LOCKED
+        ) UPDATE request_quota_holds h SET recover_after=clock_timestamp()+interval '15 seconds'
+          FROM due WHERE h.op_id=due.op_id RETURNING h.op_id,h.api_key_id,h.terminal_delta",
+                &[],
+            );
+            let (_, rows) = tokio::try_join!(biased; limit, claim)?;
+            tx.commit().await?;
+            Ok::<_, tokio_postgres::Error>(rows)
+        };
+        let claimed = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, claim).await;
+        let Ok(claimed) = claimed else {
+            drop(deadpool_postgres::Object::take(db));
+            return Err(db_error("recovery claim timed out"));
+        };
+        claimed.map_err(db_error)
+    }
+
+    /// Repeat refunds which failed while PG was away. An entry leaves the list
+    /// only after its DELETE, which never touches a hold with a bill.
+    /// Before an exit, until `exit`, there is no next round: each entry then
+    /// gets one try, whatever happened to those before it.
+    pub(super) async fn retry_refunds(&self, exit: Option<Instant>) {
+        let end = exit.unwrap_or_else(|| Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT);
+        let mut tries = match exit {
+            Some(_) => self.settlements.refunds.lock().len(),
+            None => usize::MAX,
+        };
+        while tries > 0 && Instant::now() < end {
+            tries -= 1;
+            let next = self.settlements.refunds.lock().front().cloned();
+            let Some(next) = next else { return };
+            let (key, op) = &next;
+            let released = release_before(exit, self.db.pool(), key, op, &self.instance_id).await;
+            let mut refunds = self.settlements.refunds.lock();
+            refunds.retain(|refund| *refund != next);
+            if let Err(err) = released {
+                tracing::warn!(%err, "request hold release failed again");
+                // One blocked row must not stop the others in the next round.
+                refunds.push_back(next);
+                if exit.is_none() {
+                    return;
+                }
+            }
+        }
     }
 }

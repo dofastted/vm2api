@@ -18,6 +18,7 @@ use crate::refresh::{RefreshCoordinator, SlotRef};
 use crate::worker::{WorkerCall, WorkerOp};
 
 pub const CALL_TIMEOUT_MS: u64 = 25_000;
+const PROXY_UNAVAILABLE: &str = "CLAUDE_RESET_PROXY_UNAVAILABLE";
 const KNOWN_WINDOWS: [&str; 3] = ["five_hour", "seven_day", "seven_day_overage_included"];
 const CLAIM_WINDOWS: [&str; 8] = [
     "five_hour",
@@ -388,7 +389,7 @@ pub fn worker_problem(res: &Value) -> Option<(&'static str, &'static str, u16)> 
         ));
     }
     if code == "proxy_required" {
-        return Some(("CLAUDE_RESET_PROXY_UNAVAILABLE", "槽出口不可用", 503));
+        return Some((PROXY_UNAVAILABLE, "槽出口不可用", 503));
     }
     None
 }
@@ -405,6 +406,13 @@ pub fn canonical_uuid(v: Option<&Value>) -> String {
 /// The `reset-redeem` stdin body.
 pub fn redeem_body(org: &str, grant_id: &str, operation: &str) -> Value {
     json!({ "organization_uuid": org, "grant_id": grant_id, "request_id": operation })
+}
+
+/// A redeem that never left: the worker found no usable exit, which it only reports before it
+/// writes the request. An upstream body may name the same code, so the worker's own mark decides.
+pub fn claim_not_sent(res: &Value) -> Option<(&'static str, &'static str, u16)> {
+    worker_problem(res)
+        .filter(|p| p.0 == PROXY_UNAVAILABLE && res.get("transportError") == Some(&json!(true)))
 }
 
 /// `claim`'s mapping of the worker answer to an outcome.

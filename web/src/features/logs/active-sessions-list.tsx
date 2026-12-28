@@ -192,9 +192,9 @@ function SessionListItem({
                 一次性
               </span>
             ) : null}
-            {(session.totalCost ?? 0) > 0 ? (
+            {(session.totalActualCost ?? 0) > 0 ? (
               <span className='font-medium'>
-                {formatCurrency(session.totalCost)}
+                {formatCurrency(session.totalActualCost)}
               </span>
             ) : null}
           </div>

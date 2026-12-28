@@ -11,7 +11,8 @@ import {
   Server,
   ShieldCheck,
 } from 'lucide-react'
-import { fmtNum, pct } from '@/lib/format'
+import { fmtNum } from '@/lib/format'
+import { poolQuota } from '@/lib/pool-quota'
 import {
   MAIN_POOL_LABELS,
   MAIN_POOL_ORDER,
@@ -21,7 +22,6 @@ import {
   vmBuckets,
   vmRunning,
 } from '@/lib/vm-status'
-import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
@@ -73,7 +73,6 @@ export function OverviewPage() {
   const d = dash.data || {}
   const vms: Vm[] = d.vms ?? EMPTY_VMS
   const summary = (d.summary || {}) as Record<string, unknown>
-  const gstat = (d.gateway_stats || {}) as Record<string, unknown>
   const { running, withToken } = useMemo(() => {
     let running = 0
     let withToken = 0
@@ -84,11 +83,14 @@ export function OverviewPage() {
     return { running, withToken }
   }, [vms])
   const available = vms.filter((v) => v.has_token && accountUsable(v)).length
-  const tokensIn = Number(summary.tokens_in ?? 0)
-  const tokensOut = Number(summary.tokens_out ?? 0)
-  const reqs = Number(summary.requests ?? 0)
-  const peak5 = pct(summary.peak_5h)
-  const errs = Number(gstat.errors || 0)
+  // 后端查询失败时这些字段为 null，显示「—」，不当成 0。
+  const usageKnown = [
+    summary.requests,
+    summary.tokens_in,
+    summary.tokens_out,
+  ].every((v) => v != null)
+  const segs5 = poolQuota(vms).windows[0].segs
+  const peak5 = segs5.some((s) => s.probed) ? segs5[0].usedPct : null
   const buckets = vmBuckets(vms)
   const geminiSlots: Vm[] =
     isAdmin && gemini.data?.available
@@ -97,22 +99,23 @@ export function OverviewPage() {
         )
       : EMPTY_VMS
   const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
+  // Google 环境另查且仅管理员可查；没查到时不能显示成 0 个。
+  const googleUnknown = !isAdmin
+    ? '仅管理员可见'
+    : gemini.data?.available
+      ? null
+      : '暂无数据'
   const now = useNow()
   const score = healthScore(vms)
   const fableCool = vms.filter(
     (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > now
   ).length
   const cachePct =
-    summary.cache_hit_rate != null
-      ? Number(summary.cache_hit_rate) * 100
-      : cacheHitPct(
-          tokensIn,
-          summary.cache_read_tokens,
-          summary.cache_creation_tokens
-        )
+    summary.cache_hit_rate != null ? Number(summary.cache_hit_rate) * 100 : null
 
   // `/api/panel/dashboard` 已返回近 1 小时 `ops` 与 `muted_error_classes`，避免重复拉取 `/request-logs/stats`。
-  const ops: OpsWindow | undefined = d.ops
+  const ops: OpsWindow | null = d.ops ?? null
+  const opsSince = Date.parse(ops?.since ?? '') || undefined
   const serverMuted = d.muted_error_classes
 
   const alerts: {
@@ -130,7 +133,14 @@ export function OverviewPage() {
       to: '/vm',
       tone: 'caution',
     })
-  if (errs > 0) alerts.push({ t: `错误 ${errs}`, to: '/logs', tone: 'bad' })
+  if (ops?.errors == null)
+    alerts.push({ t: '近 1 小时错误数暂不可用', to: '/logs', tone: 'caution' })
+  else if (ops.errors > 0)
+    alerts.push({
+      t: `近 1 小时错误 ${fmtNum(ops.errors)}（不含限流与鉴权）`,
+      to: '/logs',
+      tone: 'bad',
+    })
 
   return (
     <PageHeader
@@ -165,18 +175,27 @@ export function OverviewPage() {
                         <span className='font-medium text-foreground'>
                           {MAIN_POOL_LABELS[pool]}
                         </span>
-                        <span className='text-[color:var(--status-ok)]'>
-                          可用 {pc.available}
-                          {pc.restricted > 0
-                            ? `（含受限 ${pc.restricted}）`
-                            : ''}
-                        </span>
-                        <span>·</span>
-                        <span>不可用 {pc.unavailable}</span>
+                        {pool === 'google' && googleUnknown ? (
+                          <span>{googleUnknown}</span>
+                        ) : (
+                          <>
+                            <span className='text-[color:var(--status-ok)]'>
+                              可用 {pc.available}
+                              {pc.restricted > 0
+                                ? `（含受限 ${pc.restricted}）`
+                                : ''}
+                            </span>
+                            <span>·</span>
+                            <span>不可用 {pc.unavailable}</span>
+                          </>
+                        )}
                       </span>
                     )
                   })}
                 </div>
+                <p className='text-[11px] text-muted-foreground'>
+                  健康分与可用 / 不可用合计只算虚拟机槽位，不含 Google 环境
+                </p>
                 <div className='flex flex-wrap items-center gap-2'>
                   <span className='inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1.5 text-[11.5px] text-muted-foreground'>
                     <span
@@ -196,7 +215,11 @@ export function OverviewPage() {
                     <Link
                       key={a.t}
                       to={a.to}
-                      search={a.to === '/logs' ? { kind: 'error' } : undefined}
+                      search={
+                        a.to === '/logs'
+                          ? { failedOnly: true, startTime: opsSince }
+                          : undefined
+                      }
                       className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80 max-md:min-h-11 max-md:px-4'
                       style={{
                         color: `var(--status-${a.tone})`,
@@ -228,7 +251,7 @@ export function OverviewPage() {
                   {kpiSub(`/ ${withToken}`)}
                 </>
               }
-              hint='分母：有凭证的账号'
+              hint='分母：有凭证的账号，不含 Google'
               ringPct={withToken ? (available / withToken) * 100 : 0}
               tone='good'
             />
@@ -248,20 +271,28 @@ export function OverviewPage() {
             <KpiCard
               icon={Gauge}
               label='5h 额度使用率'
-              hint='取账号最高值'
+              hint='取账号最高值，只算有效凭证'
               value={
-                <>
-                  {peak5.toFixed(0)}
-                  {kpiSub('%')}
-                </>
+                peak5 == null ? (
+                  '—'
+                ) : (
+                  <>
+                    {peak5.toFixed(0)}
+                    {kpiSub('%')}
+                  </>
+                )
               }
               ringPct={peak5}
             />
             <KpiCard
               icon={Activity}
-              label={`请求 · 缓存命中率 ${cachePct == null ? '—' : `${cachePct.toFixed(0)}%`}`}
-              value={fmtNum(reqs)}
-              hint={`输入 ${fmtNum(tokensIn)} / 输出 ${fmtNum(tokensOut)} Token`}
+              label={`累计请求 · 缓存命中率 ${cachePct == null ? '—' : `${cachePct.toFixed(0)}%`}`}
+              value={usageKnown ? fmtNum(summary.requests) : '—'}
+              hint={
+                usageKnown
+                  ? `累计输入 ${fmtNum(summary.tokens_in)} / 输出 ${fmtNum(summary.tokens_out)} Token，不含缓存读写`
+                  : '累计用量暂不可用'
+              }
               ringPct={cachePct}
               tone='good'
             />
@@ -275,6 +306,7 @@ export function OverviewPage() {
             <ErrorCollectionSummary
               collection={ops?.error_collection}
               serverMuted={serverMuted}
+              since={opsSince}
             />
           </div>
         </div>

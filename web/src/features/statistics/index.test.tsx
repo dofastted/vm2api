@@ -38,7 +38,6 @@ const EMPTY_STATISTICS = {
   totals: {
     requests: 0,
     errors: 0,
-    cost: 0,
     actualCost: 0,
     tokens: 0,
     inputTokens: 0,
@@ -51,8 +50,8 @@ const EMPTY_STATISTICS = {
     avgDurationMs: null,
     avgTtftMs: null,
   },
-  deltas: { requests: null, cost: null, tokens: null },
-  metrics: { cost: [], requests: [], tokens: [] },
+  detailSince: null,
+  metrics: { actualCost: [], requests: [], tokens: [] },
 }
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
@@ -79,7 +78,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
           data: {
             todayRequests: 0,
             todayErrors: 0,
-            todayCost: 0,
+            todayActualCost: 0,
             todayTokens: 0,
             todayInputTokens: 0,
             todayOutputTokens: 0,
@@ -181,7 +180,7 @@ describe('statistics query polling and cache unification', () => {
     expect(statsOverview.queryKey).not.toEqual(logsOverview.queryKey)
     expect(statsOverview.refetchIntervalInBackground).toBe(false)
 
-    const statsSessions = activeSessionsQueryOptions(5, 12)
+    const statsSessions = activeSessionsQueryOptions()
     const logsSessions = logsActiveSessionsQueryOptions(true, 5000)
     expect(statsSessions.queryKey).not.toEqual(logsSessions.queryKey)
     expect(statsSessions.refetchIntervalInBackground).toBe(false)

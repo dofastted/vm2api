@@ -883,7 +883,14 @@ unixTest('load-hw-plan strips retired Apple CPU brand from QEMU model-id on x86 
   )
   const out = execFileSync(
     '/bin/bash',
-    ['-eu', '-c', `source "$1"; CPU_MODEL=host; load_hw_plan "$2"; printf '%s' "$CPU_MODEL"`, '_', LOAD_HW_PLAN, hwFile],
+    [
+      '-eu',
+      '-c',
+      `source "$1"; CPU_MODEL=host; load_hw_plan "$2"; printf '%s' "$CPU_MODEL"`,
+      '_',
+      LOAD_HW_PLAN,
+      hwFile,
+    ],
     {
       encoding: 'utf8',
       env: { ...process.env, KIN_KVM_ACCEL: 'kvm', KIN_KVM_HOST_CPU_VENDOR: 'amd' },

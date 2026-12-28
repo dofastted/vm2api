@@ -799,10 +799,9 @@ pub struct NodeSlots {
     pub local_egress: std::sync::OnceLock<Arc<LocalEgressSync>>,
 }
 
-/// `syncNodeLocalEgress()` (server.mjs:1870) at activation and on every cluster change
-/// (`onNodesChanged`, :1913): the node list is read again from PG and the proxy pool gets one
-/// local row per node (`ProxyService::bootstrap`, which also seeds `px-local` on an empty pool and
-/// never moves a slot's binding, vm2-panel P7-4).
+/// Runs at activation and on every cluster change: the node list is read again from PG and the
+/// proxy pool gets one local row per node (`ProxyService::bootstrap`, which also seeds `px-local`
+/// on an empty pool and never moves a slot's binding, vm2-panel P7-4).
 pub struct LocalEgressSync {
     pub store: vm2_store::Store,
     pub nodes: Arc<ClusterNodes>,
@@ -855,7 +854,7 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
             .collect()
     }
 
-    /// `onNodesChanged: () => syncNodeLocalEgress()` (server.mjs:1913), in the background.
+    /// Resyncs the scheduler, then the per-node local exits in the background.
     fn nodes_changed(&self) {
         (self.on_resync)("cluster_nodes_changed");
         let Some(sync) = self.local_egress.get().cloned() else {
@@ -884,8 +883,7 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
     }
 }
 
-/// The slot payload a node image is built from (`slotPayload(projectRoot, …)`,
-/// cluster/slot-image.mjs:115): vm2-hostports `slot_payload`.
+/// The slot payload a node image is built from: vm2-hostports `slot_payload`.
 pub fn slot_payload_source(
     env: &EnvMap,
     project_root: &std::path::Path,
@@ -942,8 +940,8 @@ impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
     }
 }
 
-/// `hostMemoryPressureOf(node.id)`: `{ level, ratio }` once the node was sampled, else null.
-fn host_memory_pressure_of(
+/// `{ level, ratio }` once the machine was sampled, else null.
+pub(crate) fn host_memory_pressure_of(
     hm: Option<&vm2_slotjobs::host_memory::HostMemoryPressure>,
     node_id: &str,
 ) -> Value {
@@ -1124,7 +1122,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         ),
     );
     let mirror = Arc::new(pg_mirror(store, root.clone(), clock.clone()));
-    // H11: Node's `initVmDbSync` → `setVmWriteHook` (vm-db-sync.mjs:544-548): every slot-record
+    // Every slot-record
     // write is queued for the PG `vms` row, each flush ends with `notifyDbTablesMutated(['vms'])`
     // (the store's cache routing). Installed on the plane's store and as the process hook (stores
     // built ad hoc, the S2b identity writers). The hook only queues; it never touches vm.json.
