@@ -20,6 +20,7 @@ use crate::truncation::{
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
+use gateway_ir::CanonicalStreamError;
 use scheduler_proto::ErrorClass;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -75,6 +76,8 @@ pub struct StreamOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details_category: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<u16>,
     /// Captured `error.type` (or `error.code`) from a committed mid-stream `event: error` frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_type: Option<CompactString>,
@@ -136,6 +139,7 @@ pub struct PreCommitSseError {
     pub error_type: CompactString,
     pub message: String,
     pub status: u16,
+    pub retryable: bool,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -175,6 +179,11 @@ impl Utf8SseFrameDecoder {
             scan_from = 0;
         }
         Ok(frames)
+    }
+
+    /// Whether everything pushed so far ended with a complete frame.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.buf.is_empty()
     }
 
     /// Flush any trailing incomplete frame at EOF.
@@ -325,49 +334,89 @@ fn is_business_commit_event_name(name: &str) -> bool {
     )
 }
 
-fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
-    let error_class = error_class_from_sse_error(event);
+/// An explicit frame status wins over the generic Anthropic type (including 403/422).
+/// Only a typed bad request can imply 400 in the absence of a status.
+pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
     let err = event.get("error").unwrap_or(event);
-    let raw_error_type = err
+    let ty = err
         .get("type")
-        .or_else(|| err.get("code"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("api_error");
-    let raw_message = err
-        .get("message")
+        .filter(|s| !s.trim().is_empty() && *s != "error");
+    let code = err
+        .get("code")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Upstream stream failed before first byte");
-    let error_type = raw_error_type.trim();
-    let status = match error_type.to_ascii_lowercase().as_str() {
-        "rate_limit_error" => 429,
-        "overloaded_error" => 529,
-        "authentication_error" => 401,
-        "permission_error" => 403,
-        "not_found_error" => 404,
-        "invalid_request_error" | "request_too_large" => 400,
-        _ => match error_class {
-            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted => 429,
-            ErrorClass::Overloaded529 => 529,
-            ErrorClass::AuthError | ErrorClass::PermanentBan => 401,
-            ErrorClass::Timeout => 504,
-            ErrorClass::ContextTooLong | ErrorClass::Client4xx | ErrorClass::Refusal => 400,
+        .filter(|s| !s.trim().is_empty());
+    let raw = ty.or(code).unwrap_or("api_error");
+    let kind = raw.trim().to_ascii_lowercase();
+    let explicit = err.get("status").or_else(|| event.get("status"));
+    let status = match explicit {
+        // Never fall back to an inferred 400 when a conflicting status was supplied.
+        Some(value) => value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|s| (400..=599).contains(s))
+            .unwrap_or(502) as u16,
+        None => match kind.as_str() {
+            "rate_limit_error" => 429,
+            "overloaded_error" => 529,
+            "timeout_error" => 504,
+            "api_error" | "internal_server_error" => 500,
+            "authentication_error" => 401,
+            "permission_error" => 403,
+            "not_found_error" => 404,
+            "request_too_large" => 413,
+            "invalid_request_error"
+            | "upstream_invalid_request"
+            | "model_context_window_exceeded" => 400,
             _ => 502,
         },
     };
-    // Keep timeout error text verbatim: the scheduler distinguishes CRAG's exact first-output
-    // marker from ordinary timeouts, and the client should see the upstream message.
-    let (error_type, message) = if error_type == "timeout_error" {
-        (raw_error_type, raw_message)
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream Anthropic stream error");
+    // Preserve specific provider codes (including guard exemptions) under the generic type.
+    let raw = if kind == "invalid_request_error" {
+        code.unwrap_or(raw)
     } else {
-        (error_type, raw_message.trim())
+        raw
     };
-    PreCommitSseError {
-        error_class,
-        error_type: CompactString::from(error_type),
+    CanonicalStreamError {
+        code: raw.into(),
         message: message.to_owned(),
         status,
+        // A synthetic 502 for an unknown error has no upstream retry signal.
+        retryable: matches!(status, 408 | 429 | 500 | 504 | 529)
+            || (explicit.is_some() && status >= 500)
+            || err.get("retryable") == Some(&Value::Bool(true)),
+        is_context_length_exceeded: matches!(
+            kind.as_str(),
+            "request_too_large" | "model_context_window_exceeded"
+        ) || is_context_length_exceeded_message(message)
+            || message
+                .to_ascii_lowercase()
+                .contains("exceeds the model's maximum context"),
+    }
+}
+
+fn pre_commit_sse_error(err: CanonicalStreamError) -> PreCommitSseError {
+    let error_class = sse_error_class(&err);
+    // The scheduler distinguishes CRAG's exact first-output timeout marker.
+    let timeout = err.code.trim() == "timeout_error";
+    PreCommitSseError {
+        error_class,
+        error_type: if timeout {
+            err.code
+        } else {
+            err.code.trim().into()
+        },
+        message: if timeout {
+            err.message
+        } else {
+            err.message.trim().to_owned()
+        },
+        status: err.status,
+        retryable: err.retryable,
     }
 }
 
@@ -389,7 +438,10 @@ fn is_policy_refusal_code(code_lower: &str) -> bool {
 /// as `authentication_error` can quote the usage policy too and must keep their own class.
 pub fn sse_error_type_allows_policy_refusal(error_type: &str) -> bool {
     let ty = error_type.trim().to_ascii_lowercase();
-    ty.is_empty() || ty == "invalid_request_error" || is_policy_refusal_code(&ty)
+    matches!(
+        ty.as_str(),
+        "" | "invalid_request_error" | "upstream_invalid_request"
+    ) || is_policy_refusal_code(&ty)
 }
 
 fn is_sse_policy_refusal_error(error_type_lower: &str, msg: &str) -> bool {
@@ -451,32 +503,20 @@ fn extract_sse_error_parts(event: &Value) -> (Option<CompactString>, Option<Stri
 }
 
 fn error_class_from_sse_error(event: &Value) -> ErrorClass {
-    let err = event.get("error").unwrap_or(event);
-    let ty = err
-        .get("type")
-        .or_else(|| err.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
-    if is_sse_policy_refusal_error(&ty, msg) {
-        return ErrorClass::Refusal;
-    }
-    match ty.as_str() {
-        "rate_limit_error" => ErrorClass::RateLimit429,
-        "overloaded_error" => ErrorClass::Overloaded529,
-        "authentication_error" | "permission_error" => ErrorClass::AuthError,
-        "timeout_error" => ErrorClass::Timeout,
-        "request_too_large" => ErrorClass::ContextTooLong,
-        "not_found_error" => ErrorClass::Client4xx,
-        "invalid_request_error" => {
-            if is_context_length_exceeded_message(msg) {
-                ErrorClass::ContextTooLong
-            } else {
-                ErrorClass::Client4xx
-            }
+    sse_error_class(&anthropic_sse_error(event))
+}
+
+fn sse_error_class(err: &CanonicalStreamError) -> ErrorClass {
+    match err.status {
+        400 | 413 if err.is_context_length_exceeded => ErrorClass::ContextTooLong,
+        400 if is_sse_policy_refusal_error(&err.code.trim().to_ascii_lowercase(), &err.message) => {
+            ErrorClass::Refusal
         }
+        429 => ErrorClass::RateLimit429,
+        529 => ErrorClass::Overloaded529,
+        401 | 403 => ErrorClass::AuthError,
+        408 | 504 => ErrorClass::Timeout,
+        400..=499 => ErrorClass::Client4xx,
         _ => ErrorClass::Server5xx,
     }
 }
@@ -498,8 +538,18 @@ enum PathRestoreBlockKind {
     ToolUse,
 }
 
+type BadRequestMapper = Box<
+    dyn FnOnce(
+            CanonicalStreamError,
+        )
+            -> std::pin::Pin<Box<dyn Future<Output = Option<CanonicalStreamError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
+    bad_request_mapper: Option<BadRequestMapper>,
     cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     text_path_id_map: Option<std::sync::Arc<gateway_ir::AttemptIdMap>>,
     mode: SseMode,
@@ -550,6 +600,7 @@ impl SseStreamProcessor {
         let max_buf = config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
         let handoff = NativeHandoffState::new(config.native_handoff, config.strict_passthrough);
         Self {
+            bad_request_mapper: None,
             mode,
             plan,
             config,
@@ -677,6 +728,16 @@ impl SseStreamProcessor {
 
     pub fn is_committed(&self) -> bool {
         self.outcome.committed
+    }
+
+    /// Map the first committed bad request before emission, keeping its original
+    /// provider fields for accounting. Pre-commit errors go to the retry loop.
+    pub fn set_bad_request_mapper<F, Fut>(&mut self, mapper: F)
+    where
+        F: FnOnce(CanonicalStreamError) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<CanonicalStreamError>> + Send + 'static,
+    {
+        self.bad_request_mapper = Some(Box::new(move |err| Box::pin(mapper(err))));
     }
 
     pub fn take_pre_commit_error(&mut self) -> Option<PreCommitSseError> {
@@ -1034,6 +1095,7 @@ impl SseStreamProcessor {
             return Ok(());
         }
 
+        let mut mapped_bad_request = false;
         // 2. Observe lifecycle, usage, tool accumulation, and native handoff facts.
         match event_type.as_str() {
             "message_start" => {
@@ -1221,26 +1283,35 @@ impl SseStreamProcessor {
             "error" => {
                 self.saw_error = true;
                 self.handoff.observe_error(&event);
-                self.outcome.error_class = Some(error_class_from_sse_error(&event));
-                let (err_ty, err_msg) = extract_sse_error_parts(&event);
-                self.outcome.error_type = err_ty;
-                self.outcome.error_message = err_msg;
-                if self.mode == SseMode::Realtime
-                    && self.config.defer_pre_commit_frames
+                let err = anthropic_sse_error(&event);
+                self.outcome.error_class = Some(sse_error_class(&err));
+                self.outcome.error_status = Some(err.status);
+                self.outcome.error_type = Some(err.code.clone());
+                self.outcome.error_message = Some(err.message.clone());
+                if self.config.defer_pre_commit_frames
                     && !self.outcome.committed
+                    && (self.mode == SseMode::Realtime || err.status == 400)
                 {
-                    let pre_err = pre_commit_sse_error_from_event(&event);
-                    self.pre_commit_error = Some(pre_err);
+                    self.pre_commit_error = Some(pre_commit_sse_error(err));
                     self.pre_commit_staging.clear();
                     self.pre_commit_staging_bytes = 0;
                     return Ok(());
+                }
+                if err.status == 400
+                    && let Some(mapper) = self.bad_request_mapper.take()
+                    && let Some(client) = mapper(err).await
+                {
+                    event = serde_json::json!({"type":"error", "error":{
+                        "type":"invalid_request_error", "code":client.code, "status":client.status, "message":client.message,
+                    }});
+                    mapped_bad_request = true;
                 }
             }
             _ => {}
         }
 
         // 3. Apply single-pass stateful output transforms in-place.
-        let mut modified = false;
+        let mut modified = mapped_bad_request;
         let mut extra_prefix_frames: Vec<Bytes> = Vec::new();
         let mut suppress_frame = false;
 
@@ -1255,7 +1326,7 @@ impl SseStreamProcessor {
                     (!opts.tool_id_restore.is_empty()).then_some(&opts.tool_id_restore),
                 );
             }
-            if opts.remap_errors && event_type == "error" {
+            if !mapped_bad_request && opts.remap_errors && event_type == "error" {
                 let remapped = remap_sse_error_event_in_place(
                     &mut event,
                     self.tracker.has_started(),

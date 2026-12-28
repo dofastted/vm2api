@@ -960,6 +960,10 @@ export type Vm = {
   /** true = 本槽钉住 RPM；false = 跟随本平台全局默认。 */
   rpm_override?: boolean
   max_sessions_override?: boolean
+  ws_warm_target?: number
+  ws_warm_target_override?: boolean
+  ws_warm_effective?: number
+  ws_warm_reasons?: string[]
   /** Claude CLI native 会话占位热准入上限，也是预调度的会话占位上限；内核固定预开 20。 */
   session_slots?: number | null
   session_slots_override?: boolean
@@ -1012,7 +1016,7 @@ export type Vm = {
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
-  schedule_level_mode?: 'auto' | 'manual'
+  schedule_level_mode?: 'auto' | 'manual' | 'fixed'
   /** 所属统一分组池列表（前端聚合或后端附带）。 */
   pools?: PoolBriefRef[]
   /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
@@ -1204,6 +1208,7 @@ export type PoolSeatLive = Pick<
   active_sessions?: number
   /** Rust 调度器当前生效权重等级（1–10，自动模式实时投影）。 */
   weight_tier?: number
+  openai_degraded?: boolean
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
 }
@@ -1466,6 +1471,7 @@ export type VmActiveHours = {
 
 /** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 Claude 会话占位来自套餐默认值，RPM 来自配额分档。 */
 export type VmSchedulingInherited = {
+  ws_warm_target?: number
   max_concurrency: number
   max_rpm: number
   /** OpenAI only; 0 means unlimited. */

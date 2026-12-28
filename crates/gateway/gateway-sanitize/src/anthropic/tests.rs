@@ -6316,3 +6316,90 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
         "ordinary multi-block user PR diff must never be corrupted"
     );
 }
+
+#[test]
+fn outbound_translation_mark_strip_removes_header_and_display_payload() {
+    // 回放残留形态：zh 显示份（header+中文 payload）与裸 header 都必须在出站前剥掉；
+    // 散文内容保持原样；带签名的 Thinking 块不动。
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.items.push(FlatItem::assistant_text(
+        0,
+        "x\n\n〔vm2api:zh:10:5fc1cd2b426c〕你好，世界你好，世界 y",
+    ));
+    req.items.push(FlatItem::assistant_text(
+        1,
+        "keep\n\n〔vm2api:en:99:deadbeefdead〕",
+    ));
+    req.items.push(FlatItem::user_text(2, "普通内容不含注记"));
+    req.items.push(FlatItem {
+        turn_index: 3,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("thinking\n\n〔vm2api:zh:3:aaaabbbbcccc〕abc".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Gemini,
+                Some(CompactString::const_new("gem-1")),
+                "gem_sig_123456789012345678901234",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    // JSON 转义形态（`\n` 是字面两个字符、无真实换行）：header 正则本就不匹配，
+    // 断言不改写——转义段属于下游数据，保持原样是最保守的正确行为。
+    req.items.push(FlatItem {
+        turn_index: 4,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_01AbCdEfGhIjKlMnOpQrStUv".to_owned(),
+            name: "Read".to_owned(),
+            args_json: "{\"note\":\"a\\n\\n〔vm2api:zh:2:111122223333〕hi b\"}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(std::sync::Arc::new(req));
+    strip_translation_marks_outbound(&mut draft);
+
+    let FlatBlock::Text { text: t0, .. } = &draft.items()[0].block else {
+        panic!("expected text");
+    };
+    assert_eq!(t0, "x y", "header + display payload removed as a whole");
+    let FlatBlock::Text { text: t1, .. } = &draft.items()[1].block else {
+        panic!("expected text");
+    };
+    assert_eq!(t1, "keep", "bare header removed");
+    let FlatBlock::Text { text: t2, .. } = &draft.items()[2].block else {
+        panic!("expected text");
+    };
+    assert_eq!(t2, "普通内容不含注记");
+    let FlatBlock::Thinking { text: t3, .. } = &draft.items()[3].block else {
+        panic!("expected thinking");
+    };
+    assert_eq!(
+        t3.as_deref(),
+        Some("thinking\n\n〔vm2api:zh:3:aaaabbbbcccc〕abc"),
+        "signed thinking block must stay untouched"
+    );
+    let FlatBlock::ToolCall { args_json, .. } = &draft.items()[4].block else {
+        panic!("expected tool call");
+    };
+    assert_eq!(
+        args_json, "{\"note\":\"a\\n\\n〔vm2api:zh:2:111122223333〕hi b\"}",
+        "escaped (backslash-n) segments are data, not transcript marks: untouched"
+    );
+}

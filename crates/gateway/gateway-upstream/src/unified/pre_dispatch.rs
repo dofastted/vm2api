@@ -1306,7 +1306,13 @@ impl FailoverRunner {
                                 error_code: Some(code.to_string()),
                                 error_message: Some(message),
                                 error_details: relay_reject
-                                    .map(|r| json!({ "relay_reject": r }).to_string()),
+                                    .map(|r| json!({ "relay_reject": r }).to_string())
+                                    .or_else(|| {
+                                        (code == "client_version_outdated")
+                                            .then(|| body.pointer("/error/details"))
+                                            .flatten()
+                                            .map(Value::to_string)
+                                    }),
                                 ..UsageLogRow::default()
                             },
                         );

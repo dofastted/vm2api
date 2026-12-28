@@ -314,6 +314,31 @@ pub type CodexCreditRecheck =
 
 pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGrant) + Send + Sync;
 
+/// In-process only. A wire caller cannot attest to independent text history.
+#[derive(Clone, Copy)]
+pub enum CodexTurn {
+    Serial,
+    /// Full CLI messages may carry IDs. Never use them for cross-slot spill.
+    Cli {
+        current: [u8; 32],
+        prefix: Option<[u8; 32]>,
+        interrupted: bool,
+    },
+    Text {
+        current: [u8; 32],
+        previous: Option<[u8; 32]>,
+    },
+}
+
+struct CancelledTurn {
+    history: [u8; 32],
+    expires_at_ms: u64,
+    node: NodeKey,
+    grant: scheduler_proto::CodexGrant,
+    /// A completed resume can hand off once, only under the original live holder.
+    holder: Option<crate::GateToken>,
+}
+
 pub struct SchedulerEngine {
     pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
     pub codex_reimport_refresh: std::sync::OnceLock<Box<CodexReimportRefresh>>,
@@ -333,6 +358,7 @@ pub struct SchedulerEngine {
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
+    cancelled_turns: Mutex<std::collections::HashMap<ScopedSessionKey, CancelledTurn>>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
     // Parent identity is independent of routing affinity. Both raw and derived
     // names resolve to a scoped root, which must still be online or held.
@@ -408,6 +434,7 @@ impl SchedulerEngine {
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),
+            cancelled_turns: Mutex::default(),
             nodes: DashMap::new(),
             session_links: DashMap::new(),
             route_hints: DashMap::new(),
@@ -470,6 +497,7 @@ impl SchedulerEngine {
             // R7: the quality EWMA is Leader-only and in-memory; a new term starts from zero.
             self.quality.clear();
             self.session_escape_cooldowns.clear();
+            self.cancelled_turns.lock().clear();
         }
         prev
     }
@@ -685,6 +713,9 @@ impl SchedulerEngine {
         }
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
+        self.cancelled_turns
+            .lock()
+            .retain(|_, turn| now < turn.expires_at_ms);
         self.route_hints.retain(|_, row| now < row.expires_at_ms);
         self.session_links
             .retain(|_, link| now < link.expires_at_ms || link.publisher.strong_count() > 0);

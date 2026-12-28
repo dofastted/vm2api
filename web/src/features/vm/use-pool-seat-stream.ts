@@ -340,14 +340,26 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
         : !live && vm.rpm !== undefined
           ? 0
           : vm.rpm
-    const nextAutoLevel =
-      vm.schedule_level_mode !== 'manual' &&
-      typeof live?.weight_tier === 'number' &&
-      Number.isInteger(live.weight_tier) &&
-      live.weight_tier >= 1 &&
-      live.weight_tier <= 7
+    const fixed =
+      live?.openai_degraded ??
+      (vm.schedule_level_mode === 'fixed' ||
+        vm.openai_degradation?.status === 'degraded' ||
+        vm.openai_degradation?.restricted === true)
+    const nextAutoLevel = fixed
+      ? 1
+      : typeof live?.weight_tier === 'number' &&
+          Number.isInteger(live.weight_tier) &&
+          live.weight_tier >= 1 &&
+          live.weight_tier <= 7
         ? live.weight_tier
-        : vm.schedule_level
+        : vm.schedule_level_mode === 'manual'
+          ? 1
+          : vm.schedule_level
+    const nextMode = fixed
+      ? 'fixed'
+      : nextAutoLevel !== undefined
+        ? 'auto'
+        : vm.schedule_level_mode
     const nextSessions =
       vm.sessions ||
       nextSessionItems !== undefined ||
@@ -380,6 +392,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       vm.held_sessions === live?.held_sessions &&
       vm.rpm === nextRpm &&
       vm.schedule_level === nextAutoLevel &&
+      vm.schedule_level_mode === nextMode &&
       sameSessionsObj &&
       (live?.availability_state === undefined ||
         vm.availability_state === live.availability_state) &&
@@ -416,6 +429,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       held_sessions: live?.held_sessions,
       ...(nextRpm !== undefined ? { rpm: nextRpm } : {}),
       ...(nextAutoLevel !== undefined ? { schedule_level: nextAutoLevel } : {}),
+      schedule_level_mode: nextMode,
       ...(nextSessions !== undefined ? { sessions: nextSessions } : {}),
       ...(live?.availability_state !== undefined
         ? { availability_state: live.availability_state }

@@ -48,4 +48,22 @@ describe('overview SLA empty wording', () => {
     expect(html).toContain('tabindex="0"')
     expect(html).toContain('Sonnet')
   })
+
+  it('keeps the family table adding up to the window totals', () => {
+    const html = renderToStaticMarkup(
+      <TrafficOps
+        showModels
+        ops={{
+          requests: 10,
+          errors: 4,
+          by_model: [
+            { model: 'claude-sonnet-4-6', requests: 3, errors: 1 },
+            { model: 'gpt-5', requests: 5, errors: 2 },
+          ],
+        }}
+      />
+    )
+    const other = html.slice(html.indexOf('其他模型'))
+    expect(other).toMatch(/^其他模型<\/th><td[^>]*>7<\/td><td[^>]*>3</)
+  })
 })

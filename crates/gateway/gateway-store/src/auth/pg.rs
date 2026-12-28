@@ -181,7 +181,14 @@ pub(super) async fn load_api_key_pg(
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    load_api_key_pg_with_client(&client, lookup, by_id).await
+    let read = load_api_key_pg_with_client(&client, lookup, by_id);
+    match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await {
+        Ok(record) => record,
+        Err(_) => {
+            crate::db::abandon(client);
+            Err(StoreError::Database("api key read timed out".into()))
+        }
+    }
 }
 
 pub(super) async fn load_api_key_pg_with_client(
@@ -699,7 +706,8 @@ pub(super) async fn ensure_billing_ops_table_pg(
     }
     client
         .batch_execute(
-            "DO $$
+            "SET LOCAL statement_timeout='2500ms';
+             DO $$
              BEGIN
                CREATE TABLE IF NOT EXISTS billing_applied_ops (
                  op_id TEXT PRIMARY KEY,
@@ -782,7 +790,10 @@ impl BillingCheckout {
         let Some(client) = usable else {
             return refresh_api_keys_pg(pool, key_ids).await;
         };
-        let applied = refresh_with_client(&client, key_ids).await;
+        let (applied, client) = refresh_with_client(client, key_ids).await;
+        let Some(client) = client else {
+            return applied;
+        };
         if client.is_closed() && !applied.refresh_failed_ids.is_empty() {
             // The bill is durable. Only this read is repeated elsewhere.
             drop(client);
@@ -1158,7 +1169,7 @@ pub(super) async fn refresh_api_keys_pg(
     key_ids: &[String],
 ) -> AppliedBillingBatch {
     match pool.get().await {
-        Ok(client) => refresh_with_client(&client, key_ids).await,
+        Ok(client) => refresh_with_client(client, key_ids).await.0,
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -1172,10 +1183,27 @@ pub(super) async fn refresh_api_keys_pg(
     }
 }
 
+/// Begins or ends the transaction which carries the limit for PG. COMMIT also
+/// ends a transaction which has failed.
+async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreError> {
+    client
+        .batch_execute(sql)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))
+}
+
+/// One limit for all keys. After it, or after a panic, the client is closed and
+/// not returned: the pool would hand on its open transaction.
+/// Keys which were read in time still count: a key without a known hash makes
+/// the caller drop the cached records of every key.
 async fn refresh_with_client(
-    client: &deadpool_postgres::Client,
+    client: deadpool_postgres::Client,
     key_ids: &[String],
-) -> AppliedBillingBatch {
+) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let begin = format!("BEGIN; {}", crate::db::LIMIT_STATEMENT_SQL);
+    let mut begun = false;
+    let mut client = Some(crate::db::InUse::new(client));
     let mut refreshed = Vec::with_capacity(key_ids.len());
     let mut refresh_failed_ids = Vec::new();
     let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
@@ -1183,10 +1211,32 @@ async fn refresh_with_client(
         if !seen.insert(id.as_str()) {
             continue;
         }
-        match load_api_key_pg_with_client(client, id, true).await {
-            Ok(Some(rec)) => refreshed.push(rec),
-            Ok(None) => {}
-            Err(err) => {
+        let Some(open) = client.as_deref() else {
+            refresh_failed_ids.push(id.clone());
+            continue;
+        };
+        let read = async {
+            let limit = async {
+                if begun {
+                    return Ok(());
+                }
+                run(open, &begin).await
+            };
+            // Sent together, so the limit costs no round trip of its own.
+            let load = load_api_key_pg_with_client(open, id, true);
+            let read = tokio::try_join!(biased; limit, load);
+            if read.is_err() {
+                // PG refuses everything else in a failed transaction.
+                run(open, "COMMIT").await?;
+            }
+            read.map(|((), record)| record)
+        };
+        let read = tokio::time::timeout_at(deadline, read).await;
+        begun = matches!(read, Ok(Ok(_)));
+        match read {
+            Ok(Ok(Some(rec))) => refreshed.push(rec),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
                 tracing::warn!(
                     key_id = %id,
                     error = %err,
@@ -1194,10 +1244,27 @@ async fn refresh_with_client(
                 );
                 refresh_failed_ids.push(id.clone());
             }
+            Err(_) => {
+                tracing::warn!(
+                    keys = key_ids.len(),
+                    refreshed = refreshed.len(),
+                    "post-commit api_key refresh timed out; billing batch already committed"
+                );
+                drop(client.take());
+                refresh_failed_ids.push(id.clone());
+            }
         }
     }
-    AppliedBillingBatch {
+    if begun && let Some(open) = client.as_deref() {
+        let ended = tokio::time::timeout_at(deadline, run(open, "COMMIT")).await;
+        if !matches!(ended, Ok(Ok(()))) {
+            // Every key is read. Only the connection is in doubt.
+            drop(client.take());
+        }
+    }
+    let applied = AppliedBillingBatch {
         refreshed,
         refresh_failed_ids,
-    }
+    };
+    (applied, client.map(crate::db::InUse::release))
 }

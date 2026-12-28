@@ -589,11 +589,11 @@ impl vm2_oauth::monitor::MonitorHost for RefreshHost {
 
     fn slot_ref(&self, vm: &Value) -> Option<vm2_oauth::refresh::SlotRef> {
         let id = vm.get("id")?.as_str()?;
-        Some(crate::cp_wire::refresh_record::refresh_slot_ref_with(
+        Some(crate::cp_wire::refresh_record::refresh_slot_ref(
             &self.plane.project_root,
             id,
             vm,
-            self.ipv6_enabled(),
+            || self.ipv6_enabled(),
         ))
     }
 
@@ -1377,25 +1377,46 @@ mod tests {
         });
     }
 
-    async fn blocked_writer(c: &deadpool_postgres::Object, table: &str) -> i32 {
+    async fn blocked_writer(c: &deadpool_postgres::Object, table: &str) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting = c
                     .query_opt(
-                        "SELECT pid FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass
+                        "SELECT FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass
                          AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
                         &[&table],
                     )
                     .await
                     .unwrap();
-                if let Some(row) = waiting {
-                    break row.get(0);
+                if waiting.is_some() {
+                    break;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("quota writer did not reach PG")
+    }
+
+    /// Writers which still wait for `table`, once PG had time to learn that they were given up.
+    async fn abandoned_writers(c: &deadpool_postgres::Object, table: &str) -> i64 {
+        let mut waiting = 0;
+        for _ in 0..40 {
+            waiting = c
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE NOT granted AND relation = $1::text::regclass",
+                    &[&table],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        waiting
     }
 
     async fn cancel_quota_flush(demote: bool) {
@@ -1411,7 +1432,7 @@ mod tests {
             c.batch_execute("BEGIN; LOCK TABLE accounts IN SHARE MODE").await.unwrap();
             let jobs = runner.clone();
             let run = tokio::spawn(async move { jobs.trigger("account-quota-flusher").await });
-            let pid = blocked_writer(&c, "accounts").await;
+            blocked_writer(&c, "accounts").await;
             if demote {
                 snapshot(&f, "b", "blocked");
                 role.stop_leader_jobs();
@@ -1423,10 +1444,11 @@ mod tests {
             }
             let reason = if demote { "cancelled" } else { "timeout" };
             assert_eq!(run.await.unwrap(), TriggerResult::Ran(Err(reason.into())));
-            // Dropping a tokio-postgres future alone does not stop a statement on the server.
-            // Fail the blocked statement before releasing the lock and fence it on its connection.
-            c.query_one("SELECT pg_cancel_backend($1)", &[&pid]).await.unwrap();
-            store.db().hot().await.unwrap().simple_query("SELECT 1").await.unwrap();
+            assert_eq!(abandoned_writers(&c, "accounts").await, 0);
+            let next = store.db().hot().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), next.simple_query("SELECT 1"))
+                .await.expect("a busy connection went back to the pool").unwrap();
+            drop(next);
             let row = c.query_one(
                 "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM account_allocations)",
                 &[],
@@ -1510,6 +1532,37 @@ mod tests {
             f.allocation("a", sample);
             f.flush().await.unwrap();
             assert_eq!(store.accounts().allocation_count("a").await.unwrap(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_lifecycle_flush_ends_in_pg_and_is_written_by_the_next_one() {
+        with_quota_store(async |store| {
+            let c = store.db().write().await.unwrap();
+            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            let f = vm2_store::flushers::LifecycleFlusher::new(store.clone());
+            let event = serde_json::json!({
+                "provider": "openai", "slot_id": "slot", "event_type": "imported"
+            });
+            f.event(event.as_object().unwrap());
+            let table = "credential_lifecycle_events";
+            c.batch_execute(&format!("BEGIN; LOCK TABLE {table} IN SHARE MODE"))
+                .await
+                .unwrap();
+            let mut flush = Box::pin(f.flush());
+            tokio::select! {
+                result = &mut flush => panic!("expected a blocked write, got {result:?}"),
+                _ = blocked_writer(&c, table) => {}
+            }
+            drop(flush);
+            assert_eq!(abandoned_writers(&c, table).await, 0);
+            c.batch_execute("ROLLBACK").await.unwrap();
+            assert_eq!(f.flush().await.unwrap(), (0, 0, 1));
         })
         .await;
     }

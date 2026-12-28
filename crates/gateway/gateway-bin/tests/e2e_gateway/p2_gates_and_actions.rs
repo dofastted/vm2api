@@ -2652,6 +2652,11 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
         controller_epoch: CompactString::const_new("ep-p2-zero"),
         role: Role::Leader,
         config_version: Some(1),
+        initial_telemetry: super::fixtures::codex_weekly_order(
+            engine.now_ms(),
+            "codex_vm:cvm-1",
+            "codex_vm:cvm-2",
+        ),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
             nodes: vec![
@@ -2663,8 +2668,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     protocol: None,
                     owner_id: None,
                     plan_tier: Some(CompactString::const_new("plus")),
-                    weight_tier_mode: WeightTierMode::Manual,
-                    weight_tier: 10,
+                    weight_tier_mode: WeightTierMode::Auto7dReset,
+                    weight_tier: 1,
                     auto_weight_tier: None,
                     sub_weight: 10,
                     supported_models: vec![],
@@ -2691,8 +2696,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     protocol: None,
                     owner_id: None,
                     plan_tier: Some(CompactString::const_new("pro")),
-                    weight_tier_mode: WeightTierMode::Manual,
-                    weight_tier: 5,
+                    weight_tier_mode: WeightTierMode::Auto7dReset,
+                    weight_tier: 1,
                     auto_weight_tier: None,
                     sub_weight: 10,
                     supported_models: vec![],

@@ -640,17 +640,16 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Codex VM ids currently placed in `openai_degraded` scheduling restriction by the
-    /// `openai-degraded` plugin (`plugin_slot_states.restricted = TRUE`).
+    /// Same predicate as `openai_degraded::needs_recovery`. Keep the admission bit separate.
     /// Tolerates pre-migration databases (`42P01` undefined_table / `42703` undefined_column).
-    pub async fn load_topology_openai_degraded_restricted(
+    pub async fn load_topology_openai_degraded(
         &self,
-    ) -> Result<Option<HashSet<String>>, StoreError> {
+    ) -> Result<Option<HashMap<String, bool>>, StoreError> {
         let client = self.topology_client().await?;
         let rows = match client
             .query(
-                "SELECT vm_id FROM plugin_slot_states \
-                 WHERE plugin_id = 'openai-degraded' AND restricted = TRUE",
+                "SELECT vm_id, restricted FROM plugin_slot_states \
+                 WHERE plugin_id = 'openai-degraded' AND (restricted OR status = 'degraded')",
                 &[],
             )
             .await
@@ -671,14 +670,17 @@ impl SchedulerPersistenceStore {
                 ));
             }
         };
-        let mut out = HashSet::with_capacity(rows.len());
+        let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
             let vm_id = row
                 .try_get::<_, &str>(0)
                 .map_err(|e| StoreError::Database(format!("plugin_slot_states.vm_id: {e}")))?;
             let id = vm_id.trim();
             if !id.is_empty() {
-                out.insert(id.to_owned());
+                let restricted = row.try_get::<_, bool>(1).map_err(|e| {
+                    StoreError::Database(format!("plugin_slot_states.restricted: {e}"))
+                })?;
+                out.insert(id.to_owned(), restricted);
             }
         }
         Ok(Some(out))

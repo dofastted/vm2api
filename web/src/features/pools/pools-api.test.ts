@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import type { GeminiInventory } from '@/features/import/gemini-environments'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   listSchedulerPools,
   POOLS_BACKEND_NOT_READY,
@@ -733,6 +734,49 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
     expect(html).not.toContain('5H 0.42%')
     expect(html).not.toContain('不可用（已隔离，不接流量）')
   })
+
+  it.each([
+    { weekly: 1, utilization: 0.35 },
+    { weekly: null, utilization: 0.01 },
+  ])(
+    'renders 1% weekly usage when the pool reports $weekly and VM utilization is $utilization',
+    ({ weekly, utilization }) => {
+      const qc = new QueryClient()
+      qc.setQueryData(vmsListQueryOptions().queryKey, {
+        pool_queue: undefined,
+        main_pools: undefined,
+        viewer_usage: null,
+        items: [
+          {
+            id: 'vm-1',
+            platform: 'openai',
+            utilization_5h: 1,
+            utilization_7d: utilization,
+          },
+        ],
+      })
+      const pool = {
+        id: 'pool-codex',
+        members: [
+          {
+            node_type: 'codex_vm',
+            node_id: 'vm-1',
+            enabled: true,
+            quota_util_7d_pct: weekly,
+          },
+        ],
+      } as unknown as SchedulerPool
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolMembersTab, { pool, allPools: [pool] })
+        )
+      )
+      expect(html).toContain('5H 100%')
+      expect(html).toContain('7D 1%')
+    }
+  )
 
   it('shows Google members with the machine-page account status while other members keep scheduler reasons', () => {
     const qc = new QueryClient({

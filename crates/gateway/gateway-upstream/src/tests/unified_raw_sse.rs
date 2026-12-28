@@ -556,74 +556,218 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() 
     server.abort();
 }
 
-#[tokio::test]
-async fn mid_stream_reasoning_extraction_error_frame_does_not_record_ban_on_http_200() {
-    // HTTP 200 SSE streams (even with a mid-stream `event: error` refusal frame) must NOT
-    // record session/device bans or write to `refusal_guards`; only genuine upstream HTTP 400
-    // responses may ban a session.
-    #[derive(Default)]
-    struct RecordingGate {
-        ban_calls: Mutex<Vec<u16>>,
-        remember_calls: Mutex<Vec<u16>>,
+const POLICY_MESSAGE: &str = "API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup).";
+
+fn sse_error_frame(status: u16, message: &str, with_type: bool) -> Bytes {
+    let mut error =
+        serde_json::json!({"status":status, "code":"upstream_invalid_request", "message":message});
+    if with_type {
+        error["type"] = "invalid_request_error".into();
     }
-    #[async_trait]
-    impl PreDispatchGate for RecordingGate {
-        async fn evaluate(
-            &self,
-            _input: &PreDispatchInput<'_>,
-        ) -> Result<PreDispatchDecision, RiskError> {
-            Ok(PreDispatchDecision::Allow)
-        }
-        async fn record_upstream_400_refusal_or_session_ban(
-            &self,
-            _principal: &gateway_store::RiskPrincipal,
-            _request_id: &str,
-            http_status: u16,
-            _error_code: Option<&str>,
-            _error_message: &str,
-            _stop_reason: Option<&str>,
-        ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
-            self.ban_calls.lock().unwrap().push(http_status);
-            Ok(None)
-        }
-        async fn remember_upstream_refusal_body(
-            &self,
-            input: &gateway_risk::UpstreamRefusalRememberInput<'_>,
-        ) -> Result<Option<String>, RiskError> {
-            self.remember_calls.lock().unwrap().push(input.http_status);
-            Ok(None)
-        }
+    Bytes::from(format!(
+        "event: error\ndata: {{\"type\":\"error\",\"error\":{error}}}\n\n"
+    ))
+}
+
+#[derive(Default)]
+struct SseRiskGate {
+    bans: Mutex<Vec<u16>>,
+    replay: Mutex<Vec<u16>>,
+    device_trusted: Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl PreDispatchGate for SseRiskGate {
+    async fn evaluate(&self, _: &PreDispatchInput<'_>) -> Result<PreDispatchDecision, RiskError> {
+        Ok(PreDispatchDecision::Allow)
     }
 
-    // `convert` drives the decoded stream task, otherwise the raw SSE one.
-    for convert in [false, true] {
-        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
-        let gate = Arc::new(RecordingGate::default());
-        let (runner, ..) = raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
-        let response = runner
-            .execute_unified(keepalive_request(convert, true))
-            .await
-            .unwrap();
-        let UnifiedExecutionOutcome::Stream(response) = response else {
-            panic!("expected SSE: {response:?}");
-        };
-        chunks
-            .send(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"reverse engineering or duplicating model outputs is prohibited\"}}\n\n"))
-            .await
-            .unwrap();
+    fn remember_upstream_400_replay(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        body: &[u8],
+        status: u16,
+        _: Option<&str>,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+    ) {
+        assert!(!body.is_empty());
+        self.replay.lock().unwrap().push(status);
+    }
+
+    async fn record_upstream_400_refusal_or_session_ban(
+        &self,
+        _: &gateway_store::RiskPrincipal,
+        _: &str,
+        status: u16,
+        _: Option<&str>,
+        message: &str,
+        _: Option<&str>,
+    ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
+        self.bans.lock().unwrap().push(status);
+        Ok(Some(gateway_store::BanRecord {
+            scope: "session".into(),
+            key: "sess-re".into(),
+            reason: gateway_risk::classify_upstream_400_error(status, None, message, None)
+                .unwrap()
+                .reason,
+            http_status: status,
+            expires_at_ms: None,
+        }))
+    }
+
+    async fn remember_upstream_refusal_body(
+        &self,
+        input: &gateway_risk::UpstreamRefusalRememberInput<'_>,
+    ) -> Result<Option<String>, RiskError> {
+        assert_eq!(input.http_status, 400);
+        self.device_trusted
+            .lock()
+            .unwrap()
+            .push(input.device_trusted);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn sse_guard_before_commit_and_during_non_stream_collection() {
+    for (convert, stream, message) in [
+        (false, true, POLICY_MESSAGE),
+        (true, true, POLICY_MESSAGE),
+        (false, false, POLICY_MESSAGE),
+        (true, false, POLICY_MESSAGE),
+        (
+            false,
+            true,
+            "Claude Code is only authorized for official clients",
+        ),
+    ] {
+        let policy = message == POLICY_MESSAGE;
+        let (url, chunks, server) = gated_endpoint(sse_error_frame(400, message, false)).await;
         drop(chunks);
-        tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+        let gate = Arc::new(SseRiskGate::default());
+        let (runner, _, _, logs) =
+            raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
+        let outcome = runner
+            .execute_unified(keepalive_request(convert, stream))
             .await
             .unwrap();
-        assert!(
-            gate.ban_calls.lock().unwrap().is_empty(),
-            "convert={convert}: HTTP 200 mid-stream error must not record any ban"
+        let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{convert} {stream} {:?}",
+            resp.body
         );
-        assert!(
-            gate.remember_calls.lock().unwrap().is_empty(),
-            "convert={convert}: HTTP 200 mid-stream error must not poison refusal_guards"
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let expected_code = if policy {
+            "refusal_guard"
+        } else {
+            "client_protocol_400_guard"
+        };
+        assert_eq!(body["error"]["code"], expected_code, "{body}");
+        assert_ne!(body["error"]["message"], message);
+        assert_eq!(*gate.bans.lock().unwrap(), [400]);
+        assert_eq!(*gate.replay.lock().unwrap(), [400]);
+        assert_eq!(
+            gate.device_trusted.lock().unwrap().len(),
+            usize::from(policy)
         );
+        let usage = logs.usage.lock().unwrap();
+        assert_eq!(usage[0].upstream_400_message.as_deref(), Some(message));
+        let details: serde_json::Value =
+            serde_json::from_str(usage[0].error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(details["is_policy_refusal"], policy);
         server.abort();
+    }
+}
+
+#[tokio::test]
+async fn sse_guard_after_commit_respects_reasoning_extraction_device_threshold() {
+    for convert in [false, true] {
+        for message in [
+            POLICY_MESSAGE,
+            "reverse engineering or duplicating model outputs is prohibited",
+        ] {
+            let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+            let gate = Arc::new(SseRiskGate::default());
+            let (runner, _, _, logs) =
+                raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
+            let UnifiedExecutionOutcome::Stream(response) = runner
+                .execute_unified(keepalive_request(convert, true))
+                .await
+                .unwrap()
+            else {
+                panic!("expected stream")
+            };
+            chunks
+                .send(sse_error_frame(400, message, true))
+                .await
+                .unwrap();
+            drop(chunks);
+            let body =
+                tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+                    .await
+                    .unwrap();
+            assert_eq!(*gate.bans.lock().unwrap(), [400]);
+            assert_eq!(*gate.replay.lock().unwrap(), [400]);
+            // A session-only record must not bypass the distinct-session threshold.
+            assert_eq!(
+                *gate.device_trusted.lock().unwrap(),
+                [message == POLICY_MESSAGE]
+            );
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("refusal_guard") && !body.contains(message),
+                "{body}"
+            );
+            let usage = logs.usage.lock().unwrap();
+            assert_eq!(usage[0].error_message.as_deref(), Some(message));
+            let details: serde_json::Value =
+                serde_json::from_str(usage[0].error_details.as_deref().unwrap()).unwrap();
+            assert_eq!(details["ban_scope"], "session");
+            assert_eq!(details["upstream_status"], 400);
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn sse_guard_ignores_stop_reason_non_400_and_exempt_errors() {
+    for convert in [false, true] {
+        for tail in [
+            Bytes::from(String::from_utf8_lossy(MESSAGE_END).replace("end_turn", "refusal")),
+            sse_error_frame(403, POLICY_MESSAGE, true),
+            sse_error_frame(422, POLICY_MESSAGE, true),
+            sse_error_frame(400, "prompt is too long", true),
+            Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"status\":400,\"retryable\":true,\"type\":\"invalid_request_error\",\"message\":\"Usage Policy\"}}\n\n"),
+        ] {
+            let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+            let gate = Arc::new(SseRiskGate::default());
+            let (runner, ..) =
+                raw_sse_runner_with_gate(url, SseMode::Realtime, false, gate.clone());
+            let UnifiedExecutionOutcome::Stream(response) = runner
+                .execute_unified(keepalive_request(convert, true))
+                .await
+                .unwrap()
+            else {
+                panic!("expected stream")
+            };
+            chunks.send(tail).await.unwrap();
+            drop(chunks);
+            tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+                .await
+                .unwrap();
+            assert!(gate.bans.lock().unwrap().is_empty());
+            assert!(gate.replay.lock().unwrap().is_empty());
+            assert!(gate.device_trusted.lock().unwrap().is_empty());
+            server.abort();
+        }
     }
 }
 

@@ -215,7 +215,8 @@ describe('OverviewPage Google main-pool counter', () => {
       const html = renderToStaticMarkup(<OverviewPage />)
       const googleIdx = html.indexOf('Google')
       expect(googleIdx).toBeGreaterThan(-1)
-      expect(html.slice(googleIdx, googleIdx + 240)).toContain('可用 0')
+      expect(html.slice(googleIdx, googleIdx + 240)).toContain('仅管理员可见')
+      expect(html.slice(googleIdx, googleIdx + 240)).not.toContain('可用 0')
       expect(mockQueryState.geminiCalls).toEqual([
         { enabled: false, refetchInterval: false },
       ])

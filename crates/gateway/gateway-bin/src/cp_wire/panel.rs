@@ -1175,6 +1175,7 @@ pub struct PanelInputs<'a> {
     pub credentials: Arc<HostCredentialsService>,
     pub price_catalog: Arc<PriceCatalog>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
     pub distill_factory: Option<vm2_review::distill::DistillRules>,
@@ -1383,6 +1384,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),
+            client_releases: i.client_releases.clone(),
         }),
         proxies: Some(i.slots.proxies.clone()),
         cluster: Some(Arc::new(vm2_panel::handlers::cluster_manager::ManagerApi {

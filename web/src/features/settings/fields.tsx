@@ -35,6 +35,7 @@ import {
   getIn,
   isOn,
   parseNumber,
+  planWarmHint,
   switchValue,
   tidy,
   type CapacityPresetId,
@@ -502,6 +503,12 @@ function TableView({
     <div className='set-table' data-off={disabled || undefined}>
       {hint ? <p className='set-hint'>{hint}</p> : null}
       {capacity ? <PresetPicker vendor={vendor} /> : null}
+      {capacity && vendor === 'openai' ? (
+        <p className='set-hint'>
+          每个账号独立预热，填 0
+          仅关闭主动预连。账号详情可单独设置并查看并发和会话限制。实际连接数还受代理和空闲连接池限制。
+        </p>
+      ) : null}
       {capacity?.overflow ? (
         <p className='set-hint'>
           上限只限制新会话。老会话回到原账号时可多出表里填的个数，单独改过的账号也按套餐。
@@ -528,6 +535,11 @@ function TableView({
                   const id = `${base}-${cell.path}`
                   const problem = store.problem(cell.path)
                   const value = store.value(cell.path)
+                  const warmHint =
+                    capacity &&
+                    vendor === 'openai' &&
+                    !problem &&
+                    planWarmHint(cell.path, store.value)
                   return (
                     <td
                       key={cell.path}
@@ -537,7 +549,13 @@ function TableView({
                         row={cell}
                         id={id}
                         disabled={disabled || value === undefined}
-                        describedBy={problem ? `${id}-error` : undefined}
+                        describedBy={
+                          problem
+                            ? `${id}-error`
+                            : warmHint
+                              ? `${id}-limit`
+                              : undefined
+                        }
                       />
                       {capacity ? (
                         <i
@@ -551,6 +569,11 @@ function TableView({
                           style={percent(value, 1)}
                           aria-hidden='true'
                         />
+                      ) : null}
+                      {warmHint ? (
+                        <p className='set-hint' id={`${id}-limit`}>
+                          {warmHint}
+                        </p>
                       ) : null}
                       {problem ? (
                         <p id={`${id}-error`} className='set-error'>

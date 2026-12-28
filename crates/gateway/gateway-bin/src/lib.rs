@@ -20,6 +20,7 @@ pub mod p2_routes;
 pub mod proxy;
 pub mod route_manifest;
 pub mod scheduler_runtime;
+pub mod shutdown;
 pub mod telemetry;
 pub mod wiring;
 
@@ -45,7 +46,7 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::ApiKeyAuthRecord;
+    use gateway_store::{ApiKeyAuthRecord, AuthStore, BillingDelta};
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -397,6 +398,8 @@ mod tests {
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
+        assert_eq!(body["billing_uncharged_requests"], 0);
+        assert_eq!(body["billing_staged_bills"], 0);
     }
 
     #[tokio::test]
@@ -449,6 +452,15 @@ mod tests {
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
             .await;
+        // Nothing charges any more. A bill without a hold tells the two counts apart.
+        assert!(runtime.store.auth.stage_billing_overlay(&BillingDelta {
+            api_key_id: CompactString::const_new("stats"),
+            requests: 1,
+            ..BillingDelta::default()
+        }));
+        let snap = collector.snapshot();
+        assert_eq!(snap.billing_uncharged_requests, 0);
+        assert_eq!(snap.billing_staged_bills, 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

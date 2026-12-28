@@ -1021,6 +1021,14 @@ impl ControlPlaneRuntime {
             Arc::clone(&p6_runtime),
         );
 
+        let client_release_tracker =
+            Arc::new(crate::cp_wire::client_releases::ClientReleaseTracker::new(
+                wired.vm2_risk_engine().client_releases(),
+            ));
+        let _ = routing_hooks
+            .client_releases
+            .set(Arc::clone(&client_release_tracker));
+
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
             extension: extensions.panel.take(),
             // A process can verify local route ownership, but only the operator can
@@ -1054,6 +1062,7 @@ impl ControlPlaneRuntime {
             credentials: Arc::clone(&credentials),
             price_catalog: Arc::clone(&wired.price_catalog),
             spec_registry: Arc::clone(&wired.spec_registry),
+            client_releases: Some(Arc::clone(&client_release_tracker)),
             host_memory: Arc::clone(&host_memory),
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
             distill_factory: Some(wired.vm2_risk_engine().distill_factory().clone()),
@@ -1392,6 +1401,25 @@ impl ControlPlaneRuntime {
 
         // Built-in panel plugins (`plugin-openai-degraded`).
         crate::cp_wire::plugins::register_jobs(&jobs, Arc::clone(&gateway_plugins));
+
+        // Client release tracker (`routing.compatibility.client_version_gate`):
+        // polls official Claude CLI & Desktop latest releases off the request hot path.
+        let cr_tracker = Arc::clone(&client_release_tracker);
+        let cr_routing = Arc::clone(&routing);
+        jobs.register(
+            JobSpec::leader("client-release-tracker", Duration::from_secs(30))
+                .initial_delay(Duration::from_secs(2))
+                .timeout(Duration::from_secs(30)),
+            job(move |_ctx| {
+                let tracker = Arc::clone(&cr_tracker);
+                let rt = Arc::clone(&cr_routing);
+                async move {
+                    let doc = rt.current();
+                    let _ = tracker.maybe_refresh(&doc).await;
+                    Ok(JobOutcome::Done)
+                }
+            }),
+        );
 
         // Account remediation reconciler (30s), AFO sync outbox dispatcher (5s),
         // and safe resource reaper (hourly) — all Leader-only.
@@ -1816,6 +1844,24 @@ impl ControlPlaneRuntime {
         outcome.to_handover_value()
     }
 
+    /// Writes what the flushers still hold. Costs next to nothing when that is nothing.
+    async fn save_state(&self) {
+        // Only a finished handover sets this role, and a stop leaves it alone. `self.role` can say
+        // Draining although the handover timed out and no other instance took over.
+        let _ = if self.handover.role() == GatewayRole::Draining {
+            self.quota_flusher.flush_after_handover().await
+        } else {
+            self.quota_flusher.flush().await
+        };
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
+        self.host.flush_stores().await;
+        self.gemini_plane.flush_stores().await;
+    }
+
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
         self.role.set_shutting_down();
@@ -1827,22 +1873,20 @@ impl ControlPlaneRuntime {
         if let Some(handle) = self.event_bridge.lock().take() {
             handle.abort();
         }
-        let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        match self.handover.role() {
-            GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
-            GatewayRole::Draining if self.handover.bluegreen_enabled() => {
-                self.codex_supervisor.shutdown_after_handover().await;
+        // The caller may end this at any time. Jobs and kernels can take all of it, so the state
+        // is saved meanwhile, and a blocked write does not hold them up either.
+        tokio::join!(self.save_state(), async {
+            let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
+            match self.handover.role() {
+                GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
+                GatewayRole::Draining if self.handover.bluegreen_enabled() => {
+                    self.codex_supervisor.shutdown_after_handover().await;
+                }
+                _ => self.codex_supervisor.stop_all_codex_kernels().await,
             }
-            _ => self.codex_supervisor.stop_all_codex_kernels().await,
-        }
-        let _ = self.quota_flusher.flush().await;
-        let _ = crate::cp_wire::slots::flush_lifecycles(
-            &self.slots.tracker,
-            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
-        )
-        .await;
-        self.host.flush_stores().await;
-        self.gemini_plane.flush_stores().await;
+        });
+        // The last jobs, and requests which outlived the drain, can still have changed it.
+        self.save_state().await;
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }
@@ -2049,6 +2093,191 @@ mod tests {
             before + 1,
             "no echo back into gateway"
         );
+    }
+
+    /// A leader with real tables whose jobs do not run. `sql` is outside of `schema`.
+    async fn with_leader(
+        bluegreen: bool,
+        test: impl AsyncFnOnce(&Arc<ControlPlaneRuntime>, &deadpool_postgres::Object, &str),
+    ) {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let _spawn_guard = crate::codex_supervisor::TEST_FORK_LISTENER_GATE
+            .read()
+            .await;
+        let schema = format!("t_cp_stop_{}", uuid::Uuid::new_v4().simple());
+        let admin = build_pg_pool(&base, 2).unwrap();
+        let sql = admin.get().await.unwrap();
+        sql.batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .unwrap();
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let tmp = std::env::temp_dir().join(&schema);
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
+        std::fs::write(tmp.join("routing.json"), "{}").unwrap();
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir: tmp.join("data"),
+            routing_file: tmp.join("routing.json"),
+            database_url: Some(format!("{base}{sep}options=-csearch_path%3D{schema}")),
+            pg_pool_max: 4,
+            ..GatewayConfig::default()
+        };
+        vm2_store::migrations::apply_migrations(
+            &cfg.to_store_config(),
+            &vm2_store::migrations::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(SchedulerEngine::new(cfg.engine_options()));
+        // Started as a standby: no leader job writes the rows before the stop does.
+        let handover = Arc::new(HandoverCoordinator::with_options(
+            GatewayRole::Standby,
+            None,
+            cfg.data_dir.clone(),
+            bluegreen,
+            30_000,
+        ));
+        let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+        let cp = ControlPlaneRuntime::start(
+            &cfg,
+            engine,
+            &wired,
+            Arc::clone(&handover),
+            Arc::new(RouteOwnership::embedded_default()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        handover.set_role(GatewayRole::Leader);
+        test(&cp, &sql, schema.as_str()).await;
+
+        wired
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A Codex kernel that is slow to stop must not use up the time to save the state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_saves_state_while_a_kernel_is_still_stopping() {
+        with_leader(false, async |cp, sql, schema| {
+            cp.codex_supervisor.own_stubborn_per_slot_kernel("vm-slow");
+            let queue = |id: &str| {
+                let row = json!({ "account_id": id });
+                cp.quota_flusher.account(row.as_object().unwrap().clone());
+            };
+            let saved = async || -> Vec<String> {
+                let rows = sql
+                    .query(
+                        &format!("SELECT id FROM \"{schema}\".accounts ORDER BY id"),
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                rows.iter().map(|r| r.get(0)).collect()
+            };
+
+            queue("a-before");
+            let mut stop = std::pin::pin!(cp.shutdown());
+            let stopped = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
+            assert!(stopped.is_err(), "the kernel takes 4s to stop");
+            let during = saved().await;
+            queue("b-meanwhile");
+            stop.await;
+            assert_eq!(
+                (during, saved().await),
+                (
+                    vec!["a-before".to_owned()],
+                    vec!["a-before".to_owned(), "b-meanwhile".to_owned()]
+                ),
+                "saved during and after the kernel stop"
+            );
+        })
+        .await;
+    }
+
+    /// What is stored for account `a` after a stop: the quota status, the window status and the
+    /// number of allocation samples. A newer writer stored `new` before the last request ended.
+    async fn stored_after_stop(handed_over: bool) -> Option<(String, String, i64)> {
+        let mut stored = None;
+        with_leader(true, async |cp, sql, schema| {
+            let queue = |status: &str| {
+                let row = json!({ "account_id": "a", "unified": { "5h": { "status": status } } });
+                let row = row.as_object().unwrap().clone();
+                cp.quota_flusher.account(row);
+                cp.quota_flusher
+                    .window(vm2_store::repos::accounts::WindowUpdate {
+                        account_id: "a".into(),
+                        session_window_status: Some(status.into()),
+                        ..Default::default()
+                    });
+                cp.quota_flusher.allocation("a", Default::default());
+            };
+            let read = async || -> (String, String, i64) {
+                let sql_text = format!(
+                    "SELECT extra::jsonb #>> '{{unified,5h,status}}', session_window_status,
+                            (SELECT count(*) FROM \"{schema}\".account_allocations)
+                     FROM \"{schema}\".accounts WHERE id='a'"
+                );
+                let row = sql.query_one(&sql_text, &[]).await.unwrap();
+                (row.get(0), row.get(1), row.get(2))
+            };
+            queue("old");
+            if handed_over {
+                cp.stop_leader_jobs_for_handover();
+                let released = cp
+                    .handover
+                    .handle_sigusr1_bluegreen(
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        async { (true, Vec::new()) },
+                        cp.finish_handover_demote(),
+                    )
+                    .await;
+                assert!(released);
+            } else {
+                cp.quota_flusher.flush().await.unwrap();
+            }
+            assert_eq!(read().await, ("old".into(), "old".into(), 1));
+            sql.batch_execute(&format!(
+                "UPDATE \"{schema}\".accounts SET session_window_status='new',
+                        extra='{{\"unified\":{{\"5h\":{{\"status\":\"new\"}}}}}}' WHERE id='a'"
+            ))
+            .await
+            .unwrap();
+            // The answer to a request which this instance still had to finish.
+            queue("late");
+            cp.handover.set_shutting_down(true);
+            cp.shutdown().await;
+            cp.handover.stop_load_writer(true);
+            stored = Some(read().await);
+        })
+        .await;
+        stored
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_after_a_handover_keeps_the_newer_quota_and_adds_the_samples() {
+        if let Some(stored) = stored_after_stop(true).await {
+            assert_eq!(stored, ("new".into(), "new".into(), 2));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_without_a_handover_writes_the_quota() {
+        if let Some(stored) = stored_after_stop(false).await {
+            assert_eq!(stored, ("late".into(), "late".into(), 2));
+        }
     }
 
     /// End to end on PG18 (+ Redis 8 when `TEST_REDIS_URL` is set): an active key served from

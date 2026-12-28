@@ -17,8 +17,8 @@
 //!   `proxy_pool_config.ipv6_enabled === true`, read from the exit controller's pool config like the
 //!   panel instead of a hard-coded `false`.
 //! * [`dead_slot_reap`]: `routingConfig.dead_slot_reap` (server.mjs:1428-1431), normalized.
-//! * [`refresh_slot_ref`] / [`refresh_slot_ref_with`] / [`oauth_slot_ref`]: the refresh single
-//!   writer's view of a slot's CLI home and bound egress.
+//! * [`refresh_slot_ref`] / [`oauth_slot_ref`]: the refresh single writer's view of a slot's CLI
+//!   home and bound egress.
 
 use serde_json::Value;
 use std::sync::{Arc, Weak};
@@ -92,25 +92,18 @@ pub fn write_whole_record(vm: &mut JsObject, f: impl FnOnce(&mut Value)) -> Patc
 }
 
 /// `proxy_pool_config.ipv6_enabled === true` of the live exit controller (`false` when the pool
-/// is gone or cannot be read from this thread).
+/// is gone, stays busy for five seconds or cannot be read from this thread).
 pub fn pool_ipv6_enabled(svc: Option<&ProxyService>) -> bool {
     let Some(svc) = svc else {
         return false;
     };
-    if let Ok(ctl) = svc.ctl.try_lock() {
-        return ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
-    }
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    svc.ctl.lock().await.pool.config.get("ipv6_enabled")
-                        == Some(&JsValue::Bool(true))
-                })
-            })
-        }
-        _ => false,
-    }
+    let Some(ctl) = crate::cp_wire::gemini::exit_ctl(svc) else {
+        tracing::warn!(
+            "[proxy] the proxy pool is busy: the IPv6 switch could not be read and counts as off for this call, whatever it is set to"
+        );
+        return false;
+    };
+    crate::cp_wire::egress::ipv6_enabled(Some(&ctl.pool.config))
 }
 
 /// `normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)`.
@@ -118,27 +111,19 @@ pub fn dead_slot_reap(routing: &Value) -> vm2_oauth::revocation::DeadSlotReapCon
     vm2_oauth::revocation::normalize_dead_slot_reap_config(routing.get("dead_slot_reap"))
 }
 
-/// The refresh slot of a record: `<project>/vms/<id>/cli-home` + the egress view of its proxy
-/// with IPv6 exits treated as off (the panel's terminal / usage callers through
-/// [`oauth_slot_ref`]; the refresh monitor and in-hop refresh use [`refresh_slot_ref_with`]).
+/// The refresh slot of a record: `<project>/vms/<id>/cli-home` + the egress view of its proxy.
+/// Only an exit the IPv6 rule blocks asks for the switch (`configuredIpv6Enabled()`,
+/// proxy-policy.mjs:5-12), so the others never wait for the pool lock.
 pub fn refresh_slot_ref(
     project_root: &std::path::Path,
     id: &str,
     vm: &Value,
-) -> vm2_oauth::refresh::SlotRef {
-    refresh_slot_ref_with(project_root, id, vm, false)
-}
-
-/// [`refresh_slot_ref`] with `proxyBlockedReason(vm.proxy)` reading the configured IPv6 switch
-/// (`configuredIpv6Enabled()`, proxy-policy.mjs:5-12).
-pub fn refresh_slot_ref_with(
-    project_root: &std::path::Path,
-    id: &str,
-    vm: &Value,
-    ipv6_enabled: bool,
+    ipv6_enabled: impl FnOnce() -> bool,
 ) -> vm2_oauth::refresh::SlotRef {
     let proxy = vm.get("proxy");
-    let egress = if let Some(r) = vm2_oauth::monitor::proxy_blocked_reason(proxy, ipv6_enabled) {
+    let blocked =
+        vm2_oauth::monitor::proxy_blocked_reason(proxy, false).filter(|_| !ipv6_enabled());
+    let egress = if let Some(r) = blocked {
         vm2_oauth::worker::EgressView::Blocked(r.into())
     } else if vm2_oauth::monitor::is_local_egress_proxy(proxy) {
         vm2_oauth::worker::EgressView::Local(local_egress_url(vm).map_err(str::to_owned))
@@ -157,11 +142,14 @@ pub fn refresh_slot_ref_with(
 }
 
 /// The refresh single writer's view of a slot: its home and its exit (`resolvePanelOauthEgress`:
-/// blocked, local egress, or the bound SOCKS5; none = fail closed).
+/// blocked, local egress, or the bound SOCKS5; none = fail closed) under the live pool switch.
 pub fn oauth_slot_ref(
     project_root: &std::path::Path,
     vm: &Value,
+    proxies: &ProxyService,
 ) -> Option<vm2_oauth::refresh::SlotRef> {
     let id = vm.get("id")?.as_str()?;
-    Some(refresh_slot_ref(project_root, id, vm))
+    Some(refresh_slot_ref(project_root, id, vm, || {
+        pool_ipv6_enabled(Some(proxies))
+    }))
 }

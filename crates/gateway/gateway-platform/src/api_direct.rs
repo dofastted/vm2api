@@ -3725,7 +3725,10 @@ fn extract_chat_stream_error(err_val: &Value) -> CanonicalStreamError {
 
     let is_ctx = code == "context_length_exceeded" || is_context_length_exceeded_message(&message);
     let status = explicit_status.unwrap_or({
-        if is_ctx || err_type == "invalid_request_error" || code == "invalid_request" {
+        if is_ctx
+            || err_type == "invalid_request_error"
+            || matches!(code, "invalid_request" | "upstream_invalid_request")
+        {
             400
         } else if err_type == "authentication_error" || code == "authentication" {
             401
@@ -3743,7 +3746,9 @@ fn extract_chat_stream_error(err_val: &Value) -> CanonicalStreamError {
             502
         }
     });
-    let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
+    let retryable = (matches!(status, 429 | 502 | 503 | 504)
+        || (status == 400 && err_val.get("retryable") == Some(&Value::Bool(true))))
+        && !is_ctx;
 
     CanonicalStreamError {
         code: CompactString::new(code),

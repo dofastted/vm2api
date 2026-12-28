@@ -64,7 +64,7 @@ const ACCENTS: Record<Accent, { glow: string; iconBg: string; text: string }> =
     },
   }
 
-export type MetricComparison = {
+type MetricComparison = {
   value: number
   label: string
   isPercentage?: boolean

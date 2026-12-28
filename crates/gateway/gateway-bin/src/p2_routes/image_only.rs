@@ -6,6 +6,7 @@ use super::{
     ActionRisk, ImageBridgeRendered, ImageRouteError, MAX_ACTION_RESPONSE_BYTES,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_sanitized_codex_op_headers, codex_account_ref,
+    image_keepalive::{self, Heartbeat},
     image_routes::{ImageSnapshot, eligible_image_routes},
     images_request_from_turn, map_remote_image_materialize_error, materialize_images_request_body,
     normalize_gemini_image_outbound_body, prepare_image_acquire, prepare_redacted_action_body,
@@ -21,7 +22,9 @@ use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageModelSpec, ImageOperation, ImageProvider, WireProtocol};
 use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_store::{ApiKeyAuthRecord, IMAGE_ALL_RESOURCES, VmRuntimeRecord};
-use gateway_upstream::{CodexBodyStream, LeaseGuard};
+use gateway_upstream::{
+    CodexBodyStream, LeaseGuard, PreCommitKeepalivePlan, effective_image_timeout,
+};
 use serde_json::{Value, json};
 use settlement::Settlement;
 use tokio::time::Instant;
@@ -39,7 +42,7 @@ pub(crate) struct ImageRequest {
     kind: &'static str,
     body: Value,
     n: u32,
-    stream: bool,
+    pub stream: bool,
     bridge: bool,
     include_usage: bool,
 }
@@ -175,6 +178,10 @@ impl ImageRequest {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an admitted request carries its identity, time limit and keepalive"
+    )]
     pub(crate) async fn execute(
         mut self,
         dp: &GatewayDataPlane,
@@ -183,6 +190,7 @@ impl ImageRequest {
         id: &str,
         inflight: InflightGuard,
         deadline: Instant,
+        keepalive: Option<&PreCommitKeepalivePlan>,
     ) -> Result<Response, Response> {
         let (permit, key) = acquire_action_conc_and_recheck_quota(
             dp,
@@ -255,11 +263,14 @@ impl ImageRequest {
             .acquire_with_deadline(acquire, Some(deadline))
             .await
             .map_err(schedule_error_to_response)?;
-        let mut lease = Some(LeaseGuard::with_node(
-            dp.engine.clone(),
-            selected.lease_id.clone(),
-            selected.selected_node.node_key.clone(),
-        ));
+        let mut lease = Some(
+            LeaseGuard::with_node(
+                dp.engine.clone(),
+                selected.lease_id.clone(),
+                selected.selected_node.node_key.clone(),
+            )
+            .renewing(),
+        );
         // A conflicting downgrade is refused inside the review; an image key never reselects.
         let passed = risk.review(dp, &selected, &mut lease, deadline).await?;
         let (true, Some(mut lease)) = (passed, lease) else {
@@ -315,6 +326,10 @@ impl ImageRequest {
         )
         .await?;
         let (first, idle, _) = action_timeouts_for_codex(dp);
+        let (first, idle) = (
+            effective_image_timeout(first),
+            effective_image_timeout(idle),
+        );
         let upstream = if google {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -325,6 +340,7 @@ impl ImageRequest {
                 "x-account-id",
                 HeaderValue::from_str(&target.account_id).map_err(|_| invalid())?,
             );
+            bill.outcome = "cancelled";
             dp.failover
                 .gemini_client()
                 .dispatch_images(
@@ -347,6 +363,7 @@ impl ImageRequest {
             let vm = vm
                 .as_deref()
                 .ok_or_else(|| ImageRouteError::Unavailable.into_response())?;
+            bill.outcome = "cancelled";
             let generation = resolve_codex_env_generation(dp, vm).await;
             let headers = build_sanitized_codex_op_headers(
                 &parts.headers,
@@ -373,6 +390,7 @@ impl ImageRequest {
                 .await
                 .map(|r| (r.status, r.headers, r.body))
         };
+        bill.outcome = "failed";
         let (status, headers, body) = upstream.map_err(|err| {
             bill.row.upstream_status = Some(i32::from(err.http_status()));
             // Dedicated image grants cannot reselect after releasing this lease.
@@ -418,14 +436,19 @@ impl ImageRequest {
         {
             let reader = delivery::EventReader::new(body, &headers);
             if bill.quote.rates.is_none() {
-                return delivery::stream_fixed(reader, bill, connection, deadline, lease).await;
+                let beat = Heartbeat::new(keepalive);
+                return delivery::stream_fixed(reader, bill, connection, deadline, lease, beat)
+                    .await;
             }
             bill.outcome = "cancelled";
             let result = delivery::read_sse(reader, &mut bill).await;
             bill.outcome = "failed";
             result?
         } else {
-            let mut payload = self.read_json(body).await.map_err(|rejection| {
+            bill.outcome = "cancelled";
+            let payload = self.read_json(body).await;
+            bill.outcome = "failed";
+            let mut payload = payload.map_err(|rejection| {
                 rejection.warn(&bill, "JSON", None);
                 broken()
             })?;

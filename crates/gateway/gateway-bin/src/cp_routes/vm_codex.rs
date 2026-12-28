@@ -716,6 +716,9 @@ pub async fn refresh_codex_slot_tokens(
             &grant,
         )
         .await?;
+        if let Ok(Some(record)) = cp.vm_store.read(vm_id) {
+            sync_changed_plan(cp, vm_id, vm, &to_serde(&JsValue::Object(record))).await;
+        }
         return Ok(outcome);
     }
     // Share the data plane's per-slot refresh mutex so concurrent panel probes/catalog syncs
@@ -1797,6 +1800,21 @@ fn probe_runtime_record(
     }
 }
 
+async fn sync_changed_plan(cp: &CpRoutesState, id: &str, before: &Value, after: &Value) {
+    use vm2_core::routing::capacity::openai_key;
+    if openai_key(before) != openai_key(after)
+        && cp.codex_supervisor.mode() == CodexKernelMode::Shared
+    {
+        let result = cp
+            .codex_supervisor
+            .reload_account_warm(&cp.routing.current(), id)
+            .await;
+        if result["status"] != "applied" {
+            tracing::warn!(vm_id = id, status = ?result["status"], "Codex account limits not confirmed after plan change");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persist_quota_snapshot_and_runtime(
     cp: &CpRoutesState,
@@ -1855,6 +1873,9 @@ async fn persist_quota_snapshot_and_runtime(
     .ok_or_else(|| QuotaFail::new(500, "vm_patch_failed", "保存额度失败"))?;
     if refresh_grant(&patched) != grant {
         return Err(stale());
+    }
+    if written {
+        sync_changed_plan(cp, vm_id, &slot.vm, &patched).await;
     }
     if !written {
         tracing::info!(

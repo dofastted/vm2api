@@ -263,7 +263,7 @@ describe('classifyMaintenanceSubmitError', () => {
 })
 
 describe('CRAGGemini one-click download and system install UI', () => {
-  function renderWithCatalog(status: MaintenanceStatus) {
+  function renderWithCatalog(status: MaintenanceStatus, subscribed = true) {
     const client = new QueryClient()
     client.setQueryData(maintenanceQueryOptions.queryKey, status)
     client.setQueryData(['panel', 'gemini-environments'], {
@@ -273,7 +273,7 @@ describe('CRAGGemini one-click download and system install UI', () => {
     client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
       products: {
         crag: { download_available: false },
-        craggemini: { download_available: true },
+        craggemini: { download_available: subscribed },
       },
     })
     client.setQueryData(artifactCatalogQueryKey('craggemini'), {
@@ -294,6 +294,12 @@ describe('CRAGGemini one-click download and system install UI', () => {
             'crag-license-public.pem': { size: 113, sha256: 'd'.repeat(64) },
             'manifest.json': { size: 3200, sha256: 'e'.repeat(64) },
           },
+        },
+        {
+          tag: 'payload-2026.12.05-gemini-0.6.12',
+          version: '0.6.12',
+          channel: 'stable',
+          assets: {},
         },
       ],
     })
@@ -338,6 +344,62 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(bootstrapHtml).toContain('下载完整安装包 (.tar.gz)')
     expect(bootstrapHtml).toContain('复制一键安装命令')
     expect(bootstrapHtml).toContain('sudo bash install.sh')
+  })
+
+  test('a host without a bundled release offers the versions of the subscription', () => {
+    const versions = (
+      overrides: Partial<MaintenanceSnapshot>,
+      subscribed = true
+    ) =>
+      renderWithCatalog(baseSnapshot(overrides), subscribed).split(
+        '>版本</h3>'
+      )[1]
+    const updateButton = (html: string) =>
+      /<button[^>]*>(?=(?:(?!<\/button>).)*更新 CRAGGemini)/.exec(html)?.[0]
+    const payload = (version: string | null) => ({
+      state: version ? 'installed' : 'not_configured',
+      version,
+      cli_version: version ? '1.6.0' : null,
+      activation_required: false,
+      issue: null,
+    })
+
+    // Two versions are newer; the newest is chosen without a click.
+    const older = versions({
+      supports_remote_releases: true,
+      payload: payload('0.6.11'),
+    })
+    expect(older).toContain('更新到')
+    expect(older).not.toContain('没有可更新的版本')
+    expect(updateButton(older)).toBeDefined()
+    expect(updateButton(older)).not.toContain('disabled=""')
+
+    // Nothing is installed: the version can be installed, not updated to.
+    const fresh = versions({
+      supports_remote_releases: true,
+      payload: payload(null),
+    })
+    expect(fresh).not.toContain('没有可更新的版本')
+    expect(updateButton(fresh)).toContain('disabled=""')
+
+    const newer = versions({
+      supports_remote_releases: true,
+      payload: payload('0.6.14'),
+    })
+    expect(newer).toContain('没有适合这台宿主的版本')
+    expect(updateButton(newer)).toContain('disabled=""')
+
+    const unsubscribed = versions(
+      { supports_remote_releases: true, payload: payload('0.6.11') },
+      false
+    )
+    expect(unsubscribed).toContain('订阅 CRAGGemini 后可以在这里选择版本')
+    expect(updateButton(unsubscribed)).toContain('disabled=""')
+
+    // A host that only takes local packages is not offered downloads.
+    expect(versions({ payload: payload('0.6.12') })).toContain(
+      '没有可更新的版本'
+    )
   })
 
   test('GeminiTestPanelFallback renders form-section loading skeleton with status semantics', () => {

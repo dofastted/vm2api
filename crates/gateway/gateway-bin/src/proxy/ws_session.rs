@@ -1,7 +1,7 @@
 use super::ws_codec::{
-    RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES, RESPONSES_WS_REPLAY_MAX_ITEMS,
-    WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay, WsTurnObserver,
-    codex_upstream_transport_is_http, decode_ws_response_create_frame,
+    CodexWindow, RESPONSES_WS_QUEUE_LIMIT, RESPONSES_WS_REPLAY_MAX_BYTES,
+    RESPONSES_WS_REPLAY_MAX_ITEMS, WS_UPGRADE_SCOPED_SESSION_HEADERS, WsConnectionReplay,
+    WsTurnObserver, codex_upstream_transport_is_http, decode_ws_response_create_frame,
     interrupt_target_response_id, is_responses_websocket_enabled, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_error_frame,
     ws_error_frame_value, ws_extract_request_defaults, ws_frame_body_session_fields,
@@ -32,6 +32,7 @@ use gateway_upstream::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -84,12 +85,15 @@ pub(super) fn resolve_ws_turn_replay(
         {
             return Err(ws_previous_not_found());
         }
-        if implicit.is_some() {
+        // A replacement is complete in this frame. Do not ask the global store to
+        // prepend the old turn, and record the new response as a local snapshot.
+        let replacement = implicit.is_some() && replay.is_codex_replacement(body_map);
+        if implicit.is_some() && !replacement {
             body_map.insert("previous_response_id".into(), json!(id));
         }
         return Ok(WsTurnReplayResolution {
             ws_chain_session_id: metadata.root_session_id.as_ref().map(ToString::to_string),
-            used_prev_store_fallback: true,
+            used_prev_store_fallback: !replacement,
             metadata: Some(metadata),
         });
     }
@@ -122,8 +126,11 @@ pub(super) fn remember_ws_turn_replay(
     request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     ws_chain_session_id: Option<String>,
     is_warmup: bool,
+    window: Option<CodexWindow>,
     metadata: ResponseMetadata,
 ) {
+    // Commit the window only when its response is recorded, never on a failed request.
+    replay.last_codex_window = if is_warmup { None } else { window };
     // A turn admitted via `PreviousResponseStore` fallback keeps its raw delta `input` and
     // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
     // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
@@ -476,7 +483,7 @@ pub(super) async fn handle_responses_websocket(
                 raw_token,
                 rate_limiter,
                 max_body_bytes,
-                inflight,
+                Arc::new(inflight),
             )
             .await;
         })
@@ -494,7 +501,7 @@ async fn run_responses_ws_session(
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
     max_body_bytes: usize,
-    _inflight: InflightGuard,
+    inflight: Arc<dyn std::any::Any + Send + Sync>,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
@@ -671,6 +678,7 @@ async fn run_responses_ws_session(
             .get("input")
             .cloned()
             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let turn_window = CodexWindow::from_frame(&body_map);
         let turn_session_fields = ws_frame_body_session_fields(&body_map);
         let turn_request_defaults = ws_extract_request_defaults(&body_map);
         let vendor = gateway_upstream::request_vendor(
@@ -803,6 +811,7 @@ async fn run_responses_ws_session(
                 turn_request_defaults,
                 ws_chain_session_id,
                 true,
+                turn_window,
                 metadata,
             );
             let mut send_failed = false;
@@ -873,7 +882,15 @@ async fn run_responses_ws_session(
 
         let mut exec_fut = Box::pin(
             dp.failover
-                .execute_unified_with_replay(u_ctx, None, None, None, None, metadata),
+                // The turn may outlive this session: a stop waits for its settlement too.
+                .execute_unified_with_replay(
+                    u_ctx,
+                    None,
+                    None,
+                    Some(Arc::clone(&inflight)),
+                    None,
+                    metadata,
+                ),
         );
         let mut client_closed = false;
         let mut turn_cancelled = false;
@@ -1079,6 +1096,7 @@ async fn run_responses_ws_session(
                             turn_request_defaults,
                             ws_chain_session_id,
                             false,
+                            turn_window,
                             stream_resp.response_metadata,
                         );
                     }

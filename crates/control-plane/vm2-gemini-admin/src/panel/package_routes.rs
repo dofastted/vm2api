@@ -381,7 +381,7 @@ impl GeminiPanel {
                 return Ok(Err(fail(
                     409,
                     "gemini_no_unique_proxy",
-                    "没有可用的独立出口代理（每个 Gemini 账号需独占不同出口 IP）",
+                    "没有可用的 Gemini 代理名额",
                 )));
             };
             *proxy_id = picked.clone();

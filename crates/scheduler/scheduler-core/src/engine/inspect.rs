@@ -130,6 +130,12 @@ impl SchedulerEngine {
             .and_then(|rt| rt.live_quota_reset_7d_at_ms())
     }
 
+    pub fn codex_degraded(&self, node_key: &str) -> bool {
+        self.nodes
+            .get(node_key)
+            .is_some_and(|rt| rt.inner.lock().codex_degraded())
+    }
+
     /// Read-only `(used, pending)` daily new-session counts for panel observability.
     pub fn daily_session_counts(
         &self,

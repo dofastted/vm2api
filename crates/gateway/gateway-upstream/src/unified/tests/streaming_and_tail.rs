@@ -243,6 +243,16 @@ pub(super) fn non_stream_collection_ignores_ping_and_malformed_starts() {
     assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
     assert_eq!(effective_pre_commit_deadline_ms(120_000, true), 120_000);
     assert_eq!(effective_pre_commit_deadline_ms(150, false), 150);
+
+    // Images get 300s, and no default upstream timeout ends them earlier.
+    assert_eq!(crate::effective_image_deadline_ms(120_000), 300_000);
+    assert_eq!(crate::effective_image_deadline_ms(150), 150);
+    for (configured, expected) in [(180, 300), (600, 600), (5, 5)] {
+        assert_eq!(
+            crate::effective_image_timeout(Duration::from_secs(configured)),
+            Duration::from_secs(expected)
+        );
+    }
 }
 
 pub(super) fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {

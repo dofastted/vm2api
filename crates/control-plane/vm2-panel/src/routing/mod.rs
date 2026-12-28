@@ -35,6 +35,7 @@ pub struct Applied {
     pub rpm: Value,
     pub kernel_persona: Value,
     pub kernel_reload: Value,
+    pub ws_warm_reload: Value,
     pub telemetry_sync: Value,
     pub gemini_sync: Value,
 }
@@ -54,6 +55,9 @@ pub struct TelemetryChange {
 /// "nothing to do" values.
 #[async_trait]
 pub trait RoutingHooks: Send + Sync {
+    async fn ws_warm_reload(&self, _routing: &Value) -> Value {
+        json!({"status":"failed"})
+    }
     async fn capacity_slots(&self, _routing: &Value, _vendor: &str, _apply: bool) -> Value {
         json!({"updated":0,"skipped":0,"failed":0})
     }
@@ -65,6 +69,8 @@ pub trait RoutingHooks: Send + Sync {
     fn quota_cooldown_revalidation(&self, _cfg: &Value) {}
     /// `getWarmup()?.setConfig(warmup)`.
     fn warmup(&self, _cfg: &Value) {}
+    /// `clientReleaseTracker.start(cfg.refresh_minutes)` when `compatibility.client_version_gate` is saved.
+    fn client_version_gate(&self, _cfg: &Value) {}
     /// `configureSlotCapacity(slot_capacity)`.
     fn slot_capacity(&self, _cfg: &Value) {}
     /// `stickyRouter.reloadConfig` + `accountQuota.reloadConfig` + `dailySessionGate.reloadConfig`
@@ -472,6 +478,14 @@ impl RoutingRuntime {
         }
         let _turn = self.queue.lock().await;
         let cur = self.current();
+        // Retry against current intent, never replay an older tab's saved patch.
+        let retry_accounts = body == json!({"ws_warm_sync":true,"accounts":true});
+        if retry_accounts || body == json!({"ws_warm_sync":true}) {
+            let mut data = config::public_routing_config(&cur);
+            data["ws_warm_reload"] = self.hooks.ws_warm_reload(&cur).await;
+            self.receipt(&mut data, &cur, true).await;
+            return Ok(data);
+        }
         if body.get("capacity_action").is_some() {
             return self.capacity_action(&cur, &body).await;
         }
@@ -539,6 +553,9 @@ impl RoutingRuntime {
             .as_object()
             .cloned()
             .unwrap_or_default();
+        if !applied.ws_warm_reload.is_null() {
+            data.insert("ws_warm_reload".into(), applied.ws_warm_reload);
+        }
         data.insert("applied_rpm".into(), applied.rpm);
         data.insert("kernel_persona".into(), applied.kernel_persona);
         data.insert("telemetry_sync".into(), applied.telemetry_sync);
@@ -761,6 +778,13 @@ impl RoutingRuntime {
                     let base = prop(prev_c.as_ref(), key).filter(|v| v.is_object());
                     set(&mut nc, key, Value::Object(merge2(base, Some(patch))));
                 }
+            }
+            if cpm.contains_key("client_version_gate") {
+                let merged_gate = vm2_admission::merge_client_version_gate_patch(
+                    prop(prev_c.as_ref(), "client_version_gate"),
+                    cpm.get("client_version_gate"),
+                );
+                set(&mut nc, "client_version_gate", merged_gate);
             }
             nc.shift_remove("persona_rules");
             nc.shift_remove("persona_leak_append");
@@ -1093,6 +1117,13 @@ impl RoutingRuntime {
             h.warmup(&r["warmup"]);
             self.record("warmup", r["warmup"].clone());
         }
+        if plain_object(prop(b, "compatibility"))
+            .is_some_and(|m| m.contains_key("client_version_gate"))
+        {
+            let gate_cfg = vm2_admission::client_version_gate_from_routing(Some(r));
+            h.client_version_gate(&gate_cfg);
+            self.record("client_version_gate", gate_cfg);
+        }
         if present("notify") {
             if let Some(n) = &self.notify {
                 n.set_config(&r["notify"]);
@@ -1110,6 +1141,23 @@ impl RoutingRuntime {
         let pool_cfg = pool_scheduler_config(r);
         h.scheduler_reload(r, &pool_cfg);
         self.record("scheduler_reload", pool_cfg);
+        // Never use the Claude projection or a sparse patch as the effective OpenAI policy.
+        let ws_warm_reload = if [
+            "/codex/ws_limits/warm_target",
+            "/codex/upstream_transport",
+            "/codex/quota/max_sessions",
+            "/vendors/openai/session",
+            "/vendors/openai/scheduler/max_primary_sessions",
+            "/vendors/openai/scheduler/account_max_concurrency",
+            "/vendors/openai/scheduler/websocket_enabled",
+        ]
+        .iter()
+        .any(|p| body.pointer(p).is_some())
+        {
+            h.ws_warm_reload(r).await
+        } else {
+            Value::Null
+        };
         let anthropic = vendors::project(r, "anthropic");
         let idle_changed = vm2_core::config::stream_idle_timeout_ms(
             Some(&anthropic),
@@ -1279,6 +1327,7 @@ impl RoutingRuntime {
             rpm,
             kernel_persona,
             kernel_reload,
+            ws_warm_reload,
             telemetry_sync,
             gemini_sync,
         }

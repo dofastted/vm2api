@@ -490,7 +490,12 @@ function PriorityText({ vm }: { vm: Vm }) {
   if (!Number.isInteger(level) || level < 1 || level > 10) {
     return <span title='没有调度优先级'>P—</span>
   }
-  const mode = vm.schedule_level_mode === 'manual' ? '手动' : '自动'
+  const mode =
+    vm.schedule_level_mode === 'fixed'
+      ? '降智固定'
+      : vm.schedule_level_mode === 'manual'
+        ? '手动'
+        : '自动'
   return (
     <span title={`${mode} · 有效值 ${level}（1–10，数字越大越优先）`}>
       <b>P{level}</b> <small>{mode}</small>

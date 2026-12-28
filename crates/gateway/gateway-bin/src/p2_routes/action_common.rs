@@ -509,6 +509,33 @@ fn action_block_response(http_status: u16, code: &str, message: &str) -> Respons
     resp
 }
 
+/// Time an image request may still wait for accounts, over all of its attempts.
+pub(super) struct QueueBudget(Option<Duration>);
+
+impl QueueBudget {
+    pub(super) fn new(protocol: &str) -> Self {
+        let max = Duration::from_millis(gateway_upstream::IMAGE_QUEUE_WAIT_MAX_MS);
+        Self((protocol == "openai.images").then_some(max))
+    }
+
+    pub(super) fn spent(&self) -> bool {
+        self.0.is_some_and(|left| left.is_zero())
+    }
+
+    /// The next wait. A spent budget still leaves time to take an account which is free.
+    pub(super) fn wait_ms(&self, remaining_ms: u64) -> u64 {
+        self.0.map_or(remaining_ms, |left| {
+            remaining_ms.min(left.as_millis().max(1_000) as u64)
+        })
+    }
+
+    pub(super) fn charge(&mut self, since: tokio::time::Instant) {
+        if let Some(left) = &mut self.0 {
+            *left = left.saturating_sub(since.elapsed());
+        }
+    }
+}
+
 pub(crate) struct ActionAcquireSpec<'a> {
     pub(crate) request_id: CompactString,
     pub(crate) image_route: Option<&'a ImageRoute>,
@@ -671,7 +698,12 @@ pub(crate) fn build_action_acquire_request(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
-        max_wait_ms,
+        max_wait_ms: if protocol == "openai.images" {
+            // The image deadline covers a long generation, not a long queue.
+            max_wait_ms.map(|ms| ms.min(gateway_upstream::IMAGE_QUEUE_WAIT_MAX_MS))
+        } else {
+            max_wait_ms
+        },
         requested_image_count: requested_image_count_for_action(protocol, codex_body),
         ..Default::default()
     })
@@ -1627,6 +1659,21 @@ pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Dur
 #[cfg(test)]
 mod action_desensitize_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn image_attempts_share_one_queue_budget() {
+        let mut queue = QueueBudget::new("openai.images");
+        assert_eq!(queue.wait_ms(300_000), 55_000);
+        for left in [15_000, 1_000] {
+            let since = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            queue.charge(since);
+            assert_eq!(queue.wait_ms(300_000), left);
+        }
+        assert!(queue.spent());
+        assert_eq!(queue.wait_ms(200), 200);
+        assert_eq!(QueueBudget::new("openai.search").wait_ms(120_000), 120_000);
+    }
 
     #[test]
     fn desensitize_action_terminal_outcome_maps_401_to_503_pool_unavailable() {

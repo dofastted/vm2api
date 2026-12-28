@@ -26,7 +26,7 @@ const NAME_COLOR: Record<string, string> = {
 /** 终端风格的近 5 分钟活跃会话（hub LiveSessionsPanel）。点一行跳到按该会话过滤的日志。 */
 export function LiveSessionsPanel({ className }: { className?: string }) {
   const navigate = useNavigate()
-  const query = useQuery(activeSessionsQueryOptions(5, 12))
+  const query = useQuery(activeSessionsQueryOptions())
   const sessions = query.data?.sessions ?? []
   const total = query.data?.total ?? sessions.length
   const now = query.dataUpdatedAt || Date.now()
@@ -59,7 +59,7 @@ export function LiveSessionsPanel({ className }: { className?: string }) {
           </div>
           {query.data ? (
             <p className='mt-1 font-mono text-xs font-medium text-primary'>
-              近 5 分钟 · 共 {total} 个
+              近 5 分钟（含进行中）· 共 {total} 个
               {total > sessions.length ? ` · 显示 ${sessions.length} 个` : ''}
             </p>
           ) : null}

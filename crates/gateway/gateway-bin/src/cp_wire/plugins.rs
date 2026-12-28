@@ -34,7 +34,9 @@ use vm2_monitors::pelican_bicycle::{
 use vm2_panel::handlers::plugins::{PluginApiError, PluginRuntime, plugins_list_payload};
 use vm2_panel::handlers::slots::cache::ListCache;
 use vm2_panel::handlers::slots::patch::SlotPatchRuntime;
-use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+#[cfg(test)]
+use vm2_slot::jscompat_local::json::JsObject;
+use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::to_serde;
 use vm2_slotjobs::world::BoxFut;
 use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
@@ -43,7 +45,7 @@ use crate::cp_routes::CpRoutesState;
 use crate::cp_wire::monitors::Shared as MonitorShared;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 
-pub(crate) type DegradedUpdate = Arc<dyn Fn(scheduler_proto::NodeKey, bool) + Send + Sync>;
+pub(crate) type DegradedUpdate = Arc<dyn Fn(&PluginSlotStateRecord) + Send + Sync>;
 
 /// Production [`OpenAiDegradedWorld`] over `SlotPlane`, `MonitorShared`, `SlotPatchRuntime`,
 /// `CpRoutesState`, and `vm2_store::Store`.
@@ -69,26 +71,21 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
 
 /// The email and plan of the slot's current account: the runtime row's metadata only when it
 /// belongs to that account, through the same overlay every other reader uses (#4663 review P2-2).
-fn slot_identity(vm: &Value, runtime: Option<&Value>) -> (Option<String>, Option<String>) {
-    let view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(
-        vm,
-        runtime,
-        crate::cp_routes::CpRoutesState::now_ms() as f64,
-    );
+fn slot_identity(
+    vm: &Value,
+    runtime: Option<&Value>,
+    live_reset: Option<u64>,
+) -> (Option<String>, Option<String>, u8) {
+    let now = crate::cp_routes::CpRoutesState::now_ms() as f64;
+    let view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(vm, runtime, now);
     let codex = view.get("codex").cloned().unwrap_or(Value::Null);
     let email = str_field(&codex, "email").or_else(|| str_field(&view, "email"));
     let plan = ["plan_type", "chatgpt_plan_type"]
         .into_iter()
         .find_map(|k| str_field(&codex, k));
-    (email, plan)
-}
-
-fn schedule_level_of(v: &Value) -> Option<u8> {
-    v.pointer("/policy/priority")
-        .or_else(|| v.get("schedule_level"))
-        .and_then(Value::as_u64)
-        .filter(|&n| (1..=10).contains(&n))
-        .map(|n| n as u8)
+    let (level, _) =
+        vm2_schedcfg::codex::codex_schedule_level(&view, now, true, live_reset.map(|ms| ms as f64));
+    (email, plan, level as u8)
 }
 
 /// GPT slots, except those signed in with ChatGPT: their token is not valid for the Codex backend
@@ -110,17 +107,14 @@ pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
 }
 
 /// The healthy non-local rows a degraded slot may be switched to. A non-empty `degraded_pool_ids`
-/// limits them to that list, with no fallback to the rest of the pool. A row without a free Codex
-/// seat is left out: the switch would be refused.
+/// limits them to that list, with no fallback to the rest of the pool. Full rows are excluded.
 fn switch_candidates(
     pool: &vm2_slot::proxy_pool::Pool,
     running_by_proxy: &HashMap<String, u32>,
 ) -> Vec<ProxyCandidate> {
     let config = &pool.config;
     let ipv6_enabled = config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
-    let bind_limit =
-        vm2_panel::handlers::proxy_view::clamp_bind_limit(config.get("bind_limit"), 5.0).max(0.0)
-            as u32;
+    let bind_limit = pool.pool.bind_limit() as u32;
     let dedicated = vm2_slot::proxy_pool::degraded_pool_ids_of(config);
     let mut out = Vec::new();
     for row in pool.rows() {
@@ -148,11 +142,8 @@ fn switch_candidates(
         if !dedicated.is_empty() && !dedicated.contains(&id) {
             continue;
         }
-        if pool
-            .pool
-            .open_seats(Some(&id), vm2_slot::exit::BindPlatform::Codex)
-            == 0
-        {
+        let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len() as u32;
+        if bound_count >= bind_limit {
             continue;
         }
         let port = row.get("port").and_then(JsValue::as_f64).unwrap_or(0.0) as u16;
@@ -170,7 +161,6 @@ fn switch_candidates(
             .map(JsValue::to_js_string)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len() as u32;
         let running_vms = running_by_proxy.get(&id).copied().unwrap_or(0);
         out.push(ProxyCandidate {
             id,
@@ -235,7 +225,11 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     .ok()
                     .flatten()
                     .and_then(|r| serde_json::to_value(r).ok());
-                let (email, plan_type) = slot_identity(&val, runtime.as_ref());
+                let live_reset = self
+                    .cp_routes
+                    .engine
+                    .node_live_quota_reset_7d_at_ms(&format!("codex_vm:{id}"));
+                let (email, plan_type, level) = slot_identity(&val, runtime.as_ref(), live_reset);
                 let status = str_field(&val, "status").unwrap_or_else(|| "stopped".to_owned());
                 let schedulable = val.get("schedulable") != Some(&Value::Bool(false));
                 let proxy_id = val
@@ -271,7 +265,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     proxy_host,
                     proxy_port,
                     proxy_label,
-                    schedule_level: schedule_level_of(&val),
+                    schedule_level: Some(level),
                     plan_type,
                 });
             }
@@ -333,57 +327,10 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
 
     fn set_schedule_level<'a>(
         &'a self,
-        vm_id: &'a str,
-        level: Option<u8>,
+        _vm_id: &'a str,
+        _level: Option<u8>,
     ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async move {
-            let slots = Arc::clone(&self.slots);
-            let id = vm_id.to_owned();
-            let res = self
-                .slots
-                .lifecycle
-                .exec
-                .run(vm_id, move || async move {
-                    let patched = slots
-                        .vm_store
-                        .patch(&id, |r| {
-                            let mut policy = r
-                                .get("policy")
-                                .and_then(JsValue::as_object)
-                                .cloned()
-                                .unwrap_or_else(JsObject::new);
-                            match level {
-                                Some(lv) => {
-                                    policy.set("priority", lv as f64);
-                                }
-                                None => {
-                                    policy.remove("priority");
-                                }
-                            }
-                            r.set("policy", policy);
-                            r.set(
-                                    "updated_at",
-                                    vm2_slot::util::iso_from_ms(
-                                        vm2_jscompat::time::now_millis() as i64
-                                    ),
-                                );
-                            vm2_slot::vm_file::Patch::Mutated
-                        })
-                        .map_err(|e| e.to_string())?;
-                    let Some(vm) = patched else {
-                        return Err("vm_not_found".to_owned());
-                    };
-                    let _ =
-                        vm2_slot::lifecycle::VmPgMirror::upsert(slots.mirror.as_ref(), &vm).await;
-                    Ok(())
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            if res.is_ok() {
-                (self.on_resync)("plugin_openai_degraded_schedule_level");
-            }
-            res
-        })
+        Box::pin(async { Err("Codex schedule level is managed automatically".into()) })
     }
 
     fn switch_proxy<'a>(
@@ -553,14 +500,13 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                         .await
                         .map_err(|e| e.to_string())?;
                     committed.publish(world.store.cache().as_ref());
-                    if rec.restricted != expected.is_some_and(|r| r.restricted) {
-                        world
-                            .set_degraded_restricted(
-                                &target.id,
-                                rec.restricted,
-                                rec.restricted_reason.as_deref(),
-                            )
-                            .await?;
+                    if rec.restricted != expected.as_ref().is_some_and(|r| r.restricted)
+                        || vm2_monitors::openai_degraded::needs_recovery(&rec)
+                            != expected
+                                .as_ref()
+                                .is_some_and(vm2_monitors::openai_degraded::needs_recovery)
+                    {
+                        world.publish_degradation(&rec);
                     }
                     Ok(())
                 })
@@ -569,20 +515,9 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
         })
     }
 
-    fn set_degraded_restricted<'a>(
-        &'a self,
-        vm_id: &'a str,
-        restricted: bool,
-        _reason: Option<&'a str>,
-    ) -> BoxFut<'a, Result<(), String>> {
-        let node_key = compact_str::CompactString::from(format!("codex_vm:{vm_id}"));
-        let update_degraded = Arc::clone(&self.update_degraded);
-        let on_resync = Arc::clone(&self.on_resync);
-        Box::pin(async move {
-            update_degraded(node_key, restricted);
-            on_resync("plugin_openai_degraded_restrict");
-            Ok(())
-        })
+    fn publish_degradation(&self, rec: &PluginSlotStateRecord) {
+        (self.update_degraded)(rec);
+        (self.on_resync)("plugin_openai_degraded_restrict");
     }
 
     fn insert_run<'a>(
@@ -1654,7 +1589,7 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
 #[cfg(test)]
 mod slot_identity_tests {
     use super::*;
-    use vm2_slot::{exit::BindPlatform, proxy_pool::Pool};
+    use vm2_slot::proxy_pool::Pool;
 
     #[test]
     fn the_audio_probe_skips_slots_signed_in_with_chatgpt() {
@@ -1708,8 +1643,7 @@ mod slot_identity_tests {
             assert_eq!(found.len(), usize::from(ipv6));
         }
 
-        // The seat is counted the way the bind counts it: a Codex slot fills a row, a Claude
-        // slot does not, and a Codex limit of 0 leaves no row at all.
+        // A Codex or Claude slot takes one seat against the same limit.
         let bound = |id: &str, host: &str, vm: &str| {
             row(id, host, "ok").with("bound_vm_ids", vec![JsValue::from(vm)])
         };
@@ -1717,15 +1651,11 @@ mod slot_identity_tests {
             bound("px-codex", "192.0.2.4", "vm-codex"),
             bound("px-claude", "192.0.2.5", "vm-claude"),
         ];
-        for (limit, open) in [(1.0, vec!["px-claude"]), (0.0, vec![])] {
-            let config = JsObject::new().with("bind_limit_codex", limit);
-            let mut pool = Pool::load(&rows, Some(&config), 0);
-            pool.pool.vm_platform_of = Box::new(|id| {
-                Some(match id {
-                    "vm-codex" => BindPlatform::Codex,
-                    _ => BindPlatform::Claude,
-                })
-            });
+        for (limit, open) in [(1.0, vec![]), (2.0, vec!["px-codex", "px-claude"])] {
+            let config = JsObject::new()
+                .with("bind_limit", limit)
+                .with("bind_limit_codex", 1.0);
+            let pool = Pool::load(&rows, Some(&config), 0);
             let found = switch_candidates(&pool, &HashMap::new());
             let found: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
             assert_eq!(found, open);
@@ -1762,12 +1692,16 @@ mod slot_identity_tests {
                       "codex_primary_window_minutes": 300},
             "updated_at": "2027-01-15T08:00:00.000Z"
         });
-        assert_eq!(slot_identity(&vm("fake-a"), Some(&row)), (None, None));
         assert_eq!(
-            slot_identity(&vm("fake-b"), Some(&row)),
+            slot_identity(&vm("fake-a"), Some(&row), None),
+            (None, None, 1)
+        );
+        assert_eq!(
+            slot_identity(&vm("fake-b"), Some(&row), None),
             (
                 Some("fake-b@example.invalid".to_owned()),
-                Some("fake-plan".to_owned())
+                Some("fake-plan".to_owned()),
+                1
             )
         );
     }

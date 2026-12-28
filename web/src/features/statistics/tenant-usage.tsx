@@ -11,7 +11,12 @@ import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { BentoCard } from './bento'
 import { statisticsQueryOptions, usageOverviewQueryOptions } from './queries'
-import { COARSE_TAP, cacheHitClass, formatTtft } from './stats-format'
+import {
+  COARSE_TAP,
+  cacheHitClass,
+  detailSinceNote,
+  formatTtft,
+} from './stats-format'
 
 type HistoryRange = Exclude<StatsRange, 'today'>
 
@@ -24,7 +29,7 @@ const HISTORY_RANGES: { id: HistoryRange; label: string }[] = [
 type UsageSnapshot = {
   requests: number
   errors: number
-  cost: number
+  actualCost: number
   tokens: number
   inputTokens: number
   outputTokens: number
@@ -43,7 +48,7 @@ function parameterRows(get: (key: keyof UsageSnapshot) => number | null) {
   return [
     ['请求', num('requests').toLocaleString()],
     ['失败', num('errors').toLocaleString()],
-    ['费用', formatCurrency(num('cost'))],
+    ['实扣', formatCurrency(num('actualCost'))],
     ['总 Token', formatTokenAmount(num('tokens'))],
     ['输入', formatTokenAmount(num('inputTokens'))],
     ['输出', formatTokenAmount(num('outputTokens'))],
@@ -102,13 +107,16 @@ export function TenantUsage({ tz }: { tz: string }) {
     past.data && !past.isPlaceholderData
       ? parameterRows((k) => past.data.totals[k])
       : null
+  const partialNote = historySnapshot
+    ? detailSinceNote(past.data?.detailSince, tz)
+    : null
 
   return (
     <div className='grid gap-6 lg:grid-cols-2'>
       <BentoCard>
         <div className='mb-3'>
           <h2 className='text-sm font-semibold'>今日用量</h2>
-          <p className='text-xs text-muted-foreground'>按浏览器时区的自然日</p>
+          <p className='text-xs text-muted-foreground'>按北京时间的自然日</p>
         </div>
         {today ? (
           <ParameterGrid rows={today} />
@@ -150,6 +158,9 @@ export function TenantUsage({ tz }: { tz: string }) {
             ))}
           </div>
         </div>
+        {partialNote ? (
+          <p className='mb-3 text-xs text-muted-foreground'>{partialNote}</p>
+        ) : null}
         {historySnapshot ? (
           <ParameterGrid rows={historySnapshot} />
         ) : past.isError ? (

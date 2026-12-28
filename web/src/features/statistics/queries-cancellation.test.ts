@@ -58,7 +58,7 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
       .fetchQuery(usageOverviewQueryOptions('Asia/Shanghai'))
       .catch(() => undefined)
     const activeSessionsPromise = queryClient
-      .fetchQuery(activeSessionsQueryOptions(5, 12))
+      .fetchQuery(activeSessionsQueryOptions())
       .catch(() => undefined)
 
     await vi.waitFor(() => {
@@ -83,7 +83,7 @@ describe('P2: statistics overview & active-sessions queries propagate AbortSigna
 
     const statsOverview = usageOverviewQueryOptions('Asia/Shanghai')
     const logsOverview = usageLogsOverviewQueryOptions('Asia/Shanghai', 15_000)
-    const statsActive = activeSessionsQueryOptions(5, 12)
+    const statsActive = activeSessionsQueryOptions()
     const logsActive = logsActiveSessionsQueryOptions(true, 5000)
 
     expect(statsOverview.queryKey).not.toEqual(logsOverview.queryKey)

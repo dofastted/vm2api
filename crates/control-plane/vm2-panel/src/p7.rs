@@ -37,16 +37,31 @@ pub trait SchedulerHooks: Send + Sync {
 }
 
 /// Values that depend on the live routing config.
+#[async_trait]
 pub trait RoutingView: Send + Sync {
     /// `buildOutboundProfile(ctx.routingConfig)` (`admin/outbound-profile.mjs`): preset, CLI
     /// version, entrypoint, user agent, default beta header. vm2d computes it with vm2-slot
     /// `kernel_config` + vm2-dataplane (`official_claude_cli_ua`, spec default betas).
     fn outbound_profile(&self) -> Value;
+
+    /// `GET /api/panel/client-releases`: cached official Claude CLI & Desktop latest releases
+    /// combined with the effective `routing.compatibility.client_version_gate` config.
+    async fn client_releases(&self) -> Value {
+        let now_ms = vm2_jscompat::time::now_millis() as i64;
+        vm2_admission::build_client_releases_payload(None, &Value::Null, now_ms)
+    }
+
+    /// `POST /api/panel/client-releases/refresh`: trigger an immediate upstream release check
+    /// and return the refreshed payload.
+    async fn refresh_client_releases(&self) -> Value {
+        self.client_releases().await
+    }
 }
 
 /// Routing not wired: the Node defaults for an empty routing config.
 pub struct DefaultRouting;
 
+#[async_trait]
 impl RoutingView for DefaultRouting {
     fn outbound_profile(&self) -> Value {
         Value::Null

@@ -60,13 +60,13 @@ function relMs(ms: number): string {
 export const HERO_HOST_COL_CLASS =
   'flex w-full shrink-0 flex-col gap-2 border-t pt-3 lg:w-55 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-5'
 
-/** 宿主资源列。对齐 index.html 的 `hostCol(host)`。 */
+/** 网关所在宿主的资源。「负载」= 1 分钟 load ÷ 核数；「进程」= 网关进程 RSS 占整机内存。 */
 export function HostColumn({ host }: { host: HostStats | undefined }) {
   const [pressureOpen, setPressureOpen] = useState(false)
   const h = host || {}
   const cpu = Number(h.cpu_pct || 0)
   const mem = Number(h.mem_pct || 0)
-  const heap = h.heap_total ? ((h.heap_used || 0) / h.heap_total) * 100 : 0
+  const proc = h.mem_total ? ((h.rss || 0) / h.mem_total) * 100 : 0
   const metaText = `${h.cpu_count || 0} 核 · load ${h.load1 != null ? Number(h.load1).toFixed(2) : '—'} · ${fmtBytes(h.mem_used)}/${fmtBytes(h.mem_total)} · up ${relMs((h.proc_uptime || 0) * 1000)}`
   const pressureNote =
     h.memory_pressure?.level === 'critical'
@@ -74,7 +74,7 @@ export function HostColumn({ host }: { host: HostStats | undefined }) {
       : '可用内存低于阈值：新对话优先派到其他机器，已有对话照常'
   return (
     <div className={HERO_HOST_COL_CLASS}>
-      <HostRow label='CPU' value={cpu} valueText={`${cpu.toFixed(0)}%`} />
+      <HostRow label='负载' value={cpu} valueText={`${cpu.toFixed(0)}%`} />
       <HostRow label='内存' value={mem} valueText={`${mem.toFixed(0)}%`} />
       {h.memory_pressure && h.memory_pressure.level !== 'ok' ? (
         <Tooltip open={pressureOpen} onOpenChange={setPressureOpen}>
@@ -98,7 +98,7 @@ export function HostColumn({ host }: { host: HostStats | undefined }) {
           </TooltipContent>
         </Tooltip>
       ) : null}
-      <HostRow label='进程' value={heap} valueText={fmtBytes(h.rss)} />
+      <HostRow label='进程' value={proc} valueText={fmtBytes(h.rss)} />
       <div className='text-[11px] leading-snug text-muted-foreground tabular-nums'>
         {metaText}
       </div>

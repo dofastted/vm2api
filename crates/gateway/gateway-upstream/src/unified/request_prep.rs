@@ -2646,6 +2646,9 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     anthropic_cfg,
                 )?;
             }
+            // 出站兜底：剥离残留的双语转录注记段（project 剥段失败的回放形态，
+            // 如 OpenAI chat 端点单字符串合并回放），置于 prefix-cache staging 之前。
+            gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
         }
         TargetChannel::CodexOAuth
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)

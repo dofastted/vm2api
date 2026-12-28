@@ -197,8 +197,8 @@ test('maintenance bootstrap writes an empty catalog for the shipped local-only d
 })
 
 for (const installed of [false, true]) {
-  for (const required of [false, true]) {
-    test(`local-only installer guidance: installed=${installed}, required=${required}`, (t) => {
+  for (const caller of ['', 'install', 'required']) {
+    test(`local-only installer guidance: installed=${installed}, caller=${caller || 'upgrade'}`, (t) => {
       const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
       const start = script.indexOf('prepare_gemini_host() (')
       const body = script.slice(start, script.indexOf('\n)', start) + 2)
@@ -229,7 +229,7 @@ prepare_gemini_host v1.5.091 source "$3"
 `
       const result = spawnSync(
         'bash',
-        ['-c', harness, 'local-install', dest, path.join(root, 'deploy/payload.json'), required ? 'required' : ''],
+        ['-c', harness, 'local-install', dest, path.join(root, 'deploy/payload.json'), caller],
         { encoding: 'utf8' },
       )
       assert.equal(result.status, 0, result.stderr)
@@ -240,14 +240,115 @@ prepare_gemini_host v1.5.091 source "$3"
         assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
       } else {
         assert.match(result.stdout, /--gemini-payload-source DIR/)
-        // Explicit prepare-gemini keeps the previous behaviour and continues; a plain upgrade without
-        // a unit stops after the guidance.
-        if (required) assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+        // Install and prepare-gemini set the host up without a package; an upgrade leaves a host
+        // that never had Gemini alone.
+        if (caller) assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
         else assert.doesNotMatch(result.stdout, /REACHED_SERVICE_CHECKS/)
       }
     })
   }
 }
+
+for (const [name, caller, autoInstall, unpinned] of [
+  ['install', 'install', '1', false],
+  ['prepare-gemini', 'required', '1', false],
+  ['install --no-install-deps', 'install', '0', false],
+  ['install of a release without the key pin', 'install', '1', true],
+]) {
+  test(`a new machine gets the Gemini host without the package: ${name}`, (t) => {
+    const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+    const defs = script.split('\nCOMMAND="install"\n')[0]
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-new-machine-'))
+    t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+    const hostDir = path.join(dest, 'host')
+    const unitFile = path.join(dest, 'vm2api-gemini.service')
+    const log = path.join(dest, 'calls.log')
+    fs.writeFileSync(log, '')
+    const harness = `
+${defs
+  .replace('local host_dir=/usr/local/lib/vm2api-gemini', 'local host_dir="$TEST_HOST_DIR"')
+  .replace('local unit=/etc/systemd/system/vm2api-gemini.service', 'local unit="$TEST_UNIT_FILE"')}
+INSTALL_DIR="$1"; TEST_HOST_DIR="$2"; TEST_UNIT_FILE="$3"; LOG="$4"; REPO="$5"; AUTO_INSTALL_DEPS="$7"; UNPINNED="$8"
+NO_START=0; HOST_ARCH=amd64; GEMINI_PAYLOAD_SOURCE=; VM2API_GEMINI_PAYLOAD_SOURCE=
+env_get() { :; }
+prepare_gemini_maintenance() { echo maintenance >> "$LOG"; }
+gemini_apparmor_userns_restricted() { return 0; }
+prepare_gemini_apparmor() { echo apparmor >> "$LOG"; }
+command() {
+  if [ "$1" = -v ]; then
+    case "$2" in
+      nft|bwrap|openvt) return 1 ;;
+      ip|setpriv|apt-get|systemctl) return 0 ;;
+    esac
+  fi
+  builtin command "$@"
+}
+apt-get() { echo "apt-get $*" >> "$LOG"; }
+getent() { return 0; }
+uname() { echo Linux; }
+systemctl() {
+  case "$1" in
+    show) [ "$2" != --property=Version ] || echo 255 ;;
+    is-active) return 1 ;;
+    *) echo "systemctl $*" >> "$LOG" ;;
+  esac
+}
+curl() { echo "curl $*" >> "$LOG"; return 1; }
+fetch_gemini_host_file() {
+  mkdir -p "$(dirname "$4")"
+  if [ "$3" = deploy/payload.json ] && [ "$UNPINNED" = 1 ]; then echo '{}' > "$4"; else cp "$REPO/$3" "$4"; fi
+}
+prepare_gemini_host v2.0.284 source "$6"
+`
+    const harnessPath = path.join(dest, 'harness.sh')
+    fs.writeFileSync(harnessPath, harness, 'utf8')
+    const result = spawnSync(
+      'bash',
+      [harnessPath, dest, hostDir, unitFile, log, root, caller, autoInstall, unpinned ? '1' : '0'],
+      { encoding: 'utf8', timeout: 20_000 },
+    )
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n')
+    if (unpinned) {
+      assert.deepEqual(calls, ['maintenance'])
+      assert.equal(fs.existsSync(unitFile), false)
+      return
+    }
+    const apt = ['apt-get update', 'apt-get install -y --no-install-recommends nftables kbd bubblewrap']
+    assert.deepEqual(calls, [
+      'maintenance',
+      ...(autoInstall === '1' ? apt : []),
+      'apparmor',
+      'systemctl daemon-reload',
+      'systemctl enable vm2api-gemini.service',
+      'systemctl restart vm2api-gemini.service',
+    ])
+    if (autoInstall === '0') assert.match(result.stderr, /nftables kbd bubblewrap（已启用 --no-install-deps/)
+    assert.equal(/宿主依赖未装齐/.test(result.stdout), autoInstall === '0')
+    for (const file of ['gemini-host.py', 'gemini_agy_patch.py', 'fetch-default-gemini.py', 'gemini-host-egress.sh']) {
+      assert.deepEqual(
+        fs.readFileSync(path.join(hostDir, 'scripts', file)),
+        fs.readFileSync(path.join(root, 'scripts', file)),
+      )
+    }
+    const unit = fs.readFileSync(unitFile, 'utf8')
+    assert.doesNotMatch(unit, /@[A-Z_]+@|--payload-source|--default-public-key/)
+    assert.match(unit, /--public-key \/etc\/vm2api\/gemini-ed25519\.pub /)
+    assert.match(unit, /^AppArmorProfile=vm2api-gemini$/m)
+    assert.equal(fs.statSync(path.join(dest, 'share/gemini')).isDirectory(), true)
+    assert.equal(fs.existsSync(path.join(dest, 'share/gemini/current')), false)
+    assert.match(result.stdout, /订阅后在面板「设置 → Google → 宿主」下载安装/)
+  })
+}
+
+test('only install and prepare-gemini set up a machine without Gemini', () => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const body = (name) => script.slice(script.indexOf(`\n${name}() {`)).split('\n}\n')[0]
+  assert.match(body('cmd_install'), /prepare_gemini_host "\$tag" "\$mode" install \|\|/)
+  const upgrade = body('cmd_upgrade').match(/prepare_gemini_host .*/g)
+  assert.ok(upgrade.length > 0)
+  for (const call of upgrade) assert.match(call, /^prepare_gemini_host "\$tag" "\$mode" \|\|/)
+})
 
 for (const scenario of [
   'trusted',

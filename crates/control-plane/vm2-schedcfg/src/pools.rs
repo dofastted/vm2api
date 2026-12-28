@@ -121,7 +121,7 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
                     "node_id": to_js_string(node_id),
                     "enabled": not_false(prop(mv, "enabled")),
                     "member_role": if prop(mv, "member_role").and_then(Value::as_str) == Some("standby") { "standby" } else { "active" },
-                    "weight_tier_override": if is_nullish(prop(mv, "weight_tier_override")) { Value::Null } else { n(clamp_int(prop(mv, "weight_tier_override"), 1.0, 10.0, 5.0)) },
+                    "weight_tier_override": if node_type.and_then(Value::as_str) == Some("codex_vm") || is_nullish(prop(mv, "weight_tier_override")) { Value::Null } else { n(clamp_int(prop(mv, "weight_tier_override"), 1.0, 10.0, 5.0)) },
                     "sub_weight_override": if is_nullish(prop(mv, "sub_weight_override")) { Value::Null } else { n(clamp_int(prop(mv, "sub_weight_override"), 1.0, 1000.0, 10.0)) },
                     "member_order": if order.is_finite() { n(order) } else { n(idx as f64) },
                 });

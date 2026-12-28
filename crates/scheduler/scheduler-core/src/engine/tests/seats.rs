@@ -1005,6 +1005,36 @@ async fn home_return_clears_stand_in() {
 }
 
 #[tokio::test]
+async fn codex_sticky_hour_rolls_on_turns_not_heartbeats() {
+    let start = 1_800_000_000_000;
+    let clock = Arc::new(crate::ManualClock::new(start));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut cfg = codex_boot(1);
+    cfg.config_snapshot.pools[0].session_ttl_seconds = 3600;
+    engine.bootstrap(cfg);
+    let expires = || engine.session_sticks.iter().next().unwrap().expires_at_ms;
+    let lease_id = committed(&engine, codex_request("P", None)).await;
+    assert_eq!(expires(), start + 3_600_000);
+    clock.advance_ms(5000);
+    let heartbeat = engine.heartbeat(scheduler_proto::HeartbeatRequest {
+        controller_epoch: "ep-1".into(),
+        lease_ids: vec![lease_id.clone()],
+    });
+    assert_eq!(heartbeat.renewed, 1);
+    assert_eq!(expires(), start + 3_600_000);
+    engine.release(ReleaseRequest {
+        lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    clock.advance_ms(10_000);
+    let mut next = codex_request("P", None);
+    next.request_id = "return".into();
+    turn(&engine, next, ReleaseOutcome::Ok).await;
+    assert_eq!(expires(), start + 3_615_000);
+}
+
+#[tokio::test]
 async fn heartbeat_keeps_long_stream_and_idle_ttl_starts_at_success() {
     for (ttl, elapsed) in [(60, 61_000), (2, 1_450)] {
         let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));

@@ -19,7 +19,7 @@ use crate::repos::jev_usage::{JevTotals, JevUsageEvent};
 use crate::time::shanghai_usage_day;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,6 +142,16 @@ impl QuotaFlusher {
 
     /// `flushQuota()`: up to 16 rounds; on failure the batch is restored (newer entries win).
     pub async fn flush(&self) -> Result<(usize, usize, usize)> {
+        self.write_pending(false).await
+    }
+
+    /// For an instance which is no longer the leader. The new one writes the same accounts, and
+    /// the rows here could replace newer ones: drop them and write only the allocations.
+    pub async fn flush_after_handover(&self) -> Result<(usize, usize, usize)> {
+        self.write_pending(true).await
+    }
+
+    async fn write_pending(&self, handed_over: bool) -> Result<(usize, usize, usize)> {
         let _flushing = self.flushing.lock().await;
         let repo = self.store.accounts();
         let mut totals = (0, 0, 0);
@@ -150,6 +160,17 @@ impl QuotaFlusher {
             let mut counts = HashMap::new();
             let mut batch = {
                 let mut st = self.st.lock();
+                if handed_over {
+                    let accounts = std::mem::take(&mut st.accounts).into_keys();
+                    let windows = std::mem::take(&mut st.windows).into_keys();
+                    let skipped: BTreeSet<String> = accounts.chain(windows).collect();
+                    if !skipped.is_empty() {
+                        tracing::warn!(
+                            accounts = skipped.len(),
+                            "account rows not written after the handover"
+                        );
+                    }
+                }
                 if st.accounts.is_empty() && st.windows.is_empty() && st.allocs.is_empty() {
                     break;
                 }

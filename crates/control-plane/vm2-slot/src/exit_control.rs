@@ -173,7 +173,7 @@ fn endpoint_of(proxy: Option<&JsValue>) -> Option<String> {
     Some(socks_proxy_url(Some(p), "socks5h").unwrap_or_default())
 }
 
-/// Infer the binding platform of a slot record for per-platform bind-limit enforcement.
+/// Infer the binding platform of a slot record for bind error details.
 pub fn slot_bind_platform(vm: &JsObject) -> BindPlatform {
     let v = JsValue::Object(vm.clone());
     for key in ["platform", "family", "kind", "credential_kind", "node_type"] {
@@ -348,14 +348,11 @@ impl<S: SlotRecords> ExitController<S> {
         if has_bound_exit(vm.get("proxy")) {
             return Err(ControlError::Pool("proxy_already_bound".into()));
         }
-        let plat = slot_bind_platform(&vm);
         let rows_before = self.pool.pool.rows.clone();
         let row = self
             .pool
             .pool
-            .bind_with_classifier(proxy_id, vm_id, false, Some(plat), |id| {
-                self.slots.get(id).map(|v| slot_bind_platform(&v))
-            })
+            .bind(proxy_id, vm_id, false)
             .map_err(|e| ControlError::Pool(e.to_string()))?;
         let mut next = vm.clone();
         apply_bind_vm_proxy(&mut next, Some(&with_auth(&row)));
@@ -533,16 +530,8 @@ impl<S: SlotRecords> ExitController<S> {
         vm_id: &str,
         actor: &str,
     ) -> Result<ExplicitOutcome, ControlError> {
-        let Some(vm) = self.slots.get(vm_id) else {
-            return Err(ControlError::VmNotFound);
-        };
-        let plat = slot_bind_platform(&vm);
-        let row =
-            self.pool
-                .pool
-                .bind_with_classifier(proxy_id, vm_id, false, Some(plat), |id| {
-                    self.slots.get(id).map(|v| slot_bind_platform(&v))
-                })?;
+        self.slots.get(vm_id).ok_or(ControlError::VmNotFound)?;
+        let row = self.pool.pool.bind(proxy_id, vm_id, false)?;
         let audit = self.explicit_rewrite(vm_id, Some(&with_auth(&row)), "explicit_bind", actor)?;
         let id = str_or_empty(row.get("id"));
         Ok(ExplicitOutcome {
@@ -601,22 +590,11 @@ impl<S: SlotRecords> ExitController<S> {
         forbidden_subnets: &std::collections::HashSet<String>,
         forbid_datacenter: bool,
     ) -> Result<ExplicitOutcome, ControlError> {
-        let Some(vm) = self.slots.get(vm_id) else {
-            return Err(ControlError::VmNotFound);
-        };
-        let plat = slot_bind_platform(&vm);
+        self.slots.get(vm_id).ok_or(ControlError::VmNotFound)?;
         let row = self
             .pool
             .pool
-            .allocate_for_vm_with_filter_and_platform(
-                vm_id,
-                None,
-                false,
-                forbidden_subnets,
-                forbid_datacenter,
-                Some(plat),
-                |id| self.slots.get(id).map(|v| slot_bind_platform(&v)),
-            )
+            .allocate_for_vm_with_filter(vm_id, None, false, forbidden_subnets, forbid_datacenter)
             .ok_or_else(|| ControlError::Pool("no_free_proxy".into()))?;
         let audit =
             self.explicit_rewrite(vm_id, Some(&with_auth(&row)), "explicit_allocate", actor)?;
@@ -679,13 +657,7 @@ impl<S: SlotRecords> ExitController<S> {
         let bound = match (bind_vm_id, result.added.first_mut()) {
             (Some(vm), Some(first)) if self.slots.get(vm).is_some() => {
                 let id = str_or_empty(first.get("id"));
-                let plat = self.slots.get(vm).map(|v| slot_bind_platform(&v));
-                match self
-                    .pool
-                    .pool
-                    .bind_with_classifier(&id, vm, false, plat, |s| {
-                        self.slots.get(s).map(|v| slot_bind_platform(&v))
-                    }) {
+                match self.pool.pool.bind(&id, vm, false) {
                     Ok(row) => {
                         let mut a = self.explicit_rewrite(
                             vm,
@@ -815,14 +787,12 @@ impl<S: SlotRecords> ExitController<S> {
         let uses = std::mem::replace(&mut self.pool.uses_host_egress, Box::new(|_, _| true));
         let now_fn = std::mem::replace(&mut self.pool.pool.now_ms, Box::new(|| 0));
         let node_of = std::mem::replace(&mut self.pool.pool.vm_node_of, Box::new(|_| None));
-        let platform_of = std::mem::replace(&mut self.pool.pool.vm_platform_of, Box::new(|_| None));
         let eligibility = self.pool.pool.eligibility.take();
         self.pool = Pool::load(rows, stored_config, boot_at_ms);
         self.pool.new_id = new_id;
         self.pool.uses_host_egress = uses;
         self.pool.pool.now_ms = now_fn;
         self.pool.pool.vm_node_of = node_of;
-        self.pool.pool.vm_platform_of = platform_of;
         self.pool.pool.eligibility = eligibility;
     }
 }
@@ -1051,6 +1021,61 @@ mod check_boot_tests {
         c.pool.update_config(&patch(json!([]))).unwrap();
         assert!(listed(&c).is_empty());
         assert!(c.pool.allows_degraded_switch("px-2"));
+    }
+
+    #[test]
+    fn proxy_config_keeps_degraded_pool_changes_of_two_administrators() {
+        let rows = ["px-1", "px-2", "px-3"].map(|id| {
+            let mut r = row(true, &[]);
+            r["id"] = json!(id);
+            r
+        });
+        let local =
+            json!({ "id": "px-local", "scheme": "local", "host": "local", "kind": "local" });
+        let mut c = controller(Value::Null, [rows.to_vec(), vec![local]].concat());
+        let mut save = |patch: Value| {
+            let saved = c.pool.update_config(&object(patch));
+            (saved.map_err(|e| e.code_str().to_owned()).err(), listed(&c))
+        };
+        save(json!({ "degraded_pool_ids": ["px-1"] }));
+        // Both opened the page while the list was `px-1`.
+        save(json!({ "degraded_pool_add": [" px-2 ", "px-2"], "degraded_pool_remove": [] }));
+        let (error, ids) =
+            save(json!({ "degraded_pool_add": ["px-3"], "degraded_pool_remove": ["px-1"] }));
+        assert_eq!(error, None);
+        assert_eq!(ids, ["px-2", "px-3"]);
+
+        // A refused patch changes nothing; an unknown id to remove and `null` are no change.
+        for (patch, code) in [
+            (
+                json!({ "degraded_pool_add": "px-1" }),
+                Some("invalid_degraded_pool_ids"),
+            ),
+            (
+                json!({ "degraded_pool_remove": [1] }),
+                Some("invalid_degraded_pool_ids"),
+            ),
+            (
+                json!({ "degraded_pool_add": ["px-gone"], "degraded_pool_remove": ["px-2"] }),
+                Some("degraded_pool_proxy_not_found"),
+            ),
+            (
+                json!({ "degraded_pool_add": ["px-local"] }),
+                Some("degraded_pool_local_unsupported"),
+            ),
+            (
+                json!({ "degraded_pool_add": null, "degraded_pool_remove": ["px-gone"] }),
+                None,
+            ),
+        ] {
+            let (error, ids) = save(patch.clone());
+            assert_eq!(error.as_deref(), code, "{patch}");
+            assert_eq!(ids, ["px-2", "px-3"], "{patch}");
+        }
+        // Sent together, the edits apply on top of the replacement.
+        let (_, ids) = save(json!({ "degraded_pool_ids": ["px-1", "px-2"],
+            "degraded_pool_remove": ["px-2"], "degraded_pool_add": ["px-3"] }));
+        assert_eq!(ids, ["px-1", "px-3"]);
     }
 
     #[test]

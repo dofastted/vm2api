@@ -1526,6 +1526,7 @@ pub fn normalize_member_list(
                 .filter(|v| !v.is_null() && v.as_str() != Some(""))
         };
         let wt = match present("weight_tier_override") {
+            _ if node_type == "codex_vm" => Value::Null,
             Some(v) => n(parse_int_in_range(v, 1.0, 10.0, "weight_tier_override")?),
             None => Value::Null,
         };
@@ -2190,17 +2191,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             .and_then(Value::as_f64)
             .filter(|wt| wt.is_finite() && (1.0..=7.0).contains(wt));
         let unified = if t == "codex_vm" {
-            let reset_7d = vm
-                .and_then(|v| {
-                    crate::handlers::slots::quota::codex_weekly_reset_ms(v, ctx.now_ms as f64)
-                })
-                .filter(|&ms| ms > ctx.now_ms as f64)
-                .or_else(|| live_reset_7d_ms.filter(|&ms| ms > ctx.now_ms as f64))
-                .map(n);
-            match reset_7d {
-                Some(r) => json!({ "official": { "7d": { "resets_at": r } } }),
-                None => json!({}),
-            }
+            json!({})
         } else {
             match acct.and_then(|a| a.get("unified")).filter(|u| truthy(u)) {
                 Some(u) if weekly_reset_at(u, ctx.now_ms).is_some() => u.clone(),
@@ -2217,14 +2208,36 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
                 }
             }
         };
-        let has_known_reset = weekly_reset_at(&unified, ctx.now_ms).is_some();
-        let (mut base_tier, auto) = schedule_level(vm, &unified, reset_priority, ctx.now_ms);
-        if auto && reset_priority && !has_known_reset {
-            if let Some(wt) = live_weight_tier {
-                base_tier = wt;
+        let (base_tier, mode, effective_tier) = if t == "codex_vm" {
+            let (tier, mode) = crate::handlers::slots::quota::codex_weight(
+                vm,
+                vm.and_then(|v| v.get("openai_degradation")),
+                ln,
+                ctx.now_ms as f64,
+            );
+            put("weight_tier_override", Value::Null);
+            (
+                tier,
+                if mode == "fixed" {
+                    "fixed"
+                } else {
+                    "auto_7d_reset"
+                },
+                n(tier),
+            )
+        } else {
+            let (mut tier, auto) = schedule_level(vm, &unified, reset_priority, ctx.now_ms);
+            if auto && reset_priority && weekly_reset_at(&unified, ctx.now_ms).is_none() {
+                if let Some(wt) = live_weight_tier {
+                    tier = wt;
+                }
             }
-        }
-        let effective_tier = wt_override.clone().unwrap_or_else(|| n(base_tier));
+            (
+                tier,
+                if auto { "auto_7d_reset" } else { "manual" },
+                wt_override.clone().unwrap_or_else(|| n(tier)),
+            )
+        };
         let policy = vm.and_then(|v| v.get("policy")).filter(|p| truthy(p));
         let raw_weight = if policy.is_some_and(|p| nn(p.get("weight")).is_some()) {
             // effectiveSlotWeight(policy)
@@ -2425,10 +2438,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             vm.map_or(Value::Null, |v| kernel_dataplane(v, &ctx.routing)),
         );
         put("runtime_kind", runtime_kind_of_vm(vm, &ctx.routing));
-        put(
-            "weight_tier_mode",
-            json!(if auto { "auto_7d_reset" } else { "manual" }),
-        );
+        put("weight_tier_mode", json!(mode));
         put("base_weight_tier", n(base_tier));
         put("effective_weight_tier", effective_tier);
         put("effective_sub_weight", sub);
@@ -4131,6 +4141,20 @@ mod saturation_attribute_tests {
         assert_eq!(codex_m["weight_tier_mode"], json!("auto_7d_reset"));
         assert_eq!(codex_m["base_weight_tier"], json!(5));
         assert_eq!(codex_m["effective_weight_tier"], json!(5));
+        let overridden = json!({"node_type":"codex_vm","node_id":"vm-c1","weight_tier_override":10,"sub_weight_override":17});
+        ctx.vm_by_id.get_mut("vm-c1").unwrap()["policy"] = json!({"priority":9});
+        assert_eq!(
+            enrich_member(&overridden, &ctx, &NoPoolLive)["effective_weight_tier"],
+            5
+        );
+        ctx.live_nodes.insert(
+            "codex_vm:vm-c1".into(),
+            json!({"openai_degraded":true,"weight_tier":7}),
+        );
+        let fixed = enrich_member(&overridden, &ctx, &NoPoolLive);
+        assert_eq!(fixed["effective_weight_tier"], 1);
+        assert_eq!(fixed["base_weight_tier"], 1);
+        assert_eq!(fixed["effective_sub_weight"], 17);
 
         let gem_m = enrich_member(
             &json!({ "node_type": "gemini_env", "node_id": "gem-1", "enabled": true }),

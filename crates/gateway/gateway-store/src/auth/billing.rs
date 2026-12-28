@@ -21,7 +21,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 struct InFlightFlushGuard {
@@ -115,9 +115,17 @@ fn restore_local_dirty_ops_to_map(
 pub(super) struct StagedOverlayOp {
     pub(super) delta: AccumulatedBillingDelta,
     pub(super) handed_off: bool,
+    /// Only a request with a hold has one.
     outcome: Option<Receipt>,
+    /// Charged or reported for review, only its cache refresh is left.
+    settled: bool,
+}
+
+impl StagedOverlayOp {
     /// Counted in [`Settlements::backlog`].
-    in_backlog: bool,
+    fn in_backlog(&self) -> bool {
+        self.outcome.is_some() && !self.settled
+    }
 }
 
 /// Most operations in one settlement transaction.
@@ -156,9 +164,15 @@ pub(super) struct Settlements {
     /// Keys kept out of shared batches: failures so far and the next retry.
     pub(super) isolated: parking_lot::Mutex<HashMap<String, (u32, std::time::Instant)>>,
     refresh: parking_lot::Mutex<Refresh>,
+    /// Reported for review. Their holds are the evidence, so a stop must not refund them.
+    pub(super) for_review: parking_lot::Mutex<Vec<String>>,
     pub(super) backlog: AtomicUsize,
     refused: AtomicU64,
     refused_by_key: AtomicU64,
+    /// `(key_id, op_id)` of holds which could not be released.
+    pub(super) refunds: parking_lot::Mutex<std::collections::VecDeque<(String, String)>>,
+    /// The flusher has stopped. A running recovery starts no further charge.
+    pub(super) stopping: AtomicBool,
 }
 
 #[derive(Default)]
@@ -310,6 +324,17 @@ impl GatewayAuthStore {
         self.local_dirty_queue.len().max(self.pending_overlay.len())
     }
 
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    pub fn uncharged_request_count(&self) -> usize {
+        self.settlements.backlog.load(Ordering::Acquire)
+    }
+
+    /// Bills held in memory, with or without a hold: not charged yet, or
+    /// charged and waiting for their cache refresh.
+    pub fn staged_bill_count(&self) -> usize {
+        self.pending_overlay.iter().map(|ops| ops.len()).sum()
+    }
+
     /// Spawn a background billing flusher task that exits cleanly when `shutdown` becomes `true`.
     pub fn spawn_billing_flusher_with_shutdown(
         self: &Arc<Self>,
@@ -318,6 +343,7 @@ impl GatewayAuthStore {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let store = Arc::clone(self);
+        store.settlements.stopping.store(false, Ordering::Release);
         let tick = interval.max(Duration::from_millis(50));
         let batch = batch_size.max(1);
         tokio::spawn(async move {
@@ -325,14 +351,21 @@ impl GatewayAuthStore {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut recovery = tokio::time::interval(Duration::from_secs(5));
             recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut recovering: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 tokio::select! {
                     _ = recovery.tick() => {
                         if *shutdown.borrow() { break; }
-                        match tokio::time::timeout(Duration::from_secs(2),store.recover_requests()).await {
-                            Ok(Ok(_)) => (),
-                            Ok(Err(err)) => tracing::warn!(%err,"request recovery failed"),
-                            Err(_) => tracing::warn!("request recovery timed out"),
+                        // A task of its own: a stuck connection must delay
+                        // neither the charges below nor the exit.
+                        if recovering.as_ref().is_none_or(|task| task.is_finished()) {
+                            let store = Arc::clone(&store);
+                            recovering = Some(tokio::spawn(async move {
+                                if let Err(err) = store.recover_requests().await {
+                                    tracing::warn!(%err,"request recovery failed");
+                                }
+                                store.retry_refunds(None).await;
+                            }));
                         }
                     }
                     _ = ticker.tick() => {
@@ -350,6 +383,8 @@ impl GatewayAuthStore {
                     }
                 }
             }
+            // The recovery ends by itself after the charge it is busy with.
+            store.settlements.stopping.store(true, Ordering::Release);
         })
     }
 
@@ -890,7 +925,7 @@ impl GatewayAuthStore {
             if ops.len() < MAX_KEY_BACKLOG {
                 return 0;
             }
-            ops.values().filter(|op| op.in_backlog).count()
+            ops.values().filter(|op| op.in_backlog()).count()
         });
         let backlog = self.settlements.backlog.load(Ordering::Acquire);
         let (scope, refused) = if of_key >= MAX_KEY_BACKLOG {
@@ -922,7 +957,8 @@ impl GatewayAuthStore {
             if let Some(mut map) = self.pending_overlay.get_mut(&delta.key_id)
                 && let Some(op) = map.get_mut(op_id)
             {
-                settled += usize::from(std::mem::take(&mut op.in_backlog));
+                settled += usize::from(op.in_backlog());
+                op.settled = true;
             }
         }
         self.settlements
@@ -951,7 +987,7 @@ impl GatewayAuthStore {
             self.pending_overlay.remove_if_mut(key_id, |_, map| {
                 for op_id in &op_ids {
                     let removed = map.remove(*op_id);
-                    settled += usize::from(removed.is_some_and(|op| op.in_backlog));
+                    settled += usize::from(removed.is_some_and(|op| op.in_backlog()));
                 }
                 has_remaining_handed_off = map.values().any(|entry| entry.handed_off);
                 map.is_empty()
@@ -1075,6 +1111,7 @@ impl GatewayAuthStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn commit_billing_ops_to_db(
         &self,
         ops: &[(String, AccumulatedBillingDelta)],
@@ -1146,6 +1183,10 @@ impl GatewayAuthStore {
         if ops.is_empty() {
             return;
         }
+        self.settlements
+            .for_review
+            .lock()
+            .extend(ops.iter().filter(|op| op.starts_with("req:")).cloned());
         for (op, receipt) in receipts {
             if ops.contains(op) {
                 advance(receipt, SettlementOutcome::Unresolved);
@@ -1403,7 +1444,8 @@ impl GatewayAuthStore {
                         &mut None,
                     )
                     .await;
-                self.finish_flush(settled, &mut flushed, &mut error).await;
+                self.finish_flush(settled, urgent, &mut flushed, &mut error)
+                    .await;
             }
         }
         // Keys which spoiled a batch are retried on their own, without a turn.
@@ -1423,7 +1465,8 @@ impl GatewayAuthStore {
                     &mut None,
                 )
                 .await;
-            self.finish_flush(settled, &mut flushed, &mut error).await;
+            self.finish_flush(settled, urgent, &mut flushed, &mut error)
+                .await;
             retries -= 1;
             if retries == 0 {
                 break;
@@ -1439,17 +1482,24 @@ impl GatewayAuthStore {
         }
     }
 
+    /// An `urgent` flush runs before the process may exit. It must not wait for
+    /// a cache refresh while other operations are still to be charged.
     async fn finish_flush(
         &self,
         settled: Settled,
+        urgent: bool,
         flushed: &mut std::collections::BTreeSet<String>,
         error: &mut Option<StoreError>,
     ) {
-        let mut by_key = ops_by_key(settled.done);
-        flushed.extend(by_key.keys().cloned());
-        while let Some((keys, ops)) = next_refresh(&mut by_key) {
-            self.apply_after_commit(&keys, &ops, current_time_ms(), None)
-                .await;
+        flushed.extend(settled.done.iter().map(|(_, delta)| delta.key_id.clone()));
+        if urgent {
+            self.refresh_later(settled.done);
+        } else {
+            let mut by_key = ops_by_key(settled.done);
+            while let Some((keys, ops)) = next_refresh(&mut by_key) {
+                self.apply_after_commit(&keys, &ops, current_time_ms(), None)
+                    .await;
+            }
         }
         if settled.error.is_some() {
             *error = settled.error;
@@ -1639,7 +1689,7 @@ impl GatewayAuthStore {
         settled
     }
 
-    async fn commit_part(
+    pub(super) async fn commit_part(
         &self,
         part: &[(String, AccumulatedBillingDelta)],
         now_iso_str: &str,
@@ -1758,22 +1808,49 @@ impl GatewayAuthStore {
             .await
     }
 
+    /// What a drain left behind: bills which the exit may lose, or only cache
+    /// records which expire by themselves.
+    fn drain_expired(&self, last_err: Option<StoreError>) -> StoreError {
+        let staged = self.pending_overlay.iter();
+        let staged: usize = staged
+            .map(|ops| ops.values().filter(|op| !op.settled).count())
+            .sum();
+        let queued: usize = self.local_dirty_queue.iter().map(|ops| ops.len()).sum();
+        let uncharged = staged.max(queued);
+        StoreError::Timeout(if uncharged == 0 {
+            "no bill is left to charge, only the cache refresh is not finished".into()
+        } else {
+            let cause = last_err.map_or_else(String::new, |err| format!(", last error: {err}"));
+            format!("{uncharged} bills are NOT confirmed as charged{cause}")
+        })
+    }
+
     /// Flush all pending dirty billing entries within `timeout` (graceful handover / shutdown).
+    /// Charges every batch first, then waits for the cache refreshes with the time left.
     /// Retries transient DB errors and waits for in-flight flushes/handoffs until `timeout` expires.
+    /// Refunds which failed before get one more try meanwhile.
     pub async fn drain_billing_with_timeout(&self, timeout: Duration) -> Result<usize, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        // A task of its own, since cancelling it could spoil a pooled connection.
+        let store = self.clone_handle();
+        let refunding = tokio::spawn(async move { store.retry_refunds(Some(deadline)).await });
+        let drained = self.drain_bills(deadline).await;
+        let _ = tokio::time::timeout_at(deadline, refunding).await;
+        let left = self.settlements.refunds.lock().len();
+        if left > 0 {
+            tracing::error!(left, "request holds are still not released");
+        }
+        drained
+    }
+
+    async fn drain_bills(&self, deadline: tokio::time::Instant) -> Result<usize, StoreError> {
         let mut total = 0usize;
         let mut last_err: Option<StoreError> = None;
 
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                if let Some(err) = last_err {
-                    return Err(err);
-                }
-                return Err(StoreError::Timeout(
-                    "drain_billing_with_timeout exceeded deadline".to_string(),
-                ));
+                return Err(self.drain_expired(last_err));
             }
             let seq_before = self.dirty_seq.load(Ordering::Acquire);
             match tokio::time::timeout(left, self.flush_detached(MAX_BATCH_OPS, true)).await {
@@ -1788,23 +1865,21 @@ impl GatewayAuthStore {
                             let notified = self.flush_notify.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
-                            if self.in_flight_flushes.load(Ordering::Acquire) == 0 {
+                            // A settlement which failed has put its bills back.
+                            // They go before a refresh which is still running.
+                            if self.in_flight_flushes.load(Ordering::Acquire) == 0
+                                || !self.local_dirty_queue.is_empty()
+                            {
                                 break;
                             }
                             let wait_left =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
                             if wait_left.is_zero() {
-                                return Err(StoreError::Timeout(
-                                    "drain_billing_with_timeout timed out waiting for in-flight flush"
-                                        .to_string(),
-                                ));
+                                return Err(self.drain_expired(None));
                             }
-                            if tokio::time::timeout(wait_left, notified).await.is_err() {
-                                return Err(StoreError::Timeout(
-                                    "drain_billing_with_timeout timed out waiting for in-flight flush"
-                                        .to_string(),
-                                ));
-                            }
+                            // A bill which comes to the queue wakes nobody.
+                            let wait = wait_left.min(Duration::from_millis(50));
+                            let _ = tokio::time::timeout(wait, notified).await;
                         }
                         continue;
                     }
@@ -1819,15 +1894,10 @@ impl GatewayAuthStore {
                     last_err = Some(err);
                     let wait = Duration::from_millis(50)
                         .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-                    if wait.is_zero() {
-                        return Err(last_err.unwrap());
-                    }
                     tokio::time::sleep(wait).await;
                 }
                 Err(_) => {
-                    return Err(StoreError::Timeout(
-                        "drain_billing_with_timeout timed out during batch flush".to_string(),
-                    ));
+                    return Err(self.drain_expired(last_err));
                 }
             }
         }
@@ -2021,7 +2091,7 @@ impl GatewayAuthStore {
                     delta: acc.clone(),
                     handed_off: false,
                     outcome: self.request_hold.as_ref().map(|h| h.outcome.clone()),
-                    in_backlog: self.request_hold.is_some(),
+                    settled: false,
                 },
             );
         // Synchronously enqueue into the in-process queue before HTTP response returns so

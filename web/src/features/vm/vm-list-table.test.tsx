@@ -585,18 +585,21 @@ describe('VM scheduling priority', () => {
   )
 
   it.each(['anthropic', 'openai'] as const)(
-    'shows and edits the same %s priority throughout the panel',
+    'keeps %s priority consistent across list, detail and editor',
     (platform) => {
       const vm: Vm = {
         id: 'vm-01',
         platform,
-        schedule_level: 8,
-        schedule_level_mode: 'manual',
+        schedule_level: platform === 'openai' ? 1 : 8,
+        schedule_level_mode: platform === 'openai' ? 'fixed' : 'manual',
         weight: 42,
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      expect(cellOf(list, 'sched')).toContain('<b>P8</b> <small>手动</small>')
+      const label = platform === 'openai' ? '降智固定' : '手动'
+      expect(cellOf(list, 'sched')).toContain(
+        `<b>P${vm.schedule_level}</b> <small>${label}</small>`
+      )
       expect(list).not.toMatch(/等级|权重/)
 
       const detail = renderToStaticMarkup(
@@ -605,15 +608,25 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(detail).toContain('>调度优先级</span>')
-      expect(detail).toContain('>8 · 手动</span>')
+      expect(detail).toContain(`>${vm.schedule_level} · ${label}</span>`)
 
       const editor = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor vm={vm} />
         </QueryClientProvider>
       )
-      expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      const priority = 'role="radiogroup" aria-label="调度优先级"'
+      if (platform === 'openai') {
+        expect(editor).not.toContain(priority)
+        expect(editor).toContain('降智固定为 1')
+        const draft = draftOf(vm)
+        draft.level = 10
+        draft.weight = { own: true, value: 17 }
+        expect(patchOf(vm, draft)).toEqual({ weight: 17 })
+      } else {
+        expect(editor).toContain(priority)
+        expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      }
       const limits = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor

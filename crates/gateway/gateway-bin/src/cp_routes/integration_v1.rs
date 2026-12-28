@@ -1,10 +1,5 @@
 //! Native Rust Integration API (`/api/integration/v1/*`, strict allowlist).
 //!
-//! 1:1 port of:
-//! - `src/lib/admin/integration-routes.mjs`
-//! - `src/lib/admin/integration-tokens.mjs`
-//! - `src/lib/afo/integration-ext.mjs`
-//!
 //! All routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
 //! `cp_routes` Axum router (`IntegrationDelegated` + `IntegrationTokenId`), sharing the single
 //! PostgreSQL pool (`vm2_store::Store::from_gateway`), single `Arc<SchedulerEngine>`, and
@@ -484,7 +479,7 @@ fn json_response(
 }
 
 // ---------------------------------------------------------------------------
-// Sanitization & Projection Helpers (1:1 port of integration-routes.mjs & afo/integration-ext.mjs)
+// Sanitization & Projection Helpers
 
 fn pick_allowed(body: &Value, allowed: &[&str], extra: &[&str]) -> Value {
     let mut out = Map::new();
@@ -820,9 +815,21 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
     out.insert("vms".into(), Value::Array(vms));
     out.insert("billing".into(), billing);
     out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
+    // Published shape. `requests` and `errors` are the usage-log totals (null when they could not
+    // be read); the other counters have no source and stay at their constant.
+    let total = |k: &str| {
+        obj.get("billing")
+            .and_then(|b| b.get("total"))
+            .and_then(|t| t.get(k))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     out.insert(
         "gateway_stats".into(),
-        obj.get("gateway_stats").cloned().unwrap_or(Value::Null),
+        json!({
+            "requests": total("requests"), "passthrough": 0, "convert": 0, "rewrite": 0,
+            "stream": 0, "errors": total("errors"), "by_route": {},
+        }),
     );
     Value::Object(out)
 }
@@ -3285,7 +3292,7 @@ impl IntegrationRuntime {
             })
             .unwrap_or_default();
 
-        // Rate-limited `last_used_at` touch (60s window, matching `integration-tokens.mjs:572-579`).
+        // Rate-limited `last_used_at` touch (60s window).
         let should_touch = {
             let mut touches = self.last_touch_ms.lock();
             let prev = touches.get(&token_id).copied().unwrap_or(0);
@@ -4323,7 +4330,6 @@ mod contract_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
-    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
     use super::*;
 
     fn golden() -> Value {
@@ -4696,7 +4702,8 @@ pub(super) mod tests {
                     "unavailable_reasons": ["ban_suspected"],
                     "lifecycle": { "state": "quarantined", "since": "2026-01-01T00:00:00Z", "reason": "manual", "extra": "ignored" }
                 }],
-                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 }
+                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 },
+                "billing": { "total": { "requests": 12, "errors": 2 } }
             }),
             &json!({ "backend_mode": "standard" }),
         );
@@ -4711,6 +4718,11 @@ pub(super) mod tests {
         assert_eq!(out["proxy_pool"]["online"], json!(10));
         assert_eq!(out["proxy_pool"]["offline"], json!(2));
         assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+        assert_eq!(out["gateway_stats"]["requests"], json!(12));
+        assert_eq!(out["gateway_stats"]["errors"], json!(2));
+        for key in ["passthrough", "convert", "rewrite", "stream", "by_route"] {
+            assert!(out["gateway_stats"].get(key).is_some(), "{key}");
+        }
     }
 
     #[test]

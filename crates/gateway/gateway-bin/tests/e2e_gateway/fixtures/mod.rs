@@ -1,4 +1,6 @@
 pub(crate) mod http;
+#[cfg(unix)]
+pub(crate) mod node;
 pub(crate) mod pg;
 pub(crate) mod ws;
 
@@ -6,6 +8,22 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Codex ranks by weekly reset. Keep both samples well inside their daily tiers.
+pub(crate) fn codex_weekly_order(
+    now_ms: u64,
+    first: &str,
+    second: &str,
+) -> Vec<scheduler_proto::NodeTelemetryUpdate> {
+    [(first, 12), (second, 132)]
+        .into_iter()
+        .map(|(key, hours)| scheduler_proto::NodeTelemetryUpdate {
+            node_key: key.into(),
+            codex_weight_reset_7d_at_ms: Some(now_ms + hours * 3_600_000),
+            ..Default::default()
+        })
+        .collect()
+}
 
 // Host-managed Gemini nodes stay in initializing until their first successful model test.
 pub(crate) fn seed_gemini_model_test(

@@ -417,6 +417,12 @@ pub fn websocket(body: &Value) -> VResult {
             if !allowed.contains(&k.as_str()) {
                 return Err(bad(code, format!("codex.{field}.{k} 不受支持")));
             }
+            if k == "warm_target" && v.as_u64() != Some(0) {
+                return Err(bad(
+                    code,
+                    "全局 WS 预热已停用，请在 OpenAI 套餐或单账号中设置",
+                ));
+            }
             if !v.is_u64() {
                 return Err(bad(code, format!("codex.{field}.{k} 必须是非负整数")));
             }
@@ -427,6 +433,7 @@ pub fn websocket(body: &Value) -> VResult {
         "ws_limits",
         "invalid_codex_ws_limits",
         &[
+            "warm_target",
             "global_connecting",
             "proxy_connecting",
             "proxy_retries_per_second",
@@ -2275,6 +2282,10 @@ pub fn persona(body: &Value) -> Vec<String> {
                 }
             }
         }
+    }
+    let cvg = c.get("client_version_gate");
+    if !is_nullish(cvg) {
+        p.extend(vm2_admission::validate_client_version_gate_config(cvg));
     }
     bool_field(&mut p, "official_cc_passthrough");
     bool_field(&mut p, "crag_strict_passthrough");

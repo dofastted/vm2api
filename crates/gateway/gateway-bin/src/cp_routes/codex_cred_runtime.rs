@@ -4686,7 +4686,7 @@ pub(crate) mod tests {
             "codex": {"refresh_token": Uuid::new_v4().to_string()}
         });
         seed_codex_vm(&rt, id, vm.clone());
-        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm, || false);
         let egress = vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).unwrap();
         assert_eq!(egress.egress_mode, "socks");
         assert!(egress.proxy_required);
@@ -4724,15 +4724,32 @@ pub(crate) mod tests {
         seed_codex_vm(&rt, id, vm.clone());
         let error = rt.refresh_per_slot(id, &vm).await.unwrap_err();
         assert_eq!(error.code, "node_egress_unavailable");
-        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm);
+        let slot = crate::cp_wire::refresh_record::refresh_slot_ref(&dir, id, &vm, || false);
         assert!(vm2_oauth::worker::resolve_panel_oauth_egress(&slot.egress).is_err());
         assert!(matches!(rt.egress_view(&vm), EgressView::Local(Err(_))));
-        assert!(
-            rt.codex_supervisor
-                .refresh_shared_account(&vm, &json!({}))
-                .await
-                .is_err_and(|err| err.code == "node_egress_unavailable")
-        );
+        let error = rt
+            .codex_supervisor
+            .refresh_shared_account(&vm, &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code, "node_egress_unavailable");
+
+        // An access-token import skips the OAuth exchange. Even with no kernel
+        // binary, a disconnected node must not authorize a controller-side write.
+        let token = make_jwt(&json!({"exp": 4_102_444_800i64}));
+        let error = rt
+            .codex_import_credential(
+                &vm,
+                &json!({"mode":"json", "auth_json":{"tokens":{"access_token":token}}}),
+                "",
+                "admin",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 503);
+        assert_eq!(error.code, "node_egress_unavailable");
+        assert!(!rt.codex_supervisor.per_slot_paths(id).cred_path.exists());
 
         // Only the controller-local slot may consume the mock endpoint's single response.
         vm["node_id"] = Value::Null;

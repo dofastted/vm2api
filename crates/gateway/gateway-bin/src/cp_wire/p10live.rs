@@ -566,6 +566,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
         s.insert("rpm".into(), json!(rpm));
     }
     for field in [
+        "openai_degraded",
+        "quota_reset_7d_at_ms",
         "online_sessions",
         "held_sessions",
         "effective_max_concurrency",
@@ -1112,7 +1114,7 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
 
 // ------------------------------------------------------------------------------ dashboard facts
 
-/// Host / gateway / proxy facts of `/api/panel/dashboard`, and its per-slot view.
+/// Host / proxy facts of `/api/panel/dashboard`, and its per-slot view.
 pub struct ProcessDashboardFacts {
     pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     pub slots: Arc<dyn vm2_panel::services::SlotDirectory>,
@@ -1605,6 +1607,8 @@ fn cpu_stats_for_load(
     (cpus, cpu_pct)
 }
 
+/// Local host figures from `/proc`. `cpu_pct` is the 1-minute load per CPU, not a measured CPU
+/// share; `memory_pressure` is null until this machine was sampled.
 pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPressure>) -> Value {
     let [l1, l5, l15] = loadavg();
     let (cpus, cpu_pct) = host_cpu_stats(l1);
@@ -1616,18 +1620,10 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         0.0
     };
     let rss = rss_bytes();
-    let memory_pressure = match host_memory {
-        Some(hm) => {
-            let cfg = hm.config();
-            json!({
-                "enabled": cfg.enabled,
-                "level": hm.level_of(vm2_slotjobs::host_memory::LOCAL).as_str(),
-                "tight_available_ratio": cfg.tight_available_ratio,
-                "critical_available_ratio": cfg.critical_available_ratio,
-            })
-        }
-        None => Value::Null,
-    };
+    let memory_pressure = crate::cp_wire::slots::host_memory_pressure_of(
+        host_memory,
+        vm2_slotjobs::host_memory::LOCAL,
+    );
     json!({
         "cpu_count": n(cpus),
         "load1": n(l1),
@@ -1639,8 +1635,6 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         "mem_used": n(used),
         "mem_pct": n(pct),
         "rss": n(rss),
-        "heap_used": n(rss),
-        "heap_total": n(rss),
         "uptime": n(host_uptime()),
         "proc_uptime": n(started.elapsed().as_secs_f64()),
         "memory_pressure": memory_pressure,
@@ -1706,13 +1700,6 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
 
     fn host_stats(&self) -> Value {
         host_stats(self.started, self.host_memory.as_deref())
-    }
-
-    fn gateway_stats(&self) -> Value {
-        json!({
-            "requests": 0, "passthrough": 0, "convert": 0, "rewrite": 0,
-            "stream": 0, "errors": 0, "by_route": {},
-        })
     }
 
     fn proxy_snapshot(&self) -> Option<Value> {
@@ -1798,6 +1785,27 @@ fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
     let parallelism = || 2;
     assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
     assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
+}
+
+#[test]
+fn host_memory_pressure_carries_the_ratio_the_panel_prints() {
+    use vm2_slot::jscompat_local::json::JsValue;
+    struct NoNodes;
+    impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+    let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+        "host_memory_pressure": { "enabled": true }
+    })));
+    let hm = HostMemoryPressure::new(
+        Arc::new(move || routing.clone()),
+        Arc::new(|| Some((100.0, 5.0))),
+        Arc::new(NoNodes),
+        Arc::new(|| 1_800_000_000_000),
+    );
+    hm.refresh();
+    assert_eq!(
+        host_stats(std::time::Instant::now(), Some(&hm))["memory_pressure"],
+        json!({ "level": "critical", "ratio": 0.05 })
+    );
 }
 
 #[cfg(test)]

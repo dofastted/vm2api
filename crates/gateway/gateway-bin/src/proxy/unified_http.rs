@@ -658,18 +658,40 @@ async fn handle_unified_http_inner(
                 let api_key = ingress.into_context().api_key;
                 let inflight_owned =
                     Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
-                return crate::p2_routes::handle_image_model_bridge(
-                    dp,
-                    proto,
-                    req_id,
-                    parts,
-                    Arc::unwrap_or_clone(inbound_val),
-                    req_model,
-                    api_key,
-                    conc_permit,
-                    inflight_owned,
-                    ingress_started_at,
-                    req_deadline,
+                let deadline = ingress_started_tokio
+                    + std::time::Duration::from_millis(
+                        gateway_upstream::effective_image_deadline_ms(
+                            eff_cfg.total_retry_deadline_ms,
+                        ),
+                    );
+                let user_agent = parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let dp = dp.clone();
+                let run = Box::pin(async move {
+                    crate::p2_routes::handle_image_model_bridge(
+                        &dp,
+                        proto,
+                        req_id,
+                        parts,
+                        Arc::unwrap_or_clone(inbound_val),
+                        req_model,
+                        api_key,
+                        conc_permit,
+                        inflight_owned,
+                        ingress_started_at,
+                        deadline,
+                    )
+                    .await
+                });
+                return crate::p2_routes::image_keepalive::respond(
+                    keepalive_plan,
+                    Some(endpoint_kind),
+                    user_agent,
+                    run,
                 )
                 .await;
             }
@@ -1022,7 +1044,7 @@ impl PreCommitErrorCtx {
 
 /// Recovers the canonical error from a rendered JSON error response so it can be re-encoded as
 /// the inbound protocol's SSE error event with the same status and code.
-pub(super) fn canonical_from_rendered(
+pub(crate) fn canonical_from_rendered(
     proto: WireProtocol,
     rendered: &gateway_proto::wire::RenderedClientResponse,
 ) -> CanonicalStreamError {

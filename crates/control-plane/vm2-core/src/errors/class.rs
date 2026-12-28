@@ -44,6 +44,7 @@ pub const CODE_MAP: &[(&str, &str)] = &[
     ("api_key_model_not_allowed", "request"),
     ("claude_code_only", "request"),
     ("client_blocked", "request"),
+    ("client_version_outdated", "request"),
     ("third_party_client", "request"),
     ("invalid_json", "request"),
     ("body_too_large", "request"),
@@ -211,6 +212,7 @@ const SLA_OK_EXTRA: &[&str] = &[
     "api_key_model_not_allowed",
     "claude_code_only",
     "client_blocked",
+    "client_version_outdated",
     "third_party_client",
     "pool_overloaded",
     "pool_wait_queue_full",
@@ -822,11 +824,20 @@ mod tests {
             ("mcp_tool_error", true),
             ("upstream_invalid_body", false),
             ("upstream_error", false),
+            ("client_version_outdated", true),
         ] {
             assert_eq!(sla_ok.contains(&code), ok, "{code}");
             assert!(is_error_row(Some(
                 &json!({ "status": 502, "error_code": code })
             )));
         }
+        let classified = classify_request_error(Some(&json!({
+            "status": 403,
+            "error_code": "client_version_outdated",
+            "error_message": "outdated client",
+        })))
+        .expect("classified");
+        assert_eq!(classified["error_class"], "request");
+        assert_eq!(classified["error_owner"], "client");
     }
 }

@@ -7,16 +7,12 @@ use std::collections::HashSet;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{obj_to_serde, to_serde};
 use vm2_slot::naming::{is_local_egress_proxy, local_egress_node_id};
-use vm2_slot::proxy_pool::{normalize_latency_value, sanitize_latency_error};
+use vm2_slot::proxy_pool::{bind_limit_of, normalize_latency_value, sanitize_latency_error};
 use vm2_slot::socks::{proxy_blocked_reason, socks_proxy_family};
 
 pub const LATENCY_KIND_HTTPS: &str = "https_ttfb";
 pub const LATENCY_KIND_DIRECT: &str = "direct";
 pub const LATENCY_TARGET_DEFAULT: &str = "https://www.gstatic.com/generate_204";
-const BIND_LIMIT_MIN: f64 = 1.0;
-const BIND_LIMIT_MAX: f64 = 32.0;
-const MAX_VMS_PER_PROXY: f64 = 5.0;
-
 /// Facts about the slots the view needs (`vmNodeOf`, owners from `listVms`).
 pub struct SlotFacts<'a> {
     /// `listVms` views (owner, node).
@@ -75,35 +71,6 @@ fn truthy(v: Option<&JsValue>) -> bool {
 /// `x || null`.
 fn or_null(v: Option<&JsValue>) -> Value {
     if truthy(v) { js(v) } else { Value::Null }
-}
-
-/// `Number(value)`.
-fn js_number(v: Option<&JsValue>) -> f64 {
-    vm2_slot::proxy_pool::js_number(v)
-}
-
-/// `clampBindLimit(value, fallback)`.
-pub fn clamp_bind_limit(v: Option<&JsValue>, fallback: f64) -> f64 {
-    let n = js_number(v);
-    if !n.is_finite() || n.fract() != 0.0 {
-        return fallback;
-    }
-    n.clamp(BIND_LIMIT_MIN, BIND_LIMIT_MAX)
-}
-
-/// `clampBindLimitCodex` / `clampBindLimitGemini`: integer 0..=32 else 1.
-pub fn clamp_bind_limit_small(v: Option<&JsValue>) -> f64 {
-    let empty = matches!(v, None | Some(JsValue::Null))
-        || matches!(v, Some(JsValue::String(s)) if s.is_empty());
-    if empty {
-        return 1.0;
-    }
-    let n = js_number(v);
-    if n.is_finite() && n.fract() == 0.0 && (0.0..=BIND_LIMIT_MAX).contains(&n) {
-        n
-    } else {
-        1.0
-    }
 }
 
 fn num(n: f64) -> Value {
@@ -326,8 +293,7 @@ pub fn public_proxy(
     anthropic: Option<&Value>,
 ) -> Value {
     let ids = bound_ids(p);
-    let limit = clamp_bind_limit(config.get("bind_limit"), MAX_VMS_PER_PROXY);
-    let codex_limit = clamp_bind_limit_small(config.get("bind_limit_codex"));
+    let limit = bind_limit_of(config);
     let local = is_local(p);
     let family = socks_proxy_family(Some(&JsValue::Object(p.clone())));
     let mut o = Map::new();
@@ -369,7 +335,8 @@ pub fn public_proxy(
     o.insert("bound_codex_count".into(), json!(codex_ids.len()));
     o.insert("bound_codex_vm_ids".into(), json!(codex_ids));
     o.insert("bind_limit".into(), num(limit));
-    o.insert("bind_limit_codex".into(), num(codex_limit));
+    o.insert("bind_limit_codex".into(), num(limit));
+    o.insert("bind_limit_gemini".into(), num(limit));
     o.insert("consecutive_failures".into(), consecutive_failures(p));
     latency_view(p, &mut o);
     o.insert("node_latency".into(), Value::Null);
@@ -410,27 +377,13 @@ pub fn public_proxy(
     Value::Object(o)
 }
 
-/// `{ ...config, bind_limit, bind_limit_codex, bind_limit_gemini }` (snapshot) or without the codex
-/// key (`getConfig`).
-pub fn public_config(config: &JsObject, with_codex: bool) -> Map<String, Value> {
+/// Always overwrite legacy aliases, including on the standalone config endpoint.
+pub fn public_config(config: &JsObject) -> Map<String, Value> {
     let mut c = obj_to_serde(config);
-    c.insert(
-        "bind_limit".into(),
-        num(clamp_bind_limit(
-            config.get("bind_limit"),
-            MAX_VMS_PER_PROXY,
-        )),
-    );
-    if with_codex {
-        c.insert(
-            "bind_limit_codex".into(),
-            num(clamp_bind_limit_small(config.get("bind_limit_codex"))),
-        );
+    let limit = bind_limit_of(config);
+    for key in ["bind_limit", "bind_limit_codex", "bind_limit_gemini"] {
+        c.insert(key.into(), num(limit));
     }
-    c.insert(
-        "bind_limit_gemini".into(),
-        num(clamp_bind_limit_small(config.get("bind_limit_gemini"))),
-    );
     c
 }
 
@@ -618,8 +571,7 @@ pub struct SnapshotInput<'a> {
 
 /// `snapshot({ ownerUserId })`: `owner` = `None` for every row, `Some(o)` for one owner's rows.
 fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<String, Value> {
-    let limit = clamp_bind_limit(input.config.get("bind_limit"), MAX_VMS_PER_PROXY);
-    let codex_limit = clamp_bind_limit_small(input.config.get("bind_limit_codex"));
+    let limit = bind_limit_of(input.config);
     let proxies: Vec<&JsObject> = match owner {
         None => input.rows.iter().collect(),
         Some(o) => input
@@ -672,10 +624,7 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
     }
     let total = proxies.len();
     let mut out = Map::new();
-    out.insert(
-        "config".into(),
-        Value::Object(public_config(input.config, true)),
-    );
+    out.insert("config".into(), Value::Object(public_config(input.config)));
     out.insert(
         "totals".into(),
         json!({
@@ -690,9 +639,10 @@ fn snapshot(input: &SnapshotInput<'_>, owner: Option<Option<&str>>) -> Map<Strin
             "slots_used": slots_used,
             "slots_cap": num(total as f64 * limit),
             "codex_slots_used": codex_slots_used,
-            "codex_slots_cap": num(total as f64 * codex_limit),
+            "codex_slots_cap": num(total as f64 * limit),
             "bind_limit": num(limit),
-            "bind_limit_codex": num(codex_limit),
+            "bind_limit_codex": num(limit),
+            "bind_limit_gemini": num(limit),
         }),
     );
     out.insert(

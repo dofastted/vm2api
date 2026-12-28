@@ -170,16 +170,7 @@ impl ProxyPoolView for PoolCopy {
     }
 
     fn bind_limit_gemini(&self) -> Option<f64> {
-        let v = self
-            .src
-            .config
-            .get("bind_limit_gemini")
-            .cloned()
-            .unwrap_or(vm2_slot::jscompat_local::json::JsValue::Null);
-        Some(vm2_slot::exit::clamp_bind_limit(
-            &v,
-            vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
-        ))
+        Some(vm2_slot::proxy_pool::bind_limit_of(&self.src.config))
     }
 
     fn degraded_pool_ids(&self) -> Option<Vec<String>> {
@@ -320,16 +311,8 @@ impl ProxyPoolView for ServiceProxyView {
     }
 
     fn bind_limit_gemini(&self) -> Option<f64> {
-        let ctl = self.ctl()?;
-        let v = ctl
-            .pool
-            .config
-            .get("bind_limit_gemini")
-            .cloned()
-            .unwrap_or(vm2_slot::jscompat_local::json::JsValue::Null);
-        Some(vm2_slot::exit::clamp_bind_limit(
-            &v,
-            vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
+        Some(vm2_slot::proxy_pool::bind_limit_of(
+            &self.ctl()?.pool.config,
         ))
     }
 
@@ -1402,7 +1385,48 @@ impl GeminiPackageTrust {
         vm2_crag::license::token::is_hex64(sha).then(|| sha.to_owned())
     }
 
+    /// The issuer pinned in `deploy/payload.json`, for a host without the closed-source package:
+    /// a subscription needs the issuer and its payload key, not the package itself.
+    fn pinned_authority(&self) -> Option<PackageAuthority> {
+        use vm2_crag::license::token::{ed25519_from_pem, is_hex64, sha_hex};
+        let raw = read_regular(
+            &self.project_root.join("deploy").join("payload.json"),
+            256 * 1024,
+        )?;
+        let v: Value = serde_json::from_slice(&raw).ok()?;
+        let pin = v.get("geminiPublicKeyPin")?;
+        let s = |k: &str| pin.get(k).and_then(Value::as_str);
+        let file = pin.get("crag-license-public.pem")?;
+        let pem = s("issuer_public_key_pem")?;
+        if file.get("size").and_then(Value::as_u64) != Some(pem.len() as u64)
+            || file.get("sha256").and_then(Value::as_str) != Some(sha_hex(pem.as_bytes()).as_str())
+        {
+            return None;
+        }
+        let key = ed25519_from_pem(pem)?;
+        let issuer = sha_hex(key.as_bytes());
+        if s("issuer_public_key_id") != Some(issuer.as_str()) {
+            return None;
+        }
+        let payload_key_id = s("payload_key_id").filter(|k| is_hex64(k))?;
+        Some(PackageAuthority {
+            public_key: key,
+            issuer_id: issuer,
+            payload_key_id: payload_key_id.to_owned(),
+        })
+    }
+
+    /// Only a missing manifest means "not installed". One that is there but unreadable, or any
+    /// other error, is a damaged package and must not fall back to the pin.
+    fn package_absent(&self) -> bool {
+        std::fs::symlink_metadata(self.payload_dir.join("manifest.json"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     fn read(&self) -> Option<PackageAuthority> {
+        if self.public_key_file.is_none() && self.package_absent() {
+            return self.pinned_authority();
+        }
         let trusted_pem = match &self.public_key_file {
             Some(f) => Some(String::from_utf8(read_regular(f, 4096)?).ok()?)
                 .filter(|s| !s.trim().is_empty()),
@@ -2244,6 +2268,30 @@ mod tests {
         (svc, persistence)
     }
 
+    /// Off is the answer of a pool that stays busy; the caller is never held up for longer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipv6_switch_read_gives_up_on_a_busy_pool() {
+        fn read(svc: &Arc<ProxyService>) -> tokio::task::JoinHandle<bool> {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(svc.as_ref()))
+            })
+        }
+        let (svc, _) = make_proxy_service(Vec::new());
+        svc.ctl.lock().await.pool.config.set("ipv6_enabled", true);
+        assert!(read(&svc).await.unwrap());
+        let held = svc.ctl.lock().await;
+        let busy = tokio::time::timeout(Duration::from_secs(7), read(&svc)).await;
+        // Before the asserts: a reader still waiting would keep the runtime from stopping.
+        drop(held);
+        assert!(
+            !busy
+                .expect("the read must end while the pool is busy")
+                .unwrap()
+        );
+        assert!(read(&svc).await.unwrap());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_proxy_row(
         id: &str,
@@ -2619,6 +2667,28 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn gemini_live_and_snapshot_limits_ignore_legacy_config() {
+        let (svc, _) = make_proxy_service(Vec::new());
+        let view = ServiceProxyView::new(svc.clone());
+        for (limit, expected) in [
+            (None, vm2_slot::exit::MAX_VMS_PER_PROXY),
+            (Some(7.0), 7.0),
+            (Some(1.0), 1.0),
+        ] {
+            let mut config = JsObject::new()
+                .with("bind_limit_codex", 1.0)
+                .with("bind_limit_gemini", 1.0);
+            if let Some(limit) = limit {
+                config.set("bind_limit", limit);
+            }
+            svc.ctl.lock().await.pool.config = config;
+            let copy = view.snapshot(Duration::from_secs(1)).await.unwrap();
+            assert_eq!(view.bind_limit_gemini(), Some(expected));
+            assert_eq!(copy.bind_limit_gemini(), Some(expected));
+        }
     }
 
     /// Blocker 1 (2.0.233 cutover): the inventory's proxy lookups each took `ProxyService.ctl`
@@ -3274,6 +3344,7 @@ mod tests {
             session_queue_depth: 0,
             recent_rpm: 0,
             weight_tier: 5,
+            openai_degraded: None,
             sub_weight: 0,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -3938,6 +4009,243 @@ mod tests {
         std::fs::remove_file(root.join("OFFICIAL_RELEASE")).unwrap();
         assert!(!is_official_release(&root, "2.0.274"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const LICENSE_NOW_S: i64 = 1_760_000_000;
+
+    fn test_issuer() -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap()
+    }
+
+    fn public_pem(der_prefix: &[u8]) -> String {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let mut der = der_prefix.to_vec();
+        der.extend_from_slice(test_issuer().public_key().as_ref());
+        let body = base64::engine::general_purpose::STANDARD.encode(der);
+        format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
+    }
+
+    const ED25519_DER: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+
+    /// The shape of `geminiPublicKeyPin` in `deploy/payload.json`, for the test issuer.
+    fn issuer_pin(pem: &str) -> Value {
+        use ring::signature::KeyPair as _;
+        use vm2_crag::license::token::sha_hex;
+        json!({
+            "crag-license-public.pem": { "size": pem.len(), "sha256": sha_hex(pem.as_bytes()) },
+            "issuer_public_key_id": sha_hex(test_issuer().public_key().as_ref()),
+            "issuer_public_key_pem": pem,
+            "payload_key_id": "c".repeat(64),
+        })
+    }
+
+    /// An installation without the closed-source package, whose release pins `pin`.
+    fn uninstalled_trust(name: &str, pin: &Value) -> GeminiPackageTrust {
+        let root =
+            std::env::temp_dir().join(format!("vm2-gemini-pin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("deploy")).unwrap();
+        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
+        std::fs::write(
+            root.join("deploy/payload.json"),
+            json!({ "geminiPublicKeyPin": pin }).to_string(),
+        )
+        .unwrap();
+        GeminiPackageTrust {
+            payload_dir: root.join("share/gemini/current"),
+            project_root: root,
+            public_key_file: None,
+        }
+    }
+
+    /// No Gemini host on this machine: every call fails, and is counted.
+    #[derive(Default)]
+    struct UnreachableHost(AtomicUsize);
+
+    #[async_trait]
+    impl HostApi for UnreachableHost {
+        async fn call(&self, _op: &str, _payload: Value) -> Result<Value, PanelError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(PanelError::host("gemini_host_unavailable", 503))
+        }
+    }
+
+    /// The licence authority, granting two seats to whoever asks.
+    #[derive(Default)]
+    struct LicenseAuthority(parking_lot::Mutex<Vec<(String, Value)>>);
+
+    impl vm2_crag::fetch::Fetch for LicenseAuthority {
+        fn fetch(
+            &self,
+            request: vm2_crag::fetch::FetchRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            vm2_crag::fetch::FetchResponse,
+                            vm2_crag::fetch::FetchError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            use base64::Engine as _;
+            let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+            let action = request.url.rsplit('/').next().unwrap().to_owned();
+            let body: Value = serde_json::from_slice(&request.body.unwrap()).unwrap();
+            let claims = json!({
+                "version": 2, "product": "craggemini", "host_id": body["host_id"], "revision": 1,
+                "issued_at": LICENSE_NOW_S, "expires_at": LICENSE_NOW_S + 86_400,
+                "slot_limit": 2, "roster": [],
+            })
+            .to_string();
+            let signature = test_issuer().sign(format!("CRAGH2\0{claims}").as_bytes());
+            let entitlement = format!(
+                "CRAGH2.{}.{}",
+                b64(claims.as_bytes()),
+                b64(signature.as_ref())
+            );
+            self.0.lock().push((action.clone(), body));
+            let data = match action.as_str() {
+                "renewal-proof" => json!({ "proof": "CRAGRP1.a.b" }),
+                "orders" => json!({ "orders": [{ "order_id": "o-1" }], "total": 1 }),
+                _ => json!({ "entitlement": entitlement }),
+            };
+            Box::pin(async move {
+                Ok(vm2_crag::fetch::FetchResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: json!({ "ok": true, "data": data }).to_string().into_bytes(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscription_needs_neither_the_installed_package_nor_the_gemini_host() {
+        let pin = issuer_pin(&public_pem(&ED25519_DER));
+        let trust = uninstalled_trust("subscribe", &pin);
+        let root = trust.project_root.clone();
+        std::fs::write(root.join("machine-id"), "1".repeat(32)).unwrap();
+        let host = Arc::new(UnreachableHost::default());
+        let authority = Arc::new(LicenseAuthority::default());
+        let sub = GeminiCragSubscription::new(
+            &root.join("data"),
+            Some("https://authority.test"),
+            authority.clone(),
+            Arc::new(trust),
+            host.clone(),
+            Some(root.join("machine-id")),
+            Arc::new(|| LICENSE_NOW_S * 1000),
+        )
+        .unwrap();
+
+        let before = sub.status(false).await.unwrap();
+        assert_eq!(before["configured"], true, "{before}");
+        assert_eq!(before["active"], false, "{before}");
+
+        let voucher = Value::from(format!("CRAGR1.{}", "A".repeat(43)));
+        let redeemed = sub.redeem(Some(&voucher)).await.unwrap();
+        assert_eq!(redeemed["active"], true, "{redeemed}");
+        assert_eq!(redeemed["slot_limit"], 2, "{redeemed}");
+        let (action, sent) = authority.0.lock()[0].clone();
+        assert_eq!(action, "redeem");
+        assert_eq!(sent["payload_key_id"], pin["payload_key_id"]);
+        assert_eq!(sent["issuer_public_key_id"], pin["issuer_public_key_id"]);
+
+        assert_eq!(sub.status(true).await.unwrap()["active"], true);
+        sub.sync_credit().await.unwrap();
+        assert_eq!(sub.renewal_proof().await.unwrap(), "CRAGRP1.a.b");
+        assert_eq!(sub.orders(50, 0).await.unwrap()["total"], 1);
+        assert_eq!(host.0.load(Ordering::Relaxed), 0, "no call to the host");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_release_pin_replaces_only_a_package_that_is_not_installed() {
+        let pin = issuer_pin(&public_pem(&ED25519_DER));
+        let refused = |trust: &GeminiPackageTrust, case: &str| {
+            let error = trust.authority().err().unwrap_or_else(|| panic!("{case}"));
+            assert_eq!(
+                (error.code(), error.status()),
+                ("gemini_subscription_package_unready", Some(409)),
+                "{case}"
+            );
+        };
+        let mut trust = uninstalled_trust("installed", &pin);
+        let root = trust.project_root.clone();
+        let authority = trust.authority().unwrap();
+        assert_eq!(authority.issuer_id, pin["issuer_public_key_id"]);
+        assert_eq!(authority.payload_key_id, pin["payload_key_id"]);
+
+        // A configured key is the operator's only trust root, valid or not.
+        let key = root.join("operator.pem");
+        trust.public_key_file = Some(key.clone());
+        refused(&trust, "configured key file is missing");
+        std::fs::write(&key, public_pem(&ED25519_DER)).unwrap();
+        refused(&trust, "configured key without a package");
+        trust.public_key_file = None;
+
+        // A package that is there but damaged stays refused.
+        let manifest = trust.payload_dir.join("manifest.json");
+        std::fs::create_dir_all(&trust.payload_dir).unwrap();
+        for content in ["", "{", r#"{"family":"crag","encrypted":true}"#] {
+            std::fs::write(&manifest, content).unwrap();
+            refused(&trust, content);
+        }
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), &manifest).unwrap();
+        refused(&trust, "manifest is a dangling link");
+        std::fs::remove_dir_all(&trust.payload_dir).unwrap();
+        std::fs::write(&trust.payload_dir, "not a directory").unwrap();
+        refused(&trust, "manifest cannot be looked up");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_incomplete_or_inconsistent_release_pin_is_refused() {
+        let accepts = |pin: &Value| {
+            let trust = uninstalled_trust("fields", pin);
+            let accepted = trust.authority().is_ok();
+            let _ = std::fs::remove_dir_all(&trust.project_root);
+            accepted
+        };
+        let pem = public_pem(&ED25519_DER);
+        let pin = issuer_pin(&pem);
+        assert!(accepts(&pin));
+        for (field, wrong) in [
+            ("/crag-license-public.pem/size", json!(pem.len() + 1)),
+            ("/crag-license-public.pem/sha256", json!("0".repeat(64))),
+            ("/issuer_public_key_id", json!("0".repeat(64))),
+            ("/payload_key_id", json!("C".repeat(64))),
+            ("/payload_key_id", json!("c".repeat(63))),
+            ("/issuer_public_key_pem", Value::Null),
+            ("/crag-license-public.pem", Value::Null),
+            ("/crag-license-public.pem/size", Value::Null),
+            ("/crag-license-public.pem/sha256", Value::Null),
+            ("/issuer_public_key_id", Value::Null),
+            ("/payload_key_id", Value::Null),
+        ] {
+            let mut changed = pin.clone();
+            *changed.pointer_mut(field).unwrap() = wrong.clone();
+            assert!(!accepts(&changed), "{field} = {wrong}");
+        }
+        // Size and digest match, but this is an X25519 key.
+        let mut x25519 = ED25519_DER;
+        x25519[8] = 0x6e;
+        assert!(!accepts(&issuer_pin(&public_pem(&x25519))));
+        assert!(!accepts(&Value::Null));
+
+        // The pin this repository ships.
+        let shipped = GeminiPackageTrust {
+            project_root: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+            payload_dir: std::env::temp_dir().join("vm2-gemini-pin-absent"),
+            public_key_file: None,
+        };
+        assert!(shipped.authority().is_ok());
     }
 
     // Only an unreachable maintenance service leaves "no Google host" and "host down" alike; the
