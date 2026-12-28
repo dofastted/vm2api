@@ -1,6 +1,7 @@
 use crate::codex_rate_limits::{
     FrameQuotaCell, FrameQuotaObservation, failure_classification_quota, overlay_frame_quota,
 };
+use crate::unified::{ActiveLeaseHeartbeatGuard, renew_lease};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, CommitRequest, CommitResponse, FailureReport, LeaseId,
@@ -28,6 +29,7 @@ pub struct LeaseGuard {
     /// pushed live by the tap. See [`Self::success_quota`] and [`Self::overlay_frame_quota`] for
     /// how releases and switches treat it.
     frame_quota: Option<FrameQuotaCell>,
+    heartbeat: Option<ActiveLeaseHeartbeatGuard>,
 }
 
 impl LeaseGuard {
@@ -41,6 +43,7 @@ impl LeaseGuard {
             released: false,
             after_attribution: None,
             frame_quota: None,
+            heartbeat: None,
         }
     }
 
@@ -54,7 +57,15 @@ impl LeaseGuard {
             released: false,
             after_attribution: None,
             frame_quota: None,
+            heartbeat: None,
         }
+    }
+
+    /// Keep the lease, and the one of every later switch, alive for as long as its guard. For
+    /// requests outside the unified path, which can outlast the lease TTL.
+    pub fn renewing(mut self) -> Self {
+        self.heartbeat = Some(renew_lease(Arc::clone(&self.engine), self.lease_id.clone()));
+        self
     }
 
     #[cfg(test)]
@@ -300,6 +311,11 @@ impl LeaseGuard {
             resp.lease_id.clone(),
             resp.selected_node.node_key.clone(),
         );
+        let next_guard = if self.heartbeat.is_some() {
+            next_guard.renewing()
+        } else {
+            next_guard
+        };
         Ok((resp, next_guard))
     }
 
@@ -352,7 +368,11 @@ mod tests {
     };
 
     fn test_engine_two_nodes() -> Arc<SchedulerEngine> {
-        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        two_nodes_on(SchedulerEngine::new(EngineOptions::default()))
+    }
+
+    fn two_nodes_on(engine: SchedulerEngine) -> Arc<SchedulerEngine> {
+        let engine = Arc::new(engine);
         engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
         let mut nodes = Vec::new();
         let mut members = Vec::new();
@@ -565,6 +585,45 @@ mod tests {
         let lease = engine.acquire(acq).await.unwrap();
         let key = lease.selected_node.node_key.clone();
         LeaseGuard::with_node(Arc::clone(engine), lease.lease_id, key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_renewing_lease_and_its_switch_outlive_the_ttl_until_dropped() {
+        let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+        let engine = two_nodes_on(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            clock.clone(),
+        ));
+        let pass = async |secs: u64| {
+            let mut reaped = 0;
+            for _ in 0..secs {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                clock.advance_ms(1_000);
+                reaped += engine.reap_expired();
+            }
+            reaped
+        };
+        let lease = acquire_on(&engine, "req-image", "api_endpoint:ep2").await;
+        let lease = lease.renewing();
+        assert_eq!(pass(310).await, 0);
+        let next: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "req-image", "attempt_no": 2, "origin_pool_id": "pool-lg",
+            "api_key_scope": { "api_key_id": "ak_lg", "allowed_pool_ids": ["pool-lg"] },
+            "model": "claude-sonnet-4-6", "session_id": "req-image", "skip_session_gate": true
+        }))
+        .unwrap();
+        let (_, lease) = lease
+            .switch_to(FailureReport::default(), next)
+            .await
+            .unwrap();
+        assert_eq!(pass(310).await, 0);
+        assert_eq!(engine.health().active_leases, 1);
+        drop(lease);
+        assert_eq!(engine.health().active_leases, 0);
+
+        // Without renewal the same wait loses the lease.
+        let _lease = acquire_on(&engine, "req-plain", "api_endpoint:ep2").await;
+        assert_eq!(pass(310).await, 1);
     }
 
     /// #4496 review: two concurrent turns on one node. A's frame (5h=50) arrives first, B's

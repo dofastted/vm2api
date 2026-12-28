@@ -177,6 +177,11 @@ impl Utf8SseFrameDecoder {
         Ok(frames)
     }
 
+    /// Whether everything pushed so far ended with a complete frame.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     /// Flush any trailing incomplete frame at EOF.
     pub fn finish(&mut self) -> Option<Bytes> {
         if self.buf.is_empty() {

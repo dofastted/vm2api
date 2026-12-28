@@ -300,16 +300,18 @@ use failure_and_retry::{
     emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
     push_pre_commit_auth_dead_telemetry, resolve_unified_pre_commit_failure_inner,
 };
-use lifecycle::{
-    ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
-    CommittedCancelAttempt, SseCollectionDeadline, UnifiedInflightGuard,
-    enqueue_client_cancelled_usage_log,
+pub(crate) use lifecycle::{
+    ActiveLeaseHeartbeatGuard, KeepaliveTarget, StreamKeepalive, renew_lease,
 };
-pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
+use lifecycle::{
+    CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState, CommittedCancelAttempt,
+    SseCollectionDeadline, UnifiedInflightGuard, enqueue_client_cancelled_usage_log,
+};
 pub use lifecycle::{
-    PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
-    encode_pre_commit_stream_error, keepalive_pre_commit_deadline_ms,
-    keepalive_pre_commit_deadline_ms_for_family, plan_pre_commit_keepalive,
+    IMAGE_QUEUE_WAIT_MAX_MS, PreCommitKeepalivePlan, UnifiedIngress, effective_image_deadline_ms,
+    effective_image_timeout, effective_pre_commit_deadline_ms, encode_pre_commit_stream_error,
+    keepalive_pre_commit_deadline_ms, keepalive_pre_commit_deadline_ms_for_family,
+    plan_image_keepalive, plan_pre_commit_keepalive,
 };
 pub use pre_dispatch::{DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS, selected_scope_account};
 pub use request_prep::{
