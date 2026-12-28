@@ -2336,9 +2336,11 @@ impl FailoverRunner {
                 if let Some((guard, _)) = &mut active_lease {
                     guard.codex_turn = turn_history;
                 }
+                // Keep the large dispatch future out of the timeout's inline storage and
+                // the debug poll frame shared by all unified request paths.
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
-                    self.dispatch_built_attempt_with_sub_key(
+                    Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
                         &ctx,
@@ -2361,7 +2363,7 @@ impl FailoverRunner {
                         turn_session.as_deref(),
                         Some(deadline),
                         Some(&mut inflight_guard),
-                    ),
+                    )),
                 )
                 .await
                 {
@@ -5644,7 +5646,7 @@ impl FailoverRunner {
                         let stream_inflight = inflight_token.clone();
                         let raw_logged_vm_id = logged_vm_id.clone();
                         let raw_logged_usage_account_id = logged_usage_account_id.clone();
-                        tokio::spawn(stream_tasks::run_raw_sse_stream_task(
+                        stream_tasks::spawn_raw_sse_stream_task(
                             stream_tasks::RawSseStreamTaskArgs {
                                 history,
                                 stream_inflight,
@@ -5711,7 +5713,7 @@ impl FailoverRunner {
                                 ),
                                 raw_id_map: draft.id_map.clone(),
                             },
-                        ));
+                        );
 
                         return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
                             status: StatusCode::OK,
@@ -6310,7 +6312,7 @@ impl FailoverRunner {
                                 ),
                             }
                         });
-                    tokio::spawn(stream_tasks::run_decoded_stream_task(
+                    stream_tasks::spawn_decoded_response_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             history,
                             reply_injection: reply_translation.take(),
@@ -6413,7 +6415,7 @@ impl FailoverRunner {
                                 self.non_resumable_tool_continuations(),
                             ),
                         },
-                    ));
+                    );
 
                     return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
                         status: StatusCode::OK,

@@ -197,7 +197,13 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) raw_id_map: AttemptIdMap,
 }
 
-pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+// Construct both stream futures inside synchronous spawn helpers. In debug builds
+// their temporaries otherwise occupy the dispatcher's poll frame even before commit.
+pub(super) fn spawn_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+    tokio::spawn(run_raw_sse_stream_task(args));
+}
+
+async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
         history,
         stream_inflight,
@@ -1160,7 +1166,11 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
     }
 }
 
-pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
+pub(super) fn spawn_decoded_response_stream_task(args: DecodedStreamTaskArgs) {
+    tokio::spawn(run_decoded_stream_task(args));
+}
+
+async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
         history,
         reply_injection,
