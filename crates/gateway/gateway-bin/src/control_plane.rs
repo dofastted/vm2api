@@ -2031,6 +2031,97 @@ mod tests {
         );
     }
 
+    /// A Codex kernel that is slow to stop must not use up the time to save the state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_saves_state_while_a_kernel_is_still_stopping() {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let _spawn_guard = crate::codex_supervisor::TEST_FORK_LISTENER_GATE
+            .read()
+            .await;
+        let schema = format!("t_cp_stop_{}", uuid::Uuid::new_v4().simple());
+        let admin = build_pg_pool(&base, 2).unwrap();
+        let sql = admin.get().await.unwrap();
+        sql.batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .unwrap();
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let tmp = std::env::temp_dir().join(&schema);
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
+        std::fs::write(tmp.join("routing.json"), "{}").unwrap();
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir: tmp.join("data"),
+            routing_file: tmp.join("routing.json"),
+            database_url: Some(format!("{base}{sep}options=-csearch_path%3D{schema}")),
+            pg_pool_max: 4,
+            ..GatewayConfig::default()
+        };
+        vm2_store::migrations::apply_migrations(
+            &cfg.to_store_config(),
+            &vm2_store::migrations::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(SchedulerEngine::new(cfg.engine_options()));
+        // Started as a standby: no leader job writes the rows before the stop does.
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Standby, None));
+        let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+        let cp = ControlPlaneRuntime::start(
+            &cfg,
+            engine,
+            &wired,
+            Arc::clone(&handover),
+            Arc::new(RouteOwnership::embedded_default()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        handover.set_role(GatewayRole::Leader);
+        cp.codex_supervisor.own_stubborn_per_slot_kernel("vm-slow");
+        let queue = |id: &str| {
+            let row = json!({ "account_id": id });
+            cp.quota_flusher.account(row.as_object().unwrap().clone());
+        };
+        let saved = async || -> Vec<String> {
+            let rows = sql
+                .query(
+                    &format!("SELECT id FROM \"{schema}\".accounts ORDER BY id"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            rows.iter().map(|r| r.get(0)).collect()
+        };
+
+        queue("a-before");
+        let mut stop = std::pin::pin!(cp.shutdown());
+        let stopped = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
+        assert!(stopped.is_err(), "the kernel takes 4s to stop");
+        let during = saved().await;
+        queue("b-meanwhile");
+        stop.await;
+        assert_eq!(
+            (during, saved().await),
+            (
+                vec!["a-before".to_owned()],
+                vec!["a-before".to_owned(), "b-meanwhile".to_owned()]
+            ),
+            "saved during and after the kernel stop"
+        );
+
+        wired
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// End to end on PG18 (+ Redis 8 when `TEST_REDIS_URL` is set): an active key served from
     /// the data-plane L1 / key snapshot / 300 s L2 stops authenticating the moment the control
     /// plane disables or deletes it; user / group / settings / redeem writes reach both caches.

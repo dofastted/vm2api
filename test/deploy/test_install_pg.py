@@ -1784,6 +1784,39 @@ stop_control_plane docker ""
 ''')
         self.assertNotEqual(result.returncode, 0)
 
+    def test_bluegreen_stop_signals_twice_before_the_container_is_killed(self):
+        stop = '''
+eval "$ORIGINAL_STOP"
+running=true
+docker() {
+  echo "docker $*" >> "$INSTALL_DIR/events"
+  case "$1" in
+    inspect) echo "$running" ;;
+    kill) [ "$TERM_ENDS_IT" = 0 ] || running=false ;;
+    stop) return "$STOP_STATUS" ;;
+  esac
+}
+sleep() { echo "sleep $*" >> "$INSTALL_DIR/events"; }
+stop_control_plane docker blue
+'''
+        first = ["docker update --restart=no vm2api-blue", "docker kill --signal=TERM vm2api-blue"]
+        # Leaves the policy as it was: whatever starts the container again may not set it.
+        policy = "docker update --restart=unless-stopped vm2api-blue"
+        for ends, status, waits, last in (
+            (0, 0, 40, [policy]),  # 60s in all, as before
+            (1, 0, 0, [policy]),
+            # The rollback stops here and changes nothing, so the service must go on.
+            (0, 1, 40, [policy, "docker start vm2api-blue"]),
+        ):
+            with self.subTest(ends=ends, status=status):
+                (self.root / "events").unlink(missing_ok=True)
+                result = self.run_script(f"TERM_ENDS_IT={ends} STOP_STATUS={status}\n{stop}")
+                self.assertEqual(result.returncode, status, result.stderr)
+                events = (self.root / "events").read_text().splitlines()
+                self.assertEqual(events.count("sleep 1"), waits)
+                self.assertEqual([e for e in events if not e.startswith(("sleep", "docker inspect"))],
+                                 [*first, "docker stop -t 20 vm2api-blue", *last])
+
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",
                                         "-c", "user.email=fixture@invalid", *args], text=True).strip()

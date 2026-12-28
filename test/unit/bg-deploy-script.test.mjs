@@ -65,6 +65,11 @@ logs) exec cat "$S/logs-\${!#}" 2>/dev/null ;; # exec: like the real CLI, a clos
 wait) ;;
 stop) rm -f "$S/running/\${!#}" ;;
 start) touch "$S/running/\${!#}" ;;
+update)
+  # The daemon refuses to switch the policy back on.
+  [[ $STUB_UPDATE != fails || $1 != --restart=unless-stopped ]] || exit 1
+  echo "\${1#--restart=}" >"$S/policy-$2"
+  ;;
 kill)
   sig=\${1#--signal=}
   name=$2
@@ -74,6 +79,10 @@ kill)
     # Started the handover, then stuck in the final flush: no handover-released within the window.
     echo '{"event":"handover-jobs-stopped"}' >>"$S/logs-$name"
     head -c 300000 /dev/zero | tr '\\0' '.' | fold -w 100 >>"$S/logs-$name"
+  fi
+  if [[ $sig == USR1 && $STUB_USR1 == released ]]; then
+    # Hands over, but the new colour then never reports standby-activated.
+    printf '%s\\n' '{"event":"handover-jobs-stopped"}' '{"event":"handover-released","ok":true}' >>"$S/logs-$name"
   fi
   ;;
 esac
@@ -171,32 +180,74 @@ test('bg-deploy.sh keeps the running colour when the target refuses the old Node
   }
 })
 
-test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not release in time', (t) => {
-  for (const [usr1, restartsOld] of [
-    ['jobs-stopped', true],
-    ['ignored', false],
+test('bg-deploy.sh leaves the old leader alone when it did not react to SIGUSR1', (t) => {
+  const { state, project, env } = bgDeployStubs(t)
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+  fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
+  fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+  const res = spawnSync('bash', [BG_DEPLOY], {
+    env: { ...env, STUB_USR1: 'ignored' },
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  const calls = fs.readFileSync(path.join(state, 'calls'), 'utf8')
+  const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+  assert.equal(res.status, 1, res.stderr)
+  assert.match(calls, /^docker compose -p vm2api-green .* down --timeout 5$/m)
+  // Never started handing over: it is still a full leader, so only the standby goes.
+  assert.doesNotMatch(calls, /^docker (restart|stop|update)|--signal=(TERM|USR2)/m, log)
+  assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
+})
+
+test('bg-deploy.sh lets the old leader settle its requests before it is started again', (t) => {
+  for (const [usr1, message, update, term] of [
+    // Its jobs are stopped and it releases the lock once the flush returns: only a restart brings a leader back.
+    ['jobs-stopped', /FAILED: blue did not release the lock cleanly; removing green and restarting blue as leader/],
+    ['released', /FAILED: green did not activate; restarting blue as leader/],
+    ['released', /FAILED: could not restore the restart policy of vm2api-blue/, 'fails'],
+    ['released', /FAILED: green did not activate/, '', 'exits'],
   ]) {
     const { state, project, env } = bgDeployStubs(t)
+    const label = `usr1=${usr1} update=${update} term=${term}`
     fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+    fs.writeFileSync(path.join(project, 'bluegreen', 'draining'), 'id-0 earlier\n')
     fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), '')
     fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
-    const res = spawnSync('bash', [BG_DEPLOY], { env: { ...env, STUB_USR1: usr1 }, encoding: 'utf8', timeout: 60_000 })
+    fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
+    const res = spawnSync('bash', [BG_DEPLOY], {
+      env: { ...env, STUB_USR1: usr1, STUB_UPDATE: update ?? '', STUB_TERM: term ?? '' },
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
     const calls = fs.readFileSync(path.join(state, 'calls'), 'utf8')
     const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
-    assert.equal(res.status, 1, `${usr1}: ${res.stderr}`)
-    assert.match(calls, /^docker kill --signal=USR1 vm2api-blue$/m, `${usr1}: ${log}`)
-    assert.doesNotMatch(calls, /--signal=USR2/, usr1)
-    assert.match(calls, /^docker compose -p vm2api-green .* down --timeout 5$/m, `${usr1}: new colour removed`)
-    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-green')), false, usr1)
-    if (restartsOld) {
-      // Its jobs are stopped and it releases the lock once the flush returns: only a restart brings a leader back.
-      assert.match(calls, /^docker restart -t 100 vm2api-blue$/m, log)
-      assert.match(log, /FAILED: blue did not release the lock cleanly; removing green and restarting blue as leader/)
-    } else {
-      // Never started handing over: it is still a full leader, so only the standby goes.
-      assert.doesNotMatch(calls, /docker restart/, log)
-      assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
+    assert.equal(res.status, 1, `${label}: ${res.stderr}`)
+    assert.match(log, /FAILED/, label)
+    assert.match(calls, /^docker compose -p vm2api-green .* down --timeout 5$/m, `${label}: new colour removed`)
+    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-green')), false, label)
+    assert.equal(/--signal=USR2/.test(calls), usr1 === 'released', label)
+    const old = calls
+      .split('\n')
+      .filter((line) => /^docker (update|kill|stop|start|restart) .*vm2api-blue$/.test(line) && !line.includes('USR1'))
+    assert.deepEqual(
+      old,
+      [
+        'docker update --restart=no vm2api-blue',
+        'docker kill --signal=TERM vm2api-blue',
+        ...(term === 'exits' ? [] : ['docker stop -t 20 vm2api-blue']),
+        'docker update --restart=unless-stopped vm2api-blue',
+        'docker start vm2api-blue',
+      ],
+      label,
+    )
+    assert.match(log, message, label)
+    assert.equal(fs.existsSync(path.join(state, 'running', 'vm2api-blue')), true, `${label}: old colour runs`)
+    if (update !== 'fails') {
+      assert.equal(fs.readFileSync(path.join(state, 'policy-vm2api-blue'), 'utf8'), 'unless-stopped\n', label)
     }
+    assert.equal(fs.readFileSync(path.join(project, 'bluegreen', 'active'), 'utf8'), 'blue\n', label)
+    // Only a cutover writes this marker.
+    assert.equal(fs.readFileSync(path.join(project, 'bluegreen', 'draining'), 'utf8'), 'id-0 earlier\n', label)
   }
 })
 
