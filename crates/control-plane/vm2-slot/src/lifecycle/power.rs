@@ -780,7 +780,20 @@ impl SlotLifecycle {
         let saved = self
             .patch(id, |record| {
                 migrate_schedule_record(record);
-                previous = record.get("schedule_hold").filter(|h| h.truthy()).cloned();
+                previous = record
+                    .get("schedule_hold")
+                    .filter(|h| h.truthy())
+                    .filter(|hold| {
+                        let runtime_tag = hold
+                            .get("detail")
+                            .and_then(|d| d.get("tag"))
+                            .and_then(JsValue::as_str)
+                            .is_some_and(|tag| tag.starts_with("slot-runtime:"));
+                        let maintenance =
+                            hold.get("reason").and_then(JsValue::as_str) == Some("maintenance");
+                        !(maintenance && runtime_tag) || self.deps.watchdog.is_held(id)
+                    })
+                    .cloned();
                 let mut d = JsObject::new();
                 d.set("tag", tag_v.as_str());
                 let _ = apply_hold(record, HOLD_MAINTENANCE, Some(JsValue::Object(d)), now);

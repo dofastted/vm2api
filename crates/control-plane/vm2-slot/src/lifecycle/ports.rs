@@ -312,6 +312,10 @@ pub trait SchedulerPort: Send + Sync {
 pub trait WatchdogPort: Send + Sync {
     fn hold(&self, vm_id: &str, tag: &str);
     fn release(&self, vm_id: &str, tag: &str);
+    /// Whether any in-process watchdog hold currently protects this slot.
+    fn is_held(&self, _vm_id: &str) -> bool {
+        false
+    }
     /// `watchdog.reset(id)` → `faulted`.
     fn reset(&self, vm_id: &str) -> bool;
     /// `releaseKernelInstallSafetyHold(projectRoot, id, watchdog)`.
