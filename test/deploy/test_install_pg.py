@@ -1624,12 +1624,13 @@ class RollbackSafetyTests(unittest.TestCase):
             db.execute("INSERT INTO accounts VALUES ('original')")
             db.commit()
 
-    def run_script(self, body="do_rollback"):
+    def run_script(self, body="do_rollback", new_group=False):
         env = dict(os.environ, VM2API_DIR=str(self.root))
         for key in ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR", "VM2API_SQLITE_LAST_TAG"):
             env.pop(key, None)
         return subprocess.run(["bash", "-s"], input=ROLLBACK_DEFINITIONS + ROLLBACK_STUBS + body,
-                              env=env, text=True, capture_output=True, timeout=12)
+                              env=env, text=True, capture_output=True, timeout=12,
+                              start_new_session=new_group)
 
     def backup(self, stamp="20261207-120000", identity=False):
         backup = self.root / "data/backups" / ("pre-pg-migration-" + stamp)
@@ -1788,6 +1789,7 @@ stop_control_plane docker ""
         """A whole rollback against a stand-in for the Docker daemon. `state` is "running STARTED_AT"."""
         for name in ("events", "exiting", "policy", "away"):
             (self.root / name).unlink(missing_ok=True)
+        (self.root / "events").touch()
         (self.root / "state").write_text("true first\n")
         self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
         settings = "".join(f"{key}={value}\n" for key, value in case.items())
@@ -1796,6 +1798,13 @@ eval "$ORIGINAL_STOP"
 detect_bluegreen_active() { echo blue; }
 docker() {
   local running started left
+  if [ "${!#}" = vm2api-green ]; then
+    case "${OTHER:-absent}" in
+      absent) echo "Error response from daemon: No such container: vm2api-green" >&2; return 1 ;;
+      unknown) echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2; return 1 ;;
+      *) echo "$OTHER"; return 0 ;;
+    esac
+  fi
   echo "docker $*" >> "$INSTALL_DIR/events"
   if [ "$1" = inspect ] && [ -s "$INSTALL_DIR/away" ]; then
     # One look less until the daemon is back. The text is what Docker 29 says.
@@ -1895,6 +1904,54 @@ do_rollback
                     self.assertEqual(events.count("docker start vm2api-blue"), 1)
                     self.assertIn("已重新启动", result.stderr)
                     self.assertEqual("已取消回滚" in result.stderr, any("CTRL_C" in key for key in case))
+
+    def test_bluegreen_rollback_is_refused_while_the_other_color_runs(self):
+        self.backup(identity=True)
+        for other, message in (("true", "vm2api-green 还在运行"), ("unknown", "无法确认 vm2api-green")):
+            with self.subTest(other):
+                result, events, state = self.run_bluegreen_rollback(OTHER=other)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual([e for e in events if not e.startswith("docker inspect")], [])
+                self.assertEqual(state, "true first")
+                self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+        with self.subTest("it has already exited"):
+            result, events, _ = self.run_bluegreen_rollback(OTHER="false")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("start", events)
+
+    def test_interrupted_rollback_still_switches_and_starts_the_control_plane(self):
+        self.backup(identity=True)
+        # `step` signals the process group as a terminal does. Its reader is gone as well, as after `| tee`. A command
+        # in that group stops: docker and git handle Ctrl-C themselves, even where the script ignores it.
+        stubs = '''
+step() {
+  [ "$1" = "$INTERRUPT_AT" ] && [ ! -e "$INSTALL_DIR/interrupted" ] || return 0
+  touch "$INSTALL_DIR/interrupted"
+  kill "$READER"
+  while kill -0 "$READER" 2>/dev/null; do sleep 0.05; done
+  kill -s "$SIGNAL" -- "-$$"
+  [ "$(ps -o pgid= -p "$BASHPID")" -ne "$$" ] || exit 130
+}
+wrap() { eval "real_$(declare -f "$1")"; eval "$1() { $2; real_$1 \\"\\$@\\"; }"; }
+wrap stop_control_plane 'step stop'
+wrap start_control_plane 'step start'
+wrap restore_rollback_metadata 'step "half switched"'
+wrap rollback_git_checkout 'step "git $2"'
+exec > >(exec cat >/dev/null) 2>&1
+READER=$!
+do_rollback
+'''
+        for at, signal_name in (("stop", "INT"), ("git apply", "INT"), ("half switched", "HUP"), ("start", "INT")):
+            with self.subTest(at):
+                for name in ("events", "interrupted"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+                self.run_script(f"INTERRUPT_AT='{at}' SIGNAL={signal_name}\n{stubs}", new_group=True)
+                self.assertTrue((self.root / "interrupted").exists())
+                events = self.root / "events"
+                self.assertEqual(events.read_text().split() if events.exists() else [], ["stop", "start"])
+                self.assertEqual(self.env.read_text(), "VM2API_DB_DRIVER=sqlite\nVM2API_IMAGE_TAG=v1.5.160\n")
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",

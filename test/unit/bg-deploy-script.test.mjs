@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import pg from 'pg'
 
@@ -22,9 +23,24 @@ test('bg-deploy.sh scans only pg-migrations, passes added migrations as a quoted
   assert.match(script, /migration guard stderr:/)
 })
 
+// `ctrl-c LINE`: at the first LINE which matches STUB_INTERRUPT, signals the script's process group as a terminal
+// does, and succeeds when the caller is in that group.
+const STUB_CTRL_C = `#!/usr/bin/env bash
+[[ $1 == *$STUB_INTERRUPT* && ! -e $STUB_STATE/interrupted ]] || exit 1
+echo "$1" >"$STUB_STATE/interrupted"
+group=$(<"$STUB_STATE/group")
+caller=$(ps -o pgid= -p $PPID)
+kill -s "$STUB_SIGNAL" -- "-$group"
+((caller == group))
+`
+
 const STUB_DOCKER = `#!/usr/bin/env bash
 S=$STUB_STATE
-echo "docker $*" >>"$S/calls"
+line="docker $*"
+echo "$line" >>"$S/calls"
+# The real CLI handles Ctrl-C itself, so it stops even where the script ignores the signal.
+interrupted() { [[ -z $STUB_INTERRUPT ]] || ! ctrl-c "$line" || exit 130; }
+[[ "$1 $*" == kill* || "$*" == *" up -d "* ]] || interrupted
 cmd=$1
 shift
 # running/NAME and stopped/NAME hold "ID STARTED_AT" of the latest run. exiting/NAME: told to stop and
@@ -34,6 +50,7 @@ started() {
   echo run >>"$S/runs"
   echo "id-0 run-$(grep -c . "$S/runs")" >"$S/running/$1"
   rm -f "$S/stopped/$1" "$S/exiting/$1"
+  echo leader >"$S/role-$1"
 }
 case $cmd in
 inspect)
@@ -83,6 +100,11 @@ compose)
   down) rm -f "$S/running/$name" ;;
   up)
     [[ $STUB_UP != fails ]] || exit 1
+    # Between removing the old container and starting the new one.
+    rm -f "$S/running/$name" "$S/stopped/$name"
+    interrupted
+    # The real CLI ends when it cannot write its progress, even where the script ignores SIGPIPE.
+    echo "Container $name Started" || exit 141
     started "$name"
     echo standby >"$S/role-$name"
     printf '%s\\n' '{"event":"vm2api-started"}' '{"event":"standby-warm"}' >>"$S/logs-$name"
@@ -124,7 +146,9 @@ update)
 kill)
   sig=\${1#--signal=}
   name=$2
-  [[ $sig != TERM || $STUB_TERM != exits ]] || ended "$name"
+  # Exits some time after the script is over, unless something ends it sooner.
+  [[ $sig != TERM ]] || echo 1000 >"$S/exiting/$name"
+  [[ $sig != TERM || $STUB_TERM != exits ]] || { ended "$name" && rm "$S/exiting/$name"; }
   if [[ $sig == TERM && $STUB_TERM == unreadable ]]; then
     # Exits soon, and Ctrl-C hits the next look at it.
     echo 3 >"$S/exiting/$name"
@@ -137,9 +161,15 @@ kill)
     head -c 300000 /dev/zero | tr '\\0' '.' | fold -w 100 >>"$S/logs-$name"
   fi
   if [[ $sig == USR1 && $STUB_USR1 == released ]]; then
-    # Hands over, but the new colour then never reports standby-activated.
+    # Hands over, but the new colour then never reports standby-activated without STUB_USR2=activated.
     printf '%s\\n' '{"event":"handover-jobs-stopped"}' '{"event":"handover-released","ok":true}' >>"$S/logs-$name"
+    echo draining >"$S/role-$name"
   fi
+  if [[ $sig == USR2 && $STUB_USR2 == activated ]]; then
+    echo '{"event":"standby-activated"}' >>"$S/logs-$name"
+    echo leader >"$S/role-$name"
+  fi
+  interrupted
   ;;
 esac
 exit 0
@@ -167,8 +197,10 @@ function bgDeployStubs(t) {
   }
   fs.writeFileSync(path.join(bin, 'docker'), STUB_DOCKER, { mode: 0o755 })
   fs.writeFileSync(path.join(bin, 'curl'), STUB_CURL, { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'ctrl-c'), STUB_CTRL_C, { mode: 0o755 })
   // wait_log polls with `sleep 0.5`; the stub makes every wait instant.
-  fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const sleep = '#!/bin/sh\n[ -z "$STUB_INTERRUPT" ] || ctrl-c "sleep $*"\nexit 0\n'
+  fs.writeFileSync(path.join(bin, 'sleep'), sleep, { mode: 0o755 })
   // Script defaults only (ports 8788/8789, names vm2api-blue/green): drop any BG_* from the caller.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('BG_')))
   Object.assign(env, {
@@ -482,4 +514,94 @@ test('bg-deploy.sh records the new colour switching the Go exit helpers', (t) =>
     fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'),
     /exit helper refresh finished.*"ok":true/,
   )
+})
+
+/**
+ * Run the script as the foreground job of a terminal, its output piped into `cat`. Ctrl-C and a lost SSH
+ * connection signal the whole job, so `cat` goes first and nobody reads the output any more.
+ */
+function runInterrupted(env, args, interrupt, signal) {
+  const job = 'set -m; { echo "$BASHPID" >"$STUB_STATE/group"; exec bash "$@" 2>&1; } | cat & wait'
+  const res = spawnSync('bash', ['-c', job, 'job', BG_DEPLOY, ...args], {
+    env: { ...env, STUB_INTERRUPT: interrupt, STUB_SIGNAL: signal },
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+  assert.ok(fs.existsSync(path.join(env.STUB_STATE, 'interrupted')), `never got to ${interrupt}\n${res.stdout}`)
+}
+
+test('bg-deploy.sh finishes the switch, or restarts the old leader, when it is interrupted after SIGUSR1', async (t) => {
+  for (const [interrupt, signal, leader, stubs] of [
+    ['kill --signal=USR1', 'INT', 'green'],
+    ['logs*vm2api-blue', 'HUP', 'green'], // waiting for the release
+    ['kill --signal=USR2', 'INT', 'green'],
+    ['kill --signal=TERM', 'HUP', 'green'], // traffic is on green, nothing watches the drain yet
+    ['sleep 0.5', 'INT', 'blue', { STUB_USR2: 'fails' }], // waiting for an activation which never comes
+  ]) {
+    await t.test(`${signal} at ${interrupt}`, async (t) => {
+      const { bin, state, project, env } = bgDeployStubs(t)
+      fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+      fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
+      fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+      fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
+      fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      // The drain watcher outlives the script, so it must not inherit ignored signals: 143 is "ended by TERM".
+      const nohup = `#!/bin/sh\nsh -c 'kill -TERM $$'\necho "watcher $?" >>"$STUB_STATE/calls"\n`
+      fs.writeFileSync(path.join(bin, 'nohup'), nohup, { mode: 0o755 })
+      env.BG_HAPROXY_STATE = path.join(state, 'server-state')
+      runInterrupted({ ...env, STUB_USR1: 'released', STUB_USR2: 'activated', ...stubs }, [], interrupt, signal)
+      const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+      const leaders = ['blue', 'green'].filter(
+        (color) =>
+          finalRun(state, `vm2api-${color}`) !== null &&
+          fs.readFileSync(path.join(state, `role-vm2api-${color}`), 'utf8') === 'leader\n',
+      )
+      assert.deepEqual(leaders, [leader], log)
+      assert.equal(fs.readFileSync(path.join(project, 'bluegreen', 'active'), 'utf8'), `${leader}\n`)
+      if (leader === 'green') {
+        assert.match(log, /traffic on green/)
+        // The watcher runs in the background, and may start after the script has ended.
+        const readCalls = () => fs.readFileSync(path.join(state, 'calls'), 'utf8')
+        for (let i = 0; i < 100 && !/^watcher /m.test(readCalls()); i++) await delay(50)
+        assert.match(readCalls(), /^docker kill --signal=TERM vm2api-blue$/m)
+        assert.match(readCalls(), /^watcher 143$/m)
+      } else {
+        assert.match(log, /green did not activate; restarting blue as leader/)
+        assert.doesNotMatch(log, /the service is down/)
+      }
+    })
+  }
+})
+
+test('bg-deploy.sh --restart leaves the colour running when it is interrupted', async (t) => {
+  for (const [interrupt, signal, stubs, message] of [
+    ['kill --signal=TERM', 'HUP'],
+    ['sleep 1', 'INT'], // waiting for the old container to exit
+    ['stop -t', 'HUP'],
+    ['up -d', 'INT'], // the old container is gone, the new one is not there yet
+    ['sleep 1', 'INT', { STUB_UP: 'fails' }, /could not recreate blue; started vm2api-blue again/],
+  ]) {
+    await t.test(`${signal} at ${interrupt} ${JSON.stringify(stubs ?? {})}`, (t) => {
+      const { state, project, env } = bgDeployStubs(t)
+      fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+      fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
+      runInterrupted({ ...env, ...stubs }, ['--restart'], interrupt, signal)
+      const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+      assert.equal(finalRun(state, 'vm2api-blue') ?? 'down', 'id-0 run-1', log)
+      if (message) assert.match(log, message)
+    })
+  }
+})
+
+test('bg-deploy.sh writes deploy.log even when nobody reads its output', (t) => {
+  const { state, project, env } = bgDeployStubs(t)
+  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+  fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
+  // The reader has already gone when the script starts.
+  spawnSync('bash', ['-c', 'exec 3> >(:); wait $!; exec bash "$@" >&3 2>&3', 'job', BG_DEPLOY, '--restart'], {
+    env,
+    timeout: 60_000,
+  })
+  assert.match(fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'), /restart: blue in place/)
+  assert.notEqual(finalRun(state, 'vm2api-blue'), null)
 })
