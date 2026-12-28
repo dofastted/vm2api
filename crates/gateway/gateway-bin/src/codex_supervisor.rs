@@ -1208,6 +1208,10 @@ impl CodexKernelSupervisor {
                 "credential needs an access_token",
             ));
         }
+        // A missing daemon can permit a local credential write. A disconnected
+        // node must take precedence, even if its account is already registered.
+        crate::cp_routes::vm_codex::node_credential_proxy(vm)
+            .map_err(|code| account_upsert_error(code.to_owned()))?;
         let handle = self
             .ensure_shared_codex_kernel(routing)
             .await
@@ -2348,9 +2352,11 @@ impl CodexKernelSupervisor {
         if vm_id.is_empty() {
             return Err("vm_id required".to_owned());
         }
+        // Validate egress before stopping or starting either kernel. Registration
+        // refreshes the limits below after capability negotiation.
+        let mut spec = self.build_shared_account_spec(vm, routing)?;
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel(routing).await?;
-        let mut spec = self.build_shared_account_spec(vm, routing)?;
         let floor = self.generation_floors.lock().get(&vm_id).copied();
         if let Some(obj) = spec.as_object_mut() {
             let base = obj

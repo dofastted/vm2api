@@ -847,8 +847,10 @@ async fn offline_node_local_egress_rejects_shared_start_and_credential_import() 
     assert_eq!(start["code"], "node_egress_unavailable");
     assert_eq!(start["error"], "节点 SOCKS5 出口不可用，请检查节点连接");
     let error = import.unwrap_err();
+    assert_eq!(error.status, 503);
     assert_eq!(error.code, "node_egress_unavailable");
     assert_eq!(error.message, "节点 SOCKS5 出口不可用，请检查节点连接");
+    assert_eq!(supervisor.stats.shared_starts.load(Ordering::Relaxed), 0);
     assert!(registered.is_none());
     assert!(!supervisor.per_slot_paths("vm-offline").cred_path.exists());
 }
