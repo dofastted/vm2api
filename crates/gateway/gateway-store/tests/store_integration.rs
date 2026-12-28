@@ -1856,6 +1856,16 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(!stats.redis_state_separate);
     store.logs.clear_inflight("req-live-1");
     assert_eq!(store.health_stats().log_inflight, 0);
+    // A bill without a hold is only counted in memory.
+    assert!(store.auth.stage_billing_overlay(&BillingDelta {
+        api_key_id: CompactString::const_new("k_hard"),
+        requests: 1,
+        ..Default::default()
+    }));
+    let stats = store.health_stats();
+    assert_eq!(stats.billing_pending, 1);
+    assert_eq!(stats.billing_uncharged_requests, 0);
+    assert_eq!(stats.billing_staged_bills, 1);
     let drain = store.logs.drain(Duration::from_secs(3)).await.unwrap();
     assert!(!drain.timed_out);
     store.close_background_watchers();
