@@ -2137,7 +2137,7 @@ fn extract_responses_tool_output(
     }
 }
 
-fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
+pub fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
     for (idx, tool_val) in arr.iter().enumerate() {
         let tobj = tool_val.as_object().ok_or_else(|| {
             WireError::InvalidRequest(format!("tools[{idx}] must be a JSON object"))

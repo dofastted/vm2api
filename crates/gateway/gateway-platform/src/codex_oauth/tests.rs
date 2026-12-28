@@ -4881,6 +4881,52 @@ fn codex_ciphertext_claims_stay_within_marked_items() {
     assert!(codex_next_turn(&compaction, &second).is_ok());
 }
 
+/// Which account a request has to go to comes from the gateway's records. The session's last account
+/// only counts when there are none, and a history of two accounts names neither.
+#[test]
+fn codex_ciphertext_names_the_one_account_on_record() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    let ask = |items: &[&Value], home: Option<&str>| {
+        codex_ciphertext_account(&json!({"input": items}), || home.map(Into::into))
+    };
+    let summary = |blob: &str| json!({"type": "compaction", "encrypted_content": blob});
+    let [a, b, new] = ["a", "b", "new"].map(|name| summary(&format!("gAAAAA-named-{name}")));
+    record_codex_encrypted_content_owner("gAAAAA-named-a", "acct-a");
+    record_codex_encrypted_content_owner("gAAAAA-named-b", "acct-b");
+    let plain = json!({"type": "message", "role": "user", "content": "gAAAAA-named-a"});
+    assert_eq!(ask(&[&plain], Some("acct-b")), None);
+    assert_eq!(
+        ask(&[&a, &new], Some("acct-b")),
+        Some(Some("acct-a".into()))
+    );
+    assert_eq!(ask(&[&a, &b], Some("acct-b")), Some(None));
+    assert_eq!(ask(&[&new], None), Some(None));
+    assert_eq!(ask(&[&new], Some("acct-b")), Some(Some("acct-b".into())));
+    // Tied from then on.
+    assert_eq!(ask(&[&new], None), Some(Some("acct-b".into())));
+}
+
+/// A rebuilt request drops a compaction it may not send, so nothing refuses it: the account it is tied
+/// to has to keep getting it, however the session is marked, and no other one ever.
+#[test]
+fn codex_rebuilt_compactions_stay_with_the_account_they_were_sent_to() {
+    let holds = |blob: &str, ctx: &SlotContext| {
+        let history = [json!({"type": "compaction", "id": "cmp_1", "encrypted_content": blob})];
+        let sent = codex_next_turn(&history, ctx).unwrap().to_string();
+        sent.contains(blob)
+    };
+    let own = codex_slots("acct-rebuilt-a", true);
+    let other = codex_slots("acct-rebuilt-b", true);
+    // Not sent, not tied: the switched attempt must not take what it dropped.
+    assert!(!holds("gAAAAA-rebuilt-1", &other[1].1));
+    for (session, ctx) in &own {
+        assert!(holds("gAAAAA-rebuilt-1", ctx), "{session}");
+    }
+    for (session, ctx) in &other {
+        assert!(!holds("gAAAAA-rebuilt-1", ctx), "{session}");
+    }
+}
+
 /// The upstream names no blob when it refuses a history, so every compaction in it gets marked. That
 /// says nothing about accounts and must not lock the session out of its own.
 #[test]

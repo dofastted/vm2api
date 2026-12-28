@@ -2918,3 +2918,71 @@ fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pa
             .is_err()
     );
 }
+
+/// An endpoint is an account: tool arguments, which both shapes send as they are, and compactions,
+/// which only the Responses shape sends, stay with the one they belong to.
+#[test]
+fn openai_direct_sends_no_ciphertext_of_another_account() {
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesWireParser, codex_ciphertext_claim, record_codex_encrypted_content_owner,
+    };
+    let fill = |mode, endpoint: &str, purified: bool, item: Value| {
+        let body = json!({"model": "gpt-5.4", "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            item, {"type": "function_call_output", "call_id": "call_1", "output": "ok"}]});
+        let request = OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let mut ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            endpoint,
+        );
+        ctx.account_id = endpoint.into();
+        ctx.session_purified = purified;
+        OpenAiApiDirectBuilder::new(mode)
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .map(|out| serde_json::to_string(&out.payload).unwrap())
+    };
+    let call = |text: &str, label: Value| {
+        json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup",
+            "arguments": json!({"q": text}).to_string(), "encrypted_function_args": label})
+    };
+    for mode in [
+        OpenAiDirectWireMode::ChatCompletions,
+        OpenAiDirectWireMode::Responses,
+    ] {
+        let responses = mode == OpenAiDirectWireMode::Responses;
+        let blob = |kind: &str| format!("gAAAAA-direct-{responses}-{kind}");
+        for (kind, label) in [("labelled", json!(["q"])), ("bare", Value::Null)] {
+            let known = blob(kind);
+            record_codex_encrypted_content_owner(&known, "ep-own");
+            for purified in [false, true] {
+                let sent = fill(mode, "ep-own", purified, call(&known, label.clone()));
+                assert!(sent.unwrap().contains(&known), "{known}");
+                let refusal = fill(mode, "ep-other", purified, call(&known, label.clone()));
+                let refusal = refusal.unwrap_err().to_string();
+                assert!(refusal.contains("start a new conversation"), "{refusal}");
+                assert!(!refusal.contains("gAAAAA"), "{refusal}");
+            }
+        }
+        // Unknown: the endpoint that got it first keeps it; a session that moved sends it to none.
+        let unknown = blob("unknown");
+        assert!(fill(mode, "ep-own", true, call(&unknown, json!(["q"]))).is_err());
+        assert!(fill(mode, "ep-own", false, call(&unknown, json!(["q"]))).is_ok());
+        assert!(fill(mode, "ep-other", false, call(&unknown, json!(["q"]))).is_err());
+        assert!(fill(mode, "ep-own", true, call(&unknown, json!(["q"]))).is_ok());
+        // Plain text goes anywhere, whatever it looks like.
+        for purified in [false, true] {
+            let sent = fill(mode, "ep-other", purified, call("gAAAAA-plain", json!([])));
+            assert!(sent.unwrap().contains("gAAAAA-plain"));
+        }
+        let summary = blob("summary");
+        let compaction = json!({"type": "compaction", "encrypted_content": summary});
+        let sent = fill(mode, "ep-own", false, compaction.clone()).unwrap();
+        assert_eq!(sent.contains(&summary), responses);
+        assert_eq!(codex_ciphertext_claim(&summary).is_some(), responses);
+        let sent = fill(mode, "ep-other", false, compaction).unwrap();
+        assert!(!responses || !sent.contains(&summary), "{sent}");
+    }
+}

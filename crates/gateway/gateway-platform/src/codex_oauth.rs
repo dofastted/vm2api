@@ -25,8 +25,8 @@ use gateway_ir::{
 use gateway_proto::wire::openai_responses::{
     claim_codex_ciphertext, codex_ciphertext_claim, codex_encrypted_content_allowed_on_account,
     codex_encrypted_content_owner, codex_sealed_arg_names, decode_compaction_summary,
-    is_compaction_block_type, is_responses_video_item, sanitize_codex_client_metadata_map,
-    serialize_ascii_json_string,
+    is_compaction_block_type, is_responses_video_item, parse_responses_tools,
+    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::ser::SerializeMap;
@@ -739,7 +739,7 @@ impl CodexOAuthBuilder {
                 })]);
             }
             if let Some(items) = input_val.as_array_mut() {
-                refuse_foreign_ciphertext(items, draft.tools(), ctx)?;
+                refuse_foreign_ciphertext(items, draft.tools(), ctx, false)?;
                 sanitize_native_codex_input_items(
                     items,
                     ctx,
@@ -915,12 +915,13 @@ impl CodexOAuthBuilder {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
+            let sealed = flat_ciphertext_items(draft, true);
+            refuse_foreign_ciphertext(&sealed, draft.tools(), ctx, true)?;
             let (instructions, mut input) = build_responses_instructions_and_input_for_slot(
                 draft,
                 instructions_kept,
                 Some(ctx),
             );
-            refuse_foreign_ciphertext(&flat_ciphertext_items(draft), draft.tools(), ctx)?;
             normalize_codex_input_items_compat(&mut input);
 
             let mut tools = build_codex_function_tools(
@@ -2134,26 +2135,80 @@ fn declared_encrypted_params(call: &Value, tools: &[FlatToolDef]) -> Vec<String>
         .collect()
 }
 
+/// The account `blob` is tied to: its issuer on record, else the one it was first sent to.
+fn ciphertext_holder(blob: &str) -> Option<CompactString> {
+    codex_encrypted_content_owner(blob).or_else(|| codex_ciphertext_claim(blob))
+}
+
+/// Which account has to serve a Responses `body` holding [`inseparable_ciphertext`]. `None`: any,
+/// it holds none. `Some(None)`: not known, or several. Ciphertext nobody has a record of, as after
+/// a restart, is tied to `home`, the account that served this session last: it was sent all of it.
+pub fn codex_ciphertext_account(
+    body: &Value,
+    home: impl FnOnce() -> Option<CompactString>,
+) -> Option<Option<CompactString>> {
+    fn declares(tool: &Value) -> bool {
+        let params = tool
+            .pointer("/parameters/properties")
+            .and_then(Value::as_object);
+        params.is_some_and(|params| params.values().any(|param| param["encrypted"] == true))
+            || (tool["tools"].as_array()).is_some_and(|tools| tools.iter().any(declares))
+    }
+    let items = body["input"].as_array()?;
+    let mut tools = Vec::new();
+    let added = items.iter().filter(|i| i["type"] == "additional_tools");
+    for tool in std::iter::once(body)
+        .chain(added)
+        .filter_map(|holder| holder["tools"].as_array())
+        .flatten()
+        .filter(|tool| declares(tool))
+    {
+        // A malformed tool is reported when the request itself is parsed.
+        let _ = parse_responses_tools(std::slice::from_ref(tool), &mut tools);
+    }
+    let mut sealed = Vec::new();
+    let mut any_unlocated = false;
+    for item in items {
+        let (found, unlocated) = inseparable_ciphertext(item, &tools);
+        sealed.extend(found);
+        any_unlocated |= unlocated;
+    }
+    if sealed.is_empty() && !any_unlocated {
+        return None;
+    }
+    let mut holders = sealed.iter().filter_map(|blob| ciphertext_holder(blob));
+    let Some(account) = holders.next() else {
+        let home = home();
+        for blob in home.iter().flat_map(|_| &sealed) {
+            claim_codex_ciphertext(blob, home.as_deref().unwrap_or_default());
+        }
+        return Some(home);
+    };
+    Some(holders.all(|other| other == account).then_some(account))
+}
+
 /// Refuses a history holding [`inseparable_ciphertext`] that is not `ctx`'s account to receive, under
 /// the ownership rule of `reasoning.encrypted_content`: the issuer on record, and without one only a
 /// session that never moved and holds nothing from another account.
 ///
 /// The scheduler marks a session for good once it has moved or an account has failed it, and nobody
 /// records what the servers behind a tool issue. Two things keep such a session usable: what it sends
-/// without a recorded issuer is tied to that account, and the account that issued the latest item on
-/// record, having been sent everything before it, is where the session lives now.
-fn refuse_foreign_ciphertext(
+/// without a recorded issuer is tied to that account, and the account that issued or was sent the
+/// latest item on record, having been sent everything before it, is where the session lives now.
+///
+/// `rebuilt`: `items` are [`flat_ciphertext_items`], and foreign compactions get dropped, not refused.
+pub(crate) fn refuse_foreign_ciphertext(
     items: &[Value],
     tools: &[FlatToolDef],
     ctx: &SlotContext,
+    rebuilt: bool,
 ) -> Result<(), BuildError> {
     let account = ctx.account_id.trim();
-    let holder =
-        |blob: &str| codex_encrypted_content_owner(blob).or_else(|| codex_ciphertext_claim(blob));
     let mut sealed = Vec::new();
+    let mut droppable = Vec::new();
     let mut any_unlocated = false;
     let mut foreign_history = ctx.slot_switched || ctx.session_purified;
-    let mut latest_issuer = None;
+    let mut latest_holder = None;
     for item in items {
         let (found, unlocated) = inseparable_ciphertext(item, tools);
         any_unlocated |= unlocated;
@@ -2162,15 +2217,20 @@ fn refuse_foreign_ciphertext(
             .into_iter()
             .chain(found.iter().map(String::as_str))
         {
-            foreign_history |= holder(blob).is_some_and(|holder| holder != account);
-            latest_issuer = codex_encrypted_content_owner(blob).or(latest_issuer);
+            let holder = ciphertext_holder(blob);
+            foreign_history |= holder.as_ref().is_some_and(|holder| *holder != account);
+            latest_holder = holder.or(latest_holder);
         }
-        sealed.extend(found);
+        if rebuilt && item["type"] != "function_call" {
+            droppable.extend(found);
+        } else {
+            sealed.extend(found);
+        }
     }
-    let lives_here = !ctx.slot_switched && latest_issuer.is_some_and(|issuer| issuer == account);
+    let lives_here = !ctx.slot_switched && latest_holder.is_some_and(|holder| holder == account);
     let unrecorded_allowed = !foreign_history || lives_here;
     let allowed =
-        |blob: &String| holder(blob).map_or(unrecorded_allowed, |holder| holder == account);
+        |blob: &String| ciphertext_holder(blob).map_or(unrecorded_allowed, |h| h == account);
     if (any_unlocated && !unrecorded_allowed) || !sealed.iter().all(allowed) {
         return Err(BuildError::InvalidDraft(
             "this conversation holds encrypted content that only the account it came from can read, \
@@ -2178,7 +2238,9 @@ fn refuse_foreign_ciphertext(
                 .to_owned(),
         ));
     }
-    for blob in &sealed {
+    // Only what goes out ties: the rebuild drops what this account may not have.
+    let kept = droppable.iter().filter(|blob| allowed(blob));
+    for blob in sealed.iter().chain(kept) {
         if codex_encrypted_content_owner(blob).is_none() {
             claim_codex_ciphertext(blob, account);
         }
@@ -2187,8 +2249,9 @@ fn refuse_foreign_ciphertext(
 }
 
 /// What [`refuse_foreign_ciphertext`] looks at, for `input` rebuilt from the flat IR. Parsing already
-/// dropped sealed message and tool result parts, and the rebuild drops foreign sealed items.
-fn flat_ciphertext_items(draft: &AttemptDraft) -> Vec<Value> {
+/// dropped sealed message and tool result parts, and the rebuild drops foreign sealed items. A shape
+/// that has no place for sealed items at all (`sends_items` = false) ties none of them.
+pub(crate) fn flat_ciphertext_items(draft: &AttemptDraft, sends_items: bool) -> Vec<Value> {
     let labels = &draft.passthrough().sealed_tool_args;
     let blocks = draft.items().iter().map(|item| &item.block);
     blocks
@@ -2207,8 +2270,9 @@ fn flat_ciphertext_items(draft: &AttemptDraft) -> Vec<Value> {
                     encrypted_content, ..
                 }) => Some(json!({"type": "reasoning", "encrypted_content": encrypted_content})),
                 Some(SealedBlob::Opaque { payload, .. }) => {
+                    let kind = payload["type"].as_str().filter(|_| sends_items);
                     let sealed = &payload["encrypted_content"];
-                    Some(json!({"type": "reasoning", "encrypted_content": sealed}))
+                    Some(json!({"type": kind.unwrap_or("reasoning"), "encrypted_content": sealed}))
                 }
                 _ => None,
             },
@@ -4038,11 +4102,14 @@ fn sealed_thinking_to_responses_item_for_slot(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                if !codex_encrypted_content_allowed_on_account(
-                    enc,
-                    target_account_id,
-                    switched_or_purified,
-                ) {
+                // `refuse_foreign_ciphertext` has just tied the summaries this account may have.
+                let sealed_summary =
+                    slot_ctx.is_some() && !inseparable_ciphertext(payload, &[]).0.is_empty();
+                let foreign = codex_ciphertext_claim(enc)
+                    .map_or(switched_or_purified || sealed_summary, |holder| {
+                        holder != target_account_id.trim()
+                    });
+                if !codex_encrypted_content_allowed_on_account(enc, target_account_id, foreign) {
                     return None;
                 }
             } else if switched_or_purified {
