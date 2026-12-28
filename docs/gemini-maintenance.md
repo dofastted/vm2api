@@ -6,7 +6,7 @@
 
 ## 首次启用
 
-升级到包含维护组件的 vm2api 版本后，安装器会准备独立的 `vm2api-gemini-maintenance.service`。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api --gemini-payload-source DIR`；请替换成实际已有安装目录。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
+一键安装会准备独立的 `vm2api-gemini-maintenance.service` 和待命的 `vm2api-gemini.service`，CRAGGemini 内核在订阅后从本页下载安装。已有部署可在宿主执行当前版本的 `sudo bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api`；请替换成实际已有安装目录，使用本地签名载荷时另加 `--gemini-payload-source DIR`。服务缺失时，非 root 的面板不能凭空取得 root 权限，页面会明确显示 bootstrap 前置条件和宿主命令，不会报告假安装任务。
 
 Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-maintenance` 只读挂载到控制面；只读目录挂载仍允许连接其中的 Unix socket。不用 Docker 直接运行的控制面进程需具备 `vm2api` 组权限。宿主无 systemd、平台非 Linux amd64 或发行包缺少维护组件时，按错误提示处理，不回退为任意 root 执行。
 
@@ -17,11 +17,11 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 ## 页面操作
 
 - **诊断宿主**：读取服务、签名载荷、激活和运行前置条件，显示逐项结果。
-- **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。
+- **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。发行包没有捆绑 CRAGGemini 版本时，页面列出订阅可下载的版本，默认选最新的兼容版本；没有有效订阅时返回 `gemini_purchase_required`，宿主保持不变。
 - **修复安装 / 恢复推理环境**：修复可验证的宿主输入并启动 Gemini 服务；apt 宿主缺少运行工具时，只安装固定的 python3/iproute2/nftables/util-linux/bubblewrap/curl/kbd 包。非 apt 宿主需先按诊断补齐工具。不重启控制面、不换绑代理、不修改 Google 资格或全局转发策略。完成后选择已有环境，在下方拉取模型并显式发送一次短文本试聊。
 - **仅更新 CLI**：只允许与所选签名清单及已安装原生组件相容的 CLI。不能任意执行 `agy update` 或把最新官方 CLI 直接覆盖到受信路径。
 - **Antigravity CLI（agy）版本**：只安装已验证版本，新安装默认使用**未修改的官方原版** `1.6.0`（逐字节保持官方可执行文件不变，不改写资格检查）；`1.5.20`、`1.5.27`、`1.5.31` 条目保留给旧签名载荷维护与回滚。版本的下载地址、归档大小与 SHA-512、校验 SHA-256 与是否需要旧版补丁都钉在 `scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED`（闭源内核按 SHA-256 严格匹配，未登记的 agy 推理时一律被拒绝），不会拉取未登记的官方最新版。安装、一键升级（`deploy/install.sh install|upgrade|prepare-gemini`）与维护更新/修复都会读取目标载荷的 `manifest.json`（`min_agy_version`、`calibrated_agy_version`、`sha256.agy`）：已装受支持 `agy` 若满足 `min_agy_version` 直接复用（避免冗余下载）；若低于 `min_agy_version`（例如宿主机仍为 `1.5.27` 而载荷升级到需要 `1.6.0` 的 `0.6.49`）或摘要不受支持，则自动下载固定地址、校验归档 SHA-512 与二进制 SHA-256 及 `--version` 后原子升级替换，任一步失败都保留原文件。诊断里的「Antigravity CLI 版本」缺文件为失败、摘要不在表内或低于当前载荷 `min_agy_version` 为警告；显式 `--agy-version` 仅在满足载荷 `min_agy_version` 时允许，低于要求会报错拒绝。
-- **更新 CRAGGemini / 回滚上一版**：当前不再提供公开发版载荷目录，版本更新需通过 `--gemini-payload-source DIR` 提供本地签名载荷。维护服务仍支持本地载荷的诊断、修复、恢复和回滚；缺少发版目录时，发版更新返回 `gemini_maintenance_local_payload_source_required`，不会下载载荷。
+- **更新 CRAGGemini / 回滚上一版**：版本来自订阅可下载的目录，不公开分发；也可以通过 `--gemini-payload-source DIR` 提供本地签名载荷。发行包没有捆绑版本时，更新必须指定 `release_id`，否则返回 `gemini_maintenance_local_payload_source_required`；维护组件不支持订阅下载时，安装也返回这个错误。
 - **默认联网搜索（Google Search）**：即时保存的全局开关（对应 `PUT /api/panel/routing` 中的 `gemini.default_google_search`，默认开启）。开启后，经由 CRAGGemini 通道的任意入站协议请求（Gemini 原生、Anthropic Messages、OpenAI Chat、OpenAI Responses，含已携带客户端工具的请求）均默认追加 `{"googleSearch": {}}`（自动去重），从而激活原生 `search_web` 联网搜索；仅跳过 `compact` 压缩回合与 `tool_choice: none` / 指定单个强制工具的请求，不影响 Gemini API Direct 或 Google AI Plan 通道。
 
 维护任务单次运行，页面显示真实阶段、终态和错误；运行中的 Google 授权、终端或推理会阻止修改，不强杀进行中的任务。维护中断的 journal 会封锁新运行请求，直到维护服务完成恢复。新版清单若需要兑换，仍须通过正常兑换入口激活；不要把旧激活标记复制成新版本授权。
@@ -86,7 +86,7 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 ## 管理 API
 
 - `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。维护服务连不上（`gemini_maintenance_unavailable`）时另带 `host_installed`：`true` 装过 Google 宿主，`false` 没装过，`null` 读取安装目录出错。面板升级结果据此决定是否提示更新宿主。
-- `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；其他操作不提交目录或命令。`{action: "sync_host"}` 立即同步宿主组件，不接受其他字段。
+- `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；`install` 可以不带，此时安装发行包捆绑的版本，没有捆绑版本则安装订阅可下载的最新版本。其他操作不提交目录或命令。`{action: "sync_host"}` 立即同步宿主组件，不接受其他字段。
 
 两个接口的 `data.host_sync` 是宿主组件的同步状态：`state` 为 `current`、`syncing`、`pending`、`waiting_idle`、`failed` 或 `manual`，`reason` 是失败或需要手动同步的原因，`gave_up` 表示已停止自动重试，`queued_update` 表示有一次 CRAGGemini 更新在等同步完成，`queue_error` 是它没有执行的原因。同步会重启维护服务，这段时间连不上时另带 `host_syncing: true`。
 

@@ -61,7 +61,7 @@ pub const LICENSE_MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "gemini_subscription_package_unready",
-        "宿主机尚未安装可信的 CRAGGemini 加密载荷，请前往「设置 → Gemini 维护」安装或修复后再试。",
+        "CRAGGemini 加密载荷或发行公钥未通过校验，请前往「设置 → Gemini 维护」修复后再试。",
     ),
     (
         "gemini_subscription_busy",
