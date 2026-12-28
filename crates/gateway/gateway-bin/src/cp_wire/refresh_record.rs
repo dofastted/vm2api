@@ -92,25 +92,10 @@ pub fn write_whole_record(vm: &mut JsObject, f: impl FnOnce(&mut Value)) -> Patc
 }
 
 /// `proxy_pool_config.ipv6_enabled === true` of the live exit controller (`false` when the pool
-/// is gone or cannot be read from this thread).
+/// is gone, stays busy for five seconds or cannot be read from this thread).
 pub fn pool_ipv6_enabled(svc: Option<&ProxyService>) -> bool {
-    let Some(svc) = svc else {
-        return false;
-    };
-    if let Ok(ctl) = svc.ctl.try_lock() {
-        return ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true));
-    }
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                h.block_on(async {
-                    svc.ctl.lock().await.pool.config.get("ipv6_enabled")
-                        == Some(&JsValue::Bool(true))
-                })
-            })
-        }
-        _ => false,
-    }
+    svc.and_then(crate::cp_wire::gemini::exit_ctl)
+        .is_some_and(|ctl| crate::cp_wire::egress::ipv6_enabled(Some(&ctl.pool.config)))
 }
 
 /// `normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)`.
