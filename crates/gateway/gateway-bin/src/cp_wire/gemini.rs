@@ -2244,6 +2244,30 @@ mod tests {
         (svc, persistence)
     }
 
+    /// Off is the answer of a pool that stays busy; the caller is never held up for longer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipv6_switch_read_gives_up_on_a_busy_pool() {
+        fn read(svc: &Arc<ProxyService>) -> tokio::task::JoinHandle<bool> {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(svc.as_ref()))
+            })
+        }
+        let (svc, _) = make_proxy_service(Vec::new());
+        svc.ctl.lock().await.pool.config.set("ipv6_enabled", true);
+        assert!(read(&svc).await.unwrap());
+        let held = svc.ctl.lock().await;
+        let busy = tokio::time::timeout(Duration::from_secs(7), read(&svc)).await;
+        // Before the asserts: a reader still waiting would keep the runtime from stopping.
+        drop(held);
+        assert!(
+            !busy
+                .expect("the read must end while the pool is busy")
+                .unwrap()
+        );
+        assert!(read(&svc).await.unwrap());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_proxy_row(
         id: &str,

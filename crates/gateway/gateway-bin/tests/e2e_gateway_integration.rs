@@ -54,6 +54,24 @@ async fn migrated_cluster_node_without_a_live_link_is_offline() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_slot_start_follows_the_ipv6_switch() {
+    e2e_gateway::closures_and_acl::node_slot_start_follows_the_ipv6_switch().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_slot_start_waits_for_a_busy_proxy_pool() {
+    e2e_gateway::closures_and_acl::node_slot_start_waits_for_a_busy_proxy_pool().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_slot_migration_follows_the_ipv6_switch() {
+    e2e_gateway::closures_and_acl::node_slot_migration_follows_the_ipv6_switch().await;
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
     e2e_gateway::closures_and_acl::closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e(
