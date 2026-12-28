@@ -60,7 +60,6 @@ BG_SERVICE=${BG_SERVICE:-vm2api}
 BG_NAME=${BG_NAME:-vm2api}
 BG_DRAIN_MS=${BG_DRAIN_MS:-3600000}
 BG_RESTART_GRACE=${BG_RESTART_GRACE:-100}
-[[ $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]] || { echo "BG_RESTART_GRACE=$BG_RESTART_GRACE is not a number of seconds" >&2; exit 1; }
 BG_ADDITIVE_MIGRATIONS=${BG_ADDITIVE_MIGRATIONS:-1}
 BG_MIGRATION_INDEX_MAX_ROWS=${BG_MIGRATION_INDEX_MAX_ROWS:-100000}
 KIT_DIR=$BG_PROJECT_DIR/deploy/bluegreen
@@ -80,6 +79,12 @@ compose_args=(-f "$KIT_DIR/compose.bluegreen.yml")
 LOG=$BG_STATE_DIR/deploy.log
 
 log() { echo "[bg $(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
+# 只警告、不退出：replace-db-to-pg.sh --rollback 停了控制面才调用 --restart，在这里退出服务就停着
+if [[ ! $BG_RESTART_GRACE =~ ^(0|[1-9][0-9]*)$ ]]; then
+  bad_grace="WARNING: BG_RESTART_GRACE=$BG_RESTART_GRACE is not a number of seconds; using 100"
+  if [[ ${1:-} == --status ]]; then echo "$bad_grace" >&2; else log "$bad_grace" || true; fi
+  BG_RESTART_GRACE=100
+fi
 hap() { echo "$1" | socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK"; }
 hap_set() {
   # socat can exit 0 even when HAProxy rejects the command. Success is silent.
@@ -269,10 +274,11 @@ start_again() { # start_again <color>
   c=$(cname "$1")
   for ((i = 0; i < 90; i++)); do
     run=$(run_of "$1") || run=
-    # 停之前没读到启动时间：现在这次运行就当作停之前的，宁可多重启一次
-    [[ -n $STOPPED_RUN || $run != true* ]] || STOPPED_RUN=${run#* }
+    # 停之前没读到启动时间：第一次读到的（在运行或已经停了）就当作停之前的
+    [[ -n $STOPPED_RUN || -z $run ]] || STOPPED_RUN=${run#* }
     if [[ -z $run ]]; then
-      [[ $(docker inspect "$c" 2>&1) != *"o such "* ]] || break # 容器已经不在了，等也没用
+      # 容器已经不在了，等也没用。连不上后台时的 no such file or directory 不算
+      [[ $(docker inspect "$c" 2>&1) != *"o such "@(object|container)* ]] || break
     elif [[ $run == false* ]]; then
       docker start "$c" >/dev/null || true
     elif [[ $run == "true $STOPPED_RUN" ]]; then

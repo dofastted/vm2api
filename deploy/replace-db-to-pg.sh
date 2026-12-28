@@ -367,10 +367,11 @@ start_bluegreen_again() {
   local c="$1" before="$2" i run retry=0 rc=1
   for ((i = 0; i < 90; i++)); do
     run="$(docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$c" 2>/dev/null)" || run=""
-    # 停之前没读到启动时间：现在这次运行就当作停之前的，宁可多重启一次
-    [[ -n "$before" || "$run" != true* ]] || before="${run#* }"
+    # 停之前没读到启动时间：第一次读到的（在运行或已经停了）就当作停之前的
+    [[ -n "$before" || -z "$run" ]] || before="${run#* }"
     if [ -z "$run" ]; then
-      [[ "$(docker inspect "$c" 2>&1)" != *"o such "* ]] || break # 容器已经不在了，等也没用
+      # 容器已经不在了，等也没用。连不上后台时的 no such file or directory 不算
+      [[ "$(docker inspect "$c" 2>&1)" != *"o such "@(object|container)* ]] || break
     elif [[ "$run" == false* ]]; then
       docker start "$c" >/dev/null 2>&1 || true
     elif [ "$run" = "true $before" ]; then

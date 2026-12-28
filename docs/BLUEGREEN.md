@@ -72,7 +72,7 @@ deploy/bluegreen/bg-deploy.sh --bootstrap
 | `BG_HOST` | `127.0.0.1` | 探活和 haproxy 后端用的地址 |
 | `BG_BLUE_PORT` / `BG_GREEN_PORT` | `8788` / `8789` | 两个颜色的监听端口 |
 | `BG_DRAIN_MS` | `3600000` | 旧实例最长排空时间 |
-| `BG_RESTART_GRACE` | `100` | `--restart` 和部署失败后重启旧实例时，等旧容器退出的总秒数，超时强杀；其中最后 20 秒留给结算，小于 12 秒不够结算，脚本会打警告（见下文「停止时没跑完的请求」） |
+| `BG_RESTART_GRACE` | `100` | `--restart` 和部署失败后重启旧实例时，等旧容器退出的总秒数，超时强杀；其中最后 20 秒留给结算，小于 12 秒不够结算，脚本会打警告；不是整数秒时打警告并按 100 处理（见下文「停止时没跑完的请求」） |
 | `BG_ADDITIVE_MIGRATIONS` | `1` | `0` = 有新迁移就要求 `--restart`，不做只加不改判断 |
 | `BG_MIGRATION_INDEX_MAX_ROWS` | `100000` | 新迁移给已有表建索引时允许的最大行数 |
 | `BG_NAME` | `vm2api` | 容器/项目名前缀（`vm2api-blue` / `vm2api-green`） |
