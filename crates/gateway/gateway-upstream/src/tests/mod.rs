@@ -915,3 +915,8 @@ async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
 async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
     routing_and_policy::codex_sealed_history_of_unknown_origin_goes_to_one_account_only().await;
 }
+
+#[tokio::test]
+async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
+    routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
+}

@@ -4887,7 +4887,7 @@ fn codex_ciphertext_claims_stay_within_marked_items() {
 fn codex_ciphertext_names_the_one_account_on_record() {
     use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
     let ask = |items: &[&Value], home: Option<&str>| {
-        codex_ciphertext_account(&json!({"input": items}), || home.map(Into::into))
+        codex_ciphertext_account(&json!({"input": items}), "", || home.map(Into::into))
     };
     let summary = |blob: &str| json!({"type": "compaction", "encrypted_content": blob});
     let [a, b, new] = ["a", "b", "new"].map(|name| summary(&format!("gAAAAA-named-{name}")));

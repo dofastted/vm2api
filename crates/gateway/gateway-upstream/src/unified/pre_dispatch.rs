@@ -2216,6 +2216,7 @@ impl FailoverRunner {
         &self,
         input: &UnifiedLoopPolicyInput<'_>,
         session_id: &CompactString,
+        scope: &str,
     ) -> Option<Option<NodeKey>> {
         if input.panel_diagnostics
             || input.inbound_proto != WireProtocol::OpenAiResponses
@@ -2254,7 +2255,7 @@ impl FailoverRunner {
         };
         let (body, _) =
             gateway_proto::session_identity::unwrap_ws_response_envelope(input.inbound_body_json);
-        let account = gateway_platform::codex_oauth::codex_ciphertext_account(body, || {
+        let account = gateway_platform::codex_oauth::codex_ciphertext_account(body, scope, || {
             let home = session_node()?;
             account_nodes().find_map(|(node, account)| (node == home).then_some(account))
         })?;
@@ -2643,7 +2644,16 @@ impl FailoverRunner {
             .effective_pre_session_id
             .cloned()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
-        let ciphertext_node = self.codex_ciphertext_node(&input, &session_id);
+        // A generated ID never comes back.
+        let ciphertext_scope = if input.has_stable_scheduler_session {
+            gateway_proto::wire::openai_responses::codex_ciphertext_scope(
+                &input.ctx.api_key.id,
+                &session_id,
+            )
+        } else {
+            CompactString::default()
+        };
+        let ciphertext_node = self.codex_ciphertext_node(&input, &session_id, &ciphertext_scope);
         let UnifiedLoopPolicyInput {
             ctx,
             previous_metadata,
@@ -2882,6 +2892,7 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
+            ciphertext_scope,
             codex_slot_pin,
             pinned_node_key,
             effective_node_cap,
@@ -3126,6 +3137,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) global_persona_preset: Option<String>,
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
+    pub(super) ciphertext_scope: CompactString,
     pub(super) codex_slot_pin: Option<NodeKey>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,

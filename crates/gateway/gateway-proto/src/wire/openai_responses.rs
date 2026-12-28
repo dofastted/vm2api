@@ -49,11 +49,14 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODEX_ENC_MIN_CHARS: usize = 8;
 const CODEX_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
 const CODEX_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
+const CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES: usize = 16_384;
+/// As long as the scheduler keeps the mark of a session that switched accounts.
+const CODEX_NAMED_CIPHERTEXT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Default)]
 struct CodexEncryptedOwnerRegistry {
@@ -89,6 +92,39 @@ static CODEX_ENCRYPTED_CONTENT_OWNERS: LazyLock<RwLock<CodexEncryptedOwnerRegist
 /// Ciphertext nobody recorded the issuer of, by the account it was first sent to.
 static CODEX_CIPHERTEXT_CLAIMS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+/// Tool arguments a session has named as ciphertext, by [`codex_ciphertext_scope`] and value, with the
+/// time they were last sent. The oldest goes first when full.
+#[derive(Default)]
+struct CodexNamedCiphertext {
+    seen: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl CodexNamedCiphertext {
+    fn holds(&self, key: &str, now: Instant) -> bool {
+        let seen = self.seen.get(key);
+        seen.is_some_and(|at| now.duration_since(*at) < CODEX_NAMED_CIPHERTEXT_TTL)
+    }
+
+    fn insert(&mut self, key: String, now: Instant) {
+        if let Some(at) = self.seen.get_mut(&key) {
+            *at = now;
+            return;
+        }
+        while let Some(oldest) = self.order.front()
+            && (self.order.len() >= CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES || !self.holds(oldest, now))
+        {
+            self.seen.remove(oldest);
+            self.order.pop_front();
+        }
+        self.order.push_back(key.clone());
+        self.seen.insert(key, now);
+    }
+}
+
+static CODEX_NAMED_CIPHERTEXT: LazyLock<RwLock<CodexNamedCiphertext>> =
+    LazyLock::new(|| RwLock::new(CodexNamedCiphertext::default()));
 
 static INVALID_CODEX_ENCRYPTED_CONTENT: LazyLock<RwLock<CodexEncryptedInvalidRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedInvalidRegistry::default()));
@@ -199,6 +235,37 @@ pub fn codex_ciphertext_claim(raw_enc: &str) -> Option<CompactString> {
     let key = codex_encrypted_content_owner_key(raw_enc)?;
     let claims = CODEX_CIPHERTEXT_CLAIMS.read().ok()?;
     claims.owners.get(&key).cloned()
+}
+
+/// One session of one API key, for [`codex_named_ciphertext`]. Empty when either is not known.
+pub fn codex_ciphertext_scope(api_key_id: &str, session_id: &str) -> CompactString {
+    if api_key_id.is_empty() || session_id.is_empty() {
+        return CompactString::default();
+    }
+    let digest = sha256(format!("{api_key_id}\0{session_id}").as_bytes());
+    CompactString::from(&hex_encode_lower(&digest)[..32])
+}
+
+/// Whether `raw` is ciphertext by what the session says: the request at hand does (`named`), or an
+/// earlier one of the same `scope` did. A client can lose the label on the way. What it says counts
+/// for its own session only: elsewhere the same words may be plain text.
+pub fn codex_named_ciphertext(scope: &str, raw: &str, named: bool) -> bool {
+    let key = Some(scope).filter(|scope| !scope.is_empty());
+    let key = key.and_then(|scope| {
+        Some(format!(
+            "{scope}{}",
+            codex_encrypted_content_owner_key(raw)?
+        ))
+    });
+    let Some(key) = key else {
+        return named;
+    };
+    let now = Instant::now();
+    let known = named || (CODEX_NAMED_CIPHERTEXT.read()).is_ok_and(|table| table.holds(&key, now));
+    if known && let Ok(mut table) = CODEX_NAMED_CIPHERTEXT.write() {
+        table.insert(key, now);
+    }
+    known
 }
 
 /// Sealed values of a `function_call`: `encrypted_function_args` only names the parameters, their

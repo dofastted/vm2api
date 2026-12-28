@@ -2547,6 +2547,7 @@ impl SealedRig {
             "accounts": {"a": format!("acct-{tag}-a"), "b": format!("acct-{tag}-b")}});
         edit(&mut snapshot);
         let (routing, accounts) = (snapshot["routing"].take(), snapshot["accounts"].take());
+        let nodes = snapshot["nodes"].clone();
         let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
         let engine = Arc::new(SchedulerEngine::with_clock(
             EngineOptions::default(),
@@ -2566,9 +2567,9 @@ impl SealedRig {
             routing_raw: routing,
             ..Default::default()
         };
-        for (side, upstream) in [("a", &a), ("b", &b)] {
-            let node_key = CompactString::from(format!("{kind}:{}", id(side)));
-            if let Some(protocol) = direct {
+        for (side, upstream, node) in [("a", &a, &nodes[0]), ("b", &b, &nodes[1])] {
+            let node_key = CompactString::from(node["node_key"].as_str().unwrap());
+            if let Some(protocol) = node["protocol"].as_str() {
                 let endpoint = ApiEndpointRecord {
                     id: id(side).into(),
                     node_key,
@@ -3178,6 +3179,112 @@ pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
             let ok = got.0 == client && rig.a.got(&unknown).1 == sent + 1;
             let quiet = rig.b.got("") == (0, 0);
             faults.check(&rig, &format!("unknown, {step}"), ok && quiet, &got);
+        }
+    }
+    faults.none();
+}
+
+/// A session named the ciphertext once, on the account it went to first, and then lost the label and
+/// the tool declaration. Nobody recorded an issuer. What that session said still counts for it, on
+/// every way out, and for nobody else sending the same words.
+pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
+    use gateway_proto::wire::openai_responses::codex_ciphertext_claim;
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    for (way, protocol) in [
+        ("responses", Some("openai_responses")),
+        ("chat", Some("openai")),
+        ("codex", None),
+    ] {
+        for marker in ["label", "declaration"] {
+            let tag = format!("unlabelled-{way}-{marker}");
+            let rig = SealedRig::new(
+                &tag,
+                None,
+                |cfg| {
+                    cfg["pools"][0]["id"] = json!("both");
+                    let Some(protocol) = protocol else { return };
+                    cfg["nodes"][1]["protocol"] = json!(protocol);
+                    for node in ["/nodes/1", "/pools/0/members/1", "/pools/1/members/0"] {
+                        let node = cfg.pointer_mut(node).unwrap();
+                        node["node_key"] = json!(format!("api_endpoint:{tag}-b"));
+                        node["node_type"] = json!("api_endpoint");
+                    }
+                },
+                vec![],
+            )
+            .await;
+            let key = |id: &str, pool: &str| ApiKeyAuthRecord {
+                id: format!("ak-{tag}-{id}").into(),
+                allowed_pool_ids: vec![pool.into()],
+                ..rig.key()
+            };
+            let (_, blob, mut bare) = sealed_histories(&tag).remove(0);
+            let mut marked = bare.clone();
+            bare[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("encrypted_function_args");
+            if marker == "declaration" {
+                marked = bare.clone();
+                marked.insert(
+                    0,
+                    json!({"type": "additional_tools", "role": "developer",
+                    "tools": [{"type": "namespace", "name": "collaboration", "tools": [
+                        {"type": "function", "name": "send_message", "parameters": {
+                            "type": "object", "properties": {"target": {"type": "string"},
+                                "message": {"type": "string", "encrypted": true}}}}]}]}),
+                );
+            }
+            let tied_to_a =
+                || codex_ciphertext_claim(&blob) == Some(format!("acct-{tag}-a").into());
+            let mut check = |step: &str, got: (u16, String), status, a: usize, b: usize| {
+                let sent = rig.a.got(&blob) == (a, a) && rig.b.got(&blob) == (b, b);
+                let refused = status != 400 || is_sealed_refusal(&got);
+                let ok = got.0 == status && sent && refused && tied_to_a();
+                faults.check(&rig, step, ok, &got);
+            };
+            let owner = key("one", "both");
+            check("marked", rig.send(&owner, "s", &marked).await, 200, 1, 0);
+            // The key is moved to a pool without that account.
+            let moved = key("one", "pool-b");
+            for turn in ["moved", "moved again"] {
+                check(turn, rig.send(&moved, "s", &bare).await, 400, 1, 0);
+            }
+            // Nor does calling it plain afterwards undo what was said.
+            let mut plain = bare.clone();
+            plain[0]["encrypted_function_args"] = json!([]);
+            check(
+                "called plain",
+                rig.send(&moved, "s", &plain).await,
+                400,
+                1,
+                0,
+            );
+            check("own account", rig.send(&owner, "s", &bare).await, 200, 2, 0);
+            // The limited account's own answer, not another account.
+            rig.a.answers(429);
+            check("limited", rig.send(&owner, "s", &bare).await, 429, 3, 0);
+            rig.a.answers(200);
+            rig.clock.advance_ms(3_600_000);
+            check("back", rig.send(&owner, "s", &bare).await, 200, 4, 0);
+            // The same words of another session and of another key are just words.
+            check(
+                "other session",
+                rig.send(&moved, "t", &bare).await,
+                200,
+                4,
+                1,
+            );
+            let stranger = key("two", "pool-b");
+            check(
+                "other key",
+                rig.send(&stranger, "s", &bare).await,
+                200,
+                4,
+                2,
+            );
+            check("still there", rig.send(&owner, "s", &bare).await, 200, 5, 2);
         }
     }
     faults.none();

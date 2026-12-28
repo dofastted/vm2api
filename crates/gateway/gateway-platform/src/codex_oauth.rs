@@ -24,9 +24,9 @@ use gateway_ir::{
 };
 use gateway_proto::wire::openai_responses::{
     claim_codex_ciphertext, codex_ciphertext_claim, codex_encrypted_content_allowed_on_account,
-    codex_encrypted_content_owner, codex_sealed_arg_names, decode_compaction_summary,
-    is_compaction_block_type, is_responses_video_item, parse_responses_tools,
-    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
+    codex_encrypted_content_owner, codex_named_ciphertext, codex_sealed_arg_names,
+    decode_compaction_summary, is_compaction_block_type, is_responses_video_item,
+    parse_responses_tools, sanitize_codex_client_metadata_map, serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::ser::SerializeMap;
@@ -2076,10 +2076,11 @@ fn is_responses_video_state(item: &Value) -> bool {
 /// tool requires, parts of a message or tool result, a compaction summary. The flag tells of a label
 /// that names a parameter which is not there: some ciphertext is in `arguments`, nobody knows where.
 ///
-/// Only markers count, never the look of a string: a type, the `encrypted_function_args` label, or
-/// the issuer on record. Official Codex drops the label for a provider not named "OpenAI", and takes
-/// a parameter declared `"encrypted": true` for ciphertext unless the label is there and empty.
-fn inseparable_ciphertext(item: &Value, tools: &[FlatToolDef]) -> (Vec<String>, bool) {
+/// Only markers count, never the look of a string: a type, the `encrypted_function_args` label, the
+/// issuer on record, or what the session (`scope`) said about that value before. Official Codex drops
+/// the label for a provider not named "OpenAI", and takes a parameter declared `"encrypted": true` for
+/// ciphertext unless the label is there and empty.
+fn inseparable_ciphertext(item: &Value, tools: &[FlatToolDef], scope: &str) -> (Vec<String>, bool) {
     let mut found: Vec<String> = [&item["content"], &item["output"]]
         .into_iter()
         .filter_map(Value::as_array)
@@ -2108,7 +2109,8 @@ fn inseparable_ciphertext(item: &Value, tools: &[FlatToolDef]) -> (Vec<String>, 
                 Value::String(text) => text,
                 value => value.to_string(),
             };
-            if names.contains(&name) || codex_encrypted_content_owner(&text).is_some() {
+            let named = names.contains(&name) || codex_encrypted_content_owner(&text).is_some();
+            if codex_named_ciphertext(scope, &text, named) {
                 found.push(text);
             }
         }
@@ -2145,6 +2147,7 @@ fn ciphertext_holder(blob: &str) -> Option<CompactString> {
 /// a restart, is tied to `home`, the account that served this session last: it was sent all of it.
 pub fn codex_ciphertext_account(
     body: &Value,
+    scope: &str,
     home: impl FnOnce() -> Option<CompactString>,
 ) -> Option<Option<CompactString>> {
     fn declares(tool: &Value) -> bool {
@@ -2169,7 +2172,7 @@ pub fn codex_ciphertext_account(
     let mut sealed = Vec::new();
     let mut any_unlocated = false;
     for item in items {
-        let (found, unlocated) = inseparable_ciphertext(item, &tools);
+        let (found, unlocated) = inseparable_ciphertext(item, &tools, scope);
         sealed.extend(found);
         any_unlocated |= unlocated;
     }
@@ -2210,7 +2213,7 @@ pub(crate) fn refuse_foreign_ciphertext(
     let mut foreign_history = ctx.slot_switched || ctx.session_purified;
     let mut latest_holder = None;
     for item in items {
-        let (found, unlocated) = inseparable_ciphertext(item, tools);
+        let (found, unlocated) = inseparable_ciphertext(item, tools, &ctx.ciphertext_scope);
         any_unlocated |= unlocated;
         let own_field = item["encrypted_content"].as_str();
         for blob in own_field
@@ -4104,7 +4107,7 @@ fn sealed_thinking_to_responses_item_for_slot(
             {
                 // `refuse_foreign_ciphertext` has just tied the summaries this account may have.
                 let sealed_summary =
-                    slot_ctx.is_some() && !inseparable_ciphertext(payload, &[]).0.is_empty();
+                    slot_ctx.is_some() && !inseparable_ciphertext(payload, &[], "").0.is_empty();
                 let foreign = codex_ciphertext_claim(enc)
                     .map_or(switched_or_purified || sealed_summary, |holder| {
                         holder != target_account_id.trim()

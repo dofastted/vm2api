@@ -779,6 +779,7 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
+            ciphertext_scope,
             codex_slot_pin,
             pinned_node_key,
             effective_node_cap,
@@ -1707,6 +1708,7 @@ impl FailoverRunner {
                 global_persona_preset: &global_persona_preset,
                 redaction_enabled,
                 codex_mapped_model: &codex_mapped_model,
+                ciphertext_scope: &ciphertext_scope,
             });
             if let Some(model) = jev_downgrade.get().and_then(|d| d.model.as_ref()) {
                 slot_ctx.model_override = Some(model.to_string());
