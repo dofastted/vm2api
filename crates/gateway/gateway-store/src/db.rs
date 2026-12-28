@@ -982,6 +982,15 @@ mod tests {
             tokio_postgres::config::SslMode::Require
         );
         assert_eq!(parsed.pg_config.get_options(), Some("-csearch_path=s1"));
+        // A dead network: 30 seconds idle, then several probes before the end.
+        let config = &parsed.pg_config;
+        assert_eq!(
+            (
+                config.get_tcp_user_timeout().copied(),
+                config.get_keepalives_interval()
+            ),
+            (Some(Duration::from_secs(45)), Some(Duration::from_secs(5)))
+        );
 
         let parsed_ca = parse_pg_connection(
             "postgresql://vm2api:secret@db.example.com:5432/vm2api?sslmode=verify-ca",

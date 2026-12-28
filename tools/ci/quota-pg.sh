@@ -59,12 +59,12 @@ before=$(schemas)
 old=$(leftovers)
 if [ -n "${QUOTA_AFTER_WORKSPACE:-}" ]; then
   # Fault injection again, serial and counted, plus the one case needing Redis.
-  schemas_expected=15
-  suite quota 5 --show-output "$quota::faults::" \
+  schemas_expected=22
+  suite quota 12 --show-output "$quota::faults::" \
     "$quota::state_redis_only_rejects_and_pg_still_guards_after_expiry"
 else
-  schemas_expected=58
-  suite quota 49 --show-output "$quota::"
+  schemas_expected=67
+  suite quota 58 --show-output "$quota::"
 fi
 # Backends publish their counters when they disconnect.
 sleep 1
@@ -72,8 +72,9 @@ created=$(($(schemas) - before))
 echo "quota-pg schemas_created=$created minimum=$schemas_expected"
 [ "$created" -ge "$schemas_expected" ]
 
-suite recovery 2 --ignored \
+suite recovery 3 --ignored \
   "$quota::topology::two_process_recovery" \
+  "$quota::notify_behind_a_long_commit_queue_" \
   "$quota::process_exit_leaves_unknown_held_and_terminal_recoverable"
 suite permits 11 --ignored \
   "$window::ingress_" "$window::voided_admission_" "$window::unconfirmed_admission_"
