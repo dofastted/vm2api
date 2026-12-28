@@ -1798,7 +1798,13 @@ impl ControlPlaneRuntime {
 
     /// Writes what the flushers still hold. Costs next to nothing when that is nothing.
     async fn save_state(&self) {
-        let _ = self.quota_flusher.flush().await;
+        // Only a finished handover sets this role, and a stop leaves it alone. `self.role` can say
+        // Draining although the handover timed out and no other instance took over.
+        let _ = if self.handover.role() == GatewayRole::Draining {
+            self.quota_flusher.flush_after_handover().await
+        } else {
+            self.quota_flusher.flush().await
+        };
         let _ = crate::cp_wire::slots::flush_lifecycles(
             &self.slots.tracker,
             &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),

@@ -54,7 +54,7 @@ impl GatewayAuthStore {
             Err(_) => error(&"timed out"),
         };
         // It may still be busy, and the pool would hand it to the next caller.
-        drop(deadpool_postgres::Object::take(db));
+        crate::db::abandon(db);
         Err(failed)
     }
 }
