@@ -55,8 +55,9 @@ pub(crate) use unified_http::pool_busy_response;
 pub(crate) use unified_http::mark_unstamped;
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, PreCommitRace, PreCommitTail, body_read_error_response,
+    canonical_from_rendered, handle_unified_http, localized_error_response,
+    race_pre_commit_keepalive, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -410,7 +411,7 @@ async fn handle_gateway_request(
     }
 
     if let Some(key) = image_key {
-        return image_key::dispatch(&state, req, key, operation).await;
+        return Box::pin(image_key::dispatch(&state, req, key, operation)).await;
     }
     // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
     //     (`src/server.mjs:2870-2911`)
