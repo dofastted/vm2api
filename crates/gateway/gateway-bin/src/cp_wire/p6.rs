@@ -403,26 +403,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
     }
 
     fn proxy_row(&self, proxy_id: &str) -> Option<Value> {
-        let svc = self.proxies.clone();
-        let id = proxy_id.to_owned();
-        let run = move || {
-            tokio::runtime::Handle::current().block_on(async move {
-                let ctl = svc.ctl.lock().await;
-                ctl.pool
-                    .rows()
-                    .iter()
-                    .find(|r| {
-                        r.get("id").map(JsValue::to_js_string).as_deref() == Some(id.as_str())
-                    })
-                    .map(|r| to_serde(&JsValue::Object(r.clone())))
-            })
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(run)
-            }
-            _ => None,
-        }
+        super::p6r::PoolProxies(self.proxies.clone()).binding_row(proxy_id)
     }
 
     async fn rebind_exit(

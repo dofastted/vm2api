@@ -170,16 +170,7 @@ impl ProxyPoolView for PoolCopy {
     }
 
     fn bind_limit_gemini(&self) -> Option<f64> {
-        let v = self
-            .src
-            .config
-            .get("bind_limit_gemini")
-            .cloned()
-            .unwrap_or(vm2_slot::jscompat_local::json::JsValue::Null);
-        Some(vm2_slot::exit::clamp_bind_limit(
-            &v,
-            vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
-        ))
+        Some(vm2_slot::proxy_pool::bind_limit_of(&self.src.config))
     }
 
     fn degraded_pool_ids(&self) -> Option<Vec<String>> {
@@ -320,16 +311,8 @@ impl ProxyPoolView for ServiceProxyView {
     }
 
     fn bind_limit_gemini(&self) -> Option<f64> {
-        let ctl = self.ctl()?;
-        let v = ctl
-            .pool
-            .config
-            .get("bind_limit_gemini")
-            .cloned()
-            .unwrap_or(vm2_slot::jscompat_local::json::JsValue::Null);
-        Some(vm2_slot::exit::clamp_bind_limit(
-            &v,
-            vm2_slot::proxy_pool::GEMINI_BIND_LIMIT_DEFAULT,
+        Some(vm2_slot::proxy_pool::bind_limit_of(
+            &self.ctl()?.pool.config,
         ))
     }
 
@@ -2684,6 +2667,28 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn gemini_live_and_snapshot_limits_ignore_legacy_config() {
+        let (svc, _) = make_proxy_service(Vec::new());
+        let view = ServiceProxyView::new(svc.clone());
+        for (limit, expected) in [
+            (None, vm2_slot::exit::MAX_VMS_PER_PROXY),
+            (Some(7.0), 7.0),
+            (Some(1.0), 1.0),
+        ] {
+            let mut config = JsObject::new()
+                .with("bind_limit_codex", 1.0)
+                .with("bind_limit_gemini", 1.0);
+            if let Some(limit) = limit {
+                config.set("bind_limit", limit);
+            }
+            svc.ctl.lock().await.pool.config = config;
+            let copy = view.snapshot(Duration::from_secs(1)).await.unwrap();
+            assert_eq!(view.bind_limit_gemini(), Some(expected));
+            assert_eq!(copy.bind_limit_gemini(), Some(expected));
+        }
     }
 
     /// Blocker 1 (2.0.233 cutover): the inventory's proxy lookups each took `ProxyService.ctl`

@@ -1931,6 +1931,24 @@ impl PoolProxies {
         .flatten()
     }
 
+    /// Read occupancy and the pool limit under the same lock for create and patch.
+    pub(super) fn binding_row(&self, proxy_id: &str) -> Option<Value> {
+        use vm2_panel::handlers::proxy_view::{SlotFacts, public_proxy};
+        block(async {
+            let ctl = self.0.ctl.lock().await;
+            let row = ctl.pool.pool.row(proxy_id)?;
+            Some(public_proxy(
+                row,
+                &ctl.pool.config,
+                &SlotFacts {
+                    vms: &[],
+                    nodes: &[],
+                },
+                None,
+            ))
+        })?
+    }
+
     fn row_for_vm(&self, vm_id: &str) -> Option<JsObject> {
         self.rows_for_vm(vm_id).into_iter().next()
     }
@@ -2358,23 +2376,8 @@ impl P6Runtime {
             // is logged and retried; a later activation of the id cancels that retry.
             release_slot: Some(registry_release(store_release)),
             proxy_row: Arc::new({
-                let svc = proxies_c.clone();
-                move |proxy_id: &str| {
-                    let svc = svc.clone();
-                    PoolProxies(svc.clone()).row(proxy_id).map(|mut r| {
-                        // The create route's picked-exit check reads `bind_limit` (the
-                        // snapshot view injects the pool-wide limit; the raw pool row does
-                        // not carry it). Mirror `public_proxy` here: the global limit from
-                        // `proxy_pool_config`.
-                        let limit = block(async move {
-                            let ctl = svc.ctl.lock().await;
-                            vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config)
-                        })
-                        .unwrap_or(5.0);
-                        r.set("bind_limit", JsValue::from(limit));
-                        val(&r)
-                    })
-                }
+                let proxies = PoolProxies(proxies_c.clone());
+                move |proxy_id: &str| proxies.binding_row(proxy_id)
             }),
             random: Arc::new(vm2_slot::machine_spec::SystemRandom),
         });
@@ -5302,9 +5305,7 @@ impl SlotCredRuntime for P6Runtime {
     async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
         let seats = {
             let ctl = self.proxies_view.0.ctl.lock().await;
-            ctl.pool
-                .pool
-                .open_seats(proxy_id, vm2_slot::exit::BindPlatform::Codex)
+            ctl.pool.pool.open_seats(proxy_id)
         };
         Ok(self.codex_cred.batch_capacity(seats))
     }

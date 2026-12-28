@@ -32,7 +32,6 @@ use crate::naming::is_local_egress_proxy;
 use crate::socks::{ip_family, normalize_socks_host, socks_endpoint};
 
 pub const PROXY_LABEL_MAX: usize = 64;
-pub const GEMINI_BIND_LIMIT_DEFAULT: f64 = 1.0;
 const PROBE_INTERVALS: [f64; 4] = [5.0, 10.0, 30.0, 60.0];
 
 /// `DEFAULT_CONFIG` (key order as in Node, which is the order `save()` writes).
@@ -46,9 +45,7 @@ pub fn default_pool_config() -> JsObject {
     o.set("disconnect_on_error", false);
     o.set("geo_timeout_ms", 8000.0);
     o.set("follow_proxy_timezone", true);
-    o.set("bind_limit", crate::exit::MAX_VMS_PER_PROXY);
-    o.set("bind_limit_codex", 1.0);
-    o.set("bind_limit_gemini", GEMINI_BIND_LIMIT_DEFAULT);
+    set_bind_limit(&mut o, crate::exit::MAX_VMS_PER_PROXY);
     o.set("dns_primary", "auto");
     o.set("dns_disable_svcb_https", false);
     o.set("ipv6_enabled", false);
@@ -863,6 +860,8 @@ impl Pool {
         let mut config = default_pool_config();
         if let Some(c) = stored_config {
             config.assign(c);
+            let limit = bind_limit_of(&config);
+            set_bind_limit(&mut config, limit);
         }
         let rows: Vec<JsObject> = rows.iter().map(hydrate_row).collect();
         Self {
@@ -1432,17 +1431,6 @@ impl Pool {
         if present("ipv6_enabled") && !matches!(patch.get("ipv6_enabled"), Some(JsValue::Bool(_))) {
             return Err(PoolError::code("invalid_ipv6_enabled"));
         }
-        if present("bind_limit_codex")
-            && parse_bind_limit_codex(patch.get("bind_limit_codex")).is_none()
-        {
-            return Err(with_range("invalid_bind_limit_codex", 0.0, 32.0));
-        }
-        if present("bind_limit_gemini") {
-            let n = js_number(patch.get("bind_limit_gemini"));
-            if !is_integer(n) || !(1.0..=32.0).contains(&n) {
-                return Err(with_range("invalid_bind_limit_gemini", 1.0, 32.0));
-            }
-        }
         let degraded_pool = self.patched_degraded_pool(patch)?;
         if present("dns_primary") {
             let v = patch.get("dns_primary").cloned().unwrap_or(JsValue::Null);
@@ -1518,19 +1506,7 @@ impl Pool {
             if !is_integer(n) || !(1.0..=32.0).contains(&n) {
                 return Err(with_range("invalid_bind_limit", 1.0, 32.0));
             }
-            self.config.set("bind_limit", n);
-        }
-        if present("bind_limit_codex") {
-            self.config.set(
-                "bind_limit_codex",
-                JsValue::from(parse_bind_limit_codex(patch.get("bind_limit_codex"))),
-            );
-        }
-        if present("bind_limit_gemini") {
-            self.config.set(
-                "bind_limit_gemini",
-                js_number(patch.get("bind_limit_gemini")),
-            );
+            set_bind_limit(&mut self.config, n);
         }
         if let Some(v @ JsValue::Bool(_)) = patch.get("ipv6_enabled") {
             self.config.set("ipv6_enabled", v.clone());
@@ -1782,13 +1758,11 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `parseBindLimitCodex(value)`: integer 0–32, else `None` (`''`/nullish too).
-fn parse_bind_limit_codex(v: Option<&JsValue>) -> Option<f64> {
-    if is_nullish(v) || matches!(v, Some(JsValue::String(s)) if s.is_empty()) {
-        return None;
-    }
-    let n = js_number(v);
-    (is_integer(n) && (0.0..=32.0).contains(&n)).then_some(n)
+/// Older clients read these aliases. Only `bind_limit` is writable.
+fn set_bind_limit(config: &mut JsObject, limit: f64) {
+    config.set("bind_limit", limit);
+    config.set("bind_limit_codex", limit);
+    config.set("bind_limit_gemini", limit);
 }
 
 /// `proxy_pool_config.degraded_pool_ids`: the only rows a degraded account may be switched to,
@@ -1826,14 +1800,6 @@ fn id_list(items: &[JsValue]) -> Vec<String> {
 pub fn pool_config_of(config: &JsObject) -> PoolConfig {
     PoolConfig {
         bind_limit: config.get("bind_limit").cloned().unwrap_or(JsValue::Null),
-        bind_limit_codex: config
-            .get("bind_limit_codex")
-            .cloned()
-            .unwrap_or(JsValue::Null),
-        bind_limit_gemini: config
-            .get("bind_limit_gemini")
-            .cloned()
-            .unwrap_or(JsValue::Null),
         ipv6_enabled: config.get("ipv6_enabled") == Some(&JsValue::Bool(true)),
         degraded_pool_ids: degraded_pool_ids_of(config),
     }
