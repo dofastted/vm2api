@@ -1671,3 +1671,50 @@ fn mcp_snapshot_singular_flat_and_namespaces_are_isolated() {
     reconcile_mcp_snapshots(repeated.as_object_mut().unwrap());
     assert_eq!(repeated, original);
 }
+
+/// What a session called ciphertext is kept for a limited time and in limited number.
+#[test]
+fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
+    use super::{
+        CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES, CODEX_NAMED_CIPHERTEXT_TTL, CodexNamedCiphertext,
+        codex_ciphertext_scope, codex_named_ciphertext,
+    };
+    let second = std::time::Duration::from_secs(1);
+    let start = std::time::Instant::now();
+    let mut table = CodexNamedCiphertext::default();
+    table.insert("kept".into(), start);
+    table.insert("idle".into(), start);
+    let later = start + CODEX_NAMED_CIPHERTEXT_TTL - second;
+    assert!(table.holds("kept", later) && table.holds("idle", later));
+    // Use renews it, silence ends it.
+    table.insert("kept".into(), later);
+    assert!(table.holds("kept", later + second) && !table.holds("idle", later + second));
+    for n in 0..CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES {
+        table.insert(n.to_string(), later);
+    }
+    assert!(!table.holds("kept", later) && table.holds("0", later));
+    assert_eq!(table.seen.len(), CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES);
+    assert_eq!(table.order.len(), CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES);
+
+    let scope = codex_ciphertext_scope("key-1", "session-1");
+    assert!(codex_named_ciphertext(&scope, "same words", true));
+    assert!(codex_named_ciphertext(&scope, "same words", false));
+    assert!(!codex_named_ciphertext(&scope, "other words", false));
+    for (key, session) in [
+        ("key-2", "session-1"),
+        ("key-1", "session-2"),
+        ("", "session-1"),
+        ("key-1", ""),
+    ] {
+        let other = codex_ciphertext_scope(key, session);
+        assert!(
+            !codex_named_ciphertext(&other, "same words", false),
+            "{key} {session}"
+        );
+    }
+    // Without a scope nothing is kept.
+    assert!(codex_ciphertext_scope("", "session-1").is_empty());
+    assert!(codex_ciphertext_scope("key-1", "").is_empty());
+    assert!(codex_named_ciphertext("", "unscoped words", true));
+    assert!(!codex_named_ciphertext("", "unscoped words", false));
+}

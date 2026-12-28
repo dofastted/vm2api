@@ -273,6 +273,9 @@ pub struct SlotContext {
     /// - `Some(false)`: force disable even when global `enabled` is true
     #[serde(default)]
     pub thinking_signature_replace_override: Option<bool>,
+    /// The API key and session this request belongs to, hashed. Empty without a stable session.
+    #[serde(default)]
+    pub ciphertext_scope: CompactString,
 }
 
 impl Default for SlotContext {
@@ -303,6 +306,7 @@ impl Default for SlotContext {
             model_override: None,
             previous_message_id: None,
             thinking_signature_replace_override: None,
+            ciphertext_scope: CompactString::default(),
         }
     }
 }

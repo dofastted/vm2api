@@ -885,3 +885,38 @@ async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_4
  {
     inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;
 }
+
+#[tokio::test]
+async fn codex_sealed_history_waits_for_its_account_and_then_goes_on() {
+    routing_and_policy::codex_sealed_history_waits_for_its_account_and_then_goes_on().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_stays_with_the_account_that_issued_it() {
+    routing_and_policy::codex_sealed_history_stays_with_the_account_that_issued_it().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_finds_its_account_after_a_restart() {
+    routing_and_policy::codex_sealed_history_finds_its_account_after_a_restart().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_opens_no_account_the_key_may_not_use() {
+    routing_and_policy::codex_sealed_history_opens_no_account_the_key_may_not_use().await;
+}
+
+#[tokio::test]
+async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
+    routing_and_policy::openai_api_direct_gets_no_ciphertext_of_another_account().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
+    routing_and_policy::codex_sealed_history_of_unknown_origin_goes_to_one_account_only().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
+    routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
+}

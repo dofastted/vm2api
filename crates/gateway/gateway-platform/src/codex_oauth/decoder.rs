@@ -5,12 +5,12 @@ use crate::{DecodeError, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
     CanonicalStreamError, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage,
-    MediaKind, MediaSource, SealedBlob, VendorProto,
+    MediaKind, MediaSource, SealedBlob, UpstreamItem, VendorProto,
 };
 use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
-    is_responses_callback_item, record_codex_encrypted_content_owner,
+    codex_sealed_function_args, is_responses_callback_item, record_codex_encrypted_content_owner,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -88,6 +88,7 @@ pub struct ResponsesUpstreamEventDecoder {
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
+    upstream_items_sent: HashSet<u32>,
 }
 
 impl ResponsesUpstreamEventDecoder {
@@ -239,6 +240,21 @@ impl ResponsesUpstreamEventDecoder {
             item_id: emit_id,
             revised_prompt: None,
             has_output_logprobs: emit_logprobs,
+            upstream_item: None,
+        });
+    }
+
+    /// Hands the finished item to the Responses encoder once; a terminal replay cannot replace it.
+    fn emit_upstream_item(&mut self, index: u32, item: &Value, out: &mut Vec<FlatStreamEvent>) {
+        if !self.codex_oauth || !self.upstream_items_sent.insert(index) {
+            return;
+        }
+        out.push(FlatStreamEvent::ItemMeta {
+            index,
+            item_id: None,
+            revised_prompt: None,
+            has_output_logprobs: false,
+            upstream_item: Some(UpstreamItem::Done(Box::new(item.clone()))),
         });
     }
 
@@ -339,12 +355,13 @@ impl ResponsesUpstreamEventDecoder {
         if slot.call_id.is_empty() {
             slot.call_id = self.ids.synth("call_", slot.slot_seq);
         }
-        if let Some(item_id) = slot.item_id.clone() {
+        if slot.item_id.is_some() || self.codex_oauth {
             out.push(FlatStreamEvent::ItemMeta {
                 index: slot.flat_index,
-                item_id: Some(item_id),
+                item_id: slot.item_id.clone(),
                 revised_prompt: None,
                 has_output_logprobs: false,
+                upstream_item: self.codex_oauth.then_some(UpstreamItem::Pending),
             });
         }
         out.push(FlatStreamEvent::ToolCallStart {
@@ -565,6 +582,14 @@ impl ResponsesUpstreamEventDecoder {
             .filter(|s| !s.is_empty());
         let idx_key = output_index.map(|i| format!("out:{i}"));
         let id_key = item_id.map(|id| format!("id:{id}"));
+        if is_done && let Some(account) = self.origin_account_id.as_deref() {
+            if let Some(sealed) = item["encrypted_content"].as_str() {
+                record_codex_encrypted_content_owner(sealed, account);
+            }
+            for sealed in codex_sealed_function_args(item) {
+                record_codex_encrypted_content_owner(&sealed, account);
+            }
+        }
 
         match item_type {
             "reasoning" => {
@@ -620,14 +645,12 @@ impl ResponsesUpstreamEventDecoder {
                     }
                 }
 
+                self.emit_upstream_item(self.reasoning_slots[r_idx].flat_index, item, out);
                 if let Some(enc) = item
                     .get("encrypted_content")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(acct) = self.origin_account_id.as_deref() {
-                        record_codex_encrypted_content_owner(enc, acct);
-                    }
                     if !self.reasoning_slots[r_idx].sealed_emitted {
                         self.ensure_message_started(out);
                         self.reasoning_slots[r_idx].sealed_emitted = true;
@@ -693,6 +716,7 @@ impl ResponsesUpstreamEventDecoder {
                     } else {
                         item.get("arguments").and_then(Value::as_str)
                     };
+                    self.emit_upstream_item(self.tool_slots[slot_idx].flat_index, item, out);
                     self.reconcile_tool_done_args(slot_idx, item_args, true, out);
                 }
             }
@@ -778,6 +802,8 @@ impl ResponsesUpstreamEventDecoder {
                         }
                         offset += part["text"].as_str().unwrap_or("").chars().count() as u64;
                     }
+                    let index = slot.flat_index;
+                    self.emit_upstream_item(index, item, out);
                 }
             }
             "compaction" | "compaction_summary" if is_done => {
@@ -790,9 +816,6 @@ impl ResponsesUpstreamEventDecoder {
                 else {
                     return;
                 };
-                if let Some(account) = self.origin_account_id.as_deref() {
-                    record_codex_encrypted_content_owner(content, account);
-                }
                 let mut hash = DefaultHasher::new();
                 content.hash(&mut hash);
                 if !self.compactions_sent.insert(hash.finish()) {
@@ -938,6 +961,7 @@ impl ResponsesUpstreamEventDecoder {
                         item_id: item_id.map(str::to_owned),
                         revised_prompt,
                         has_output_logprobs: false,
+                        upstream_item: None,
                     });
                 }
                 out.push(FlatStreamEvent::MediaOutput {

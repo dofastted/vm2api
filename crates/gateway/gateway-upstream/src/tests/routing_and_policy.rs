@@ -2401,3 +2401,896 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
 
     ep_oai_task.abort();
 }
+
+/// A mock upstream account: answers `status` (0 = not before it changes), keeps every body it got.
+struct SealedUpstream {
+    url: String,
+    status: Arc<std::sync::atomic::AtomicU16>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl SealedUpstream {
+    /// `issues` are the output items of every successful turn.
+    async fn spawn(issues: Vec<serde_json::Value>) -> Self {
+        use serde_json::json;
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (state, bodies) = (Arc::clone(&status), Arc::clone(&seen));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (state, bodies, issues) = (state.clone(), bodies.clone(), issues.clone());
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let (state, bodies, issues) = (state.clone(), bodies.clone(), issues.clone());
+                    async move {
+                        let chat = req.uri().path().ends_with("/chat/completions");
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let body = String::from_utf8_lossy(&body).into_owned();
+                        bodies.lock().unwrap().push(body);
+                        while state.load(Ordering::SeqCst) == 0 {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        let status = state.load(Ordering::SeqCst);
+                        let answer = Response::builder().status(status);
+                        let (answer, body) = if status != 200 {
+                            let code = match status {
+                                429 => "rate_limit_exceeded",
+                                503 => "server_is_overloaded",
+                                _ => "server_error",
+                            };
+                            let error = json!({"error": {"code": code, "message": code}});
+                            let answer = answer.header("content-type", "application/json");
+                            (answer.header("retry-after", "30"), error.to_string())
+                        } else if chat {
+                            let chunk = json!({"id": "c", "choices": [{"index": 0,
+                                "delta": {"content": "OK"}, "finish_reason": "stop"}]});
+                            let answer = answer.header("content-type", "text/event-stream");
+                            (answer, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                        } else {
+                            let mut events = vec![json!({"type": "response.created",
+                                "response": {"id": "resp_x", "model": "gpt-5.4"}})];
+                            for (index, item) in issues.iter().enumerate() {
+                                events.push(json!({"type": "response.output_item.done",
+                                    "output_index": index, "item": item}));
+                            }
+                            events.push(json!({"type": "response.completed", "response": {
+                                "id": "resp_x", "status": "completed",
+                                "usage": {"input_tokens": 5, "output_tokens": 2}}}));
+                            let sse = events.iter().map(|event| {
+                                let kind = event["type"].as_str().unwrap();
+                                format!("event: {kind}\ndata: {event}\n\n")
+                            });
+                            let answer = answer.header("content-type", "text/event-stream");
+                            (answer, sse.collect::<String>())
+                        };
+                        let body = http_body_util::Full::new(Bytes::from(body));
+                        Ok::<_, Infallible>(answer.body(body).unwrap())
+                    }
+                });
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        Self { url, status, seen }
+    }
+
+    fn answers(&self, status: u16) {
+        self.status.store(status, Ordering::SeqCst);
+    }
+
+    /// `(requests, requests holding text)` so far.
+    fn got(&self, text: &str) -> (usize, usize) {
+        let seen = self.seen.lock().unwrap();
+        let holding = seen.iter().filter(|body| body.contains(text)).count();
+        (seen.len(), holding)
+    }
+
+    fn last_input(&self) -> Vec<serde_json::Value> {
+        let body: serde_json::Value =
+            serde_json::from_str(self.seen.lock().unwrap().last().unwrap()).unwrap();
+        let input = body.pointer("/body/input").or_else(|| body.get("input"));
+        input
+            .and_then(|i| i.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Two accounts behind one gateway, `a` preferred. Ownership records are process-wide, so each test
+/// has a `tag` of its own.
+struct SealedRig {
+    tag: String,
+    model: &'static str,
+    a: SealedUpstream,
+    b: SealedUpstream,
+    clock: Arc<scheduler_core::ManualClock>,
+    engine: Arc<SchedulerEngine>,
+    runner: FailoverRunner,
+}
+
+impl SealedRig {
+    /// `direct` = API endpoint protocol; `None` = Codex OAuth slots. `edit` changes the topology,
+    /// plus `sticky` (bindings a restart brought back), `routing` and `accounts`. `b` answers with
+    /// `issues`.
+    async fn new(
+        tag: &str,
+        direct: Option<&str>,
+        edit: impl FnOnce(&mut serde_json::Value),
+        issues: Vec<serde_json::Value>,
+    ) -> Self {
+        use serde_json::json;
+        let a = SealedUpstream::spawn(vec![]).await;
+        let b = SealedUpstream::spawn(issues).await;
+        let kind = direct.map_or("codex_vm", |_| "api_endpoint");
+        let id = |side: &str| format!("{tag}-{side}");
+        let node = |side: &str, tier: u16| {
+            json!({"node_key": format!("{kind}:{}", id(side)), "node_type": kind,
+                "node_id": id(side), "provider": "openai", "protocol": direct,
+                "weight_tier_mode": "manual", "weight_tier": tier, "sub_weight": 10,
+                "capacity": {"max_concurrency": 4}, "enabled": true})
+        };
+        let member = |side: &str| {
+            json!({"node_key": format!("{kind}:{}", id(side)), "node_type": kind,
+                "node_id": id(side), "enabled": true, "member_role": "active", "member_order": 1})
+        };
+        let main = direct.map_or("__virtual_codex__", |_| "__virtual_api__");
+        let mut snapshot = json!({"config_version": 1, "nodes": [node("a", 9), node("b", 8)],
+            "pools": [
+                {"id": main, "queue_wait_ms": 50, "recovery_wait_ms": 0,
+                    "members": [member("a"), member("b")]},
+                {"id": "pool-b", "queue_wait_ms": 50, "recovery_wait_ms": 0,
+                    "members": [member("b")]}],
+            "accounts": {"a": format!("acct-{tag}-a"), "b": format!("acct-{tag}-b")}});
+        edit(&mut snapshot);
+        let (routing, accounts) = (snapshot["routing"].take(), snapshot["accounts"].take());
+        let nodes = snapshot["nodes"].clone();
+        let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            clock.clone(),
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::CodexVm, NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep-sealed".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            active_sticky_bindings: serde_json::from_value(snapshot["sticky"].take())
+                .unwrap_or_default(),
+            config_snapshot: serde_json::from_value(snapshot).unwrap(),
+            ..Default::default()
+        });
+        let mut fleet = MockFleetStore {
+            routing_raw: routing,
+            ..Default::default()
+        };
+        for (side, upstream, node) in [("a", &a, &nodes[0]), ("b", &b, &nodes[1])] {
+            let node_key = CompactString::from(node["node_key"].as_str().unwrap());
+            if let Some(protocol) = node["protocol"].as_str() {
+                let endpoint = ApiEndpointRecord {
+                    id: id(side).into(),
+                    node_key,
+                    base_url: upstream.url.clone(),
+                    api_key: "sk-test".to_owned(),
+                    protocol: protocol.into(),
+                    enabled: true,
+                    ..Default::default()
+                };
+                fleet.endpoints.insert(id(side), Arc::new(endpoint));
+            } else {
+                let slot = VmRuntimeRecord {
+                    vm_id: id(side).into(),
+                    node_key,
+                    status: "running".into(),
+                    dataplane: "http_mock".into(),
+                    proxy_url: Some(upstream.url.clone()),
+                    account_id: accounts[side].as_str().map(Into::into),
+                    schedulable: true,
+                    ..Default::default()
+                };
+                fleet.vms.insert(id(side), Arc::new(slot));
+            }
+        }
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let root = PathBuf::from("/virtual");
+        let api_direct = Arc::new(ApiDirectClient::default());
+        let codex = CodexUdsClient::new(root.clone(), fleet.clone(), api_direct.clone());
+        let license = Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed));
+        let runner = FailoverRunner::with_config(
+            engine.clone(),
+            Arc::new(MockAuthStore::default()),
+            fleet.clone(),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(root, fleet, license)),
+            api_direct,
+            FailoverConfig {
+                same_account_retry_delay_ms: 1,
+                ..Default::default()
+            },
+        )
+        .with_codex_client(Arc::new(codex));
+        Self {
+            tag: tag.to_owned(),
+            model: "gpt-5.4",
+            a,
+            b,
+            clock,
+            engine,
+            runner,
+        }
+    }
+
+    fn key(&self) -> ApiKeyAuthRecord {
+        ApiKeyAuthRecord {
+            id: format!("ak-{}", self.tag).into(),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn api_key(&self) -> ApiKeyAuthRecord {
+        ApiKeyAuthRecord {
+            allowed_pool_ids: vec!["__virtual_api__".into()],
+            tier_policy: Some(serde_json::json!({"category": "api"})),
+            ..self.key()
+        }
+    }
+
+    /// What the client gets: the status, and the body or the scheduler's verdict.
+    async fn send(
+        &self,
+        key: &ApiKeyAuthRecord,
+        session: &str,
+        history: &[serde_json::Value],
+    ) -> (u16, String) {
+        use serde_json::json;
+        let session = format!("{}-{session}", self.tag);
+        let mut input = vec![json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "go"}]})];
+        input.extend_from_slice(history);
+        let mut request = codex_cancel_billing::responses_sse_request("sealed");
+        request.request_id = uuid::Uuid::new_v4().to_string().into();
+        request.api_key = key.clone();
+        request
+            .headers
+            .insert("session-id", session.parse().unwrap());
+        request.raw_body = Bytes::from(
+            json!({"model": self.model, "stream": true, "prompt_cache_key": session,
+                "input": input})
+            .to_string(),
+        );
+        match self.runner.execute_unified(request).await {
+            Ok(UnifiedExecutionOutcome::Stream(mut stream)) => {
+                let mut body = Vec::new();
+                while let Some(chunk) = stream.body_rx.recv().await {
+                    body.extend_from_slice(&chunk);
+                }
+                wait_until_zero_leases(&self.engine, 1000).await;
+                (stream.status.as_u16(), String::from_utf8(body).unwrap())
+            }
+            Ok(UnifiedExecutionOutcome::Immediate(resp)) => (
+                resp.status.as_u16(),
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ),
+            Ok(_) => panic!("unexpected outcome"),
+            // The status the HTTP layer gives a scheduler refusal.
+            Err(GatewayError::Schedule(err)) => {
+                let busy = crate::unified::schedule_busy_retry_after(&err).is_some();
+                (if busy { 429 } else { 503 }, format!("scheduler: {err:?}"))
+            }
+            Err(err) => panic!("{err:?}"),
+        }
+    }
+}
+
+/// Histories holding ciphertext that cannot be taken out: `(kind, ciphertext, items)`.
+fn sealed_histories(tag: &str) -> Vec<(&'static str, String, Vec<serde_json::Value>)> {
+    use serde_json::json;
+    let output = |kind: &str, blob: &str| {
+        json!({"type": kind, "call_id": "call_1", "output": [
+            {"type": "input_text", "text": "visible"},
+            {"type": "encrypted_content", "encrypted_content": blob}]})
+    };
+    [
+        "argument",
+        "agent message",
+        "function output",
+        "custom output",
+        "compaction",
+    ]
+    .into_iter()
+    .map(|kind| {
+        let blob = format!("gAAAAA-{tag}-{kind}");
+        let items = match kind {
+            "argument" => vec![
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                        "namespace": "collaboration", "name": "send_message",
+                        "arguments": json!({"target": "w", "message": blob}).to_string(),
+                        "encrypted_function_args": ["message"]}),
+                json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"}),
+            ],
+            "agent message" => vec![json!({"type": "agent_message", "id": "am_1",
+                    "author": "/root", "recipient": "/root/w", "content": [
+                        {"type": "input_text", "text": "Payload:\n"},
+                        {"type": "encrypted_content", "encrypted_content": blob}]})],
+            "function output" => vec![
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                        "name": "lookup", "arguments": "{\"q\": 1}"}),
+                output("function_call_output", &blob),
+            ],
+            "custom output" => vec![
+                json!({"type": "custom_tool_call", "id": "ct_1", "call_id": "call_1",
+                        "name": "exec", "input": "ls"}),
+                output("custom_tool_call_output", &blob),
+            ],
+            _ => vec![json!({"type": "compaction", "id": "cmp_1", "encrypted_content": blob})],
+        };
+        (kind, blob, items)
+    })
+    .collect()
+}
+
+/// What went wrong, collected so that one run shows every case.
+struct SealedFaults(Vec<String>);
+
+impl SealedFaults {
+    fn check(&mut self, rig: &SealedRig, step: &str, ok: bool, got: &(u16, String)) {
+        if !ok {
+            let (a, b) = (rig.a.got("gAAAAA-"), rig.b.got("gAAAAA-"));
+            let body: String = got.1.chars().take(170).collect();
+            let fault = format!("{}, {step}: {} a={a:?} b={b:?} {body}", rig.tag, got.0);
+            self.0.push(fault);
+        }
+    }
+
+    fn none(self) {
+        assert!(self.0.is_empty(), "\n{}", self.0.join("\n"));
+    }
+}
+
+fn is_sealed_refusal(got: &(u16, String)) -> bool {
+    got.0 == 400 && got.1.contains("start a new conversation") && !got.1.contains("gAAAAA")
+}
+
+/// An account that is limited or failing keeps the sessions whose ciphertext only it can read: they
+/// get its real answer meanwhile, nothing goes to the other account, and they go on afterwards.
+/// Nobody recorded an issuer here, as after a gateway restart.
+pub(super) async fn codex_sealed_history_waits_for_its_account_and_then_goes_on() {
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    // Overload is sent once more to the same account, then reaches clients as the pool-busy 429,
+    // like in any pool of one.
+    for (failure, client, sends) in [(429u16, 429u16, 1), (500, 500, 1), (503, 429, 2)] {
+        for rebuilt in [false, true] {
+            for (kind, blob, history) in sealed_histories(&format!("wait-{failure}-{rebuilt}")) {
+                // The rebuilt shape carries no ciphertext but arguments and compactions.
+                if rebuilt && !matches!(kind, "argument" | "compaction") {
+                    continue;
+                }
+                let tag = format!("wait-{failure}-{rebuilt}-{}", kind.replace(' ', "-"));
+                let redact = |cfg: &mut serde_json::Value| {
+                    cfg["routing"] = json!({"redaction": {"enabled": rebuilt}});
+                };
+                let rig = SealedRig::new(&tag, None, redact, vec![]).await;
+                let key = rig.key();
+                let got = rig.send(&key, "s", &history).await;
+                faults.check(
+                    &rig,
+                    "healthy",
+                    got.0 == 200 && rig.a.got(&blob) == (1, 1),
+                    &got,
+                );
+
+                rig.a.answers(failure);
+                let got = rig.send(&key, "s", &history).await;
+                let asked = rig.a.got(&blob);
+                let sent = asked == (1 + sends, 1 + sends);
+                faults.check(&rig, "failing", got.0 == client && sent, &got);
+                if failure == 429 {
+                    // Cooling: the scheduler lets one probe through, then asks nobody.
+                    let got = rig.send(&key, "s", &history).await;
+                    let probed = rig.a.got(&blob) == (3, 3);
+                    faults.check(&rig, "probe", got.0 == 429 && probed, &got);
+                    rig.a.answers(200);
+                    let got = rig.send(&key, "s", &history).await;
+                    let quiet = rig.a.got(&blob) == (3, 3);
+                    faults.check(&rig, "cooling", got.0 == 429 && quiet, &got);
+                    // A conversation without ciphertext still moves to the healthy account.
+                    let quiet = rig.b.got("") == (0, 0);
+                    let got = rig.send(&key, "fresh", &[]).await;
+                    let moved = got.0 == 200 && rig.b.got("") == (1, 1);
+                    faults.check(&rig, "fresh meanwhile", quiet && moved, &got);
+                }
+
+                rig.a.answers(200);
+                rig.clock.advance_ms(3_600_000);
+                let (asked, others) = (rig.a.got(&blob), rig.b.got(""));
+                let got = rig.send(&key, "s", &history).await;
+                let once = rig.a.got(&blob) == (asked.0 + 1, asked.1 + 1);
+                let sent = rig.a.last_input();
+                let same = rebuilt || history.iter().all(|item| sent.contains(item));
+                faults.check(&rig, "recovered", got.0 == 200 && once && same, &got);
+                // The conversation grows, with ciphertext nobody has a record of either.
+                let (_, more, items) = sealed_histories(&format!("{tag}-more"))
+                    .into_iter()
+                    .find(|(other, ..)| *other == kind)
+                    .unwrap();
+                let longer = [history, items].concat();
+                let got = rig.send(&key, "s", &longer).await;
+                let once = rig.a.got(&more) == (asked.0 + 2, 1);
+                faults.check(&rig, "next turn", got.0 == 200 && once, &got);
+                let quiet = rig.b.got("") == others && rig.b.got("gAAAAA-").1 == 0;
+                faults.check(&rig, "other account", quiet, &got);
+            }
+        }
+    }
+    faults.none();
+}
+
+/// Nobody knows whose ciphertext it is, and the account it goes to first turns it down: that is the
+/// answer, the next account does not get it as well, and the first one keeps the conversation.
+pub(super) async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
+    let mut faults = SealedFaults(Vec::new());
+    for (failure, client, sends) in [(429u16, 429u16, 1), (500, 500, 1), (503, 429, 2)] {
+        for (kind, blob, history) in sealed_histories(&format!("unknown-{failure}")) {
+            let tag = format!("unknown-{failure}-{}", kind.replace(' ', "-"));
+            let rig = SealedRig::new(&tag, None, |_| {}, vec![]).await;
+            rig.a.answers(failure);
+            let got = rig.send(&rig.key(), "s", &history).await;
+            let ok = got.0 == client && rig.a.got(&blob) == (sends, sends);
+            faults.check(&rig, "failing", ok && rig.b.got("") == (0, 0), &got);
+            rig.a.answers(200);
+            rig.clock.advance_ms(3_600_000);
+            let got = rig.send(&rig.key(), "s", &history).await;
+            let ok = got.0 == 200 && rig.a.got(&blob) == (sends + 1, sends + 1);
+            faults.check(&rig, "recovered", ok && rig.b.got("") == (0, 0), &got);
+        }
+    }
+    faults.none();
+}
+
+/// The upstream issues the ciphertext here. The scheduler prefers `a`, the conversation lives on
+/// `b`, and keeps doing so while `b` is limited or full.
+pub(super) async fn codex_sealed_history_stays_with_the_account_that_issued_it() {
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    let (_, blob, history) = sealed_histories("issued").remove(0);
+    let full =
+        |cfg: &mut serde_json::Value| cfg["nodes"][1]["capacity"] = json!({"max_concurrency": 1});
+    let rig = SealedRig::new("issued", None, full, vec![history[0].clone()]).await;
+    let key = rig.key();
+    rig.a.answers(429);
+    let got = rig.send(&key, "s", &[]).await;
+    faults.check(
+        &rig,
+        "moved to b",
+        got.0 == 200 && rig.b.got("") == (1, 1),
+        &got,
+    );
+    rig.a.answers(200);
+    rig.clock.advance_ms(3_600_000);
+    let mut bare = history.clone();
+    bare[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_function_args");
+    // Neither the session ID nor the label is what decides.
+    for (turn, (session, items)) in [("s", &history), ("s", &bare), ("other", &bare)]
+        .into_iter()
+        .enumerate()
+    {
+        let got = rig.send(&key, session, items).await;
+        let ok = got.0 == 200 && rig.b.got(&blob) == (turn + 2, turn + 1);
+        faults.check(&rig, &format!("turn {turn}"), ok, &got);
+    }
+    let asked = (rig.a.got(""), rig.b.got(""));
+    rig.b.answers(0);
+    let slow = [history[0].clone()];
+    let (_, got) = tokio::join!(rig.send(&key, "busy", &slow), async {
+        while rig.b.got("") == asked.1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let got = rig.send(&key, "s", &history).await;
+        rig.b.answers(429);
+        got
+    });
+    let quiet = rig.a.got("") == asked.0 && rig.b.got("").0 == asked.1.0 + 1;
+    faults.check(&rig, "b full", got.0 == 429 && quiet, &got);
+    let got = rig.send(&key, "s", &history).await;
+    faults.check(
+        &rig,
+        "b limited",
+        got.0 == 429 && rig.a.got("") == asked.0,
+        &got,
+    );
+    rig.b.answers(200);
+    rig.clock.advance_ms(3_600_000);
+    let got = rig.send(&key, "s", &history).await;
+    faults.check(
+        &rig,
+        "b back",
+        got.0 == 200 && rig.a.got("") == asked.0,
+        &got,
+    );
+    faults.none();
+}
+
+/// Ownership records are gone after a restart, the scheduler's bindings are not.
+pub(super) async fn codex_sealed_history_finds_its_account_after_a_restart() {
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    for (generation, limited) in [(1, false), (3, false), (1, true), (3, true)] {
+        for (kind, blob, mut history) in
+            sealed_histories(&format!("restart-{generation}-{limited}"))
+        {
+            let tag = format!("restart-{generation}-{limited}-{}", kind.replace(' ', "-"));
+            let node = format!("codex_vm:{tag}-b");
+            let restored = |cfg: &mut serde_json::Value| {
+                cfg["sticky"] = json!([{"scope_kind": "session", "pool_id": "__virtual_codex__",
+                    "model_family": "openai", "identity_id": format!("{tag}-s"), "node_key": node,
+                    "node_type": "codex_vm", "node_id": format!("{tag}-b"),
+                    "bound_at_ms": 1_800_000_000_000u64, "last_seen_ms": 1_800_000_000_000u64,
+                    "expires_at_ms": 1_900_000_000_000u64, "generation": generation}]);
+            };
+            let rig = SealedRig::new(&tag, None, restored, vec![]).await;
+            let key = rig.key();
+            if kind == "argument" {
+                // The label is lost as well, only the tool list tells.
+                history[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("encrypted_function_args");
+                history.insert(
+                    0,
+                    json!({"type": "additional_tools", "role": "developer",
+                    "tools": [{"type": "namespace", "name": "collaboration", "tools": [
+                        {"type": "function", "name": "send_message", "parameters": {
+                            "type": "object", "properties": {"target": {"type": "string"},
+                                "message": {"type": "string", "encrypted": true}}}}]}]}),
+                );
+            }
+            if limited {
+                rig.b.answers(429);
+                let got = rig.send(&key, "s", &history).await;
+                let asked = rig.b.got(&blob) == (1, 1);
+                faults.check(&rig, "limited", got.0 == 429 && asked, &got);
+                rig.b.answers(200);
+                rig.clock.advance_ms(3_600_000);
+            }
+            let got = rig.send(&key, "s", &history).await;
+            let asked = 1 + usize::from(limited);
+            let ok = got.0 == 200 && rig.b.got(&blob) == (asked, asked);
+            faults.check(&rig, "goes on", ok, &got);
+            faults.check(&rig, "other account", rig.a.got("") == (0, 0), &got);
+        }
+    }
+    faults.none();
+}
+
+/// The account that has to serve is no way around what the key may use.
+pub(super) async fn codex_sealed_history_opens_no_account_the_key_may_not_use() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    use serde_json::{Value, json};
+    let mut faults = SealedFaults(Vec::new());
+    let in_pool_b = |key: ApiKeyAuthRecord| ApiKeyAuthRecord {
+        allowed_pool_ids: vec!["pool-b".into()],
+        ..key
+    };
+    let with = |policy: Value| {
+        move |key: ApiKeyAuthRecord| ApiKeyAuthRecord {
+            tier_policy: Some(policy.clone()),
+            ..key
+        }
+    };
+    let same = |key: ApiKeyAuthRecord| key;
+    let a_of =
+        |tenant: &'static str| move |cfg: &mut Value| cfg["nodes"][0]["owner_id"] = json!(tenant);
+    type Edit = Box<dyn Fn(&mut Value)>;
+    type Limit = Box<dyn Fn(ApiKeyAuthRecord) -> ApiKeyAuthRecord>;
+    let scoped = |cfg: &mut Value| cfg["pools"][1]["enabled"] = json!(true);
+    let cases: Vec<(&str, Edit, Limit)> = vec![
+        (
+            "strict pool",
+            Box::new(|_: &mut Value| {}),
+            Box::new(in_pool_b),
+        ),
+        (
+            "resource scope",
+            Box::new(scoped),
+            Box::new(move |key| {
+                in_pool_b(with(json!({"access_mode": "scoped", "platforms": []}))(key))
+            }),
+        ),
+        (
+            "slot list",
+            Box::new(|_: &mut Value| {}),
+            Box::new(|key| ApiKeyAuthRecord {
+                allowed_vms: vec!["denied-slot-list-b".into()],
+                ..key
+            }),
+        ),
+        (
+            "other tenant",
+            Box::new(a_of("tenant-x")),
+            Box::new(with(
+                json!({"owner_id": "tenant-y", "strict_tenant_only": false}),
+            )),
+        ),
+        (
+            "disabled",
+            Box::new(|cfg: &mut Value| cfg["nodes"][0]["enabled"] = json!(false)),
+            Box::new(same),
+        ),
+        (
+            "left the pool",
+            Box::new(|cfg: &mut Value| cfg["pools"][0]["members"][0]["enabled"] = json!(false)),
+            Box::new(same),
+        ),
+    ];
+    for (case, edit, limit) in cases {
+        let tag = format!("denied-{}", case.replace(' ', "-"));
+        let (_, blob, history) = sealed_histories(&tag).remove(0);
+        record_codex_encrypted_content_owner(&blob, &format!("acct-{tag}-a"));
+        let rig = SealedRig::new(&tag, None, |cfg| edit(cfg), vec![]).await;
+        let key = limit(rig.key());
+        for turn in ["first", "again"] {
+            let got = rig.send(&key, "s", &history).await;
+            let quiet = rig.a.got("") == (0, 0) && rig.b.got("") == (0, 0);
+            faults.check(&rig, turn, is_sealed_refusal(&got) && quiet, &got);
+        }
+        let got = rig.send(&key, "s", &[]).await;
+        let served = got.0 == 200 && rig.b.got("") == (1, 1) && rig.a.got("") == (0, 0);
+        faults.check(&rig, "without ciphertext", served, &got);
+    }
+
+    // Ciphertext of two accounts: neither may have it all.
+    let tag = "denied-two-owners";
+    let rig = SealedRig::new(tag, None, |_| {}, vec![]).await;
+    let mut both = Vec::new();
+    for side in ["a", "b"] {
+        let (_, blob, history) = sealed_histories(&format!("{tag}-{side}")).remove(2);
+        record_codex_encrypted_content_owner(&blob, &format!("acct-{tag}-{side}"));
+        both.extend(history);
+    }
+    let got = rig.send(&rig.key(), "s", &both).await;
+    let quiet = rig.a.got("") == (0, 0) && rig.b.got("") == (0, 0);
+    faults.check(&rig, "two owners", is_sealed_refusal(&got) && quiet, &got);
+
+    // Bindings carry no key. Another key's conversation under the same ID, on an account this key
+    // may not use, neither attracts this one nor gets in its way.
+    let rig = SealedRig::new("same-id", None, |_| {}, vec![]).await;
+    // A lone message without tools counts as a side call, which binds nothing.
+    let said = json!({"type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi"}]});
+    let got = rig.send(&rig.key(), "s", &[said]).await;
+    let bound = rig.engine.query_sticky(&Default::default()).bindings;
+    let bound = bound.iter().any(|b| b.node_key == "codex_vm:same-id-a");
+    let asked = rig.a.got("") == (1, 1);
+    faults.check(&rig, "first key", got.0 == 200 && asked && bound, &got);
+    let (_, blob, history) = sealed_histories("same-id").remove(0);
+    let second = in_pool_b(ApiKeyAuthRecord {
+        id: "ak-same-id-second".into(),
+        ..rig.key()
+    });
+    for turn in 1..=2 {
+        let got = rig.send(&second, "s", &history).await;
+        let ok = got.0 == 200 && rig.b.got(&blob) == (turn, turn);
+        faults.check(&rig, "second key", ok && rig.a.got("").0 == 1, &got);
+    }
+
+    // A key for every account is not held to the pools it is bound to: this one only has `a`.
+    let a_only = |cfg: &mut Value| {
+        cfg["pools"][1]["members"][0] = cfg["pools"][0]["members"][0].clone();
+    };
+    let rig = SealedRig::new("all-access", None, a_only, vec![]).await;
+    let (_, blob, history) = sealed_histories("all-access").remove(0);
+    record_codex_encrypted_content_owner(&blob, "acct-all-access-b");
+    let all = in_pool_b(with(json!({"access_mode": "all"}))(rig.key()));
+    let got = rig.send(&all, "s", &history).await;
+    let ok = got.0 == 200 && rig.b.got(&blob) == (1, 1) && rig.a.got("") == (0, 0);
+    faults.check(&rig, "own account", ok, &got);
+
+    // Two slots of one workspace: either may have it, and the limited one is left alone. The
+    // scheduler knows a mapped model by the name it is mapped to.
+    for model in ["gpt-5.4", "codex-auto-review"] {
+        let tag = format!("team-{model}");
+        let team = |cfg: &mut Value| cfg["accounts"] = json!({"a": "acct-team", "b": "acct-team"});
+        let mut rig = SealedRig::new(&tag, None, team, vec![]).await;
+        rig.model = model;
+        let (_, blob, history) = sealed_histories(&tag).remove(0);
+        let key = rig.key();
+        let got = rig.send(&key, "s", &history).await;
+        let ok = got.0 == 200 && rig.a.got(&blob) == (1, 1);
+        faults.check(&rig, "first", ok, &got);
+        rig.a.answers(429);
+        let got = rig.send(&key, "s", &history).await;
+        let ok = got.0 == 429 && rig.b.got("") == (0, 0);
+        faults.check(&rig, "limited", ok, &got);
+        let got = rig.send(&key, "s", &history).await;
+        let moved = rig.a.got("") == (2, 2) && rig.b.got(&blob) == (1, 1);
+        faults.check(&rig, "other slot", got.0 == 200 && moved, &got);
+    }
+    faults.none();
+}
+
+/// An API endpoint is an account of its own, in both shapes it can be called in.
+pub(super) async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
+    use gateway_proto::wire::openai_responses::record_codex_encrypted_content_owner;
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    for protocol in ["openai_responses", "openai"] {
+        let tag = format!("direct-{protocol}");
+        let rig = SealedRig::new(&tag, Some(protocol), |_| {}, vec![]).await;
+        let key = rig.api_key();
+        let sealed = |owner: &str| sealed_histories(&format!("{tag}-{owner}"));
+        let mut asked = 0;
+        for (kind, blob, mut history) in sealed("codex") {
+            record_codex_encrypted_content_owner(&blob, "acct-direct-codex");
+            for label in ["labelled", "label gone"] {
+                let got = rig.send(&key, &format!("{kind}-{label}"), &history).await;
+                let clean = rig.a.got(&blob).1 == 0 && rig.b.got("") == (0, 0);
+                // Whatever else holds ciphertext is taken out of the rebuilt request.
+                let ok = if kind == "argument" {
+                    is_sealed_refusal(&got) && rig.a.got("").0 == asked
+                } else {
+                    asked += 1;
+                    got.0 == 200 && rig.a.got("").0 == asked
+                };
+                faults.check(&rig, &format!("{kind}, {label}"), ok && clean, &got);
+                history[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("encrypted_function_args");
+            }
+        }
+        // Plain arguments and its own ciphertext go out as they are.
+        let plain = json!({"type": "function_call", "call_id": "call_1", "name": "send_message",
+            "arguments": r#"{ "message":"gone fishing" }"#, "encrypted_function_args": []});
+        let result = json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"});
+        let got = rig.send(&key, "plain", &[plain, result]).await;
+        let escaped = r#"{ \"message\":\"gone fishing\" }"#;
+        faults.check(
+            &rig,
+            "plain",
+            got.0 == 200 && rig.a.got(escaped).1 == 1,
+            &got,
+        );
+        let (_, own, history) = sealed("own").remove(0);
+        record_codex_encrypted_content_owner(&own, &format!("{tag}-a"));
+        let got = rig.send(&key, "own", &history).await;
+        faults.check(&rig, "own", got.0 == 200 && rig.a.got(&own).1 == 1, &got);
+        // Unknown: goes to the endpoint it went to first, limited or not.
+        let (_, unknown, history) = sealed("unknown").remove(0);
+        for (step, status, client) in [
+            ("first", 200, 200),
+            ("limited", 429, 429),
+            ("back", 200, 200),
+        ] {
+            rig.clock.advance_ms(3_600_000);
+            rig.a.answers(status);
+            let sent = rig.a.got(&unknown).1;
+            let got = rig.send(&key, "unknown", &history).await;
+            let ok = got.0 == client && rig.a.got(&unknown).1 == sent + 1;
+            let quiet = rig.b.got("") == (0, 0);
+            faults.check(&rig, &format!("unknown, {step}"), ok && quiet, &got);
+        }
+    }
+    faults.none();
+}
+
+/// A session named the ciphertext once, on the account it went to first, and then lost the label and
+/// the tool declaration. Nobody recorded an issuer. What that session said still counts for it, on
+/// every way out, and for nobody else sending the same words.
+pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
+    use gateway_proto::wire::openai_responses::codex_ciphertext_claim;
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    for (way, protocol) in [
+        ("responses", Some("openai_responses")),
+        ("chat", Some("openai")),
+        ("codex", None),
+    ] {
+        for marker in ["label", "declaration"] {
+            let tag = format!("unlabelled-{way}-{marker}");
+            let rig = SealedRig::new(
+                &tag,
+                None,
+                |cfg| {
+                    // The first turn names its account by pool; weights differ between node types.
+                    let mut first = cfg["pools"][0].clone();
+                    first["id"] = json!("pool-a");
+                    first["members"].as_array_mut().unwrap().truncate(1);
+                    cfg["pools"].as_array_mut().unwrap().push(first);
+                    cfg["pools"][0]["id"] = json!("both");
+                    let Some(protocol) = protocol else { return };
+                    cfg["nodes"][1]["protocol"] = json!(protocol);
+                    for node in ["/nodes/1", "/pools/0/members/1", "/pools/1/members/0"] {
+                        let node = cfg.pointer_mut(node).unwrap();
+                        node["node_key"] = json!(format!("api_endpoint:{tag}-b"));
+                        node["node_type"] = json!("api_endpoint");
+                    }
+                },
+                vec![],
+            )
+            .await;
+            let key = |id: &str, pool: &str| ApiKeyAuthRecord {
+                id: format!("ak-{tag}-{id}").into(),
+                allowed_pool_ids: vec![pool.into()],
+                ..rig.key()
+            };
+            let (_, blob, mut bare) = sealed_histories(&tag).remove(0);
+            let mut marked = bare.clone();
+            bare[0]
+                .as_object_mut()
+                .unwrap()
+                .remove("encrypted_function_args");
+            if marker == "declaration" {
+                marked = bare.clone();
+                marked.insert(
+                    0,
+                    json!({"type": "additional_tools", "role": "developer",
+                    "tools": [{"type": "namespace", "name": "collaboration", "tools": [
+                        {"type": "function", "name": "send_message", "parameters": {
+                            "type": "object", "properties": {"target": {"type": "string"},
+                                "message": {"type": "string", "encrypted": true}}}}]}]}),
+                );
+            }
+            let tied_to_a =
+                || codex_ciphertext_claim(&blob) == Some(format!("acct-{tag}-a").into());
+            let mut check = |step: &str, got: (u16, String), status, a: usize, b: usize| {
+                let sent = rig.a.got(&blob) == (a, a) && rig.b.got(&blob) == (b, b);
+                let refused = status != 400 || is_sealed_refusal(&got);
+                let ok = got.0 == status && sent && refused && tied_to_a();
+                faults.check(&rig, step, ok, &got);
+            };
+            let first = key("one", "pool-a");
+            check("marked", rig.send(&first, "s", &marked).await, 200, 1, 0);
+            let owner = key("one", "both");
+            // The key is moved to a pool without that account.
+            let moved = key("one", "pool-b");
+            for turn in ["moved", "moved again"] {
+                check(turn, rig.send(&moved, "s", &bare).await, 400, 1, 0);
+            }
+            // Nor does calling it plain afterwards undo what was said.
+            let mut plain = bare.clone();
+            plain[0]["encrypted_function_args"] = json!([]);
+            check(
+                "called plain",
+                rig.send(&moved, "s", &plain).await,
+                400,
+                1,
+                0,
+            );
+            check("own account", rig.send(&owner, "s", &bare).await, 200, 2, 0);
+            // The limited account's own answer, not another account.
+            rig.a.answers(429);
+            check("limited", rig.send(&owner, "s", &bare).await, 429, 3, 0);
+            rig.a.answers(200);
+            rig.clock.advance_ms(3_600_000);
+            check("back", rig.send(&owner, "s", &bare).await, 200, 4, 0);
+            // The same words of another session and of another key are just words.
+            check(
+                "other session",
+                rig.send(&moved, "t", &bare).await,
+                200,
+                4,
+                1,
+            );
+            let stranger = key("two", "pool-b");
+            check(
+                "other key",
+                rig.send(&stranger, "s", &bare).await,
+                200,
+                4,
+                2,
+            );
+            check("still there", rig.send(&owner, "s", &bare).await, 200, 5, 2);
+        }
+    }
+    faults.none();
+}

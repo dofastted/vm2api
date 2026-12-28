@@ -1172,6 +1172,7 @@ pub(super) struct SlotContextAssemblyInput<'a> {
     pub(super) global_persona_preset: &'a Option<String>,
     pub(super) redaction_enabled: bool,
     pub(super) codex_mapped_model: &'a Option<String>,
+    pub(super) ciphertext_scope: &'a CompactString,
 }
 
 pub(super) struct AssembledAttemptSlotContext {
@@ -1214,6 +1215,7 @@ impl FailoverRunner {
             global_persona_preset,
             redaction_enabled,
             codex_mapped_model,
+            ciphertext_scope,
         } = input;
         let continuation_account_changed = target_channel == TargetChannel::GeminiCrag
             && direct_continuation_binding
@@ -1363,6 +1365,7 @@ impl FailoverRunner {
             } else {
                 None
             },
+            ciphertext_scope: ciphertext_scope.clone(),
         };
         AssembledAttemptSlotContext {
             sticky_switched,
