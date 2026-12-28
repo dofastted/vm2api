@@ -41,6 +41,7 @@ echo "$line" >>"$S/calls"
 # The real CLI handles Ctrl-C itself, so it stops even where the script ignores the signal.
 interrupted() { [[ -z $STUB_INTERRUPT ]] || ! ctrl-c "$line" || exit 130; }
 [[ "$1 $*" == kill* || "$*" == *" up -d "* ]] || interrupted
+[[ -z $STUB_FAIL || $line != "docker $STUB_FAIL"* ]] || exit 1
 cmd=$1
 shift
 # running/NAME and stopped/NAME hold "ID STARTED_AT" of the latest run. exiting/NAME: told to stop and
@@ -104,7 +105,7 @@ compose)
     rm -f "$S/running/$name" "$S/stopped/$name"
     interrupted
     # The real CLI ends when it cannot write its progress, even where the script ignores SIGPIPE.
-    echo "Container $name Started" || exit 141
+    echo "Container $name Started" >&2 || exit 141
     started "$name"
     echo standby >"$S/role-$name"
     printf '%s\\n' '{"event":"vm2api-started"}' '{"event":"standby-warm"}' >>"$S/logs-$name"
@@ -296,22 +297,23 @@ test('bg-deploy.sh leaves the old leader alone when it did not react to SIGUSR1'
 })
 
 test('bg-deploy.sh lets the old leader settle its requests before it is started again', (t) => {
-  for (const [usr1, message, update, term] of [
+  for (const [usr1, message, update, term, fail] of [
     // Its jobs are stopped and it releases the lock once the flush returns: only a restart brings a leader back.
     ['jobs-stopped', /FAILED: blue did not release the lock cleanly; removing green and restarting blue as leader/],
     ['released', /FAILED: green did not activate; restarting blue as leader/],
     ['released', /FAILED: could not restore the restart policy of vm2api-blue/, 'fails'],
     ['released', /FAILED: green did not activate/, '', 'exits'],
+    ['released', /FAILED: green did not activate; restarting blue as leader/, '', '', 'kill --signal=USR2'],
   ]) {
     const { state, project, env } = bgDeployStubs(t)
-    const label = `usr1=${usr1} update=${update} term=${term}`
+    const label = `usr1=${usr1} update=${update} term=${term} fail=${fail}`
     fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
     fs.writeFileSync(path.join(project, 'bluegreen', 'draining'), 'id-0 earlier\n')
     fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
     fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
     fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
     const res = spawnSync('bash', [BG_DEPLOY], {
-      env: { ...env, STUB_USR1: usr1, STUB_UPDATE: update ?? '', STUB_TERM: term ?? '' },
+      env: { ...env, STUB_USR1: usr1, STUB_UPDATE: update ?? '', STUB_TERM: term ?? '', STUB_FAIL: fail ?? '' },
       encoding: 'utf8',
       timeout: 60_000,
     })
@@ -484,9 +486,9 @@ test('bg-deploy.sh --cutover tells a draining colour to stop only once', (t) => 
   fs.writeFileSync(path.join(bin, 'nohup'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
   env.BG_HAPROXY_STATE = path.join(state, 'server-state')
   fs.writeFileSync(path.join(state, 'calls'), '')
-  const cutover = (socat, status) => {
+  const cutover = (socat, status, fail = '') => {
     const res = spawnSync('bash', [BG_DEPLOY, '--cutover', 'blue', 'green'], {
-      env: { ...env, STUB_SOCAT: socat },
+      env: { ...env, STUB_SOCAT: socat, STUB_FAIL: fail },
       encoding: 'utf8',
       timeout: 60_000,
     })
@@ -495,10 +497,18 @@ test('bg-deploy.sh --cutover tells a draining colour to stop only once', (t) => 
     return calls.match(/^docker kill --signal=TERM vm2api-blue$/gm)?.length ?? 0
   }
   assert.equal(cutover('1', 3), 0, 'haproxy still sends it traffic')
-  assert.equal(cutover('0', 0), 1, 'continued after haproxy was fixed')
-  assert.equal(cutover('0', 0), 1, 'a second signal would cut off its requests')
+  for (const [fail, terms] of [
+    ['update --restart=no', 0], // without this the container would come back after it exits
+    ['kill --signal=TERM', 1],
+  ]) {
+    assert.equal(cutover('0', 3, fail), terms, fail)
+    const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8').trim()
+    assert.match(log.split('\n').at(-1), /FAILED: traffic is on green, but blue .* --cutover blue green$/, fail)
+  }
+  assert.equal(cutover('0', 0), 2, 'continued after haproxy was fixed')
+  assert.equal(cutover('0', 0), 2, 'a second signal would cut off its requests')
   fs.writeFileSync(old, 'id-1 second\n')
-  assert.equal(cutover('0', 0), 2, 'the container was started again since')
+  assert.equal(cutover('0', 0), 3, 'the container was started again since')
 })
 
 test('bg-deploy.sh records the new colour switching the Go exit helpers', (t) => {
@@ -518,11 +528,13 @@ test('bg-deploy.sh records the new colour switching the Go exit helpers', (t) =>
 
 /**
  * Run the script as the foreground job of a terminal, its output piped into `cat`. Ctrl-C and a lost SSH
- * connection signal the whole job, so `cat` goes first and nobody reads the output any more.
+ * connection signal the whole job, so `cat` goes first and nobody reads the output any more. It is started by a
+ * relative path, which means nothing after its own `cd`.
  */
 function runInterrupted(env, args, interrupt, signal) {
   const job = 'set -m; { echo "$BASHPID" >"$STUB_STATE/group"; exec bash "$@" 2>&1; } | cat & wait'
-  const res = spawnSync('bash', ['-c', job, 'job', BG_DEPLOY, ...args], {
+  const res = spawnSync('bash', ['-c', job, 'job', './bg-deploy.sh', ...args], {
+    cwd: path.dirname(BG_DEPLOY),
     env: { ...env, STUB_INTERRUPT: interrupt, STUB_SIGNAL: signal },
     encoding: 'utf8',
     timeout: 60_000,
@@ -546,7 +558,7 @@ test('bg-deploy.sh finishes the switch, or restarts the old leader, when it is i
       fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
       fs.writeFileSync(path.join(bin, 'socat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
       // The drain watcher outlives the script, so it must not inherit ignored signals: 143 is "ended by TERM".
-      const nohup = `#!/bin/sh\nsh -c 'kill -TERM $$'\necho "watcher $?" >>"$STUB_STATE/calls"\n`
+      const nohup = `#!/bin/sh\nsh -c 'kill -TERM $$'\necho "watcher $?$([ -x "$2" ] || echo " no $2")" >>"$STUB_STATE/calls"\n`
       fs.writeFileSync(path.join(bin, 'nohup'), nohup, { mode: 0o755 })
       env.BG_HAPROXY_STATE = path.join(state, 'server-state')
       runInterrupted({ ...env, STUB_USR1: 'released', STUB_USR2: 'activated', ...stubs }, [], interrupt, signal)
@@ -593,15 +605,30 @@ test('bg-deploy.sh --restart leaves the colour running when it is interrupted', 
   }
 })
 
-test('bg-deploy.sh writes deploy.log even when nobody reads its output', (t) => {
-  const { state, project, env } = bgDeployStubs(t)
-  fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
-  fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
-  // The reader has already gone when the script starts.
-  spawnSync('bash', ['-c', 'exec 3> >(:); wait $!; exec bash "$@" >&3 2>&3', 'job', BG_DEPLOY, '--restart'], {
-    env,
-    timeout: 60_000,
-  })
-  assert.match(fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8'), /restart: blue in place/)
-  assert.notEqual(finalRun(state, 'vm2api-blue'), null)
+test('bg-deploy.sh finishes, and writes deploy.log, when nobody reads its output', (t) => {
+  for (const [args, last] of [
+    [['--restart'], /restart done: blue/],
+    [[], /drain watcher running/],
+  ]) {
+    const { bin, state, project, env } = bgDeployStubs(t)
+    fs.writeFileSync(path.join(project, 'bluegreen', 'active'), 'blue\n')
+    fs.writeFileSync(path.join(state, 'running', 'vm2api-blue'), 'id-0 first\n')
+    fs.writeFileSync(path.join(state, 'role-vm2api-blue'), 'leader\n')
+    fs.mkdirSync(path.join(project, 'data', 'run'), { recursive: true })
+    for (const name of ['socat', 'nohup'])
+      fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    // The reader has already gone when the script starts.
+    const res = spawnSync('bash', ['-c', 'exec 3> >(:); wait $!; exec bash "$@" >&3 2>&3', 'job', BG_DEPLOY, ...args], {
+      env: {
+        ...env,
+        STUB_USR1: 'released',
+        STUB_USR2: 'activated',
+        BG_HAPROXY_STATE: path.join(state, 'server-state'),
+      },
+      timeout: 60_000,
+    })
+    const log = fs.readFileSync(path.join(project, 'bluegreen', 'deploy.log'), 'utf8')
+    assert.match(log, last, `${args} ended with ${res.status}`)
+    assert.equal(res.status, 0, log)
+  }
 })

@@ -1765,6 +1765,56 @@ do_rollback
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
         self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+        log = self.rollback_log(result)
+        self.assertIn("原 SQLite 或 WAL 与备份不一致", log)
+        self.assertIn("控制面已停止", log)
+        self.assertIn("docker compose start vm2api", log)
+
+    def rollback_log(self, result=None):
+        """The one log of the rollback: private, and announced before the control plane is stopped."""
+        (path,) = (self.root / "data/backups").glob("rollback-*")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if result is not None:
+            self.assertIn(str(path), result.stdout)
+        return path.read_text()
+
+    def test_failed_start_is_logged_without_the_output_of_compose(self):
+        self.backup(identity=True)
+        # Compose quotes the line of .env it cannot read.
+        result = self.run_script('''
+start_control_plane() { echo 'unterminated quoted value "s3cret' >&2; return 7; }
+do_rollback
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("s3cret", result.stdout + result.stderr)
+        log = self.rollback_log(result)
+        self.assertNotIn("s3cret", log)
+        self.assertIn("退出码 7", log)
+        self.assertIn("docker compose up -d --no-deps --force-recreate vm2api", log)
+
+    def test_failed_configuration_switch_names_the_command_to_repeat(self):
+        self.backup(identity=True)
+        result = self.run_script("restore_rollback_metadata() { return 1; }; do_rollback")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
+        log = self.rollback_log(result)
+        self.assertIn("控制面已停止", log)
+        self.assertRegex(log, r"replace-db-to-pg\.sh --dir .* --rollback")
+
+    def test_rollback_goes_on_without_its_log(self):
+        self.backup(identity=True)
+        for label, stub in (("cannot be created", "return 1"), ("cannot be written", 'mkdir "$1"; echo "$1"')):
+            with self.subTest(label):
+                (self.root / "events").unlink(missing_ok=True)
+                self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+                result = self.run_script('''
+mktemp() { case "$1" in */rollback-*) touch "$INSTALL_DIR/asked"; %s ;; *) command mktemp "$@" ;; esac; }
+do_rollback
+''' % stub)
+                self.assertTrue((self.root / "asked").exists())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"])
+                self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
 
     def test_catchup_snapshot_requires_manual_recovery(self):
         backup = self.backup(identity=True)
@@ -1912,6 +1962,9 @@ do_rollback
                 result, events, state = self.run_bluegreen_rollback(OTHER=other)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
+                if other == "true":
+                    for hint in ("bg-deploy.sh --status", "--cutover blue green", "role=standby", "v2.0.282"):
+                        self.assertIn(hint, result.stderr)
                 self.assertEqual([e for e in events if not e.startswith("docker inspect")], [])
                 self.assertEqual(state, "true first")
                 self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
@@ -1946,12 +1999,16 @@ do_rollback
             with self.subTest(at):
                 for name in ("events", "interrupted"):
                     (self.root / name).unlink(missing_ok=True)
+                for log in (self.root / "data/backups").glob("rollback-*"):
+                    log.unlink()
                 self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
                 self.run_script(f"INTERRUPT_AT='{at}' SIGNAL={signal_name}\n{stubs}", new_group=True)
                 self.assertTrue((self.root / "interrupted").exists())
                 events = self.root / "events"
                 self.assertEqual(events.read_text().split() if events.exists() else [], ["stop", "start"])
                 self.assertEqual(self.env.read_text(), "VM2API_DB_DRIVER=sqlite\nVM2API_IMAGE_TAG=v1.5.160\n")
+                # Nobody was there to read the result.
+                self.assertIn("回滚完成", self.rollback_log())
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",
