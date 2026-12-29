@@ -40,9 +40,13 @@ fn positive_limit(v: f64) -> Option<f64> {
     }
 }
 
-// Keep optional columns compatible with older schemas. OFFSET 0 prevents
-// flattening the lateral projection into six full-row JSON conversions.
-const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
+// Inside the lateral SELECT, unqualified policy columns resolve against api_keys
+// first. Only a missing column binds to the outer legacy row. A present NULL
+// key_mode must still fail validation. Avoid converting the entire key to JSON.
+macro_rules! load_api_key_sql {
+    ($predicate:literal) => {
+        concat!(
+            r#"SELECT
     k.id,
     COALESCE(k.key_hash, ''),
     k.user_id,
@@ -85,76 +89,30 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.key_suffix,
     k.created_at,
     k.last_used_at,
-    COALESCE(policy.doc ->> 'device_id_trust', 'trusted'),
-    CASE WHEN policy.doc ? 'key_mode' THEN policy.doc ->> 'key_mode' ELSE 'standard' END,
-    policy.doc ->> 'image_billing', k.xmin::text,
-    policy.doc ->> 'access_mode', policy.doc ->> 'platforms',
+    COALESCE(k.policy_trust, 'trusted'), k.policy_mode,
+    k.policy_billing, k.policy_xmin::text, k.policy_access, k.policy_platforms,
     to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
     EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
             AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
- FROM api_keys k
- CROSS JOIN LATERAL (SELECT to_jsonb(k) AS doc OFFSET 0) policy
+ FROM (VALUES ('trusted'::text, 'standard'::text, NULL::jsonb, NULL::text, NULL::jsonb))
+      AS legacy(device_id_trust, key_mode, image_billing, access_mode, platforms)
+ CROSS JOIN LATERAL (
+    SELECT k.*, k.xmin AS policy_xmin, device_id_trust AS policy_trust, key_mode AS policy_mode,
+           to_jsonb(image_billing) #>> '{}' AS policy_billing, access_mode AS policy_access,
+           to_jsonb(platforms) #>> '{}' AS policy_platforms
+    FROM api_keys k
+ ) k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.key_hash IN ($1, 'scope:' || $1) AND k.deleted_at IS NULL
- LIMIT 1"#;
+ WHERE "#,
+            $predicate,
+            " AND k.deleted_at IS NULL LIMIT 1"
+        )
+    };
+}
 
-const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
-    k.id,
-    COALESCE(k.key_hash, ''),
-    k.user_id,
-    COALESCE(k.status, 'active'),
-    COALESCE(k.allowed_vms, '[]'),
-    k.vm_pool_id,
-    COALESCE(k.allowed_models, '[]'),
-    COALESCE(k.quota, 0.0)::double precision,
-    COALESCE(k.quota_used, 0.0)::double precision,
-    COALESCE(k.rate_limit_5h, 0.0)::double precision,
-    COALESCE(k.usage_5h, 0.0)::double precision,
-    k.window_5h_start,
-    COALESCE(k.rate_limit_1d, 0.0)::double precision,
-    COALESCE(k.usage_1d, 0.0)::double precision,
-    k.window_1d_start,
-    COALESCE(k.rate_limit_7d, 0.0)::double precision,
-    COALESCE(k.usage_7d, 0.0)::double precision,
-    k.window_7d_start,
-    COALESCE(k.max_concurrency, 0)::integer,
-    COALESCE(k.category, 'oauth'),
-    COALESCE(k.group_type, 'all'),
-    COALESCE(k.group_id, 1)::bigint,
-    k.expires_at,
-    COALESCE(k.quota_requests, 0)::bigint,
-    COALESCE(k.quota_requests_used, 0)::bigint,
-    COALESCE(k.rpm, 0)::integer,
-    u.status AS owner_status,
-    u.role AS owner_role,
-    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier,
-    k.owner_id,
-    COALESCE(k.permission_tier, 'platform'),
-    k.default_pool_id,
-    COALESCE(k.pool_binding_mode, 'legacy_scope'),
-    COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]'),
-    k.api_endpoint_id,
-    COALESCE(u.concurrency, 0)::integer,
-    k.name,
-    k.key_prefix,
-    k.key_suffix,
-    k.created_at,
-    k.last_used_at,
-    COALESCE(policy.doc ->> 'device_id_trust', 'trusted'),
-    CASE WHEN policy.doc ? 'key_mode' THEN policy.doc ->> 'key_mode' ELSE 'standard' END,
-    policy.doc ->> 'image_billing', k.xmin::text,
-    policy.doc ->> 'access_mode', policy.doc ->> 'platforms',
-    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
-    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
-            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
- FROM api_keys k
- CROSS JOIN LATERAL (SELECT to_jsonb(k) AS doc OFFSET 0) policy
- LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
- LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.id = $1 AND k.deleted_at IS NULL
- LIMIT 1"#;
+const LOAD_API_KEY_PG_BY_HASH_SQL: &str = load_api_key_sql!("k.key_hash IN ($1, 'scope:' || $1)");
+const LOAD_API_KEY_PG_BY_ID_SQL: &str = load_api_key_sql!("k.id = $1");
 
 const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
 const LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL: &str =
@@ -325,8 +283,6 @@ pub(super) async fn load_api_key_pg_with_client(
         .get::<_, Option<String>>(41)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    // Read through `to_jsonb` so a gateway that starts before migration 036 has run
-    // (blue-green / rolling mount) still authenticates and treats every key as trusted.
     let device_id_trust: String = row
         .get::<_, Option<String>>(42)
         .map(|s| s.trim().to_ascii_lowercase())

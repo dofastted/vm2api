@@ -657,6 +657,54 @@ fn snapshot_delta_excludes_removed_and_only_queries_added_ids() {
 }
 
 #[tokio::test]
+async fn cached_key_reads_pick_up_policy_columns_after_migration() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET key_hash='projection' WHERE id='k'",
+    )
+    .await
+    .unwrap();
+    let lookups = [("k", true), ("projection", false)];
+    for (lookup, by_id) in lookups {
+        let old = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.tier_policy.unwrap()["device_id_trust"], "trusted");
+    }
+    // An existing NULL is malformed, unlike a missing legacy column.
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN device_id_trust text DEFAULT 'untrusted',
+         ADD COLUMN key_mode text, ADD COLUMN image_billing jsonb,
+         ADD COLUMN access_mode text, ADD COLUMN platforms jsonb",
+    )
+    .await
+    .unwrap();
+    for (lookup, by_id) in lookups {
+        assert!(matches!(
+            load_api_key_pg_with_client(&db, lookup, by_id).await,
+            Err(StoreError::Database(message)) if message == "Invalid API key capability policy"
+        ));
+    }
+    db.batch_execute("UPDATE api_keys SET key_mode='standard' WHERE id='k'")
+        .await
+        .unwrap();
+    for (lookup, by_id) in lookups {
+        let current = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.tier_policy.unwrap()["device_id_trust"], "untrusted");
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn auth_binding_profile_join_never_grants_fallback_candidates() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);
