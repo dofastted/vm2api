@@ -288,7 +288,10 @@ function hasLifecycleUsage(
 
 function shouldUseLifecycleTotals(vm: Vm): boolean {
   if (vm.credential_lifecycle == null) return false
-  return hasLifecycleUsage(vm.credential_lifecycle) || !vm.lifetime_usage
+  if (vm.billing_restarted === true) {
+    return hasLifecycleUsage(vm.credential_lifecycle)
+  }
+  return vm.lifetime_usage == null
 }
 
 export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
@@ -397,6 +400,9 @@ export function credentialLifecycleTooltip(
 }
 
 export function vmLifetimeCostTooltip(vm: Vm): string {
+  if (vm.lifetime_usage && vm.billing_restarted !== true) {
+    return '同账号同租户全生命周期累计'
+  }
   return vm.credential_lifecycle
     ? credentialLifecycleTooltip(vm.credential_lifecycle)
     : '单凭证全生命周期累计实扣'
