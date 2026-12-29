@@ -449,7 +449,8 @@ fn is_sensitive_body_key(key: &str) -> bool {
 /// Produce a compact sanitized snapshot of an inbound request body
 /// (`sanitizeRequestBodySnapshot` parity in `request-log.mjs:540-604`).
 pub fn sanitize_request_body_snapshot(value: &Value) -> Value {
-    let snap = sanitize_snapshot_inner(value, 0);
+    let redacted_pdf = redact_pdf_payloads(value);
+    let snap = sanitize_snapshot_inner(&redacted_pdf, 0);
     if let Ok(raw) = serde_json::to_string(&snap) {
         let masked = redact_secrets_str(&raw);
         let char_len = masked.chars().count();
@@ -465,6 +466,51 @@ pub fn sanitize_request_body_snapshot(value: &Value) -> Value {
         }
     }
     snap
+}
+
+/// Remove inline PDF bytes before a body enters debug logs or evidence captures.
+pub fn redact_pdf_payloads(value: &Value) -> Value {
+    fn is_pdf_mime(value: &Value) -> bool {
+        value
+            .as_str()
+            .and_then(|mime| mime.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+    }
+
+    fn recurse(value: &Value, inherited_pdf: bool) -> Value {
+        match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| recurse(item, inherited_pdf))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let own_pdf = inherited_pdf
+                    || map.get("mimeType").is_some_and(is_pdf_mime)
+                    || map.get("mime_type").is_some_and(is_pdf_mime)
+                    || map.get("media_type").is_some_and(is_pdf_mime)
+                    || map.get("type").and_then(Value::as_str) == Some("resource");
+                let mut out = Map::with_capacity(map.len());
+                for (key, child) in map {
+                    let redact =
+                        (own_pdf && matches!(key.as_str(), "data" | "blob")) || key == "file_data";
+                    if redact && child.is_string() {
+                        out.insert(
+                            key.clone(),
+                            Value::String("[REDACTED PDF BASE64]".to_owned()),
+                        );
+                    } else {
+                        out.insert(key.clone(), recurse(child, own_pdf));
+                    }
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
+    recurse(value, false)
 }
 
 fn sanitize_snapshot_inner(value: &Value, depth: usize) -> Value {
@@ -676,7 +722,7 @@ pub fn summarize_body(body: &Value) -> Value {
 /// Redact images & secrets and clamp serialized JSON body to `max_chars`
 /// (`clampBody` parity in `request-log.mjs:606-621`).
 pub fn clamp_debug_body(value: &Value, max_chars: usize) -> (Value, bool) {
-    let cleaned = redact_image_payloads(value);
+    let cleaned = redact_image_payloads(&redact_pdf_payloads(value));
     let raw = match serde_json::to_string(&cleaned) {
         Ok(s) => redact_secrets_str(&s),
         Err(_) => r#"{"error":"redact_failed"}"#.to_owned(),
@@ -1011,6 +1057,46 @@ mod tests {
         );
         assert!(row.record_json.contains("[audio "));
         assert!(!row.record_json.contains("UklGR"), "{}", row.record_json);
+    }
+
+    #[test]
+    fn inline_pdf_base64_never_reaches_debug_request_or_outbound_logs() {
+        let headers = HeaderMap::new();
+        let body = json!({
+            "contents": [{"role": "user", "parts": [{
+                "inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQKPDF_SECRET%%EOF"}
+            }]}]
+        });
+        let log_cfg = resolve_request_log_with_env(
+            &routing_with_mode(Some("debug"), 1),
+            &headers,
+            None,
+            None,
+        );
+        let row = build_request_debug_row(
+            &UsageLogRow::default(),
+            DebugRecordInput {
+                log_cfg,
+                inbound_headers: &headers,
+                inbound_body: Some(&body),
+                outbound: Some(DebugOutboundCapture {
+                    body: Some(body.clone()),
+                    ..Default::default()
+                }),
+                response: None,
+                hop_meta: None,
+            },
+        );
+        assert!(
+            !row.record_json.contains("PDF_SECRET"),
+            "{}",
+            row.record_json
+        );
+        assert!(
+            row.record_json.contains("REDACTED PDF BASE64"),
+            "{}",
+            row.record_json
+        );
     }
 
     #[test]

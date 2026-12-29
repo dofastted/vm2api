@@ -26,7 +26,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -1552,6 +1552,20 @@ fn parse_chat_user_content(
                             });
                         }
                     }
+                    "resource" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role: FlatRole::User,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
                     "compaction" | "compaction_summary" | "compactionSummary" => {
                         if let Some(txt) =
                             crate::wire::openai_responses::extract_compaction_item_text(pobj)
@@ -1606,6 +1620,10 @@ fn extract_chat_tool_result_content(
                     }
                 } else if let Some(media) = parse_chat_media_part(ptype, pobj) {
                     attachments.push(media);
+                } else if ptype == "resource" {
+                    if let Some(media) = parse_inline_document_resource(pobj)? {
+                        attachments.push(media);
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))

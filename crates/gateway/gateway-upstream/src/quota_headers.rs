@@ -2142,7 +2142,8 @@ fn is_gemini_refusal_text(text_lower: &str) -> bool {
 }
 
 fn is_gemini_non_retryable_client_code(text_lower: &str) -> bool {
-    text_lower.contains("gemini_invalid_request")
+    text_lower.contains("unsupported_media_type")
+        || text_lower.contains("gemini_invalid_request")
         || text_lower.contains("gemini_unsupported_turn")
         || text_lower.contains("gemini_inference_bad_input")
         || text_lower.contains("gemini_inference_tool_blocked")

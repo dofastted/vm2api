@@ -63,6 +63,7 @@ const MAX_CACHED_WORKER_CAPS: usize = 256;
 pub struct WorkerAcpCapabilities {
     pub acp_admission_v1: Option<bool>,
     pub acp_custom_agent_v1: Option<bool>,
+    pub native_pdf_v1: Option<bool>,
 }
 
 impl WorkerAcpCapabilities {
@@ -85,11 +86,14 @@ impl WorkerAcpCapabilities {
         Self {
             acp_admission_v1: flag("acp_admission_v1"),
             acp_custom_agent_v1: flag("acp_custom_agent_v1"),
+            native_pdf_v1: flag("native_pdf_v1"),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.acp_admission_v1.is_none() && self.acp_custom_agent_v1.is_none()
+        self.acp_admission_v1.is_none()
+            && self.acp_custom_agent_v1.is_none()
+            && self.native_pdf_v1.is_none()
     }
 }
 
@@ -4465,6 +4469,16 @@ mod tests {
         );
         assert_eq!(caps.acp_admission_v1, Some(true));
         assert_eq!(caps.acp_custom_agent_v1, Some(true));
+        assert_eq!(caps.native_pdf_v1, None);
+
+        let native_pdf = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["native_pdf_v1"])),
+            Some(&serde_json::json!({
+                "native_pdf_v1": true,
+                "supports_pdf": true
+            })),
+        );
+        assert_eq!(native_pdf.native_pdf_v1, Some(true));
 
         // Older worker: no custom agent anywhere -> None (never emit custom_agent_profile).
         let old = WorkerAcpCapabilities::from_worker_json(
@@ -4500,6 +4514,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                native_pdf_v1: None,
             })
         );
     }
@@ -4580,6 +4595,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                native_pdf_v1: None,
             })
         );
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
@@ -4654,6 +4670,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                native_pdf_v1: None,
             })
         );
         // TTL cache: the second resolution does not re-probe the worker.
@@ -4764,6 +4781,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: None,
+                native_pdf_v1: None,
             })
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);

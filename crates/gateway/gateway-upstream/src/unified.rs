@@ -1844,10 +1844,13 @@ impl FailoverRunner {
                             let _ =
                                 guard.release_aborted(Some("prompt_translation_rejected".into()));
                         }
-                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                            inbound_proto,
-                            &err,
-                        )));
+                        let rendered = write_error_as(inbound_proto, &err);
+                        let rendered = if err.status == 400 && !err.retryable {
+                            with_no_retry_header(rendered)
+                        } else {
+                            rendered
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                     Err(attempt_prep::Step2NormalizeAbort::PreDeadline(err)) => {
                         if let Some(hb) = lease_heartbeat_guard.as_mut() {
@@ -2276,10 +2279,13 @@ impl FailoverRunner {
                         if let Some((guard, _)) = active_lease.take() {
                             let _ = guard.release_aborted(Some(abort_reason.into()));
                         }
-                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                            inbound_proto,
-                            &err,
-                        )));
+                        let rendered = write_error_as(inbound_proto, &err);
+                        let rendered = if err.status == 400 && !err.retryable {
+                            with_no_retry_header(rendered)
+                        } else {
+                            rendered
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                 };
 

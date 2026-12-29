@@ -2156,14 +2156,19 @@ pub(super) fn render_wire_error_response(
     proto: WireProtocol,
     err: &WireError,
 ) -> RenderedClientResponse {
+    let code = if err.to_string().contains("unsupported_media_type") {
+        "unsupported_media_type"
+    } else {
+        "invalid_request"
+    };
     let canonical = CanonicalStreamError {
-        code: CompactString::const_new("invalid_request"),
+        code: CompactString::const_new(code),
         message: err.to_string(),
         status: 400,
         retryable: false,
         is_context_length_exceeded: is_context_length_exceeded_message(&err.to_string()),
     };
-    write_error_as(proto, &canonical)
+    with_no_retry_header(write_error_as(proto, &canonical))
 }
 
 pub(super) fn flatten_headers_lowercase(headers: &HeaderMap) -> BTreeMap<String, String> {

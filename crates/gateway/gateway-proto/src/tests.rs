@@ -1,4 +1,5 @@
 use super::*;
+use crate::wire::InboundParser;
 use bytes::Bytes;
 use compact_str::CompactString;
 use http::{HeaderMap, HeaderValue};
@@ -6,6 +7,252 @@ use scheduler_proto::ErrorClass;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::mpsc;
+
+fn native_pdf_fixture() -> String {
+    use base64::Engine;
+
+    base64::engine::general_purpose::STANDARD
+        .encode(b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+}
+
+fn assert_inline_pdf_items(req: &gateway_ir::NormalizedFlatRequest, expected: &str) {
+    let mut media = Vec::new();
+    for item in &req.items {
+        match &item.block {
+            gateway_ir::FlatBlock::Media(m) => media.push(m),
+            gateway_ir::FlatBlock::ToolResult { attachments, .. } => {
+                media.extend(attachments);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(media.len(), 2, "normalized media: {media:?}");
+    for attached in media {
+        assert_eq!(attached.media_type.as_str(), "application/pdf");
+        if attached.context.is_some() {
+            assert_eq!(attached.filename.as_deref(), Some("document.pdf"));
+            assert_eq!(
+                attached.context.as_deref(),
+                Some("file:///document.pdf"),
+                "resource URI must remain a label"
+            );
+        }
+        match &attached.source {
+            gateway_ir::MediaSource::Base64 { data } => assert_eq!(data, expected),
+            other => panic!("expected inline PDF, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn native_pdf_is_preserved_across_all_supported_wires_and_tool_results() {
+    let pdf = native_pdf_fixture();
+    let resource = json!({
+        "type": "resource",
+        "resource": {
+            "uri": "file:///document.pdf",
+            "mimeType": "application/pdf",
+            "blob": pdf,
+            "filename": "document.pdf"
+        }
+    });
+    let headers = HeaderMap::new();
+
+    let gemini = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [
+                    {"role": "user", "parts": [resource.clone()]},
+                    {"role": "model", "parts": [{"functionResponse": {
+                        "name": "lookup", "response": {"ok": true},
+                        "parts": [resource]
+                    }}]}
+                ]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&gemini, &pdf);
+    let gemini_inline = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "application/pdf", "data": pdf}}
+                ]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert!(matches!(
+        &gemini_inline.items[0].block,
+        gateway_ir::FlatBlock::Media(gateway_ir::FlatMedia {
+            source: gateway_ir::MediaSource::Base64 { data }, ..
+        }) if data.as_str() == pdf.as_str()
+    ));
+
+    let anthropic = wire::anthropic::AnthropicWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "document", "title": "document.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}},
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": [resource]}
+                    ]
+                }]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&anthropic, &pdf);
+
+    let chat = wire::openai_chat::OpenAiChatWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "gpt-5",
+                "messages": [
+                    {"role": "user", "content": [{"type": "file", "file": {"file_data": pdf, "filename": "document.pdf"}}]},
+                    {"role": "tool", "tool_call_id": "call-1", "content": [resource]}
+                ]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&chat, &pdf);
+
+    let responses = wire::openai_responses::OpenAiResponsesWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "gpt-5",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_file", "filename": "document.pdf", "file_data": pdf}]},
+                    {"type": "function_call_output", "call_id": "call-1", "output": [resource]}
+                ]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert_inline_pdf_items(&responses, &pdf);
+}
+
+#[test]
+fn native_pdf_rejects_invalid_or_local_references_and_enforces_limits() {
+    let headers = HeaderMap::new();
+    let parse = |part: serde_json::Value| {
+        wire::gemini::GeminiWireParser::default().parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [part]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+    };
+
+    for (label, part) in [
+        (
+            "invalid base64",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "%%%"}}),
+        ),
+        (
+            "missing header",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "aGVsbG8="}}),
+        ),
+        (
+            "missing EOF",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQK"}}),
+        ),
+        (
+            "encrypted",
+            json!({"inlineData": {"mimeType": "application/pdf", "data": {
+                "value": "JVBERi0xLjQK"
+            }}}),
+        ),
+    ] {
+        assert!(parse(part).is_err(), "{label} must be rejected");
+    }
+
+    let encrypted = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n/Encrypt 7 0 R\n%%EOF")
+    };
+    assert!(
+        parse(json!({"inlineData": {"mimeType": "application/pdf", "data": encrypted}})).is_err()
+    );
+
+    let encrypt_metadata = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n/EncryptMetadata false\n%%EOF")
+    };
+    assert!(
+        parse(json!({"inlineData": {"mimeType": "application/pdf", "data": encrypt_metadata}}))
+            .is_ok()
+    );
+    assert!(
+        parse(json!({"type": "resource", "resource": {
+            "uri": "file:///document.pdf", "mimeType": "application/pdf"
+        }}))
+        .is_err()
+    );
+    assert!(parse(json!({"type": "resource_link", "uri": "file:///document.pdf"})).is_err());
+    assert!(
+        parse(
+            json!({"fileData": {"mimeType": "application/pdf", "fileUri": "file:///document.pdf"}})
+        )
+        .is_err()
+    );
+    assert!(parse(json!({"fileData": "file:///document.pdf"})).is_err());
+    assert!(
+        parse(json!({
+            "type": "resource",
+            "resource": {"uri": "file:///document.pdf", "blob": native_pdf_fixture()}
+        }))
+        .is_err()
+    );
+
+    let oversized = {
+        use base64::Engine;
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        bytes.resize(20 * 1024 * 1024 + 1, b'x');
+        bytes.extend_from_slice(b"\n%%EOF");
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    assert!(
+        parse(json!({"inlineData": {"mimeType": "application/pdf", "data": oversized}})).is_err()
+    );
+
+    let two_pdfs = {
+        use base64::Engine;
+        let make = || {
+            let mut bytes = b"%PDF-1.7\n".to_vec();
+            bytes.resize(15 * 1024 * 1024, b'y');
+            bytes.extend_from_slice(b"\n%%EOF");
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let first = make();
+        let second = make();
+        wire::gemini::GeminiWireParser::default().parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": "application/pdf", "data": first}},
+                    {"inlineData": {"mimeType": "application/pdf", "data": second}}
+                ]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+    };
+    assert!(
+        two_pdfs.is_err(),
+        "the 30 MiB per-turn limit must be enforced"
+    );
+}
 
 // --- Frozen Wave 1 baseline tests (preserved verbatim) ---
 
@@ -5038,7 +5285,7 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
         {"type": "file", "file": {"file_id": "file_1", "filename": "talk.mp3"}},
         {"type": "file", "file": {"file_id": "file_2", "filename": "clip.mkv"}},
         {"type": "file", "file": {"file_id": "file_3", "filename": "report.pdf"}},
-        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0="}}
+        {"type": "file", "file": {"filename": "report.pdf", "file_data": format!("data:application/pdf;base64,{}", native_pdf_fixture())}}
     ]));
     let kinds: Vec<(MediaKind, &str)> = m.iter().map(|x| (x.kind, x.media_type.as_str())).collect();
     assert_eq!(

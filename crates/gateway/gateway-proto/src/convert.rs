@@ -131,6 +131,7 @@ pub fn parse_inbound(
     raw: &[u8],
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
+    crate::wire::validate_inline_media_references_from_raw(raw)?;
     let mut req = match endpoint_kind {
         InboundEndpointKind::AnthropicMessages => AnthropicWireParser.parse(raw, headers)?,
         InboundEndpointKind::AnthropicCountTokens => {
@@ -162,6 +163,7 @@ pub fn parse_inbound_normalized(
 ) -> Result<NormalizedFlatRequest, WireError> {
     let mut req = parse_inbound(endpoint_kind, raw, headers)?;
     req.after_parse();
+    crate::wire::validate_inline_pdf_request(&req)?;
     Ok(req)
 }
 
@@ -185,6 +187,7 @@ impl ParsedInbound {
         raw_body: Bytes,
         headers: &HeaderMap,
     ) -> Result<Self, WireError> {
+        crate::wire::validate_inline_media_references_from_raw(&raw_body)?;
         let (facts, cch_verified) =
             match &endpoint_kind {
                 InboundEndpointKind::AnthropicMessages
@@ -249,6 +252,7 @@ impl ParsedInbound {
         }
         let mut req = self.parse_owned(headers)?;
         req.after_parse();
+        crate::wire::validate_inline_pdf_request(&req)?;
         let arc = Arc::new(req);
         let _ = self.normalized.set(Arc::clone(&arc));
         Ok(arc)
@@ -267,6 +271,7 @@ impl ParsedInbound {
             None => {
                 let mut req = self.parse_owned(headers)?;
                 req.after_parse();
+                crate::wire::validate_inline_pdf_request(&req)?;
                 Ok(req)
             }
         }

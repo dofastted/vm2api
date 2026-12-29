@@ -32,7 +32,7 @@ use crate::wire::error_localize::{is_context_length_exceeded_message, write_erro
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
@@ -2110,6 +2110,20 @@ fn parse_responses_message_content(
                             });
                         }
                     }
+                    "resource" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
                     // A native reference is not a file attachment or a URL. Keep it
                     // in sequence with the other content parts for Responses replay.
                     "input_video_reference" if role != FlatRole::User => {
@@ -2196,6 +2210,10 @@ fn extract_responses_tool_output(
                     }
                 } else if let Some(media) = parse_responses_media_part(ptype, pobj) {
                     attachments.push(media);
+                } else if ptype == "resource" {
+                    if let Some(media) = parse_inline_document_resource(pobj)? {
+                        attachments.push(media);
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))
