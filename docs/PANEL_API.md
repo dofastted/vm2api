@@ -105,8 +105,8 @@
 | POST | `/vms/pool-policy` | 批量槽策略。`{ ids: [...] }` 或 `{ all: true }`，可带 `weight`(1–100) / `schedule_level`(1–10 或 `"auto"`) / `max_concurrency`(1–256) / `max_rpm`(0–1000000) / `max_sessions`(0–256)；`null`（或 `""`）取消钉住：weight 回默认 1、schedule_level 回 auto、上限回 tier / 全局默认，语义与逐槽 PATCH 一致。只写 `vms/*.json`、不重建槽详情，100+ 槽一次调用即可（逐个 `PATCH /vms/:id` 每槽约 4s，并发下发会压住控制面）。返回 `{ updated, missing, failed, items: [{ id, weight, schedule_level, max_concurrency, concurrency_override, max_rpm, max_sessions }] }` |
 | POST | `/vms/:id/probe` | 槽 SOCKS5 探官方 `/usage` + Fable（Pro 跳过 Fable） |
 | POST | `/vms/:id/exit-probe` | 测这个槽真实出口的 IP 与地理（仅 admin）：SOCKS5 槽经代理查；本地代理槽查它所在 VPS 那条本地代理并刷新该行地理。未绑定 502 `proxy_required` |
-| POST | `/vms/schedule/hold` | kernel 升级排空：`{ reason? }` 默认 `kernel_update`。给当前 **可调度** 槽加维护暂停（`schedule_hold={reason:'maintenance', detail:{tag:reason}}`，受限，不改容器状态）；等待这些槽在途请求归零（最长约 120s）。成功 `{ paused, inflight: 0, drained: true }`。超时 409 `slots_busy`，**自动恢复** 本次 hold 的槽。调度关与不可调度的槽不受影响 |
-| POST | `/vms/schedule/resume` | 与 hold 配对：`{ reason? }` 默认 `kernel_update`。恢复 `schedule_disabled_reason` 等于该 reason 的槽为可调度；返回 `{ restored }`。`deploy/install.sh upgrade` 在 kernel 同步后调用 |
+| POST | `/vms/schedule/hold` | kernel 升级排空。`{ reason? }` 默认 `kernel_update`。只暂停当前可调度槽，`schedule_hold.reason` 为 `maintenance`，`detail.tag` 为请求的 `reason`。等待在途请求归零，最长约 120 秒。排空期间请求被取消或超时（409 `slots_busy`）会自动撤销本批次的暂停。控制面重启会回收中断的批次。服务端排空成功并提交后返回 `{ paused, inflight: 0, drained: true }`，暂停保留到显式恢复，即使成功响应在传输中丢失。 |
+| POST | `/vms/schedule/resume` | 与 hold 配对。`{ reason? }` 默认 `kernel_update`，按 `detail.tag` 匹配，返回 `{ restored }`。`reason=maintenance` 也可解除已无运行任务持有的 `slot-runtime:*` 运行时锁。手动关闭调度、其他不可调度原因和内核安装自身的暂停继续生效。`deploy/install.sh upgrade` 在 kernel 同步后调用。 |
 | POST | `/vms/:id/schedulable` | 操作员开关 `{ schedulable }`，不改容器。`false` = 调度关；`true` = 调度开，同时清除不可调度。凭证已失效或吊销时开启返回 409 `credential_unavailable`（先重新导入凭证） |
 | POST | `/vms/:id/cooldown/clear` | 清账号/模型冷却、粘性钉和 `/usage` 429 旗标；GPT 槽同时清除可恢复的 `codex.extra.codex_limited_until`，再重算调度，重新入池 |
 | POST | `/vms/:id/test-chat` | loopback `POST /v1/messages`，master 可钉槽；官方 CC 入站 + 4 块 system。默认 prompt `hello` |
