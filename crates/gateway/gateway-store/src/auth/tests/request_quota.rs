@@ -657,6 +657,54 @@ fn snapshot_delta_excludes_removed_and_only_queries_added_ids() {
 }
 
 #[tokio::test]
+async fn cached_key_reads_pick_up_policy_columns_after_migration() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN owner_id text, ADD COLUMN permission_tier text,
+         ADD COLUMN default_pool_id text, ADD COLUMN pool_binding_mode text,
+         ADD COLUMN allowed_endpoints text, ADD COLUMN allowed_gemini_envs text;
+         UPDATE api_keys SET key_hash='projection' WHERE id='k'",
+    )
+    .await
+    .unwrap();
+    let lookups = [("k", true), ("projection", false)];
+    for (lookup, by_id) in lookups {
+        let old = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.tier_policy.unwrap()["device_id_trust"], "trusted");
+    }
+    // An existing NULL is malformed, unlike a missing legacy column.
+    db.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN device_id_trust text DEFAULT 'untrusted',
+         ADD COLUMN key_mode text, ADD COLUMN image_billing jsonb,
+         ADD COLUMN access_mode text, ADD COLUMN platforms jsonb",
+    )
+    .await
+    .unwrap();
+    for (lookup, by_id) in lookups {
+        assert!(matches!(
+            load_api_key_pg_with_client(&db, lookup, by_id).await,
+            Err(StoreError::Database(message)) if message == "Invalid API key capability policy"
+        ));
+    }
+    db.batch_execute("UPDATE api_keys SET key_mode='standard' WHERE id='k'")
+        .await
+        .unwrap();
+    for (lookup, by_id) in lookups {
+        let current = load_api_key_pg_with_client(&db, lookup, by_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.tier_policy.unwrap()["device_id_trust"], "untrusted");
+    }
+    drop(db);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn auth_binding_profile_join_never_grants_fallback_candidates() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);
@@ -2492,6 +2540,70 @@ async fn reservation_and_settlement_do_not_wait_for_each_other() {
     );
     drop((held, db));
     released(&pg).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn reservation_locks_the_key_before_the_hold_foreign_key_check() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut gate = pg.pool.get().await.unwrap();
+    let mut peer = pg.pool.get().await.unwrap();
+    // A completed INSERT would already hold KEY SHARE through the foreign key,
+    // masking a missing lock in the gateway's preceding SELECT.
+    gate.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN key_mode text DEFAULT 'standard';
+         UPDATE api_keys SET quota_requests=2 WHERE id='k';
+         CREATE FUNCTION pause_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM 1 FROM api_keys WHERE id='other' FOR UPDATE;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_hold BEFORE INSERT ON request_quota_holds
+           FOR EACH ROW EXECUTE FUNCTION pause_hold()",
+    )
+    .await
+    .unwrap();
+    let tx = gate.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM api_keys WHERE id='other' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let pending = auth.prepare_request("k", "before-fk", true);
+    tokio::pin!(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("reservation bypassed the insert gate"),
+                blocked = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
+                ) => if blocked.unwrap().get::<_, bool>(0) { break; },
+            }
+        }
+    })
+    .await
+    .expect("reservation never reached the insert gate");
+    let edits = [
+        "UPDATE api_keys SET quota_requests=1 WHERE id='k'",
+        "DELETE FROM api_keys WHERE id='k'",
+    ];
+    for sql in edits {
+        let edit = peer.transaction().await.unwrap();
+        edit.batch_execute("SET LOCAL lock_timeout='100ms'")
+            .await
+            .unwrap();
+        let err = edit.execute(sql, &[]).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "55P03");
+        edit.rollback().await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let held = pending.await.unwrap().unwrap();
+    drop(held);
+    released(&pg).await;
+    for sql in edits {
+        assert_eq!(peer.execute(sql, &[]).await.unwrap(), 1);
+    }
+    drop((gate, peer));
     pg.cleanup().await;
 }
 
