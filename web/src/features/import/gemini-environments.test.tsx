@@ -715,6 +715,12 @@ test('GeminiLogin exposes terminal OAuth instructions, backfill code form, and c
   expect(html).toContain('target="_blank"')
   expect(html).toContain('rel="noreferrer"')
   expect(html).toContain('回填授权码')
+  expect(html).toContain('Google 授权进度')
+  expect(html).toContain('data-gemini-login-step="2"')
+  expect(html).toContain('aria-current="step"')
+  expect(html).toContain('打开链接登录')
+  expect(html).toContain('粘贴回调链接或授权码')
+  expect(html).toContain('使用此环境绑定代理的浏览器')
   expect(html).toContain('agy')
 })
 
