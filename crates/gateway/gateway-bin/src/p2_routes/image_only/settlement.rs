@@ -16,6 +16,36 @@ const EVIDENCE_GRACE: Duration = Duration::from_secs(600);
 const ATTEMPT_MAX: Duration = Duration::from_secs(8);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
+impl ImageTarget {
+    // One hold covers the whole request. Only the dispatch that can deliver an image
+    // owns its usage, including the tenant and the daily image counter on reload.
+    pub(super) fn record_attempt(
+        &self,
+        dp: &GatewayDataPlane,
+        row: &mut UsageLogRow,
+        google: bool,
+        attempt: i32,
+    ) {
+        let vm_id = if google {
+            gateway_store::canonical_gemini_vm_id(&self.vm_id)
+        } else {
+            self.vm_id.clone()
+        };
+        row.vm_owner_user_id = dp.engine.resolve_vm_owner_user_id(Some(&vm_id));
+        row.vm_id = Some(vm_id);
+        row.account_id = Some(self.account_id.clone());
+        row.final_account_id.clone_from(&row.account_id);
+        row.usage_account_id = Some(if google {
+            gateway_store::canonical_gemini_usage_account_id(&self.vm_id, &self.account_id)
+        } else {
+            gateway_store::canonical_openai_usage_account_id(&self.vm_id, &self.account_id)
+        })
+        .filter(|id| !id.is_empty());
+        row.attempt_count = Some(attempt);
+        row.upstream_status = None;
+    }
+}
+
 pub(super) struct Settlement {
     pub quote: ImageBillingQuote,
     pub row: UsageLogRow,
@@ -77,18 +107,12 @@ impl Settlement {
         snapshot["reference_count"] = json!(references);
         let google = req.model.provider == ImageProvider::Google;
         let model = Some(req.model.id.to_owned());
-        let vm_id = if google {
-            gateway_store::canonical_gemini_vm_id(&target.vm_id)
-        } else {
-            target.vm_id.clone()
-        };
-        let account = Some(target.account_id.clone());
         let protocol = match parts.uri.path() {
             "/v1/responses" => "openai.responses",
             "/v1/chat/completions" => "openai.chat",
             _ => "openai.images",
         };
-        let row = UsageLogRow {
+        let mut row = UsageLogRow {
             id: id.into(),
             request_id: id.into(),
             created_at: format_utc_rfc3339_ms(current_time_ms()),
@@ -113,23 +137,13 @@ impl Settlement {
                 }
                 .into(),
             ),
-            vm_owner_user_id: dp.engine.resolve_vm_owner_user_id(Some(&vm_id)),
-            vm_id: Some(vm_id),
-            account_id: account.clone(),
-            final_account_id: account.clone(),
-            usage_account_id: Some(if google {
-                gateway_store::canonical_gemini_usage_account_id(&target.vm_id, &target.account_id)
-            } else {
-                gateway_store::canonical_openai_usage_account_id(&target.vm_id, &target.account_id)
-            })
-            .filter(|id| !id.is_empty()),
-            attempt_count: Some(1),
             price_source: Some(quote.price_source.clone()),
             price_version: quote.price_version.clone(),
             rate_multiplier: Some(quote.rate_multiplier),
             image_billing_snapshot: Some(snapshot.clone()),
             ..Default::default()
         };
+        target.record_attempt(dp, &mut row, google, 1);
         let (terminal, rx) = oneshot::channel::<UsageLogRow>();
         let log_sink = dp.log_sink.clone();
         let observability = dp.observability.clone();
