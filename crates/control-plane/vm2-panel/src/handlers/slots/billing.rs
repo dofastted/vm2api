@@ -378,6 +378,10 @@ pub fn apply_cost_fields(
         );
     }
     target.insert(
+        "window_7d_start".into(),
+        at(cost, "window_7d_start").cloned().unwrap_or(Value::Null),
+    );
+    target.insert(
         "health_24h".into(),
         match at(cost, "health_24h") {
             Some(a @ Value::Array(_)) => a.clone(),
@@ -447,6 +451,35 @@ pub(crate) fn index_lifetime_accounts(billing: &Value) -> Option<HashMap<String,
     )
 }
 
+fn codex_window_is_current_member(
+    vm: &Map<String, Value>,
+    lifecycle: Option<&Value>,
+    account_key: &str,
+) -> bool {
+    let Some(lifecycle) = lifecycle else {
+        return false;
+    };
+    if !truthy(lifecycle.get("email")) || string(lifecycle.get("credential_key")) != account_key {
+        return false;
+    }
+    let Some(loaded_at) = date_parse(&string(lifecycle.get("loaded_at"))) else {
+        return false;
+    };
+    let Some(window_start) = date_parse(&string(vm.get("window_7d_start"))) else {
+        return false;
+    };
+    if loaded_at > window_start {
+        return false;
+    }
+    let Some(vm_owner) = vm.get("owner_user_id").filter(|v| truthy(Some(v))) else {
+        return false;
+    };
+    let Some(lifecycle_owner) = lifecycle.get("owner_user_id").filter(|v| truthy(Some(v))) else {
+        return false;
+    };
+    string(Some(vm_owner)) == string(Some(lifecycle_owner))
+}
+
 /// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
     // The slot changed tenants: its own lifecycle, zero included, or nothing.
@@ -463,7 +496,7 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
     } else {
         None
     };
-    let row = key.and_then(|key| index.get(&key).copied());
+    let row = key.as_ref().and_then(|key| index.get(key).copied());
     // `lifetime_accounts` is the same-account aggregate for Claude and Gemini. Codex rows are
     // organization-scoped, so an active lifecycle is the member-safe source there. A lifecycle
     // may still lag the billing rollup, therefore merge independent lower bounds by maximum and
@@ -488,27 +521,42 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
         number_or0(lifecycle.and_then(|lc| lc.get("actual_cost").or_else(|| lc.get("total_cost"))));
     let lifecycle_tokens = number_or0(lifecycle.and_then(|lc| lc.get("total_tokens")));
     let lifecycle_requests = number_or0(lifecycle.and_then(|lc| lc.get("requests")));
-    let cost = [
-        archive_cost,
-        lifecycle_cost,
-        number_or0(vm.get("window_7d_cost")),
-        number_or0(vm.get("today_cost")),
-    ]
-    .into_iter()
-    .fold(0.0, f64::max);
+    let allow_window_fallback = !is_codex
+        || codex_window_is_current_member(vm, lifecycle, key.as_deref().unwrap_or_default());
+    let window_cost = allow_window_fallback
+        .then(|| number_or0(vm.get("window_7d_cost")))
+        .unwrap_or(0.0);
+    let today_cost = allow_window_fallback
+        .then(|| number_or0(vm.get("today_cost")))
+        .unwrap_or(0.0);
+    let window_tokens = allow_window_fallback
+        .then(|| number_or0(vm.get("window_7d_tokens")))
+        .unwrap_or(0.0);
+    let today_tokens = allow_window_fallback
+        .then(|| number_or0(vm.get("today_tokens")))
+        .unwrap_or(0.0);
+    let window_requests = allow_window_fallback
+        .then(|| number_or0(vm.get("window_7d_requests")))
+        .unwrap_or(0.0);
+    let today_requests = allow_window_fallback
+        .then(|| number_or0(vm.get("today_requests")))
+        .unwrap_or(0.0);
+    let cost = [archive_cost, lifecycle_cost, window_cost, today_cost]
+        .into_iter()
+        .fold(0.0, f64::max);
     let tokens = [
         archive_tokens,
         lifecycle_tokens,
-        number_or0(vm.get("window_7d_tokens")),
-        number_or0(vm.get("today_tokens")),
+        window_tokens,
+        today_tokens,
     ]
     .into_iter()
     .fold(0.0, f64::max);
     let requests = [
         archive_requests,
         lifecycle_requests,
-        number_or0(vm.get("window_7d_requests")),
-        number_or0(vm.get("today_requests")),
+        window_requests,
+        today_requests,
     ]
     .into_iter()
     .fold(0.0, f64::max);
@@ -803,6 +851,153 @@ mod tests {
         assert_eq!(after_detail["data"]["vm"]["lifetime_usage"], before);
         assert_eq!(list[0]["lifetime_usage"], before);
         assert_eq!(dashboard[0]["lifetime_usage"], before);
+    }
+
+    #[test]
+    fn codex_member_window_fallback_requires_the_current_member_for_the_whole_window() {
+        let raw = json!({
+            "id": "slot-a",
+            "owner_user_id": "tenant-a",
+            "platform": "openai",
+            "codex": {"has_access": true, "chatgpt_account_id": "shared-org"}
+        });
+        let lifecycle = json!({
+            "lifecycle_id": "current",
+            "credential_key": "openai:shared-org",
+            "provider": "openai",
+            "email": "b@example.invalid",
+            "owner_user_id": "tenant-a",
+            "loaded_at": "2026-12-29T00:00:00.000Z",
+            "requests": 2,
+            "total_tokens": 200,
+            "total_cost": 20.0,
+            "actual_cost": 20.0
+        });
+        let billing = json!({
+            "accounts": [{
+                "account_id": "shared-org",
+                "vm_id": "slot-a",
+                "today_cost": 100.0,
+                "today_input_tokens": 500,
+                "today_requests": 100,
+                "window_7d_cost": 100.0,
+                "window_7d_tokens": 1000,
+                "window_7d_requests": 100,
+                "window_7d_start": "2026-12-24T00:00:00.000Z"
+            }],
+            "lifetime_accounts": []
+        });
+        let facts = DetailFacts {
+            lifecycle_detail: Some(json!({"credential_lifecycle": lifecycle})),
+            ..Default::default()
+        };
+        let inputs = ListInputs {
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        let detail = build_vm_detail(
+            "slot-a",
+            Some(&raw),
+            &[],
+            &inputs,
+            &facts,
+            "admin",
+            None,
+            true,
+            0.0,
+        )
+        .unwrap();
+        let expected = json!({"cost": 20, "tokens": 200, "requests": 2});
+        assert_eq!(detail["data"]["vm"]["lifetime_usage"], expected);
+
+        let mut list = [detail["data"]["vm"].clone()];
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(list[0]["lifetime_usage"], expected);
+        assert_eq!(dashboard[0]["lifetime_usage"], expected);
+
+        let zero_windows = json!({
+            "accounts": [{
+                "account_id": "shared-org",
+                "vm_id": "slot-a",
+                "today_cost": 0.0,
+                "today_input_tokens": 0,
+                "today_requests": 0,
+                "window_7d_cost": 0.0,
+                "window_7d_tokens": 0,
+                "window_7d_requests": 0,
+                "window_7d_start": "2026-12-24T00:00:00.000Z"
+            }],
+            "lifetime_accounts": []
+        });
+        let mut after = [detail["data"]["vm"].clone()];
+        stamp_vm_billing(&mut after, Some(&zero_windows), 0.0);
+        assert_eq!(after[0]["lifetime_usage"], expected);
+    }
+
+    #[test]
+    fn non_codex_archive_keeps_lifetime_usage_when_windows_become_zero() {
+        let billing = json!({
+            "accounts": [
+                {
+                    "account_id": "claude-account",
+                    "vm_id": "claude-slot",
+                    "today_cost": 200.0,
+                    "today_requests": 20,
+                    "window_7d_cost": 200.0,
+                    "window_7d_tokens": 2000,
+                    "window_7d_requests": 20
+                },
+                {
+                    "account_id": "gemini-account",
+                    "vm_id": "gemini-slot",
+                    "today_cost": 200.0,
+                    "today_requests": 20,
+                    "window_7d_cost": 200.0,
+                    "window_7d_tokens": 2000,
+                    "window_7d_requests": 20
+                }
+            ],
+            "lifetime_accounts": [
+                {"account_id": "claude-account", "total_cost": 200.0, "total_tokens": 2000},
+                {"account_id": "gemini-account", "total_cost": 200.0, "total_tokens": 2000}
+            ]
+        });
+        let mut vms = [
+            json!({
+                "id": "claude-slot",
+                "platform": "anthropic",
+                "has_token": true,
+                "account_uuid": "claude-account",
+                "credential_lifecycle": {"requests": 20}
+            }),
+            json!({
+                "id": "gemini-slot",
+                "platform": "gemini",
+                "has_token": true,
+                "account_uuid": "gemini-account",
+                "credential_lifecycle": {"requests": 20}
+            }),
+        ];
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        let expected = json!({"cost": 200, "tokens": 2000, "requests": 20});
+        assert_eq!(vms[0]["lifetime_usage"], expected);
+        assert_eq!(vms[1]["lifetime_usage"], expected);
+
+        let zero_windows = json!({
+            "accounts": [
+                {"account_id": "claude-account", "vm_id": "claude-slot"},
+                {"account_id": "gemini-account", "vm_id": "gemini-slot"}
+            ],
+            "lifetime_accounts": [
+                {"account_id": "claude-account", "total_cost": 200.0, "total_tokens": 2000},
+                {"account_id": "gemini-account", "total_cost": 200.0, "total_tokens": 2000}
+            ]
+        });
+        stamp_vm_billing(&mut vms, Some(&zero_windows), 0.0);
+        assert_eq!(vms[0]["lifetime_usage"], expected);
+        assert_eq!(vms[1]["lifetime_usage"], expected);
     }
 
     #[test]
