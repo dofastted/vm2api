@@ -63,9 +63,12 @@ pub(super) fn is_crag_local_validation(headers: &HeaderMap, body: &Value) -> boo
 /// Returns `Some((error_class, hard_exclude_node))`:
 /// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
 ///   and unbinds the failed session without revoking the credential.
-/// - `gemini_operation_busy` / `gemini_turn_state_unavailable`:
+/// - Account-scoped `gemini_operation_busy` (host admission 409) / `gemini_turn_state_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
+/// - Session-scoped `gemini_operation_busy` (`session_turn_busy == true`, from `TurnPool`):
+///   returns `None` because the lock key is account-independent and switching healthy nodes
+///   cannot succeed.
 /// - `gemini_submission_uncertain` / `gemini_turn_binding_unavailable` /
 ///   `gemini_environment_required`: `ErrorClass::Server5xx` + hard-exclude this node so we never
 ///   replay onto an uncertain or misconfigured account, switching immediately to another account.
@@ -78,6 +81,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     http_status: u16,
     code: &str,
     pinned: bool,
+    session_turn_busy: bool,
 ) -> Option<(ErrorClass, bool)> {
     if target_channel == TargetChannel::GeminiCrag
         && http_status == 504
@@ -94,6 +98,7 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     match code {
         // Pinned diagnostics keep the existing terminal rendering and health accounting.
         "gemini_maintenance_draining" if pinned => Some((ErrorClass::KernelBusy, false)),
+        "gemini_operation_busy" if session_turn_busy => None,
         "gemini_admission_unavailable"
         | "gemini_environment_conflict"
         | crate::craggemini_client::GEMINI_ENV_COLD
@@ -104,6 +109,19 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
         | "gemini_environment_required" => Some((ErrorClass::Server5xx, true)),
         _ => None,
     }
+}
+
+/// Whether a Gemini pre-dispatch `GatewayError::Blocked` code guarantees the turn was never
+/// submitted to the upstream kernel and the bound account remains valid, so existing
+/// `GeminiToolContinuationStore` bindings should be preserved for the client's retry.
+pub(super) fn preserves_gemini_tool_continuations_on_blocked(code: &str) -> bool {
+    matches!(
+        code,
+        "gemini_operation_busy"
+            | "gemini_admission_unavailable"
+            | crate::craggemini_client::GEMINI_ENV_COLD
+            | "gemini_maintenance_draining"
+    )
 }
 
 pub(super) const ATTEMPT_ERROR_DETAIL_MAX_BYTES: usize = 2048;
@@ -2860,6 +2878,7 @@ mod overload_retry_tests {
                 503,
                 "gemini_admission_unavailable",
                 false,
+                false,
             ),
             Some((ErrorClass::KernelBusy, true))
         );
@@ -2869,8 +2888,54 @@ mod overload_retry_tests {
                 503,
                 "gemini_admission_unavailable",
                 true,
+                false,
             ),
             Some((ErrorClass::KernelBusy, true))
         );
+    }
+
+    #[test]
+    fn gemini_operation_busy_only_fails_over_when_account_scoped() {
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_operation_busy",
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_retryable_gemini_turn_blocked(
+                TargetChannel::GeminiCrag,
+                503,
+                "gemini_operation_busy",
+                false,
+                false,
+            ),
+            Some((ErrorClass::KernelBusy, true))
+        );
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            "gemini_operation_busy"
+        ));
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            "gemini_admission_unavailable"
+        ));
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            crate::craggemini_client::GEMINI_ENV_COLD
+        ));
+        assert!(preserves_gemini_tool_continuations_on_blocked(
+            "gemini_maintenance_draining"
+        ));
+        assert!(!preserves_gemini_tool_continuations_on_blocked(
+            "gemini_submission_uncertain"
+        ));
+        assert!(!preserves_gemini_tool_continuations_on_blocked(
+            "gemini_turn_state_unavailable"
+        ));
+        assert!(!preserves_gemini_tool_continuations_on_blocked(
+            "gemini_environment_conflict"
+        ));
     }
 }

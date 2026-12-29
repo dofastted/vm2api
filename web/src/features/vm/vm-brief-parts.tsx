@@ -11,7 +11,15 @@ import {
 } from '@/lib/vm-health'
 import { claudeTier } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import { slotKernel } from './dataplane-contract'
+import {
+  codexCreditSnapshot,
+  codexCreditsFresh,
+  describeCodexCredits,
+  hasCodexQuota,
+  resetCreditsText,
+} from './openai-credits'
 import { useVmActions } from './vm-actions-context'
 import {
   quotaLevel,
@@ -172,6 +180,49 @@ export function QuotaSummary({ vm, now }: { vm: Vm; now: number }) {
         </div>
       ) : null}
     </div>
+  )
+}
+
+/** 读数时效独立于可用状态，余额为零或上游限流时也要标明过期。 */
+export function CodexBalance({ vm, now }: { vm: Vm; now: number }) {
+  const { balanceText, fetchedAtMs, agoText } = describeCodexCredits(vm, now)
+  const stale = codexCreditSnapshot(vm) && !codexCreditsFresh(fetchedAtMs, now)
+  return (
+    <>
+      <span className='font-medium wrap-anywhere text-foreground'>
+        {balanceText}
+      </span>
+      {stale || agoText ? (
+        <span
+          className={
+            stale
+              ? 'order-last text-[color:var(--status-warn)]'
+              : 'order-last text-muted-foreground'
+          }
+          title={
+            fetchedAtMs
+              ? `查询时间 ${new Date(fetchedAtMs).toLocaleString()}`
+              : undefined
+          }
+        >
+          {stale ? '待刷新' : ''}
+          {stale && agoText ? ' · ' : ''}
+          {agoText}
+        </span>
+      ) : null}
+    </>
+  )
+}
+
+export function CodexCreditSummary({ vm, now }: { vm: Vm; now: number }) {
+  if (usePanelCapabilities().readOnly || !hasCodexQuota(vm)) return null
+  const credits = codexCreditSnapshot(vm)
+  return (
+    <span className='flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground tabular-nums [.m-row_&]:ps-[18px]'>
+      {!credits || credits.unlimited ? '积分 ' : null}
+      <CodexBalance vm={vm} now={now} />
+      <span className='whitespace-nowrap'>重置券 {resetCreditsText(vm)}</span>
+    </span>
   )
 }
 

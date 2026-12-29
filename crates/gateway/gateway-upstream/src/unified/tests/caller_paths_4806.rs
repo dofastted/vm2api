@@ -1375,7 +1375,8 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
             Arc::new(gateway_store::RoutingSnapshot {
                 raw: json!({
                     "compatibility": {
-                        "home_path_unify": true
+                        "home_path_unify": true,
+                        "craggemini_preserve_thought_signatures": true
                     },
                     "codex": {
                         "upstream_transport": "http"
@@ -2363,10 +2364,28 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
     );
 
     // --- 2. Gemini CRAG (`GeminiCrag`) path unification & restoration ---
+    let signature = "opaque-sig-keep-1234567890==";
+    let text_signature = "opaque-text-sig-keep-1234567890==";
+    let thought = json!({
+        "thought": true, "text": "Signed /Users/example/protected",
+        "thoughtSignature": "opaque-thought-sig-keep-1234567890=="
+    });
     let gem_body = json!({
         "contents": [{
             "role": "user",
             "parts": [{ "text": r"Inspect C:\Users\admin\gemapp\index.ts" }]
+        }, {
+            "role": "model",
+            "parts": [thought, {
+                "text": "See `/Users/example/app/notes.md`",
+                "thoughtSignature": text_signature
+            }, {
+                "functionCall": {"name": "read_file", "args": {"path": r"C:\Users\admin\gemapp\history.ts"}},
+                "thoughtSignature": signature
+            }]
+        }, {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]
         }],
         "tools": [{
             "functionDeclarations": [{
@@ -2396,7 +2415,34 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         panic!("expected Immediate JSON for gemini non-stream");
     };
     assert_eq!(resp_g.status, StatusCode::OK);
-    let g_cap_str = gem_captured.lock().unwrap()[0].to_string();
+    let g_cap = gem_captured.lock().unwrap()[0].clone();
+    let mut captured_parts = g_cap["body"]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|msg| msg["parts"].as_array().unwrap());
+    assert!(captured_parts.clone().any(|part| *part == thought));
+    let visible = captured_parts
+        .clone()
+        .find(|part| part["thoughtSignature"] == text_signature)
+        .unwrap();
+    assert_eq!(
+        visible["thoughtSignature"].as_str().unwrap().as_bytes(),
+        text_signature.as_bytes()
+    );
+    assert_eq!(visible["text"], "See `/home/techacc-u2/app/notes.md`");
+    let signed = captured_parts
+        .find(|part| part.get("functionCall").is_some())
+        .unwrap();
+    assert_eq!(
+        signed["thoughtSignature"].as_str().unwrap().as_bytes(),
+        signature.as_bytes()
+    );
+    assert_eq!(
+        signed["functionCall"]["args"]["path"],
+        "/home/techacc/gemapp/history.ts"
+    );
+    let g_cap_str = g_cap.to_string();
     assert!(
         g_cap_str.contains("/home/techacc/gemapp/index.ts")
             && !g_cap_str.contains(r"C:\\Users\\admin"),
@@ -2874,6 +2920,101 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
         ..Default::default()
     };
+
+    // A document locks the media, but its sibling text and the safeguards paths still
+    // describe the same workspace as the tool invocation.
+    for enabled in [false, true] {
+        *fleet.routing_raw.lock().unwrap() = json!({"compatibility":{"home_path_unify":enabled}});
+        let path = "/Users/Test 张/app/main.rs".to_owned();
+        let cmd = format!("if X:\n    read('{path}')");
+        let reminder = |value: &str| {
+            let mut encoded = value.to_owned();
+            for _ in 0..3 {
+                encoded = json!({"path":encoded}).to_string();
+            }
+            format!("<system-reminder>{encoded}</system-reminder>")
+        };
+        let history = r"C:\Users\example\proj\readme.md";
+        let pdf = "JVBERi0xLjQKJSVFT0Y=";
+        let body = json!({
+            "model": "claude-opus-4-6", "stream": false, "max_tokens": 4096,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "safeguards": [{"type": "dangerous_tool_use", "context": {
+                "cwd": path, "nested": [{"path": path, "command": cmd}],
+                "signature": path, "encrypted_content": path
+            }}],
+            "messages": [
+                {"role": "user", "content": [{"type":"text","text":format!("inspect {path}\n{}", reminder(history))}]},
+                {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"command": cmd}
+                }]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": [
+                    {"type": "text", "text": path},
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}
+                ]}]}]
+        });
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req-attached-{enabled}")),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: claude_key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected json")
+        };
+        assert_eq!(resp.status, StatusCode::OK);
+        let sent = crag_captured.lock().unwrap().last().unwrap()["body"].clone();
+        let slot = fleet.vms.lock().unwrap()[0]
+            .slot_guest_home
+            .clone()
+            .unwrap();
+        let expected = if enabled {
+            format!("{slot}/app/main.rs")
+        } else {
+            path.clone()
+        };
+        let context = &sent["safeguards"][0]["context"];
+        assert_eq!(context["cwd"], expected);
+        assert_eq!(context["nested"][0]["path"], expected);
+        assert_eq!(
+            context["nested"][0]["command"],
+            cmd.replace(&path, &expected)
+        );
+        assert_eq!(context["signature"], path);
+        assert_eq!(context["encrypted_content"], path);
+        let msgs = &sent["messages"];
+        let history_sent = if enabled {
+            format!("{slot}-u2/proj/readme.md")
+        } else {
+            history.to_owned()
+        };
+        assert_eq!(
+            msgs[0]["content"][0]["text"],
+            format!("inspect {expected}\n{}", reminder(&history_sent))
+        );
+        assert_eq!(
+            msgs[1]["content"][0]["input"]["command"],
+            cmd.replace(&path, &expected)
+        );
+        let content = &msgs[2]["content"][0]["content"];
+        assert_eq!(content[0]["text"], expected);
+        assert_eq!(content[1]["source"]["data"], pdf);
+        let reply: Value = serde_json::from_slice(&resp.body).unwrap();
+        let returned = if enabled {
+            path
+        } else {
+            format!("{slot}/app/main.rs")
+        };
+        assert_eq!(reply["content"][0]["text"], format!("Checked {returned}"));
+    }
 
     // --- Bug #4: Omitted / null `compatibility.home_path_unify` fails ON; explicit `false` fails OFF ---
     for (label, routing_val, expect_unified) in [

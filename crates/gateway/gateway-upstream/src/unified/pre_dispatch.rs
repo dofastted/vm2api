@@ -1966,7 +1966,12 @@ impl FailoverRunner {
             && matches!(
                 effective_session_id_source.as_deref(),
                 Some("derived_first_turn" | "derived_multi_turn")
-            ) {
+            )
+            // A shared prompt does not identify a returning session. In balanced
+            // pools leave the caller's own v1 fallback intact for sticky migration.
+            && self.engine().config_snapshot().get_vendor_pool(&origin_pool_id, model_family)
+                .is_some_and(|pool| pool.intra_tier_strategy.canonical() != scheduler_proto::IntraTierStrategy::Balanced)
+        {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
                     let canon_model = gateway_proto::session_identity::canonical_model_for_session(
@@ -2678,7 +2683,7 @@ impl FailoverRunner {
             panel_diagnostics,
             is_ephemeral_probe,
             has_stable_scheduler_session,
-            has_direct_continuation_binding,
+            direct_continuation_conversation_id,
             account_cap,
             max_switches,
             eff_cfg,
@@ -2866,29 +2871,53 @@ impl FailoverRunner {
         } else {
             ctx.request_id.clone()
         };
-        let turn_session = (model_family == ModelFamily::Gemini
-            && has_stable_scheduler_session
+        // Scope Gemini turn serialization keys with `account_id = ""` so cross-account
+        // failover keeps the exact same lock identity. When derived sessions skip SessionGate,
+        // lock only the resolved direct continuation `conversation_id` so parallel branches
+        // sharing a derived `scheduler_session_id` run concurrently while the same branch still
+        // serializes. Explicit/gated sessions keep `session_id` AND also lock any resolved
+        // `conversation_id` so mixed derived/explicit continuations share a common lock key.
+        let direct_conv_id = direct_continuation_conversation_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let turn_sessions = if model_family == ModelFamily::Gemini
             && !is_ephemeral_probe
-            && (!derived_skip_session_gate || has_direct_continuation_binding))
-            .then(|| {
-                let owner = ctx
-                    .api_key
-                    .owner_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
-                    .map(|id| format!("user:{id}"));
+            && (has_stable_scheduler_session || direct_conv_id.is_some())
+        {
+            let owner = ctx
+                .api_key
+                .owner_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                .map(|id| format!("user:{id}"));
+            let api_key = if ctx.api_key.id.is_empty() {
+                "anon"
+            } else {
+                ctx.api_key.id.as_str()
+            };
+            let scope = |seed: &str| {
                 derive_scoped_gemini_conversation_id(
                     owner.as_deref(),
                     Some(origin_pool_id.as_str()),
-                    Some(if ctx.api_key.id.is_empty() {
-                        "anon"
-                    } else {
-                        ctx.api_key.id.as_str()
-                    }),
+                    Some(api_key),
                     "",
-                    session_id.as_str(),
+                    seed,
                 )
-            });
+            };
+            let mut keys = Vec::with_capacity(2);
+            if has_stable_scheduler_session && !derived_skip_session_gate {
+                keys.push(scope(session_id.as_str()));
+            }
+            if let Some(conv_id) = direct_conv_id {
+                let conv_key = scope(conv_id);
+                if !keys.contains(&conv_key) {
+                    keys.push(conv_key);
+                }
+            }
+            keys
+        } else {
+            Vec::new()
+        };
 
         Ok(UnifiedLoopPolicy {
             redaction_enabled,
@@ -2914,7 +2943,7 @@ impl FailoverRunner {
             gap_canonical_model,
             sched_model,
             scheduler_request_id,
-            turn_session,
+            turn_sessions,
         })
     }
 }
@@ -3129,7 +3158,7 @@ pub(super) struct UnifiedLoopPolicyInput<'a> {
     pub(super) panel_diagnostics: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
-    pub(super) has_direct_continuation_binding: bool,
+    pub(super) direct_continuation_conversation_id: Option<&'a str>,
     pub(super) account_cap: usize,
     pub(super) max_switches: usize,
     pub(super) eff_cfg: &'a FailoverConfig,
@@ -3159,7 +3188,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) gap_canonical_model: Option<&'static str>,
     pub(super) sched_model: std::borrow::Cow<'a, str>,
     pub(super) scheduler_request_id: CompactString,
-    pub(super) turn_session: Option<String>,
+    pub(super) turn_sessions: Vec<String>,
 }
 
 const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;

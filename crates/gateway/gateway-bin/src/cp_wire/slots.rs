@@ -1139,6 +1139,10 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         log_trash_maintenance("startup", &trash.maintain());
         match mirror.reconcile_startup(&vm_store).await {
             Ok(r) => {
+                if let Err(e) = vm2_panel::handlers::slots::sched::recover_pending_drains(&vm_store)
+                {
+                    tracing::warn!(kind = ?e.kind(), "[slots] panel drain recovery failed");
+                }
                 tracing::info!(
                     upserted = r.upserted,
                     rebuilt = r.rebuilt,

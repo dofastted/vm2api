@@ -38,6 +38,7 @@ import {
   windowLeft,
 } from './vm-brief-model'
 import {
+  CodexCreditSummary,
   HealthPulse,
   KernelTag,
   LeftTrack,
@@ -301,6 +302,7 @@ const Tile = memo(function Tile({
         </p>
       )}
       <TileQuota vm={vm} now={now} detail={detail} />
+      <CodexCreditSummary vm={vm} now={now} />
       {detail ? <TileDetail vm={vm} onOpen={onOpen} /> : null}
     </div>
   )

@@ -58,6 +58,8 @@ x-api-key: sk-vm-…
 OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
 `/v1/models` 列出的图像模型也可直接用在 `/v1/chat/completions` 与 `/v1/responses`：网关取最后一条 user 消息的文本作 prompt，经内置 Images 通道调用（该消息带 `image_url` / `input_image` 时走 `/images/edits`，否则 `/images/generations`）；顶层 `size`、`quality`、`background`、`output_format`、`output_compression`、`moderation`、`n`、`input_fidelity` 原样带上。Chat 返回 Markdown 图片（`![image 1](data:image/png;base64,…)`），Responses 返回 `image_generation_call` 输出项；`stream: true` 时等待期间发 SSE 注释保活。日志按 Images 行（`openai.images`）计费。
 
+使用生图专用密钥时，若 Codex 共享内核明确要求重新授权，网关会向调度器报告凭据失效。只有内核确认操作未发往上游且换号策略允许时，网关才会在原授权池内换一个可用槽位，最多一次，沿用原模型和同一笔计费预占。已发送或发送状态不明时不会换号重放。未恢复的 401 在响应提交前仍返回 `503 pool_unavailable`。
+
 别名路径（无 `/v1` 前缀）与上表相同处理函数。
 
 ### 音频转录 `/v1/audio/transcriptions`
@@ -201,6 +203,10 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 体大小上限由设置 → 系统 → 请求体上限决定（`failover.max_request_mib`，未设置时入口与槽内 kernel 均为 32 MiB；Claude、GPT 与 Gemini 共用该值，指定走 Google 官方接口（`/v1/google-ai-plan/*`）的请求除外）。网关进程天花板是 `KIN_MAX_BODY`（默认 128MB），面板值不能超过它。超限在选号之前返回 `413 body_too_large`；Codex 转发还会按包含 headers/session/request_id 的实际序列化 envelope 检查槽内限额；封装后超限或内核返回的纯文本 413 均报告 `413 body_too_large`。改完保存后，各槽 kernel 在没有请求时重启一次才生效。
 
+统一 HTTP 推理入口（含 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`）单独计算上传时间。已验证的请求连续一个空闲时限（通常为 55 秒）没有收到新数据就会超时。上传总时间上限为 `min(空闲时限 + 已收字节数 ÷ 16 KiB/s, 600 秒)`。按解压前的实际字节数计算，分块上传也适用。未验证的请求仍受原截止时间限制。上传结束后，鉴权已用的时间仍计入派发预算，生图桥接仍沿用生图总时限。
+
+上传超时返回 `504 gateway_timeout`。开启请求日志时，已验证的上传失败可在 `GET /v1/me/usage` 的 `recent.items` 查询，用响应头 `x-kin-ingress-id` 对应 `request_id`。这类失败不派发上游、不计费。运维可在 `usage_logs.error_details` 查看 `stage`、`bytes_read`、`content_length` 和 `elapsed_ms`。
+
 ## Messages
 
 ```bash
@@ -221,7 +227,21 @@ curl -sS http://127.0.0.1:8787/v1/messages \
 
 非官方入站会被改写成配置选定的 persona system 再发给上游；**回包不带改写后的 system**。`persona_preset=official` 保留 billing、identity、调用方 agent prompt（若有）和调用方 system；`persona_preset=official_full` 才固定追加完整 Claude Code agent prompt。非官方 `usage` 按「没有 persona system、没有注入 tools」估算。官方 Claude Code 四闸全过则体不改、usage 不藏。
 
-上面这套改写对每个 Anthropic API 地址可单独关掉：地址的 `body_policy` 为 `persona`（缺省）时照上述执行；设为 `caller` 则原样转发调用方自带的 `system`、计费标记与工具身份，不注入人设、persona 隐藏用量记 0。只有运维能在面板「API 渠道」里改它，请求头和请求体都无法开启。它**只影响人设注入** —— 风控审查、Key 配额、模型映射、预算下限、代理与认证照旧，上游的拒绝也照旧透出。适用于上游自己读取这些块的地址（例如上游按调用方计费标记判断额度）。
+运维可在「API 渠道」为 Anthropic API 地址选择 `body_policy=caller`，恢复 `persona`（默认）即可关闭。请求头和请求体都不能开启它。该设置只适用于直连 API 地址。Claude VM、CRAG 和跨协议转换仍使用各自的协议处理流程。
+
+同协议 Messages 请求在完成鉴权、风控、调度和清洗后，只有首次尝试、池提示词透传且不需要策略改写时，才复用原始 JSON 字节，包括未知字段、转义、空白和调用方已有的计费标记。模型映射、预算下限、缓存纠正、工具修复、脱敏、换号、签名清理等优先，发生冲突时按构建器结果发送，可能丢失未建模字段。保留同账号合法签名还需要 `compatibility.preserve_thinking_signatures=true`，签名替换策略也必须允许原值。不能从缺失的签名或密文推导原值。
+
+该地址仅接收白名单中的客户端头，包括 User-Agent、x-app、部分 Stainless SDK 头、Claude Code 会话、代理标识和请求类别。Beta 仍按端点协商。凭据由网关配置，Cookie、客户端 IP、Host 和逐跳头不从客户端复制。中继已删除的头不会根据 `OfficialProxied`、提示词或调度会话补写。原有 `claude_code_only` 和可信中继校验照常执行。客户端特征分类不能证明中继身份。
+
+原生 SSE 路径保留公开注释、id、retry、空帧、ping 和行尾。Realtime 在首次业务事件前暂存，Verified 在完成校验后交付。内部控制事件仍被消费，错误映射、断流处理、帧大小限制和用量统计仍生效。该路径关闭选定端点后的合成心跳。队列心跳可能在调度完成前发出，隔离验收可设置 `routing.failover.stream_keepalive_ms=0`，这会影响该实例其他流，恢复原值即可回退。长静默仍受网关截止时间、上游空闲超时和外部代理超时约束。比对解压后的实体字节，HTTP 分块边界不参与比对。`count_tokens` 仍由网关本地估算。
+
+同协议直连 `caller` 收到 `Content-Encoding: gzip` 时增量解压，移除压缩编码和压缩长度，校验失败或压缩数据截断按上游读错误处理。
+
+检查原生 SSE 时识别 UTF-8 BOM，保留公开帧的原始字节。重复 `event` 覆盖内部事件名、JSON 顶层重复 `type` 或分隔符含无法区分字段边界的单独 CR 时，网关按协议错误停止转发该帧，避免原文包含被覆盖的控制信息。普通 LF、CRLF 和内容块自身的嵌套 `type` 仍受支持。
+
+上游传输异常中断时，已提交、无内容改写且未启用内部交接的 Realtime 直连 `caller` 流，在结束或错误事件之前可原样送出一种残片。它必须是单独一行 `data:`，JSON 仅写到首个 `"type"` 字符串内部，已包含完整的 `message_` 或 `content_block_` 事件族名且仍匹配公开生命周期事件的前缀。带其他字段、转义、内部标记、错误或无法判定的残片均丢弃。不补换行或结束事件，仍按断流和已观察到的用量结算。
+
+Realtime 已提交后，若无需身份、工具、人设等改写且未启用内部交接，无法解析的无名 data 和未知公开事件（如 `broken`、`tail`）保留原始字节，包括 CRLF 和 EOF 残片。网关继续读取后续用量和结束事件，每条流至多记录一次解析告警，不记录正文。损坏帧中任一事件名属于内部控制、消息生命周期、ping 或错误事件，或数据含类型、错误标记或 Unicode 转义时，仍按协议错误处理。缺少终止事件时，容错转发过的残片不能作为完成凭据。首帧和 Verified 校验不放宽。
 
 注意本页的「API 渠道测试」不走上述人设链路，它自建一个最简 Messages 请求。所以**面板测试通过不能推断托管 Key 正式入口的请求形状**；要比对两者，先确认该地址的 `body_policy`。
 

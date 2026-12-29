@@ -435,7 +435,9 @@ impl AccountsRepo {
             let mut cols_b: Vec<Vec<i64>> = vec![Vec::new(); 5];
             let mut extras = Vec::new();
             let mut created = Vec::new();
-            let mut updated = Vec::new();
+            // The hot copy may still carry the row timestamp read at startup. A dirty quota
+            // batch is a new write, just like AccountsRepo::save.
+            let updated = vec![now.clone(); accounts.len()];
             for acc in accounts.values() {
                 let id = acc
                     .get("account_id")
@@ -475,7 +477,6 @@ impl AccountsRepo {
                 }
                 extras.push(build_extra(acc));
                 created.push(acc_str(acc, "created_at").unwrap_or_else(|| now.clone()));
-                updated.push(acc_str(acc, "updated_at").unwrap_or_else(|| now.clone()));
             }
             c.execute(
                 "INSERT INTO accounts (id, vm_id, email, name, platform, type, status, concurrency, concurrency_override, \

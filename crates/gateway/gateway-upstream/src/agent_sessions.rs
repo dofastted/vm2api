@@ -1421,7 +1421,7 @@ pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
 /// repeats a key (e.g. `error`, `type`, or `code`). Replay eligibility MUST inspect a tree
 /// verified free of duplicate keys so shadowed execution artifacts or conflicting codes
 /// always fail closed.
-fn parse_json_rejecting_duplicate_keys(bytes: &[u8]) -> Option<Value> {
+pub(crate) fn parse_json_rejecting_duplicate_keys(bytes: &[u8]) -> Option<Value> {
     struct StrictJsonValue(Value);
 
     impl<'de> Deserialize<'de> for StrictJsonValue {

@@ -1243,6 +1243,7 @@ pub fn register(
     // `/specs` pinned copies whose slot has no record and no recycle-bin entry left.
     let trash = Arc::clone(&slots.trash);
     let identity = Arc::clone(&slots.identity);
+    let vm_store = Arc::clone(&slots.vm_store);
     runner.register(
         JobSpec::leader("slot-trash-maintain", Duration::from_secs(600))
             .initial_delay(Duration::from_secs(600))
@@ -1250,8 +1251,15 @@ pub fn register(
         job(move |_ctx| {
             let t = Arc::clone(&trash);
             let id = Arc::clone(&identity);
+            let store = Arc::clone(&vm_store);
             async move {
                 let (m, pins) = tokio::task::spawn_blocking(move || {
+                    // A previous leader may have exited after the startup scan.
+                    if let Err(e) =
+                        vm2_panel::handlers::slots::sched::recover_pending_drains(&store)
+                    {
+                        tracing::warn!(kind = ?e.kind(), "[slots] panel drain recovery failed");
+                    }
                     let m = t.maintain();
                     let pins = vm2_slot::identity::custom_spec::sweep_orphan_slot_pins(
                         &id.project_root,

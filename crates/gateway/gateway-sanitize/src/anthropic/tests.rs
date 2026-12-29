@@ -2848,6 +2848,33 @@ fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
 }
 
 #[test]
+fn windows_home_with_multibyte_virtual_cwd_uses_default_home() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.items
+        .push(FlatItem::user_text(0, "/home/alice/notes.txt"));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-win32");
+    ctx.home_path_unify = false;
+    ctx.virtual_cwd = Some(r"D:\work项目".to_owned());
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+        panic!("expected user text");
+    };
+    assert_eq!(text, r"C:\Users\user\notes.txt");
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(text),
+        "/home/alice/notes.txt"
+    );
+}
+
+#[test]
 fn virtual_cwd_preserves_multibyte_whitespace_and_remote_urls() {
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,

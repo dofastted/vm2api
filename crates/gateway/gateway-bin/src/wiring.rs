@@ -901,7 +901,7 @@ enum GeminiRefresh {
 #[derive(Clone, Debug, Default)]
 struct GeminiHostCache {
     refresh: GeminiRefresh,
-    deferred_post_mutation: u32,
+    deferred_post_mutation: bool,
     inventory: GeminiHostInventory,
     // Only remember whether this host served environments. Socket removal
     // still revokes every grant, and an authoritative empty list clears this.
@@ -1287,7 +1287,7 @@ struct GatheredTopology {
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
     cluster_node_ids: HashSet<String>,
-    gemini_retry: Option<(u64, u64)>,
+    gemini_inventory_stale: bool,
     gemini_inventory_unavailable: bool,
     gemini_host_profiles: HashMap<String, Arc<gateway_store::GeminiEnvHostProfile>>,
     /// Whether `input.codex_runtime` was read (an empty map then means no rows).
@@ -1927,7 +1927,12 @@ impl RustTopologyController {
 
         // Resolve Gemini host snapshot FIRST so any `/list` probe result (success or transient
         // error) updates cache freshness and backoff even when PG metadata fails in the same cycle.
-        let (gemini_host_opt, gemini_retry, awaiting_inventory, gemini_inventory_unavailable) = {
+        let (
+            gemini_host_opt,
+            gemini_inventory_stale,
+            awaiting_inventory,
+            gemini_inventory_unavailable,
+        ) = {
             let mut cache = self.inner.gemini_host.lock();
             let resolved = match gemini_fetch_opt {
                 Some(fetch) => {
@@ -1953,29 +1958,26 @@ impl RustTopologyController {
                 }
                 None => (cache.cached_view(), cache.pending_retry()),
             };
-            if cache.refresh == GeminiRefresh::Requested {
-                // A newer mutation raced both reads. Defer once for a coherent pair, then
-                // publish the valid fetched view while keeping Requested set so the follow-up
-                // wake still reconciles — prevents continuous mutations from starving callers
-                // with 503 snapshot_unavailable.
-                if resolved.0.is_none() || cache.deferred_post_mutation < 1 {
-                    cache.deferred_post_mutation = cache.deferred_post_mutation.saturating_add(1);
-                    return Err(PgGatherError {
-                        failed_query: "gemini_host_list",
-                        error: "waiting for post-mutation inventory".into(),
-                        now_u64,
-                    });
-                }
-                cache.deferred_post_mutation = 0;
-            } else {
-                cache.deferred_post_mutation = 0;
+            // Defer once per publication. Without a view we still need to revoke
+            // expired grants, even if another mutation races every /list.
+            let raced = cache.refresh == GeminiRefresh::Requested;
+            if raced && !cache.deferred_post_mutation {
+                cache.deferred_post_mutation = true;
+                return Err(PgGatherError {
+                    failed_query: "gemini_host_list",
+                    error: "waiting for post-mutation inventory".into(),
+                    now_u64,
+                });
             }
+            // Even a successful /list can include a new environment before its
+            // owner is visible to the parallel PG read. Never expand grants on that pair.
+            let stale = resolved.1.is_some() || (raced && resolved.0.is_some());
             let unavailable =
                 resolved.0.is_none() && (resolved.1.is_some() || cache.had_environments);
             (
                 resolved.0,
-                resolved.1,
-                cache.refresh == GeminiRefresh::AwaitingInventory,
+                stale,
+                cache.refresh != GeminiRefresh::Current,
                 unavailable,
             )
         };
@@ -2070,7 +2072,7 @@ impl RustTopologyController {
             &proxy_rows,
             ipv6_enabled,
         );
-        if gemini_retry.is_some() {
+        if gemini_inventory_stale {
             // The host cache proves neither current membership nor permission to reopen.
             // Delete removes the owner, preferences and PG pool memberships. Never infer
             // a platform grant from a missing tenant row while the host is unavailable.
@@ -2204,7 +2206,7 @@ impl RustTopologyController {
             daily_gate_enabled,
             codex_daily_gate_enabled,
             cluster_node_ids,
-            gemini_retry,
+            gemini_inventory_stale,
             gemini_inventory_unavailable,
             gemini_host_profiles,
             codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
@@ -2287,7 +2289,7 @@ impl RustTopologyController {
     /// Hand the probed models of every Google account to the model list. While the host cannot be
     /// read the last answer stays, so the list does not shrink with it.
     fn publish_gemini_models(&self, gathered: &GatheredTopology) {
-        if gathered.gemini_retry.is_some() {
+        if gathered.gemini_inventory_stale {
             return;
         }
         let models = gathered.input.gemini_envs.iter().filter_map(|env| {
@@ -2315,7 +2317,7 @@ impl RustTopologyController {
     /// Hand the runtime OS/home profile of every Gemini host environment (`POST /list`) to the
     /// data plane. While the host cannot be read the last answer stays.
     fn publish_gemini_host_profiles(&self, gathered: &GatheredTopology) {
-        if gathered.gemini_retry.is_some() {
+        if gathered.gemini_inventory_stale {
             return;
         }
         self.inner
@@ -2345,7 +2347,7 @@ impl RustTopologyController {
             omit_dynamic_quota: true,
             // Rust Gemini data plane does not yet natively poll/report CRAGGemini `/health`
             // `runtime_max_concurrency`, `kernel_busy`, and `model_group_quotas`.
-            omit_gemini_dynamic: gathered.gemini_retry.is_some(),
+            omit_gemini_dynamic: gathered.gemini_inventory_stale,
             pool: Some(pool_cfg),
         };
         // A successful empty PG read means the last exit was removed. Query errors abort gather.
@@ -2479,7 +2481,7 @@ impl RustTopologyController {
                 // A stale heartbeat may revoke, but never clear a live gate, quota
                 // or authoritative model table. Handover load is read separately.
                 Ok(update)
-                    if gathered.gemini_retry.is_some()
+                    if gathered.gemini_inventory_stale
                         && update.node_key.starts_with("gemini_env:") =>
                 {
                     nodes.push(NodeTelemetryUpdate {
@@ -2568,7 +2570,7 @@ impl RustTopologyController {
         // before `build_config_snapshot` when Gemini is still transiently failing and nothing
         // drifted. A pending `config_dirty` rebuild ALWAYS runs `build_config_snapshot`!
         let config_dirty = self.inner.config_retry.lock().dirty;
-        if reason == "gemini_host_retry" && !config_dirty && gathered.gemini_retry.is_some() {
+        if reason == "gemini_host_retry" && !config_dirty && gathered.gemini_inventory_stale {
             let prev = self.inner.last.lock().clone();
             if let Some(prev) = prev {
                 let drifted = previous.raw.gemini_inventory_unavailable
@@ -2612,7 +2614,7 @@ impl RustTopologyController {
                 );
             }
         }
-        if gathered.gemini_retry.is_some() {
+        if gathered.gemini_inventory_stale {
             restrict_stale_gemini(&mut snap, &previous);
         }
         let node_count = snap.nodes.len();
@@ -2667,6 +2669,8 @@ impl RustTopologyController {
             let Some(updated) = self.push_telemetry(&gathered, false) else {
                 return false;
             };
+            // A tick can gather twice before it publishes. Keep any newer request pending.
+            self.inner.gemini_host.lock().deferred_post_mutation = false;
             self.inner.config_retry.lock().clear();
             self.inner
                 .auto_tier_checked_at
@@ -6996,6 +7000,109 @@ mod tests {
         assert!(engine.health().bootstrapped);
         assert!(engine.acquire(request).await.is_ok());
         assert_eq!(port.state.lock().hydrated_versions.len(), 3);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    async fn raced_metadata_sync(ctrl: &RustTopologyController, port: &MockTopologyPort) -> bool {
+        // Poll the sync up to the suspended /list before delivering the next mutation.
+        port.state.lock().gemini_delay = Duration::from_millis(1);
+        let before = port.state.lock().gemini_fetch_count;
+        let (published, ()) = tokio::join!(biased;
+            ctrl.sync_topology("metadata_wake"),
+            async {
+                assert_eq!(port.state.lock().gemini_fetch_count, before + 1);
+                ctrl.inner.gemini_host.lock().refresh = GeminiRefresh::Requested;
+            }
+        );
+        published
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_mutation_wakes_cannot_starve_inventory_revocation() {
+        let tmp = std::env::temp_dir().join(format!("topology-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![make_test_gemini_env("gone")],
+                vec![("gone".into(), "tenant".into())],
+                None,
+            )),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        assert!(ctrl.sync_topology("startup").await);
+        let key = "gemini_env:gone";
+        assert!(engine.config_snapshot().get_node(key).is_some());
+
+        for fetch in [
+            GeminiHostListFetch::SocketAbsent,
+            GeminiHostListFetch::TransientError("timeout"),
+        ] {
+            port.state.lock().gemini_fetch = fetch;
+            let version = engine.config_snapshot().config_version();
+            assert!(!raced_metadata_sync(&ctrl, &port).await);
+            assert!(ctrl.inner.config_retry.lock().dirty);
+            assert!(
+                raced_metadata_sync(&ctrl, &port).await,
+                "a second wake must publish revocations"
+            );
+            let snap = engine.config_snapshot();
+            assert!(snap.config_version() > version);
+            assert!(snap.raw.gemini_inventory_unavailable);
+            assert!(snap.get_node(key).is_none());
+            assert!(!port.state.lock().scope_accounts.contains_key(key));
+            assert!(!ctrl.inner.config_retry.lock().dirty);
+            assert_eq!(
+                ctrl.inner.gemini_host.lock().refresh,
+                GeminiRefresh::Requested
+            );
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_mutation_wakes_publish_without_granting_an_unconfirmed_environment() {
+        let tmp = std::env::temp_dir().join(format!("topology-owner-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(MockTopologyState::healthy_with(
+                vec![make_test_gemini_env("known")],
+                vec![("known".into(), "tenant".into())],
+                None,
+            )),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, port.clone(), 20);
+        assert!(ctrl.sync_topology("startup").await);
+        let version = engine.config_snapshot().config_version();
+        // The host already lists the new environment but the owner write missed this PG read.
+        port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
+            environments: vec![make_test_gemini_env("known"), make_test_gemini_env("new")],
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+        });
+        assert!(!raced_metadata_sync(&ctrl, &port).await);
+        assert!(raced_metadata_sync(&ctrl, &port).await);
+        let snap = engine.config_snapshot();
+        assert!(snap.config_version() > version);
+        assert!(snap.get_node("gemini_env:known").is_some());
+        assert!(snap.get_node("gemini_env:new").is_none());
+        assert_gemini_grant(&engine, gemini_request("tenant")).await;
+        assert!(
+            !port
+                .state
+                .lock()
+                .scope_accounts
+                .contains_key("gemini_env:new")
+        );
+        port.state.lock().owners_res = Ok(vec![
+            ("known".into(), "tenant".into()),
+            ("new".into(), "other".into()),
+        ]);
+        assert!(ctrl.sync_topology("metadata_wake").await);
+        let snap = engine.config_snapshot();
+        assert_eq!(
+            snap.get_node("gemini_env:new").unwrap().owner_id.as_deref(),
+            Some("other")
+        );
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

@@ -1393,6 +1393,7 @@ dependencies = [
  "chrono",
  "compact_str",
  "dashmap",
+ "flate2",
  "futures-util",
  "gateway-ir",
  "gateway-platform",
