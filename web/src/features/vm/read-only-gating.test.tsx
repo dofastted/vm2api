@@ -153,6 +153,28 @@ describe('VM page read-only gating follows panel capabilities', () => {
     expect(page('user', LAYOUTS.table())).toContain('role="switch"')
     expect(page('user', LAYOUTS.brief())).toContain('role="switch"')
   })
+
+  it('only shows Codex snapshots where the drawer allows them, without mounting quota actions', () => {
+    const vm: Vm = {
+      id: 'vm-01',
+      platform: 'openai',
+      codex_credits: { balance: '1234' },
+      reset_credits: { available_count: 3 },
+    }
+    for (const List of [Table, Brief]) {
+      for (const role of ['admin', 'user']) {
+        const markup = page(role, <List vms={[vm]} />)
+        expect(markup).toContain('1,234 积分')
+        expect(markup).toContain('3 张')
+        expect(markup).not.toMatch(/使用重置券|刷新额度和积分/)
+      }
+      expect(page('guest', <List vms={[vm]} />)).not.toMatch(/1,234 积分|3 张/)
+      expect(page('admin', <List vms={[{ ...vm, siwc: {} }]} />)).not.toMatch(
+        /1,234 积分|3 张/
+      )
+    }
+    expect(mutatingCalls()).toEqual([])
+  })
 })
 
 describe('shared components outside VmActionsProvider read the page capability', () => {
