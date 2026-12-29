@@ -368,6 +368,7 @@ fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::Attem
         Value::String(s) => {
             let restored = id_map.restore_virtual_paths_in_text(s);
             let restored = id_map.restore_git_shas_in_text(&restored);
+            let restored = id_map.restore_brand_aliases_in_text(&restored);
             if restored != *s {
                 *s = restored;
                 true

@@ -359,7 +359,7 @@ pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
-    NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata,
+    NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata, SessionBrandStore,
     SessionHomePathStore, ToolContinuationBlockReason,
 };
 pub(crate) use session_stores::{
@@ -2197,6 +2197,7 @@ impl FailoverRunner {
                     session_acp,
                     mut pending_sanitizer_commit,
                     mut pending_home_path_commit,
+                    mut pending_brand_commit,
                     attempt_continuation_call_ids,
                     attempt_base_gemini_conv_id,
                     attempt_routed_gemini_conv_id,
@@ -4456,6 +4457,12 @@ impl FailoverRunner {
                                     self.session_home_paths()
                                         .record_shared(sk.clone(), Arc::clone(&hp.state));
                                 }
+                                if let Some(br) = pending_brand_commit.take()
+                                    && let Some(ref sk) = br.session_key
+                                {
+                                    self.session_brands()
+                                        .record_shared(sk.clone(), Arc::clone(&br.state));
+                                }
                                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                     hb.stop();
                                 }
@@ -4715,6 +4722,12 @@ impl FailoverRunner {
                             {
                                 self.session_home_paths()
                                     .record_shared(sk.clone(), Arc::clone(&hp.state));
+                            }
+                            if let Some(br) = pending_brand_commit.take()
+                                && let Some(ref sk) = br.session_key
+                            {
+                                self.session_brands()
+                                    .record_shared(sk.clone(), Arc::clone(&br.state));
                             }
                             if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                 hb.stop();
@@ -5734,6 +5747,12 @@ impl FailoverRunner {
                             self.session_home_paths()
                                 .record_shared(sk.clone(), Arc::clone(&hp.state));
                         }
+                        if let Some(br) = pending_brand_commit.take()
+                            && let Some(ref sk) = br.session_key
+                        {
+                            self.session_brands()
+                                .record_shared(sk.clone(), Arc::clone(&br.state));
+                        }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         if let Some(ticket) = &session_confirmation {
                             ticket.commit(self.auth_store().as_ref()).await;
@@ -6340,6 +6359,12 @@ impl FailoverRunner {
                     {
                         self.session_home_paths()
                             .record_shared(sk.clone(), Arc::clone(&hp.state));
+                    }
+                    if let Some(br) = pending_brand_commit.take()
+                        && let Some(ref sk) = br.session_key
+                    {
+                        self.session_brands()
+                            .record_shared(sk.clone(), Arc::clone(&br.state));
                     }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     if let Some(ticket) = &session_confirmation {

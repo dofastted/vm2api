@@ -99,6 +99,8 @@ struct TextRewriteAcCache {
     redactions: Option<Arc<CompiledAcTable>>,
     virtual_paths: Option<Arc<CompiledPathAcTable>>,
     virtual_paths_json: Option<Arc<CompiledPathAcTable>>,
+    tool_dirs: Option<Arc<CompiledAcTable>>,
+    brand_aliases: Option<Arc<CompiledAcTable>>,
     git_shas: Option<Arc<CompiledAcTable>>,
 }
 
@@ -110,6 +112,12 @@ pub struct AttemptIdMap {
     tool_params_to_upstream: HashMap<(String, String), String>,
     tool_params_to_client: HashMap<(String, String), String>,
     virtual_paths: BidirectionalMap,
+    /// Reversible third-party tool directory segment mappings (e.g. `.claude/ext/d1` <-> `.cursor`),
+    /// applied right after home/drive/WSL path restoration so cross-OS tails are also restored.
+    tool_dir_aliases: BidirectionalMap,
+    /// Session-scoped reversible brand aliases (e.g. `Claude Code` <-> `Cursor`,
+    /// `Claude Code Profile-1` <-> `DeepSeek`).
+    brand_aliases: BidirectionalMap,
     git_shas: BidirectionalMap,
     /// `placeholder -> raw_sensitive_secret` (never printed in `Debug` output).
     redaction_placeholder_to_secret: HashMap<String, String>,
@@ -128,6 +136,8 @@ impl Clone for AttemptIdMap {
             tool_params_to_upstream: self.tool_params_to_upstream.clone(),
             tool_params_to_client: self.tool_params_to_client.clone(),
             virtual_paths: self.virtual_paths.clone(),
+            tool_dir_aliases: self.tool_dir_aliases.clone(),
+            brand_aliases: self.brand_aliases.clone(),
             git_shas: self.git_shas.clone(),
             redaction_placeholder_to_secret: self.redaction_placeholder_to_secret.clone(),
             redaction_secret_to_placeholder: self.redaction_secret_to_placeholder.clone(),
@@ -144,6 +154,8 @@ impl PartialEq for AttemptIdMap {
             && self.tool_params_to_upstream == other.tool_params_to_upstream
             && self.tool_params_to_client == other.tool_params_to_client
             && self.virtual_paths == other.virtual_paths
+            && self.tool_dir_aliases == other.tool_dir_aliases
+            && self.brand_aliases == other.brand_aliases
             && self.git_shas == other.git_shas
             && self.redaction_placeholder_to_secret == other.redaction_placeholder_to_secret
             && self.redaction_secret_to_placeholder == other.redaction_secret_to_placeholder
@@ -160,6 +172,8 @@ impl fmt::Debug for AttemptIdMap {
             .field("tool_names_count", &self.tool_names.len())
             .field("tool_params_count", &self.tool_params_to_upstream.len())
             .field("virtual_paths_count", &self.virtual_paths.len())
+            .field("tool_dir_aliases_count", &self.tool_dir_aliases.len())
+            .field("brand_aliases_count", &self.brand_aliases.len())
             .field("git_shas_count", &self.git_shas.len())
             .field(
                 "redaction_entries",
@@ -181,6 +195,10 @@ impl AttemptIdMap {
             && self.tool_params_to_upstream.is_empty()
             && self.virtual_paths.is_empty()
             && self.virtual_paths.upstream_to_client.is_empty()
+            && self.tool_dir_aliases.is_empty()
+            && self.tool_dir_aliases.upstream_to_client.is_empty()
+            && self.brand_aliases.is_empty()
+            && self.brand_aliases.upstream_to_client.is_empty()
             && self.git_shas.is_empty()
             && self.redaction_placeholder_to_secret.is_empty()
             && self.tool_id_seed.is_none()
@@ -253,6 +271,10 @@ impl AttemptIdMap {
     pub fn has_text_path_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
             || !self.virtual_paths.upstream_to_client.is_empty()
+            || !self.tool_dir_aliases.is_empty()
+            || !self.tool_dir_aliases.upstream_to_client.is_empty()
+            || !self.brand_aliases.is_empty()
+            || !self.brand_aliases.upstream_to_client.is_empty()
             || !self.git_shas.is_empty()
     }
 
@@ -316,12 +338,17 @@ impl AttemptIdMap {
 
     // --- Virtual CWD / Path Mappings ---
 
-    /// Fast O(1) check whether any text-level rewrite (virtual paths, Git SHAs, or redactions)
-    /// is registered. Tool-ID / tool-name mappings and `tool_id_seed` do NOT trigger text scans.
+    /// Fast O(1) check whether any text-level rewrite (virtual paths, tool dirs, brand aliases,
+    /// Git SHAs, or redactions) is registered. Tool-ID / tool-name mappings and `tool_id_seed` do
+    /// NOT trigger text scans.
     #[inline]
     pub fn has_text_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
             || !self.virtual_paths.upstream_to_client.is_empty()
+            || !self.tool_dir_aliases.is_empty()
+            || !self.tool_dir_aliases.upstream_to_client.is_empty()
+            || !self.brand_aliases.is_empty()
+            || !self.brand_aliases.upstream_to_client.is_empty()
             || !self.git_shas.is_empty()
             || !self.redaction_placeholder_to_secret.is_empty()
     }
@@ -345,9 +372,21 @@ impl AttemptIdMap {
                 cur = Cow::Owned(replaced);
             }
         }
+        if !self.tool_dir_aliases.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_tool_dirs_ac();
+            if let Some(replaced) = apply_compiled_tool_dir_ac(&cur, &table, false) {
+                cur = Cow::Owned(replaced);
+            }
+        }
         if !self.git_shas.upstream_to_client.is_empty() {
             let table = self.get_or_compile_git_shas_ac();
             if let Some(replaced) = apply_compiled_ac(&cur, &table, ReplacementContext::GitSha) {
+                cur = Cow::Owned(replaced);
+            }
+        }
+        if !self.brand_aliases.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_brand_aliases_ac();
+            if let Some(replaced) = apply_compiled_brand_ac(&cur, &table, false) {
                 cur = Cow::Owned(replaced);
             }
         }
@@ -390,6 +429,26 @@ impl AttemptIdMap {
         compiled
     }
 
+    fn get_or_compile_tool_dirs_ac(&self) -> Arc<CompiledAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.tool_dirs {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_ac_table(&self.tool_dir_aliases.upstream_to_client));
+        guard.tool_dirs = Some(Arc::clone(&compiled));
+        compiled
+    }
+
+    fn get_or_compile_brand_aliases_ac(&self) -> Arc<CompiledAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.brand_aliases {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_ac_table(&self.brand_aliases.upstream_to_client));
+        guard.brand_aliases = Some(Arc::clone(&compiled));
+        compiled
+    }
+
     fn get_or_compile_git_shas_ac(&self) -> Arc<CompiledAcTable> {
         let mut guard = self.ac_cache.lock();
         if let Some(ref existing) = guard.git_shas {
@@ -398,6 +457,134 @@ impl AttemptIdMap {
         let compiled = Arc::new(compile_ac_table(&self.git_shas.upstream_to_client));
         guard.git_shas = Some(Arc::clone(&compiled));
         compiled
+    }
+
+    /// Records a bidirectional third-party tool directory segment mapping (e.g. `.cursor` <->
+    /// `.claude/ext/d1`, `.gemini/antigravity` <-> `.claude/ext/d2`), automatically registering
+    /// POSIX, Windows backslash, and JSON double-backslash reverse aliases.
+    pub fn record_tool_dir_mapping(
+        &mut self,
+        client_dir: impl Into<String>,
+        slot_dir: impl Into<String>,
+    ) {
+        let c = client_dir.into();
+        let u = slot_dir.into();
+        if c.is_empty() || u.is_empty() || c == u {
+            return;
+        }
+        let c_posix = c.replace('\\', "/");
+        let u_posix = u.replace('\\', "/");
+        self.tool_dir_aliases
+            .insert(c_posix.clone(), u_posix.clone());
+        let u_bs = u_posix.replace('/', "\\");
+        let c_bs = c_posix.replace('/', "\\");
+        if u_bs != u_posix {
+            self.tool_dir_aliases
+                .upstream_to_client
+                .entry(u_bs.clone())
+                .or_insert_with(|| c_bs.clone());
+        }
+        let u_json_bs = u_bs.replace('\\', "\\\\");
+        if u_json_bs != u_bs && u_json_bs != u_posix {
+            self.tool_dir_aliases
+                .upstream_to_client
+                .entry(u_json_bs)
+                .or_insert(c_bs);
+        }
+        self.ac_cache.get_mut().tool_dirs = None;
+    }
+
+    pub fn has_tool_dir_aliases(&self) -> bool {
+        !self.tool_dir_aliases.upstream_to_client.is_empty()
+    }
+
+    // --- Reversible Brand Aliases ---
+
+    pub fn record_brand_alias(
+        &mut self,
+        original_brand: impl Into<String>,
+        outbound_alias: impl Into<String>,
+    ) {
+        let orig = original_brand.into();
+        let alias = outbound_alias.into();
+        if orig.is_empty() || alias.is_empty() || orig == alias {
+            return;
+        }
+        self.brand_aliases.insert(orig, alias);
+        self.ac_cache.get_mut().brand_aliases = None;
+    }
+
+    pub fn has_brand_aliases(&self) -> bool {
+        !self.brand_aliases.upstream_to_client.is_empty()
+    }
+
+    pub fn alias_for_brand<'a>(&'a self, original_brand: &'a str) -> Option<&'a str> {
+        self.brand_aliases
+            .client_to_upstream
+            .get(original_brand)
+            .map(String::as_str)
+    }
+
+    pub fn brand_for_alias<'a>(&'a self, outbound_alias: &'a str) -> Option<&'a str> {
+        self.brand_aliases
+            .upstream_to_client
+            .get(outbound_alias)
+            .map(String::as_str)
+    }
+
+    pub fn restore_brand_aliases_in_text(&self, text: &str) -> String {
+        if self.brand_aliases.upstream_to_client.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let table = self.get_or_compile_brand_aliases_ac();
+        apply_compiled_brand_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
+    }
+
+    pub fn restore_brand_aliases_in_json(&self, json_text: &str) -> String {
+        if self.brand_aliases.upstream_to_client.is_empty() || json_text.is_empty() {
+            return json_text.to_owned();
+        }
+        let table = self.get_or_compile_brand_aliases_ac();
+        apply_compiled_brand_ac(json_text, &table, true).unwrap_or_else(|| json_text.to_owned())
+    }
+
+    pub fn max_brand_alias_hold_bytes(&self) -> usize {
+        self.brand_aliases
+            .upstream_to_client
+            .keys()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Finds the earliest byte offset in `text` starting a trailing candidate brand alias
+    /// (prefix or exact match at chunk end, so longer aliases like `Claude Code Profile-1`
+    /// or trailing word characters are resolved cleanly before emitting).
+    pub fn find_trailing_incomplete_brand_alias_start(&self, text: &str) -> Option<usize> {
+        let max_hold = self.max_brand_alias_hold_bytes();
+        if text.is_empty() || max_hold == 0 {
+            return None;
+        }
+        let mut scan_start = text.len().saturating_sub(max_hold);
+        while scan_start < text.len() && !text.is_char_boundary(scan_start) {
+            scan_start += 1;
+        }
+        for (rel, _) in text[scan_start..].char_indices() {
+            let cand = scan_start + rel;
+            if !brand_boundary_before_ok(&text[..cand]) {
+                continue;
+            }
+            let tail = &text[cand..];
+            if self
+                .brand_aliases
+                .upstream_to_client
+                .keys()
+                .any(|k| k.len() >= tail.len() && k.starts_with(tail))
+            {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     pub fn record_path_mapping(
@@ -453,12 +640,26 @@ impl AttemptIdMap {
         prev_context: &str,
         text: &str,
     ) -> String {
-        if self.virtual_paths.upstream_to_client.is_empty() || text.is_empty() {
+        if (self.virtual_paths.upstream_to_client.is_empty()
+            && self.tool_dir_aliases.upstream_to_client.is_empty())
+            || text.is_empty()
+        {
             return text.to_owned();
         }
-        let table = self.get_or_compile_virtual_paths_ac();
-        apply_compiled_path_ac_with_prefix(prev_context, text, &table, false)
-            .unwrap_or_else(|| text.to_owned())
+        let mut cur = if !self.virtual_paths.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_virtual_paths_ac();
+            apply_compiled_path_ac_with_prefix(prev_context, text, &table, false)
+                .unwrap_or_else(|| text.to_owned())
+        } else {
+            text.to_owned()
+        };
+        if !self.tool_dir_aliases.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_tool_dirs_ac();
+            if let Some(replaced) = apply_compiled_tool_dir_ac(&cur, &table, false) {
+                cur = replaced;
+            }
+        }
+        cur
     }
 
     /// Replaces any slot virtual path occurrences inside raw JSON fragments (e.g. tool call
@@ -475,12 +676,26 @@ impl AttemptIdMap {
         prev_context: &str,
         json_text: &str,
     ) -> String {
-        if self.virtual_paths.upstream_to_client.is_empty() || json_text.is_empty() {
+        if (self.virtual_paths.upstream_to_client.is_empty()
+            && self.tool_dir_aliases.upstream_to_client.is_empty())
+            || json_text.is_empty()
+        {
             return json_text.to_owned();
         }
-        let table = self.get_or_compile_virtual_paths_json_ac();
-        apply_compiled_path_ac_with_prefix(prev_context, json_text, &table, true)
-            .unwrap_or_else(|| json_text.to_owned())
+        let mut cur = if !self.virtual_paths.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_virtual_paths_json_ac();
+            apply_compiled_path_ac_with_prefix(prev_context, json_text, &table, true)
+                .unwrap_or_else(|| json_text.to_owned())
+        } else {
+            json_text.to_owned()
+        };
+        if !self.tool_dir_aliases.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_tool_dirs_ac();
+            if let Some(replaced) = apply_compiled_tool_dir_ac(&cur, &table, true) {
+                cur = replaced;
+            }
+        }
+        cur
     }
 
     /// When streaming chunks across a cross-OS virtual path boundary, returns the byte offset of
@@ -650,18 +865,28 @@ impl AttemptIdMap {
         }
     }
 
-    /// Maximum byte length of any recorded slot-side `virtual_path` token.
+    /// Maximum byte length of any recorded slot-side `virtual_path` or `tool_dir` token.
     pub fn max_virtual_path_hold_bytes(&self) -> usize {
-        self.virtual_paths
+        let vp = self
+            .virtual_paths
             .upstream_to_client
             .keys()
             .map(String::len)
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let td = self
+            .tool_dir_aliases
+            .upstream_to_client
+            .keys()
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        vp.max(td)
     }
 
     /// True if `tail` equals or is a non-empty prefix of any recorded slot `virtual_path`
-    /// (or an exact `virtual_path` followed by a lone `.`, whose boundary depends on the next byte).
+    /// or `tool_dir` alias (or an exact `virtual_path` followed by a lone `.`, whose boundary
+    /// depends on the next byte).
     pub fn is_incomplete_virtual_path_prefix(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
@@ -670,7 +895,11 @@ impl AttemptIdMap {
         self.virtual_paths.upstream_to_client.keys().any(|k| {
             (k.len() >= tail.len() && k.starts_with(tail))
                 || exact_dot.is_some_and(|without_dot| k == without_dot)
-        })
+        }) || self
+            .tool_dir_aliases
+            .upstream_to_client
+            .keys()
+            .any(|k| k.len() >= tail.len() && k.starts_with(tail))
     }
 
     /// True if `tail` (a non-empty trailing hex run) equals or is a prefix of any recorded slot `git_sha`.
@@ -703,7 +932,8 @@ impl AttemptIdMap {
             .any(|k| k.len() > tail.len() && k.starts_with(tail))
     }
 
-    /// Maximum byte length of any recorded slot-side `virtual_path` or `git_sha` token.
+    /// Maximum byte length of any recorded slot-side `virtual_path`, `tool_dir`, `git_sha`, or
+    /// `brand_alias` token.
     pub fn max_slot_token_hold_bytes(&self) -> usize {
         let max_vp = self.max_virtual_path_hold_bytes();
         let max_sha = self
@@ -713,7 +943,8 @@ impl AttemptIdMap {
             .map(String::len)
             .max()
             .unwrap_or(0);
-        max_vp.max(max_sha)
+        let max_brand = self.max_brand_alias_hold_bytes();
+        max_vp.max(max_sha).max(max_brand)
     }
 
     // --- Fail-Closed Redaction Placeholder Mappings ---
@@ -915,6 +1146,136 @@ fn is_json_escaped_win_path(path: &str) -> bool {
     (b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && b[3] == b'\\')
         || path.starts_with(r"\\\\")
         || path.starts_with(r".claude\\")
+}
+
+fn brand_boundary_before_ok(before: &str) -> bool {
+    before
+        .as_bytes()
+        .last()
+        .is_none_or(|&b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'/' | b'\\'))
+}
+
+fn brand_boundary_after_ok(after: &str) -> bool {
+    after
+        .as_bytes()
+        .first()
+        .is_none_or(|&b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-'))
+}
+
+fn apply_compiled_brand_ac(text: &str, table: &CompiledAcTable, is_json: bool) -> Option<String> {
+    if table.replacements.is_empty() || text.is_empty() {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for m in table.ac.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        if start < last {
+            continue;
+        }
+        if !brand_boundary_before_ok(&text[..start]) || !brand_boundary_after_ok(&text[end..]) {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[last..start]);
+        let replacement = &table.replacements[m.pattern().as_usize()];
+        if is_json {
+            buf.push_str(&escape_json_string_fragment(replacement));
+        } else {
+            buf.push_str(replacement);
+        }
+        last = end;
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn tool_dir_boundary_before_ok(before: &str) -> bool {
+    if ends_with_unicode_delimiter_escape(before) {
+        return true;
+    }
+    before
+        .as_bytes()
+        .last()
+        .is_none_or(|&b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn apply_compiled_tool_dir_ac(
+    text: &str,
+    table: &CompiledAcTable,
+    is_json: bool,
+) -> Option<String> {
+    if table.replacements.is_empty() || text.is_empty() {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for m in table.ac.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        if start < last {
+            continue;
+        }
+        if !tool_dir_boundary_before_ok(&text[..start]) || !boundary_after_ok(&text[end..]) {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[last..start]);
+        let replacement = &table.replacements[m.pattern().as_usize()];
+        let matched = &text[start..end];
+        if is_json || matched.contains(r"\\") {
+            buf.push_str(&escape_json_string_fragment(replacement));
+        } else {
+            buf.push_str(replacement);
+        }
+        last = end;
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// True iff `before` ends with a JSON/HTML Unicode escape for a delimiter character
+/// (`\u003c` `<`, `\u003e` `>`, `\u0022` `"`, `\u0027` `'`, `\u0026` `&`, `\u0028` `(`,
+/// `\u0029` `)`, `\u0060` `` ` ``, `\u0020` ` `, `\u000a` `\n`, `\u000d` `\r`, `\u0009` `\t`).
+pub fn ends_with_unicode_delimiter_escape(before: &str) -> bool {
+    let b = before.as_bytes();
+    if b.len() < 6 {
+        return false;
+    }
+    let tail = &b[b.len() - 6..];
+    if tail[0] != b'\\' || !matches!(tail[1], b'u' | b'U') {
+        return false;
+    }
+    let hex = &tail[2..6];
+    matches!(
+        [
+            hex[0].to_ascii_lowercase(),
+            hex[1].to_ascii_lowercase(),
+            hex[2].to_ascii_lowercase(),
+            hex[3].to_ascii_lowercase(),
+        ],
+        [b'0', b'0', b'3', b'c']
+            | [b'0', b'0', b'3', b'e']
+            | [b'0', b'0', b'2', b'2']
+            | [b'0', b'0', b'2', b'7']
+            | [b'0', b'0', b'2', b'6']
+            | [b'0', b'0', b'2', b'8']
+            | [b'0', b'0', b'2', b'9']
+            | [b'0', b'0', b'6', b'0']
+            | [b'0', b'0', b'2', b'0']
+            | [b'0', b'0', b'0', b'a']
+            | [b'0', b'0', b'0', b'd']
+            | [b'0', b'0', b'0', b'9']
+    )
 }
 
 fn ends_with_json_whitespace_escape(before: &str) -> bool {
@@ -1229,6 +1590,10 @@ fn before_starts_remote_url(before: &str, is_json: bool) -> bool {
             token_start = idx + ch.len_utf8();
             break;
         }
+        if ends_with_unicode_delimiter_escape(&before[..idx + ch.len_utf8()]) {
+            token_start = idx + ch.len_utf8();
+            break;
+        }
         if is_json
             && matches!(ch, 'n' | 'r' | 't')
             && ends_with_json_whitespace_escape(&before[..idx + 1])
@@ -1246,6 +1611,9 @@ fn is_disallowed_before_byte(b: u8) -> bool {
 }
 
 fn is_valid_before_for_file_scheme(before: &str, is_json: bool) -> bool {
+    if ends_with_unicode_delimiter_escape(before) {
+        return true;
+    }
     if is_json && ends_with_json_whitespace_escape(before) {
         return true;
     }
@@ -1267,6 +1635,9 @@ fn is_url_or_mid_word_before(
     replacement: &str,
     is_json: bool,
 ) -> bool {
+    if ends_with_unicode_delimiter_escape(before) {
+        return false;
+    }
     if is_json && ends_with_json_whitespace_escape(before) {
         return false;
     }
@@ -1314,6 +1685,9 @@ fn slice_has_token_delimiter(s: &str, is_json: bool) -> bool {
             )
             || is_cjk_path_terminator(ch)
         {
+            return true;
+        }
+        if ends_with_unicode_delimiter_escape(&s[..idx + ch.len_utf8()]) {
             return true;
         }
         if is_json
@@ -1539,6 +1913,42 @@ pub struct HomePathBindingRecord {
     pub file_uri_pair: Option<(String, String)>,
 }
 
+/// Opaque handle to a session-cached compiled forward `AhoCorasick` automaton owned by
+/// `gateway-sanitize::home_path_unify`, kept outside `PartialEq` / `Debug` so `HomePathSessionState`
+/// remains cheaply cloneable and comparable across turns.
+#[derive(Clone, Default)]
+pub struct CachedForwardAcSlot {
+    inner: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
+}
+
+impl CachedForwardAcSlot {
+    pub fn get(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.inner.lock().clone()
+    }
+
+    pub fn set(&self, val: Arc<dyn std::any::Any + Send + Sync>) {
+        *self.inner.lock() = Some(val);
+    }
+
+    pub fn clear(&self) {
+        *self.inner.lock() = None;
+    }
+}
+
+impl fmt::Debug for CachedForwardAcSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CachedForwardAcSlot")
+    }
+}
+
+impl PartialEq for CachedForwardAcSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedForwardAcSlot {}
+
 /// Session-scoped home-path unification state for incremental / multi-turn requests on a
 /// specific VM/KVM slot.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1546,6 +1956,23 @@ pub struct HomePathSessionState {
     pub target_slot_home: String,
     pub bindings: Vec<HomePathBindingRecord>,
     pub slug_pairs: Vec<(String, String)>,
+    pub tool_dir_pairs: Vec<(String, String)>,
+    pub forward_ac_cache: CachedForwardAcSlot,
+}
+
+/// Session-scoped reversible brand aliasing state carried across turns on a VM/KVM slot.
+///
+/// - When `!claude_code_reserved`, the first distinct brand replaced in the session maps to
+///   literal `"Claude Code"`, and subsequent distinct brands map to `"Claude Code Profile-1"`,
+///   `"Claude Code Profile-2"`, ...
+/// - When `claude_code_reserved` (the inbound session already contained native `"Claude Code"`
+///   or verified official Claude Code identity), literal `"Claude Code"` is never overwritten and
+///   all third-party brands map to distinct `"Claude Code Profile-<N>"` aliases.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BrandSessionState {
+    pub claude_code_reserved: bool,
+    pub pairs: Vec<(String, String)>,
+    pub next_profile_index: usize,
 }
 
 /// Copy-on-Write per-attempt draft derived in O(1) from `Arc<NormalizedFlatRequest>`.
@@ -1570,6 +1997,9 @@ pub struct AttemptDraft {
     /// Validated caller working directory detected from the inbound request BEFORE `# Environment`
     /// or `system[]` is stripped by downstream builders.
     pub detected_caller_cwd: Option<String>,
+    /// Client `# Memory` directory detected from the inbound directives BEFORE prefix-cache
+    /// fast-skip temporarily parks cached directives.
+    pub detected_client_memory_dir: Option<String>,
     /// Final outbound `caller_cwd` to pass to CRAG (`Some(virtual_cwd)` when bidirectional path
     /// virtualization rewrote a caller-supplied path, `Some(detected_caller_cwd)` when
     /// virtualization is inactive, or `None` when the caller did not supply a valid `pwd`).
@@ -1593,6 +2023,11 @@ pub struct AttemptDraft {
     /// True when `home_path_unify` mutated at least one text slice in this attempt draft
     /// (including `# Environment` `Platform:` alignment without path bindings).
     pub home_path_rewrote_text: bool,
+    /// Optional session-scoped reversible brand aliasing state seeded from prior turns.
+    pub brand_seed: Option<Arc<BrandSessionState>>,
+    /// Updated session-scoped brand aliasing state produced by this attempt's sanitizer
+    /// (committed to `SessionBrandStore` only after upstream acceptance).
+    pub brand_result: Option<BrandSessionState>,
     pub id_map: AttemptIdMap,
     /// Operator positions in the current directives. Read their text only after prefix
     /// replay and redaction. Internal provenance, never part of a wire payload.
@@ -1615,6 +2050,7 @@ impl AttemptDraft {
             preserve_thinking_signatures: false,
             anthropic_output_floor: None,
             detected_caller_cwd: None,
+            detected_client_memory_dir: None,
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
             caller_cwd_virtualized: false,
@@ -1622,6 +2058,8 @@ impl AttemptDraft {
             home_path_seed: None,
             home_path_result: None,
             home_path_rewrote_text: false,
+            brand_seed: None,
+            brand_result: None,
             id_map: AttemptIdMap::new(),
             gateway_injected_system_indices: Vec::new(),
         }
@@ -1755,13 +2193,14 @@ impl AttemptDraft {
     }
 }
 
-/// Incremental streaming restorer for virtual slot paths and masked Git SHAs across arbitrary
-/// SSE delta chunk boundaries (including fragmented `input_json_delta` tool arguments and
-/// cross-OS separator normalization).
+/// Incremental streaming restorer for virtual slot paths, tool directories, masked Git SHAs,
+/// and reversible brand aliases across arbitrary SSE delta chunk boundaries (including fragmented
+/// `input_json_delta` tool arguments and cross-OS separator normalization).
 #[derive(Clone, Debug, Default)]
 pub struct StreamingPathAndShaRestorer {
     buf: String,
     sha_buf: String,
+    brand_buf: String,
     prev_context: String,
 }
 
@@ -1771,18 +2210,23 @@ impl StreamingPathAndShaRestorer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty() && self.sha_buf.is_empty()
+        self.buf.is_empty() && self.sha_buf.is_empty() && self.brand_buf.is_empty()
     }
 
     pub fn push(&mut self, chunk: &str, id_map: &AttemptIdMap, is_json_args: bool) -> String {
-        if chunk.is_empty() && self.buf.is_empty() && self.sha_buf.is_empty() {
+        if chunk.is_empty()
+            && self.buf.is_empty()
+            && self.sha_buf.is_empty()
+            && self.brand_buf.is_empty()
+        {
             return String::new();
         }
         self.buf.push_str(chunk);
 
-        // Stage 1 (virtual paths): split off any trailing incomplete prefix or unterminated
-        // cross-OS path BEFORE restoring so already-restored client paths are NEVER re-scanned
-        // or double-rewritten by later chunks even if a client path collides with another slot key.
+        // Stage 1 (virtual paths & tool dirs): split off any trailing incomplete prefix or
+        // unterminated cross-OS path BEFORE restoring so already-restored client paths are NEVER
+        // re-scanned or double-rewritten by later chunks even if a client path collides with
+        // another slot key.
         let max_vp_hold = id_map.max_virtual_path_hold_bytes();
         let vp_restored = if max_vp_hold > 0 {
             let vp_hold = id_map
@@ -1826,38 +2270,73 @@ impl StreamingPathAndShaRestorer {
         };
 
         // Stage 2 (Git SHAs): strictly downstream of virtual paths in its own `sha_buf`.
-        if !id_map.has_git_shas() && self.sha_buf.is_empty() {
-            return vp_restored;
+        let sha_restored = if !id_map.has_git_shas() && self.sha_buf.is_empty() {
+            vp_restored
+        } else {
+            self.sha_buf.push_str(&vp_restored);
+            if self.sha_buf.is_empty() {
+                String::new()
+            } else {
+                let next_is_non_hex = self
+                    .buf
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| !b.is_ascii_hexdigit());
+                let sha_hold = if next_is_non_hex {
+                    None
+                } else {
+                    id_map.find_trailing_candidate_git_sha_start(&self.sha_buf)
+                };
+                let ready_sha = match sha_hold {
+                    Some(0) => String::new(),
+                    Some(pos) => {
+                        let head = self.sha_buf[..pos].to_owned();
+                        let tail = self.sha_buf[pos..].to_owned();
+                        self.sha_buf = tail;
+                        head
+                    }
+                    None => std::mem::take(&mut self.sha_buf),
+                };
+                if ready_sha.is_empty() {
+                    String::new()
+                } else {
+                    id_map.restore_git_shas_in_text(&ready_sha)
+                }
+            }
+        };
+
+        // Stage 3 (Reversible brand aliases): strictly downstream in its own `brand_buf`.
+        if !id_map.has_brand_aliases() && self.brand_buf.is_empty() {
+            return sha_restored;
         }
-        self.sha_buf.push_str(&vp_restored);
-        if self.sha_buf.is_empty() {
+        self.brand_buf.push_str(&sha_restored);
+        if self.brand_buf.is_empty() {
             return String::new();
         }
-        let next_is_non_hex = self
-            .buf
-            .as_bytes()
-            .first()
-            .is_some_and(|b| !b.is_ascii_hexdigit());
-        let sha_hold = if next_is_non_hex {
-            None
+        let brand_hold = if id_map.has_brand_aliases() {
+            id_map.find_trailing_incomplete_brand_alias_start(&self.brand_buf)
         } else {
-            id_map.find_trailing_candidate_git_sha_start(&self.sha_buf)
+            None
         };
-        let ready_sha = match sha_hold {
+        let ready_brand = match brand_hold {
             Some(0) => return String::new(),
             Some(pos) => {
-                let head = self.sha_buf[..pos].to_owned();
-                let tail = self.sha_buf[pos..].to_owned();
-                self.sha_buf = tail;
+                let head = self.brand_buf[..pos].to_owned();
+                let tail = self.brand_buf[pos..].to_owned();
+                self.brand_buf = tail;
                 head
             }
-            None => std::mem::take(&mut self.sha_buf),
+            None => std::mem::take(&mut self.brand_buf),
         };
-        id_map.restore_git_shas_in_text(&ready_sha)
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&ready_brand)
+        } else {
+            id_map.restore_brand_aliases_in_text(&ready_brand)
+        }
     }
 
     pub fn flush(&mut self, id_map: &AttemptIdMap, is_json_args: bool) -> String {
-        if self.buf.is_empty() && self.sha_buf.is_empty() {
+        if self.buf.is_empty() && self.sha_buf.is_empty() && self.brand_buf.is_empty() {
             self.prev_context.clear();
             return String::new();
         }
@@ -1871,7 +2350,14 @@ impl StreamingPathAndShaRestorer {
             id_map.restore_virtual_paths_in_text_with_prefix(&prev, &raw)
         };
         self.sha_buf.push_str(&restored);
-        let final_raw = std::mem::take(&mut self.sha_buf);
-        id_map.restore_git_shas_in_text(&final_raw)
+        let final_sha_in = std::mem::take(&mut self.sha_buf);
+        let final_sha = id_map.restore_git_shas_in_text(&final_sha_in);
+        self.brand_buf.push_str(&final_sha);
+        let final_brand = std::mem::take(&mut self.brand_buf);
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&final_brand)
+        } else {
+            id_map.restore_brand_aliases_in_text(&final_brand)
+        }
     }
 }

@@ -2420,7 +2420,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                 let brand_scrub_eligible =
                     gateway_sanitize::anthropic::is_anthropic_managed_slot(slot_ctx)
                         && gateway_sanitize::anthropic::draft_targets_anthropic_model(draft)
-                        && !draft.facts().client_origin.is_verified_official_cc();
+                        && !slot_ctx.is_exempt_official_cc_passthrough();
                 obj.insert(
                     "anthropic_brand_scrub_eligible".to_owned(),
                     Value::Bool(brand_scrub_eligible),
@@ -2521,7 +2521,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     };
 
     // Snapshot raw segments before sanitization when eligible for `#3106` prefix caching.
-    let raw_snapshot: Option<(
+    let mut raw_snapshot: Option<(
         SanitizerChannel,
         Option<Value>,
         Option<String>,
@@ -2638,6 +2638,260 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         )
         && anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
 
+    let brand_reversible_active = matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && (anthropic_cfg.enabled
+        || anthropic_cfg.scrub_third_party_agent_headers)
+        && anthropic_cfg.replacement_mode
+            == gateway_sanitize::anthropic::BrandReplacementMode::Claude
+        && !slot_ctx.is_exempt_official_cc_passthrough();
+    let shareable_prefix = !slot_ctx.home_path_unify && !brand_reversible_active;
+
+    // Fast incremental prefix-cache path for Anthropic managed slots (`O(delta)` per turn):
+    // When `SanitizerPrefixCache` already holds confirmed `system` / `tools` / `0..reused` turns
+    // AND the session stores (`home_path_seed` / `brand_seed`) are present to mount reverse
+    // mappings into `draft.id_map`, materialize the cached prefix upfront and run the sanitizer
+    // ONLY on the newly appended tail turn(s) instead of re-scanning the entire conversation.
+    if let Some((
+        ch,
+        raw_sys,
+        sys_digest,
+        raw_tools,
+        tools_digest,
+        raw_turns,
+        turn_digests,
+        mut prepared,
+    )) = raw_snapshot.take()
+    {
+        let fast_skip_eligible = matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+        ) && slot_ctx.home_path_unify
+            && draft.home_path_seed.is_some()
+            && !slot_ctx.slot_switched
+            && !slot_ctx.session_purified
+            && !slot_ctx.slot_rewrite_required
+            && slot_ctx.tool_id_seed.is_none()
+            && (!brand_reversible_active || draft.brand_seed.is_some())
+            && draft
+                .directives()
+                .iter()
+                .all(|d| matches!(d.position, DirectivePos::Leading));
+
+        let fast_skip_plan =
+            if fast_skip_eligible {
+                let pre_turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
+                let pre_reused = pre_turn_match.matched_turn_count.min(raw_turns.len());
+                let pre_frozen_sys: Option<(Vec<SystemDirective>, Vec<usize>)> =
+                    if let (Some(raw_s), Some(hit)) =
+                        (raw_sys.as_ref(), prepared.system_hit.as_ref())
+                    {
+                        let mat = materialize_cached_segment(Some(hit), raw_s);
+                        serde_json::from_value::<Vec<SystemDirective>>(mat)
+                            .ok()
+                            .map(|dirs| (dirs, hit.gateway_injected_system_indices.to_vec()))
+                    } else {
+                        None
+                    };
+                let pre_frozen_tools: Option<Vec<FlatToolDef>> = if let (Some(raw_t), Some(hit)) =
+                    (raw_tools.as_ref(), prepared.tools_hit.as_ref())
+                {
+                    let mat = materialize_cached_segment(Some(hit), raw_t);
+                    serde_json::from_value::<Vec<FlatToolDef>>(mat).ok()
+                } else {
+                    None
+                };
+                let mut pre_frozen_prefix_items: Vec<FlatItem> = Vec::new();
+                let mut prefix_items_ok = true;
+                let mut prefix_raw_item_count = 0usize;
+                for (hit, raw_turn) in pre_turn_match
+                    .matched_turns
+                    .iter()
+                    .zip(raw_turns.iter())
+                    .take(pre_reused)
+                {
+                    let mat = materialize_cached_segment(Some(hit), &raw_turn.1);
+                    match serde_json::from_value::<Vec<FlatItem>>(mat) {
+                        Ok(mut frozen_turn) => {
+                            for (it, ttl) in frozen_turn.iter_mut().zip(raw_turn.2.iter()) {
+                                it.cache_ttl = *ttl;
+                            }
+                            prefix_raw_item_count += raw_turn.2.len();
+                            pre_frozen_prefix_items.append(&mut frozen_turn);
+                        }
+                        Err(_) => {
+                            prefix_items_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if prefix_items_ok
+                    && prefix_raw_item_count <= draft.items().len()
+                    && (pre_frozen_sys.is_some() || pre_frozen_tools.is_some() || pre_reused > 0)
+                {
+                    Some((
+                        pre_turn_match,
+                        pre_reused,
+                        pre_frozen_sys,
+                        pre_frozen_tools,
+                        pre_frozen_prefix_items,
+                        prefix_raw_item_count,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        if let Some((
+            pre_turn_match,
+            pre_reused,
+            pre_frozen_sys,
+            pre_frozen_tools,
+            mut pre_frozen_prefix_items,
+            prefix_raw_item_count,
+        )) = fast_skip_plan
+        {
+            // Capture caller CWD and `# Memory` dir from the full draft BEFORE temporarily parking cached system/turns.
+            if draft.detected_caller_cwd.is_none() {
+                draft.detected_caller_cwd = gateway_ir::extract_caller_cwd_from_draft(draft);
+            }
+            if draft.detected_client_memory_dir.is_none() {
+                draft.detected_client_memory_dir =
+                    gateway_sanitize::anthropic::detect_client_memory_dir(draft);
+            }
+            let tool_name_pairs: Vec<(String, String)> = pre_frozen_tools
+                .as_ref()
+                .map(|frozen| {
+                    draft
+                        .tools()
+                        .iter()
+                        .zip(frozen.iter())
+                        .filter(|(orig, cached)| orig.name != cached.name)
+                        .map(|(orig, cached)| (orig.name.clone(), cached.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if pre_frozen_sys.is_some() {
+                draft.directives_mut().clear();
+            }
+            if pre_frozen_tools.is_some() {
+                draft.tools_mut().clear();
+            }
+            if pre_reused > 0 {
+                draft.items_mut().drain(0..prefix_raw_item_count);
+            }
+
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
+            gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
+
+            // Reattach cached prefix segments and mount tool-name reverse mappings.
+            let mut cache = cache_mutex.lock().unwrap();
+            if let Some((frozen_dirs, origins)) = pre_frozen_sys {
+                *draft.directives_mut() = frozen_dirs;
+                draft.gateway_injected_system_indices = origins;
+            } else if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref())
+                && let Ok(san_sys) = serde_json::to_value(draft.directives())
+            {
+                let mut input = BuildSegmentRecordInput::new(s_dig, &san_sys);
+                input.raw_value = Some(raw_s);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record_with_origins(
+                    input,
+                    &draft.gateway_injected_system_indices,
+                );
+                prepared.commit_builder.set_system(rec, shareable_prefix);
+            }
+
+            if let Some(frozen_tools) = pre_frozen_tools {
+                *draft.tools_mut() = frozen_tools;
+                for (orig_name, cached_name) in tool_name_pairs {
+                    draft.id_map.record_tool_name(orig_name, cached_name);
+                }
+            } else if let (Some(raw_t), Some(t_dig)) = (raw_tools.as_ref(), tools_digest.as_deref())
+                && let Ok(san_tools) = serde_json::to_value(draft.tools())
+            {
+                let mut input = BuildSegmentRecordInput::new(t_dig, &san_tools);
+                input.raw_value = Some(raw_t);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record(input);
+                prepared.commit_builder.set_tools(rec, shareable_prefix);
+            }
+
+            let san_tail_turns = group_draft_items_by_turn(draft.items());
+            let expected_tail_count = raw_turns.len().saturating_sub(pre_reused);
+            if san_tail_turns.len() == expected_tail_count {
+                for i in 0..pre_reused {
+                    prepared
+                        .commit_builder
+                        .add_turn(Some(Arc::clone(&pre_turn_match.matched_turns[i])));
+                }
+                for (offset, (_, san_val, _)) in san_tail_turns.iter().enumerate() {
+                    let turn_idx = pre_reused + offset;
+                    let mut input = BuildSegmentRecordInput::new(&turn_digests[turn_idx], san_val);
+                    input.raw_value = Some(&raw_turns[turn_idx].1);
+                    input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                    let rec = cache.build_segment_record(input);
+                    prepared.commit_builder.add_turn(rec);
+                }
+                prepared.commit_builder.record_turn_metrics(
+                    &mut cache,
+                    pre_reused,
+                    expected_tail_count,
+                );
+            } else {
+                prepared.commit_builder.stop_turns();
+            }
+
+            if pre_reused > 0 {
+                let mut combined =
+                    Vec::with_capacity(pre_frozen_prefix_items.len() + draft.items().len());
+                combined.append(&mut pre_frozen_prefix_items);
+                combined.append(draft.items_mut());
+                *draft.items_mut() = combined;
+            }
+
+            let commit = prepared.commit_builder.build();
+            drop(cache);
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+                    draft,
+                    slot_ctx,
+                    &anthropic_cfg.thinking_signature_pool,
+                );
+            }
+            return Ok(Some((ch, commit)));
+        }
+
+        // Not eligible for fast skip: restore `raw_snapshot` for the full sanitize path below.
+        raw_snapshot = Some((
+            ch,
+            raw_sys,
+            sys_digest,
+            raw_tools,
+            tools_digest,
+            raw_turns,
+            turn_digests,
+            prepared,
+        ));
+    }
+
     // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
     match target_channel {
         TargetChannel::CcNativeCrag
@@ -2692,8 +2946,6 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     };
 
     let mut cache = cache_mutex.lock().unwrap();
-
-    let shareable_prefix = !slot_ctx.home_path_unify;
 
     // 1. System segment: lock confirmed prefix (`system_hit`) or stage newly sanitized directives.
     if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref()) {

@@ -71,7 +71,7 @@ impl SessionHomePathStore {
 
     pub fn record_shared(&self, key: String, state: Arc<gateway_ir::HomePathSessionState>) {
         let trimmed = key.trim();
-        if trimmed.is_empty() || (state.bindings.is_empty() && state.slug_pairs.is_empty()) {
+        if trimmed.is_empty() || state.target_slot_home.is_empty() {
             return;
         }
         let Ok(mut guard) = self.inner.lock() else {
@@ -92,6 +92,72 @@ impl SessionHomePathStore {
         guard.insert(
             trimmed.to_owned(),
             SessionHomePathEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SessionBrandEntry {
+    state: Arc<gateway_ir::BrandSessionState>,
+    updated_at: Instant,
+}
+
+/// Bounded in-memory store of per-session + per-slot reversible brand aliasing state so
+/// multi-turn conversations and prefix-cache hits keep identical `Claude Code` /
+/// `Claude Code Profile-<N>` mappings and 100% lossless response restoration.
+#[derive(Debug, Default)]
+pub struct SessionBrandStore {
+    inner: Mutex<HashMap<String, SessionBrandEntry>>,
+}
+
+impl SessionBrandStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<Arc<gateway_ir::BrandSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::BrandSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionBrandEntry {
                 state,
                 updated_at: now,
             },
