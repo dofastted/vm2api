@@ -540,9 +540,14 @@ impl GatewayAuthStore {
             let fence = tx.prepare_cached(
                 "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
             );
+            // Bind key_mode to the outer default only on pre-042 schemas.
+            // Keep the lock on the matching key without serializing its entire row.
             let lock = tx.prepare_cached(
-                "SELECT 1 FROM api_keys k WHERE id=$1 AND deleted_at IS NULL
-              AND COALESCE(to_jsonb(k)->>'key_mode','standard')='standard' FOR KEY SHARE",
+                "SELECT 1 FROM (VALUES ('standard'::text)) AS legacy(key_mode)
+                 WHERE EXISTS (
+                     SELECT 1 FROM api_keys k WHERE k.id=$1 AND k.deleted_at IS NULL
+                       AND COALESCE(key_mode,'standard')='standard' FOR KEY SHARE OF k
+                 )",
             );
             // KEY SHARE fences limit changes and deletion until COMMIT, but not
             // settlement: it moves a unit from holds to used in one commit, so
