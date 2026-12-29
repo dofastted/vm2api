@@ -3888,7 +3888,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     ] {
         check(&app, Request::get(path), "", 404, "model_not_found").await;
     }
-    for path in ["/v1/me/quota", "/v1/me/usage"] {
+    for path in ["/v1/me/quota", "/v1/me/usage", "/api/usage/token"] {
         check(
             &app,
             Request::get(path).header("x-vm2api-pool", "p1"),
