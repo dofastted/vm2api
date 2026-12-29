@@ -1966,7 +1966,12 @@ impl FailoverRunner {
             && matches!(
                 effective_session_id_source.as_deref(),
                 Some("derived_first_turn" | "derived_multi_turn")
-            ) {
+            )
+            // A shared prompt does not identify a returning session. In balanced
+            // pools leave the caller's own v1 fallback intact for sticky migration.
+            && self.engine().config_snapshot().get_vendor_pool(&origin_pool_id, model_family)
+                .is_some_and(|pool| pool.intra_tier_strategy.canonical() != scheduler_proto::IntraTierStrategy::Balanced)
+        {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
                     let canon_model = gateway_proto::session_identity::canonical_model_for_session(
