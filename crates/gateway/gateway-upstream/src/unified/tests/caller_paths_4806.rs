@@ -2908,6 +2908,14 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         *fleet.routing_raw.lock().unwrap() = json!({"compatibility":{"home_path_unify":enabled}});
         let path = "/Users/Test 张/app/main.rs".to_owned();
         let cmd = format!("if X:\n    read('{path}')");
+        let reminder = |value: &str| {
+            let mut encoded = value.to_owned();
+            for _ in 0..3 {
+                encoded = json!({"path":encoded}).to_string();
+            }
+            format!("<system-reminder>{encoded}</system-reminder>")
+        };
+        let history = r"C:\Users\example\proj\readme.md";
         let pdf = "JVBERi0xLjQKJSVFT0Y=";
         let body = json!({
             "model": "claude-opus-4-6", "stream": false, "max_tokens": 4096,
@@ -2917,7 +2925,7 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
                 "signature": path, "encrypted_content": path
             }}],
             "messages": [
-                {"role": "user", "content": "inspect"},
+                {"role": "user", "content": [{"type":"text","text":format!("inspect {path}\n{}", reminder(history))}]},
                 {"role": "assistant", "content": [{
                     "type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"command": cmd}
                 }]},
@@ -2964,6 +2972,15 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         assert_eq!(context["signature"], path);
         assert_eq!(context["encrypted_content"], path);
         let msgs = &sent["messages"];
+        let history_sent = if enabled {
+            format!("{slot}-u2/proj/readme.md")
+        } else {
+            history.to_owned()
+        };
+        assert_eq!(
+            msgs[0]["content"][0]["text"],
+            format!("inspect {expected}\n{}", reminder(&history_sent))
+        );
         assert_eq!(
             msgs[1]["content"][0]["input"]["command"],
             cmd.replace(&path, &expected)

@@ -101,7 +101,7 @@ static RE_CYGDRIVE_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
 /// and extended-length `\\?\C:\Users\<user>` / JSON `\\\\?\\C:\\Users\\<user>`.
 static RE_WIN_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(\\\\\\\\[?]\\\\|\\\\[?]\\)?([a-z]):(\\\\|\\|/)Users(\\\\|\\|/)([\p{L}\p{M}\p{N}._-]+)"#,
+        r#"(?i)(\\\\\\\\[?]\\\\|\\\\[?]\\)?([a-z]):(\\{1,64}|/)Users(\\{1,64}|/)([\p{L}\p{M}\p{N}._-]+)"#,
     )
     .expect("valid win user home regex")
 });
@@ -230,11 +230,13 @@ impl SlotHomeTarget {
         Self::from_native(native, self.os)
     }
 
-    fn emit(&self, use_json_escaping: bool) -> &str {
-        if use_json_escaping {
-            self.json.as_str()
-        } else {
-            self.native.as_str()
+    fn emit(&self, backslash: &str) -> Cow<'_, str> {
+        match backslash.len() {
+            2 => Cow::Borrowed(&self.json),
+            4.. if self.os == CwdOsFamily::Win32 => {
+                Cow::Owned(self.native.replace('\\', backslash))
+            }
+            _ => Cow::Borrowed(&self.native),
         }
     }
 
@@ -668,60 +670,30 @@ enum OutboundTailSep {
 fn append_normalized_tail(
     rest: &str,
     mode: OutboundTailSep,
-    input_is_json: bool,
-    output_is_json: bool,
+    backslash: &str,
     out: &mut String,
 ) -> usize {
-    if mode == OutboundTailSep::Keep || rest.is_empty() {
+    if mode == OutboundTailSep::Keep || !(rest.starts_with('/') || rest.starts_with(backslash)) {
         return 0;
     }
     let bytes = rest.as_bytes();
-    let starts_sep = if input_is_json {
-        bytes[0] == b'/' || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
-    } else {
-        bytes[0] == b'/' || bytes[0] == b'\\'
-    };
-    if !starts_sep {
-        return 0;
-    }
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if is_path_tail_stop(b) {
             break;
         }
-        if input_is_json && b == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\\') {
-                match mode {
-                    OutboundTailSep::ToPosixSlash => out.push('/'),
-                    OutboundTailSep::ToWinBackslash => {
-                        if output_is_json {
-                            out.push_str(r"\\");
-                        } else {
-                            out.push('\\');
-                        }
-                    }
-                    OutboundTailSep::Keep => out.push_str(r"\\"),
-                }
-                i += 2;
-                continue;
-            }
-            // Non-`\\` JSON escape (e.g. `\n`, `\t`, `\"`) terminates the path.
+        // A shorter run belongs to the surrounding JSON (e.g. a closing quote).
+        if b == b'\\' && !rest[i..].starts_with(backslash) {
             break;
         }
         if b == b'\\' || b == b'/' {
             match mode {
                 OutboundTailSep::ToPosixSlash => out.push('/'),
-                OutboundTailSep::ToWinBackslash => {
-                    if output_is_json {
-                        out.push_str(r"\\");
-                    } else {
-                        out.push('\\');
-                    }
-                }
+                OutboundTailSep::ToWinBackslash => out.push_str(backslash),
                 OutboundTailSep::Keep => out.push(b as char),
             }
-            i += 1;
+            i += if b == b'\\' { backslash.len() } else { 1 };
             continue;
         }
         let ch = rest[i..].chars().next().unwrap();
@@ -743,7 +715,7 @@ struct Candidate {
     canonical_key: String,
     client_native: String,
     client_uses_backslash: bool,
-    matched_uses_double_backslash: bool,
+    backslash_width: usize,
     is_file_uri: bool,
     /// Number of trailing `/` bytes before `start` that belong to `file:///` and should be
     /// dropped when replacing a Windows drive (`file:///C:/...`) with a POSIX path (`file:///home/...`).
@@ -852,7 +824,7 @@ fn collect_candidates(
                     canonical_key,
                     client_native,
                     client_uses_backslash: uses_bs,
-                    matched_uses_double_backslash: matched_double_bs,
+                    backslash_width: if matched_double_bs { 2 } else { 1 },
                     is_file_uri: is_uri_branch,
                     file_uri_drop_leading_slash: false,
                     sub_slug: None,
@@ -936,7 +908,7 @@ fn collect_candidates(
                 canonical_key,
                 client_native,
                 client_uses_backslash: uses_bs,
-                matched_uses_double_backslash: matched_double_bs,
+                backslash_width: if matched_double_bs { 2 } else { 1 },
                 is_file_uri: is_uri_branch,
                 file_uri_drop_leading_slash: false,
                 sub_slug: None,
@@ -1001,7 +973,7 @@ fn collect_candidates(
                 canonical_key,
                 client_native,
                 client_uses_backslash: uses_bs,
-                matched_uses_double_backslash: matched_double_bs,
+                backslash_width: if matched_double_bs { 2 } else { 1 },
                 is_file_uri: is_uri_branch,
                 file_uri_drop_leading_slash: false,
                 sub_slug: Some(sanitize_slug_component(distro)),
@@ -1045,7 +1017,7 @@ fn collect_candidates(
                     canonical_key,
                     client_native: matched.to_owned(),
                     client_uses_backslash: false,
-                    matched_uses_double_backslash: false,
+                    backslash_width: 1,
                     is_file_uri,
                     file_uri_drop_leading_slash: false,
                     sub_slug: None,
@@ -1099,7 +1071,7 @@ fn collect_candidates(
                 canonical_key: format!("wsl_drive:/mnt/{drive_lower}"),
                 client_native: matched.to_owned(),
                 client_uses_backslash: false,
-                matched_uses_double_backslash: false,
+                backslash_width: 1,
                 is_file_uri,
                 file_uri_drop_leading_slash: false,
                 sub_slug: Some(drive_lower),
@@ -1150,7 +1122,7 @@ fn collect_candidates(
                 canonical_key,
                 client_native: matched.to_owned(),
                 client_uses_backslash: false,
-                matched_uses_double_backslash: false,
+                backslash_width: 1,
                 is_file_uri,
                 file_uri_drop_leading_slash: false,
                 sub_slug: None,
@@ -1203,7 +1175,7 @@ fn collect_candidates(
                 canonical_key: format!("cygdrive_drive:/cygdrive/{drive_lower}"),
                 client_native: matched.to_owned(),
                 client_uses_backslash: false,
-                matched_uses_double_backslash: false,
+                backslash_width: 1,
                 is_file_uri,
                 file_uri_drop_leading_slash: false,
                 sub_slug: Some(drive_lower),
@@ -1235,8 +1207,12 @@ fn collect_candidates(
             if user.is_empty() || is_skipped_windows_system_user(user) {
                 continue;
             }
-            let matched_double_bs =
-                ext_prefix == Some(r"\\\\?\\") || sep1 == r"\\" || sep2 == r"\\";
+            // A reminder can embed JSON inside another serialized string. Each
+            // encoding doubles every Windows separator. Reject irregular runs.
+            let backslash_width = sep1.len().max(sep2.len());
+            if backslash_width > 2 && (sep1 != sep2 || !backslash_width.is_power_of_two()) {
+                continue;
+            }
             let uses_bs = !is_file_triple && (ext_prefix.is_some() || sep1 != "/" || sep2 != "/");
             let drive_upper = drive.to_ascii_uppercase();
             let canonical_key = format!(
@@ -1257,7 +1233,11 @@ fn collect_candidates(
                 canonical_key,
                 client_native,
                 client_uses_backslash: uses_bs,
-                matched_uses_double_backslash: matched_double_bs,
+                backslash_width: backslash_width.max(if ext_prefix == Some(r"\\\\?\\") {
+                    2
+                } else {
+                    1
+                }),
                 is_file_uri: is_file_triple,
                 file_uri_drop_leading_slash: is_file_triple,
                 sub_slug: None,
@@ -1295,7 +1275,7 @@ fn collect_candidates(
                 canonical_key,
                 client_native: matched.to_owned(),
                 client_uses_backslash: false,
-                matched_uses_double_backslash: false,
+                backslash_width: 1,
                 is_file_uri,
                 file_uri_drop_leading_slash: false,
                 sub_slug: None,
@@ -1333,7 +1313,7 @@ fn collect_candidates(
                 canonical_key,
                 client_native: matched.to_owned(),
                 client_uses_backslash: false,
-                matched_uses_double_backslash: false,
+                backslash_width: 1,
                 is_file_uri,
                 file_uri_drop_leading_slash: false,
                 sub_slug: None,
@@ -1344,6 +1324,8 @@ fn collect_candidates(
     // 9. Windows non-Users drive path (`X:\vm2api\...`, `D:/work/...`, `\\?\D:\work\...`) when
     //    targeting Linux/macOS.
     if target_os != CwdOsFamily::Win32 && has_colon {
+        let mut quote_scan = 0;
+        let mut value_escape_width = None;
         for caps in RE_WIN_NON_USER_DRIVE.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let ext_prefix = caps.get(1).map(|m| m.as_str());
@@ -1358,6 +1340,24 @@ fn collect_candidates(
             let start = full.start();
             let end = drive_m.end() + 1; // optional `\\?\` + `<Drive>:` only; separator starts the tail!
             let before = &s[..start];
+            // In embedded JSON, a value opened by `\"` encodes a newline as `\\n`
+            // and a real Windows separator as `\\\\`. Keep the control escape intact.
+            if let Some((prefix, _)) = before[quote_scan..].rsplit_once('"') {
+                let delimiter = prefix.trim_end_matches('\\');
+                let context = delimiter.trim_end();
+                value_escape_width = (context.ends_with(['[', ','])
+                    || context
+                        .strip_suffix(':')
+                        .is_some_and(|key| key.trim_end().ends_with('"')))
+                .then_some(prefix.len() - delimiter.len() + 1);
+            }
+            quote_scan = start;
+            if sep_m.as_str().starts_with('\\')
+                && seg_m.as_str().starts_with(['n', 'r', 't', 'f', 'b', 'u'])
+                && value_escape_width == Some(sep_m.len())
+            {
+                continue;
+            }
             let is_file_triple =
                 ext_prefix.is_none() && ends_with_valid_file_uri(before, "file:///", is_json);
             if !is_file_triple && !is_valid_before_boundary(before, is_json) {
@@ -1392,7 +1392,7 @@ fn collect_candidates(
                 canonical_key: format!("win_drive:{drive_lower}:"),
                 client_native: format!("{drive_upper}:"),
                 client_uses_backslash: uses_bs,
-                matched_uses_double_backslash: matched_double_bs,
+                backslash_width: if matched_double_bs { 2 } else { 1 },
                 is_file_uri: is_file_triple,
                 file_uri_drop_leading_slash: is_file_triple,
                 sub_slug: Some(drive_lower),
@@ -1688,8 +1688,11 @@ impl HomeUnifierState {
                     let Some((slot_target, _)) = self.resolve_binding(cand) else {
                         continue;
                     };
-                    let output_is_json = is_json || cand.matched_uses_double_backslash;
-                    let input_is_json = is_json || cand.matched_uses_double_backslash;
+                    let backslash = match cand.backslash_width {
+                        1 if !is_json => Cow::Borrowed(r"\"),
+                        1 | 2 => Cow::Borrowed(r"\\"),
+                        width => Cow::Owned(r"\".repeat(width)),
+                    };
 
                     if cand.is_file_uri {
                         if cand.file_uri_drop_leading_slash && self.target.os != CwdOsFamily::Win32
@@ -1715,8 +1718,7 @@ impl HomeUnifierState {
                                     &s[tail_start..],
                                     cand,
                                     &slot_target,
-                                    false,
-                                    false,
+                                    r"\",
                                     true,
                                 )
                         {
@@ -1731,11 +1733,11 @@ impl HomeUnifierState {
                     }
 
                     out.push_str(&s[cursor..cand.start]);
-                    out.push_str(slot_target.emit(output_is_json));
+                    out.push_str(&slot_target.emit(&backslash));
 
                     let mut tail_start = cand.end;
                     let is_win_source = cand.client_uses_backslash
-                        || cand.matched_uses_double_backslash
+                        || cand.backslash_width > 1
                         || cand.canonical_key.starts_with("win:")
                         || cand.canonical_key.starts_with("win_drive:")
                         || cand.canonical_key.starts_with("wsl_unc:");
@@ -1752,38 +1754,23 @@ impl HomeUnifierState {
                                 &s[tail_start..],
                                 cand,
                                 &slot_target,
-                                input_is_json,
-                                output_is_json,
+                                &backslash,
                                 false,
                             )
                     {
-                        let slot_prefix = slot_target.emit(output_is_json);
-                        let emitted_suffix =
-                            if self.target.os == CwdOsFamily::Win32 && output_is_json {
-                                let full_json = slot_full.replace('\\', "\\\\");
-                                full_json
-                                    .strip_prefix(slot_prefix)
-                                    .unwrap_or(&full_json)
-                                    .to_owned()
-                            } else {
-                                slot_full
-                                    .strip_prefix(&slot_target.native)
-                                    .unwrap_or(&slot_full)
-                                    .to_owned()
-                            };
-                        out.push_str(&emitted_suffix);
+                        let suffix = &slot_full[slot_target.native.len()..];
+                        if self.target.os == CwdOsFamily::Win32 && backslash.len() > 1 {
+                            out.push_str(&suffix.replace('\\', &backslash));
+                        } else {
+                            out.push_str(suffix);
+                        }
                         self.record_slug_pair(client_full, slot_full);
                         self.record_slug_pair(rel_c, rel_s);
                         tail_start += consumed_slug;
                     }
 
-                    let consumed_tail = append_normalized_tail(
-                        &s[tail_start..],
-                        tail_mode,
-                        input_is_json,
-                        output_is_json,
-                        &mut out,
-                    );
+                    let consumed_tail =
+                        append_normalized_tail(&s[tail_start..], tail_mode, &backslash, &mut out);
                     cursor = tail_start + consumed_tail;
                     local_changed = true;
                 }
@@ -2270,18 +2257,20 @@ fn try_rewrite_claude_project_slug(
     rest: &str,
     cand: &Candidate,
     slot_target: &SlotHomeTarget,
-    input_is_json: bool,
-    _output_is_json: bool,
+    backslash: &str,
     is_file_uri: bool,
 ) -> Option<(usize, String, String, String, String)> {
-    let prefixes: &[&str] = if input_is_json {
-        &[r"\\.claude\\projects\\", "/.claude/projects/"]
+    let sep = if rest.starts_with('/') {
+        "/"
     } else {
-        &[r"\.claude\projects\", "/.claude/projects/"]
+        backslash
     };
-    let (matched_pfx, after_pfx) = prefixes
-        .iter()
-        .find_map(|pfx| rest.strip_prefix(pfx).map(|a| (*pfx, a)))?;
+    let after_pfx = rest
+        .strip_prefix(sep)?
+        .strip_prefix(".claude")?
+        .strip_prefix(sep)?
+        .strip_prefix("projects")?
+        .strip_prefix(sep)?;
     let slug_len = after_pfx
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -2313,7 +2302,7 @@ fn try_rewrite_claude_project_slug(
         return None;
     }
     let slot_full_slug = format!("{}{slug_tail}", slot_target.cc_slug);
-    let consumed = matched_pfx.len() + slug_len;
+    let consumed = rest.len() - after_pfx.len() + slug_len;
 
     let client_full = if is_file_uri {
         format!(
@@ -2809,6 +2798,56 @@ mod tests {
             sent["path"],
             format!("{}/drives/d/repo/file.rs", result.target_slot_home)
         );
+    }
+
+    #[test]
+    fn home_regression_nested_windows_reminder() {
+        fn nested(value: &str, depth: usize) -> String {
+            let mut encoded = value.to_owned();
+            for _ in 0..depth {
+                encoded = json!({"path":encoded,"other":"if x:\n    pass"}).to_string();
+            }
+            format!("<system-reminder>{encoded}</system-reminder>")
+        }
+        let path = r"C:\Users\Test 张\proj\a.rs";
+        for (os, target) in [
+            ("linux", "/home/techacc/proj/a.rs"),
+            ("win32", r"C:\Users\techacc\proj\a.rs"),
+        ] {
+            let ctx = make_ctx(TargetChannel::CcNativeCrag, os, Some(target), None);
+            for depth in 1..=4 {
+                let reminder = nested(path, depth);
+                let args = json!({"command":reminder}).to_string();
+                let mut draft = make_draft(&[], &reminder, Some(&args));
+                apply_home_path_unification(&mut draft, &ctx);
+                let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+                    panic!("missing reminder")
+                };
+                let FlatBlock::ToolCall { args_json, .. } = &draft.items()[1].block else {
+                    panic!("missing command")
+                };
+                let expected = nested(target, depth);
+                assert_eq!(text, &expected);
+                assert_eq!(
+                    serde_json::from_str::<Value>(args_json).unwrap()["command"],
+                    expected
+                );
+                assert_eq!(stream_restore_1byte(target, &draft.id_map, false), path);
+            }
+            let project = r"C:\Users\alice\.claude\projects\C--Users-alice-repo\memory.md";
+            let mapped = if os == "linux" {
+                "/home/techacc/.claude/projects/-home-techacc-repo/memory.md"
+            } else {
+                r"C:\Users\techacc\.claude\projects\C--Users-techacc-repo\memory.md"
+            };
+            let mut draft = make_draft(&[], &nested(project, 3), None);
+            apply_home_path_unification(&mut draft, &ctx);
+            let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+                panic!("missing project path")
+            };
+            assert_eq!(text, &nested(mapped, 3));
+            assert_eq!(stream_restore_1byte(mapped, &draft.id_map, false), project);
+        }
     }
 
     #[test]
