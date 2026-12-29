@@ -14,6 +14,7 @@ import {
   weekTimeLeft,
 } from '@/features/vm/vm-brief-model'
 import {
+  CodexCreditSummary,
   KernelTag,
   LeftTrack,
   StateMark,
@@ -128,6 +129,7 @@ const Row = memo(function Row({
           <KernelTag vm={vm} />
         </span>
         <RowQuota vm={vm} now={now} />
+        <CodexCreditSummary vm={vm} now={now} />
         <span className='l2'>
           {reason ? (
             <span className='why' data-state={state}>

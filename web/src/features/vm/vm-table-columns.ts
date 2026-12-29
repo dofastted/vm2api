@@ -7,6 +7,8 @@ export const DEFAULT_COL_ORDER: readonly string[] = [
   'sched',
   '5h',
   '7d',
+  'credits',
+  'resetCredits',
   'health',
   'exit',
   'fable',
@@ -28,7 +30,9 @@ export const DEFAULT_COL_ORDER: readonly string[] = [
 export function defaultColOrder(scope: string): readonly string[] {
   return scope === 'gpt' || scope === 'all'
     ? moveCol([...DEFAULT_COL_ORDER], 'fable', 'sched', 'after')
-    : DEFAULT_COL_ORDER
+    : DEFAULT_COL_ORDER.filter(
+        (id) => id !== 'credits' && id !== 'resetCredits'
+      )
 }
 /** 默认不显示的列，要在「列设置」里勾上。 */
 export const OPTIONAL_COLS: readonly string[] = [
@@ -38,8 +42,14 @@ export const OPTIONAL_COLS: readonly string[] = [
   'supplier',
 ]
 
-/** 只读视图不出现的列：出口、订阅到期和供应商都是运维信息。 */
-const OPERATOR_COLS: readonly string[] = ['exit', 'expiry', 'supplier']
+/** 只读视图隐藏运维信息，积分与券的可见范围跟随详情抽屉。 */
+const OPERATOR_COLS: readonly string[] = [
+  'exit',
+  'expiry',
+  'supplier',
+  'credits',
+  'resetCredits',
+]
 
 export function colAllowed(id: string, readOnly: boolean): boolean {
   return !readOnly || !OPERATOR_COLS.includes(id)
@@ -53,7 +63,7 @@ export function sanitizeColOrder(
   if (!Array.isArray(raw)) return [...fallback]
   const order: string[] = []
   for (const id of raw) {
-    if (DEFAULT_COL_ORDER.includes(id) && !order.includes(id)) order.push(id)
+    if (fallback.includes(id) && !order.includes(id)) order.push(id)
   }
   return [...order, ...fallback.filter((id) => !order.includes(id))]
 }
@@ -82,6 +92,8 @@ const COL_LABELS: Readonly<Record<string, string>> = {
   health: '健康 · 24h',
   '5h': '5H 剩余',
   '7d': '7D 剩余',
+  credits: 'Codex 积分',
+  resetCredits: '可用重置券',
   today: '今日请求',
   seats: '会话占位',
   queue: '排队',
@@ -391,6 +403,8 @@ const COL_TRACK_DEFAULTS: Readonly<Record<string, string>> = {
   health: 'minmax(178px,auto)',
   '5h': 'minmax(130px,auto)',
   '7d': 'minmax(130px,auto)',
+  credits: 'minmax(128px,auto)',
+  resetCredits: 'minmax(96px,auto)',
   fable: 'minmax(130px,auto)',
   today: 'minmax(80px,auto)',
   seats: 'minmax(80px,auto)',
