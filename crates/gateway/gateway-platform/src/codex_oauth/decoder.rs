@@ -1595,6 +1595,8 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
                 .or_else(|| usage.get("cache_creation_tokens"))
                 .and_then(Value::as_u64)
         });
+    let openai_write = gateway_ir::OpenAiCacheWrite::from_details(in_details, cache_write);
+    let cache_write = cache_write.or_else(|| openai_write.and_then(|w| w.sum()));
     let reasoning_tokens = out_details
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
@@ -1629,6 +1631,7 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
         input_tokens: uncached_input,
         output_tokens,
         cache_read_input_tokens: cached_read,
+        openai_write,
         cache_creation_input_tokens: cache_write,
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,

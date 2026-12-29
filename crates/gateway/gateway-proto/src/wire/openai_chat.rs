@@ -2315,8 +2315,9 @@ fn build_chat_usage_json(u: &FlatUsage) -> Value {
         "total_tokens".to_owned(),
         Value::Number(total_tokens.into()),
     );
-    if cache_read > 0 || u.image_input_tokens.is_some_and(|v| v > 0) {
+    if cache_read > 0 || u.openai_write.is_some() || u.image_input_tokens.is_some_and(|v| v > 0) {
         let mut details = Map::new();
+        u.write_openai_cache(&mut details);
         if cache_read > 0 {
             details.insert("cached_tokens".to_owned(), Value::Number(cache_read.into()));
         }

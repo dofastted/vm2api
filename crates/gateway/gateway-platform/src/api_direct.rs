@@ -3639,6 +3639,8 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
         .and_then(Value::as_u64)
         .or_else(|| usage.get("cache_write_tokens").and_then(Value::as_u64))
         .or_else(|| usage.get("cache_creation_tokens").and_then(Value::as_u64));
+    let openai_write = gateway_ir::OpenAiCacheWrite::from_details(p_details, open_write);
+    let open_write = open_write.or_else(|| openai_write.and_then(|w| w.sum()));
 
     let anthropic_disjoint_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
     let anthropic_disjoint_write = usage
@@ -3686,6 +3688,7 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
         input_tokens: uncached_input,
         output_tokens: completion_tokens,
         cache_read_input_tokens: cache_read,
+        openai_write,
         cache_creation_input_tokens: cache_write,
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,
