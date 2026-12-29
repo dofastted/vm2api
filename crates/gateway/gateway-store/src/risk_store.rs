@@ -477,6 +477,24 @@ impl RiskSnapshotStore {
 
 #[async_trait]
 impl RiskDataStore for RiskSnapshotStore {
+    async fn confirm_jev_only_exemption(&self, key_id: &str) -> bool {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let check = async {
+            let client = pool.get().await.map_err(|_| ())?;
+            client.query_opt(
+                "SELECT 1 FROM settings WHERE key = $1 AND value::jsonb -> 'jev_only_api_key_id' = to_jsonb($2::text)",
+                &[&JEV_INTERCEPT_SETTING_KEY, &key_id],
+            ).await.map(|row| row.is_some()).map_err(|_| ())
+        };
+        match tokio::time::timeout(Duration::from_millis(500), check).await {
+            Ok(Ok(matches)) => matches,
+            _ => {
+                tracing::warn!("Could not confirm JEV exemption, retaining normal review");
+                false
+            }
+        }
+    }
+
     fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
         self.snapshot.load_full()
     }
@@ -1914,6 +1932,49 @@ mod tests {
 
         let anon = RiskPrincipal::default();
         assert_eq!(canonical_principal_id(&anon).as_str(), "platform");
+    }
+
+    #[tokio::test]
+    async fn jev_only_exemption_revocation_beats_stale_snapshot() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ($1, $2)",
+                &[
+                    &JEV_INTERCEPT_SETTING_KEY,
+                    &r#"{"jev_only_api_key_id":"key-a"}"#,
+                ],
+            )
+            .await
+            .unwrap();
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+        assert!(store.confirm_jev_only_exemption("key-a").await);
+        assert!(!store.confirm_jev_only_exemption("key-b").await);
+        client
+            .execute(
+                "UPDATE settings SET value = '{}' WHERE key = $1",
+                &[&JEV_INTERCEPT_SETTING_KEY],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config["jev_only_api_key_id"],
+            "key-a"
+        );
+        assert!(!store.confirm_jev_only_exemption("key-a").await);
+        drop(client);
+        pg.cleanup().await;
     }
 
     #[tokio::test]

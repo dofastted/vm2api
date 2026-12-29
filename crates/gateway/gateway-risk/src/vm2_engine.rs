@@ -1814,13 +1814,13 @@ impl Vm2RiskEngine {
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
     pub(crate) async fn run_gate(
         &self,
-        request_id: &str,
+        input: &crate::pre_dispatch::PreDispatchInput<'_>,
         review: PreparedReview,
-        is_auto_mode_classifier: bool,
-        account: Option<&JsonValue>,
+        jev_only_exempt: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         clipped_from: Option<&JsonValue>,
     ) -> GateOutcome {
+        let request_id = input.request_id.as_str();
         let cfg = self.current_gate_config();
         // Use the same policy snapshot as Gate::run. With JEV disabled the
         // evaluator returns before the judge, but refusal and regex still run.
@@ -1836,14 +1836,15 @@ impl Vm2RiskEngine {
                 key: request_id,
             }
         });
-        let req = Arc::new(build_gate_request(
+        let mut req = build_gate_request(
             review,
             request_id,
-            is_auto_mode_classifier,
-            account,
+            input.is_auto_mode_classifier,
+            input.account.as_deref(),
             body_ctx,
-        ));
-        self.gate.run(&cfg, &req).await
+        );
+        req.jev_only_exempt = jev_only_exempt;
+        self.gate.run(&cfg, &Arc::new(req)).await
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
