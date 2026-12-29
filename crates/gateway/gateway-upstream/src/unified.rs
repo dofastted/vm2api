@@ -5072,6 +5072,9 @@ impl FailoverRunner {
                     // Native Anthropic SSE bridge (`SseStreamProcessor` + `RawFastPath` /
                     // `StatefulTransform` + `native_handoff_v1`): preserves official Anthropic
                     // SSE frames verbatim byte-for-byte without lossy `FlatStreamEvent` re-encoding.
+                    let native_caller_sse = target_channel
+                        == TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                        && ep_rec.as_deref().is_some_and(dispatch::uses_caller_body);
                     if let Some(response_stream::BuiltRawSseProcessor {
                         delivery_mode,
                         channel_cap,
@@ -5080,6 +5083,7 @@ impl FailoverRunner {
                         processor,
                     }) = response_stream::try_build_raw_sse_processor(
                         response_stream::RawSseFastPathInput {
+                            native_caller_sse,
                             reply_translation: reply_translation.is_some(),
                             inbound_proto,
                             upstream_is_sse,
@@ -5660,10 +5664,14 @@ impl FailoverRunner {
                         let resp_headers_for_debug = resp_headers.clone();
                         let raw_outbound_capture = attempt_outbound_capture;
                         let raw_persona_hide = attempt_persona_hide;
-                        let raw_keepalive_interval_ms = gateway_proto::stream_keepalive_ms(
-                            Some(&routing_snap.raw),
-                            Some(15_000),
-                        );
+                        let raw_keepalive_interval_ms = if native_caller_sse {
+                            0
+                        } else {
+                            gateway_proto::stream_keepalive_ms(
+                                Some(&routing_snap.raw),
+                                Some(15_000),
+                            )
+                        };
                         let keepalive_protocol = ctx.endpoint_kind.log_protocol();
                         let keepalive_ua = ctx
                             .headers

@@ -31,6 +31,175 @@ use gateway_proto::session_identity::{
     extract_direct_caller_session, is_valid_previous_response_id, unwrap_ws_response_envelope,
 };
 
+pub(super) fn uses_caller_body(ep: &ApiEndpointRecord) -> bool {
+    ep.body_policy
+        .as_ref()
+        .and_then(|v| v.as_str().or_else(|| v.get("mode").and_then(Value::as_str)))
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"))
+}
+
+// Only relay fields actually present on this request. The admission verdict, scheduler
+// session and the selected account are never sources of client identity.
+fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    for name in [
+        "accept",
+        "content-type",
+        "user-agent",
+        "x-app",
+        "anthropic-version",
+        "anthropic-beta",
+        "x-stainless-lang",
+        "x-stainless-package-version",
+        "x-stainless-os",
+        "x-stainless-arch",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-retry-count",
+        "x-stainless-timeout",
+        "x-stainless-helper-method",
+        "x-client-request-id",
+        "x-claude-code-session-id",
+        "x-claude-code-agent-id",
+        "x-claude-code-request-class",
+    ] {
+        if src.get_all("connection").iter().any(|v| {
+            v.to_str().map_or(true, |s| {
+                s.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(name))
+            })
+        }) {
+            if name == "anthropic-beta" {
+                dst.remove(name);
+            }
+            continue;
+        }
+        // The builder negotiates beta additions and removes rejected tokens.
+        if name == "anthropic-beta" {
+            continue;
+        }
+        let fields = src.get_all(name);
+        let mut values = fields.iter();
+        if let Some(value) = values.next()
+            && values.next().is_none()
+            && !value.is_empty()
+        {
+            dst.insert(name, value.clone());
+        }
+    }
+}
+
+// The direct builder adds an empty properties map to a bare object schema.
+// Only that addition is neutral. Keep every other tool field and position exact.
+fn caller_tools_match(source: &[Value], built: &[Value]) -> bool {
+    source.len() == built.len()
+        && source.iter().zip(built).all(|(src, dst)| {
+            if src == dst {
+                return true;
+            }
+            let (Some(a), Some(b)) = (src.as_object(), dst.as_object()) else {
+                return false;
+            };
+            a.len() == b.len()
+                && src["input_schema"]
+                    .as_object()
+                    .is_some_and(|s| s.len() == 1)
+                && src["input_schema"]["type"] == "object"
+                && dst["input_schema"]
+                    .as_object()
+                    .is_some_and(|s| s.len() == 2)
+                && dst["input_schema"]["type"] == "object"
+                && dst["input_schema"]["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.is_empty())
+                && a.iter()
+                    .all(|(k, v)| k == "input_schema" || b.get(k) == Some(v))
+        })
+}
+
+// A typed rebuild loses extension fields and JSON spelling. Reuse the original only
+// when the selected attempt still agrees with the caller on policy-controlled fields.
+fn can_send_caller_json(
+    body: &Value,
+    draft: &AttemptDraft,
+    slot: &SlotContext,
+    built: &gateway_platform::api_direct::AnthropicApiDirectPayload,
+) -> bool {
+    let base = draft.shared_base();
+    if !slot.allows_raw_fast_path(draft.facts())
+        || !draft.id_map.is_empty()
+        || draft.home_path_rewrote_text
+        || draft.directives() != base.directives
+        || draft.items() != base.items
+        || draft.tools() != base.tools
+        || draft.params() != &base.params
+        || draft.tool_choice() != &base.tool_choice
+        || body.get("_kinAccountId").is_some()
+        || body["metadata"].get("_kinAccountId").is_some()
+        || body.get("extension").is_some()
+        || body.get("previous_response_id").is_some()
+    {
+        return false;
+    }
+    if body["model"].as_str() != Some(built.model.as_str())
+        || body["max_tokens"] != built.max_tokens
+        || body
+            .get("stream")
+            .map_or(built.stream, |s| s.as_bool() != Some(built.stream))
+        || body["temperature"].as_f64() != built.temperature
+        || body["top_p"].as_f64() != built.top_p
+        || body["top_k"].as_u64() != built.top_k.map(u64::from)
+        || body.get("thinking") != built.thinking.as_ref()
+        || body.get("tool_choice") != built.tool_choice.as_ref()
+        || body.get("context_management") != built.context_management.as_ref()
+        || body.get("output_config") != built.output_config.as_ref()
+        || body.get("cache_control") != built.cache_control.as_ref()
+        || !caller_tools_match(
+            body["tools"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            built.tools.as_deref().unwrap_or_default(),
+        )
+    {
+        return false;
+    }
+    // The builder represents string content as a single text block. Compare the
+    // actual text so a translation, signature removal or tool repair cannot be undone.
+    let Some(messages) = body["messages"].as_array() else {
+        return false;
+    };
+    if messages.len() != built.messages.len()
+        || !messages.iter().zip(&built.messages).all(|(src, dst)| {
+            if src["role"] != dst["role"] || src.get("cache_control").is_some() {
+                return false;
+            }
+            if src["content"] == dst["content"] {
+                return true;
+            }
+            let Some(text) = src["content"].as_str() else {
+                return false;
+            };
+            dst["content"].as_array().is_some_and(|blocks| {
+                matches!(blocks.as_slice(), [one] if one["type"] == "text" && one["text"] == text)
+            })
+        })
+    {
+        return false;
+    }
+    // Caller mode retains the caller's own billing line, which the generic builder
+    // omits. Keep cache scope removal, breakpoint limits and pinned TTL changes.
+    fn cache(blocks: &[Value]) -> impl Iterator<Item = &Value> {
+        blocks.iter().filter_map(|b| b.get("cache_control"))
+    }
+    cache(
+        body["system"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )
+    .eq(cache(built.system.as_deref().unwrap_or_default()))
+}
+
 impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_api_direct_http(
@@ -1248,14 +1417,8 @@ impl FailoverRunner {
                             fallback_session_seed,
                             resolved_cache_ttl,
                         );
-                        let preserve_caller_body = ep
-                            .body_policy
-                            .as_ref()
-                            .and_then(|v| {
-                                v.as_str().or_else(|| v.get("mode").and_then(Value::as_str))
-                            })
-                            .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"));
-                        let outbound = AnthropicApiDirectBuilder::default()
+                        let preserve_caller_body = uses_caller_body(ep);
+                        let mut outbound = AnthropicApiDirectBuilder::default()
                             .with_cache_ttl(
                                 proto_to_ir_cache_ttl(effective_requested_ttl),
                                 !preserve_caller_body,
@@ -1288,10 +1451,28 @@ impl FailoverRunner {
                                 .tools
                                 .as_ref()
                                 .is_some_and(|t| !t.is_empty());
-                        let body_bytes =
+                        let native_caller = preserve_caller_body
+                            && ctx.endpoint_kind
+                                == gateway_proto::convert::InboundEndpointKind::AnthropicMessages;
+                        if native_caller {
+                            copy_anthropic_client_headers(&ctx.headers, &mut outbound.headers);
+                        }
+                        let body_bytes = if native_caller
+                            && prompt_policy.mode == SystemPromptMode::Passthrough
+                            && inbound.cached_json_for(&ctx.raw_body).is_some_and(|body| {
+                                can_send_caller_json(body, draft, slot_ctx, &outbound.payload)
+                            })
+                            && crate::agent_sessions::parse_json_rejecting_duplicate_keys(
+                                &ctx.raw_body,
+                            )
+                            .is_some()
+                        {
+                            ctx.raw_body.clone()
+                        } else {
                             Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
-                            })?);
+                            })?)
+                        };
                         let endpoint_path = outbound.endpoint_path.as_str();
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
@@ -1313,7 +1494,7 @@ impl FailoverRunner {
                             codex_interrupt_transport: None,
                         };
                         publish_session(attempt_meta.outbound_session_id.as_deref());
-                        let resp = self
+                        let mut resp = self
                             .dispatch_api_direct_http(
                                 ep,
                                 endpoint_path,
@@ -1325,6 +1506,9 @@ impl FailoverRunner {
                                 selected_sub_key,
                             )
                             .await?;
+                        if native_caller {
+                            resp.decode_caller_gzip();
+                        }
                         Ok((
                             resp.status,
                             resp.headers,

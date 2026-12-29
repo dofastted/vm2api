@@ -33,6 +33,22 @@ fn raw_sse_runner_with_gate(
     Arc<MockAuthStore>,
     Arc<MockLogSink>,
 ) {
+    endpoint_runner(url, delivery_mode, native_handoff, gate, None, false)
+}
+
+fn endpoint_runner(
+    url: String,
+    delivery_mode: SseMode,
+    native_handoff: bool,
+    gate: Arc<dyn PreDispatchGate>,
+    body_policy: Option<serde_json::Value>,
+    preserve_signatures: bool,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
     engine.bootstrap(BootstrapRequest {
@@ -101,6 +117,9 @@ fn raw_sse_runner_with_gate(
         }),
         ..Default::default()
     };
+    if preserve_signatures {
+        fleet.routing_raw["compatibility"]["preserve_thinking_signatures"] = true.into();
+    }
     fleet.endpoints.insert(
         "ep1".to_owned(),
         Arc::new(ApiEndpointRecord {
@@ -109,6 +128,7 @@ fn raw_sse_runner_with_gate(
             base_url: url,
             api_key: "sk-test".to_owned(),
             protocol: CompactString::const_new("anthropic"),
+            body_policy,
             enabled: true,
             ..Default::default()
         }),
@@ -143,6 +163,13 @@ fn raw_sse_runner_with_gate(
 async fn gated_endpoint(
     first_chunk: Bytes,
 ) -> (String, mpsc::Sender<Bytes>, tokio::task::JoinHandle<()>) {
+    gated_encoded_endpoint(first_chunk, false).await
+}
+
+async fn gated_encoded_endpoint(
+    first_chunk: Bytes,
+    gzip: bool,
+) -> (String, mpsc::Sender<Bytes>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel::<Bytes>(2);
@@ -159,12 +186,11 @@ async fn gated_endpoint(
                         .await
                         .map(|chunk| (Ok::<_, Infallible>(Frame::data(chunk)), rx))
                 });
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(StreamBody::new(stream))
-                        .unwrap(),
-                )
+                let mut response = Response::builder().header("content-type", "text/event-stream");
+                if gzip {
+                    response = response.header("content-encoding", "gzip");
+                }
+                Ok::<_, Infallible>(response.body(StreamBody::new(stream)).unwrap())
             }
         });
         let _ = hyper_http1::Builder::new()
@@ -856,6 +882,444 @@ async fn raw_sse_verified_missing_terminal_with_closed_receiver_is_aborted() {
     assert!(attempt.usage_json.is_none());
     assert!(auth.deltas.lock().unwrap().is_empty());
     server.abort();
+}
+
+async fn capture_native_request(
+    ctx: UnifiedRequestContext,
+    policy: Option<serde_json::Value>,
+    preserve_signatures: bool,
+) -> (HeaderMap, Bytes) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut captured) = mpsc::channel(1);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(move |request: Request<Incoming>| {
+            let tx = tx.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                tx.send((parts.headers, body.collect().await.unwrap().to_bytes()))
+                    .await
+                    .unwrap();
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            [MESSAGE_START, MESSAGE_END].concat(),
+                        )))
+                        .unwrap(),
+                )
+            }
+        });
+        let _ = hyper_http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+    let (runner, ..) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        Arc::new(NoopPreDispatchGate),
+        policy,
+        preserve_signatures,
+    );
+    let UnifiedExecutionOutcome::Stream(response) = runner.execute_unified(ctx).await.unwrap()
+    else {
+        panic!("expected native stream");
+    };
+    collect_rx_bytes(response.body_rx).await;
+    let observed = captured.recv().await.unwrap();
+    server.abort();
+    observed
+}
+
+#[tokio::test]
+async fn claude_native_fidelity_request() {
+    let mut ctx = raw_request("native-request");
+    let original = Bytes::from_static(
+        br#"{ "stream":true, "model":"claude-sonnet-4-6", "max_tokens":128,
+          "messages":[{"role":"user","content":[{"type":"text","text":"a\u003cb","cache_control":{"type":"ephemeral"}}]}],
+          "future_field":{"number":9007199254740993} }"#,
+    );
+    ctx.raw_body = original.clone();
+    for (name, value) in [
+        ("user-agent", "synthetic-client/1"),
+        ("x-app", "cli"),
+        ("x-stainless-lang", "js"),
+        (
+            "x-claude-code-session-id",
+            "11111111-1111-4111-8111-111111111111",
+        ),
+        ("x-api-key", "caller-only"),
+        ("authorization", "Bearer caller-only"),
+        ("cookie", "private=test"),
+        ("x-forwarded-for", "private"),
+        ("connection", "x-stainless-os"),
+        ("x-stainless-os", "private"),
+    ] {
+        ctx.headers.insert(name, HeaderValue::from_static(value));
+    }
+    let (headers, sent) =
+        capture_native_request(ctx, Some(serde_json::json!("caller")), false).await;
+    assert_eq!(sent, original);
+    assert_eq!(headers["user-agent"], "synthetic-client/1");
+    assert_eq!(headers["x-app"], "cli");
+    assert_eq!(headers["x-stainless-lang"], "js");
+    assert_eq!(
+        headers["x-claude-code-session-id"],
+        "11111111-1111-4111-8111-111111111111"
+    );
+    assert_eq!(headers["x-api-key"], "sk-test");
+    for name in [
+        "authorization",
+        "cookie",
+        "x-forwarded-for",
+        "x-stainless-os",
+    ] {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn claude_native_fidelity_tool_empty_properties() {
+    for (caller, schema, preserve) in [
+        (true, r#"{"type":"object"}"#, true),
+        (false, r#"{"type":"object"}"#, false),
+        (true, r#"{}"#, false),
+    ] {
+        let mut ctx = raw_request("native-tool-schema");
+        let original = Bytes::from(format!(
+            r#"{{ "model":"claude-sonnet-4-6", "stream":true, "max_tokens":512,
+            "tools":[{{"name":"inspect","input_schema":{schema}}},{{"name":"other","input_schema":{{"type":"object","properties":{{}}}}}}],
+            "messages":[{{"role":"user","content":"inspect"}}], "future":123 }}"#
+        ));
+        ctx.raw_body = original.clone();
+        let policy = caller.then(|| serde_json::json!("caller"));
+        let (_, sent) = capture_native_request(ctx, policy, false).await;
+        if preserve {
+            assert_eq!(sent, original);
+        } else {
+            let body: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(
+                body["tools"][0]["input_schema"],
+                serde_json::json!({"type":"object","properties":{}})
+            );
+            assert!(body.get("future").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_native_fidelity_signed_tool_history() {
+    let original = Bytes::from_static(
+        br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":4096,
+        "messages":[
+          {"role":"user","content":"inspect"},
+          {"role":"assistant","content":[
+            {"type":"thinking","thinking":"test","signature":"opaque\u002bsignature=="},
+            {"type":"redacted_thinking","data":"opaque\/ciphertext=="},
+            {"type":"tool_use","id":"toolu_native_1","name":"inspect","input":{"n":9007199254740993}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_native_1","is_error":true,"content":"failed"}]}
+        ]}"#,
+    );
+    for preserve in [true, false] {
+        let mut ctx = raw_request("native-history");
+        ctx.raw_body = original.clone();
+        let (_, sent) =
+            capture_native_request(ctx, Some(serde_json::json!("caller")), preserve).await;
+        if preserve {
+            assert_eq!(sent, original);
+        } else {
+            let sent = std::str::from_utf8(&sent).unwrap();
+            assert!(!sent.contains("signature"));
+            assert!(!sent.contains("ciphertext"));
+            assert!(sent.contains("toolu_native_1"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_native_fidelity_policy_fallback() {
+    for policy in [None, Some(serde_json::json!({"mode":"caller"}))] {
+        let mut ctx = raw_request("native-fallback");
+        ctx.raw_body = Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"test"}],"extension":{"private":true},"metadata":{"_kinAccountId":"private"}}"#,
+        );
+        ctx.headers.insert("x-app", HeaderValue::from_static("cli"));
+        let caller = policy.is_some();
+        let (headers, sent) = capture_native_request(ctx, policy, false).await;
+        let body: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        assert!(body.get("extension").is_none());
+        assert!(body["metadata"].get("_kinAccountId").is_none());
+        assert_eq!(headers.contains_key("x-app"), caller);
+        assert!(!headers.contains_key("x-claude-code-session-id"));
+    }
+}
+
+#[tokio::test]
+async fn claude_native_fidelity_public_frames_only() {
+    let mut prelude = Vec::new();
+    for _ in 0..8 {
+        prelude.extend_from_slice(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+    }
+    let mut upstream = prelude.clone();
+    upstream.extend_from_slice(b"event: kin_outbound_headers\n\n");
+    upstream.extend_from_slice(
+        b"event: response_headers\ndata: {\"type\":\"response_headers\",\"headers\":{}}\n\n",
+    );
+    upstream.extend_from_slice(MESSAGE_START);
+    let (url, chunks, server) = gated_endpoint(Bytes::from(upstream)).await;
+    let (runner, ..) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        Arc::new(NoopPreDispatchGate),
+        Some(serde_json::json!("caller")),
+        false,
+    );
+    let response = raw_response(&runner, "native-fields").await;
+    // The fixture injects heartbeats every 120 ms on ordinary streams.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    chunks.send(Bytes::from_static(MESSAGE_END)).await.unwrap();
+    drop(chunks);
+    let body = collect_rx_bytes(response.body_rx).await;
+    server.abort();
+    assert_eq!(
+        body,
+        [prelude.as_slice(), MESSAGE_START, MESSAGE_END].concat()
+    );
+}
+
+#[tokio::test]
+async fn claude_native_boundary_invalid_data_then_usage() {
+    let middle = b"data: {invalid]\r\n\r\n: still live\r\n\r\n";
+    assert_caller_entity([MESSAGE_START, middle, MESSAGE_END].concat(), None).await;
+}
+
+#[tokio::test]
+async fn claude_native_boundary_recorded_unknown_events() {
+    assert_caller_entity(
+        [
+            MESSAGE_START,
+            b"event: broken\ndata: {invalid]\n\n",
+            MESSAGE_END,
+            b"event: tail\r\ndata: unfinished",
+        ]
+        .concat(),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claude_native_boundary_transport_cut_keeps_public_prefix_incomplete() {
+    let fragment = b"data: {\"type\":\"content_block_";
+    // Keep the chunked response open until the client sees the committed frame.
+    let (url, _chunks, server) =
+        gated_endpoint(Bytes::from([MESSAGE_START, fragment].concat())).await;
+    let (runner, engine, auth, logs) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        Arc::new(NoopPreDispatchGate),
+        Some(serde_json::json!("caller")),
+        false,
+    );
+    let mut response = raw_response(&runner, "native-transport-cut").await;
+    assert_raw_first_frame(&mut response).await;
+    server.abort();
+    let tail = tokio::time::timeout(Duration::from_secs(3), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+    assert_eq!(tail.as_slice(), fragment);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(
+        logs.usage.lock().unwrap()[0].final_state.as_deref(),
+        Some("incomplete")
+    );
+    let deltas = auth.deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (100, 0));
+}
+
+#[tokio::test]
+async fn claude_native_boundary_incomplete_remains_incomplete() {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    let (runner, engine, auth, logs) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        Arc::new(NoopPreDispatchGate),
+        Some(serde_json::json!("caller")),
+        false,
+    );
+    let mut response = raw_response(&runner, "native-cut").await;
+    assert_raw_first_frame(&mut response).await;
+    let fragment = Bytes::from_static(b"data: {invalid]");
+    chunks.send(fragment.clone()).await.unwrap();
+    drop(chunks);
+    let tail = tokio::time::timeout(Duration::from_secs(3), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(tail.as_slice(), fragment.as_ref());
+    assert_eq!(engine.health().active_leases, 0);
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage[0].final_state.as_deref(), Some("incomplete"));
+    let deltas = auth.deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (100, 0));
+}
+
+#[tokio::test]
+async fn claude_native_boundary_trailing_data_fragment() {
+    assert_caller_entity(
+        [MESSAGE_START, MESSAGE_END, b"data: {\"partial\":"].concat(),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn claude_native_boundary_gzip() {
+    use base64::Engine as _;
+    // gzip.compress(MESSAGE_START + MESSAGE_END, mtime=0), split inside the gzip header.
+    let encoded = base64::engine::general_purpose::STANDARD
+        .decode("H4sIAAAAAAAC/3WQwWrDMAyG73mKonMM6Sg9+FXGMKIWITS1giS3lJJ3n9yx0m70ZKTffPokOlOxuDmRKo6U1FCsy2gYNzew60IQ4SWE/reGeIMpt1zHJHhpCWeavXOYsWYKyqWQhV3YeyY8NxiqTg4qDXTgYj4e4udXD/XBLEu1ZHykohC3w9ADV3vuDevqPLykE8qRxKleBFUKQqO43cQF1q6j1+XczfDdcvfQnX5e11DjJQmhL+HfqORkVRz7ZPpH62P9P7NR3t+Tl6b5DZeA5k+EAQAA")
+        .unwrap();
+    assert_caller_entity([MESSAGE_START, MESSAGE_END].concat(), Some(encoded)).await;
+}
+
+#[tokio::test]
+async fn claude_native_boundary_large_public_line() {
+    let mut expected = MESSAGE_START.to_vec();
+    expected.extend_from_slice(b"event: future\r\ndata: {\"type\":\"future\",\"opaque\":\"");
+    expected.resize(expected.len() + 17 * 1024 * 1024, b'x');
+    expected.extend_from_slice(b"\"}\r\n\r\n");
+    expected.extend_from_slice(MESSAGE_END);
+    assert_caller_entity(expected, None).await;
+}
+
+async fn assert_caller_entity(expected: Vec<u8>, gzip: Option<Vec<u8>>) {
+    let compressed = gzip.is_some();
+    let split = if compressed { 7 } else { MESSAGE_START.len() };
+    let wire = gzip.as_deref().unwrap_or(&expected);
+    let (url, chunks, server) =
+        gated_encoded_endpoint(Bytes::copy_from_slice(&wire[..split]), compressed).await;
+    let (runner, engine, auth, logs) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        Arc::new(NoopPreDispatchGate),
+        Some(serde_json::json!("caller")),
+        false,
+    );
+    if compressed {
+        chunks
+            .send(Bytes::copy_from_slice(&wire[split..]))
+            .await
+            .unwrap();
+    }
+    let response = if compressed {
+        drop(chunks);
+        raw_response(&runner, "native-gzip").await
+    } else {
+        let mut response = raw_response(&runner, "native-after-start").await;
+        assert_raw_first_frame(&mut response).await;
+        chunks
+            .send(Bytes::copy_from_slice(&wire[split..]))
+            .await
+            .unwrap();
+        drop(chunks);
+        response
+    };
+    assert!(!response.headers.contains_key("content-encoding"));
+    assert!(!response.headers.contains_key("content-length"));
+    let body = tokio::time::timeout(Duration::from_secs(30), collect_rx_bytes(response.body_rx))
+        .await
+        .expect("caller stream stalled");
+    server.abort();
+    let expected = if compressed {
+        &expected[..]
+    } else {
+        &expected[split..]
+    };
+    // Do not print a 17 MiB assertion diff on failure.
+    assert_eq!(body.len(), expected.len(), "bytes after the initial read");
+    assert!(
+        body == expected,
+        "first differing byte {:?}",
+        body.iter().zip(expected).position(|(a, b)| a != b)
+    );
+    assert_eq!(engine.health().active_leases, 0);
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].status, Some(200));
+    let deltas = auth.deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (100, 2));
+}
+
+#[tokio::test]
+async fn claude_native_boundary_preserves_error_guard_and_internal_filter() {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    let gate = Arc::new(SseRiskGate::default());
+    let (runner, _, _, _) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        gate.clone(),
+        Some(serde_json::json!("caller")),
+        false,
+    );
+    let mut response = raw_response(&runner, "native-error-guard").await;
+    assert_raw_first_frame(&mut response).await;
+    let mut tail = b"data: {invalid]\n\nevent: kin_outbound_headers\ndata: {\"type\":\"kin_outbound_headers\",\"private\":\"internal-only\"}\n\n".to_vec();
+    tail.extend_from_slice(&sse_error_frame(400, POLICY_MESSAGE, true));
+    chunks.send(Bytes::from(tail)).await.unwrap();
+    drop(chunks);
+    let body = tokio::time::timeout(Duration::from_secs(3), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+    server.abort();
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.starts_with("data: {invalid]\n\n"));
+    assert!(!body.contains("internal-only") && !body.contains(POLICY_MESSAGE));
+    assert!(body.contains("refusal_guard"));
+    assert_eq!(*gate.bans.lock().unwrap(), [400]);
+    assert_eq!(*gate.replay.lock().unwrap(), [400]);
+}
+
+#[tokio::test]
+async fn claude_native_fidelity_sse() {
+    for mode in [SseMode::Realtime, SseMode::Verified] {
+        let expected = [
+            b": prelude\r\n\r\nid: 42\r\nretry: 1200\r\n\r\n".as_slice(),
+            MESSAGE_START,
+            b": between\r\n\r\nevent: future\r\ndata: {\"type\":\r\ndata: \"future\"}\r\n\r\n",
+            MESSAGE_END,
+            b": trailing fragment",
+        ]
+        .concat();
+        let (url, chunks, server) = gated_endpoint(Bytes::from(expected.clone())).await;
+        drop(chunks);
+        let (runner, engine, auth, _) = endpoint_runner(
+            url,
+            mode,
+            false,
+            Arc::new(NoopPreDispatchGate),
+            Some(serde_json::json!("caller")),
+            false,
+        );
+        let response = raw_response(&runner, "native-response").await;
+        let body = collect_rx_bytes(response.body_rx).await;
+        server.abort();
+        assert_eq!(body, expected, "{mode:?}");
+        assert_eq!(engine.health().active_leases, 0);
+        let deltas = auth.deltas.lock().unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (100, 2));
+    }
 }
 
 #[tokio::test]

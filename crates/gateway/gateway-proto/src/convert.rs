@@ -173,7 +173,7 @@ pub struct ParsedInbound {
     pub raw_body: Bytes,
     pub facts: RoutingFacts,
     dom_cache: OnceLock<(Bytes, Option<Arc<Value>>)>,
-    cch_verified: OnceLock<Option<bool>>,
+    cch_verified: Option<bool>,
     normalized: OnceLock<Arc<NormalizedFlatRequest>>,
 }
 
@@ -185,11 +185,16 @@ impl ParsedInbound {
         raw_body: Bytes,
         headers: &HeaderMap,
     ) -> Result<Self, WireError> {
-        let facts = extract_inbound_facts(&endpoint_kind, &raw_body, headers)?;
-        let cch_verified = OnceLock::new();
-        if facts.client_origin.is_verified_official_cc() {
-            let _ = cch_verified.set(Some(true));
-        }
+        let (facts, cch_verified) =
+            match &endpoint_kind {
+                InboundEndpointKind::AnthropicMessages
+                | InboundEndpointKind::AnthropicCountTokens => AnthropicWireParser
+                    .extract_facts_and_cch(&raw_body, headers, endpoint_kind.is_count_tokens())?,
+                _ => (
+                    extract_inbound_facts(&endpoint_kind, &raw_body, headers)?,
+                    None,
+                ),
+            };
         Ok(Self {
             endpoint_kind,
             raw_body,
@@ -232,15 +237,9 @@ impl ParsedInbound {
         dom.as_deref()
     }
 
-    /// Cached official CC CCH verification verdict (when applicable).
+    /// CCH evidence from the original bytes, independent of the client classification.
     pub fn cch_verified(&self) -> Option<bool> {
-        *self.cch_verified.get_or_init(|| {
-            if self.facts.client_origin.is_verified_official_cc() {
-                Some(true)
-            } else {
-                None
-            }
-        })
+        self.cch_verified
     }
 
     /// Lazily normalizes the inbound request into `Arc<NormalizedFlatRequest>` (cached via `OnceLock`).
