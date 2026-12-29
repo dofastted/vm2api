@@ -3122,6 +3122,59 @@ async fn repeated_database_error_on_one_key_does_not_stop_the_others() {
 }
 
 #[tokio::test]
+async fn journal_rechecks_partial_replays_without_granting_unmatched_holds() {
+    let Some(pg) = fixture().await else { return };
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "INSERT INTO request_quota_holds(op_id,api_key_id,request_id,hold_xid) VALUES
+         ('req:first','k','first',pg_current_xact_id()),
+         ('req:next','k','next',pg_current_xact_id()),
+         ('req:foreign','other','foreign',pg_current_xact_id())",
+    )
+    .await
+    .unwrap();
+    let mut checkout = crate::auth::pg::BillingCheckout::get(&pg.pool, None)
+        .await
+        .unwrap();
+    let mut first = operation("req:first");
+    let initial = crate::auth::pg::journal_billing_ops_pg(&[first.clone()], &mut checkout)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(initial.contains("req:first"));
+    first.1.tokens_in = 99;
+    let mixed = [
+        first,
+        operation("req:next"),
+        operation("req:next"),
+        operation("req:foreign"),
+        operation("req:missing"),
+    ];
+    for _ in 0..2 {
+        let recorded = crate::auth::pg::journal_billing_ops_pg(&mixed, &mut checkout)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.contains("req:first") && recorded.contains("req:next"));
+    }
+    let rows = db
+        .query(
+            "SELECT terminal_delta FROM request_quota_holds WHERE terminal_delta IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let delta: AccumulatedBillingDelta = serde_json::from_str(row.get(0)).unwrap();
+        assert_eq!(delta.tokens_in, 21);
+        assert_eq!(delta.key_id, "k");
+    }
+    drop((checkout, db));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn journaled_but_uncharged_batch_replays_to_exactly_one_charge() {
     let Some(pg) = fixture().await else { return };
     let auth = store(&pg);

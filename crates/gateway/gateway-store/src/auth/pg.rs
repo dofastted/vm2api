@@ -866,7 +866,7 @@ pub(super) async fn journal_billing_ops_pg(
     let mut op_ids = Vec::with_capacity(reserved.len());
     let mut key_ids = Vec::with_capacity(reserved.len());
     let mut payloads = Vec::with_capacity(reserved.len());
-    for (op, delta) in reserved {
+    for (&op, delta) in &reserved {
         op_ids.push(op);
         key_ids.push(delta.key_id.as_str());
         payloads.push(
@@ -890,9 +890,24 @@ pub(super) async fn journal_billing_ops_pg(
                     ORDER BY h.op_id FOR UPDATE OF h
                  ) UPDATE request_quota_holds h SET terminal_delta=due.payload,
                      recover_after=clock_timestamp()+interval '5 seconds'
-                   FROM due WHERE h.op_id=due.op_id",
+                   FROM due WHERE h.op_id=due.op_id
+                   RETURNING h.op_id, h.api_key_id, h.terminal_delta IS NOT NULL",
             )
             .await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
+        // Only a complete set of newly journaled pairs proves the whole batch.
+        // Await the write first: a lock timeout must never queue another command.
+        let updated = journal.query(&stmt, params).await?;
+        if updated.len() == reserved.len()
+            && updated.iter().all(|row| {
+                row.get::<_, bool>(2)
+                    && reserved
+                        .get(row.get::<_, &str>(0))
+                        .is_some_and(|d| d.key_id == row.get::<_, &str>(1))
+            })
+        {
+            return Ok(updated);
+        }
         // Evidence from an earlier attempt with an unknown COMMIT counts too.
         let recorded = journal
             .prepare_cached(
@@ -902,10 +917,7 @@ pub(super) async fn journal_billing_ops_pg(
                  WHERE h.terminal_delta IS NOT NULL",
             )
             .await?;
-        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
         let held: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids];
-        // A lock timeout aborts the transaction. Do not queue a read behind it.
-        journal.execute(&stmt, params).await?;
         journal.query(&recorded, held).await
     };
     let (_, rows) = tokio::try_join!(biased; setup, write)?;
