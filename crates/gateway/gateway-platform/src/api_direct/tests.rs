@@ -7,6 +7,37 @@ use gateway_ir::{
 use std::sync::Arc;
 
 #[test]
+fn openai_api_direct_chat_preserves_wire_specific_fields() {
+    use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "max_completion_tokens": 32000,
+        "prompt_cache_key": "cache-key-123",
+        "store": false,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let request = OpenAiChatWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(request));
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "ep-chat",
+    );
+    let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+        .fill(&draft, &ctx)
+        .unwrap();
+    let value = serde_json::to_value(&out.payload).unwrap();
+
+    assert_eq!(value["max_completion_tokens"], json!(32000));
+    assert!(value.get("max_tokens").is_none());
+    assert_eq!(value["prompt_cache_key"], json!("cache-key-123"));
+    assert_eq!(value["store"], json!(false));
+}
+
+#[test]
 fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_preserves_sampling() {
     // Case A: User turn with ONLY `ToolResult` -> emits `role:"tool"` ONLY, ZERO trailing empty `role:"user"`!
     let mut req_tool_only =

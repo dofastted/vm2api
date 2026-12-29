@@ -1778,6 +1778,10 @@ pub enum OpenAiApiDirectPayload {
         response_format: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        store: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_key: Option<String>,
         stream: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_options: Option<Value>,
@@ -1877,6 +1881,12 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     || draft
                         .passthrough()
                         .extra_fields
+                        .get("x_max_tokens_field")
+                        .and_then(Value::as_str)
+                        == Some("max_completion_tokens")
+                    || draft
+                        .passthrough()
+                        .extra_fields
                         .contains_key("max_completion_tokens");
                 let (max_tokens, max_completion_tokens) = if prefer_max_completion_tokens {
                     let mct = draft
@@ -1910,6 +1920,12 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 let service_tier = crate::sanitize_openai_direct_service_tier(
                     draft.params().service_tier.as_deref(),
                 );
+                let store = draft
+                    .passthrough()
+                    .extra_fields
+                    .get("store")
+                    .and_then(Value::as_bool);
+                let prompt_cache_key = draft.passthrough().prompt_cache_key.clone();
 
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
@@ -1928,6 +1944,8 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                         .as_ref()
                         .and_then(normalize_openai_chat_response_format),
                     service_tier,
+                    store,
+                    prompt_cache_key,
                     stream,
                     stream_options,
                 };
