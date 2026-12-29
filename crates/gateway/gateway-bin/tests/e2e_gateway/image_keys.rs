@@ -1514,7 +1514,11 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         assert_eq!(node.consecutive_failures, 0);
         assert_eq!(status, 200);
         assert!(error.is_none());
-        assert_eq!(usage.unwrap(), expected["usage"]);
+        // The fallback is audit metadata only. The wire assertions above must
+        // still match the original upstream usage without synthetic fields.
+        let mut logged = expected["usage"].clone();
+        logged["image_usage_incomplete"] = json!(true);
+        assert_eq!(usage.unwrap(), logged);
         assert!(cost.unwrap() > 0.0);
         assert_eq!(cost, baseline);
     }

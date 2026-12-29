@@ -170,8 +170,40 @@ impl ExtraBillingUsage {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            self.image_usage_json = serde_json::to_string(ig).ok();
-            self.image = Some(ImageUsageInput::from_usage_json(ig, ig_model, false));
+            let image = ImageUsageInput::from_usage_json(ig, ig_model, false);
+            let verified = image.checked_inputs().is_some();
+            self.image_usage_json = if !verified || ImageUsageInput::cache_count_omitted(ig) {
+                let mut evidence = ig.as_object().cloned().unwrap_or_default();
+                evidence.insert("image_usage_incomplete".into(), Value::Bool(true));
+                Some(Value::Object(evidence).to_string())
+            } else {
+                serde_json::to_string(ig).ok()
+            };
+            if verified {
+                self.image = Some(image);
+            } else {
+                // A missing tool split must not erase independently measured base-model
+                // charges. Preserve the evidence and only price verified image output.
+                self.image = None;
+                if let Some(out) = ig
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    && ig.get("output_tokens_details").is_none_or(|d| {
+                        d["image_tokens"].as_u64() == Some(out)
+                            && d.get("text_tokens").is_none_or(|v| v.as_u64() == Some(0))
+                    })
+                {
+                    self.image = Some(ImageUsageInput {
+                        model: image.model,
+                        output_tokens: out,
+                        text_input_tokens: Some(0),
+                        image_input_tokens: Some(0),
+                        cached_input_tokens: Some(0),
+                        ..Default::default()
+                    });
+                }
+            }
         }
     }
 }

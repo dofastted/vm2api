@@ -1575,7 +1575,21 @@ pub(crate) async fn record_action_billing_and_log(
         ),
         attempt_count: Some(attempt_count),
         image_cost: cost.as_ref().filter(|c| c.known).and_then(|c| c.image_cost),
-        image_usage: logged_image_usage(usage_json, codex_images),
+        image_usage: if is_images
+            && status < 300
+            && media.is_none()
+            && (!cost.as_ref().is_some_and(|c| c.known)
+                || usage_json.is_some_and(ImageUsageInput::cache_count_omitted))
+        {
+            let mut fields = usage_json
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            fields.insert("image_usage_incomplete".to_owned(), Value::Bool(true));
+            logged_image_usage(Some(&Value::Object(fields)), codex_images)
+        } else {
+            logged_image_usage(usage_json, codex_images)
+        },
         total_cost: cost.as_ref().filter(|c| c.known).map(|c| c.total_cost),
         actual_cost: cost.as_ref().filter(|c| c.known).map(|c| c.actual_cost),
         pricing_model: cost.as_ref().map(|c| c.db_pricing_model().to_owned()),

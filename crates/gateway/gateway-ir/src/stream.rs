@@ -74,6 +74,9 @@ pub struct FlatUsage {
     /// Image output tokens (`output_tokens_details.image_tokens`, subset of output tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_output_tokens: Option<u64>,
+    /// Aggregated tool usage is separate from the base model, even for one call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tool: Option<OpenAiImageTool>,
 }
 
 impl FlatUsage {
@@ -133,7 +136,39 @@ impl FlatUsage {
         }
         merge_count(&mut self.image_input_tokens, newer.image_input_tokens);
         merge_count(&mut self.image_output_tokens, newer.image_output_tokens);
+        if newer.image_tool.is_some() {
+            self.image_tool = newer.image_tool;
+        }
     }
+}
+
+/// Only allow numeric evidence through the converted Responses wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenAiImageTool {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens_details: Option<ImageModalities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<ImageModalities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens_details: Option<CachedModalities>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImageModalities {
+    pub text_tokens: u64,
+    pub image_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedModalities {
+    pub cached_text_tokens: u64,
+    pub cached_image_tokens: u64,
 }
 
 /// Canonical normalized stop reason across Anthropic, OpenAI Chat/Responses, and Gemini.
@@ -1138,6 +1173,7 @@ mod tests {
             web_search_requests: Some(2),
             image_input_tokens: Some(50),
             image_output_tokens: Some(60),
+            image_tool: None,
         };
 
         // Incoming trailing delta with explicit Some(0) must not clobber established non-zero counts.
@@ -1153,6 +1189,7 @@ mod tests {
             web_search_requests: Some(0),
             image_input_tokens: Some(0),
             image_output_tokens: Some(0),
+            image_tool: None,
         });
 
         assert_eq!(usage.input_tokens, Some(1200));

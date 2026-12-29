@@ -2946,6 +2946,14 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
+        if matches!(
+            event_type,
+            "response.completed" | "response.incomplete" | "response.failed"
+        ) && let Some(image) = self.usage.image_tool
+            && let Some(response) = fields.get_mut("response")
+        {
+            response["tool_usage"] = json!({"image_gen":image});
+        }
         let seq = self.seq;
         self.seq += 1;
         fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
@@ -4694,6 +4702,9 @@ impl OpenAiResponsesResponseRenderer {
             "usage".to_owned(),
             build_responses_usage_json(&response.usage),
         );
+        if let Some(image) = response.usage.image_tool {
+            body_map.insert("tool_usage".into(), json!({"image_gen":image}));
+        }
         if let Some(inc_reason) = incomplete_reason {
             body_map.insert(
                 "incomplete_details".to_owned(),

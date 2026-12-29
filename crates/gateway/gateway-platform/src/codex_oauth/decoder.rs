@@ -1251,9 +1251,7 @@ impl ResponsesUpstreamEventDecoder {
             }
             // A failure can still report billable partial work. Do not synthesize
             // a successful Stop or let accounting mark the stream as started.
-            if let Some(usage) =
-                extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
-            {
+            if let Some(usage) = extract_responses_usage(resp, val) {
                 out.push(FlatStreamEvent::Usage(usage));
             }
             let err = extract_responses_stream_error(val, self.codex_oauth);
@@ -1493,9 +1491,7 @@ impl ResponsesUpstreamEventDecoder {
                 }
                 self.flush_waiting_tools(true, out);
 
-                if let Some(usage) =
-                    extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
-                {
+                if let Some(usage) = extract_responses_usage(resp, val) {
                     out.push(FlatStreamEvent::Usage(usage));
                 }
 
@@ -1557,6 +1553,19 @@ fn escape_json_string_inner(raw: &str) -> String {
         Ok(quoted) if quoted.len() >= 2 => quoted[1..quoted.len() - 1].to_owned(),
         _ => String::new(),
     }
+}
+
+fn extract_responses_usage(resp: &Value, event: &Value) -> Option<FlatUsage> {
+    let mut usage = extract_responses_flat_usage(resp.get("usage").or_else(|| event.get("usage")));
+    if let Some(image) = resp
+        .get("tool_usage")
+        .or_else(|| event.get("tool_usage"))
+        .and_then(|v| v.get("image_gen"))
+        && let Ok(tool) = <gateway_ir::OpenAiImageTool as serde::Deserialize>::deserialize(image)
+    {
+        usage.get_or_insert_default().image_tool = Some(tool);
+    }
+    usage
 }
 
 fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
