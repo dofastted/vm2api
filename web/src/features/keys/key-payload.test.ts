@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ApiKeyItem, KeyScopeSummary } from '@/types/panel-keys'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { ChoiceTiles } from '@/components/choice-tiles'
 import { AMOUNT_ERROR, KeyLimitsDialog, parseAmount } from './key-limits-dialog'
 import {
   keyDraftOf,
@@ -23,11 +24,13 @@ import {
   scopeChangeText,
   scopeSentence,
 } from './key-scope'
+import { keyVmOptions } from './key-vm-selection'
 
 const formMock = vi.hoisted(() => ({
   enabled: false,
   values: [] as unknown[],
   cursor: 0,
+  chooseScope: undefined as undefined | ((mode: string) => void),
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
   forms: [] as Array<{ onSubmit?: (e: FormEvent<HTMLFormElement>) => void }>,
 }))
@@ -86,7 +89,11 @@ function captureFormNodes<Rest extends unknown[], Result>(
 ) {
   return (type: ElementType, props: unknown, ...rest: Rest) => {
     if (formMock.enabled) {
-      if (type === 'input') {
+      if (type === ChoiceTiles) {
+        formMock.chooseScope = (
+          props as { onChange: (mode: string) => void }
+        ).onChange
+      } else if (type === 'input') {
         formMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
       } else if (type === 'form') {
         formMock.forms.push(
@@ -173,6 +180,51 @@ function legacy(equivalent: boolean): ApiKeyItem {
 }
 
 describe('API key payload', () => {
+  it('pins a single VM without mixing in platform or pool fields', () => {
+    const vms = [
+      { id: 'vm-a-01', platform: 'anthropic' },
+      { id: 'vm-c-02', platform: 'openai', owner_user_id: 'u1' },
+      { id: 'other', owner_user_id: 'u2' },
+      { id: 'sign-in', credential_mode: 'siwc' },
+      { id: 'google', platform: 'google' },
+    ]
+    expect(keyVmOptions(vms, true, null).map((v) => v.pin)).toEqual([
+      { id: 'vm-a-01', group: 'anthropic' },
+    ])
+    const options = keyVmOptions(vms, true, 'u1')
+    expect(options).toHaveLength(1)
+    expect(options[0].label).toContain('GPT · vm-c-02')
+    const draft: KeyDraft = {
+      ...keyDraftOf(),
+      name: 'pin',
+      vmPin: options[0].pin,
+      scope: {
+        access_mode: 'scoped',
+        platforms: ['anthropic'],
+        allowed_pool_ids: ['old-pool'],
+        default_pool_id: 'old-pool',
+        owner_id: 'u1',
+      },
+    }
+    expect(keyPayload(draft, admin)).toEqual({
+      name: 'pin',
+      expires_in_days: 30,
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-c-02'],
+      owner_id: 'u1',
+    })
+    expect(() => keyPayload({ ...draft, vmPin: null }, admin)).toThrow(
+      '至少选择一台 VM'
+    )
+    expect(() =>
+      keyPayload(draft, { ...admin, initial: { id: 'existing' } })
+    ).toThrow('仅新建')
+    expect(keyPayload({ ...draft, vmPin: undefined }, admin)).toMatchObject(
+      draft.scope!
+    )
+  })
+
   it('creates an all-accounts key and leaves concurrency to the system default', () => {
     const draft = { ...keyDraftOf(), name: ' ops ' }
     expect(keyPayload(draft, admin)).toEqual({
@@ -380,6 +432,30 @@ describe('API key payload', () => {
 })
 
 describe('key scope wording', () => {
+  it('shows the bound VM and preserves it when changing a limit', () => {
+    const initial: ApiKeyItem = {
+      id: 'pinned',
+      name: 'pin',
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-c-02'],
+      scope_summary: summary({ kind: 'legacy', pool_ids: [], pools: [] }),
+    }
+    expect(keyScopeView(initial)).toMatchObject({
+      text: 'OpenAI · 1 台 · vm-c-02',
+    })
+    expect(
+      keyScopeView({
+        ...initial,
+        group_type: 'anthropic',
+        allowed_vms: ['vm-a-01'],
+      })
+    ).toMatchObject({ text: 'Anthropic · 1 台 · vm-a-01' })
+    expect(
+      keyPayload({ ...keyDraftOf(initial), rpm: 10 }, { ...admin, initial })
+    ).toEqual({ rpm: 10 })
+  })
+
   it('shows proven-identical legacy keys in the new style and marks the rest', () => {
     expect(keyScopeView(legacy(true))).toMatchObject({
       kind: 'scope',
@@ -445,6 +521,72 @@ describe('key scope wording', () => {
 })
 
 describe('key editor', () => {
+  it('requires a visible slot before submitting a VM key', () => {
+    // Static rendering never completes a background fetch. Use the seeded list as-is.
+    const client = new QueryClient({
+      defaultOptions: { queries: { refetchOnMount: false } },
+    })
+    const slots = [
+      { id: 'vm-a-01', platform: 'anthropic', owner_user_id: 'u1' },
+    ]
+    const submitted: KeyDraft[] = []
+    formMock.enabled = true
+    formMock.values = []
+    try {
+      const render = () => {
+        formMock.cursor = 0
+        formMock.inputs = []
+        formMock.forms = []
+        return renderToStaticMarkup(
+          createElement(
+            QueryClientProvider,
+            { client },
+            createElement(KeyLimitsDialog, {
+              open: true,
+              startName: 'pin',
+              isAdmin: false,
+              pending: false,
+              onOpenChange: () => {},
+              onSubmit: (draft) => submitted.push(draft),
+            })
+          )
+        )
+      }
+      const submit = () =>
+        formMock.forms[0].onSubmit!({ preventDefault() {} } as never)
+      client.setQueryData(['panel', 'vms'], { items: slots })
+      expect(render()).toContain('可用 VM')
+      formMock.chooseScope!('vm')
+      expect(render()).toContain('可用 VM（已选 0 / 1）')
+      submit()
+      expect(submitted).toHaveLength(0)
+      formMock.inputs.find((i) => i.value === 'vm-a-01')!.onChange!({} as never)
+      const selected = render()
+      expect(selected).toContain('可用 VM（已选 1 / 1）')
+      expect(selected).toContain('仅可使用 Claude')
+      client.setQueryData(['panel', 'vms'], { items: [] })
+      render()
+      submit()
+      expect(submitted).toHaveLength(0)
+      client.setQueryData(['panel', 'vms'], { items: slots })
+      render()
+      submit()
+      expect(submitted).toHaveLength(1)
+      expect(keyPayload(submitted[0], { isAdmin: false })).toEqual({
+        name: 'pin',
+        expires_in_days: 30,
+        category: 'oauth',
+        group_type: 'anthropic',
+        allowed_vms: ['vm-a-01'],
+      })
+    } finally {
+      formMock.enabled = false
+      formMock.values = []
+      formMock.chooseScope = undefined
+      client.clear()
+    }
+  })
+
   it('rejects bad amounts on submit instead of saving them as unlimited', () => {
     expect(parseAmount('')).toBe(0)
     expect(parseAmount('12.5')).toBe(12.5)

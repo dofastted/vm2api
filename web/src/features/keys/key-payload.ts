@@ -1,5 +1,6 @@
 import type { ApiKeyItem, ImagePolicy, KeyScope } from '@/types/panel-keys'
 import { keyScopeOf, scopeIsEmpty } from './key-scope'
+import type { VmPin } from './key-vm-selection'
 
 export const KEY_ALLOWED_MODELS_MAX = 200
 
@@ -7,6 +8,8 @@ export type KeyDraft = {
   name: string
   /** null = 旧配置，不动范围。 */
   scope: KeyScope | null
+  /** 仅创建普通密钥时使用。undefined 沿用平台/池规则，null 表示尚未选槽。 */
+  vmPin?: VmPin | null
   image?: ImagePolicy
   imageVersion?: string
   /** null = 跟随系统默认，仅创建时可选。 */
@@ -151,7 +154,15 @@ export function keyPayload(
   }
 
   if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
-  if (
+  // 新版范围字段会让后端清空 allowed_vms，两种请求必须互斥。
+  if (draft.vmPin !== undefined) {
+    if (initial) throw new Error('仅新建密钥时可以选择可用 VM')
+    if (!draft.vmPin?.id.trim()) throw new Error('至少选择一台 VM')
+    body.category = 'oauth'
+    body.group_type = draft.vmPin.group
+    body.allowed_vms = [draft.vmPin.id]
+    if (isAdmin) body.owner_id = draft.scope?.owner_id ?? null
+  } else if (
     draft.scope &&
     (!before || scopeKey(draft.scope) !== scopeKey(before.scope))
   ) {
