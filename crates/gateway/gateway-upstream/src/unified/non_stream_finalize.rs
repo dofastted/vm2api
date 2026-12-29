@@ -248,6 +248,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) attempt_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
+    pub(super) committed_home_path: Option<&'a super::attempt_prep::PendingHomePathCommit>,
 }
 
 impl FailoverRunner {
@@ -558,6 +559,7 @@ impl FailoverRunner {
             log_cfg,
             attempt_outbound_capture,
             codex_degraded_cell,
+            committed_home_path,
         } = args;
         if !is_official_aux
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
@@ -587,8 +589,18 @@ impl FailoverRunner {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
+            let wire_id =
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id);
+            if let Some(hp) = committed_home_path
+                && !wire_id.is_empty()
+            {
+                self.session_home_paths().record_shared(
+                    format!("{}{wire_id}", hp.resp_key_prefix),
+                    Arc::clone(&hp.state),
+                );
+            }
             self.previous_responses().record_turn_with_metadata(
-                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                wire_id,
                 response_history_directives(shared_flat),
                 full_items,
                 shared_flat.tools.clone(),

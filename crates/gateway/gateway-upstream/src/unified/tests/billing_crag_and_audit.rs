@@ -960,7 +960,7 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
     impl FleetSnapshotStore for CragVmFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({ "compatibility": { "count_tokens": true } }),
+                raw: json!({ "compatibility": { "count_tokens": true, "home_path_unify": false } }),
                 ..Default::default()
             })
         }
@@ -2188,7 +2188,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     impl FleetSnapshotStore for Stage3VmFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({ "compatibility": { "count_tokens": true } }),
+                raw: json!({ "compatibility": { "count_tokens": true, "home_path_unify": false } }),
                 ..Default::default()
             })
         }
@@ -2995,7 +2995,10 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
     struct R3Fleet(std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>);
     impl FleetSnapshotStore for R3Fleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-            Arc::new(gateway_store::RoutingSnapshot::default())
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: json!({ "compatibility": { "home_path_unify": false } }),
+                ..Default::default()
+            })
         }
         fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
             self.0

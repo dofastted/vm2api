@@ -509,7 +509,9 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) target_channel: TargetChannel,
     pub(super) prompt_policy: &'a ResolvedPromptPolicy,
     pub(super) is_official_aux: bool,
+    pub(super) is_auxiliary_or_side_call: bool,
     pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_scheduler_session: bool,
     pub(super) sticky_switched: bool,
     pub(super) gemini_compact_trim_pass: u8,
     pub(super) gemini_state_mismatch_retry_salt: Option<u8>,
@@ -526,6 +528,13 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) native_redactor: &'a NativeRedactor,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingHomePathCommit {
+    pub(super) session_key: Option<String>,
+    pub(super) resp_key_prefix: String,
+    pub(super) state: Arc<gateway_ir::HomePathSessionState>,
+}
+
 pub(super) struct PreparedAttemptDraft {
     pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) draft: AttemptDraft,
@@ -533,6 +542,7 @@ pub(super) struct PreparedAttemptDraft {
     pub(super) attempt_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) session_acp: Option<GeminiSessionAcp>,
     pub(super) pending_sanitizer_commit: Option<(SanitizerChannel, SanitizerPrefixCommit)>,
+    pub(super) pending_home_path_commit: Option<PendingHomePathCommit>,
     pub(super) attempt_continuation_call_ids: Vec<String>,
     pub(super) attempt_base_gemini_conv_id: Option<String>,
     pub(super) attempt_routed_gemini_conv_id: Option<String>,
@@ -567,7 +577,9 @@ impl FailoverRunner {
             target_channel,
             prompt_policy,
             is_official_aux,
+            is_auxiliary_or_side_call,
             is_ephemeral_probe,
+            has_stable_scheduler_session,
             sticky_switched,
             gemini_compact_trim_pass,
             gemini_state_mismatch_retry_salt,
@@ -1000,6 +1012,106 @@ impl FailoverRunner {
         } else {
             prefix_session_seed
         };
+
+        let home_path_key_scope = if ctx.api_key.id.is_empty() {
+            "anon"
+        } else {
+            ctx.api_key.id.as_str()
+        };
+        let home_path_resp_key_prefix = format!(
+            "{home_path_key_scope}:{}:{}:resp:",
+            slot_ctx.slot_id, slot_ctx.reset_generation
+        );
+        // Short non-tool turns on an explicit session (e.g., Turn 1 with a short path prompt or
+        // Turn 2 `"status?"`) set `is_ephemeral_probe = true` for scheduler/FIFO exemption, yet MUST
+        // still look up and persist `SessionHomePathStore` bindings under the caller's stable
+        // session ID. Prefer the canonical `effective_pre_session_id` over raw `facts.session_key`
+        // so explicit header sessions stay stable across `previous_response_id` continuations,
+        // while excluding shared Gemini `cachedContent` pins (`gcache:...`) from cross-caller
+        // sharing. Truly anonymous probes (`!has_stable_scheduler_session`, random UUID) and
+        // unvalidated session tokens are skipped; auxiliary side-calls and `count_tokens` may read
+        // existing bindings without overwriting them.
+        let sanitized_facts_session = facts
+            .session_key
+            .as_deref()
+            .and_then(gateway_proto::session_identity::sanitize_explicit_session_id);
+        let stable_non_cache_session = effective_pre_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("gcache:"));
+        let home_path_seed_id = if has_stable_scheduler_session {
+            if stable_non_cache_session.is_some() {
+                stable_non_cache_session
+                    .or_else(|| {
+                        explicit_history_session
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or(sanitized_facts_session)
+            } else {
+                // Shared Gemini `cachedContent` (`gcache:...`) must never merge independent
+                // callers' bindings; only key when the caller also sent an explicit session key.
+                sanitized_facts_session
+            }
+        } else {
+            explicit_history_session
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    is_auxiliary_or_side_call
+                        .then_some(sanitized_facts_session)
+                        .flatten()
+                })
+        };
+        let home_path_lookup_key = slot_ctx
+            .home_path_unify
+            .then(|| {
+                home_path_seed_id.map(|seed| {
+                    format!(
+                        "{home_path_key_scope}:{}:{}:{seed}",
+                        slot_ctx.slot_id, slot_ctx.reset_generation
+                    )
+                })
+            })
+            .flatten();
+        let home_path_session_key = home_path_lookup_key.clone().filter(|_| {
+            !is_auxiliary_or_side_call
+                && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+        });
+        let inbound_prev_resp_id = slot_ctx
+            .home_path_unify
+            .then(|| {
+                shared_flat
+                    .passthrough
+                    .previous_response_id
+                    .as_deref()
+                    .or_else(|| {
+                        parsed_inbound.raw_json().and_then(|raw| {
+                            let (body, outer) =
+                                gateway_proto::session_identity::unwrap_ws_response_envelope(raw);
+                            body.get("previous_response_id")
+                                .or_else(|| outer.and_then(|o| o.get("previous_response_id")))
+                                .and_then(Value::as_str)
+                        })
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+        if slot_ctx.home_path_unify {
+            let target_native =
+                gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(slot_ctx).native;
+            draft.home_path_seed = home_path_lookup_key
+                .as_deref()
+                .and_then(|k| self.session_home_paths().lookup(k, &target_native))
+                .or_else(|| {
+                    inbound_prev_resp_id.and_then(|prev_id| {
+                        let k = format!("{home_path_resp_key_prefix}{prev_id}");
+                        self.session_home_paths().lookup(&k, &target_native)
+                    })
+                });
+        }
+
         let pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
             self.sanitizer_prefix_cache(),
             target_channel,
@@ -1023,6 +1135,15 @@ impl FailoverRunner {
                 return Err(("sanitize_rejected", err));
             }
         };
+        let pending_home_path_commit =
+            draft
+                .home_path_result
+                .take()
+                .map(|state| PendingHomePathCommit {
+                    session_key: home_path_session_key,
+                    resp_key_prefix: home_path_resp_key_prefix,
+                    state: Arc::new(state),
+                });
 
         // CRAG can echo retained history. Never let an old numbered token resolve
         // against this attempt's secrets. Other channels own their replay policy.
@@ -1140,6 +1261,7 @@ impl FailoverRunner {
             attempt_continuation_binding,
             session_acp,
             pending_sanitizer_commit,
+            pending_home_path_commit,
             attempt_continuation_call_ids,
             attempt_base_gemini_conv_id,
             attempt_routed_gemini_conv_id,
@@ -1171,6 +1293,7 @@ pub(super) struct SlotContextAssemblyInput<'a> {
     pub(super) ep_rec: &'a Option<Arc<ApiEndpointRecord>>,
     pub(super) global_persona_preset: &'a Option<String>,
     pub(super) redaction_enabled: bool,
+    pub(super) home_path_unify: bool,
     pub(super) codex_mapped_model: &'a Option<String>,
     pub(super) ciphertext_scope: &'a CompactString,
 }
@@ -1214,6 +1337,7 @@ impl FailoverRunner {
             ep_rec,
             global_persona_preset,
             redaction_enabled,
+            home_path_unify,
             codex_mapped_model,
             ciphertext_scope,
         } = input;
@@ -1268,14 +1392,52 @@ impl FailoverRunner {
                 &acquired.prompt_policy,
             );
 
+        let gemini_host_profile = (node.node_type == NodeType::GeminiEnv)
+            .then(|| {
+                self.fleet_store()
+                    .gemini_host_profile(node.node_key.as_str())
+            })
+            .flatten();
         let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
-        let slot_os_family = vm_rec.as_ref().and_then(|v| {
-            v.slot_os_family
-                .clone()
-                .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
-        });
-        let effective_work_root = vm_rec.as_ref().and_then(|v| v.slot_work_root.clone());
-        let slot_guest_home = vm_rec.as_ref().and_then(|v| v.slot_guest_home.clone());
+        let slot_os_family = vm_rec
+            .as_ref()
+            .and_then(|v| {
+                v.slot_os_family
+                    .clone()
+                    .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
+            })
+            .or_else(|| {
+                gemini_host_profile
+                    .as_ref()
+                    .and_then(|p| p.slot_os_family.clone())
+            });
+        let effective_work_root = vm_rec
+            .as_ref()
+            .and_then(|v| v.slot_work_root.clone())
+            .or_else(|| {
+                gemini_host_profile
+                    .as_ref()
+                    .and_then(|p| p.slot_work_root.clone())
+            });
+        let slot_guest_home = vm_rec
+            .as_ref()
+            .and_then(|v| v.slot_guest_home.clone())
+            .or_else(|| {
+                gemini_host_profile
+                    .as_ref()
+                    .and_then(|p| p.slot_guest_home.clone())
+            })
+            .or_else(|| {
+                // Production Linux bwrap `gemini-host.py` sandboxes run with `HOME=/home/agy`
+                // even when no `vms/*.json` or host profile snapshot is present.
+                (target_channel == TargetChannel::GeminiCrag
+                    && effective_work_root.is_none()
+                    && virtual_cwd.is_none()
+                    && slot_os_family
+                        .as_deref()
+                        .is_none_or(|os| os.eq_ignore_ascii_case("linux")))
+                .then(|| "/home/agy".to_owned())
+            });
         let crag_memory_aligns_to_caller_cwd = vm_rec.as_ref().is_some_and(|v| {
             super::request_prep::vm_supports_caller_cwd_memory_align(self.engine(), v)
         });
@@ -1333,6 +1495,9 @@ impl FailoverRunner {
             slot_guest_home,
             crag_memory_aligns_to_caller_cwd,
             crag_caller_paths_verbatim,
+            home_path_unify: home_path_unify
+                && !target_channel.is_api_direct()
+                && target_channel != TargetChannel::GoogleAiPlan,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
                 (target_channel == TargetChannel::CodexOAuth)

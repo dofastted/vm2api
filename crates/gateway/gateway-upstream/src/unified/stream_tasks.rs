@@ -877,6 +877,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) codex_http_fallback: super::codex_ws_fallback::CodexHttpFallback,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
     pub(super) non_resumable_tool_continuations: Arc<NonResumableToolContinuationStore>,
+    pub(super) session_home_paths: Arc<super::SessionHomePathStore>,
+    pub(super) committed_home_path: Option<super::attempt_prep::PendingHomePathCommit>,
 }
 
 pub(super) enum CodexInterruptTransport {
@@ -1269,6 +1271,8 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut codex_http_fallback,
         codex_degraded_cell,
         non_resumable_tool_continuations,
+        session_home_paths,
+        committed_home_path,
     } = args;
     let _stream_inflight = stream_inflight;
     // The bilingual transcript's response side: created once per stream, so the per-request
@@ -2240,8 +2244,18 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+            let wire_id =
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id);
+            if let Some(ref hp) = committed_home_path
+                && !wire_id.is_empty()
+            {
+                session_home_paths.record_shared(
+                    format!("{}{wire_id}", hp.resp_key_prefix),
+                    Arc::clone(&hp.state),
+                );
+            }
             prev_store.record_turn_with_metadata(
-                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                wire_id,
                 base_dirs,
                 full_items,
                 base_tools,
