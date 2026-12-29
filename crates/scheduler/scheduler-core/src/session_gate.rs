@@ -86,6 +86,11 @@ impl SessionGateTable {
         self.gates.len()
     }
 
+    pub(crate) fn holder_without_waiters(&self, key: &ScopedSessionKey) -> Option<GateToken> {
+        let state = self.gates.get(key)?;
+        state.holder.filter(|_| state.waiters.is_empty())
+    }
+
     /// Record a rejected gate wait due to zero remaining caller budget.
     pub fn record_timeout(&self) {
         self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);

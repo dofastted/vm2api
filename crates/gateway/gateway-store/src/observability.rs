@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -289,6 +289,7 @@ struct ObservabilityCounters {
 
 /// Concrete sideband observability store wired to `StoreDatabase`, `GatewayCache`, and `<data_dir>/evidence`.
 pub struct GatewayObservabilityStore {
+    weak_self: Weak<Self>,
     db: StoreDatabase,
     cache: Option<Arc<GatewayCache>>,
     evidence_root: PathBuf,
@@ -297,7 +298,7 @@ pub struct GatewayObservabilityStore {
     pin_window_days: u64,
     max_pending: usize,
     pending: Mutex<PendingObservability>,
-    flush_lock: AsyncMutex<()>,
+    flush_lock: Arc<AsyncMutex<()>>,
     counters: ObservabilityCounters,
     routing: OnceLock<Arc<dyn FleetSnapshotStore>>,
 }
@@ -308,7 +309,8 @@ impl GatewayObservabilityStore {
         cache: Option<Arc<GatewayCache>>,
         data_dir: PathBuf,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             db,
             cache,
             evidence_root: data_dir.join("evidence"),
@@ -317,7 +319,7 @@ impl GatewayObservabilityStore {
             pin_window_days: EVIDENCE_DEFAULT_PIN_WINDOW_DAYS,
             max_pending: MAX_PENDING_OBSERVABILITY_ITEMS,
             pending: Mutex::new(PendingObservability::default()),
-            flush_lock: AsyncMutex::new(()),
+            flush_lock: Arc::new(AsyncMutex::new(())),
             counters: ObservabilityCounters::default(),
             routing: OnceLock::new(),
         })
@@ -538,8 +540,27 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         })
     }
 
+    /// The writer owns the lock and the batch it took. A caller which stops waiting does not
+    /// interrupt it, and the next flush waits for it.
     async fn flush(&self) -> Result<usize, StoreError> {
-        let _guard = self.flush_lock.lock().await;
+        let guard = Arc::clone(&self.flush_lock).lock_owned().await;
+        if self.pending_counts() == (0, 0) {
+            return Ok(0);
+        }
+        let store = self.weak_self.upgrade().ok_or_else(|| {
+            StoreError::Config("observability flush requires a shared owner".to_owned())
+        })?;
+        tokio::spawn(async move {
+            let _guard = guard;
+            store.flush_locked().await
+        })
+        .await
+        .map_err(|err| StoreError::Database(format!("observability writer failed: {err}")))?
+    }
+}
+
+impl GatewayObservabilityStore {
+    async fn flush_locked(&self) -> Result<usize, StoreError> {
         let (deltas_map, captures, snapshots) = {
             let mut p = self.pending.lock();
             p.snapshot_order.clear();
@@ -3065,6 +3086,78 @@ mod tests {
             view.reload_routing_now();
             assert_eq!(store.captures_session_snapshots(), want, "{value}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn flush_whose_caller_leaves_is_written_once_and_keeps_its_connection() {
+        let Some((dir, pg, store)) = setup_pg_obs_store("obs_cut").await else {
+            return;
+        };
+        store.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-cut".to_string(),
+            provider: "anthropic".to_string(),
+            http_status: 200,
+            is_success: true,
+            timestamp_iso: "2026-12-17T01:00:00.000Z".to_string(),
+            ..Default::default()
+        });
+        let locker = pg.pool.get().await.unwrap();
+        locker
+            .batch_execute("BEGIN; LOCK TABLE credential_lifecycles IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let mut flush = Box::pin(store.flush());
+        let reached = async {
+            while locker
+                .query_one(
+                    "SELECT count(*) FROM pg_locks
+                     WHERE relation=to_regclass('credential_lifecycles') AND NOT granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut flush => panic!("the flush did not wait for the lock: {result:?}"),
+            () = reached => {}
+        }
+        drop(flush);
+        let (mut busy, mut idle) = (0, Vec::new());
+        for _ in 0..pg.pool.status().available {
+            let client = pg.pool.get().await.unwrap();
+            let answer = client.simple_query("SELECT 1");
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(1), answer).await;
+            busy += usize::from(answer.is_err());
+            idle.push(client);
+        }
+        drop(idle);
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        // The final flush of a stop: it has to find the batch, or wait for its writer.
+        store.flush().await.unwrap();
+        let written: Vec<i64> = locker
+            .query(
+                "SELECT requests FROM credential_lifecycles WHERE slot_id='vm-cut'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            (busy, written),
+            (0, vec![1]),
+            "busy clients in the pool; requests per stored row"
+        );
+        drop(locker);
+        drop(store);
+        pg.cleanup().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 

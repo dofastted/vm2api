@@ -2258,6 +2258,7 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         },
         ..Default::default()
     });
+    super::session_identity_and_codex::prefer_codex_slot_a(&eng);
     let vm = |id: &str, acct: &str, url: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key: CompactString::from(format!("codex_vm:{id}")),
@@ -3941,84 +3942,312 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     srv_handle.abort();
 }
 
-/// CRAG's local-gate 429 takes the whole slot out until the gate lifts, so other models move to
-/// another slot without being penalised; a real upstream Fable 429 still cools only Fable.
-pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+#[test]
+fn claude_retry_veto_survives_both_sse_decoders() {
+    use gateway_platform::UpstreamEventDecoder;
+    let data = json!({"type":"error", "error":{
+        "type":"api_error", "status":503, "retryable":true,
+        "message":"interrupted", "details":{"retryable":false}
+    }})
+    .to_string();
+    let native = assemble_native_anthropic_message_from_sse_with_id_map(
+        &[(Some("error".into()), data.clone())],
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("native error frame");
+    let mut events = Vec::new();
+    ClaudeUpstreamEventDecoder::new()
+        .decode_chunk(None, &data, &mut events)
+        .unwrap();
+    let [FlatStreamEvent::Error(converted)] = events.as_slice() else {
+        panic!("expected one converted error");
+    };
+    assert_eq!((native.status, converted.status), (503, 503));
+    assert_eq!((native.retryable, converted.retryable), (false, false));
+}
+
+#[tokio::test]
+async fn claude_retry_veto_before_first_sse_frame() {
+    use super::thinking_signature_repair::exec_anthropic_json_or_sse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for veto in ["none", "header", "response_headers"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let server = tokio::spawn(async move {
+            let header = if veto == "header" {
+                "x-should-failover: false\r\n"
+            } else {
+                ""
+            };
+            let mut body = ": ping\n\n".to_owned();
+            if veto == "response_headers" {
+                // A data-only control frame larger than the raw diagnostic capture limit.
+                let frame = json!({"type":"response_headers", "headers":{
+                    "X-Should-Failover":"False", "x-padding":"a".repeat(65536)
+                }});
+                body.push_str(&format!("data: {frame}\n\n"));
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 200
+            );
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 16384];
+                if socket.read(&mut buf).await.unwrap() != 0 {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            }
+        });
+        let (runner, _) = claude_slot_pair(
+            url.clone(),
+            url,
+            json!({"failover":{"max_account_switches":1}}),
+        );
+        let (status, _) = exec_anthropic_json_or_sse(
+            &runner,
+            "req-disconnect",
+            json!({
+                "model":"claude-sonnet-4-6", "stream":true,"max_tokens":128000,
+                "messages":[{"role":"user", "content":"hello"}]
+            }),
+        )
+        .await;
+        server.abort();
+        assert!(status >= 400);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            if veto == "none" { 2 } else { 1 },
+            "veto={veto}"
+        );
+    }
+}
+
+async fn claude_error_dispatches(
+    endpoint_kind: &InboundEndpointKind,
+    path: &str,
+    request: Bytes,
+    http_status: u16,
+    body: Bytes,
+    header_veto: bool,
+) -> (usize, usize, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let slot = |index: usize| {
+        let hits = hits.clone();
+        let body = body.clone();
+        spawn_qa_mock_server(move |_| {
+            hits[index].fetch_add(1, Ordering::SeqCst);
+            let mut reply = http::Response::builder().status(http_status).header(
+                "content-type",
+                if http_status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            );
+            if header_veto {
+                reply = reply.header("x-should-failover", "false");
+            }
+            let response = reply.body(http_body_util::Full::new(body.clone())).unwrap();
+            async move { response }
+        })
+    };
+    let (a, primary) = slot(0).await;
+    let (b, backup) = slot(1).await;
+    let (runner, _) = claude_slot_pair(
+        a,
+        b,
+        json!({
+            "failover":{"max_account_switches":1, "signature_repair":true},
+            "compatibility":{"preserve_thinking_signatures":true}
+        }),
+    );
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "req-veto".into(),
+            method: "POST".into(),
+            path: path.into(),
+            endpoint_kind: endpoint_kind.clone(),
+            headers: HeaderMap::new(),
+            raw_body: request,
+            api_key: ApiKeyAuthRecord {
+                id: "ak-veto".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({"category":"api"})),
+                allowed_pool_ids: vec!["__virtual_claude__".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    match outcome {
+        UnifiedExecutionOutcome::Stream(mut response) => {
+            while let Some(chunk) = response.body_rx.recv().await {
+                output.extend_from_slice(&chunk);
+            }
+        }
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert!(response.status.is_client_error() || response.status.is_server_error());
+            if http_status == 409 {
+                assert_eq!(response.status, StatusCode::CONFLICT);
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    primary.abort();
+    backup.abort();
+    (
+        hits[0].load(Ordering::SeqCst),
+        hits[1].load(Ordering::SeqCst),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn claude_retry_veto_counts_dispatches() {
+    const PARTIAL: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[]}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial-answer\"}}\n\n",
+    );
+    const SIGNATURE: &str = "messages.1.content.0: Invalid `signature` in `thinking` block";
+    const BETA: &str =
+        "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.";
+    const ADVISOR: &str = "Advisor tool result content could not be processed";
+    let mut failures = Vec::new();
+    // Use the native Messages path without enabling the small max_tokens output limiter.
+    let messages = json!({"model":"claude-sonnet-4-6", "max_tokens":128000,
+        "messages":[{"role":"user", "content":"hello"}]});
+    let responses = json!({"model":"claude-sonnet-4-6", "input":"hello"});
+    // Each case gets fresh slots so a previous cooldown cannot mask a second dispatch.
+    for (kind, message, http_status, partial) in [
+        ("api_error", "interrupted", 200, false),
+        ("authentication_error", "expired", 200, false),
+        ("rate_limit_error", "slow down", 200, false),
+        ("api_error", "interrupted", 200, true),
+        ("api_error", "interrupted", 503, false),
+        ("invalid_request_error", SIGNATURE, 200, false),
+        ("invalid_request_error", SIGNATURE, 400, false),
+        ("invalid_request_error", ADVISOR, 400, false),
+        ("invalid_request_error", BETA, 400, false),
+        (
+            "partial_provider_output_nonretryable",
+            "interrupted",
+            409,
+            false,
+        ),
+    ] {
+        for (endpoint_kind, path, request) in [
+            (
+                InboundEndpointKind::AnthropicMessages,
+                "/v1/messages",
+                &messages,
+            ),
+            (
+                InboundEndpointKind::OpenAiChatCompletions,
+                "/v1/chat/completions",
+                &messages,
+            ),
+            (
+                InboundEndpointKind::OpenAiResponsesHttp,
+                "/v1/responses",
+                &responses,
+            ),
+        ] {
+            if path != "/v1/messages" && (http_status != 200 || message == SIGNATURE) {
+                continue;
+            }
+            for stream in [false, true] {
+                if http_status != 200 && stream {
+                    continue;
+                }
+                let mut request = request.clone();
+                request["stream"] = json!(stream);
+                for veto in ["none", "body", "header", "response_headers"] {
+                    if veto == "response_headers" && http_status != 200 {
+                        continue;
+                    }
+                    let mut error =
+                        json!({"type":"error", "error":{"type":kind,"message":message}});
+                    if veto == "body" {
+                        error["error"]["details"] = json!({"retryable":false});
+                    }
+                    let mut body = if http_status == 200 {
+                        let prefix = if partial { PARTIAL } else { "" };
+                        if kind == "authentication_error" {
+                            format!("data: {error}")
+                        } else {
+                            format!("{prefix}event: error\ndata: {error}\n\n")
+                        }
+                    } else {
+                        error.to_string()
+                    };
+                    // A wrap slot may have sent HTTP 200 before the provider responded.
+                    if veto == "response_headers" {
+                        body.insert_str(0, "event: response_headers\ndata: {\"type\":\"response_headers\",\"headers\":{\"x-should-failover\":\"false\"}}\n\n");
+                    }
+                    let (first, backup, output) = claude_error_dispatches(
+                        &endpoint_kind,
+                        path,
+                        Bytes::from(request.to_string()),
+                        http_status,
+                        Bytes::from(body),
+                        veto == "header",
+                    )
+                    .await;
+                    let counts = (first, backup);
+                    let expected = if veto != "none" || http_status == 409 || (partial && stream) {
+                        (1, 0)
+                    } else if kind == "invalid_request_error" {
+                        (2, 0)
+                    } else {
+                        (1, 1)
+                    };
+                    let case = format!(
+                        "{path} stream={stream} partial={partial} {http_status} {kind} {message} {veto}"
+                    );
+                    if counts != expected {
+                        failures.push(format!("{case}: {counts:?} expected {expected:?}"));
+                    }
+                    if stream && partial {
+                        assert!(output.contains("partial-answer"), "{case}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn claude_slot_pair(
+    a_url: String,
+    b_url: String,
+    routing: Value,
+) -> (FailoverRunner, Arc<scheduler_core::ManualClock>) {
     use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
         PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
-    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
-    const OK: u16 = 200;
-    const LOCAL_GATE: u16 = 1;
-    const UPSTREAM_429: u16 = 429;
-
-    async fn slot(
-        mode: Arc<AtomicU16>,
-        hits: Arc<AtomicUsize>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        spawn_qa_mock_server(move |_req| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            let mode = mode.load(Ordering::SeqCst);
-            async move {
-                let (status, retry_after, body) = match mode {
-                    LOCAL_GATE => (
-                        429,
-                        Some("120"),
-                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"principal upstream rate limit active; retry after 120s","details":{"retry_after_sec":120,"error_scope":"principal_cooldown","cooldown_source":"crag_local_gate","cooldown_remaining_sec":120}}}"#,
-                    ),
-                    UPSTREAM_429 => (
-                        429,
-                        Some("30"),
-                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
-                    ),
-                    _ => (
-                        200,
-                        None,
-                        concat!(
-                            "event: message_start\n",
-                            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
-                            "event: content_block_start\n",
-                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                            "event: content_block_delta\n",
-                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
-                            "event: content_block_stop\n",
-                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                            "event: message_delta\n",
-                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
-                            "event: message_stop\n",
-                            "data: {\"type\":\"message_stop\"}\n\n",
-                        ),
-                    ),
-                };
-                let mut builder = http::Response::builder()
-                    .status(status)
-                    .header(
-                        "content-type",
-                        if status == 200 {
-                            "text/event-stream"
-                        } else {
-                            "application/json"
-                        },
-                    );
-                if let Some(secs) = retry_after {
-                    builder = builder.header("retry-after", secs);
-                }
-                builder
-                    .body(http_body_util::Full::new(Bytes::from(body)))
-                    .unwrap()
-            }
-        })
-        .await
-    }
-
-    struct SlotFleet(Vec<gateway_store::VmRuntimeRecord>);
+    struct SlotFleet(Vec<gateway_store::VmRuntimeRecord>, Value);
     impl FleetSnapshotStore for SlotFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({ "failover": { "max_account_switches": 1 } }),
+                raw: self.1.clone(),
                 ..Default::default()
             })
         }
@@ -4054,14 +4283,6 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
             gateway_risk::CragLicenseVerdict::Allowed
         }
     }
-
-    let a_mode = Arc::new(AtomicU16::new(OK));
-    let b_mode = Arc::new(AtomicU16::new(OK));
-    let a_hits = Arc::new(AtomicUsize::new(0));
-    let b_hits = Arc::new(AtomicUsize::new(0));
-    let (a_url, a_srv) = slot(Arc::clone(&a_mode), Arc::clone(&a_hits)).await;
-    let (b_url, b_srv) = slot(Arc::clone(&b_mode), Arc::clone(&b_hits)).await;
-    let hits = || (a_hits.load(Ordering::SeqCst), b_hits.load(Ordering::SeqCst));
 
     let clock = Arc::new(ManualClock::new(10_000));
     let engine = Arc::new(SchedulerEngine::with_clock(
@@ -4148,6 +4369,7 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
                 ..Default::default()
             })
             .collect(),
+        routing,
     ));
     let runner = FailoverRunner::new(
         Arc::clone(&engine),
@@ -4164,6 +4386,91 @@ pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switc
             Duration::from_secs(5),
         )),
     );
+    (runner, clock)
+}
+
+/// CRAG's local-gate 429 takes the whole slot out until the gate lifts, so other models move to
+/// another slot without being penalised; a real upstream Fable 429 still cools only Fable.
+pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    const OK: u16 = 200;
+    const LOCAL_GATE: u16 = 1;
+    const UPSTREAM_429: u16 = 429;
+
+    async fn slot(
+        mode: Arc<AtomicU16>,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_qa_mock_server(move |_req| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mode = mode.load(Ordering::SeqCst);
+            async move {
+                let (status, retry_after, body) = match mode {
+                    LOCAL_GATE => (
+                        429,
+                        Some("120"),
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"principal upstream rate limit active; retry after 120s","details":{"retry_after_sec":120,"error_scope":"principal_cooldown","cooldown_source":"crag_local_gate","cooldown_remaining_sec":120}}}"#,
+                    ),
+                    UPSTREAM_429 => (
+                        429,
+                        Some("30"),
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+                    ),
+                    _ => (
+                        200,
+                        None,
+                        concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        ),
+                    ),
+                };
+                let mut builder = http::Response::builder()
+                    .status(status)
+                    .header(
+                        "content-type",
+                        if status == 200 {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    );
+                if let Some(secs) = retry_after {
+                    builder = builder.header("retry-after", secs);
+                }
+                builder
+                    .body(http_body_util::Full::new(Bytes::from(body)))
+                    .unwrap()
+            }
+        })
+        .await
+    }
+
+    let a_mode = Arc::new(AtomicU16::new(OK));
+    let b_mode = Arc::new(AtomicU16::new(OK));
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::new(AtomicUsize::new(0));
+    let (a_url, a_srv) = slot(Arc::clone(&a_mode), Arc::clone(&a_hits)).await;
+    let (b_url, b_srv) = slot(Arc::clone(&b_mode), Arc::clone(&b_hits)).await;
+    let hits = || (a_hits.load(Ordering::SeqCst), b_hits.load(Ordering::SeqCst));
+
+    let (runner, clock) = claude_slot_pair(
+        a_url,
+        b_url,
+        json!({ "failover": { "max_account_switches": 1 } }),
+    );
+    let engine = runner.engine();
     let sent = AtomicUsize::new(0);
     let send = async |session: &'static str, model: &str| {
         let n = sent.fetch_add(1, Ordering::SeqCst);

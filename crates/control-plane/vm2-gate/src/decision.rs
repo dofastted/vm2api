@@ -133,6 +133,10 @@ impl Decision {
         }
     }
 
+    pub fn jev_only_exemption() -> Self {
+        Self::pass("jev-only-key", &w("单 Key 仅豁免 JEV"))
+    }
+
     pub fn is_block(&self) -> bool {
         self.action == Action::Block
     }

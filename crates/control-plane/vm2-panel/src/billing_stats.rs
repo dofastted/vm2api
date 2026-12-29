@@ -433,6 +433,8 @@ pub struct Bounds<'a> {
     /// slot-keyed writer left with `account_id == vm_id` count for that account (see [`slot_fold`]);
     /// empty = Node's statement unchanged.
     pub slot_accounts: &'a [(String, String)],
+    /// The statement will run through [`cut_query`].
+    pub cut: bool,
 }
 
 impl Bounds<'_> {
@@ -982,6 +984,17 @@ pub fn agg_rollup_query(
         true,
         true,
     ));
+    if b.cut {
+        // The hours [`cut_query`] keeps off the rollup.
+        let unpruned = unpruned_hour
+            .map(|u| format!(" AND u.created_at >= {}::text", p.add(iso(u))))
+            .unwrap_or_default();
+        branches.push(raw_select(
+            &format!("u.first_day AND u.created_at < {sealed_text}{unpruned}"),
+            true,
+            true,
+        ));
+    }
     if let Some(u) = &head_upper_text {
         branches.push(raw_select(&format!("u.created_at < {u}"), false, true));
     }
@@ -1170,6 +1183,96 @@ pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     )
 }
 
+/// A slot that went to another tenant with its account unchanged, and when that last happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerCut {
+    /// Canonical slot id (`gemini:<id>` for a Gemini environment).
+    pub vm: String,
+    pub since_ms: i64,
+}
+
+/// End of the first day after an owner change, on a whole hour. A request started before the change
+/// is the previous tenant's; like the lifecycle counters (`CLOSED_LIFECYCLE_TTL_MS`), one that
+/// completes after this is not looked for.
+fn first_day_end_ms(since_ms: i64) -> i64 {
+    ceil_hour(since_ms + 24 * ROLLUP_HOUR_MS)
+}
+
+/// The `usage_logs` rows (`alias` = `""` or `"u."`) of requests started at or after `since`
+/// (`created_at` is when a request completed; on an image key's rows, when it started).
+/// `day_end` is [`first_day_end_ms`].
+fn started_since_sql(alias: &str, since: &str, day_end: &str) -> String {
+    format!(
+        "{alias}created_at >= {since} AND ({alias}created_at >= {day_end} \
+         OR {alias}image_billing_snapshot IS NOT NULL \
+         OR {alias}created_at::timestamptz - GREATEST(COALESCE({alias}duration_ms, 0), 0) * INTERVAL '1 millisecond' \
+         >= ({since})::timestamptz)"
+    )
+}
+
+/// [`started_since_sql`] for a statement over `usage_logs` with text parameters from `$first` on.
+pub(crate) fn started_since_cond(since_ms: i64, first: usize) -> (String, [String; 2]) {
+    (
+        started_since_sql("", &format!("${first}"), &format!("${}", first + 1)),
+        [iso(since_ms), iso(first_day_end_ms(since_ms))],
+    )
+}
+
+/// Runs `q` ([`select_query`] with [`Bounds::cut`], or [`health_query`]) over only what the current
+/// tenants of `cuts` spent, by putting CTEs with the names of its two source tables in front.
+///
+/// An hourly rollup row cannot be split by tenant, so the first day after the change is read from
+/// `usage_logs`. Where those are pruned, the rollup counts from the first hour after the last
+/// request the previous tenant left running (`last_used_at` of the lifecycle the change ended):
+/// earlier hours are left out rather than shown to the wrong tenant.
+fn cut_query(mut q: Query, cuts: &[OwnerCut], pruned_through_ms: Option<i64>) -> Query {
+    let p = &mut q.params;
+    let mut col = |f: &dyn Fn(&OwnerCut) -> String| {
+        let items: Vec<String> = cuts.iter().map(f).collect();
+        format!("CAST({} AS TEXT[])", p.add(pg_text_array(&items)))
+    };
+    let vms = col(&|c| c.vm.clone());
+    let since = col(&|c| iso(c.since_ms));
+    let day_end = col(&|c| iso(first_day_end_ms(c.since_ms)));
+    let hour = col(&|c| iso(ceil_hour(c.since_ms)));
+    let pruned_hours = pruned_through_ms
+        .map(|m| {
+            format!(
+                " OR (r.bucket_start >= c.whole_hour AND r.bucket_start < {}::timestamptz)",
+                p.add(iso(ceil_hour(m)))
+            )
+        })
+        .unwrap_or_default();
+    let ctes = format!(
+        "WITH owner_cut AS MATERIALIZED (
+        SELECT c.vm, c.since, c.day_end,
+          CASE WHEN c.vm LIKE 'gemini:%' THEN substr(c.vm, 8) ELSE c.vm END AS raw_vm,
+          GREATEST(c.hour::timestamptz,
+            date_trunc('hour', l.last::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + INTERVAL '1 hour') AS whole_hour
+        FROM unnest({vms}, {since}, {day_end}, {hour}) c(vm, since, day_end, hour)
+        CROSS JOIN LATERAL (SELECT NULLIF(MAX(last_used_at), '') AS last FROM credential_lifecycles
+          WHERE slot_id = c.vm AND end_reason = 'owner_changed') l
+      ),
+      usage_logs AS NOT MATERIALIZED (
+        SELECT u.*, u.created_at < c.day_end AS first_day
+        FROM owner_cut c
+        JOIN usage_logs u ON u.vm_id = ANY(ARRAY[c.vm, c.raw_vm]) AND {canonical} = c.vm AND {started}
+      ),
+      usage_dashboard_hourly_accounts AS MATERIALIZED (
+        SELECT r.*
+        FROM owner_cut c
+        JOIN usage_dashboard_hourly_accounts r ON r.vm_id = c.vm
+          AND (r.bucket_start >= c.day_end::timestamptz{pruned_hours})
+      ),
+      ",
+        canonical = canonical_vm_id_sql("u.vm_id", "u.via"),
+        started = started_since_sql("u.", "c.since", "c.day_end"),
+    );
+    // Both builders open with their own `WITH`.
+    q.sql = q.sql.replacen("WITH ", &ctes, 1);
+    q
+}
+
 /// Bind every placeholder as text: `$n` → `$n::text` (node-postgres sends untyped text; the
 /// server's casts — `::timestamptz`, `CAST(… AS INTEGER)` — then parse it exactly as for Node).
 pub fn text_bound_sql(sql: &str) -> String {
@@ -1207,6 +1310,23 @@ async fn run<C: deadpool_postgres::GenericClient>(c: &C, q: &Query) -> Result<Ve
         .await
         .map_err(|e| e.to_string())?;
     Ok(crate::pgrow::rows_json(&rows))
+}
+
+/// `read_rollup_state` under a savepoint, so that a missing table does not abort the transaction.
+async fn rollup_state(
+    c: &mut deadpool_postgres::Transaction<'_>,
+) -> Result<Option<crate::aggregator::RollupState>, String> {
+    let sp = c
+        .savepoint("rollup_state")
+        .await
+        .map_err(|e| e.to_string())?;
+    let state = crate::aggregator::read_rollup_state(&sp).await;
+    if state.is_some() {
+        sp.commit().await.map_err(|e| e.to_string())?;
+    } else {
+        sp.rollback().await.map_err(|e| e.to_string())?;
+    }
+    Ok(state)
 }
 
 // ----------------------------------------------------------------------------- JS helpers
@@ -2052,6 +2172,86 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
+    #[tokio::test]
+    async fn singleflight_dropped_caller_still_completes_and_clears_inflight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let opts = gateway_store::PgPoolOptions {
+            connect_timeout: std::time::Duration::from_millis(200),
+            create_timeout: std::time::Duration::from_millis(200),
+            wait_timeout: std::time::Duration::from_millis(200),
+            ..Default::default()
+        };
+        let pool =
+            gateway_store::build_pg_pool_with_options("postgres://127.0.0.1:1/unused", &opts)
+                .expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::new(store));
+        let stats = BillingStats::new(usage);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let finished_scan = Arc::new(AtomicBool::new(false));
+        let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(parking_lot::Mutex::new(Some(release_rx)));
+        {
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            let finished_scan = finished_scan.clone();
+            stats.set_slot_accounts(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                finished_scan.store(true, Ordering::SeqCst);
+                vec![("vm-1".to_owned(), "acct-a".to_owned())]
+            }));
+        }
+
+        // Start a singleflight compute and drop its sole caller mid-flight (simulating an HTTP
+        // disconnect or outer timeout while PG transactions are in flight).
+        let caller = {
+            let stats = stats.clone();
+            tokio::spawn(async move {
+                let _ = stats
+                    .singleflight(
+                        "dropped-key",
+                        Arc::new(Vec::new()),
+                        1_000,
+                        false,
+                        SlotFold::Slots,
+                    )
+                    .await;
+            })
+        };
+        entered_rx.await.expect("singleflight entered compute_with");
+        assert!(stats.inflight.lock().contains_key("dropped-key"));
+        caller.abort();
+        let _ = caller.await;
+
+        // Release the blocked step: the flight must still run to completion on its own task and
+        // remove itself from `inflight` instead of staying frozen forever holding PG connections.
+        release_tx.send(()).expect("release slot_accounts");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while stats.inflight.lock().contains_key("dropped-key") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropped singleflight caller left orphaned entry frozen in BillingStats::inflight"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(finished_scan.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn health_query_minute_bucket_is_anchored_to_utc() {
         // `SUBSTR(created_at, 1, 16)` drops the `Z`; casting it bare would read it in the PG
@@ -2120,6 +2320,7 @@ mod tests {
             seven_d_start: "2026-12-10T15:00:00.000Z",
             now,
             slot_accounts: &[],
+            cut: false,
         };
         let q = agg_rollup_query(&b, sealed, Some(pruned)).expect("rollup query must stay active");
         // Must NOT drop pre-prune hourly_accounts buckets with `r.bucket_start >= ...` in WHERE.
@@ -2212,6 +2413,7 @@ mod tests {
             seven_d_start: &iso(now - WINDOW_7D_MS),
             now,
             slot_accounts: &[("vm-3".into(), "acct-3b".into())],
+            cut: false,
         };
         let q = agg_rollup_query(&b, sealed, None).expect("rollup");
         // Rollup rows leave by their full key, never by the hour alone (the old anti-join dropped
@@ -2275,22 +2477,29 @@ mod tests {
             seven_d_start: &iso(now - WINDOW_7D_MS),
             now,
             slot_accounts: &[],
+            cut: false,
         };
         let q = agg_rollup_query(&b, sealed, None).expect("rollup");
         assert!(q.params.0.len() <= 25, "params={}", q.params.0.len());
         assert!(q.sql.contains("SELECT * FROM unnest("), "{}", q.sql);
     }
 
-    /// Old (`split_hours` by hour), new (`split_keys` by tuple) and raw statements over one live
-    /// PG18 dataset: every value must agree. Needs `VM2API_TEST_PG_URL` (skips otherwise).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pg_split_hours_rewrite_matches_raw_scan() {
+    /// A migrated schema of its own (`None` without `VM2API_TEST_PG_URL`): the admin pool, the
+    /// schema's name, its pool and its store.
+    async fn pg_schema(
+        tag: &str,
+    ) -> Option<(
+        gateway_store::PgPool,
+        String,
+        gateway_store::PgPool,
+        vm2_store::Store,
+    )> {
         let Some(url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
-            return;
+            return None;
         };
         let schema = format!(
-            "billsplit_{}_{}",
+            "{tag}_{}_{}",
             std::process::id(),
             chrono_like_ms() % 1_000_000
         );
@@ -2327,6 +2536,44 @@ mod tests {
             },
             vm2_store::secure::SecretBox::new(None),
         );
+        Some((admin, schema, pool, store))
+    }
+
+    async fn drop_schema(admin: &gateway_store::PgPool, schema: &str) {
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .expect("drop schema");
+    }
+
+    /// The aggregator's lock covers the database, not the schema: tests that aggregate at the same
+    /// time make each other skip.
+    async fn aggregate(deps: &crate::usage::UsageDeps) {
+        let state = crate::aggregator::AggState::new();
+        let opts = crate::aggregator::AggOptions {
+            full_backfill: true,
+            ..Default::default()
+        };
+        while crate::aggregator::run_aggregation(deps, &state, opts)
+            .await
+            .expect("aggregate")
+            .reason
+            == Some("lock_busy")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Old (`split_hours` by hour), new (`split_keys` by tuple) and raw statements over one live
+    /// PG18 dataset: every value must agree. Needs `VM2API_TEST_PG_URL` (skips otherwise).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_split_hours_rewrite_matches_raw_scan() {
+        let Some((admin, schema, pool, store)) = pg_schema("billsplit").await else {
+            return;
+        };
         let c = pool.get().await.expect("conn");
         let now = parse_iso("2026-12-17T15:20:00.000Z").unwrap();
         // 6 slots (one Gemini, one with a slot-keyed account), 5 days of rows every 7 minutes,
@@ -2372,17 +2619,7 @@ mod tests {
         .expect("seed");
         drop(c);
         let deps = crate::usage::UsageDeps::new(store);
-        let agg = crate::aggregator::AggState::new();
-        crate::aggregator::run_aggregation(
-            &deps,
-            &agg,
-            crate::aggregator::AggOptions {
-                full_backfill: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("aggregate");
+        aggregate(&deps).await;
         let c = pool.get().await.expect("conn");
         let state = crate::aggregator::read_rollup_state(&c)
             .await
@@ -2406,6 +2643,7 @@ mod tests {
                 seven_d_start: &seven,
                 now,
                 slot_accounts: &folds,
+                cut: false,
             };
             let new_q = agg_rollup_query(&b, sealed, state.pruned_through_ms).expect("agg");
             let new_rows = sorted(run(&c, &new_q).await.expect("new agg"));
@@ -2485,13 +2723,196 @@ mod tests {
         assert!(acc_ids(&vms).iter().any(|a| a == "acct-3b"), "{vms}");
         assert!(!acc_ids(&gemini).iter().any(|a| a == "acct-3b"), "{gemini}");
         drop(c);
-        admin
-            .get()
-            .await
-            .expect("admin conn")
-            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
-            .await
-            .expect("drop schema");
+        drop_schema(&admin, &schema).await;
+    }
+
+    /// Every request costs another power of two, so a sum tells which ones it counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_usage_since_owner_change_leaves_out_the_previous_tenant() {
+        let Some((admin, schema, pool, store)) = pg_schema("billowner").await else {
+            return;
+        };
+        let now = parse_iso("2026-12-17T15:20:00.000Z").unwrap();
+        let recent = parse_iso("2026-12-17T12:30:00.000Z").unwrap();
+        let earlier = parse_iso("2026-12-14T09:30:00.000Z").unwrap();
+        let c = pool.get().await.expect("conn");
+        c.batch_execute(
+            r#"INSERT INTO usage_logs (id, request_id, created_at, duration_ms, status, vm_id, via, account_id,
+               final_account_id, model, pricing_model, input_tokens, total_cost, actual_cost, image_billing_snapshot)
+             SELECT id, id, at, ms, 200, vm, via, 'acct', 'acct', 'claude-sonnet-5-5', 'claude-sonnet-5-5', 1,
+               cost, cost, CASE WHEN via = 'codex-images' THEN '{"v":1,"locked":true,"mode":"per_image"}'::jsonb END
+             FROM (VALUES
+               -- Changed tenants at 12:30 today.
+               ('a0', 'vm-1', 'claude', '2026-12-11T08:00:00.000Z', 1000, 256),
+               ('a1', 'vm-1', 'claude', '2026-12-17T11:00:00.000Z', 1000, 1),
+               ('a2', 'vm-1', 'claude', '2026-12-17T12:10:00.000Z', 1000, 2),
+               -- Started at 12:20 for the previous tenant.
+               ('a3', 'vm-1', 'claude', '2026-12-17T12:40:00.000Z', 1200000, 4),
+               ('a4', 'vm-1', 'claude', '2026-12-17T12:45:00.000Z', 300000, 8),
+               -- Started the moment the slot changed hands.
+               ('a5', 'vm-1', 'claude', '2026-12-17T12:31:00.000Z', 60000, 16),
+               ('a6', 'vm-1', 'claude', '2026-12-17T13:05:00.000Z', NULL, 32),
+               -- An image key's row is dated by its start.
+               ('a7', 'vm-1', 'codex-images', '2026-12-17T12:32:00.000Z', 300000, 64),
+               ('a8', 'vm-1', 'claude', '2026-12-17T15:10:00.000Z', 1000, 128),
+               -- Changed tenants at 09:30 three days ago.
+               ('b1', 'vm-2', 'claude', '2026-12-14T09:10:00.000Z', 1000, 1),
+               ('b2', 'vm-2', 'claude', '2026-12-14T10:10:00.000Z', 2700000, 2),
+               ('b3', 'vm-2', 'claude', '2026-12-14T10:20:00.000Z', 1000, 4),
+               ('b4', 'vm-2', 'claude', '2026-12-14T11:20:00.000Z', 1000, 64),
+               ('b5', 'vm-2', 'claude', '2026-12-16T03:00:00.000Z', 1000, 16),
+               ('b6', 'vm-2', 'claude', '2026-12-17T14:00:00.000Z', 1000, 32),
+               -- Never changed tenants.
+               ('c1', 'vm-3', 'claude', '2026-12-14T09:10:00.000Z', 1000, 1),
+               ('c2', 'vm-3', 'claude', '2026-12-17T14:00:00.000Z', 1000, 2),
+               -- A Gemini environment, and a slot with the same bare id.
+               ('g1', 'env', 'craggemini', '2026-12-17T12:00:00.000Z', 1000, 1),
+               ('g2', 'env', 'craggemini', '2026-12-17T13:00:00.000Z', 1000, 2),
+               ('g3', 'gemini:env', 'gemini-images', '2026-12-17T13:10:00.000Z', 1000, 4),
+               ('g4', 'env', 'claude', '2026-12-17T13:00:00.000Z', 1000, 8)
+             ) t(id, vm, via, at, ms, cost);
+             INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, slot_id, status,
+               loaded_at, last_used_at, end_reason, created_at, updated_at)
+             VALUES ('old', 'acct', 'anthropic', 'vm-2', 'superseded', '2026-12-01T00:00:00.000Z',
+               '2026-12-14T10:10:00.000Z', 'owner_changed', '2026-12-01T00:00:00.000Z', '2026-12-14T10:10:00.000Z');
+             INSERT INTO settings (key, value) VALUES ('dashboard_rollup_schema_version', '2')
+               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;"#,
+        )
+        .await
+        .expect("seed");
+        let deps = Arc::new(crate::usage::UsageDeps::new(store.clone()));
+        let stats = BillingStats::new(deps.clone());
+        let cuts =
+            [("vm-1", recent), ("vm-2", earlier), ("gemini:env", recent)].map(|(vm, since_ms)| {
+                OwnerCut {
+                    vm: vm.to_owned(),
+                    since_ms,
+                }
+            });
+        // The account's window opened at 12:58.
+        let aligned = [json!({"account_id": "acct", "vm_id": "vm-1",
+            "reset_5h": "2026-12-17T17:58:00.000Z"})];
+        // `[total, today, 7d, 5h]` per slot.
+        let costs = |out: &Value| -> std::collections::BTreeMap<String, [f64; 4]> {
+            out["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let cost = |k: &str| r[k].as_f64().unwrap();
+                    (
+                        to_js_string(&r["vm_id"]),
+                        [
+                            cost("total_cost"),
+                            cost("today_cost"),
+                            cost("window_7d_cost"),
+                            cost("window_5h_cost"),
+                        ],
+                    )
+                })
+                .collect()
+        };
+        let health = |out: &Value, vm: &str| -> f64 {
+            let rows = out["accounts"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["vm_id"] == vm).unwrap();
+            let buckets = row["health_24h"].as_array().unwrap();
+            buckets.iter().map(|b| b[0].as_f64().unwrap()).sum()
+        };
+        for (step, vm_2) in [
+            // Without a rollup, with one, and with the logs of the first days pruned: 10:00-11:00
+            // on the 14th holds both tenants' requests and counts for neither.
+            ("logs", 4.0 + 64.0 + 16.0 + 32.0),
+            ("rollup", 4.0 + 64.0 + 16.0 + 32.0),
+            ("pruned", 64.0 + 16.0 + 32.0),
+        ] {
+            match step {
+                "rollup" => {
+                    aggregate(&deps).await;
+                    let state = crate::aggregator::read_rollup_state(&c).await.unwrap();
+                    assert!(state.ready, "{state:?}");
+                }
+                "pruned" => c
+                    .batch_execute(
+                        "DELETE FROM usage_logs WHERE created_at < '2026-12-15T00:00:00.000Z';
+                         INSERT INTO settings (key, value)
+                           VALUES ('usage_logs_pruned_through', '\"2026-12-15T00:00:00.000Z\"');",
+                    )
+                    .await
+                    .unwrap(),
+                _ => {}
+            }
+            for (windows, five_h) in [(&[][..], 248.0), (&aligned[..], 160.0)] {
+                let out = stats
+                    .compute_since_owner_change(windows, &cuts, now, true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    costs(&out),
+                    [
+                        ("gemini:env".to_owned(), [6.0; 4]),
+                        ("vm-1".to_owned(), [248.0, 248.0, 248.0, five_h]),
+                        ("vm-2".to_owned(), [vm_2, 32.0, vm_2, 32.0]),
+                    ]
+                    .into(),
+                    "{step}"
+                );
+                assert_eq!(health(&out, "vm-1"), 5.0, "{step}");
+                // Everybody else still sees both tenants.
+                let shared = stats.compute(windows, now, true).await.unwrap();
+                let all = costs(&shared);
+                assert_eq!(all["vm-1"][0], 511.0, "{step}");
+                assert_eq!(all["vm-2"][0], 119.0, "{step}");
+                assert_eq!(all["vm-3"], [3.0, 2.0, 3.0, 2.0], "{step}");
+                assert_eq!(health(&shared, "vm-1"), 8.0, "{step}");
+            }
+            // The drawer's own reads.
+            let (vm, day) = (Some("vm-1"), json!(1));
+            let hour = [
+                json!("2026-12-17T12:00:00.000Z"),
+                json!("2026-12-17T12:59:59.999Z"),
+            ];
+            for (since, by_model, last_day, last_hour) in [
+                (Some(recent), 248.0, 248.0, 88.0),
+                (
+                    None,
+                    if step == "pruned" { 255.0 } else { 511.0 },
+                    255.0,
+                    94.0,
+                ),
+            ] {
+                let sum = |rows: &[Value]| -> f64 {
+                    rows.iter().map(|r| r["total_cost"].as_f64().unwrap()).sum()
+                };
+                let models = crate::slot_usage::cost_by_model(&store, vm, None, since)
+                    .await
+                    .unwrap();
+                assert_eq!(sum(&models), by_model, "{step} {since:?}");
+                let days = crate::slot_usage::vm_usage_stats(&store, vm, &day, now, since)
+                    .await
+                    .unwrap();
+                for k in ["history", "models", "endpoints"] {
+                    let rows = days[k].as_array().unwrap();
+                    assert_eq!(sum(rows), last_day, "{step} {since:?} {k}");
+                }
+                let window = crate::slot_usage::cost_between(
+                    &store,
+                    Some(&hour[0]),
+                    Some(&hour[1]),
+                    vm,
+                    None,
+                    since,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    window["total_cost"].as_f64(),
+                    Some(last_hour),
+                    "{step} {since:?}"
+                );
+            }
+        }
+        drop(c);
+        drop_schema(&admin, &schema).await;
     }
 
     fn chrono_like_ms() -> i64 {
@@ -2691,6 +3112,21 @@ enum SlotFold {
     None,
 }
 
+struct InflightGuard {
+    stats: Arc<BillingStats>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut g = self.stats.inflight.lock();
+        if g.get(&self.key).is_some_and(|(s, _)| *s == self.seq) {
+            g.remove(&self.key);
+        }
+    }
+}
+
 impl BillingStats {
     pub fn new(usage: Arc<UsageDeps>) -> Arc<Self> {
         Arc::new(Self {
@@ -2829,6 +3265,109 @@ impl BillingStats {
         Ok(entry.value)
     }
 
+    /// `{ accounts }` like [`Self::get`], counting only what the current tenants of `cuts` spent.
+    /// One read for all of them, cached apart from the shared aggregate (the key names the cuts)
+    /// but dropped together with it.
+    pub async fn get_since_owner_change(
+        self: &Arc<Self>,
+        windows: &[Value],
+        mut cuts: Vec<OwnerCut>,
+        bypass: bool,
+    ) -> Result<Arc<Value>, String> {
+        cuts.sort_by(|a, b| a.vm.cmp(&b.vm));
+        let now = self.usage.store.now_ms();
+        let params = json!({
+            "ep": "billing-stats-since-owner-change",
+            "scope": "pg",
+            "winKey": cache_key_at(windows, now),
+            "cuts": cuts.iter().map(|c| json!([c.vm, c.since_ms])).collect::<Vec<_>>(),
+        });
+        let (me, wins, cuts) = (self.clone(), Arc::new(windows.to_vec()), Arc::new(cuts));
+        let loader: crate::swr::Loader = Arc::new(move || {
+            let (me, wins, cuts) = (me.clone(), wins.clone(), cuts.clone());
+            async move {
+                me.compute_since_owner_change(&wins, &cuts, now, bypass)
+                    .await
+            }
+            .boxed()
+        });
+        let entry = self
+            .usage
+            .cache
+            .swr(
+                SWR_NAMESPACE,
+                &params,
+                loader,
+                FRESH_TTL_MS,
+                HARD_TTL_MS,
+                bypass,
+            )
+            .await?;
+        Ok(entry.value)
+    }
+
+    async fn compute_since_owner_change(
+        &self,
+        windows: &[Value],
+        cuts: &[OwnerCut],
+        now: i64,
+        bypass: bool,
+    ) -> Result<Value, String> {
+        let today_start = shanghai_day_start_iso(now);
+        let five_h_start = iso(now - WINDOW_5H_MS);
+        let seven_d_start = iso(now - WINDOW_7D_MS);
+        let mut slot_accounts = (*self.slot_accounts(now, bypass).await).clone();
+        slot_accounts.retain(|(vm, _)| cuts.iter().any(|c| c.vm == *vm));
+        let b = Bounds {
+            windows,
+            today_start: &today_start,
+            five_h_start: &five_h_start,
+            seven_d_start: &seven_d_start,
+            now,
+            slot_accounts: &slot_accounts,
+            cut: true,
+        };
+        // One snapshot for logs and rollup, as in `compute_with`.
+        let mut conn = self
+            .usage
+            .store
+            .db()
+            .heavy()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut c = conn
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|e| e.to_string())?;
+        c.batch_execute("SET LOCAL jit = off")
+            .await
+            .map_err(|e| e.to_string())?;
+        let state = rollup_state(&mut c).await?;
+        let pruned = state.as_ref().and_then(|s| s.pruned_through_ms);
+        let q = cut_query(select_query(&b, state.as_ref()), cuts, pruned);
+        let raw = run(&c, &q).await?;
+        let hq = cut_query(health_query(now, 48, 30).0, cuts, None);
+        let health_rows = fold_health_rows(run(&c, &hq).await?, &slot_accounts);
+        c.commit().await.map_err(|e| e.to_string())?;
+        let mut out = assemble(
+            Assemble {
+                windows,
+                now,
+                today_start: &today_start,
+                five_h_start: &five_h_start,
+                seven_d_start: &seven_d_start,
+                lifetime_rows: Vec::new(),
+                coverage: None,
+            },
+            unpack(&raw, !windows.is_empty(), q.want_fable),
+            format_health(&health_rows, 48),
+        );
+        Ok(json!({ "accounts": out["accounts"].take() }))
+    }
+
     async fn singleflight(
         self: &Arc<Self>,
         key: &str,
@@ -2848,16 +3387,26 @@ impl BillingStats {
                     + 1;
                 let me = self.clone();
                 let k = key.to_owned();
-                let f: Flight = async move {
-                    let r = me
-                        .compute_with(&windows, now, bypass, fold)
+                // Run the compute on its own task so dropping the sole caller (HTTP disconnect or
+                // outer timeout) never leaves a lazy `Shared` future parked in `self.inflight`
+                // holding open PostgreSQL transactions and pool connections forever.
+                // Registered in `self.inflight` below before releasing `g`, so `InflightGuard`
+                // always observes and removes its own entry on normal exit, error, or panic.
+                let task = crate::swr::spawn_load(async move {
+                    let _guard = InflightGuard {
+                        stats: me.clone(),
+                        key: k,
+                        seq,
+                    };
+                    me.compute_with(&windows, now, bypass, fold)
                         .await
-                        .map(Arc::new);
-                    let mut g = me.inflight.lock();
-                    if g.get(&k).is_some_and(|(s, _)| *s == seq) {
-                        g.remove(&k);
+                        .map(Arc::new)
+                });
+                let f: Flight = async move {
+                    match task.await {
+                        Ok(r) => r,
+                        Err(e) => Err(format!("billing stats task failed: {e}")),
                     }
-                    r
                 }
                 .boxed()
                 .shared();
@@ -2900,6 +3449,7 @@ impl BillingStats {
             seven_d_start: &seven_d_start,
             now,
             slot_accounts: &slot_accounts,
+            cut: false,
         };
         let (hq, _slot_ms, _start) = health_query(now, 48, 30);
         let meta_now = self.usage.store.now_ms();
@@ -2942,16 +3492,7 @@ impl BillingStats {
             // REPEATABLE READ snapshot: if the watermark table is missing, rolling back the
             // savepoint falls back to raw scan without aborting the transaction.
             let t = std::time::Instant::now();
-            let sp = c
-                .savepoint("rollup_state")
-                .await
-                .map_err(|e| e.to_string())?;
-            let state = crate::aggregator::read_rollup_state(&sp).await;
-            if state.is_some() {
-                sp.commit().await.map_err(|e| e.to_string())?;
-            } else {
-                sp.rollback().await.map_err(|e| e.to_string())?;
-            }
+            let state = rollup_state(&mut c).await?;
             let q = select_query(&b, state.as_ref());
             let state_ms = ms(t);
             let t = std::time::Instant::now();

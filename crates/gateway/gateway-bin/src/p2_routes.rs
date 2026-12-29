@@ -9,6 +9,7 @@
 mod action_common;
 mod codex_ops;
 mod image_bridge;
+pub(crate) mod image_keepalive;
 mod image_only;
 pub(crate) use image_only::ImageRequest;
 mod image_params;
@@ -26,7 +27,7 @@ pub(crate) use action_common::{
     schedule_error_to_response,
 };
 use action_common::{
-    ActionRisk, MAX_ACTION_RESPONSE_BYTES, acquire_action_conc_and_recheck_quota,
+    ActionRisk, MAX_ACTION_RESPONSE_BYTES, QueueBudget, acquire_action_conc_and_recheck_quota,
     action_failure_report, build_sanitized_codex_op_headers, classify_action_failed_node,
     codex_vm_is_free_plan, codex_workspace_privacy_enabled, desensitize_action_terminal_outcome,
     header_trimmed, is_failoverable_action_status, is_failoverable_gemini_image_response,

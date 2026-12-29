@@ -392,6 +392,87 @@ async fn check_endpoint_protocols(base: &str, master: &str, pg: &TestPg) {
     }
 }
 
+/// An account behind an IPv6 exit: the usage query, the model sync and the reset-card query dial
+/// the exit while the pool allows IPv6, and never while it does not.
+#[cfg(unix)]
+async fn check_ipv6_exit_reads(base: &str, master: &str, root: &std::path::Path) {
+    let exit = TcpListener::bind("[::1]:0").await.unwrap();
+    let port = exit.local_addr().unwrap().port();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let seen = dials.clone();
+    // Counts the dial, then hangs up: nothing leaves this host.
+    let exit = tokio::spawn(async move {
+        while let Ok((stream, _)) = exit.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let id = "vm-61";
+    let scopes = json!(["user:inference", "user:profile"]);
+    let home = root.join("vms").join(id).join("cli-home/.claude");
+    fs::create_dir_all(&home).unwrap();
+    let credentials = json!({ "claudeAiOauth": {
+        "accessToken": uuid::Uuid::new_v4().to_string(),
+        "expiresAt": 4_102_444_800_000_i64,
+        "scopes": &scopes,
+    }});
+    fs::write(home.join("credentials.json"), credentials.to_string()).unwrap();
+    let record = json!({
+        "id": id,
+        "credential_mode": "oauth",
+        "claude": { "has_access": true, "scopes": &scopes },
+        "proxy": { "id": "px-61", "scheme": "socks5", "host": "::1", "port": port },
+    });
+    fs::write(
+        root.join("vms").join(format!("{id}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    // `(path, status, whether the exit was dialled)` of each read.
+    let read_all = async || {
+        let mut out = Vec::new();
+        for path in [
+            format!("vms/{id}/usage/query"),
+            "model-policy/sync-worker".to_owned(),
+            format!("vms/{id}/claude-reset/query"),
+        ] {
+            let before = dials.load(Ordering::SeqCst);
+            let status = client
+                .post(format!("{base}/api/panel/{path}"))
+                .bearer_auth(master)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16();
+            out.push((path, status, dials.load(Ordering::SeqCst) > before));
+        }
+        out
+    };
+    let expected = |dialled: bool| -> Vec<(String, u16, bool)> {
+        vec![
+            (format!("vms/{id}/usage/query"), 502, dialled),
+            ("model-policy/sync-worker".to_owned(), 502, dialled),
+            (format!("vms/{id}/claude-reset/query"), 503, dialled),
+        ]
+    };
+    assert_eq!(read_all().await, expected(false), "IPv6 off");
+    let saved = client
+        .put(format!("{base}/api/panel/proxies/config"))
+        .bearer_auth(master)
+        .json(&json!({ "ipv6_enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(read_all().await, expected(true), "IPv6 on");
+    exit.abort();
+}
+
 #[cfg(unix)]
 pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     let tmp = TempDir::new("real-bin");
@@ -527,6 +608,7 @@ pub(crate) async fn real_kin_gateway_binary_bluegreen_signals() {
     assert!(h2.get("role").is_none());
 
     check_endpoint_protocols(&base, &master, &pg).await;
+    check_ipv6_exit_reads(&base, &master, &tmp.path).await;
 
     // Telemetry short-circuit works
     let t_resp: Value = client

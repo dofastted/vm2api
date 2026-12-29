@@ -904,15 +904,15 @@ pub(super) async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on
     let _ = collect_rx_bytes(resp.body_rx).await;
     wait_until_zero_leases(&engine, 1000).await;
 
-    // claude-sonnet-4-6: 1k in ($0.003) + 500 out ($0.0075) + 2k cache_read ($0.0006) + 1k cache_1h ($0.006) = $0.0171
-    // rate_multiplier = 2.0 -> actual_cost = $0.0342; quota_used(0.04) + 0.0342 >= 0.05 -> force_sync_flush = true!
+    // claude-sonnet-4-6: 1k in ($0.003) + 500 out ($0.0075) + 2k cache_read ($0.0006) + 1k unsplit cache write at the official 5m default ($0.00375) = $0.01485
+    // rate_multiplier = 2.0 -> actual_cost = $0.0297; quota_used(0.04) + 0.0297 >= 0.05 -> force_sync_flush = true!
     let deltas = auth_store.deltas.lock().unwrap();
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].tokens_in, 1000);
     assert_eq!(deltas[0].tokens_out, 500);
     assert_eq!(deltas[0].cache_read, 2000);
     assert_eq!(deltas[0].cache_write, 1000);
-    assert!((deltas[0].cost_usd - 0.0342).abs() < 1e-6);
+    assert!((deltas[0].cost_usd - 0.0297).abs() < 1e-6);
     assert!(deltas[0].force_sync_flush);
 
     let usage_rows = log_sink.usage.lock().unwrap();
@@ -926,8 +926,8 @@ pub(super) async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on
         usage_rows[0].price_version.as_deref(),
         Some(BUILTIN_PRICE_VERSION)
     );
-    assert!((usage_rows[0].total_cost.unwrap() - 0.0171).abs() < 1e-6);
-    assert!((usage_rows[0].actual_cost.unwrap() - 0.0342).abs() < 1e-6);
+    assert!((usage_rows[0].total_cost.unwrap() - 0.01485).abs() < 1e-6);
+    assert!((usage_rows[0].actual_cost.unwrap() - 0.0297).abs() < 1e-6);
     assert!(usage_rows[0].input_cost.unwrap() > 0.0);
     assert!(usage_rows[0].output_cost.unwrap() > 0.0);
     assert!(usage_rows[0].cache_read_cost.unwrap() > 0.0);
@@ -1251,6 +1251,12 @@ pub(super) fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
 }
 
 pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
+    for veto in [false, true] {
+        anthropic_sub_key_auth_error(veto).await;
+    }
+}
+
+async fn anthropic_sub_key_auth_error(veto: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1267,8 +1273,13 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
             if idx == 0 {
                 assert!(req_str.contains("x-api-key: sk-bad"));
                 let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+                let header = if veto {
+                    "x-should-failover: false\r\n"
+                } else {
+                    ""
+                };
                 let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 401 Unauthorized\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1338,10 +1349,16 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
             HeaderMap::new(),
         ))
         .await
-        .expect("should succeed on second sub-key");
+        .expect("expected an upstream response");
     let UnifiedExecutionOutcome::Immediate(resp) = out else {
-        panic!("expected Immediate non-streaming 200, got {out:?}");
+        panic!("expected non-streaming response, got {out:?}");
     };
+    if veto {
+        srv.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!resp.status.is_success());
+        return;
+    }
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(String::from_utf8_lossy(&resp.body).contains("subkey-ok"));

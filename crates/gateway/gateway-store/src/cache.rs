@@ -1362,10 +1362,33 @@ return seq
                     })
             };
             if let Some(pg_msg) = pg_msg {
-                if let Ok(client) = pool.get().await {
-                    let _ = client
-                        .execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &pg_msg])
-                        .await;
+                let mut client = match pool.get().await {
+                    Ok(client) => client,
+                    Err(err) => {
+                        tracing::warn!(%err, "no connection for pg_notify, peers may miss this invalidation");
+                        return;
+                    }
+                };
+                let send = async {
+                    let tx = client.transaction().await?;
+                    // COMMIT waits for a lock which all notifying sessions
+                    // share. statement_timeout no longer applies there.
+                    let limit = tx.batch_execute("SET LOCAL lock_timeout='2500ms'");
+                    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
+                        &[&PG_NOTIFY_CHANNEL, &pg_msg];
+                    let notify = tx.execute("SELECT pg_notify($1, $2)", params);
+                    tokio::try_join!(biased; limit, notify)?;
+                    tx.commit().await
+                };
+                match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, send).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "pg_notify failed, peers may miss this invalidation");
+                    }
+                    Err(_) => {
+                        tracing::warn!("pg_notify timed out, peers may miss this invalidation");
+                        drop(deadpool_postgres::Object::take(client));
+                    }
                 }
             }
         }

@@ -671,10 +671,10 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 /// when an older bundle would do that wrongly or fail, e.g. a new `kin-egress` pin.
 /// `test/unit/gemini-host-bundle-compat.test.mjs` fails when the bundled files change and neither
 /// version was handled.
-pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.268";
+pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.284";
 /// Release that last changed any file of the host bundle. An older bundle that still meets the
 /// minimum keeps working and is synced on its own when it can be ([`super::host_sync`]).
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.277";
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.284";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
@@ -832,7 +832,7 @@ mod tests {
         host: (Option<&str>, Option<&str>),
     ) -> (PanelAnswer, Vec<MaintenanceOp>) {
         let ops = Mutex::new(Vec::new());
-        let answer = handle(method, path, body.map(Ok), Some("2.0.272"), |op, _body| {
+        let answer = handle(method, path, body.map(Ok), Some("2.0.290"), |op, _body| {
             ops.lock().unwrap().push(op);
             let raw = snapshot(host.0, host.1);
             async move { Ok(raw) }
@@ -853,9 +853,9 @@ mod tests {
     async fn payload_jobs_need_a_host_bundle_of_the_minimum_version() {
         let outdated = json!([{"id": "host_bundle", "state": "warning", "code": "gemini_host_bundle_outdated"}]);
         for host in [
-            (Some("2.0.267"), Some("2.0.272")),
-            // Image-only upgrade: the host VERSION still says 2.0.267 too.
-            (Some("2.0.267"), Some("2.0.267")),
+            (Some("2.0.283"), Some("2.0.290")),
+            // Image-only upgrade: the host VERSION still says 2.0.283 too.
+            (Some("2.0.283"), Some("2.0.283")),
             // Host daemon too old to report any version.
             (None, None),
         ] {
@@ -869,24 +869,29 @@ mod tests {
             // GET must flag the same host and name the release to sync to.
             let (answer, _) = request("GET", MAINTENANCE_ROOT, None, host).await;
             let data = &answer.body["data"];
-            assert_eq!(data["control_plane_version"], "2.0.272");
+            assert_eq!(data["control_plane_version"], "2.0.290");
             assert_eq!(data["host_bundle_version"], json!(host.0));
             assert_eq!(data["checks"], outdated);
         }
-        let (status, ops) = submit("rollback", (Some("2.0.267"), None)).await;
+        let (status, ops) = submit("rollback", (Some("2.0.283"), None)).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Jobs]);
 
-        let (status, ops) = submit("update_native", (Some("2.0.268"), Some("2.0.272"))).await;
+        let (status, ops) = submit("update_native", (Some("2.0.284"), Some("2.0.290"))).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
-        // The host compares with its own VERSION and still calls itself outdated, while
-        // control plane only emits an advisory update hint when >= MIN and < LATEST.
-        let mut raw = snapshot(Some("2.0.268"), Some("2.0.275"));
+        // The host compares with its own VERSION and still calls itself outdated.
+        let mut raw = snapshot(Some("2.0.284"), Some("2.0.290"));
         raw["checks"] = outdated.clone();
         assert_eq!(
-            snapshot_view(&raw, Some("2.0.275")).unwrap()["checks"],
-            json!([{"id": "host_bundle", "state": "pass", "code": "gemini_host_bundle_update_available"}])
+            snapshot_view(&raw, Some("2.0.290")).unwrap()["checks"],
+            json!([{"id": "host_bundle", "state": "pass", "code": null}])
+        );
+        // Between the two versions a bundle still works and only a hint is shown.
+        let reported = Value::from("2.0.284");
+        assert_eq!(
+            host_bundle_verdict(Some(&reported), "2.0.284", "2.0.285"),
+            Some(HOST_BUNDLE_UPDATE_AVAILABLE)
         );
         let mut raw_latest = snapshot(
             Some(LATEST_HOST_BUNDLE_CHANGE),

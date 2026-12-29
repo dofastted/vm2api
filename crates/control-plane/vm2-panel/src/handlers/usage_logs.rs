@@ -1,13 +1,8 @@
 //! Side panels of the scrolling log page: `/api/panel/usage-logs/{summary,filter-options,
 //! session-suggestions,active-sessions,overview}`.
 //!
-//! Ports panel-routes.mjs:4810-4882 and, from usage-logs-view.mjs, the PostgreSQL paths Node takes in
-//! production: `SUMMARY_SELECT_COLUMNS` / `aggregateScannedSummaryRows` / `toSummary` /
-//! `_summaryPgAsync` (:1366-1431, :2024-2037, :3041-3063), `buildVmFilterOptions` (:307-337),
-//! `_filterOptionsPgAsync` / `filterOptionsAsync` (:2165-2332), `_sessionSuggestionsPgAsync`
-//! (:2334-2362), `_buildActiveSessionsSql` / `_activeSessionsPgAsync` / `mapRawActiveSessionRow` /
-//! `activeSessionsAsync` (:1315-1340, :2404-2577, :2621-2840), `formatOverviewResult` /
-//! `_overviewPgAsync` / `overviewAsync` (:1433-1461, :2887-3039).
+//! In every response here `*ActualCost` is the settled charge (`usage_logs.actual_cost`); `totalCost`
+//! of the summary is the base price before multipliers (`usage_logs.total_cost`).
 
 use super::RequestMeta;
 use super::logs::store_failed;
@@ -66,7 +61,7 @@ pub fn conversation_key_sql() -> String {
     )
 }
 
-/// `SUCCESS_PRED` (usage-log-preds.mjs:16).
+/// A finished request without a counted error code.
 pub fn success_pred() -> String {
     format!(
         "(status < 400 AND (error_code IS NULL OR error_code = '' OR error_code IN ({})))",
@@ -954,7 +949,7 @@ fn map_active_session(r: &Value, names: &Names) -> Value {
         "lastStatus": nullable_num(r.get("status")),
         "lastDurationMs": nullable_num(r.get("duration_ms")),
         "totalTokens": number_value(num(r.get("tokens"))),
-        "totalCost": number_value(num(r.get("cost"))),
+        "totalActualCost": number_value(num(r.get("cost"))),
     })
 }
 
@@ -1061,7 +1056,7 @@ async fn active_sessions(
 
 // ------------------------------------------------------------------------------ overview
 
-/// `formatOverviewResult(today, yesterday, activeSessions, rpm)`.
+/// Overview payload; `yesterday*` covers yesterday up to the same time of day.
 fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value) -> Value {
     let t = |k: &str| num(today.get(k));
     let avg = |v: Option<&Value>| match v {
@@ -1077,7 +1072,6 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
         "activeSessions": number_value(num(Some(active))),
         "rpm": number_value(num(Some(rpm))),
         "todayRequests": number_value(t("requests")),
-        "todayCost": number_value(t("cost")),
         "todayActualCost": number_value(t("actual_cost")),
         "todayErrors": number_value(t("errors")),
         "todayTokens": number_value(input + output + cache_read + cache_creation),
@@ -1091,12 +1085,12 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
         "todayAvgDurationMs": avg(today.get("avg_duration_ms")),
         "todayAvgTtftMs": avg(today.get("avg_ttft_ms")),
         "yesterdayRequests": number_value(num(yesterday.get("requests"))),
-        "yesterdayCost": number_value(num(yesterday.get("cost"))),
+        "yesterdayActualCost": number_value(num(yesterday.get("actual_cost"))),
         "yesterdayAvgDurationMs": avg(yesterday.get("avg_duration_ms")),
     })
 }
 
-/// `_overviewPgAsync(pool, { tz, owner_user_id, now })`.
+/// `data` of `GET /api/panel/usage-logs/overview`, read from `usage_logs` only.
 pub async fn overview_data(
     d: &UsageDeps,
     zone: &str,
@@ -1127,7 +1121,6 @@ pub async fn overview_data(
         "
       SELECT COUNT(*) FILTER (WHERE created_at >= $3) AS requests,
              COUNT(*) FILTER (WHERE created_at >= $3 AND {ep}) AS errors,
-             COALESCE(SUM(total_cost) FILTER (WHERE created_at >= $3), 0) AS cost,
              COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $3), 0) AS actual_cost,
              COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $3), 0) AS input_tokens,
              COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $3), 0) AS output_tokens,
@@ -1166,7 +1159,7 @@ pub async fn overview_data(
                 format!(
                     "
         SELECT COUNT(*) AS requests,
-               COALESCE(SUM(actual_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
                AVG(duration_ms) AS avg_duration_ms
         FROM usage_logs WHERE {}
         ",
@@ -1176,7 +1169,7 @@ pub async fn overview_data(
             )
             .await
         } else {
-            Ok(json!({ "requests": 0, "cost": 0, "avg_duration_ms": null }))
+            Ok(json!({ "requests": 0, "actual_cost": 0, "avg_duration_ms": null }))
         }
     };
     let (recent, yesterday) = tokio::join!(run(recent_sql, rp), yesterday);
@@ -1211,19 +1204,12 @@ async fn overview(
         let (zone, owner) = (zone2.clone(), owner2.clone());
         async move { overview_data(&d, &zone, owner.as_deref(), now).await }
     });
-    let (base, inflight) = tokio::join!(
-        d.cache
-            .swr("overview", &params, load, 5_000, 15_000, bypass),
-        crate::live_logs::inflight_count(&d, owner.as_deref(), now)
-    );
-    let base = match base {
-        Ok(e) => e.value,
-        Err(e) => return cache_failed(&e),
-    };
-    let mut data = (*base).clone();
-    if let Some(o) = data.as_object_mut() {
-        o.insert("inflightCount".into(), json!(inflight));
-        o.insert("inflight_count".into(), json!(inflight));
+    match d
+        .cache
+        .swr("overview", &params, load, 5_000, 15_000, bypass)
+        .await
+    {
+        Ok(e) => send_cached_json(&meta, StatusCode::OK, &ok((*e.value).clone()), None, None),
+        Err(e) => cache_failed(&e),
     }
-    send_cached_json(&meta, StatusCode::OK, &ok(data), None, None)
 }

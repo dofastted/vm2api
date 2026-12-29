@@ -481,12 +481,14 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 &sctx,
                 l.daily_sessions_used,
             ) {
-                if let (Some(restricted_ids), Value::Object(m)) =
-                    (input.openai_degraded_restricted_vm_ids.as_ref(), &mut u)
-                {
+                if let (Some(states), Value::Object(m)) = (input.openai_degraded.as_ref(), &mut u) {
+                    m.insert(
+                        "openai_degraded".into(),
+                        Value::Bool(states.contains_key(&id)),
+                    );
                     m.insert(
                         "openai_degraded_restricted".into(),
-                        Value::Bool(restricted_ids.contains(&id)),
+                        Value::Bool(states.get(&id) == Some(&true)),
                     );
                 }
                 if let (Some(used), Value::Object(m)) = (l.daily_images_used, &mut u) {
@@ -598,6 +600,55 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reload_keeps_weight_separate_from_restriction_and_quota() {
+        let now = 1_800_000_000_000u64;
+        let reset = now + 36 * 3_600_000;
+        let mut input = crate::TopologyInput {
+            now_ms: now as f64,
+            vms: vec![
+                json!({"id":"c", "platform":"openai", "status":"running", "codex":{}, "policy":{"priority":10}, "schedule_level_manual":8, "reset_7d":reset}),
+            ],
+            db_pools: vec![
+                json!({"id":"p", "members":[{"node_type":"codex_vm","node_id":"c","weight_tier_override":9,"sub_weight_override":23}]}),
+            ],
+            routing: json!({"vendors":{"openai":{"scheduler":{"reset_priority":false}}}}),
+            ..Default::default()
+        };
+        let live = BatchLive {
+            ipv6_enabled: false,
+            proxy_pool: None,
+            ctx: &LiveCtx::default(),
+            omit_codex_dynamic: true,
+            slot_live: &|_| SlotLive::default(),
+            gemini_external: &|_, _| 0.0,
+        };
+        for gate in [None, Some(false), Some(true), None] {
+            input.openai_degraded = Some(gate.map(|r| ("c".to_string(), r)).into_iter().collect());
+            let config = crate::build_config_snapshot(&input).snapshot;
+            let node = &config["nodes"][0];
+            assert_eq!(node["weight_tier"], if gate.is_some() { 1 } else { 6 });
+            let pool = config["pools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "p")
+                .unwrap();
+            assert!(pool["members"][0]["weight_tier_override"].is_null());
+            assert_eq!(pool["members"][0]["sub_weight_override"], 23);
+            let row: scheduler_proto::NodeTelemetryUpdate =
+                serde_json::from_value(build_telemetry_batch(&input, &live).remove(0)).unwrap();
+            assert_eq!(row.openai_degraded, Some(gate.is_some()));
+            assert_eq!(row.openai_degraded_restricted, Some(gate == Some(true)));
+            assert_eq!(row.codex_weight_reset_7d_at_ms, Some(reset));
+            assert_eq!(row.quota_reset_7d_at_ms, None);
+        }
+        input.openai_degraded = None;
+        let unknown = build_telemetry_batch(&input, &live).remove(0);
+        assert!(unknown.get("openai_degraded").is_none());
+        assert!(unknown.get("openai_degraded_restricted").is_none());
+    }
 
     #[test]
     fn proxy_readiness_uses_reverse_bindings_only_for_legacy_slots() {

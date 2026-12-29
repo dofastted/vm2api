@@ -5,7 +5,8 @@ use crate::db::StoreDatabase;
 use crate::endpoint_proxy::{KeyEgress, ProxyDirectory};
 use crate::error::StoreError;
 use crate::models::{
-    ApiEndpointKeyRecord, ApiEndpointRecord, ModelStateRecord, RoutingSnapshot, VmRuntimeRecord,
+    ApiEndpointKeyRecord, ApiEndpointRecord, GeminiEnvHostProfile, ModelStateRecord,
+    RoutingSnapshot, VmRuntimeRecord,
 };
 use crate::traits::FleetSnapshotStore;
 use arc_swap::ArcSwap;
@@ -115,6 +116,8 @@ struct RuntimeViewInner {
     scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
     /// Probed models of the Google accounts by node key, replaced whole by a topology sync.
     gemini_models: ArcSwap<HashMap<String, Arc<Vec<String>>>>,
+    /// Runtime OS/home profiles of Gemini host environments by node key (`gemini_env:*`).
+    gemini_host_profiles: ArcSwap<HashMap<String, Arc<GeminiEnvHostProfile>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
@@ -197,6 +200,7 @@ impl RuntimeViewStore {
             api_endpoints: DashMap::new(),
             scope_accounts: ArcSwap::default(),
             gemini_models: ArcSwap::default(),
+            gemini_host_profiles: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
@@ -569,6 +573,12 @@ impl RuntimeViewStore {
     pub fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
         self.inner.gemini_models.store(Arc::new(models));
     }
+
+    /// Publish the runtime OS/home profiles reported by the Gemini host (`POST /list`),
+    /// keyed by node key (`gemini_env:*`).
+    pub fn set_gemini_host_profiles(&self, profiles: HashMap<String, Arc<GeminiEnvHostProfile>>) {
+        self.inner.gemini_host_profiles.store(Arc::new(profiles));
+    }
 }
 
 impl FleetSnapshotStore for RuntimeViewStore {
@@ -641,6 +651,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
         self.inner.gemini_models.load().get(node_key).cloned()
+    }
+
+    fn gemini_host_profile(&self, node_key: &str) -> Option<Arc<GeminiEnvHostProfile>> {
+        self.inner
+            .gemini_host_profiles
+            .load()
+            .get(node_key)
+            .cloned()
     }
 }
 
@@ -1255,7 +1273,29 @@ pub fn parse_vm_runtime_record(
     // 3-OS emulation is retired: Linux Docker/KVM Claude VMs always coerce `slot_os_family`
     // to `"linux"` and discard any stale macOS (`/Users/...`, `/Volumes/...`, `/Applications/...`,
     // `/Library/...`) or Windows (`C:\...`, `\\...`) `work_root` / `machine_home` persisted on
-    // legacy `vms/*.json` records (`gateway-ir` `slot_os_family` stays generic for native hosts).
+    // legacy `vms/*.json` records. Native (non-Docker, non-KVM) hosts preserve their real host OS.
+    let is_native_host = !is_kvm
+        && obj
+            .get("runtime")
+            .and_then(|r| {
+                r.as_str()
+                    .or_else(|| r.get("type").and_then(|v| v.as_str()))
+            })
+            .or_else(|| obj.get("runtime_type").and_then(|v| v.as_str()))
+            .is_some_and(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "native" | "host" | "host-kernel"
+                )
+            });
+    let parse_os_family_token = |raw: &str| -> Option<CompactString> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some(CompactString::const_new("linux")),
+            "darwin" | "macos" | "osx" => Some(CompactString::const_new("darwin")),
+            "win32" | "windows" | "win" => Some(CompactString::const_new("win32")),
+            _ => None,
+        }
+    };
     let is_known_os_family = |raw: &str| -> bool {
         matches!(
             raw.trim().to_ascii_lowercase().as_str(),
@@ -1280,24 +1320,31 @@ pub fn parse_vm_runtime_record(
             || trimmed.starts_with("/Library/");
         trimmed.starts_with('/') && !is_win && !is_mac
     };
-    let has_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
-        obj.get(*k)
-            .and_then(|v| v.as_str())
-            .is_some_and(is_known_os_family)
-    });
-    let has_raw_os_family = obj
-        .get("machine_profile")
-        .and_then(|m| m.get("os_family"))
-        .or_else(|| obj.get("fingerprint").and_then(|f| f.get("os_family")))
-        .or_else(|| obj.get("os_family"))
-        .and_then(|v| v.as_str())
-        .is_some_and(is_known_os_family);
-    let slot_os_family = if is_kvm || has_computer_os || has_raw_os_family {
-        Some(CompactString::const_new("linux"))
-    } else {
-        None
+    let path_matches_os = |path: &str, os: &str| -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        match os {
+            "darwin" => {
+                trimmed
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("/users/"))
+                    || trimmed.starts_with("/Volumes/")
+                    || trimmed.starts_with("/Applications/")
+                    || trimmed.starts_with("/Library/")
+            }
+            "win32" => {
+                let b = trimmed.as_bytes();
+                (b.len() >= 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && matches!(b[2], b'\\' | b'/'))
+                    || trimmed.starts_with(r"\\")
+            }
+            _ => path_matches_linux(trimmed),
+        }
     };
-
     let mp_str = |key: &str| -> Option<&str> {
         obj.get("machine_profile")
             .and_then(|m| m.get(key))
@@ -1307,41 +1354,144 @@ pub fn parse_vm_runtime_record(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
+    let has_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(|v| v.as_str())
+            .is_some_and(is_known_os_family)
+    });
+    let raw_os_family_candidates = [
+        obj.get("host_os").and_then(|v| v.as_str()),
+        obj.get("runtime")
+            .and_then(|r| r.get("guest_platform"))
+            .and_then(|v| v.as_str()),
+        obj.get("os").and_then(|v| v.as_str()),
+        obj.get("platform").and_then(|v| v.as_str()),
+        obj.get("machine_profile")
+            .and_then(|m| m.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("fingerprint")
+            .and_then(|f| f.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("os_family").and_then(|v| v.as_str()),
+    ];
+    let has_raw_os_family = [
+        obj.get("host_os").and_then(|v| v.as_str()),
+        obj.get("runtime")
+            .and_then(|r| r.get("guest_platform"))
+            .and_then(|v| v.as_str()),
+        obj.get("machine_profile")
+            .and_then(|m| m.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("fingerprint")
+            .and_then(|f| f.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("os_family").and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(is_known_os_family);
+    let slot_os_family = if is_native_host {
+        raw_os_family_candidates
+            .into_iter()
+            .flatten()
+            .find_map(parse_os_family_token)
+            .or_else(|| {
+                ["target_computer_os", "computer_os"].iter().find_map(|k| {
+                    obj.get(*k)
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_os_family_token)
+                })
+            })
+            .or_else(|| {
+                mp_str("machine_home")
+                    .or_else(|| mp_str("work_root"))
+                    .or_else(|| mp_str("effective_work_root"))
+                    .and_then(|p| {
+                        if path_matches_os(p, "darwin") {
+                            Some(CompactString::const_new("darwin"))
+                        } else if path_matches_os(p, "win32") {
+                            Some(CompactString::const_new("win32"))
+                        } else if path_matches_linux(p) {
+                            Some(CompactString::const_new("linux"))
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .or_else(|| {
+                (has_computer_os || has_raw_os_family).then_some(CompactString::const_new("linux"))
+            })
+    } else if is_kvm || has_computer_os || has_raw_os_family {
+        Some(CompactString::const_new("linux"))
+    } else {
+        None
+    };
+    let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
+    let format_home_for_os = |user: &str, os: &str| -> String {
+        match os {
+            "darwin" => format!("/Users/{user}"),
+            "win32" => format!(r"C:\Users\{user}"),
+            _ => format!("/home/{user}"),
+        }
+    };
+    let format_work_root_for_os = |user: &str, os: &str| -> String {
+        match os {
+            "darwin" => format!("/Users/{user}/work"),
+            "win32" => format!(r"C:\Users\{user}\work"),
+            _ => format!("/home/{user}/work"),
+        }
+    };
     let candidate_work_root = mp_str("effective_work_root")
         .or_else(|| mp_str("work_root"))
         .map(str::to_owned)
         .or_else(|| {
-            mp_str("machine_home")
-                .map(|home| format!("{}/work", home.trim_end_matches(['\\', '/'])))
+            mp_str("machine_home").map(|home| {
+                if effective_os_str == "win32" {
+                    format!(r"{}\work", home.trim_end_matches(['\\', '/']))
+                } else {
+                    format!("{}/work", home.trim_end_matches(['\\', '/']))
+                }
+            })
         })
-        .or_else(|| mp_str("username").map(|user| format!("/home/{user}/work")));
+        .or_else(|| mp_str("username").map(|user| format_work_root_for_os(user, effective_os_str)));
     let slot_work_root = candidate_work_root
-        .filter(|root| path_matches_linux(root))
+        .filter(|root| path_matches_os(root, effective_os_str))
         .or_else(|| {
             // If a legacy Docker/KVM record carried a stale macOS/Windows `work_root`,
-            // discard it and derive a clean Linux root when `username` is present.
+            // discard it and derive a clean root matching `effective_os_str` when `username` is present.
             mp_str("username")
-                .map(|user| format!("/home/{user}/work"))
-                .filter(|root| path_matches_linux(root))
+                .map(|user| format_work_root_for_os(user, effective_os_str))
+                .filter(|root| path_matches_os(root, effective_os_str))
         });
-    // Actual Linux guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
-    // distinct from `machine_profile`'s independently generated `persona_username`.
+    // Actual guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
+    // falling back to `machine_profile.machine_home` / `machine_profile.username` when absent.
+    let valid_guest_user = |u: &str| -> bool {
+        !u.is_empty()
+            && u.len() <= 32
+            && !matches!(
+                u.to_ascii_lowercase().as_str(),
+                "root" | "nobody" | "daemon" | "bin" | "sys"
+            )
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
     let slot_guest_home = obj
         .get("fingerprint")
         .and_then(|f| f.get("username"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|u| {
-            !u.is_empty()
-                && u.len() <= 32
-                && !matches!(
-                    u.to_ascii_lowercase().as_str(),
-                    "root" | "nobody" | "daemon" | "bin" | "sys"
-                )
-                && u.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .filter(|u| valid_guest_user(u))
+        .map(|user| format_home_for_os(user, effective_os_str))
+        .or_else(|| {
+            mp_str("machine_home")
+                .filter(|h| path_matches_os(h, effective_os_str))
+                .map(|h| h.trim_end_matches(['\\', '/']).to_owned())
         })
-        .map(|user| format!("/home/{user}"));
+        .or_else(|| {
+            mp_str("username")
+                .filter(|u| valid_guest_user(u))
+                .map(|user| format_home_for_os(user, effective_os_str))
+        });
 
     let persona_preset = obj
         .get("persona_preset")
@@ -1439,6 +1589,214 @@ pub fn parse_vm_runtime_record(
         slot_epoch,
         kernel_capabilities,
     })
+}
+
+/// Derives the target slot's real OS family and 2-layer guest home directory from a raw
+/// `KIN_GEMINI_HOST_SOCKET` `POST /list` environment JSON object.
+///
+/// - Preserves real native macOS (`darwin`) / Windows (`win32`) host OS and home paths when
+///   reported via explicit runtime/host fields (`slot_os_family`, `host_os`, `guest_os`,
+///   `runtime.*`, `os`, `os_family`, `machine_profile.*`, `fingerprint.*`, `slot_guest_home`,
+///   `guest_home`, `host_home`, `home`, `agy_home`).
+/// - Intentionally ignores `computer_profile.platform`, which is a spoofed device fingerprint on
+///   Linux bwrap hosts.
+/// - Defaults Linux bwrap `gemini-host.py` environments (`HOME=/home/agy`) to `linux` +
+///   `/home/agy` when no explicit 2-layer home or username is supplied.
+pub fn parse_gemini_env_host_profile(raw_env: &serde_json::Value) -> GeminiEnvHostProfile {
+    let Some(obj) = raw_env.as_object() else {
+        return GeminiEnvHostProfile {
+            slot_os_family: Some(CompactString::const_new("linux")),
+            slot_guest_home: Some("/home/agy".to_owned()),
+            slot_work_root: None,
+        };
+    };
+
+    let parse_os_token = |raw: &str| -> Option<CompactString> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some(CompactString::const_new("linux")),
+            "darwin" | "macos" | "osx" => Some(CompactString::const_new("darwin")),
+            "win32" | "windows" | "win" => Some(CompactString::const_new("win32")),
+            _ => None,
+        }
+    };
+    fn clean_str(v: Option<&serde_json::Value>) -> Option<&str> {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(|c| c.is_control()))
+    }
+    let valid_username = |u: &str| -> bool {
+        !u.is_empty()
+            && u != "."
+            && u != ".."
+            && u.len() <= 64
+            && !matches!(
+                u.to_ascii_lowercase().as_str(),
+                "root" | "nobody" | "daemon" | "bin" | "sys" | "public" | "default" | "shared"
+            )
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    let two_layer_home_for_os = |path: &str, os: &str| -> Option<String> {
+        let fwd = path.trim().replace('\\', "/");
+        match os {
+            "darwin" => {
+                if fwd
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("/Users/"))
+                {
+                    let user = fwd[7..].split('/').next().filter(|u| valid_username(u))?;
+                    Some(format!("/Users/{user}"))
+                } else {
+                    None
+                }
+            }
+            "win32" => {
+                let b = fwd.as_bytes();
+                if b.len() >= 9
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && fwd[2..9].eq_ignore_ascii_case("/users/")
+                {
+                    let drive = (b[0] as char).to_ascii_uppercase();
+                    let user = fwd[9..].split('/').next().filter(|u| valid_username(u))?;
+                    Some(format!(r"{drive}:\Users\{user}"))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let rest = fwd.strip_prefix("/home/")?;
+                let user = rest.split('/').next().filter(|u| valid_username(u))?;
+                Some(format!("/home/{user}"))
+            }
+        }
+    };
+    let infer_os_from_path = |path: &str| -> Option<CompactString> {
+        let trimmed = path.trim();
+        let b = trimmed.as_bytes();
+        if (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\")
+        {
+            return Some(CompactString::const_new("win32"));
+        }
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/Users/"))
+            || trimmed.starts_with("/Volumes/")
+            || trimmed.starts_with("/Applications/")
+            || trimmed.starts_with("/Library/")
+        {
+            return Some(CompactString::const_new("darwin"));
+        }
+        if trimmed.starts_with("/home/") {
+            return Some(CompactString::const_new("linux"));
+        }
+        None
+    };
+    let work_path_matches_os = |path: &str, os: &str| -> bool {
+        let trimmed = path.trim();
+        let b = trimmed.as_bytes();
+        let is_win = (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\");
+        let is_mac = trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/Users/"))
+            || trimmed.starts_with("/Volumes/")
+            || trimmed.starts_with("/Applications/")
+            || trimmed.starts_with("/Library/");
+        match os {
+            "darwin" => is_mac,
+            "win32" => is_win,
+            _ => trimmed.starts_with('/') && !is_win && !is_mac,
+        }
+    };
+
+    let home_candidates = [
+        clean_str(obj.get("slot_guest_home")),
+        clean_str(obj.get("guest_home")),
+        clean_str(obj.get("host_home")),
+        clean_str(obj.get("home")),
+        clean_str(obj.get("agy_home")),
+        clean_str(
+            obj.get("machine_profile")
+                .and_then(|m| m.get("machine_home")),
+        ),
+        clean_str(obj.get("fingerprint").and_then(|f| f.get("home"))),
+    ];
+    let work_candidates = [
+        clean_str(obj.get("slot_work_root")),
+        clean_str(obj.get("work_root")),
+        clean_str(obj.get("work_dir")),
+        clean_str(obj.get("machine_profile").and_then(|m| m.get("work_root"))),
+    ];
+
+    let explicit_os = [
+        clean_str(obj.get("slot_os_family")),
+        clean_str(obj.get("host_os")),
+        clean_str(obj.get("guest_os")),
+        clean_str(obj.get("runtime").and_then(|r| r.get("guest_platform"))),
+        clean_str(obj.get("runtime").and_then(|r| r.get("os"))),
+        clean_str(obj.get("runtime").and_then(|r| r.get("platform"))),
+        clean_str(obj.get("os")),
+        clean_str(obj.get("os_family")),
+        clean_str(obj.get("machine_profile").and_then(|m| m.get("os_family"))),
+        clean_str(obj.get("fingerprint").and_then(|f| f.get("os_family"))),
+        clean_str(obj.get("platform")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(parse_os_token);
+
+    let resolved_os = explicit_os
+        .or_else(|| {
+            home_candidates
+                .into_iter()
+                .chain(work_candidates)
+                .flatten()
+                .find_map(infer_os_from_path)
+        })
+        .unwrap_or_else(|| CompactString::const_new("linux"));
+
+    let username = [
+        clean_str(obj.get("fingerprint").and_then(|f| f.get("username"))),
+        clean_str(obj.get("machine_profile").and_then(|m| m.get("username"))),
+        clean_str(obj.get("username")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|u| valid_username(u));
+
+    let slot_guest_home = home_candidates
+        .into_iter()
+        .chain(work_candidates)
+        .flatten()
+        .find_map(|p| two_layer_home_for_os(p, resolved_os.as_str()))
+        .or_else(|| {
+            username.map(|u| match resolved_os.as_str() {
+                "darwin" => format!("/Users/{u}"),
+                "win32" => format!(r"C:\Users\{u}"),
+                _ => format!("/home/{u}"),
+            })
+        })
+        .or_else(|| (resolved_os.as_str() == "linux").then(|| "/home/agy".to_owned()));
+
+    let slot_work_root = work_candidates
+        .into_iter()
+        .flatten()
+        .find(|p| work_path_matches_os(p, resolved_os.as_str()))
+        .map(str::to_owned);
+
+    GeminiEnvHostProfile {
+        slot_os_family: Some(resolved_os),
+        slot_guest_home,
+        slot_work_root,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2705,6 +3063,217 @@ mod tests {
         let record = parse_vm_runtime_record(Path::new("/tmp"), &raw, &serde_json::json!({}))
             .expect("legacy VM record parses");
         assert_eq!(record.proxy_url.as_deref(), Some("代理出口:1080"));
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_preserves_native_host_os_and_machine_profile_home_fallback() {
+        let root = Path::new("/tmp/gateway-store-native-os-test");
+
+        let native_mac = serde_json::json!({
+            "id": "vm-native-mac",
+            "os": "macos",
+            "runtime": { "type": "native" },
+            "fingerprint": { "username": "techacc" }
+        });
+        let rec_mac = parse_vm_runtime_record(root, &native_mac, &serde_json::json!({}))
+            .expect("native mac record");
+        assert_eq!(rec_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(rec_mac.slot_guest_home.as_deref(), Some("/Users/techacc"));
+        assert_eq!(
+            rec_mac.slot_work_root.as_deref(),
+            Some("/Users/techacc/work")
+        );
+
+        let native_win = serde_json::json!({
+            "id": "vm-native-win",
+            "os": "win32",
+            "runtime": { "type": "native" },
+            "machine_profile": { "username": "techacc" }
+        });
+        let rec_win = parse_vm_runtime_record(root, &native_win, &serde_json::json!({}))
+            .expect("native win record");
+        assert_eq!(rec_win.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            rec_win.slot_guest_home.as_deref(),
+            Some(r"C:\Users\techacc")
+        );
+        assert_eq!(
+            rec_win.slot_work_root.as_deref(),
+            Some(r"C:\Users\techacc\work")
+        );
+
+        let native_mac_explicit_home = serde_json::json!({
+            "id": "vm-native-mac-home",
+            "os": "darwin",
+            "runtime": { "type": "native" },
+            "machine_profile": { "machine_home": "/Users/custommac" }
+        });
+        let rec_mac_home =
+            parse_vm_runtime_record(root, &native_mac_explicit_home, &serde_json::json!({}))
+                .expect("native mac explicit home");
+        assert_eq!(
+            rec_mac_home.slot_guest_home.as_deref(),
+            Some("/Users/custommac")
+        );
+
+        // `fingerprint.username` keeps precedence over `machine_profile.machine_home`.
+        let fp_wins = serde_json::json!({
+            "id": "vm-kvm-fp-wins",
+            "runtime": { "type": "kvm" },
+            "fingerprint": { "username": "kvmtech" },
+            "machine_profile": { "machine_home": "/home/fallback" }
+        });
+        let rec_fp =
+            parse_vm_runtime_record(root, &fp_wins, &serde_json::json!({})).expect("kvm record");
+        assert_eq!(rec_fp.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(rec_fp.slot_guest_home.as_deref(), Some("/home/kvmtech"));
+
+        // Real vm2api host runtime slots (`runtime_type: "host"` / `"host-kernel"`) preserve
+        // macOS & Windows OS even when `platform` is `"gemini"` or `os_family` is `"auto"`.
+        let host_mac_gemini = serde_json::json!({
+            "id": "genv-host-mac",
+            "platform": "gemini",
+            "runtime_type": "host",
+            "machine_profile": { "os_family": "auto" },
+            "os": "macos",
+            "fingerprint": { "username": "techacc" }
+        });
+        let rec_host_mac = parse_vm_runtime_record(root, &host_mac_gemini, &serde_json::json!({}))
+            .expect("host mac record");
+        assert_eq!(rec_host_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            rec_host_mac.slot_guest_home.as_deref(),
+            Some("/Users/techacc")
+        );
+
+        let host_kernel_inferred = serde_json::json!({
+            "id": "vm-host-kernel-mac",
+            "runtime": { "type": "host-kernel" },
+            "machine_profile": { "machine_home": "/Users/inferredmac" }
+        });
+        let rec_inferred =
+            parse_vm_runtime_record(root, &host_kernel_inferred, &serde_json::json!({}))
+                .expect("host-kernel inferred record");
+        assert_eq!(rec_inferred.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            rec_inferred.slot_guest_home.as_deref(),
+            Some("/Users/inferredmac")
+        );
+
+        let host_win = serde_json::json!({
+            "id": "vm-host-win",
+            "runtime_type": "host",
+            "host_os": "",
+            "machine_profile": { "machine_home": r"C:\Users\wintech" }
+        });
+        let rec_host_win =
+            parse_vm_runtime_record(root, &host_win, &serde_json::json!({})).expect("host win");
+        assert_eq!(rec_host_win.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            rec_host_win.slot_guest_home.as_deref(),
+            Some(r"C:\Users\wintech")
+        );
+    }
+
+    #[test]
+    fn parse_gemini_env_host_profile_preserves_native_os_and_defaults_linux_bwrap_to_home_agy() {
+        // 1. Bare Linux bwrap `gemini-host.py` env JSON (even with spoofed Windows
+        //    `computer_profile.platform`) defaults to Linux `/home/agy`, never `/home/user`.
+        let bare_bwrap = serde_json::json!({
+            "id": "gemini-bwrap-01",
+            "name": "g1",
+            "computer_profile": { "platform": "windows" }
+        });
+        let p_bwrap = parse_gemini_env_host_profile(&bare_bwrap);
+        assert_eq!(p_bwrap.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_bwrap.slot_guest_home.as_deref(), Some("/home/agy"));
+
+        // 2. Explicit Linux bwrap fields from updated `gemini-host.py` `/list`.
+        let explicit_bwrap = serde_json::json!({
+            "id": "gemini-bwrap-02",
+            "slot_os_family": "linux",
+            "slot_guest_home": "/home/agy",
+            "agy_home": "/accounts/gemini-bwrap-02/home"
+        });
+        let p_exp = parse_gemini_env_host_profile(&explicit_bwrap);
+        assert_eq!(p_exp.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_exp.slot_guest_home.as_deref(), Some("/home/agy"));
+
+        // 3. Shard non-2-layer `agy_home` still yields `/home/agy` on Linux.
+        let shard_linux = serde_json::json!({
+            "id": "gemini-shard-01",
+            "agy_home": "/accounts/gemini-shard-01/home",
+            "work_dir": "/accounts/gemini-shard-01/work"
+        });
+        let p_shard = parse_gemini_env_host_profile(&shard_linux);
+        assert_eq!(p_shard.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_shard.slot_guest_home.as_deref(), Some("/home/agy"));
+        assert_eq!(
+            p_shard.slot_work_root.as_deref(),
+            Some("/accounts/gemini-shard-01/work")
+        );
+
+        // 4. Native macOS Gemini host preserves `darwin` + `/Users/<user>`.
+        let native_mac = serde_json::json!({
+            "id": "gemini-mac-01",
+            "host_os": "macos",
+            "fingerprint": { "username": "mactech" }
+        });
+        let p_mac = parse_gemini_env_host_profile(&native_mac);
+        assert_eq!(p_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(p_mac.slot_guest_home.as_deref(), Some("/Users/mactech"));
+
+        // 5. Native Windows Gemini host inferred from `slot_guest_home` preserves `win32` +
+        //    normalized `C:\Users\<user>`.
+        let native_win = serde_json::json!({
+            "id": "gemini-win-01",
+            "slot_guest_home": "C:/Users/wintech"
+        });
+        let p_win = parse_gemini_env_host_profile(&native_win);
+        assert_eq!(p_win.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(p_win.slot_guest_home.as_deref(), Some(r"C:\Users\wintech"));
+
+        // 6. Native macOS host without explicit home/username does NOT get Linux `/home/agy`.
+        let mac_no_home = serde_json::json!({
+            "id": "gemini-mac-02",
+            "slot_os_family": "darwin"
+        });
+        let p_mac_nh = parse_gemini_env_host_profile(&mac_no_home);
+        assert_eq!(p_mac_nh.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(p_mac_nh.slot_guest_home, None);
+
+        // 7. System/shared usernames (`root`, `nobody`, `Shared`, `Public`) are rejected; Linux
+        //    falls back to `/home/agy` and Windows/macOS extract 2-layer home from `work_root`.
+        let linux_root = serde_json::json!({
+            "id": "gemini-linux-root",
+            "username": "root",
+            "fingerprint": { "username": "nobody" }
+        });
+        let p_lroot = parse_gemini_env_host_profile(&linux_root);
+        assert_eq!(p_lroot.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_lroot.slot_guest_home.as_deref(), Some("/home/agy"));
+
+        let win_work_only = serde_json::json!({
+            "id": "gemini-win-work",
+            "slot_os_family": "win32",
+            "work_root": r"C:\Users\winwork\workspace",
+            "username": "root"
+        });
+        let p_wwork = parse_gemini_env_host_profile(&win_work_only);
+        assert_eq!(p_wwork.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            p_wwork.slot_guest_home.as_deref(),
+            Some(r"C:\Users\winwork")
+        );
+
+        let mac_shared = serde_json::json!({
+            "id": "gemini-mac-shared",
+            "slot_os_family": "darwin",
+            "slot_guest_home": "/Users/Shared"
+        });
+        let p_mshared = parse_gemini_env_host_profile(&mac_shared);
+        assert_eq!(p_mshared.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(p_mshared.slot_guest_home, None);
     }
 
     const CRED_V1: &str = r#"{"t":"v1"}"#;

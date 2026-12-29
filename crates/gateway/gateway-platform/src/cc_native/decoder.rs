@@ -3,8 +3,7 @@
 use crate::{DecodeError, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
-    CanonicalStreamError, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, SealedBlob,
-    VendorProto, VendorSignature,
+    FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, SealedBlob, VendorProto, VendorSignature,
 };
 use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::anthropic::{
@@ -552,29 +551,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             }
             "error" => {
                 self.saw_error = true;
-                let err_obj = obj.get("error").and_then(Value::as_object).unwrap_or(obj);
-                let raw_code = err_obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api_error");
-                let message = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream Anthropic stream error")
-                    .to_owned();
-                let (status, retryable) = classify_anthropic_error(raw_code);
-                let msg_lower = message.to_ascii_lowercase();
-                let is_ctx_exceeded = raw_code == "model_context_window_exceeded"
-                    || msg_lower.contains("prompt is too long")
-                    || msg_lower.contains("context_length_exceeded")
-                    || msg_lower.contains("exceeds the model's maximum context");
-                out.push(FlatStreamEvent::Error(CanonicalStreamError {
-                    code: CompactString::from(raw_code),
-                    message,
-                    status,
-                    retryable,
-                    is_context_length_exceeded: is_ctx_exceeded,
-                }));
+                out.push(FlatStreamEvent::Error(gateway_proto::anthropic_sse_error(
+                    &parsed,
+                )));
             }
             _ => {}
         }
@@ -1133,20 +1112,5 @@ fn map_anthropic_stop_reason(raw: &str) -> FlatStopReason {
         "refusal" => FlatStopReason::Refusal,
         "content_filter" => FlatStopReason::ContentFilter,
         other => FlatStopReason::Other(CompactString::from(other)),
-    }
-}
-
-fn classify_anthropic_error(raw_type: &str) -> (u16, bool) {
-    match raw_type.trim() {
-        "rate_limit_error" => (429, true),
-        "overloaded_error" => (529, true),
-        "timeout_error" => (504, true),
-        "api_error" | "internal_server_error" => (500, true),
-        "authentication_error" => (401, false),
-        "permission_error" => (403, false),
-        "not_found_error" => (404, false),
-        "request_too_large" => (413, false),
-        "invalid_request_error" | "model_context_window_exceeded" => (400, false),
-        _ => (502, false),
     }
 }

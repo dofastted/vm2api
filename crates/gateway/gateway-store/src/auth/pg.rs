@@ -40,9 +40,13 @@ fn positive_limit(v: f64) -> Option<f64> {
     }
 }
 
-// Keep optional columns compatible with older schemas. OFFSET 0 prevents
-// flattening the lateral projection into six full-row JSON conversions.
-const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
+// Inside the lateral SELECT, unqualified policy columns resolve against api_keys
+// first. Only a missing column binds to the outer legacy row. A present NULL
+// key_mode must still fail validation. Avoid converting the entire key to JSON.
+macro_rules! load_api_key_sql {
+    ($predicate:literal) => {
+        concat!(
+            r#"SELECT
     k.id,
     COALESCE(k.key_hash, ''),
     k.user_id,
@@ -85,76 +89,30 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.key_suffix,
     k.created_at,
     k.last_used_at,
-    COALESCE(policy.doc ->> 'device_id_trust', 'trusted'),
-    CASE WHEN policy.doc ? 'key_mode' THEN policy.doc ->> 'key_mode' ELSE 'standard' END,
-    policy.doc ->> 'image_billing', k.xmin::text,
-    policy.doc ->> 'access_mode', policy.doc ->> 'platforms',
+    COALESCE(k.policy_trust, 'trusted'), k.policy_mode,
+    k.policy_billing, k.policy_xmin::text, k.policy_access, k.policy_platforms,
     to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
     EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
             AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
- FROM api_keys k
- CROSS JOIN LATERAL (SELECT to_jsonb(k) AS doc OFFSET 0) policy
+ FROM (VALUES ('trusted'::text, 'standard'::text, NULL::jsonb, NULL::text, NULL::jsonb))
+      AS legacy(device_id_trust, key_mode, image_billing, access_mode, platforms)
+ CROSS JOIN LATERAL (
+    SELECT k.*, k.xmin AS policy_xmin, device_id_trust AS policy_trust, key_mode AS policy_mode,
+           to_jsonb(image_billing) #>> '{}' AS policy_billing, access_mode AS policy_access,
+           to_jsonb(platforms) #>> '{}' AS policy_platforms
+    FROM api_keys k
+ ) k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.key_hash IN ($1, 'scope:' || $1) AND k.deleted_at IS NULL
- LIMIT 1"#;
+ WHERE "#,
+            $predicate,
+            " AND k.deleted_at IS NULL LIMIT 1"
+        )
+    };
+}
 
-const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
-    k.id,
-    COALESCE(k.key_hash, ''),
-    k.user_id,
-    COALESCE(k.status, 'active'),
-    COALESCE(k.allowed_vms, '[]'),
-    k.vm_pool_id,
-    COALESCE(k.allowed_models, '[]'),
-    COALESCE(k.quota, 0.0)::double precision,
-    COALESCE(k.quota_used, 0.0)::double precision,
-    COALESCE(k.rate_limit_5h, 0.0)::double precision,
-    COALESCE(k.usage_5h, 0.0)::double precision,
-    k.window_5h_start,
-    COALESCE(k.rate_limit_1d, 0.0)::double precision,
-    COALESCE(k.usage_1d, 0.0)::double precision,
-    k.window_1d_start,
-    COALESCE(k.rate_limit_7d, 0.0)::double precision,
-    COALESCE(k.usage_7d, 0.0)::double precision,
-    k.window_7d_start,
-    COALESCE(k.max_concurrency, 0)::integer,
-    COALESCE(k.category, 'oauth'),
-    COALESCE(k.group_type, 'all'),
-    COALESCE(k.group_id, 1)::bigint,
-    k.expires_at,
-    COALESCE(k.quota_requests, 0)::bigint,
-    COALESCE(k.quota_requests_used, 0)::bigint,
-    COALESCE(k.rpm, 0)::integer,
-    u.status AS owner_status,
-    u.role AS owner_role,
-    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier,
-    k.owner_id,
-    COALESCE(k.permission_tier, 'platform'),
-    k.default_pool_id,
-    COALESCE(k.pool_binding_mode, 'legacy_scope'),
-    COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]'),
-    k.api_endpoint_id,
-    COALESCE(u.concurrency, 0)::integer,
-    k.name,
-    k.key_prefix,
-    k.key_suffix,
-    k.created_at,
-    k.last_used_at,
-    COALESCE(policy.doc ->> 'device_id_trust', 'trusted'),
-    CASE WHEN policy.doc ? 'key_mode' THEN policy.doc ->> 'key_mode' ELSE 'standard' END,
-    policy.doc ->> 'image_billing', k.xmin::text,
-    policy.doc ->> 'access_mode', policy.doc ->> 'platforms',
-    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
-    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
-            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
- FROM api_keys k
- CROSS JOIN LATERAL (SELECT to_jsonb(k) AS doc OFFSET 0) policy
- LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
- LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.id = $1 AND k.deleted_at IS NULL
- LIMIT 1"#;
+const LOAD_API_KEY_PG_BY_HASH_SQL: &str = load_api_key_sql!("k.key_hash IN ($1, 'scope:' || $1)");
+const LOAD_API_KEY_PG_BY_ID_SQL: &str = load_api_key_sql!("k.id = $1");
 
 const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
 const LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL: &str =
@@ -181,7 +139,14 @@ pub(super) async fn load_api_key_pg(
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    load_api_key_pg_with_client(&client, lookup, by_id).await
+    let read = load_api_key_pg_with_client(&client, lookup, by_id);
+    match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await {
+        Ok(record) => record,
+        Err(_) => {
+            crate::db::abandon(client);
+            Err(StoreError::Database("api key read timed out".into()))
+        }
+    }
 }
 
 pub(super) async fn load_api_key_pg_with_client(
@@ -318,8 +283,6 @@ pub(super) async fn load_api_key_pg_with_client(
         .get::<_, Option<String>>(41)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    // Read through `to_jsonb` so a gateway that starts before migration 036 has run
-    // (blue-green / rolling mount) still authenticates and treats every key as trusted.
     let device_id_trust: String = row
         .get::<_, Option<String>>(42)
         .map(|s| s.trim().to_ascii_lowercase())
@@ -699,7 +662,8 @@ pub(super) async fn ensure_billing_ops_table_pg(
     }
     client
         .batch_execute(
-            "DO $$
+            "SET LOCAL statement_timeout='2500ms';
+             DO $$
              BEGIN
                CREATE TABLE IF NOT EXISTS billing_applied_ops (
                  op_id TEXT PRIMARY KEY,
@@ -766,7 +730,7 @@ impl BillingCheckout {
     /// connection instead of handing it to the next borrower.
     pub(super) fn discard(self) {
         if let Some(client) = self.client {
-            drop(deadpool_postgres::Object::take(client));
+            crate::db::abandon(client);
         }
     }
 
@@ -782,7 +746,10 @@ impl BillingCheckout {
         let Some(client) = usable else {
             return refresh_api_keys_pg(pool, key_ids).await;
         };
-        let applied = refresh_with_client(&client, key_ids).await;
+        let (applied, client) = refresh_with_client(client, key_ids).await;
+        let Some(client) = client else {
+            return applied;
+        };
         if client.is_closed() && !applied.refresh_failed_ids.is_empty() {
             // The bill is durable. Only this read is repeated elsewhere.
             drop(client);
@@ -899,7 +866,7 @@ pub(super) async fn journal_billing_ops_pg(
     let mut op_ids = Vec::with_capacity(reserved.len());
     let mut key_ids = Vec::with_capacity(reserved.len());
     let mut payloads = Vec::with_capacity(reserved.len());
-    for (op, delta) in reserved {
+    for (&op, delta) in &reserved {
         op_ids.push(op);
         key_ids.push(delta.key_id.as_str());
         payloads.push(
@@ -923,9 +890,24 @@ pub(super) async fn journal_billing_ops_pg(
                     ORDER BY h.op_id FOR UPDATE OF h
                  ) UPDATE request_quota_holds h SET terminal_delta=due.payload,
                      recover_after=clock_timestamp()+interval '5 seconds'
-                   FROM due WHERE h.op_id=due.op_id",
+                   FROM due WHERE h.op_id=due.op_id
+                   RETURNING h.op_id, h.api_key_id, h.terminal_delta IS NOT NULL",
             )
             .await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
+        // Only a complete set of newly journaled pairs proves the whole batch.
+        // Await the write first: a lock timeout must never queue another command.
+        let updated = journal.query(&stmt, params).await?;
+        if updated.len() == reserved.len()
+            && updated.iter().all(|row| {
+                row.get::<_, bool>(2)
+                    && reserved
+                        .get(row.get::<_, &str>(0))
+                        .is_some_and(|d| d.key_id == row.get::<_, &str>(1))
+            })
+        {
+            return Ok(updated);
+        }
         // Evidence from an earlier attempt with an unknown COMMIT counts too.
         let recorded = journal
             .prepare_cached(
@@ -935,14 +917,8 @@ pub(super) async fn journal_billing_ops_pg(
                  WHERE h.terminal_delta IS NOT NULL",
             )
             .await?;
-        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
         let held: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids];
-        let (_, rows) = tokio::try_join!(
-            biased;
-            journal.execute(&stmt, params),
-            journal.query(&recorded, held)
-        )?;
-        Ok::<_, tokio_postgres::Error>(rows)
+        journal.query(&recorded, held).await
     };
     let (_, rows) = tokio::try_join!(biased; setup, write)?;
     journal.commit().await?;
@@ -1121,10 +1097,11 @@ pub(super) async fn commit_billing_ops_pg(
         &last_used_ats,
     ];
 
-    // Sent together: the accounting snapshot still follows the row locks.
+    // Only send the accounting statement once every key lock succeeded.
     let started = std::time::Instant::now();
     let keys: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids];
-    let (_, rows) = tokio::try_join!(biased; tx.query(&lock, keys), tx.query(&apply, params))?;
+    tx.query(&lock, keys).await?;
+    let rows = tx.query(&apply, params).await?;
     let updated = std::time::Instant::now();
     let debited: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
     let unpaid: Vec<String> = {
@@ -1158,7 +1135,7 @@ pub(super) async fn refresh_api_keys_pg(
     key_ids: &[String],
 ) -> AppliedBillingBatch {
     match pool.get().await {
-        Ok(client) => refresh_with_client(&client, key_ids).await,
+        Ok(client) => refresh_with_client(client, key_ids).await.0,
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -1172,10 +1149,27 @@ pub(super) async fn refresh_api_keys_pg(
     }
 }
 
+/// Begins or ends the transaction which carries the limit for PG. COMMIT also
+/// ends a transaction which has failed.
+async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreError> {
+    client
+        .batch_execute(sql)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))
+}
+
+/// One limit for all keys. After it, or after a panic, the client is closed and
+/// not returned: the pool would hand on its open transaction.
+/// Keys which were read in time still count: a key without a known hash makes
+/// the caller drop the cached records of every key.
 async fn refresh_with_client(
-    client: &deadpool_postgres::Client,
+    client: deadpool_postgres::Client,
     key_ids: &[String],
-) -> AppliedBillingBatch {
+) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let begin = format!("BEGIN; {}", crate::db::LIMIT_STATEMENT_SQL);
+    let mut begun = false;
+    let mut client = Some(crate::db::InUse::new(client));
     let mut refreshed = Vec::with_capacity(key_ids.len());
     let mut refresh_failed_ids = Vec::new();
     let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
@@ -1183,10 +1177,32 @@ async fn refresh_with_client(
         if !seen.insert(id.as_str()) {
             continue;
         }
-        match load_api_key_pg_with_client(client, id, true).await {
-            Ok(Some(rec)) => refreshed.push(rec),
-            Ok(None) => {}
-            Err(err) => {
+        let Some(open) = client.as_deref() else {
+            refresh_failed_ids.push(id.clone());
+            continue;
+        };
+        let read = async {
+            let limit = async {
+                if begun {
+                    return Ok(());
+                }
+                run(open, &begin).await
+            };
+            // Sent together, so the limit costs no round trip of its own.
+            let load = load_api_key_pg_with_client(open, id, true);
+            let read = tokio::try_join!(biased; limit, load);
+            if read.is_err() {
+                // PG refuses everything else in a failed transaction.
+                run(open, "COMMIT").await?;
+            }
+            read.map(|((), record)| record)
+        };
+        let read = tokio::time::timeout_at(deadline, read).await;
+        begun = matches!(read, Ok(Ok(_)));
+        match read {
+            Ok(Ok(Some(rec))) => refreshed.push(rec),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
                 tracing::warn!(
                     key_id = %id,
                     error = %err,
@@ -1194,10 +1210,27 @@ async fn refresh_with_client(
                 );
                 refresh_failed_ids.push(id.clone());
             }
+            Err(_) => {
+                tracing::warn!(
+                    keys = key_ids.len(),
+                    refreshed = refreshed.len(),
+                    "post-commit api_key refresh timed out; billing batch already committed"
+                );
+                drop(client.take());
+                refresh_failed_ids.push(id.clone());
+            }
         }
     }
-    AppliedBillingBatch {
+    if begun && let Some(open) = client.as_deref() {
+        let ended = tokio::time::timeout_at(deadline, run(open, "COMMIT")).await;
+        if !matches!(ended, Ok(Ok(()))) {
+            // Every key is read. Only the connection is in doubt.
+            drop(client.take());
+        }
+    }
+    let applied = AppliedBillingBatch {
         refreshed,
         refresh_failed_ids,
-    }
+    };
+    (applied, client.map(crate::db::InUse::release))
 }

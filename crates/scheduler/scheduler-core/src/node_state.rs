@@ -123,6 +123,8 @@ pub struct AtomicNodeFast {
     pub quota_fable_7d_bps: AtomicU32,
     pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
+    /// Publish the verdict and ranking clock together. Zero always ranks at tier one.
+    pub codex_weight_reset_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub last_success_at_ms: AtomicU64,
@@ -152,6 +154,7 @@ impl Default for AtomicNodeFast {
             quota_fable_7d_bps: AtomicU32::new(0),
             quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
+            codex_weight_reset_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             last_success_at_ms: AtomicU64::new(0),
@@ -404,6 +407,8 @@ pub struct NodeMutable {
     pub credential_rotated_at_ms: Option<u64>,
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
+    pub openai_degraded: bool,
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
     pub daily_sessions_used: u32,
     pub daily_images_used: u32,
     pub proxy_ready: bool,
@@ -595,6 +600,8 @@ impl Default for NodeMutable {
             new_sessions_blocked: false,
             credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
+            openai_degraded: false,
+            codex_weight_reset_7d_at_ms: None,
             daily_sessions_used: 0,
             daily_images_used: 0,
             proxy_ready: true,
@@ -881,6 +888,18 @@ impl NodeMutable {
         f
     }
 
+    pub fn codex_degraded(&self) -> bool {
+        self.openai_degraded || self.openai_degraded_restricted
+    }
+
+    pub fn codex_weight_reset_ms(&self) -> Option<u64> {
+        if self.codex_degraded() {
+            return None;
+        }
+        self.quota_reset_7d_at_ms
+            .or(self.codex_weight_reset_7d_at_ms)
+    }
+
     pub fn cached_effective_max_u16(&self) -> u16 {
         let max_c = match (
             self.cached_cfg_max_concurrency,
@@ -939,6 +958,8 @@ impl NodeMutable {
             .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
+        fast.codex_weight_reset_ms
+            .store(self.codex_weight_reset_ms().unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms
@@ -1386,6 +1407,12 @@ impl NodeMutable {
             self.model_allowlist_live_authoritative = true;
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
+        }
+        if let Some(v) = upd.openai_degraded {
+            self.openai_degraded = v;
+        }
+        if let Some(ms) = upd.codex_weight_reset_7d_at_ms {
+            self.codex_weight_reset_7d_at_ms = (ms > 0).then_some(ms);
         }
         if let Some(v) = upd.openai_degraded_restricted {
             if self.openai_degraded_restricted && !v {
@@ -2049,6 +2076,8 @@ pub struct NodeRuntimeState {
     /// Local requests that could bring a root online while awaiting the board.
     /// No session, lease or Redis grant is issued by this counter.
     pub(crate) pending_new_roots: AtomicU32,
+    /// Ranking only. A pending choice has neither a lease nor a capacity grant.
+    pub(crate) pending_balanced: AtomicU32,
     /// A cancelled claim may never produce a Redis release event.
     pub(crate) pending_root_wake: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>,
 }
@@ -2151,6 +2180,7 @@ impl NodeRuntimeState {
             if !refresh {
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
                 st.quota_7d_fallback_expires_at_ms = None;
             }
             st.has_spendable_credits_live = None;
@@ -2207,6 +2237,7 @@ impl NodeRuntimeState {
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_5h_at_ms = None;
                 st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
                 st.quota_5h_fallback_expires_at_ms = None;
                 st.quota_7d_fallback_expires_at_ms = None;
                 st.has_spendable_credits_live = None;
@@ -2267,6 +2298,7 @@ impl NodeRuntimeState {
                     st.quota_util_7d_pct = 0.0;
                 }
                 st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
                 st.quota_7d_fallback_expires_at_ms = None;
                 st.codex_held_week_sample_ms = None;
             } else {

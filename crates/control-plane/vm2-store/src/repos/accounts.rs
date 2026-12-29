@@ -8,6 +8,7 @@ use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;
 use crate::jscompat_local::{iso_from_ms, json_stringify, to_js_string, to_number, truthy};
+use gateway_store::InUse;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -409,8 +410,24 @@ impl AccountsRepo {
         allocs: &mut [PendingAllocation],
         trim: &[String],
     ) -> Result<()> {
+        let mut conn = InUse::new(self.store.db().write().await?);
+        let applied = self
+            .apply_quota_batch_on(&mut conn, accounts, windows, allocs, trim)
+            .await;
+        // Not reached when the job or a handover gives up on it.
+        drop(conn.release());
+        applied
+    }
+
+    async fn apply_quota_batch_on(
+        &self,
+        conn: &mut InUse,
+        accounts: &BTreeMap<String, Map<String, Value>>,
+        windows: &BTreeMap<String, WindowUpdate>,
+        allocs: &mut [PendingAllocation],
+        trim: &[String],
+    ) -> Result<()> {
         let now = self.store.now_iso();
-        let mut conn = self.store.db().write().await?;
         let c = conn.transaction().await?;
         if !accounts.is_empty() {
             let mut cols_t: Vec<Vec<Option<String>>> = vec![Vec::new(); 7];
@@ -418,7 +435,9 @@ impl AccountsRepo {
             let mut cols_b: Vec<Vec<i64>> = vec![Vec::new(); 5];
             let mut extras = Vec::new();
             let mut created = Vec::new();
-            let mut updated = Vec::new();
+            // The hot copy may still carry the row timestamp read at startup. A dirty quota
+            // batch is a new write, just like AccountsRepo::save.
+            let updated = vec![now.clone(); accounts.len()];
             for acc in accounts.values() {
                 let id = acc
                     .get("account_id")
@@ -458,7 +477,6 @@ impl AccountsRepo {
                 }
                 extras.push(build_extra(acc));
                 created.push(acc_str(acc, "created_at").unwrap_or_else(|| now.clone()));
-                updated.push(acc_str(acc, "updated_at").unwrap_or_else(|| now.clone()));
             }
             c.execute(
                 "INSERT INTO accounts (id, vm_id, email, name, platform, type, status, concurrency, concurrency_override, \

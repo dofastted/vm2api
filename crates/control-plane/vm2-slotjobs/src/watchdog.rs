@@ -38,7 +38,7 @@ use serde_json::Value;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
 use vm2_slot::schedule_state::{
-    apply_clear_hold, apply_clear_unschedulable, migrate_schedule_record,
+    apply_clear_hold, apply_clear_unschedulable, migrate_schedule_record, runtime_hold_tag,
 };
 use vm2_slot::vm_file::Patch;
 
@@ -615,6 +615,52 @@ impl KernelWatchdog {
         }
     }
 
+    /// Clear a runtime maintenance hold that survived its operation process. This runs before
+    /// target filtering because stopped, unhealthy and shared-kernel slots do not reach `healthy`.
+    async fn clear_stale_runtime_hold(&self, vm: &JsObject) {
+        let id = vm_id(vm);
+        if self.d.holds.is_held(&id) {
+            return;
+        }
+        let hold = vm.get("schedule_hold");
+        let Some(tag) = hold.and_then(runtime_hold_tag) else {
+            return;
+        };
+        let now = self.now();
+        if parse_ms(hold.and_then(|h| h.get("at"))) <= 0
+            || now - parse_ms(hold.and_then(|h| h.get("at"))) < STALE_RUNTIME_LOCK_MS
+        {
+            return;
+        }
+        let tag = JsValue::from(tag.to_owned());
+        let holds = self.d.holds.clone();
+        let patch_id = id.clone();
+        let cleared = self
+            .d
+            .records
+            .patch(
+                &id,
+                Box::new(move |record| {
+                    if holds.is_held(&patch_id) {
+                        return Patch::Skip;
+                    }
+                    migrate_schedule_record(record);
+                    let current = record.get("schedule_hold");
+                    let same = current.and_then(runtime_hold_tag) == tag.as_str();
+                    let at = parse_ms(current.and_then(|h| h.get("at")));
+                    if !same || at <= 0 || now - at < STALE_RUNTIME_LOCK_MS {
+                        return Patch::Skip;
+                    }
+                    apply_clear_hold(record, "maintenance", Some(&tag), now);
+                    Patch::Mutated
+                }),
+            )
+            .await;
+        if cleared.is_some_and(|record| record.get("schedule_hold").is_none()) {
+            tracing::warn!(vm = %id, "kernel-watchdog lifted stale runtime maintenance hold");
+        }
+    }
+
     /// The healthy branch: lift stale locks, clear a fault, converge the slot count.
     async fn healthy(
         &self,
@@ -654,40 +700,6 @@ impl KernelWatchdog {
             if cleared.is_some_and(|r| r.get("unschedulable").is_none_or(JsValue::is_null)) {
                 tracing::warn!(vm = %id, "kernel healthy; stale runtime_start_failed lifted");
             }
-        }
-        let hold = vm.get("schedule_hold");
-        let held_at = parse_ms(hold.and_then(|h| h.get("at")));
-        let tag = hold
-            .and_then(|h| h.get("detail"))
-            .and_then(|d| d.get("tag"))
-            .map(JsValue::to_js_string)
-            .unwrap_or_default();
-        if hold.and_then(|h| h.get("reason")).and_then(JsValue::as_str) == Some("maintenance")
-            && tag.starts_with("slot-runtime:")
-            && held_at > 0
-            && now - held_at >= STALE_RUNTIME_LOCK_MS
-        {
-            let t = JsValue::from(tag.clone());
-            self.d
-                .records
-                .patch(
-                    &id,
-                    Box::new(move |r| {
-                        migrate_schedule_record(r);
-                        let h = r.get("schedule_hold");
-                        let same = h.and_then(|h| h.get("reason")).and_then(JsValue::as_str)
-                            == Some("maintenance")
-                            && h.and_then(|h| h.get("detail")).and_then(|d| d.get("tag"))
-                                == Some(&t);
-                        let at = parse_ms(h.and_then(|h| h.get("at")));
-                        if !same || at <= 0 || now - at < STALE_RUNTIME_LOCK_MS {
-                            return Patch::Skip;
-                        }
-                        apply_clear_hold(r, "maintenance", Some(&t), now);
-                        Patch::Mutated
-                    }),
-                )
-                .await;
         }
         let timeout_held = self
             .d
@@ -886,6 +898,9 @@ impl KernelWatchdog {
         }
         let all = self.d.records.list();
         let pending = self.d.records.pending_deletes();
+        for vm in all.iter() {
+            self.clear_stale_runtime_hold(vm).await;
+        }
         let vms: Vec<Arc<JsObject>> = all
             .iter()
             .filter(|vm| !self.d.holds.is_held(&vm_id(vm)))
@@ -1191,5 +1206,96 @@ mod tests {
         assert_eq!(seen, [0, 1, 1, 2, 2, 2, 3]);
         assert_eq!(watchdog.tracked_ids(), ["vm-1"]);
         assert!(watchdog.forget("vm-1") && watchdog.tracked_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_runtime_hold_is_reaped_before_health_skips_and_active_hold_survives() {
+        for (active, panel) in [(false, false), (true, false), (false, true)] {
+            let mut vm = JsObject::new();
+            vm.set("id", "vm-1");
+            vm.set("status", "stopped");
+            let mut detail = JsObject::new();
+            detail.set("tag", "slot-runtime:orphan");
+            if panel {
+                detail.set("panel_hold_id", "intentional");
+            }
+            let mut hold = JsObject::new();
+            hold.set("reason", "maintenance");
+            hold.set("detail", detail);
+            hold.set("at", "2026-12-28T00:00:00.000Z");
+            vm.set("schedule_hold", hold);
+
+            let records = Arc::new(MemoryRecords::new(vm));
+            let holds = Arc::new(Holds::default());
+            if active {
+                holds.hold_now("vm-1", "slot-runtime:active");
+            }
+            let watchdog = KernelWatchdog::new(WatchdogDeps {
+                records: records.clone(),
+                kernel: Arc::new(StubKernel(Mutex::new(Slots::default()))),
+                containers: Arc::new(Containers(ContainerState::Unknown)),
+                boot: Arc::new(NoBoot),
+                crag: Arc::new(BusyOnce {
+                    refused: Default::default(),
+                    hold: None,
+                }),
+                nodes: Arc::new(Noop),
+                scheduler: Arc::new(Noop),
+                holds,
+                faults: Arc::new(KernelFaults::default()),
+                bridges: None,
+                log: Arc::new(VecLog::default()),
+                now: Arc::new(|| 1_798_444_800_000),
+            });
+
+            watchdog.tick().await;
+
+            let saved = records.get("vm-1").unwrap();
+            assert_eq!(
+                saved.get("schedule_hold").is_some(),
+                active || panel,
+                "active={active} panel={panel}"
+            );
+        }
+    }
+
+    struct MemoryRecords {
+        vm: Mutex<JsObject>,
+    }
+
+    impl MemoryRecords {
+        fn new(vm: JsObject) -> Self {
+            Self { vm: Mutex::new(vm) }
+        }
+    }
+
+    impl SlotRecords for MemoryRecords {
+        fn list(&self) -> Arc<Vec<Arc<JsObject>>> {
+            Arc::new(vec![Arc::new(self.vm.lock().clone())])
+        }
+
+        fn get(&self, _id: &str) -> Option<JsObject> {
+            Some(self.vm.lock().clone())
+        }
+
+        fn patch<'a>(&'a self, _id: &'a str, f: PatchFn) -> BoxFut<'a, Option<JsObject>> {
+            let mut vm = self.vm.lock();
+            let _ = f(&mut vm);
+            let saved = vm.clone();
+            drop(vm);
+            Box::pin(async move { Some(saved) })
+        }
+
+        fn run_serial<'a>(&'a self, _id: &'a str, _job: BoxFut<'static, ()>) -> BoxFut<'a, bool> {
+            unreachable!()
+        }
+
+        fn pending_deletes(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn routing(&self) -> Arc<JsValue> {
+            Arc::new(JsValue::object())
+        }
     }
 }

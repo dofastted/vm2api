@@ -38,6 +38,7 @@ pub enum TicketPriority {
 /// (or rolled back & relayed by `AdmissionTicketGuard::drop` if the waiter cancelled).
 #[derive(Clone, Debug)]
 pub struct ReservedSlot {
+    pub(crate) publication: crate::lease::SessionPublication,
     pub lease_id: LeaseId,
     pub node_key: NodeKey,
     pub node_type: NodeType,

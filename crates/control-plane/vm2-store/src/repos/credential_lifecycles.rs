@@ -35,6 +35,7 @@ const SELECT_COLS: &str = "lifecycle_id, credential_key, provider, auth_method, 
 const EVENT_SELECT_COLS: &str = "event_id, idempotency_key, lifecycle_id, credential_key, provider, slot_id, \
      slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, created_at";
 
+/// An ended row never becomes active again: another instance may still hold its active version.
 const UPSERT_STRUCTURAL_SQL: &str = "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, \
      auth_method, slot_id, slot_code, external_account_id, email, status, loaded_at, first_used_at, last_used_at, \
      ended_at, end_reason, active_since, active_ms, last_state, refresh_count, refresh_fail_count, last_refreshed_at, \
@@ -60,7 +61,8 @@ const UPSERT_STRUCTURAL_SQL: &str = "INSERT INTO credential_lifecycles (lifecycl
      load_source = COALESCE(EXCLUDED.load_source, credential_lifecycles.load_source), \
      end_detail = COALESCE(EXCLUDED.end_detail, credential_lifecycles.end_detail), \
      actor = COALESCE(EXCLUDED.actor, credential_lifecycles.actor), \
-     last_reason = EXCLUDED.last_reason, last_detail = EXCLUDED.last_detail, updated_at = EXCLUDED.updated_at";
+     last_reason = EXCLUDED.last_reason, last_detail = EXCLUDED.last_detail, updated_at = EXCLUDED.updated_at \
+     WHERE credential_lifecycles.status = 'active' OR EXCLUDED.status <> 'active'";
 
 const APPLY_DELTAS_SQL: &str = "UPDATE credential_lifecycles AS t SET active_ms = t.active_ms + d.active_ms_delta, \
      refresh_count = t.refresh_count + d.refresh_count, refresh_fail_count = t.refresh_fail_count + d.refresh_fail_count, \
@@ -1821,13 +1823,20 @@ impl CredentialLifecyclesRepo {
         deltas: &[LifecycleDelta],
         events: &[LifecycleEvent],
     ) -> Result<Committed<(usize, usize, u64)>> {
-        let mut conn = self.store.db().write().await?;
-        let tx = conn.transaction().await?;
-        Self::end_superseded_on(&*tx, structural, &self.store.now_iso()).await?;
-        let s = Self::upsert_structural_on(&*tx, structural).await?;
-        let d = Self::apply_deltas_on(&*tx, deltas).await?;
-        let e = Self::insert_events_on(&*tx, events).await?;
-        tx.commit().await?;
+        let mut conn = gateway_store::InUse::new(self.store.db().write().await?);
+        let written: Result<_> = async {
+            let tx = conn.transaction().await?;
+            Self::end_superseded_on(&*tx, structural, &self.store.now_iso()).await?;
+            let s = Self::upsert_structural_on(&*tx, structural).await?;
+            let d = Self::apply_deltas_on(&*tx, deltas).await?;
+            let e = Self::insert_events_on(&*tx, events).await?;
+            tx.commit().await?;
+            Ok((s, d, e))
+        }
+        .await;
+        // Not reached when the job or a stop gives up on it.
+        drop(conn.release());
+        let (s, d, e) = written?;
         Ok(committed_if((s, d, e), s > 0, TABLES))
     }
 

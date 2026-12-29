@@ -51,7 +51,7 @@
 |字段|厂牌|默认|范围|读取方|
 |---|---|---|---|---|
 |enabled、machine_enabled|全部|true|开关|vm2-schedcfg 默认池|
-|session_ttl_seconds|全部|86400，G 3600|60–604800，G 可为 0 关闭|默认池|
+|session_ttl_seconds|全部|A 86400，O、G 3600（保留显式旧值）|60–604800，G 可为 0 关闭|默认池|
 |machine_ttl_seconds|全部|604800|60–2592000|默认池|
 |session_queue_max|全部|16|1–128|scheduler-core 会话队列|
 |session_busy_wait_ms|全部|5000|0–30000|scheduler-core acquire|
@@ -113,9 +113,21 @@ GET 和容量操作的回执包含 `data.capacity_presets.<厂牌>`，其中 `st
 |---|---|---|---|
 |compatibility.preserve_pruned_tool_results|A|false，布尔|订阅请求在脱敏前核对同密钥、明确会话及历史，官方原样转发和付费渠道豁免|
 |compatibility.tool_result_prune_cache_mib|A|32，16 / 32 / 64 / 128 MiB|工具历史内存缓存，单会话 2 MiB，单段 256 KiB，保留 1 小时|
+|compatibility.home_path_unify|A（入口）|true，布尔|在「设置 › Anthropic › 接入」启停。开启时，发往托管槽位（Anthropic CRAG/SHM、Codex OAuth、CRAGGemini）前将客户端 macOS、Linux、Windows 和 WSL 的 2 层家目录路径映射为目标槽位主目录，并在流式/非流式回复中自动还原；付费 API 直连与 Google 官方转发始终豁免。保存后热生效，缺省或 null 按 true 处理|
 |compatibility.min_max_tokens|A|`{"enabled":true,"value":128,"mode":"floor"}`，value 为 1–4096 整数 token，mode 为 floor / preserve|仅 Anthropic 付费 API 直连。订阅请求沿用官方输出基线。思考预算不足时始终补到预算加 4096，随后仅在开启且为 floor 时应用 value 下限。preserve 和关闭均保留原有自动补足。允许部分 PUT，省略的键保留原值。旧 no_raise、raise 仅迁移读取|
 |codex.convert.completions_to_codex|O|true，布尔|`/v1/completions` 转 Codex，关闭返回 400 `protocol_not_allowed`，独立于 Chat|
 |codex.session_isolation_by_key|O|false，布尔|发往 Codex 账号前，把客户端自带的会话标识按 API Key 隔离|
+|capacity_defaults.openai_*.ws_warm_target|O|整数 0–128|每个账号独立的 WS 预热目标。Plus / Business 2、Pro Lite 5、Pro 10、Pro Ultra 15。独立的 Business Premium 档默认 0。|
+
+套餐沿用并发分档。两份 Plus 各自预热 2 路，四档各一份的目标合计为 32，各账号之间不分配总额。单账号用 `PATCH /api/panel/vms/:id` 的 `ws_warm_target` 覆盖，`null` 恢复跟随，`0` 仅关闭该账号主动预连，仍可复用连接并保持滚动粘性。禁用 WebSocket 或只用 HTTP 时下发 0，保留保存值。列表和详情分别显示套餐值、账号目标、配置有效上限和限制原因，实际空闲连接数还受请求、代理和资源余量影响。
+
+共享 ABI 2 通过 `describe` 声明 `ws_account_warm_v1` 后，网关在注册和更新时显式传 `AccountEnv.ws_warm_target`。旧协议省略此字段。旧的 `codex.ws_limits.warm_target` 只保留 0 占位，历史值不参与迁移计算。接管和保存时，通过 `ws_warm_reload` 的 GET / PUT 核对全局占位、粘性时长和容量约束，再更新运行中的本地注册账号并回读代次、目标和有效上限。旧内核仅支持全局热更新时也会清零旧目标，并报告 `unsupported`。完全没有热更新能力的在运行旧内核无法在线清除旧值，需升级后重新同步。
+
+路由 PUT 的 `applied` 只表示网关状态。检查 `ws_warm_reload.status` 或套餐回执 `capacity_stats.ws_warm_status`。`applied` 表示同步已确认，`not_running` 表示共享内核或指定账号未运行，`unsupported` 表示协议不支持，`failed` 表示无法确认，可能部分生效。向同一受保护的路由 PUT 提交 `{"ws_warm_sync":true}` 可按最新配置重新同步，无需重启。
+
+`sticky_ttl_ms` 由 OpenAI 会话保持时长换算，关闭会话保持时为 0；只有实际请求续期，心跳和预热不续期。
+
+`warm_account_limit` 仅取 `codex.quota.max_sessions`、OpenAI 调度的 `max_primary_sessions`、`account_max_concurrency` 中最小的正数。账号注册或更新时，`AccountEnv.ws_warm_limit` 单独取该账号的有效并发（套餐或单独覆盖）、会话位、主会话位中最小的正数，不含溢出或收尾余量。两级上限均以 0 表示不附加限制，由内核按账号取严，不计每日额度，不替代代理、入口限制或真实请求准入。派生字段均不可直接写入。
 
 证据文件保留设置三家共用，在 `evidence` 下：`refusal_retain_days`（拒绝和认证事件，默认 30，1–365 天）、`snapshot_retain_days`（会话快照，默认 7，1–30 天；发生过拒绝的会话按前一项保留）、`max_total_mb`（总量，默认 10240，64–1048576 MiB）。超过后从最旧的开始删，已固定的不删，下一次清理生效。PUT 只写这三项且只接受范围内的整数，`evidence` 下其他键保持原值。
 

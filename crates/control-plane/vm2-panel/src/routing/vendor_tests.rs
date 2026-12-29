@@ -94,6 +94,51 @@ async fn every_vendor_field_round_trips_through_a_live_snapshot_in_isolation() {
         rt.current()["compatibility"]["min_max_tokens"],
         json!({"enabled":false,"value":256,"mode":"preserve"})
     );
+    assert_eq!(
+        rt.current()["compatibility"]["home_path_unify"],
+        json!(true)
+    );
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["home_path_unify"],
+        json!(true)
+    );
+    assert_eq!(
+        rt.put(json!({"compatibility":{"home_path_unify":"yes"}}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    rt.put(json!({"compatibility":{"home_path_unify":false}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["home_path_unify"],
+        json!(false)
+    );
+    // Nullish `home_path_unify` defaults back to `true` (matching `cch_enabled` and
+    // `materialize_remote_images`).
+    rt.put(json!({"compatibility":{"home_path_unify":Value::Null}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        rt.current()["compatibility"]["home_path_unify"],
+        json!(true)
+    );
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["home_path_unify"],
+        json!(true)
+    );
+    rt.put(json!({"compatibility":{"home_path_unify":false}}))
+        .await
+        .unwrap();
+    rt.put(json!({"compatibility":{"home_path_unify":true}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["home_path_unify"],
+        json!(true)
+    );
     for vendor in vendors::NAMES {
         assert_eq!(rt.put(json!({"vendors":{(vendor):{"scheduler":{"unbound_idle_first_window_seconds":120}}}})).await.unwrap_err().status, 400);
         let max = if vendor == "openai" { 256 } else { 20 };
@@ -210,6 +255,7 @@ fn migration_freezes_legacy_inheritance_before_normalization_and_only_writes_onc
         doc["compatibility"]["min_max_tokens"],
         json!({"mode":"preserve","enabled":false,"value":128})
     );
+    assert_eq!(doc["compatibility"]["home_path_unify"], json!(true));
     assert_eq!(
         config::min_max_tokens(Some(&json!({"mode":"raise"})))["mode"],
         "floor"
@@ -369,6 +415,20 @@ async fn omitted_settings_are_projected_in_both_receipts_without_persisting_them
         ("/compatibility/detect_proxied_official_cc", json!(true)),
         ("/compatibility/blocked_clients/openclaw", json!(false)),
         ("/compatibility/blocked_clients/t3_code", json!(false)),
+        ("/compatibility/client_version_gate/enabled", json!(false)),
+        ("/compatibility/client_version_gate/mode", json!("shadow")),
+        (
+            "/compatibility/client_version_gate/grace_minutes",
+            json!(60),
+        ),
+        (
+            "/compatibility/client_version_gate/claude_cli/max_embedded_patch_lag",
+            json!(5),
+        ),
+        (
+            "/compatibility/client_version_gate/claude_desktop/embedded_cli_policy",
+            json!("lag"),
+        ),
         ("/compatibility/official_cc_passthrough", json!(false)),
         ("/compatibility/cc_entrypoint", json!("cli")),
     ] {
@@ -409,6 +469,67 @@ async fn quota_only_save_waiting_for_scheduler_is_not_applied() {
     assert_eq!(rt.view().await["data"]["applied"], false);
     assert_eq!(pending["quota"]["exhaustion_guard"], false);
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn home_path_unify_stale_snapshot_and_omitted_put_receipt_project_live_value() {
+    struct Stale(Arc<RoutingSnapshot>);
+    #[async_trait]
+    impl RoutingHooks for Stale {
+        async fn loaded_routing(&self, _: bool) -> Option<Arc<RoutingSnapshot>> {
+            Some(self.0.clone())
+        }
+    }
+    let (mut rt, gateway) = routing_fixture("stale-hpu", json!({}));
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["home_path_unify"],
+        json!(true)
+    );
+    // Freeze the gateway's live snapshot while home_path_unify is still true.
+    rt.hooks = Arc::new(Stale(gateway.0.routing()));
+    let pending = rt
+        .put(json!({"compatibility":{"home_path_unify":false}}))
+        .await
+        .unwrap();
+    assert_eq!(rt.current()["compatibility"]["home_path_unify"], false);
+    assert_eq!(pending["applied"], false);
+    assert_eq!(
+        pending["compatibility"]["home_path_unify"],
+        json!(true),
+        "stale PUT receipt must reflect live snapshot value so UI reports mismatch"
+    );
+    assert_eq!(
+        rt.view().await["data"]["compatibility"]["home_path_unify"],
+        json!(true),
+        "stale GET view must reflect live snapshot value"
+    );
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+
+    // Unrelated PUT on a runtime whose doc omits compatibility.home_path_unify must still
+    // project the effective boolean in the PUT receipt (matching GET) so shallow client cache
+    // merges do not wipe the toggle to undefined.
+    let root = std::env::temp_dir().join(format!("vendor-omitted-hpu-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let rt_omitted = RoutingRuntime::new(
+        root.join("routing.json"),
+        json!({}),
+        Arc::new(NoRoutingHooks),
+    );
+    let get = rt_omitted.view().await;
+    let put = rt_omitted
+        .put(json!({"failover":{"max_request_mib":32}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        get["data"].pointer("/compatibility/home_path_unify"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        put.pointer("/compatibility/home_path_unify"),
+        Some(&json!(true)),
+        "unrelated PUT receipt must project compatibility.home_path_unify"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]
@@ -620,6 +741,7 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
                 "anthropic_to_codex": true
             },
             "ws_limits": {
+                "warm_target": 30,
                 "fallback_after_ms": 650,
                 "proxy_retries_per_second": 12
             },
@@ -630,6 +752,8 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         }
     });
     let (rt, _) = routing_fixture("codex-limits", seed);
+    let disk: Value = serde_json::from_slice(&std::fs::read(&rt.path).unwrap()).unwrap();
+    assert_eq!(disk["codex"]["ws_limits"]["warm_target"], 0);
     let saved = rt
         .put(json!({ "codex": { "user_agent": "codex_cli_rs/0.180.0 (linux x86_64)" } }))
         .await
@@ -645,6 +769,31 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
             .is_none()
     );
 
+    assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 0);
+    assert_eq!(
+        saved["vendors"]["openai"]["session"]["session_ttl_seconds"],
+        3600
+    );
+    assert_eq!(
+        saved["vendors"]["anthropic"]["session"]["session_ttl_seconds"],
+        86400
+    );
+    rt.put(json!({"vendors":{"openai":{"session":{"session_ttl_seconds":7200}}}}))
+        .await
+        .unwrap();
+    let mut rows = rt.view().await["data"]["capacity_defaults"].clone();
+    for target in [0, 128, 50] {
+        rows["openai_pro"]["ws_warm_target"] = json!(target);
+        let saved = rt.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":rows})).await.unwrap();
+        assert_eq!(
+            saved["capacity_defaults"]["openai_pro"]["ws_warm_target"],
+            target
+        );
+        assert_eq!(
+            config::load_vendor_routing(&rt.path).unwrap()["capacity_defaults"],
+            rows
+        );
+    }
     // Partial patch merges within ws_limits without dropping sibling fields.
     let patched = rt
         .put(json!({ "codex": { "ws_limits": { "idle_ttl_ms": 120_000 } } }))
@@ -652,6 +801,24 @@ async fn codex_save_preserves_ws_and_ingress_limits_and_drops_dead_keys() {
         .unwrap();
     assert_eq!(patched["codex"]["ws_limits"]["fallback_after_ms"], 650);
     assert_eq!(patched["codex"]["ws_limits"]["idle_ttl_ms"], 120_000);
+    assert_eq!(patched["codex"]["ws_limits"]["warm_target"], 0);
+    assert_eq!(
+        rt.put(json!({"codex":{"ws_limits":{"warm_target":30}}}))
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        patched["vendors"]["openai"]["session"]["session_ttl_seconds"],
+        7200
+    );
+    for invalid in [json!(-1), json!(129), json!(1.5), json!("50"), Value::Null] {
+        let bad = json!({"codex":{"ws_limits":{"warm_target":invalid}}});
+        assert_eq!(rt.put(bad).await.unwrap_err().status, 400);
+        rows["openai_pro"]["ws_warm_target"] = invalid;
+        assert_eq!(rt.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":rows})).await.unwrap_err().status,400);
+    }
 
     // Invalid limits and retired quota keys are rejected with 400.
     for bad in [
@@ -863,5 +1030,79 @@ async fn protective_switches_are_off_until_turned_on_and_reach_the_live_gateway(
             }
         }
     }
+    std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn client_version_gate_validates_deep_merges_and_notifies_hook() {
+    let (rt, _gateway) = routing_fixture("client-version-gate", json!({}));
+    let saved = rt
+        .put(json!({
+            "compatibility": {
+                "client_version_gate": {
+                    "enabled": true,
+                    "mode": "enforce",
+                    "grace_minutes": 45,
+                    "claude_cli": { "min_version": "2.1.350", "max_embedded_patch_lag": 3 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved["compatibility"]["client_version_gate"]["enabled"],
+        true
+    );
+    assert_eq!(
+        saved["compatibility"]["client_version_gate"]["mode"],
+        "enforce"
+    );
+    assert_eq!(
+        saved["compatibility"]["client_version_gate"]["claude_cli"]["min_version"],
+        "2.1.350"
+    );
+
+    // Partial patch preserves untouched sibling fields inside claude_cli.
+    let patched = rt
+        .put(json!({
+            "compatibility": {
+                "client_version_gate": {
+                    "claude_cli": { "max_embedded_patch_lag": 8 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        patched["compatibility"]["client_version_gate"]["mode"],
+        "enforce"
+    );
+    assert_eq!(
+        patched["compatibility"]["client_version_gate"]["claude_cli"]["min_version"],
+        "2.1.350"
+    );
+    assert_eq!(
+        patched["compatibility"]["client_version_gate"]["claude_cli"]["max_embedded_patch_lag"],
+        8
+    );
+
+    assert!(
+        rt.apply_log()
+            .iter()
+            .any(|row| row["subsystem"] == "client_version_gate"),
+        "expected hot_apply to record client_version_gate hook"
+    );
+
+    // Invalid mode or semver is rejected with 400.
+    let err = rt
+        .put(json!({
+            "compatibility": {
+                "client_version_gate": { "mode": "bogus", "claude_cli": { "min_version": "nope" } }
+            }
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+
     std::fs::remove_dir_all(rt.path.parent().unwrap()).unwrap();
 }

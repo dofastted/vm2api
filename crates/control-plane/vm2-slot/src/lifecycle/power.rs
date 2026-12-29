@@ -17,7 +17,8 @@ use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::kind::{is_codex_vm, is_host_codex_slot, is_host_runtime, is_kvm_runtime, str_or_empty};
 use crate::schedule_state::{
     HOLD_MAINTENANCE, apply_clear_unschedulable, apply_hold, apply_schedule_off,
-    apply_unschedulable, derive_schedule_fields, migrate_schedule_record,
+    apply_unschedulable, derive_schedule_fields, migrate_schedule_record, panel_hold_id,
+    runtime_hold_tag, take_suspended_panel_hold,
 };
 use crate::vm_file::Patch;
 
@@ -780,7 +781,23 @@ impl SlotLifecycle {
         let saved = self
             .patch(id, |record| {
                 migrate_schedule_record(record);
-                previous = record.get("schedule_hold").filter(|h| h.truthy()).cloned();
+                let current = record.get("schedule_hold").filter(|h| h.truthy());
+                previous = if current.and_then(runtime_hold_tag).is_some()
+                    && !self.deps.watchdog.is_held(id)
+                {
+                    take_suspended_panel_hold(record)
+                } else {
+                    current.cloned()
+                };
+                // Cancellation must be able to revoke this snapshot, even across restart.
+                if let Some(hold) = previous.as_ref().filter(|h| panel_hold_id(h).is_some()) {
+                    record.set(
+                        "suspended_panel_hold",
+                        JsObject::new()
+                            .with("runtime_tag", tag_v.as_str())
+                            .with("hold", hold.clone()),
+                    );
+                }
                 let mut d = JsObject::new();
                 d.set("tag", tag_v.as_str());
                 let _ = apply_hold(record, HOLD_MAINTENANCE, Some(JsValue::Object(d)), now);
@@ -814,8 +831,13 @@ impl SlotLifecycle {
                 if !still {
                     return Patch::Skip;
                 }
-                match &previous {
-                    Some(p) => record.set("schedule_hold", p.clone()),
+                let restore = if previous.as_ref().and_then(panel_hold_id).is_some() {
+                    take_suspended_panel_hold(record)
+                } else {
+                    previous
+                };
+                match restore {
+                    Some(p) => record.set("schedule_hold", p),
                     None => {
                         record.remove("schedule_hold");
                     }

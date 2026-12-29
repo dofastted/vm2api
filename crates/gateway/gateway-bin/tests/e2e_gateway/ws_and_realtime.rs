@@ -927,10 +927,11 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
-    // Give vm-codex-a higher weight initially so upload lands on vm-codex-a, then swap weights to
-    // prove follow-up `/v1/responses` with `file_id` STILL pins back to vm-codex-a!
-    let apply_cfg = |ver: u64, tier_a: u16, tier_b: u16| {
-        let make_node = |id: &'static str, nk: &'static str, tier: u16| BackendNodeConfig {
+    // Change weekly priority without changing member order or file ownership.
+    let a_first = ("codex_vm:vm-codex-a", "codex_vm:vm-codex-b");
+    let b_first = (a_first.1, a_first.0);
+    let apply_cfg = |ver: u64, (first, second): (&str, &str)| {
+        let make_node = |id: &'static str, nk: &'static str| BackendNodeConfig {
             node_key: CompactString::const_new(nk),
             node_type: NodeType::CodexVm,
             node_id: CompactString::const_new(id),
@@ -938,8 +939,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             protocol: None,
             owner_id: None,
             plan_tier: Some(CompactString::const_new("plus")),
-            weight_tier_mode: WeightTierMode::Manual,
-            weight_tier: tier,
+            weight_tier_mode: WeightTierMode::Auto7dReset,
+            weight_tier: 1,
             auto_weight_tier: None,
             sub_weight: 10,
             supported_models: vec![],
@@ -962,11 +963,12 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             controller_epoch: CompactString::const_new("ep-cxfr-e2e"),
             role: Role::Leader,
             config_version: Some(ver),
+            initial_telemetry: super::fixtures::codex_weekly_order(engine.now_ms(), first, second),
             config_snapshot: ConfigSnapshot {
                 config_version: ver,
                 nodes: vec![
-                    make_node("vm-codex-a", "codex_vm:vm-codex-a", tier_a),
-                    make_node("vm-codex-b", "codex_vm:vm-codex-b", tier_b),
+                    make_node("vm-codex-a", "codex_vm:vm-codex-a"),
+                    make_node("vm-codex-b", "codex_vm:vm-codex-b"),
                 ],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_codex__"),
@@ -977,7 +979,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                             node_id: CompactString::const_new("vm-codex-a"),
                             enabled: true,
                             member_role: MemberRole::Active,
-                            weight_tier_override: Some(tier_a),
+                            weight_tier_override: None,
                             sub_weight_override: None,
                             prompt_mask_override: None,
                             member_order: 1,
@@ -988,7 +990,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
                             node_id: CompactString::const_new("vm-codex-b"),
                             enabled: true,
                             member_role: MemberRole::Active,
-                            weight_tier_override: Some(tier_b),
+                            weight_tier_override: None,
                             sub_weight_override: None,
                             prompt_mask_override: None,
                             member_order: 2,
@@ -1001,7 +1003,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             ..Default::default()
         });
     };
-    apply_cfg(1, 100, 1);
+    apply_cfg(1, a_first);
 
     let api_direct = Arc::new(ApiDirectClient::default());
     let crag = Arc::new(CragUdsClient::new(
@@ -1150,8 +1152,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(body_up["object"], "file");
     assert_eq!(body_up["uploaded_account"], "vm-codex-a");
 
-    // Flip weights so vm-codex-b dominates normal scheduling (tier 100 vs 1).
-    apply_cfg(2, 1, 100);
+    // B is now preferred for requests without an owner.
+    apply_cfg(2, b_first);
 
     // Cross-tenant reference on `/v1/responses` AND `/v1/chat/completions` -> 403, ZERO upstream calls!
     let (st_xresp, _, body_xresp) = resp_json_and_status(
@@ -1330,7 +1332,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     let owner = video_ops.lock().unwrap()[0].1.clone();
     assert_eq!(owner, "vm-codex-b");
     // Prefer the other account from here on; the file must keep its own.
-    apply_cfg(3, 100, 1);
+    apply_cfg(3, a_first);
 
     for (key, path, body) in [
         (b, uploaded, json!({})),
@@ -1583,7 +1585,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
     assert_eq!(sent(), before, "refused references must not reach a kernel");
 
     // Known files keep working on their own login only.
-    apply_cfg(5, 1, 100);
+    apply_cfg(5, b_first);
     let own = edit(json!({"file_id": "file_audio_1"}));
     let (st, reply) = post("/v1/images/edits", a, own.clone()).await;
     assert_eq!(st, 200, "{reply}");
@@ -1655,7 +1657,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
 
     // C5) A video created from a conversation goes to the account that conversation runs on, even
     //     when another one is preferred by now. Without a known thread the preferred one is used.
-    apply_cfg(6, 100, 1);
+    apply_cfg(6, a_first);
     let mut talk = turn(json!({"type": "input_text", "text": "Look at my clip."}));
     talk["tools"] = json!([{"type": "function", "name": "get_metadata",
         "parameters": {"type": "object", "properties": {}}}]);
@@ -1678,7 +1680,7 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
         responses_accounts.lock().unwrap().last().unwrap(),
         "vm-codex-a"
     );
-    apply_cfg(7, 1, 100);
+    apply_cfg(7, b_first);
     for (thread, account) in [
         ("conversation-1", "vm-codex-a"),
         ("conversation-2", "vm-codex-b"),
@@ -2379,6 +2381,68 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
         .await
         .expect("timed out waiting for 1008 close");
         assert_eq!(close_code, 1008);
+        gw_task.abort();
+    }
+
+    // Codex can replace history on a live socket after summarizing on another socket.
+    // Keep the upgrade window fixed and inspect the actual requests to the mock kernel.
+    {
+        let thread = uuid::Uuid::new_v4().to_string();
+        let (gw_task, mut tcp) = open_raw_responses_ws_with_headers(
+            ws_state.clone(),
+            &raw_key,
+            &format!("x-codex-window-id: {thread}:0\r\n"),
+        )
+        .await;
+        let full = |text: &str| {
+            json!([
+                {"type":"additional_tools","role":"developer","tools":[]},
+                {"type":"message","role":"developer","content":"Be concise"},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+            ])
+        };
+        let mut cache_key = None;
+        for (window, input) in [
+            (0, full("before_compact")),
+            (1, full("summary_one")),
+            (1, json!("follow_up_one")),
+            (2, full("summary_two")),
+            (2, json!("follow_up_two")),
+        ] {
+            let frame = json!({
+                "type":"response.create","model":"gpt-5.4","prompt_cache_key":thread,
+                "client_metadata":{"thread_id":thread,"session_id":thread,
+                    "x-codex-window-id":format!("{thread}:{window}")},
+                "input":input
+            });
+            rfc6455_write_masked_text(&mut tcp, &frame.to_string()).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event: Value =
+                        serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+                    assert_ne!(event["type"], "error", "{event}");
+                    if event["type"] == "response.completed" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("missing response.completed");
+            let bodies = captured_bodies.lock().unwrap();
+            let sent = &bodies.last().unwrap()["body"];
+            let key = sent["prompt_cache_key"].as_str().unwrap();
+            assert_eq!(
+                cache_key.get_or_insert_with(|| key.to_owned()).as_str(),
+                key
+            );
+            let text = sent["input"].to_string();
+            let marker = ["before_compact", "summary_one", "summary_two"][window];
+            assert_eq!(text.matches(marker).count(), 1, "{text}");
+            assert_eq!(text.contains("before_compact"), window == 0);
+            assert_eq!(text.contains("summary_one"), window == 1);
+            assert_eq!(text.contains("follow_up_one"), input == "follow_up_one");
+            assert_eq!(text.contains("follow_up_two"), input == "follow_up_two");
+        }
         gw_task.abort();
     }
 

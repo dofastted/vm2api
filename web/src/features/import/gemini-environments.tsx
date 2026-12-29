@@ -2154,15 +2154,15 @@ export function GeminiEnvironments({
     () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
     [proxyPool]
   )
-  // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
+  // Gemini seats per row (`bind_limit`), counted from this inventory.
   // A new environment is only offered rows with a free seat.
   const seats = useMemo(
     () =>
       geminiSeats(
-        proxies.data?.config?.bind_limit_gemini,
+        proxies.data?.config?.bind_limit,
         inventory.data?.environments
       ),
-    [proxies.data?.config?.bind_limit_gemini, inventory.data?.environments]
+    [proxies.data?.config?.bind_limit, inventory.data?.environments]
   )
   const busy = useGeminiBusy()
   const now = useNow(60_000, !isImport)

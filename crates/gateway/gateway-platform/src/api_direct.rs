@@ -15,7 +15,8 @@
 
 use crate::codex_oauth::{
     build_codex_function_tools, build_responses_instructions_and_input_for_slot,
-    build_responses_text_config, build_responses_tool_choice, strip_billing_header_lines,
+    build_responses_text_config, build_responses_tool_choice, flat_ciphertext_items,
+    refuse_foreign_ciphertext, strip_billing_header_lines,
 };
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
@@ -23,7 +24,7 @@ use gateway_ir::{
     AttemptDraft, CacheTtl, CanonicalStreamError, DirectiveOrigin, DirectivePos, DirectiveRole,
     FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, InlineToolOp,
     MediaKind, MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective,
-    ThinkingMode, ToolChoice, VendorProto, VendorSignature,
+    ThinkingMode, ToolChoice, VendorProto, VendorSignature, WireProtocol,
 };
 use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
@@ -1714,6 +1715,17 @@ pub enum OpenAiDirectWireMode {
     Responses,
 }
 
+fn prompt_cache_key_for_slot(draft: &AttemptDraft, ctx: &SlotContext) -> Option<String> {
+    let key = draft.passthrough().prompt_cache_key.as_ref()?;
+    if (ctx.slot_switched || ctx.session_purified)
+        && !ctx.slot_id.is_empty()
+        && !key.starts_with(ctx.slot_id.as_str())
+    {
+        return Some(format!("{}:{key}", ctx.slot_id));
+    }
+    Some(key.clone())
+}
+
 /// Extended standard OpenAI `/v1/responses` payload carrying `store`, structured output `text`,
 /// and session fields while preserving full C2 parameter fidelity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1777,6 +1789,10 @@ pub enum OpenAiApiDirectPayload {
         response_format: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        store: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_key: Option<String>,
         stream: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_options: Option<Value>,
@@ -1857,6 +1873,9 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        // Both shapes send tool arguments as they are, and an endpoint is an account like any other.
+        let sealed = flat_ciphertext_items(draft, self.mode == OpenAiDirectWireMode::Responses);
+        refuse_foreign_ciphertext(&sealed, draft.tools(), ctx, true)?;
 
         match self.mode {
             OpenAiDirectWireMode::ChatCompletions => {
@@ -1870,6 +1889,12 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .get("use_max_completion_tokens")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
+                    || draft
+                        .passthrough()
+                        .extra_fields
+                        .get("x_max_tokens_field")
+                        .and_then(Value::as_str)
+                        == Some("max_completion_tokens")
                     || draft
                         .passthrough()
                         .extra_fields
@@ -1906,6 +1931,19 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 let service_tier = crate::sanitize_openai_direct_service_tier(
                     draft.params().service_tier.as_deref(),
                 );
+                let chat_inbound = draft.facts().inbound_proto == WireProtocol::OpenAiChat;
+                let store = chat_inbound
+                    .then(|| {
+                        draft
+                            .passthrough()
+                            .extra_fields
+                            .get("store")
+                            .and_then(Value::as_bool)
+                    })
+                    .flatten();
+                let prompt_cache_key = chat_inbound
+                    .then(|| prompt_cache_key_for_slot(draft, ctx))
+                    .flatten();
 
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
@@ -1924,6 +1962,8 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                         .as_ref()
                         .and_then(normalize_openai_chat_response_format),
                     service_tier,
+                    store,
+                    prompt_cache_key,
                     stream,
                     stream_options,
                 };
@@ -1970,17 +2010,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 } else {
                     draft.passthrough().previous_response_id.clone()
                 };
-                let prompt_cache_key = if switched_or_purified {
-                    draft.passthrough().prompt_cache_key.as_ref().map(|k| {
-                        if !ctx.slot_id.is_empty() && !k.starts_with(ctx.slot_id.as_str()) {
-                            format!("{}:{k}", ctx.slot_id)
-                        } else {
-                            k.clone()
-                        }
-                    })
-                } else {
-                    draft.passthrough().prompt_cache_key.clone()
-                };
+                let prompt_cache_key = prompt_cache_key_for_slot(draft, ctx);
 
                 let has_extended_fields = text.is_some()
                     || store.is_some()
@@ -3725,7 +3755,10 @@ fn extract_chat_stream_error(err_val: &Value) -> CanonicalStreamError {
 
     let is_ctx = code == "context_length_exceeded" || is_context_length_exceeded_message(&message);
     let status = explicit_status.unwrap_or({
-        if is_ctx || err_type == "invalid_request_error" || code == "invalid_request" {
+        if is_ctx
+            || err_type == "invalid_request_error"
+            || matches!(code, "invalid_request" | "upstream_invalid_request")
+        {
             400
         } else if err_type == "authentication_error" || code == "authentication" {
             401
@@ -3743,7 +3776,9 @@ fn extract_chat_stream_error(err_val: &Value) -> CanonicalStreamError {
             502
         }
     });
-    let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
+    let retryable = (matches!(status, 429 | 502 | 503 | 504)
+        || (status == 400 && err_val.get("retryable") == Some(&Value::Bool(true))))
+        && !is_ctx;
 
     CanonicalStreamError {
         code: CompactString::new(code),

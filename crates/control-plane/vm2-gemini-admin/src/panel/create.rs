@@ -34,14 +34,14 @@ fn explicit_platform(v: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// afo/gemini-mock.mjs `pickAutoGeminiProxyId(proxyPool, { ownerUserId, allowPlatformFallback,
-/// usedProxyCounts, usedEgressIps, requireUnique: true })`.
+/// Only a single-seat pool requires an unused egress IP.
 pub fn pick_auto_proxy(
     pool: &dyn crate::collab::ProxyPoolView,
     owner: Option<&str>,
     allow_platform_fallback: bool,
     used_counts: &[(String, usize)],
     used_ips: &[String],
+    limit: usize,
 ) -> Option<String> {
     let owner = normalize_owner_id(owner);
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -111,7 +111,7 @@ pub fn pick_auto_proxy(
         };
         let mut filtered: Vec<Value> = list
             .into_iter()
-            .filter(|p| gc(p) == 0 && !ip_used(p))
+            .filter(|p| gc(p) < limit && (limit > 1 || !ip_used(p)))
             .collect();
         let score = |p: &Value| match p.get("status").and_then(Value::as_str) {
             Some("ok") => 0,
@@ -192,8 +192,7 @@ impl GeminiPanel {
 
     /// The automatic proxy pick of the create / package-import routes (routes.mjs:4568-4616 /
     /// :4903-4941): count the host's environments per proxy (or the scheduler's when the host
-    /// list fails), the in-flight reservations and pending seats, pick a unique proxy, and
-    /// reserve it (and its known egress IP). `None` = no unique proxy.
+    /// list fails), the in-flight reservations and pending seats, then reserve a free seat.
     pub(super) async fn reserve_auto_proxy(
         &self,
         owner: Option<&str>,
@@ -215,6 +214,9 @@ impl GeminiPanel {
                     .cloned()
                     .unwrap_or_default()
                 {
+                    if env.get("auth_state").and_then(Value::as_str).map(trim) == Some("disabled") {
+                        continue;
+                    }
                     let pid = env
                         .get("proxy_id")
                         .and_then(Value::as_str)
@@ -237,6 +239,9 @@ impl GeminiPanel {
             Err(_) => {
                 // Host list failed: count the scheduler's known environments instead.
                 for env in self.deps.scheduler.list_environments() {
+                    if env.get("auth_state").and_then(Value::as_str).map(trim) == Some("disabled") {
+                        continue;
+                    }
                     let pid = env
                         .get("proxy_id")
                         .and_then(Value::as_str)
@@ -248,6 +253,11 @@ impl GeminiPanel {
                 }
             }
         }
+        let pool = self.deps.proxy_pool.as_deref()?;
+        let limit = pool
+            .bind_limit_gemini()
+            .unwrap_or(vm2_slot::exit::MAX_VMS_PER_PROXY) as usize;
+        let active = counts.clone();
         {
             let auto = self.auto_reservations.lock();
             for rid in &auto.0 {
@@ -258,21 +268,18 @@ impl GeminiPanel {
         for (pid, n) in self.pending_seats.lock().iter() {
             add(&mut counts, pid, *n);
         }
-        let picked = self.deps.proxy_pool.as_deref().and_then(|p| {
-            pick_auto_proxy(
-                p,
-                owner,
-                self.deps
-                    .supplier_tags
-                    .as_ref()
-                    .is_none_or(|s| s.allow_platform_proxy_fallback()),
-                &counts,
-                &ips,
-            )
-        })?;
-        self.auto_reservations.lock().0.push(picked.clone());
-        let mut reserved_ip = None;
-        if let Some(pool) = self.deps.proxy_pool.as_deref() {
+        let picked = pick_auto_proxy(
+            pool,
+            owner,
+            self.deps
+                .supplier_tags
+                .as_ref()
+                .is_none_or(|s| s.allow_platform_proxy_fallback()),
+            &counts,
+            &ips,
+            limit,
+        )?;
+        let reserved_ip = {
             let find = |list: Vec<Value>| {
                 list.into_iter()
                     .find(|p| p.get("id").and_then(Value::as_str) == Some(picked.as_str()))
@@ -280,18 +287,31 @@ impl GeminiPanel {
             let matched = owner
                 .and_then(|o| find(pool.proxies(Some(o))))
                 .or_else(|| find(pool.proxies(None)));
-            let ip = matched.as_ref().and_then(|m| {
+            matched.as_ref().and_then(|m| {
                 let v = m
                     .get("geo_ip")
                     .filter(|v| truthy(v))
                     .or_else(|| m.get("geo").and_then(|g| g.get("ip")));
                 normalize_explicit_ip(v)
-            });
-            if let Some(ip) = ip {
-                reserved_ip = Some(ip.clone());
-                self.auto_reservations.lock().1.push(ip);
-            }
+            })
+        };
+        // Selection reads the pool without holding reservation locks. A concurrent manual
+        // or automatic create may have claimed the last seat in the meantime.
+        let mut auto = self.auto_reservations.lock();
+        let pending = self.pending_seats.lock();
+        let used = active
+            .iter()
+            .find(|(id, _)| id == &picked)
+            .map_or(0, |(_, n)| *n)
+            + auto.0.iter().filter(|id| *id == &picked).count()
+            + pending.get(&picked).copied().unwrap_or(0);
+        if used >= limit
+            || (limit == 1 && reserved_ip.as_ref().is_some_and(|ip| auto.1.contains(ip)))
+        {
+            return None;
         }
+        auto.0.push(picked.clone());
+        auto.1.extend(reserved_ip.iter().cloned());
         Some((picked, reserved_ip))
     }
 
@@ -355,7 +375,7 @@ impl GeminiPanel {
                 return Ok(fail(
                     409,
                     "gemini_no_unique_proxy",
-                    "没有可用的独立出口代理（每个 Gemini 账号需独占不同出口 IP）",
+                    "没有可用的 Gemini 代理名额",
                 ));
             };
             proxy_id = picked.clone();

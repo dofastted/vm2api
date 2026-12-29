@@ -37,6 +37,8 @@ pub struct GateRequest {
     pub account: Option<Value>,
     /// The key's pool is `bypass_trusted` (fork 1.5.106.2).
     pub trusted_pool: bool,
+    /// Confirmed by the gateway against the authenticated key, never client input.
+    pub jev_only_exempt: bool,
     /// `refusalFingerprint(body, inbound)` computed by the caller (`logBag.refusal_fingerprint`).
     pub refusal_fp: Option<String>,
     /// A refusal-guard repository is present (`repo && typeof repo.get === 'function'`).
@@ -58,6 +60,7 @@ impl GateRequest {
             request_id: request_id.into(),
             account: None,
             trusted_pool: false,
+            jev_only_exempt: false,
             refusal_fp: None,
             repo_present: true,
             guards: Guards::default(),

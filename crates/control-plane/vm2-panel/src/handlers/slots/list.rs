@@ -70,6 +70,17 @@ pub trait SlotDataSource: Send + Sync {
     ) {
         let _ = (scope, facts);
     }
+    /// `{ accounts }` of `records`, slots in `inputs.billing_restarted`, counted since their change
+    /// of tenant (`None` = unknown, the tenant is shown nothing).
+    async fn billing_since_change(
+        &self,
+        records: &[Value],
+        inputs: &ListInputs,
+        bypass: bool,
+    ) -> Option<Value> {
+        let _ = (records, inputs, bypass);
+        None
+    }
     /// The proxy pool row bound to a slot's exit (`proxyPool.ensureBoundToVm` result view: `status`,
     /// `enabled`, ...); read-only — the exit itself is the record's and never changes here.
     async fn exit_row(&self, vm_id: &str, proxy_id: &str) -> Option<Value> {
@@ -260,6 +271,34 @@ pub fn filter_for_role<'a>(
         .collect()
 }
 
+/// A tenant does not see what a previous tenant of their slots spent.
+async fn narrow_to_tenant(
+    data: &dyn SlotDataSource,
+    role: PanelRole,
+    records: &[&Value],
+    inputs: &mut ListInputs,
+    bypass: bool,
+) {
+    if matches!(role, PanelRole::Admin | PanelRole::Super) {
+        return;
+    }
+    let id = |r: &Value| string(r.get("id"));
+    if inputs.lifecycles.is_none() && data.has_lifecycle_tracker() {
+        // The changes could not be read: any slot may have had one.
+        inputs.billing_restarted = records.iter().map(|r| (id(r), None)).collect();
+    }
+    let changed: Vec<Value> = records
+        .iter()
+        .filter(|r| inputs.billing_restarted.contains_key(&id(r)))
+        .map(|r| (*r).clone())
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let since = data.billing_since_change(&changed, inputs, bypass).await;
+    inputs.billing_since_change = Some(since.unwrap_or(Value::Null));
+}
+
 /// `buildVmList(...)` → the `panel.ok({...})` payload.
 pub fn build_vm_list(
     records: &[Value],
@@ -317,6 +356,7 @@ pub fn build_vm_list(
         listed.iter().map(project).collect()
     };
     super::billing::stamp_vm_billing(&mut items, inputs.billing.as_ref(), now);
+    super::billing::stamp_billing_since_change(&mut items, inputs, now);
     let pq = inputs.pool.get("pool_queue");
     let mut pool_queue = Map::new();
     pool_queue.insert(
@@ -540,7 +580,9 @@ async fn load_list(
                 let t0 = std::time::Instant::now();
                 let (records, complete) = data.records_snapshot().await;
                 let t_records = t0.elapsed();
-                let inputs = data.inputs(&records, bypass).await;
+                let mut inputs = data.inputs(&records, bypass).await;
+                let mine = filter_for_role(&records, role, owner_user_id.as_deref());
+                narrow_to_tenant(data.as_ref(), role, &mine, &mut inputs, bypass).await;
                 let t_inputs = t0.elapsed();
                 // PANELPERF: per-input timings for the slow-build log (`lifecycles=12 ...`).
                 let phases = inputs
@@ -671,10 +713,11 @@ async fn detail_inner(
         Some(r) => {
             // The list inputs and the drawer's own facts are independent reads (Node awaits them
             // one after another; together they bound the drawer's latency).
-            let (inputs, mut facts) = tokio::join!(
+            let (mut inputs, mut facts) = tokio::join!(
                 svc.data.detail_inputs(std::slice::from_ref(r), bypass),
                 svc.data.detail_facts(&id, r, bypass)
             );
+            narrow_to_tenant(svc.data.as_ref(), role, &[r], &mut inputs, bypass).await;
             // PANELSLOT: the usage-log reads need the matched account (billing scope).
             let scope = super::detail::detail_billing_scope(
                 r,
@@ -740,6 +783,50 @@ mod tests {
     use crate::handlers::slots::detail::{DetailFacts, build_vm_detail};
 
     #[test]
+    fn codex_warm_policy_shows_plan_target_and_tightest_limit() {
+        let inputs = ListInputs {
+            routing: json!({"codex":{"ws_limits":{"warm_target":30},"quota":{"max_sessions":5}}}),
+            ..Default::default()
+        };
+        for (own, requested, effective) in [(None, 15, 5), (Some(9), 9, 5), (Some(0), 0, 0)] {
+            let raw = json!({"id":"vm-test","platform":"openai","codex":{"plan_type":"promax"},"policy":{"wsWarmTarget":own}});
+            let list = build_vm_list(
+                std::slice::from_ref(&raw),
+                &inputs,
+                PanelRole::Admin,
+                None,
+                0.,
+            );
+            let detail = build_vm_detail(
+                "vm-test",
+                Some(&raw),
+                &[],
+                &inputs,
+                &DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                0.,
+            )
+            .unwrap();
+            for vm in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                assert_eq!(vm["scheduling_inherited"]["ws_warm_target"], 15);
+                assert_eq!(vm["ws_warm_target_override"], own.is_some());
+                assert_eq!(vm["ws_warm_target"], requested);
+                assert_eq!(vm["ws_warm_effective"], effective);
+                assert_eq!(
+                    vm["ws_warm_reasons"],
+                    if effective == 5 {
+                        json!(["quota_sessions"])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn list_and_detail_report_the_saved_warmup_even_when_auto_start_is_off() {
         let inputs = ListInputs {
             routing: json!({"warmup": {"enabled": false, "fatal_window_hours": 2}}),
@@ -802,5 +889,187 @@ mod tests {
         record["platform"] = json!("anthropic");
         record["policy"] = json!({});
         check(&record, one_hour, &Value::Null);
+    }
+
+    /// The list and the drawer of the operators, and of a tenant whose slots had another one.
+    #[tokio::test]
+    async fn a_tenant_is_shown_only_what_their_slots_spent_since_they_changed_hands() {
+        use crate::handlers::slots::detail::BillingScope;
+        type Log<T> = std::sync::Mutex<Vec<T>>;
+
+        const NOW: i64 = 1_800_000_003_000; // 2027-01-15T08:00:03Z
+        const LATE: i64 = NOW - 3_600_000;
+        const EARLY: i64 = NOW - 86_400_000;
+
+        struct Fleet {
+            lifecycles_read: bool,
+            since_read: bool,
+            asked: Log<Vec<String>>,
+            scopes: Log<Option<Option<i64>>>,
+        }
+        fn billing(cost: impl Fn(&str) -> i64) -> Value {
+            let rows = ["kept", "late", "early", "unknown", "empty", "other"].map(|id| {
+                let c = cost(id);
+                json!({"account_id": format!("acct-{id}"), "vm_id": id, "total_cost": c,
+                    "today_cost": c, "today_requests": c, "requests": c, "window_5h_cost": c,
+                    "window_5h_start": "2027-01-15T05:00:00.000Z", "window_7d_cost": c,
+                    "health_24h": [[c, 0]]})
+            });
+            json!({"accounts": rows, "log_coverage_start": "2026-12-01T00:00:00.000Z"})
+        }
+        #[async_trait]
+        impl SlotDataSource for Fleet {
+            async fn records(&self) -> Vec<Value> {
+                ["kept", "late", "early", "unknown", "empty", "other"]
+                    .map(|id| {
+                        json!({"id": id, "owner_user_id": if id == "other" { "a" } else { "b" },
+                            "claude": {"has_access": id != "empty", "account_uuid": format!("acct-{id}")}})
+                    })
+                    .into()
+            }
+            async fn inputs(&self, records: &[Value], _: bool) -> ListInputs {
+                let accounts: Vec<Value> = records
+                    .iter()
+                    .map(|r| {
+                        json!({"account_id": r["claude"]["account_uuid"], "vm_id": r["id"],
+                            "requests": 900, "tokens_in": 900, "tokens_out": 900,
+                            "last_probe": {"ok": true},
+                            "unified": {"headers": {"5h": {"utilization": 0.5, "sampled_at": NOW - 1_000,
+                                "reset": "2027-01-15T10:00:00Z"}}}})
+                    })
+                    .collect();
+                ListInputs {
+                    account_snapshot: Some(json!({ "accounts": accounts })),
+                    billing: Some(billing(|_| 100)),
+                    lifecycles: self.lifecycles_read.then(Default::default),
+                    billing_restarted: if self.lifecycles_read {
+                        [
+                            ("late".to_owned(), Some(LATE)),
+                            ("early".to_owned(), Some(EARLY)),
+                            ("unknown".to_owned(), None),
+                            ("empty".to_owned(), Some(LATE)),
+                            ("other".to_owned(), Some(LATE)),
+                        ]
+                        .into()
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                }
+            }
+            async fn detail_usage(&self, scope: &BillingScope, _: &mut DetailFacts) {
+                self.scopes.lock().unwrap().push(scope.owner_change);
+            }
+            async fn billing_since_change(
+                &self,
+                records: &[Value],
+                inputs: &ListInputs,
+                _: bool,
+            ) -> Option<Value> {
+                let ids: Vec<String> = records.iter().map(|r| string(r.get("id"))).collect();
+                self.asked.lock().unwrap().push(ids.clone());
+                let mut out = billing(|_| 7);
+                out["accounts"].as_array_mut().unwrap().retain(|r| {
+                    let id = string(r.get("vm_id"));
+                    ids.contains(&id) && inputs.billing_restarted[&id].is_some()
+                });
+                self.since_read.then_some(out)
+            }
+            fn has_lifecycle_tracker(&self) -> bool {
+                true
+            }
+        }
+
+        let all = ["kept", "late", "early", "unknown", "empty"];
+        let changed = ["late", "early", "unknown", "empty"];
+        let shared = [100, 100, 100, 100, 0];
+        for (role, lifecycles_read, since_read, costs, asked) in [
+            (PanelRole::Admin, true, true, shared, &[][..]),
+            (PanelRole::Super, true, true, shared, &[]),
+            (PanelRole::Admin, false, true, shared, &[]),
+            (PanelRole::User, true, true, [100, 7, 7, 0, 0], &changed),
+            // The database failed: nothing is shown rather than the previous tenant's spend.
+            (PanelRole::User, true, false, [100, 0, 0, 0, 0], &changed),
+            (PanelRole::User, false, true, [0; 5], &all),
+        ] {
+            let case = format!("{role:?} {lifecycles_read} {since_read}");
+            let fleet = Arc::new(Fleet {
+                lifecycles_read,
+                since_read: since_read && lifecycles_read,
+                asked: Default::default(),
+                scopes: Default::default(),
+            });
+            let svc = Arc::new(SlotsService::new(fleet.clone(), Arc::new(|| NOW)));
+            let auth = AuthContext {
+                kind: AuthKind::Session,
+                role: Some(role.as_str().to_owned()),
+                user_id: Some("b".to_owned()),
+                ..AuthContext::master()
+            };
+            let (list, _) = load_list(&svc, role, auth.user_id.clone(), true)
+                .await
+                .unwrap();
+            let expected: Vec<Vec<String>> = if asked.is_empty() {
+                vec![]
+            } else {
+                vec![asked.iter().map(|s| s.to_string()).collect()]
+            };
+            // One read for all of the tenant's slots, and of nobody else's.
+            assert_eq!(*fleet.asked.lock().unwrap(), expected, "{case}");
+            for (id, cost) in all.into_iter().zip(costs) {
+                fleet.asked.lock().unwrap().clear();
+                fleet.scopes.lock().unwrap().clear();
+                let (_, detail) = detail_inner(&svc, id.to_owned(), role, &auth, true)
+                    .await
+                    .unwrap();
+                let own = asked.contains(&id);
+                assert_eq!(
+                    fleet.asked.lock().unwrap().len(),
+                    usize::from(own),
+                    "{case}"
+                );
+                let at = match id {
+                    _ if !own => None,
+                    "late" | "empty" if lifecycles_read => Some(Some(LATE)),
+                    "early" if lifecycles_read => Some(Some(EARLY)),
+                    _ => Some(None),
+                };
+                assert_eq!(*fleet.scopes.lock().unwrap(), [at], "{case} {id}");
+                let items = list.value["data"]["items"].as_array().unwrap();
+                let item = items.iter().find(|v| v["id"] == id).unwrap();
+                for vm in [item, &detail["data"]["vm"]] {
+                    for k in [
+                        "total_cost",
+                        "today_cost",
+                        "today_requests",
+                        "window_5h_cost",
+                        "window_7d_cost",
+                    ] {
+                        assert_eq!(vm[k], json!(cost), "{case} {id} {k}");
+                    }
+                    let health = if cost == 0 {
+                        Value::Null
+                    } else {
+                        json!([[cost, 0]])
+                    };
+                    assert_eq!(vm["health_24h"], health, "{case} {id}");
+                    let counted = if own { 0 } else { 900 };
+                    assert_eq!(vm["requests"], counted, "{case} {id}");
+                    // The quota is the account's; its price is only known for a whole window.
+                    assert_eq!(vm["utilization_5h"], 0.5, "{case} {id}");
+                    let estimate = match (id, cost) {
+                        ("late", 7) | (_, 0) => "log_gap",
+                        _ => "ok",
+                    };
+                    assert_eq!(vm["estimate_5h"]["status"], estimate, "{case} {id}");
+                }
+                let billing = &detail["data"]["billing"];
+                assert_eq!(
+                    billing["total_cost"].as_i64().unwrap_or(0),
+                    cost,
+                    "{case} {id}: {billing}"
+                );
+            }
+        }
     }
 }

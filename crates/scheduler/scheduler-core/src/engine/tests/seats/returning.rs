@@ -76,8 +76,17 @@ fn accounts(kind: NodeType, limit: u32, overflow: u32) -> BootstrapRequest {
             ..Default::default()
         };
     }
-    snap.nodes[0].weight_tier = 10;
-    snap.nodes[1].weight_tier = 1;
+    if codex {
+        cfg.initial_telemetry
+            .push(scheduler_proto::NodeTelemetryUpdate {
+                node_key: snap.nodes[0].node_key.clone(),
+                quota_reset_7d_at_ms: Some(Some(crate::now_ms() + 3_600_000)),
+                ..Default::default()
+            });
+    } else {
+        snap.nodes[0].weight_tier = 10;
+        snap.nodes[1].weight_tier = 1;
+    }
     if kind == NodeType::GeminiEnv {
         snap.pools[0].provider_scope = ProviderScope::Google;
         snap.pools[0].main_pool = Some(MainPoolKind::Google);

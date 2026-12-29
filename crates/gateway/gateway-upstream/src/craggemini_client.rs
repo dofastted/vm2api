@@ -24,6 +24,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixStream;
@@ -214,6 +215,39 @@ pub struct CragGeminiResponse<Body = CodexBodyStream> {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Body,
+}
+
+struct InFlightUdsRequest<F> {
+    _sender: http1::SendRequest<Full<Bytes>>,
+    response: Pin<Box<F>>,
+}
+
+struct DeferDropOnAbort<T: Send + 'static> {
+    target: Option<TurnTarget>,
+    resource: Option<T>,
+}
+
+impl<T: Send + 'static> DeferDropOnAbort<T> {
+    fn new(target: Option<TurnTarget>, resource: T) -> Self {
+        Self {
+            target,
+            resource: Some(resource),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.target = None;
+    }
+}
+
+impl<T: Send + 'static> Drop for DeferDropOnAbort<T> {
+    fn drop(&mut self) {
+        if let (Some(target), Some(resource)) = (self.target.take(), self.resource.take())
+            && target.submitted()
+        {
+            target.defer_drop_until_cancelled(resource);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -634,14 +668,16 @@ impl CragGeminiClient {
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         session: Option<&str>,
     ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        let sessions: Vec<String> = session.into_iter().map(str::to_owned).collect();
         self.dispatch_turn_with_maintenance(
             vm,
             outbound,
             first_byte_timeout,
             stream_idle_timeout,
             binding,
-            session,
+            &sessions,
             false,
+            None,
         )
         .await
     }
@@ -654,19 +690,30 @@ impl CragGeminiClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
-        session: Option<&str>,
+        sessions: &[String],
         defer_maintenance: bool,
+        mut session_turn_busy: Option<&mut bool>,
     ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        if let Some(flag) = session_turn_busy.as_deref_mut() {
+            *flag = false;
+        }
         let mut turn = if binding.is_some_and(|entry| entry.api_key) {
             None
         } else {
             extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
                 .ok_or_else(|| blocked("gemini_environment_required"))?;
-            Some(
-                self.turns
-                    .claim_scoped(Vec::new(), session.map(digest))
-                    .await?,
-            )
+            let session_keys: Vec<String> = sessions.iter().map(|s| digest(s)).collect();
+            match self.turns.claim_session_keys(session_keys).await {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    if matches!(&err, GatewayError::Blocked { code, .. } if code == "gemini_operation_busy")
+                        && let Some(flag) = session_turn_busy
+                    {
+                        *flag = true;
+                    }
+                    return Err(err);
+                }
+            }
         };
         let request_id = format!("gem_{}", uuid::Uuid::new_v4().simple());
         if let Some(envelope) = outbound
@@ -1409,7 +1456,7 @@ impl CragGeminiClient {
                 )
             })?;
 
-        if let Some((submission, request_id)) = target {
+        let prepared_cancel = if let Some((submission, request_id)) = target {
             let path = cancel_path(&plan.endpoint_path).map_err(|err| (err, false))?;
             let payload = cancel_payload(request_id).map_err(|err| (err, false))?;
             let mut request = Request::builder()
@@ -1436,6 +1483,29 @@ impl CragGeminiClient {
                     vm.cloned(),
                 )
             });
+            Some((submission, cancel, socket, remote))
+        } else {
+            None
+        };
+        // Discovery and cached sockets identify a worker, never an authorization. Check
+        // after dialing (including retries) so a stale scheduler snapshot cannot admit it.
+        // Arm cancellation only AFTER admission succeeds so a client disconnect during
+        // admission never triggers a spurious `/cancel` for an unsent turn.
+        if credential_generation.is_some()
+            || plan.from_host_daemon
+            || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:"))
+        {
+            let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
+                .or_else(|| plan.account_id.clone());
+            if let Err(code) = self
+                .host_admission(id.as_deref(), credential_generation)
+                .await
+            {
+                self.invalidate_target_cache(id.as_deref());
+                return Err((blocked(code), false));
+            }
+        }
+        if let Some((submission, cancel, socket, remote)) = prepared_cancel {
             submission
                 .arm(async move {
                     match remote {
@@ -1454,40 +1524,46 @@ impl CragGeminiClient {
                                 {
                                     send_cancel(stream, cancel).await
                                 }
-                                _ => false,
+                                _ => {
+                                    tracing::debug!(
+                                        "Gemini remote kernel cancel dial did not connect to target node"
+                                    );
+                                    false
+                                }
                             }
                         }
                         Some(_) => false,
-                        None => match UnixStream::connect(socket).await {
+                        None => match UnixStream::connect(&socket).await {
                             Ok(stream) => send_cancel(stream, cancel).await,
-                            Err(_) => false,
+                            Err(err) => {
+                                tracing::debug!(
+                                    socket = %socket.display(),
+                                    error_kind = ?err.kind(),
+                                    "Gemini cancel UDS connect failed"
+                                );
+                                false
+                            }
                         },
                     }
                 })
                 .map_err(|err| (err, false))?;
         }
-        // Discovery and cached sockets identify a worker, never an authorization. Check
-        // after dialing (including retries) so a stale scheduler snapshot cannot admit it.
-        if credential_generation.is_some()
-            || plan.from_host_daemon
-            || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:"))
-        {
-            let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
-                .or_else(|| plan.account_id.clone());
-            if let Err(code) = self
-                .host_admission(id.as_deref(), credential_generation)
-                .await
-            {
-                self.invalidate_target_cache(id.as_deref());
-                if let Some((submission, _)) = target {
-                    submission.rejected();
-                }
-                return Err((blocked(code), false));
-            }
-        }
         let send_fut = sender.send_request(http_req);
+        let mut in_flight = DeferDropOnAbort::new(
+            target.map(|(submission, _)| submission.clone()),
+            InFlightUdsRequest {
+                _sender: sender,
+                response: Box::pin(send_fut),
+            },
+        );
+        let response_fut = in_flight
+            .resource
+            .as_mut()
+            .expect("in_flight initialized")
+            .response
+            .as_mut();
         let resp = if first_byte_timeout.is_zero() {
-            send_fut.await.map_err(|e| {
+            response_fut.await.map_err(|e| {
                 (
                     GatewayError::from(UpstreamStreamError::new(
                         UpstreamTransportKind::Connect,
@@ -1497,7 +1573,7 @@ impl CragGeminiClient {
                 )
             })?
         } else {
-            match tokio::time::timeout(first_byte_timeout, send_fut).await {
+            match tokio::time::timeout(first_byte_timeout, response_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     return Err((
@@ -1522,6 +1598,7 @@ impl CragGeminiClient {
                 }
             }
         };
+        in_flight.disarm();
 
         let (parts, incoming) = resp.into_parts();
         Ok(CragGeminiResponse {
@@ -2286,13 +2363,21 @@ async fn send_cancel<Stream>(stream: Stream, request: Request<Full<Bytes>>) -> b
 where
     Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok((mut sender, connection)) = http1::Builder::new().handshake(TokioIo::new(stream)).await
-    else {
-        return false;
+    let (mut sender, connection) = match http1::Builder::new().handshake(TokioIo::new(stream)).await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::debug!(error = %err, "Gemini cancel HTTP/1 handshake failed");
+            return false;
+        }
     };
     let read = async move {
-        let Ok(response) = sender.send_request(request).await else {
-            return false;
+        let response = match sender.send_request(request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::debug!(error = %err, "Gemini cancel HTTP/1 request failed");
+                return false;
+            }
         };
         confirmed_cancel(
             response.status(),
@@ -2313,15 +2398,36 @@ where
 
 async fn confirmed_cancel(status: StatusCode, mut body: CodexBodyStream) -> bool {
     if status != StatusCode::OK {
+        tracing::debug!(
+            status = status.as_u16(),
+            "Gemini cancel returned non-200 status"
+        );
         return false;
     }
-    let Ok(bytes) = body.collect_bounded(4097).await else {
-        return false;
+    let bytes = match body.collect_bounded(4097).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::debug!(error = %err, "Gemini cancel response body read failed");
+            return false;
+        }
     };
-    bytes.len() <= 4096
-        && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
-            value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
-        })
+    if bytes.len() > 4096 {
+        tracing::debug!("Gemini cancel response exceeded size limit");
+        return false;
+    }
+    let confirmed = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+        value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
+    });
+    if !confirmed {
+        let cancelled = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("cancelled").cloned());
+        tracing::debug!(
+            ?cancelled,
+            "Gemini cancel response did not confirm cancellation"
+        );
+    }
+    confirmed
 }
 
 fn v_is_http_dataplane(vm: Option<&VmRuntimeRecord>, url: &str) -> bool {
@@ -4226,8 +4332,9 @@ mod tests {
                     limit,
                     limit,
                     Some(&binding),
-                    None,
+                    &[],
                     true,
+                    None,
                 )
                 .await
                 .err()
@@ -4783,5 +4890,391 @@ mod tests {
 
         worker_srv.abort();
         ctrl_srv.abort();
+    }
+
+    /// Stateful mock UDS server simulating real CRAGGemini cancellation semantics:
+    /// `/messages` registers `request_id` in an in-flight map and REMOVES it immediately when
+    /// the `/messages` UDS socket closes (EOF). `/cancel` ONLY returns `{"cancelled": true}` if
+    /// `request_id` is STILL present in the in-flight map when `/cancel` arrives.
+    struct StatefulCragServer {
+        confirmed_cancels: Arc<std::sync::atomic::AtomicUsize>,
+        unconfirmed_cancels: Arc<std::sync::atomic::AtomicUsize>,
+        hold_messages: Arc<std::sync::atomic::AtomicBool>,
+        registered: Arc<tokio::sync::Notify>,
+        in_flight_count: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_stateful_craggemini_uds(
+        sock_path: &Path,
+        send_headers_first: bool,
+    ) -> StatefulCragServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let _ = std::fs::remove_file(sock_path);
+        let listener = UnixListener::bind(sock_path).unwrap();
+        let in_flight: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let confirmed_cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unconfirmed_cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hold_messages = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let registered = Arc::new(tokio::sync::Notify::new());
+        let in_flight_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let in_flight_ref = Arc::clone(&in_flight);
+        let confirmed_ref = Arc::clone(&confirmed_cancels);
+        let unconfirmed_ref = Arc::clone(&unconfirmed_cancels);
+        let hold_ref = Arc::clone(&hold_messages);
+        let reg_ref = Arc::clone(&registered);
+        let count_ref = Arc::clone(&in_flight_count);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let in_flight = Arc::clone(&in_flight_ref);
+                let confirmed = Arc::clone(&confirmed_ref);
+                let unconfirmed = Arc::clone(&unconfirmed_ref);
+                let hold = Arc::clone(&hold_ref);
+                let reg = Arc::clone(&reg_ref);
+                let count = Arc::clone(&count_ref);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let path = header_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len = header_str
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while buf.len() < body_start + content_len {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body_json: serde_json::Value =
+                        serde_json::from_slice(&buf[body_start..body_start + content_len])
+                            .unwrap_or_default();
+                    let request_id = body_json
+                        .get("request_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+
+                    if path.ends_with("/cancel") {
+                        let tx = in_flight.lock().remove(&request_id);
+                        let payload = if let Some(tx) = tx {
+                            let _ = tx.send(());
+                            confirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            r#"{"cancelled":true}"#
+                        } else {
+                            unconfirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            r#"{"cancelled":false}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    if !hold.load(std::sync::atomic::Ordering::SeqCst) {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                    in_flight.lock().insert(request_id.clone(), cancel_tx);
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    reg.notify_one();
+
+                    if send_headers_first {
+                        let chunk = "data: {\"partial\":1}\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+                            chunk.len(),
+                            chunk
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            in_flight.lock().remove(&request_id);
+                            return;
+                        }
+                    }
+
+                    let mut eof_buf = [0u8; 16];
+                    tokio::select! {
+                        _ = cancel_rx => {}
+                        _ = stream.read(&mut eof_buf) => {
+                            // Client closed `/messages` before `/cancel` arrived.
+                            in_flight.lock().remove(&request_id);
+                        }
+                    }
+                });
+            }
+        });
+
+        StatefulCragServer {
+            confirmed_cancels,
+            unconfirmed_cancels,
+            hold_messages,
+            registered,
+            in_flight_count,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_dropped_stream_cancels_before_closing_uds_messages_socket() {
+        let tmp = TestTempDir::new("cg-cancel-race-stream");
+        let socket = tmp.path.join("mock.sock");
+        let srv = spawn_stateful_craggemini_uds(&socket, true).await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let limit = Duration::from_secs(2);
+        let mut first = sample_gemini_outbound("/internal/v1/accounts/slot-s/messages");
+        let mut resp = client
+            .dispatch_turn(None, &mut first, limit, limit, None, Some("sess-race-1"))
+            .await
+            .unwrap();
+        let chunk = resp.body.next_chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("partial"));
+
+        // Drop mid-stream (simulating client 499 disconnect): `/messages` must stay open
+        // until `/cancel` completes so CRAGGemini confirms `{"cancelled": true}`.
+        drop(resp);
+        tokio::time::timeout(limit, async {
+            while srv
+                .confirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected confirmed cancel while /messages UDS socket remained open");
+        assert_eq!(
+            srv.unconfirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        srv.hold_messages
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(limit, async {
+            loop {
+                let mut next = sample_gemini_outbound("/internal/v1/accounts/slot-s/messages");
+                match client
+                    .dispatch_turn(None, &mut next, limit, limit, None, Some("sess-race-1"))
+                    .await
+                {
+                    Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy" => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    result => {
+                        assert_eq!(
+                            result.unwrap().body.collect_bounded(32).await.unwrap(),
+                            "ok"
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("confirmed cancel must release session lock promptly");
+        srv.task.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_local_first_byte_timeout_cancels_before_closing_uds_messages_socket() {
+        let tmp = TestTempDir::new("cg-cancel-race-fb");
+        let socket = tmp.path.join("mock.sock");
+        let srv = spawn_stateful_craggemini_uds(&socket, false).await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let mut first = sample_gemini_outbound("/internal/v1/accounts/slot-fb/messages");
+        let err = client
+            .dispatch_turn(
+                None,
+                &mut first,
+                Duration::from_millis(80),
+                Duration::from_secs(2),
+                None,
+                Some("sess-race-fb"),
+            )
+            .await
+            .err()
+            .expect("expected local first-byte timeout");
+        assert!(
+            matches!(
+                &err,
+                GatewayError::Blocked {
+                    http_status: 504,
+                    code,
+                    ..
+                } if code == GEMINI_FIRST_BYTE_TIMEOUT_CODE
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            srv.confirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "local first-byte timeout must keep /messages open until /cancel is confirmed"
+        );
+        assert_eq!(
+            srv.unconfirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Because `abort_for_failover` releases the confirmed lease BEFORE returning,
+        // an immediate failover call on the same session must succeed with ZERO sleep!
+        srv.hold_messages
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut next = sample_gemini_outbound("/internal/v1/accounts/slot-fb-2/messages");
+        let mut next_resp = client
+            .dispatch_turn(
+                None,
+                &mut next,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                None,
+                Some("sess-race-fb"),
+            )
+            .await
+            .expect("immediate retry after confirmed local first-byte timeout must not see busy");
+        assert_eq!(next_resp.body.collect_bounded(32).await.unwrap(), "ok");
+        srv.task.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_pre_ttfb_client_cancel_keeps_uds_messages_socket_open_until_cancelled() {
+        let tmp = TestTempDir::new("cg-cancel-race-pre");
+        let socket = tmp.path.join("mock.sock");
+        let srv = spawn_stateful_craggemini_uds(&socket, false).await;
+        let client = Arc::new(
+            CragGeminiClient::new(
+                tmp.path.clone(),
+                Arc::new(DummyFleet),
+                Arc::new(ApiDirectClient::default()),
+            )
+            .with_craggemini_socket(socket),
+        );
+        let limit = Duration::from_secs(2);
+        let client_clone = Arc::clone(&client);
+        let dispatch_task = tokio::spawn(async move {
+            let mut outbound = sample_gemini_outbound("/internal/v1/accounts/slot-pre/messages");
+            let _ = client_clone
+                .dispatch_turn(
+                    None,
+                    &mut outbound,
+                    limit,
+                    limit,
+                    None,
+                    Some("sess-race-pre"),
+                )
+                .await;
+        });
+
+        tokio::time::timeout(limit, async {
+            while srv
+                .in_flight_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                srv.registered.notified().await;
+            }
+        })
+        .await
+        .expect("server never observed pre-TTFB /messages request");
+
+        // Abort the dispatch task pre-TTFB (simulating client disconnect before headers).
+        dispatch_task.abort();
+        let _ = dispatch_task.await;
+
+        tokio::time::timeout(limit, async {
+            while srv
+                .confirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pre-TTFB abort must keep /messages open until /cancel is confirmed");
+        assert_eq!(
+            srv.unconfirmed_cancels
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        srv.hold_messages
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(limit, async {
+            loop {
+                let mut next = sample_gemini_outbound("/internal/v1/accounts/slot-pre/messages");
+                match client
+                    .dispatch_turn(None, &mut next, limit, limit, None, Some("sess-race-pre"))
+                    .await
+                {
+                    Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy" => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    result => {
+                        assert_eq!(
+                            result.unwrap().body.collect_bounded(32).await.unwrap(),
+                            "ok"
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("confirmed pre-TTFB cancel must release session lock promptly");
+        srv.task.abort();
     }
 }

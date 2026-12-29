@@ -100,6 +100,7 @@ pub trait SlotOpsRuntime: Send + Sync {
     fn set_max_rpm_for_vm(&self, vm_id: &str, rpm: f64);
     /// `notifySchedulerConfigChanged(reason)` (`schedulerRuntime.syncConfigNow`).
     fn scheduler_config_changed(&self, reason: &str);
+    fn codex_degraded(&self, vm_id: &str) -> bool;
     /// `applyVmConcurrency` / `applyVmRpm` account sync (`accountQuota.setMaxConcurrency` when
     /// `concurrency`, `setMaxRpm` when `rpm`) for the slot record just written.
     fn account_limits(&self, vm: &Value, concurrency: bool, rpm: bool);
@@ -1813,6 +1814,40 @@ fn read_int_or_null(v: &Value, min: f64, max: f64, label: &str) -> Result<Option
     }
 }
 
+fn patch_pool_weights(
+    cur: &mut JsObject,
+    level: Option<&Value>,
+    weight: Option<f64>,
+    weight_unpin: bool,
+) -> Patch {
+    let level = level.filter(|_| !vm2_slot::kind::is_codex_vm(&JsValue::Object(cur.clone())));
+    if weight.is_none() && level.is_none() {
+        return Patch::Skip;
+    }
+    let mut p = cur
+        .get("policy")
+        .and_then(JsValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(w) = weight {
+        p.set("weight", w);
+        if weight_unpin {
+            p.remove("weightPinned");
+        } else {
+            p.set("weightPinned", true);
+        }
+    }
+    if let Some(l) = level {
+        if l.is_null() {
+            p.remove("priority");
+        } else {
+            p.set("priority", from_serde(l));
+        }
+    }
+    cur.set("policy", p);
+    Patch::Mutated
+}
+
 /// `POST /api/panel/vms/pool-policy` (batch weight / level / caps; each slot on its own queue).
 pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Response {
     let (rt, lc) = match (runtime(&state), lifecycle(&state)) {
@@ -1850,7 +1885,8 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
         None
     };
     let level = if hl {
-        match super::patch::parse_schedule_level(&body["schedule_level"]) {
+        // Mixed batches validate the value once and apply it only to eligible records.
+        match super::patch::parse_schedule_level(&body["schedule_level"], false) {
             Ok(v) => Some(v),
             Err(m) => return msg(400, &m),
         }
@@ -1910,28 +1946,7 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                     lc2.deps
                         .store
                         .patch(&id2, |cur| {
-                            let mut p = cur
-                                .get("policy")
-                                .and_then(JsValue::as_object)
-                                .cloned()
-                                .unwrap_or_default();
-                            if let Some(w) = weight {
-                                p.set("weight", w);
-                                if weight_unpin {
-                                    p.remove("weightPinned");
-                                } else {
-                                    p.set("weightPinned", true);
-                                }
-                            }
-                            if let Some(l) = &level2 {
-                                if l.is_null() {
-                                    p.remove("priority");
-                                } else {
-                                    p.set("priority", from_serde(l));
-                                }
-                            }
-                            cur.set("policy", p);
-                            Patch::Mutated
+                            patch_pool_weights(cur, level2.as_ref(), weight, weight_unpin)
                         })
                         .ok()
                         .flatten()
@@ -2007,8 +2022,13 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                     rt2.account_limits(&fresh, inherit_c, inherit_r);
                 }
                 let policy = fresh.get("policy").cloned().unwrap_or(json!({}));
-                let level = super::quota::manual_schedule_level_of(Some(&fresh));
-                Some(json!({
+                let codex = is_codex(&fresh);
+                let level = if codex {
+                    rt2.codex_degraded(&id2).then_some(1.0)
+                } else {
+                    super::quota::manual_schedule_level_of(Some(&fresh))
+                };
+                let mut item = json!({
                     "id": id2,
                     "weight": super::summary::effective_slot_weight(Some(&policy)),
                     "schedule_level": level.map(super::js::num).unwrap_or(json!("auto")),
@@ -2016,7 +2036,11 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                     "concurrency_override": truthy(policy.get("concurrencyOverride")),
                     "max_rpm": super::js::coalesce_null(&[policy.get("maxRpm")]),
                     "max_sessions": super::js::coalesce_null(&[policy.get("maxSessions")]),
-                }))
+                });
+                if codex && hl {
+                    item["schedule_level_ignored"] = json!(true);
+                }
+                Some(item)
             })
             .await;
         match r {
@@ -2028,7 +2052,14 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
             }
         }
     }
-    let n = items.len();
+    let n = if hl && !(hw || hc || hr || hs) {
+        items
+            .iter()
+            .filter(|item| item["schedule_level_ignored"] != true)
+            .count()
+    } else {
+        items.len()
+    };
     if n > 0 && (hw || hl || sessions.is_some()) {
         rt.scheduler_config_changed("pool_policy");
     }
@@ -2227,6 +2258,36 @@ pub async fn desktop_post(
 mod tests {
     use super::is_count_tokens_enabled;
     use serde_json::json;
+
+    #[test]
+    fn batch_priority_preserves_codex_history_and_other_policy_fields() {
+        use super::{Patch, obj_value, patch_pool_weights};
+        use vm2_slot::json_bridge::object_from_serde;
+        for platform in ["openai", "anthropic"] {
+            let mut vm = object_from_serde(
+                &json!({"platform":platform, "policy":{"priority":8,"weight":12}}),
+            )
+            .unwrap();
+            let result = patch_pool_weights(&mut vm, Some(&json!(10)), None, false);
+            assert_eq!(matches!(result, Patch::Skip), platform == "openai");
+            assert_eq!(
+                obj_value(&vm)["policy"]["priority"],
+                if platform == "openai" { 8 } else { 10 }
+            );
+            patch_pool_weights(&mut vm, Some(&serde_json::Value::Null), Some(23.), false);
+            let value = obj_value(&vm);
+            assert_eq!(value["policy"]["weight"], 23);
+            assert_eq!(value["policy"]["weightPinned"], true);
+            assert_eq!(
+                value["policy"]["priority"],
+                if platform == "openai" {
+                    json!(8)
+                } else {
+                    json!(null)
+                }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn delegated_supplier_catalog_excludes_endpoint_only_and_overlapping_sources() {

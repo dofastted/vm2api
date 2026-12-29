@@ -7,6 +7,37 @@ use gateway_ir::{
 use std::sync::Arc;
 
 #[test]
+fn openai_api_direct_chat_preserves_wire_specific_fields() {
+    use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "max_completion_tokens": 32000,
+        "prompt_cache_key": "cache-key-123",
+        "store": false,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let request = OpenAiChatWireParser
+        .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(request));
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "ep-chat",
+    );
+    let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+        .fill(&draft, &ctx)
+        .unwrap();
+    let value = serde_json::to_value(&out.payload).unwrap();
+
+    assert_eq!(value["max_completion_tokens"], json!(32000));
+    assert!(value.get("max_tokens").is_none());
+    assert_eq!(value["prompt_cache_key"], json!("cache-key-123"));
+    assert_eq!(value["store"], json!(false));
+}
+
+#[test]
 fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_preserves_sampling() {
     // Case A: User turn with ONLY `ToolResult` -> emits `role:"tool"` ONLY, ZERO trailing empty `role:"user"`!
     let mut req_tool_only =
@@ -300,6 +331,92 @@ fn openai_api_direct_responses_preserves_store_temperature_max_output_tokens_and
     assert_eq!(raw["max_output_tokens"], json!(1024));
     assert_eq!(raw["store"], json!(true));
     assert_eq!(raw["stream"], json!(false));
+}
+
+fn openai_chat_cache_fields_draft() -> AttemptDraft {
+    use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+
+    let raw = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "hello"}],
+        "prompt_cache_key": "caller-key",
+        "store": false,
+    }))
+    .unwrap();
+    let mut req = OpenAiChatWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+    req.after_parse();
+    AttemptDraft::from_shared(Arc::new(req))
+}
+
+#[test]
+fn openai_api_direct_chat_isolates_prompt_cache_key_after_slot_switch() {
+    let draft = openai_chat_cache_fields_draft();
+    let builder = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions);
+
+    let mut switched_ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "slot-switched",
+    );
+    switched_ctx.slot_switched = true;
+    let switched = builder.fill(&draft, &switched_ctx).unwrap();
+    let switched_wire = serde_json::to_value(switched.payload).unwrap();
+    assert_eq!(
+        switched_wire["prompt_cache_key"], "slot-switched:caller-key",
+        "Chat must isolate prompt_cache_key after a slot switch"
+    );
+    assert_eq!(switched_wire["store"], false);
+}
+
+#[test]
+fn openai_api_direct_chat_isolates_prompt_cache_key_after_session_purification() {
+    let draft = openai_chat_cache_fields_draft();
+    let builder = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions);
+    let mut purified_ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "slot-purified",
+    );
+    purified_ctx.session_purified = true;
+    let purified = builder.fill(&draft, &purified_ctx).unwrap();
+    let purified_wire = serde_json::to_value(purified.payload).unwrap();
+    assert_eq!(
+        purified_wire["prompt_cache_key"], "slot-purified:caller-key",
+        "Chat must isolate prompt_cache_key after session purification"
+    );
+}
+
+#[test]
+fn openai_responses_fields_do_not_leak_when_a_shared_builder_emits_chat() {
+    use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+
+    let raw = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "input": [{"role": "user", "content": "hello"}],
+        "prompt_cache_key": "responses-key",
+        "store": false,
+    }))
+    .unwrap();
+    let mut req = OpenAiResponsesWireParser
+        .parse(&raw, &HeaderMap::new())
+        .unwrap();
+    req.after_parse();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::OpenAiChat),
+        "slot-chat",
+    );
+
+    let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+        .fill(&draft, &ctx)
+        .unwrap();
+    let wire = serde_json::to_value(out.payload).unwrap();
+    assert!(
+        wire.get("store").is_none(),
+        "Responses-only store must not be sent to a Chat-only upstream"
+    );
+    assert!(
+        wire.get("prompt_cache_key").is_none(),
+        "Responses-only prompt_cache_key must not be sent to a Chat-only upstream"
+    );
 }
 
 #[test]
@@ -2917,4 +3034,72 @@ fn anthropic_direct_scrubs_dirty_tools_unions_advisor_and_repairs_orphan_tool_pa
             .fill(&AttemptDraft::from_shared(Arc::new(bad_adv)), &ctx)
             .is_err()
     );
+}
+
+/// An endpoint is an account: tool arguments, which both shapes send as they are, and compactions,
+/// which only the Responses shape sends, stay with the one they belong to.
+#[test]
+fn openai_direct_sends_no_ciphertext_of_another_account() {
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::openai_responses::{
+        OpenAiResponsesWireParser, codex_ciphertext_claim, record_codex_encrypted_content_owner,
+    };
+    let fill = |mode, endpoint: &str, purified: bool, item: Value| {
+        let body = json!({"model": "gpt-5.4", "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            item, {"type": "function_call_output", "call_id": "call_1", "output": "ok"}]});
+        let request = OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let mut ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            endpoint,
+        );
+        ctx.account_id = endpoint.into();
+        ctx.session_purified = purified;
+        OpenAiApiDirectBuilder::new(mode)
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .map(|out| serde_json::to_string(&out.payload).unwrap())
+    };
+    let call = |text: &str, label: Value| {
+        json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup",
+            "arguments": json!({"q": text}).to_string(), "encrypted_function_args": label})
+    };
+    for mode in [
+        OpenAiDirectWireMode::ChatCompletions,
+        OpenAiDirectWireMode::Responses,
+    ] {
+        let responses = mode == OpenAiDirectWireMode::Responses;
+        let blob = |kind: &str| format!("gAAAAA-direct-{responses}-{kind}");
+        for (kind, label) in [("labelled", json!(["q"])), ("bare", Value::Null)] {
+            let known = blob(kind);
+            record_codex_encrypted_content_owner(&known, "ep-own");
+            for purified in [false, true] {
+                let sent = fill(mode, "ep-own", purified, call(&known, label.clone()));
+                assert!(sent.unwrap().contains(&known), "{known}");
+                let refusal = fill(mode, "ep-other", purified, call(&known, label.clone()));
+                let refusal = refusal.unwrap_err().to_string();
+                assert!(refusal.contains("start a new conversation"), "{refusal}");
+                assert!(!refusal.contains("gAAAAA"), "{refusal}");
+            }
+        }
+        // Unknown: the endpoint that got it first keeps it; a session that moved sends it to none.
+        let unknown = blob("unknown");
+        assert!(fill(mode, "ep-own", true, call(&unknown, json!(["q"]))).is_err());
+        assert!(fill(mode, "ep-own", false, call(&unknown, json!(["q"]))).is_ok());
+        assert!(fill(mode, "ep-other", false, call(&unknown, json!(["q"]))).is_err());
+        assert!(fill(mode, "ep-own", true, call(&unknown, json!(["q"]))).is_ok());
+        // Plain text goes anywhere, whatever it looks like.
+        for purified in [false, true] {
+            let sent = fill(mode, "ep-other", purified, call("gAAAAA-plain", json!([])));
+            assert!(sent.unwrap().contains("gAAAAA-plain"));
+        }
+        let summary = blob("summary");
+        let compaction = json!({"type": "compaction", "encrypted_content": summary});
+        let sent = fill(mode, "ep-own", false, compaction.clone()).unwrap();
+        assert_eq!(sent.contains(&summary), responses);
+        assert_eq!(codex_ciphertext_claim(&summary).is_some(), responses);
+        let sent = fill(mode, "ep-other", false, compaction).unwrap();
+        assert!(!responses || !sent.contains(&summary), "{sent}");
+    }
 }

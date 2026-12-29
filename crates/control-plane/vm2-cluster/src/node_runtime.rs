@@ -522,7 +522,8 @@ pub struct LifecycleBootPort {
     /// Other slots booked on a node, bytes (`listVms` filtered, KVM overhead included).
     pub reserved_on: ReservedOn,
     pub allow_tcg: bool,
-    pub ipv6_enabled: bool,
+    /// `proxy_pool_config.ipv6_enabled`, read when a migration checks its exit.
+    pub ipv6_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Node architectures slot images exist for: production = amd64 only
     /// (`preflight::AMD64`); the arm64 throwaway test nodes pass their own (S10-06).
     pub node_arches: &'static [&'static str],
@@ -575,7 +576,7 @@ impl crate::node_migration::BootPort for LifecycleBootPort {
         (self.expected_image)(vm)
     }
     fn ipv6_enabled(&self) -> bool {
-        self.ipv6_enabled
+        (self.ipv6_enabled)()
     }
     fn allow_tcg(&self) -> bool {
         self.allow_tcg

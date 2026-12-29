@@ -341,6 +341,9 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
         self.strip_caller_identity_for_slot(draft, ctx.slot_switched || ctx.session_purified);
         normalize_codex_rejected_passthrough_options(draft);
         self.apply_session_normalization(draft, ctx);
+        if ctx.home_path_unify {
+            crate::home_path_unify::apply_home_path_unification(draft, ctx);
+        }
         Ok(())
     }
 }

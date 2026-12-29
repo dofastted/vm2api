@@ -18,6 +18,153 @@ pub(super) const MAX_PREV_RESPONSES_PER_SESSION: usize = 2;
 
 pub(super) const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
 
+pub(super) const MAX_SESSION_HOME_PATHS: usize = 8_192;
+
+pub(super) const SESSION_HOME_PATH_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Debug)]
+struct SessionHomePathEntry {
+    state: Arc<gateway_ir::HomePathSessionState>,
+    updated_at: Instant,
+}
+
+/// Bounded in-memory store of per-session + per-slot home-path unification bindings so
+/// multi-turn and incremental (`previous_response_id`) requests keep identical 2-layer home
+/// mappings and restore responses even when a follow-up delta carries no paths.
+#[derive(Debug, Default)]
+pub struct SessionHomePathStore {
+    inner: Mutex<HashMap<String, SessionHomePathEntry>>,
+}
+
+impl SessionHomePathStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(
+        &self,
+        key: &str,
+        target_slot_home: &str,
+    ) -> Option<Arc<gateway_ir::HomePathSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || target_slot_home.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        if entry.state.target_slot_home != target_slot_home {
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record(&self, key: String, state: gateway_ir::HomePathSessionState) {
+        self.record_shared(key, Arc::new(state));
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::HomePathSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || state.target_slot_home.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionHomePathEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SessionBrandEntry {
+    state: Arc<gateway_ir::BrandSessionState>,
+    updated_at: Instant,
+}
+
+/// Bounded in-memory store of per-session + per-slot reversible brand aliasing state so
+/// multi-turn conversations and prefix-cache hits keep identical numbered brand aliases and 100%
+/// lossless response restoration.
+#[derive(Debug, Default)]
+pub struct SessionBrandStore {
+    inner: Mutex<HashMap<String, SessionBrandEntry>>,
+}
+
+impl SessionBrandStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<Arc<gateway_ir::BrandSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::BrandSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionBrandEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
+
 struct CountingWriter(usize);
 
 impl std::io::Write for CountingWriter {

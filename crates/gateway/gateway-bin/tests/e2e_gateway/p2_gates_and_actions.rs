@@ -927,6 +927,16 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     };
     let tmp = TempDir::new("p2-readonly");
     let (_engine, _wired, app) = public_usage_gateway(&pg, &tmp).await;
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE api_keys SET quota_used = quota + 1 WHERE id = 'ak_ro_exp'",
+            &[],
+        )
+        .await
+        .unwrap();
     let [raw_all, raw_scoped, raw_oai, raw_exp, raw_dis, master_tok] = READ_KEYS;
 
     // 1) Models endpoints (`/v1/models`, `/v1beta/models`, single-model, filtering, 404)
@@ -1133,6 +1143,46 @@ pub(crate) async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
     assert_eq!(st_meq_oai, StatusCode::OK);
     assert_eq!(v_meq_oai["requests"]["remaining"], 4);
     assert_eq!(v_meq_oai["usd"]["used"], 2.50000007);
+
+    // Only the authenticated key determines the balance, even with a different ID in the URL.
+    for (credential, expected) in [
+        (raw_oai, StatusCode::OK),
+        (raw_scoped, StatusCode::OK),
+        (raw_exp, StatusCode::OK),
+        (raw_dis, StatusCode::UNAUTHORIZED),
+        (master_tok, StatusCode::BAD_REQUEST),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/api/usage/token?key_id=scoped")
+                    .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        let cache_control = response.headers().get(header::CACHE_CONTROL).cloned();
+        let (status, _, body) = resp_json_and_status(response).await;
+        if status != StatusCode::OK {
+            assert!(body.get("data").is_none());
+            continue;
+        }
+        assert_eq!(cache_control.unwrap(), "no-store");
+        let (granted, used, available) = match credential {
+            k if k == raw_scoped => (None, 0, None),
+            k if k == raw_exp => (Some(5_000_000), 5_500_000, Some(0)),
+            _ => (Some(5_000_000), 1_250_000, Some(3_750_000)),
+        };
+        assert_eq!(
+            body,
+            json!({"code":true,"message":"ok","data":{
+                "object":"token_usage", "unlimited_quota":granted.is_none(),
+                "total_granted":granted, "total_used":used, "total_available":available
+            }})
+        );
+    }
 
     // Cursor pagination & `invalid_cursor` 400 + timezone `America/New_York`
     let (st_mu1, _, v_mu1) = resp_json_and_status(
@@ -2652,6 +2702,11 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
         controller_epoch: CompactString::const_new("ep-p2-zero"),
         role: Role::Leader,
         config_version: Some(1),
+        initial_telemetry: super::fixtures::codex_weekly_order(
+            engine.now_ms(),
+            "codex_vm:cvm-1",
+            "codex_vm:cvm-2",
+        ),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
             nodes: vec![
@@ -2663,8 +2718,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     protocol: None,
                     owner_id: None,
                     plan_tier: Some(CompactString::const_new("plus")),
-                    weight_tier_mode: WeightTierMode::Manual,
-                    weight_tier: 10,
+                    weight_tier_mode: WeightTierMode::Auto7dReset,
+                    weight_tier: 1,
                     auto_weight_tier: None,
                     sub_weight: 10,
                     supported_models: vec![],
@@ -2691,8 +2746,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     protocol: None,
                     owner_id: None,
                     plan_tier: Some(CompactString::const_new("pro")),
-                    weight_tier_mode: WeightTierMode::Manual,
-                    weight_tier: 5,
+                    weight_tier_mode: WeightTierMode::Auto7dReset,
+                    weight_tier: 1,
                     auto_weight_tier: None,
                     sub_weight: 10,
                     supported_models: vec![],

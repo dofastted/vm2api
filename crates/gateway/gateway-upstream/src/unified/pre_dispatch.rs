@@ -37,6 +37,7 @@ use super::{
     resolve_unified_scheduler_identity, session_affinity_first_enabled,
     tool_continuation_session_scope, warmup_mock_message, with_no_retry_header, write_error_as,
 };
+use scheduler_core::admission::tenant_owner_mismatch;
 
 /// Default pre-dispatch hard token ceiling for Anthropic/Claude requests (1,000,000 tokens).
 /// Configurable via `routing.anthropic.max_context_tokens` (`0` disables the local guard).
@@ -1306,7 +1307,13 @@ impl FailoverRunner {
                                 error_code: Some(code.to_string()),
                                 error_message: Some(message),
                                 error_details: relay_reject
-                                    .map(|r| json!({ "relay_reject": r }).to_string()),
+                                    .map(|r| json!({ "relay_reject": r }).to_string())
+                                    .or_else(|| {
+                                        (code == "client_version_outdated")
+                                            .then(|| body.pointer("/error/details"))
+                                            .flatten()
+                                            .map(Value::to_string)
+                                    }),
                                 ..UsageLogRow::default()
                             },
                         );
@@ -1964,7 +1971,12 @@ impl FailoverRunner {
             && matches!(
                 effective_session_id_source.as_deref(),
                 Some("derived_first_turn" | "derived_multi_turn" | "continuity_chain")
-            ) {
+            )
+            // A shared prompt does not identify a returning session. In balanced
+            // pools leave the caller's own v1 fallback intact for sticky migration.
+            && self.engine().config_snapshot().get_vendor_pool(&origin_pool_id, model_family)
+                .is_some_and(|pool| pool.intra_tier_strategy.canonical() != scheduler_proto::IntraTierStrategy::Balanced)
+        {
             gateway_proto::session_identity::static_system_prefix_affinity_key(eff_body).map(
                 |sys_fp| {
                     let canon_model = gateway_proto::session_identity::canonical_model_for_session(
@@ -2125,6 +2137,31 @@ impl FailoverRunner {
                 resource_nodes.iter().any(|k| !is_account(k) && serves(k)),
             );
         }
+        self.pool_backends(
+            ctx,
+            inbound_proto,
+            model_family,
+            model,
+            origin_pool_id,
+            panel_diagnostics,
+            &serves,
+        )
+    }
+
+    /// [`pool_chain_gemini_backends`] with the pools and nodes the acquire request would allow.
+    #[allow(clippy::too_many_arguments)]
+    fn pool_backends(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound_proto: WireProtocol,
+        model_family: ModelFamily,
+        model: &str,
+        origin_pool_id: &PoolId,
+        panel_diagnostics: bool,
+        serves: &dyn Fn(&NodeKey) -> bool,
+    ) -> (bool, bool) {
+        let fleet = self.fleet_store().as_ref();
+        let snap = self.engine().config_snapshot();
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
             ctx.api_key.resolve_scheduler_pool_scope(origin_pool_id);
         // Same rule as the acquire request: a pool-bound key is authorized by its pool alone.
@@ -2149,7 +2186,112 @@ impl FailoverRunner {
             allowed_pool_ids,
             ..Default::default()
         };
-        pool_chain_gemini_backends(&snap, origin_pool_id, &scope, &allowed, &serves)
+        pool_chain_gemini_backends(&snap, origin_pool_id, &scope, &allowed, serves)
+    }
+
+    /// Whether the scheduler could give `node` to this key at all, limits and cooldowns aside.
+    fn key_reaches_node(&self, input: &UnifiedLoopPolicyInput<'_>, node: &NodeKey) -> bool {
+        let key = &input.ctx.api_key;
+        let snap = self.engine().config_snapshot();
+        let (owner, strict) = key.resolve_scheduler_owner_scope(false);
+        let may_serve = |candidate: &NodeKey| {
+            candidate == node
+                && snap.get_node(node).is_some_and(|cfg| {
+                    let node_owner = cfg.owner_id.as_deref();
+                    cfg.enabled && !tenant_owner_mismatch(owner.as_deref(), strict, node_owner)
+                })
+        };
+        let overlay = self.fleet_store().key_scope(key, &snap.raw);
+        if overlay.is_some_and(|scope| !scope.nodes.contains(node)) {
+            return false;
+        }
+        if key.has_resource_scope() {
+            let requested = input.ctx.headers.get("x-vm2api-pool");
+            let requested = requested.and_then(|pool| pool.to_str().ok());
+            let family = Some(input.model_family);
+            let routes = key.resource_routes(&snap.raw, requested, family, false);
+            return routes.iter().flat_map(|r| &r.node_keys).any(may_serve);
+        }
+        self.pool_backends(
+            input.ctx,
+            input.inbound_proto,
+            input.model_family,
+            input.facts.requested_model.as_str(),
+            input.origin_pool_id,
+            false,
+            &may_serve,
+        )
+        .1
+    }
+
+    /// The node for a history whose ciphertext only one account can read. The account comes from
+    /// the gateway's own records, never from the client, and only among the nodes this key reaches;
+    /// the scheduler still applies every limit and cooldown to it. `None`: any node will do.
+    /// `Some(None)`: there is no such node now, so the builder has to refuse a foreign one.
+    fn codex_ciphertext_node(
+        &self,
+        input: &UnifiedLoopPolicyInput<'_>,
+        session_id: &CompactString,
+        scope: &str,
+    ) -> Option<Option<NodeKey>> {
+        if input.panel_diagnostics
+            || input.inbound_proto != WireProtocol::OpenAiResponses
+            || !matches!(input.model_family, ModelFamily::Openai | ModelFamily::Other)
+        {
+            return None;
+        }
+        let engine = self.engine();
+        // Same account IDs as the attempt's `SlotContext`.
+        let account_nodes = || {
+            let vms = self.fleet_store().list_vms().into_iter();
+            let slots = vms.filter(|vm| vm.node_key.starts_with("codex_vm:"));
+            let slots = slots.map(|vm| {
+                let account = vm.account_id.as_ref().unwrap_or(&vm.vm_id);
+                (vm.node_key.clone(), CompactString::from(account.trim()))
+            });
+            let endpoints = self.fleet_store().list_api_endpoints().into_iter();
+            slots.chain(endpoints.map(|ep| {
+                let node = Some(ep.node_key.clone()).filter(|node| !node.is_empty());
+                let node = node.unwrap_or_else(|| format!("api_endpoint:{}", ep.id).into());
+                (node, ep.id.clone())
+            }))
+        };
+        // Bindings carry no key: one session ID on two nodes tells nothing.
+        let session_node = || {
+            let query = scheduler_proto::StickyQuery {
+                scope_kind: Some(scheduler_proto::StickyScopeKind::Session),
+                model_family: Some(input.model_family),
+                session_id: Some(session_id.clone()),
+                ..Default::default()
+            };
+            let mut bound = engine.query_sticky(&query).bindings.into_iter();
+            let first = bound.next().filter(|b| !b.stood_in)?;
+            let same = bound.all(|b| b.node_key == first.node_key && !b.stood_in);
+            (same && self.key_reaches_node(input, &first.node_key)).then_some(first.node_key)
+        };
+        let (body, _) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(input.inbound_body_json);
+        let account = gateway_platform::codex_oauth::codex_ciphertext_account(body, scope, || {
+            let home = session_node()?;
+            account_nodes().find_map(|(node, account)| (node == home).then_some(account))
+        })?;
+        let mut nodes: Vec<NodeKey> = account_nodes()
+            .filter(|(_, holder)| account.as_ref() == Some(holder))
+            .map(|(node, _)| node)
+            .filter(|node| {
+                engine.is_node_effectively_schedulable(node) && self.key_reaches_node(input, node)
+            })
+            .collect();
+        if nodes.len() > 1 {
+            // Members of one workspace share its account ID.
+            let home = session_node();
+            let model = input.effective_routing_model;
+            nodes.sort_by_cached_key(|node| {
+                let cooling = engine.attempt_cooldown_until(node, model, None, None);
+                (cooling, Some(node) != home.as_ref(), node.clone())
+            });
+        }
+        Some(nodes.into_iter().next())
     }
 
     pub(super) fn render_local_count_tokens(
@@ -2518,6 +2660,20 @@ impl FailoverRunner {
         &self,
         input: UnifiedLoopPolicyInput<'a>,
     ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
+        let session_id = input
+            .effective_pre_session_id
+            .cloned()
+            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
+        // A generated ID never comes back.
+        let ciphertext_scope = if input.has_stable_scheduler_session {
+            gateway_proto::wire::openai_responses::codex_ciphertext_scope(
+                &input.ctx.api_key.id,
+                &session_id,
+            )
+        } else {
+            CompactString::default()
+        };
+        let ciphertext_node = self.codex_ciphertext_node(&input, &session_id, &ciphertext_scope);
         let UnifiedLoopPolicyInput {
             ctx,
             previous_metadata,
@@ -2530,13 +2686,13 @@ impl FailoverRunner {
             gemini_transport_override,
             origin_pool_id,
             effective_routing_model,
-            effective_pre_session_id,
+            effective_pre_session_id: _,
             effective_session_id_source,
             inbound_body_json,
             panel_diagnostics,
             is_ephemeral_probe,
             has_stable_scheduler_session,
-            has_direct_continuation_binding,
+            direct_continuation_conversation_id,
             account_cap,
             max_switches,
             eff_cfg,
@@ -2568,10 +2724,6 @@ impl FailoverRunner {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let session_id = effective_pre_session_id
-            .cloned()
-            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
-
         let codex_file_pin = self
             .resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)
             .await?;
@@ -2596,15 +2748,19 @@ impl FailoverRunner {
         }
         let codex_slot_pin =
             codex_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
-        let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
-            1
-        } else {
-            account_cap.min(max_switches.saturating_add(1))
-        };
         let max_attempts = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
             eff_cfg.max_total_attempts.max(1)
+        };
+        // Another account would only refuse such a history and hide what its own one answered.
+        // Resending to the same one stays possible.
+        let one_node = codex_slot_pin.is_some() || ciphertext_node.is_some();
+        let codex_slot_pin = codex_slot_pin.or(ciphertext_node.flatten());
+        let effective_node_cap = if pinned_node_key.is_some() || one_node {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
         };
         let codex_skip_session_gate = model_family == ModelFamily::Openai
             && routing_snap
@@ -2726,29 +2882,53 @@ impl FailoverRunner {
         } else {
             ctx.request_id.clone()
         };
-        let turn_session = (model_family == ModelFamily::Gemini
-            && has_stable_scheduler_session
+        // Scope Gemini turn serialization keys with `account_id = ""` so cross-account
+        // failover keeps the exact same lock identity. When derived sessions skip SessionGate,
+        // lock only the resolved direct continuation `conversation_id` so parallel branches
+        // sharing a derived `scheduler_session_id` run concurrently while the same branch still
+        // serializes. Explicit/gated sessions keep `session_id` AND also lock any resolved
+        // `conversation_id` so mixed derived/explicit continuations share a common lock key.
+        let direct_conv_id = direct_continuation_conversation_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let turn_sessions = if model_family == ModelFamily::Gemini
             && !is_ephemeral_probe
-            && (!derived_skip_session_gate || has_direct_continuation_binding))
-            .then(|| {
-                let owner = ctx
-                    .api_key
-                    .owner_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
-                    .map(|id| format!("user:{id}"));
+            && (has_stable_scheduler_session || direct_conv_id.is_some())
+        {
+            let owner = ctx
+                .api_key
+                .owner_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                .map(|id| format!("user:{id}"));
+            let api_key = if ctx.api_key.id.is_empty() {
+                "anon"
+            } else {
+                ctx.api_key.id.as_str()
+            };
+            let scope = |seed: &str| {
                 derive_scoped_gemini_conversation_id(
                     owner.as_deref(),
                     Some(origin_pool_id.as_str()),
-                    Some(if ctx.api_key.id.is_empty() {
-                        "anon"
-                    } else {
-                        ctx.api_key.id.as_str()
-                    }),
+                    Some(api_key),
                     "",
-                    session_id.as_str(),
+                    seed,
                 )
-            });
+            };
+            let mut keys = Vec::with_capacity(2);
+            if has_stable_scheduler_session && !derived_skip_session_gate {
+                keys.push(scope(session_id.as_str()));
+            }
+            if let Some(conv_id) = direct_conv_id {
+                let conv_key = scope(conv_id);
+                if !keys.contains(&conv_key) {
+                    keys.push(conv_key);
+                }
+            }
+            keys
+        } else {
+            Vec::new()
+        };
 
         Ok(UnifiedLoopPolicy {
             redaction_enabled,
@@ -2758,6 +2938,7 @@ impl FailoverRunner {
             global_persona_preset,
             materialize_images_cfg,
             session_id,
+            ciphertext_scope,
             codex_slot_pin,
             pinned_node_key,
             effective_node_cap,
@@ -2773,7 +2954,7 @@ impl FailoverRunner {
             gap_canonical_model,
             sched_model,
             scheduler_request_id,
-            turn_session,
+            turn_sessions,
         })
     }
 }
@@ -2988,7 +3169,7 @@ pub(super) struct UnifiedLoopPolicyInput<'a> {
     pub(super) panel_diagnostics: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
-    pub(super) has_direct_continuation_binding: bool,
+    pub(super) direct_continuation_conversation_id: Option<&'a str>,
     pub(super) account_cap: usize,
     pub(super) max_switches: usize,
     pub(super) eff_cfg: &'a FailoverConfig,
@@ -3002,6 +3183,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) global_persona_preset: Option<String>,
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
+    pub(super) ciphertext_scope: CompactString,
     pub(super) codex_slot_pin: Option<NodeKey>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,
@@ -3017,7 +3199,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) gap_canonical_model: Option<&'static str>,
     pub(super) sched_model: std::borrow::Cow<'a, str>,
     pub(super) scheduler_request_id: CompactString,
-    pub(super) turn_session: Option<String>,
+    pub(super) turn_sessions: Vec<String>,
 }
 
 const REFUSAL_LOOP_WINDOW_MS: i64 = 10 * 60 * 1000;

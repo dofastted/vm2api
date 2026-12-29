@@ -1106,6 +1106,11 @@ pub struct PlatformPassthrough {
     /// toolless continuation turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    /// Inbound `function_call.encrypted_function_args` by `call_id`: the parameters whose value in
+    /// `args_json` is ciphertext only the issuing Codex account may receive. An empty list says all
+    /// of them are plain text, which a call without an entry leaves open.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sealed_tool_args: BTreeMap<String, Vec<String>>,
     /// True when an OpenAI Responses request explicitly declared a top-level `tools` array
     /// (even if empty `[]`), distinguishing full replacement from `input[].additional_tools`
     /// incremental additions during `previous_response_id` expansion.

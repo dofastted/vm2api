@@ -944,6 +944,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jev_only_exemption_skips_judge_and_records_reason_until_revocation() {
+        let judge = RecordingJudge::block("nsfw", 0.05);
+        let gate = make_gate(judge.clone());
+        let cfg = make_off_gate_config(true, true);
+        let body =
+            js_parse(r#"{"messages":[{"role":"user","content":"synthetic example"}]}"#).unwrap();
+        let mut req = claude_request(body, "review");
+        req.jev_only_exempt = true;
+        let out = gate.run(&cfg, &Arc::new(req.clone())).await;
+        assert!(out.decision.is_pass());
+        let log = json::parse_units(out.decision.intercept.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            log.get_str("by").map(lossy).as_deref(),
+            Some("jev-only-key")
+        );
+        assert_eq!(
+            log.get_str("keyword").map(lossy).as_deref(),
+            Some("单 Key 仅豁免 JEV")
+        );
+        assert!(judge.seen_docs.lock().is_empty());
+        req.jev_only_exempt = false;
+        assert!(gate.run(&cfg, &Arc::new(req)).await.is_block());
+        assert_eq!(judge.seen_docs.lock().len(), 1);
+    }
+
+    #[tokio::test]
     async fn off_mode_separates_claude_md_reminder_for_benign_disk_format() {
         let judge = RecordingJudge::pass();
         let gate = make_gate(Arc::clone(&judge));

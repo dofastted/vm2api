@@ -291,7 +291,7 @@ pub struct HostCreateEnv {
     /// [`Self::ensure_slot`] activated its row.
     pub release_slot: Option<ReleaseSlotFn>,
     /// Pool row of a picked exit (`proxyPool.snapshot().proxies` view with
-    /// `bound_claude_count` / `bound_vm_ids` / `bind_limit` / `blocked_reason`).
+    /// `bound_count` / `bound_vm_ids` / `bind_limit` / `blocked_reason`).
     pub proxy_row: ProxyRowFn,
     pub random: Arc<dyn MachineRandom + Send + Sync>,
 }
@@ -411,7 +411,7 @@ impl CreateEnv for HostCreateEnv {
             return None;
         }
         let used = row
-            .get("bound_claude_count")
+            .get("bound_count")
             .and_then(Value::as_f64)
             .or_else(|| {
                 row.get("bound_vm_ids")

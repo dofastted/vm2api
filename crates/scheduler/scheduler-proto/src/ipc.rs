@@ -315,6 +315,12 @@ pub struct NodeTelemetryUpdate {
     /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
+    /// Persisted plugin verdict, independent of whether the admission gate is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_degraded: Option<bool>,
+    /// Ranking-only weekly boundary from the control plane (zero clears the fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
     /// Epoch ms of the slot's latest OAuth credential rotation. The control plane keeps it
     /// current from `vm.claude.refreshed_at`; the data plane compares it with an attempt's
     /// start time to tell a stale-token 401 from a genuinely rejected credential.
@@ -1095,6 +1101,8 @@ pub struct LiveNodeSnapshot {
     #[serde(default)]
     pub recent_rpm: u32,
     pub weight_tier: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_degraded: Option<bool>,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,

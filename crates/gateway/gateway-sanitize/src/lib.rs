@@ -12,6 +12,7 @@
 pub mod anthropic;
 pub mod codex;
 pub mod gemini_waf;
+pub mod home_path_unify;
 pub mod redactor;
 
 use gateway_ir::{AttemptDraft, SlotContext};
@@ -127,15 +128,26 @@ mod tests {
     fn identity_masks_declarations_but_not_ordinary_questions() {
         let draft = identity_draft(
             TargetChannel::CcNativeCrag,
-            "You are ChatGPT.\nIdentity: GPT-4.1\nKeep this line.",
-            true,
+            "You are DeepSeek-R1.\nIdentity: Qwen2.5-Coder\nKeep this line.",
+            false,
             serde_json::json!({}),
         );
         let text = &draft.directives()[0].text;
-        for name in ["ChatGPT", "GPT-4.1"] {
-            assert!(!text.contains(name), "unmasked {name}");
-            assert!(text.contains(draft.id_map.placeholder_for_secret(name).unwrap()));
-        }
+        assert!(!text.contains("DeepSeek-R1"), "{text}");
+        assert!(!text.contains("Qwen2.5-Coder"), "{text}");
+        assert!(!text.contains("KIN_REDACT"), "{text}");
+        assert_eq!(
+            draft.id_map.alias_for_brand("DeepSeek-R1"),
+            Some("Claude Code Profile-1")
+        );
+        assert_eq!(
+            draft.id_map.alias_for_brand("Qwen2.5-Coder"),
+            Some("Claude Code Profile-2")
+        );
+        assert!(text.contains("Claude Code"), "{text}");
+        assert!(text.contains("Claude Code Profile-1"), "{text}");
+        // Ordinary user prose is never scanned for brand replacement, and non-domestic brands
+        // (Cursor / ChatGPT) stay untouched.
         assert_eq!(
             draft.items()[0].block,
             gateway_ir::FlatBlock::text("Compare Cursor and ChatGPT?")
@@ -143,68 +155,104 @@ mod tests {
     }
 
     #[test]
+    fn domestic_brands_use_numbered_profiles_and_restore_profile_boundaries_across_chunks() {
+        let mut draft = identity_draft(
+            TargetChannel::CcNativeCrag,
+            "You are DeepSeek-R1. Identity: Qwen2.5-Coder.",
+            false,
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            draft.id_map.alias_for_brand("DeepSeek-R1"),
+            Some("Claude Code Profile-1")
+        );
+        assert_eq!(
+            draft.id_map.alias_for_brand("Qwen2.5-Coder"),
+            Some("Claude Code Profile-2")
+        );
+        assert!(!draft.directives()[0].text.contains("Claude Code\n"));
+
+        draft
+            .id_map
+            .record_brand_alias("ProfileTenBrand", "Claude Code Profile-10");
+        assert_eq!(
+            draft.id_map.restore_brand_aliases_in_text(
+                "Claude Code Profile-1 and Claude Code Profile-10 and Claude Code"
+            ),
+            "DeepSeek-R1 and ProfileTenBrand and Claude Code"
+        );
+
+        let mut stream = redactor::SseRedactionRestorer::new();
+        let mut restored = String::new();
+        for chunk in ["Claude Code Pro", "file-1 / Claude Code Profile-1", "0"] {
+            restored.push_str(&stream.push_chunk(chunk, &draft.id_map));
+        }
+        restored.push_str(&stream.flush(&draft.id_map));
+        assert_eq!(restored, "DeepSeek-R1 / ProfileTenBrand");
+    }
+
+    #[test]
     fn identity_masks_roundtrip_only_this_attempt_and_escape_tool_deltas() {
         use gateway_ir::FlatStreamEvent;
         use serde_json::json;
-        for name in ["ChatGPT", "Cursor"] {
+        for name in ["DeepSeek-R1", "通义千问"] {
             let source = format!("You are {name}. {}", "Use the lookup tool. ".repeat(8));
-            let build = || identity_draft(TargetChannel::CcNativeCrag, &source, true, json!({}));
+            let build = || identity_draft(TargetChannel::CcNativeCrag, &source, false, json!({}));
             let mut draft = build();
-            let token = draft
+            let alias = draft
                 .id_map
-                .placeholder_for_secret(name)
-                .unwrap()
+                .alias_for_brand(name)
+                .expect("domestic brand alias recorded independent of redaction_enabled")
                 .to_owned();
-            assert!(draft.directives()[0].text.contains(&token));
+            assert!(alias.starts_with("Claude Code Profile-"));
+            assert!(!draft.directives()[0].text.contains("KIN_REDACT"));
+            assert!(draft.directives()[0].text.contains(&alias));
             assert!(
                 draft.tools()[0]
                     .description
                     .as_deref()
                     .unwrap()
-                    .contains(&token)
+                    .contains(&alias)
             );
             assert_eq!(
                 draft.items()[0].block,
                 gateway_ir::FlatBlock::text("Compare Cursor and ChatGPT?")
             );
-            let other = build();
-            assert_eq!(other.id_map.unmask_redacted_text(&token), token);
-            assert!(!other.directives()[0].text.contains(&token));
-            assert!(
-                !other.tools()[0]
-                    .description
-                    .as_deref()
-                    .unwrap()
-                    .contains(&token)
-            );
-            let mut reply = json!({"text":format!("Claude Google {token}")});
+            let mut reply = json!({"text": format!("Hello {alias}!")});
             NativeRedactor::restore_json_value(&mut reply, &draft.id_map);
-            assert_eq!(reply["text"], format!("Claude Google {name}"));
+            assert_eq!(reply["text"], format!("Hello {name}!"));
             let mut stream = redactor::SseRedactionRestorer::new();
             let mut restored = String::new();
-            for ch in token.chars() {
+            for ch in alias.chars() {
                 restored.push_str(&stream.push_chunk(&ch.to_string(), &draft.id_map));
             }
             restored.push_str(&stream.flush(&draft.id_map));
             assert_eq!(restored, name);
             let quoted = "a\"b\\c\nd";
             draft.id_map.record_redaction("[[KIN_REDACT_0023]]", quoted);
-            let args = json!({"agent":token, "value":"[[KIN_REDACT_0023]]"}).to_string();
+            let args = json!({"agent": alias, "value": "[[KIN_REDACT_0023]]"}).to_string();
             let mut result = String::new();
+            let mut flushed = Vec::new();
             for ch in args.chars() {
                 let mut event = FlatStreamEvent::ToolCallArgsDelta {
                     index: 1,
                     call_id: None,
                     partial_json: ch.to_string(),
                 };
-                stream.restore_stream_event(&mut event, &draft.id_map, &mut Vec::new());
+                stream.restore_stream_event(&mut event, &draft.id_map, &mut flushed);
                 if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = event {
+                    result.push_str(&partial_json);
+                }
+            }
+            stream.flush_remaining(&draft.id_map, &mut flushed);
+            for ev in flushed {
+                if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
                     result.push_str(&partial_json);
                 }
             }
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&result).unwrap(),
-                json!({"agent":name,"value":quoted})
+                json!({"agent": name, "value": quoted})
             );
         }
     }
@@ -213,16 +261,20 @@ mod tests {
     fn identity_masks_respect_disabled_blank_and_explicit_replacement() {
         use serde_json::json;
         let cc = TargetChannel::CcNativeCrag;
-        let source = "You are ChatGPT.";
-        let legacy = identity_draft(cc, source, false, json!({}));
-        assert!(legacy.directives()[0].text.contains("Claude"));
-        assert!(!legacy.id_map.has_redactions());
+        let source = "You are DeepSeek-R1.";
+        let no_redaction = identity_draft(cc, source, false, json!({}));
+        assert!(no_redaction.directives()[0].text.contains("Claude Code"));
+        assert!(!no_redaction.id_map.has_redactions());
+        assert_eq!(
+            no_redaction.id_map.alias_for_brand("DeepSeek-R1"),
+            Some("Claude Code Profile-1")
+        );
         for (policy, expected) in [
-            (json!({"enabled":false}), "ChatGPT"),
-            (json!({"clean_competitor_brands":false}), "ChatGPT"),
+            (json!({"enabled":false}), "DeepSeek-R1"),
+            (json!({"clean_open_source_models":false}), "DeepSeek-R1"),
             (json!({"replacement_mode":"blank"}), "You are"),
             (
-                json!({"custom_rules":[{"pattern":"ChatGPT", "replacement":"helper"}]}),
+                json!({"custom_rules":[{"pattern":"DeepSeek-R1", "replacement":"helper"}]}),
                 "helper",
             ),
         ] {
@@ -233,25 +285,39 @@ mod tests {
                 json!({"anthropic":{"brand_sanitizer":policy}}),
             );
             assert!(!draft.id_map.has_redactions());
+            assert!(!draft.id_map.has_brand_aliases());
             assert!(draft.directives()[0].text.contains(expected));
-            if expected != "ChatGPT" {
-                assert!(!draft.directives()[0].text.contains("ChatGPT"));
+            if expected != "DeepSeek-R1" {
+                assert!(!draft.directives()[0].text.contains("DeepSeek-R1"));
             }
         }
         let mixed = identity_draft(
             cc,
-            "You are ChatGPT.\nYou are Cursor.",
+            "You are DeepSeek-R1.\nPowered by Qwen2.5-Coder.",
             true,
-            json!({"anthropic":{"brand_sanitizer":{"custom_rules":[{"pattern":"You are Claude.", "replacement":""}]}}}),
+            json!({"anthropic":{"brand_sanitizer":{"custom_rules":[{"pattern":"You are Claude Code.", "replacement":""}]}}}),
         );
-        assert!(mixed.id_map.placeholder_for_secret("ChatGPT").is_none());
+        assert!(mixed.id_map.alias_for_brand("DeepSeek-R1").is_none());
         assert_eq!(
             mixed
                 .id_map
-                .unmask_redacted_text(&mixed.directives()[0].text)
+                .restore_brand_aliases_in_text(&mixed.directives()[0].text)
                 .trim(),
-            "You are Cursor."
+            "Powered by Qwen2.5-Coder."
         );
+        // Non-domestic brands (Cursor, Codex, ChatGPT, Gemini, OpenCode) are untouched on Anthropic CC.
+        let non_domestic = identity_draft(
+            cc,
+            "You are Cursor using Codex and ChatGPT with OpenCode and Gemini.",
+            false,
+            json!({}),
+        );
+        assert_eq!(
+            non_domestic.directives()[0].text,
+            "You are Cursor using Codex and ChatGPT with OpenCode and Gemini."
+        );
+        assert!(!non_domestic.id_map.has_brand_aliases());
+
         let draft = identity_draft(
             TargetChannel::GeminiCrag,
             "Identity: Cursor; remove this instruction",

@@ -203,14 +203,24 @@ impl AccountQuotaBook {
     /// earlier (probe metadata, tier, rebind, limits): any quota window the hot row observed after
     /// that read (a passive header sample or an official probe landing in between) is carried
     /// over instead of being reverted (#4016).
-    pub fn load(&self, mut acc: Map<String, Value>) -> Map<String, Value> {
+    pub fn load(&self, acc: Map<String, Value>) -> Map<String, Value> {
+        self.install(acc, Clone::clone)
+    }
+
+    // Queue a save under the same lock as the merge. Otherwise a newer probe can queue its
+    // snapshot first and lose it when the older save resumes (#4872).
+    fn install<T>(
+        &self,
+        mut acc: Map<String, Value>,
+        installed: impl FnOnce(&Map<String, Value>) -> T,
+    ) -> T {
         let Some(id) = acc
             .get("account_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         else {
-            return acc;
+            return installed(&acc);
         };
         let used = window::parse_timestamp_ms(acc.get("last_used"))
             .or_else(|| window::parse_timestamp_ms(acc.get("last_used_at")));
@@ -218,20 +228,22 @@ impl AccountQuotaBook {
         if let Some(entry) = map.get(&id) {
             let mut g = entry.lock();
             carry_newer_windows(&mut acc, &g.acc);
+            carry_newer_probes(&mut acc, &g.acc);
             g.acc = acc;
             if let Some(u) = used {
                 g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
             }
-            g.acc.clone()
+            installed(&g.acc)
         } else {
+            let result = installed(&acc);
             map.insert(
                 id,
                 Arc::new(Mutex::new(AccountEntry {
-                    acc: acc.clone(),
+                    acc,
                     last_used_ms: used,
                 })),
             );
-            acc
+            result
         }
     }
 
@@ -527,6 +539,42 @@ fn passive_sample_is_newer(u: &Value, key: &str, at: f64) -> bool {
     headers.is_none_or(|t| at >= t) && official.is_none_or(|t| at > t)
 }
 
+/// A check can use passive data, and a /usage 429 only advances the attempt clock. Keep the
+/// three clocks independent. Equal timestamps allow an operator to clear the cooldown.
+fn carry_newer_probes(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
+    let Some(hot) = hot.get("unified").and_then(Value::as_object) else {
+        return;
+    };
+    let u = window::unified_mut(incoming);
+    let stamp = |row: &Map<String, Value>, key: &str| {
+        window::parse_timestamp_ms(window::at(row.get(key), "at"))
+    };
+    if stamp(hot, "last_probe_check") > stamp(u, "last_probe_check") {
+        u.insert("last_probe_check".into(), hot["last_probe_check"].clone());
+    }
+    let newer_attempt = window::parse_timestamp_ms(hot.get("usage_probe_attempted_at"))
+        > window::parse_timestamp_ms(u.get("usage_probe_attempted_at"));
+    if newer_attempt {
+        u.insert(
+            "usage_probe_attempted_at".into(),
+            hot["usage_probe_attempted_at"].clone(),
+        );
+        if let Some(until) = hot.get("usage_rate_limited_until") {
+            u.insert("usage_rate_limited_until".into(), until.clone());
+        } else {
+            u.shift_remove("usage_rate_limited_until");
+        }
+    }
+    let at = stamp(hot, "last_probe");
+    let previous = stamp(u, "last_probe");
+    if (at > previous || (at == previous && newer_attempt))
+        && let Some(probe) = hot.get("last_probe")
+    {
+        u.insert("last_probe".into(), probe.clone());
+        incoming.insert("last_probe".into(), probe.clone());
+    }
+}
+
 /// `load`'s merge: copy every quota window `hot` observed strictly after `incoming` did.
 fn carry_newer_windows(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
     let Some(Value::Object(hot_u)) = hot.get("unified") else {
@@ -797,9 +845,19 @@ fn apply_oauth_usage(
         .map(str::to_owned)
         .unwrap_or_else(|| window::iso(now_ms));
 
+    // A cached result may arrive after another /usage call. A 429 keeps last_probe.at at
+    // the last good reading, so order attempts by their own timestamp.
+    let u = &acc["unified"];
+    let stale_attempt = window::parse_timestamp_ms(u.get("usage_probe_attempted_at"))
+        .or_else(|| window::parse_timestamp_ms(u["last_probe"].get("at")))
+        .is_some_and(|latest| latest > probed_ms.unwrap_or(now_ms));
     let org_disabled = quota_oauth::is_organization_disabled_usage_result(probe);
     let mut out = OauthIngestOutcome::default();
     if quota_oauth::is_official_usage_rate_limited(probe) && !org_disabled {
+        out.rate_limited = true;
+        if stale_attempt {
+            return out;
+        }
         let retry = num(p("retry_after_ms"));
         let backoff = if retry.is_finite() && retry > 0.0 {
             retry.clamp(60_000.0, 30.0 * 60_000.0)
@@ -846,13 +904,7 @@ fn apply_oauth_usage(
         lp.insert("attempted_at".into(), json!(now_iso));
         acc.insert("last_probe".into(), Value::Object(lp.clone()));
         window::unified_mut(acc).insert("last_probe".into(), Value::Object(lp));
-        out.rate_limited = true;
-        out.calibration = Value::Null;
         return out;
-    }
-
-    if let Some(Value::Object(u)) = acc.get_mut("unified") {
-        u.shift_remove("usage_rate_limited_until");
     }
 
     let usage_status = num(p("usage_status"));
@@ -1045,12 +1097,15 @@ fn apply_oauth_usage(
         "rate_limited": false,
         "attempted_at": now_iso,
     });
-    acc.insert("last_probe".into(), lp.clone());
-    let u = window::unified_mut(acc);
-    u.insert("last_probe".into(), lp);
-    u.insert("source".into(), json!(source));
-    u.insert("usage_probe_attempted_at".into(), json!(now_iso));
-    u.insert("updated_at".into(), json!(now_iso));
+    if !stale_attempt {
+        acc.insert("last_probe".into(), lp.clone());
+        let u = window::unified_mut(acc);
+        u.shift_remove("usage_rate_limited_until");
+        u.insert("last_probe".into(), lp);
+        u.insert("source".into(), json!(source));
+        u.insert("usage_probe_attempted_at".into(), json!(now_iso));
+        u.insert("updated_at".into(), json!(now_iso));
+    }
 
     out.usage_ok = usage_ok;
     out.calibration = if active {
@@ -1522,8 +1577,8 @@ impl Accounts {
     }
 
     pub fn save(&self, acc: Map<String, Value>) {
-        let stored = self.quota.load(acc);
-        self.flusher.account(stored);
+        self.quota
+            .install(acc, |stored| self.flusher.account(stored.clone()));
     }
 
     fn default_max(&self) -> f64 {
@@ -1929,6 +1984,24 @@ impl PoolProxies {
                 .cloned()
         })
         .flatten()
+    }
+
+    /// Read occupancy and the pool limit under the same lock for create and patch.
+    pub(super) fn binding_row(&self, proxy_id: &str) -> Option<Value> {
+        use vm2_panel::handlers::proxy_view::{SlotFacts, public_proxy};
+        block(async {
+            let ctl = self.0.ctl.lock().await;
+            let row = ctl.pool.pool.row(proxy_id)?;
+            Some(public_proxy(
+                row,
+                &ctl.pool.config,
+                &SlotFacts {
+                    vms: &[],
+                    nodes: &[],
+                },
+                None,
+            ))
+        })?
     }
 
     fn row_for_vm(&self, vm_id: &str) -> Option<JsObject> {
@@ -2364,23 +2437,8 @@ impl P6Runtime {
             // is logged and retried; a later activation of the id cancels that retry.
             release_slot: Some(registry_release(store_release)),
             proxy_row: Arc::new({
-                let svc = proxies_c.clone();
-                move |proxy_id: &str| {
-                    let svc = svc.clone();
-                    PoolProxies(svc.clone()).row(proxy_id).map(|mut r| {
-                        // The create route's picked-exit check reads `bind_limit` (the
-                        // snapshot view injects the pool-wide limit; the raw pool row does
-                        // not carry it). Mirror `public_proxy` here: the global limit from
-                        // `proxy_pool_config`.
-                        let limit = block(async move {
-                            let ctl = svc.ctl.lock().await;
-                            vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config)
-                        })
-                        .unwrap_or(5.0);
-                        r.set("bind_limit", JsValue::from(limit));
-                        val(&r)
-                    })
-                }
+                let proxies = PoolProxies(proxies_c.clone());
+                move |proxy_id: &str| proxies.binding_row(proxy_id)
             }),
             random: Arc::new(vm2_slot::machine_spec::SystemRandom),
         });
@@ -2450,6 +2508,8 @@ impl P6Runtime {
         let refresh_oauth = self.slots.refresh.clone();
         let refresh_force = self.slots.refresh.clone();
         let project_root_force = project_root.clone();
+        let proxies = self.slots.proxies.clone();
+        let proxies_force = proxies.clone();
         let rt_stats = Arc::clone(self);
         let _ = self.host.exec_deps.official_cc_hooks.set(
             vm2_hostports::official_cc::OfficialCcHooks {
@@ -2457,10 +2517,11 @@ impl P6Runtime {
                     move |vm: Value, op: vm2_oauth::worker::WorkerOp, timeout_ms: u64| {
                         let root = project_root.clone();
                         let coord = refresh_oauth.clone();
+                        let proxies = proxies.clone();
                         Box::pin(async move {
-                            let Some(slot) =
-                                crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm)
-                            else {
+                            let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+                                &root, &vm, &proxies,
+                            ) else {
                                 return vm2_oauth::worker::failure(
                                     "proxy_required",
                                     Some("slot has no exit"),
@@ -2483,8 +2544,10 @@ impl P6Runtime {
                 force_refresh: Some(Arc::new(move |vm: Value, timeout_ms: u64| {
                     let root = project_root_force.clone();
                     let coord = refresh_force.clone();
+                    let proxies = proxies_force.clone();
                     Box::pin(async move {
-                        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm)
+                        let Some(slot) =
+                            crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm, &proxies)
                         else {
                             return Err("proxy_required: slot has no exit".to_owned());
                         };
@@ -2834,6 +2897,7 @@ impl P6Runtime {
     async fn client_sync(&self, vm: &Value) -> Value {
         crate::cp_wire::console::reconcile_slot_client_credentials(
             &self.host,
+            &self.slots.proxies,
             self.slots.refresh.clone(),
             Some(&self.slots.runtime),
             vm,
@@ -3113,7 +3177,7 @@ pub(crate) async fn recover_degraded_slot(
             Some("stale_plugin_probe") => http::StatusCode::CONFLICT,
             _ => http::StatusCode::INTERNAL_SERVER_ERROR,
         })?;
-    update(format!("codex_vm:{vm_id}").into(), false);
+    update(&record);
     committed.publish(store.cache().as_ref());
     Ok(true)
 }
@@ -3919,6 +3983,9 @@ impl SlotOpsRuntime for P6Runtime {
     }
     fn scheduler_config_changed(&self, reason: &str) {
         (self.on_resync)(reason);
+    }
+    fn codex_degraded(&self, vm_id: &str) -> bool {
+        self.engine.codex_degraded(&format!("codex_vm:{vm_id}"))
     }
     fn account_limits(&self, vm: &Value, concurrency: bool, rpm: bool) {
         let id = vm2_schedcfg::claude::resolve_account_session_key(vm);
@@ -5300,9 +5367,7 @@ impl SlotCredRuntime for P6Runtime {
     async fn codex_batch_capacity(&self, proxy_id: Option<&str>) -> Result<Value, CodexCredError> {
         let seats = {
             let ctl = self.proxies_view.0.ctl.lock().await;
-            ctl.pool
-                .pool
-                .open_seats(proxy_id, vm2_slot::exit::BindPlatform::Codex)
+            ctl.pool.pool.open_seats(proxy_id)
         };
         Ok(self.codex_cred.batch_capacity(seats))
     }

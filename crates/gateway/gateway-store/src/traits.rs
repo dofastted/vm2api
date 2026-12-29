@@ -1,10 +1,11 @@
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
-    InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
-    RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskDynamicRuleRecord,
-    RiskPrincipal, RoutingSnapshot, RpmCheckResult, RpmReservation, ToolContinuationRecord,
-    UpsertDynamicRuleInput, UsageLogRow, ViolationEvent, VmRuntimeRecord,
+    GeminiEnvHostProfile, InflightMeta, KeyRecentCursor, KeyRecentRequestsPage,
+    KeyUsagePeriodBucket, KeyUsagePeriodSpec, RefusalPolicySnapshot, RequestAttemptRow,
+    RequestDebugRow, RiskDynamicRuleRecord, RiskPrincipal, RoutingSnapshot, RpmCheckResult,
+    RpmReservation, ToolContinuationRecord, UpsertDynamicRuleInput, UsageLogRow, ViolationEvent,
+    VmRuntimeRecord,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -301,6 +302,11 @@ pub trait FleetSnapshotStore: Send + Sync {
     fn gemini_models(&self, _node_key: &str) -> Option<Arc<Vec<String>>> {
         None
     }
+    /// Runtime OS family and guest home/work paths reported by the Gemini host (`POST /list`)
+    /// for a `gemini_env:*` node. `None` before the first host sync or for non-Gemini nodes.
+    fn gemini_host_profile(&self, _node_key: &str) -> Option<Arc<GeminiEnvHostProfile>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -335,6 +341,11 @@ pub trait LogSink: Send + Sync {
 #[async_trait]
 pub trait RiskDataStore: Send + Sync {
     fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot>;
+
+    /// A cached match alone cannot authorize skipping review after a revocation.
+    async fn confirm_jev_only_exemption(&self, _key_id: &str) -> bool {
+        false
+    }
 
     async fn find_device_or_session_ban(
         &self,

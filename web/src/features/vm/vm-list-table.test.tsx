@@ -12,6 +12,7 @@ import {
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
 import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
+import { MobileVmRows } from '@/features/mobile/vm-rows'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
 import { geminiSlot } from './gemini-slot'
@@ -65,6 +66,8 @@ import {
   writeFirstColWidth,
   writeHiddenCols,
 } from './vm-table-columns'
+import { VmTree } from './vm-tree'
+import { buildTree, parseTreePrefs } from './vm-tree-model'
 
 let mockIsMobile = false
 vi.mock('@/hooks/use-mobile', () => ({
@@ -198,6 +201,129 @@ const headersOf = (markup: string) =>
   [...markup.matchAll(/role="columnheader" data-col-id="([^"]+)"/g)].map(
     (m) => m[1]
   )
+
+describe('Codex 积分和重置券快照', () => {
+  const weekly: Vm = {
+    id: 'vm-01',
+    platform: 'openai',
+    has_token: true,
+    codex_usage: { windows: [{ id: '7d', label: '7d', used_percent: 30 }] },
+  }
+  const tree = (vm: Vm, detail: boolean) => (
+    <VmTree
+      tree={buildTree([vm], parseTreePrefs(null), false)}
+      groupBy='node'
+      detail={detail}
+      showSlotCode
+      collapsed={[]}
+      openId={null}
+      onOpen={noop}
+      onCollapse={noop}
+      onMove={noop}
+    />
+  )
+
+  it.each([
+    ['简洁方格', (vm: Vm) => tree(vm, false)],
+    ['详细方格', (vm: Vm) => tree(vm, true)],
+    ['简洁列表', (vm: Vm) => <Brief vms={[vm]} />],
+    [
+      '手机列表',
+      (vm: Vm) => (
+        <MobileVmRows vms={[vm]} showCode openId={null} onOpen={noop} />
+      ),
+    ],
+    ['详细表格', (vm: Vm) => <Table scope='gpt' vms={[vm]} />],
+  ] as const)(
+    '%s 在仅周额度时也只读展示上次余额、查询时间和零张券',
+    (_, view) => {
+      const markup = html(
+        view({
+          ...weekly,
+          codex_credits: {
+            balance: '1250.50',
+            has_credits: true,
+            fetched_at: Date.now() - 12 * 60_000,
+          },
+          reset_credits: { available_count: 0 },
+        })
+      )
+      const text = textOf(markup)
+      expect(text).toContain('70%')
+      expect(text).toContain('1,250.50 积分')
+      expect(text).toContain('待刷新')
+      expect(text).toContain('12 分钟前')
+      expect(text).toContain('0 张')
+      expect(text).not.toMatch(/使用重置券|刷新额度和积分/)
+    }
+  )
+
+  it('两项分别区分零和未查询，过期零余额不冒充实时读数', () => {
+    const zero = render({
+      ...weekly,
+      codex_credits: {
+        balance: 0,
+        has_credits: false,
+        fetched_at: Date.now() - 11 * 60_000,
+      },
+      reset_credits: {},
+    })
+    expect(textOf(cellOf(zero, 'credits'))).toMatch(/0 积分.*待刷新/)
+    expect(textOf(cellOf(zero, 'resetCredits'))).toContain('未查询')
+    const vouchers = html(
+      <Brief vms={[{ ...weekly, reset_credits: { available_count: 2 } }]} />
+    )
+    expect(textOf(vouchers)).toMatch(/积分\s+未查询.*重置券\s+2 张/)
+    const unknown = html(tree(weekly, false))
+    expect(textOf(unknown)).toMatch(/积分\s+未查询.*重置券\s+未查询/)
+    const partial = render({ ...weekly, codex_credits: {} })
+    expect(textOf(cellOf(partial, 'credits'))).toContain('未查询')
+    const fresh = render({
+      ...weekly,
+      codex_credits: { balance: '0', fetched_at: Date.now() - 60_000 },
+    })
+    expect(textOf(cellOf(fresh, 'credits'))).toMatch(/0 积分.*1 分钟前/)
+    expect(textOf(cellOf(fresh, 'credits'))).not.toContain('待刷新')
+  })
+
+  it('混合表按数值排序，缺值在后，非 Codex 显示横线，列设置可以单独隐藏', () => {
+    const vms: Vm[] = [
+      { id: 'other', platform: 'anthropic', has_token: true },
+      {
+        ...weekly,
+        id: 'a',
+        codex_credits: { balance: '9' },
+        reset_credits: { available_count: 10 },
+      },
+      {
+        ...weekly,
+        id: 'b',
+        codex_credits: { balance: '180' },
+        reset_credits: { available_count: 0 },
+      },
+    ]
+    const sorted = (key: string) =>
+      html(<Table vms={vms} sort={[{ key, dir: -1 }]} />)
+    const credits = sorted('credits')
+    expect(textOf(credits)).toContain('Codex 积分')
+    expect(textOf(credits)).toContain('可用重置券')
+    const ids = (markup: string) =>
+      [...markup.matchAll(/data-vm-row="([^"]+)"/g)].map((m) => m[1])
+    expect(ids(credits)).toEqual(['b', 'a', 'other'])
+    expect(ids(sorted('resetCredits'))).toEqual(['a', 'b', 'other'])
+    for (const id of ['credits', 'resetCredits']) {
+      expect(textOf(`<div ${cellOf(credits, id, 'other')}`).trim()).toBe('—')
+      expect(headersOf(render({}, { scope: 'claude' }))).not.toContain(id)
+      expect(headersOf(render({}, { scope: 'gemini' }))).not.toContain(id)
+    }
+    const hidden = withStorage(
+      { [COL_HIDDEN_STORAGE_KEY]: '["credits"]' },
+      () => render(weekly, { scope: 'gpt' })
+    )
+    expect(headersOf(hidden)).not.toContain('credits')
+    expect(headersOf(hidden)).toContain('resetCredits')
+  })
+})
 
 describe('顶部态势', () => {
   it('names the Shanghai-calendar spend as Beijing time and counts a shared account once', () => {
@@ -585,18 +711,21 @@ describe('VM scheduling priority', () => {
   )
 
   it.each(['anthropic', 'openai'] as const)(
-    'shows and edits the same %s priority throughout the panel',
+    'keeps %s priority consistent across list, detail and editor',
     (platform) => {
       const vm: Vm = {
         id: 'vm-01',
         platform,
-        schedule_level: 8,
-        schedule_level_mode: 'manual',
+        schedule_level: platform === 'openai' ? 1 : 8,
+        schedule_level_mode: platform === 'openai' ? 'fixed' : 'manual',
         weight: 42,
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      expect(cellOf(list, 'sched')).toContain('<b>P8</b> <small>手动</small>')
+      const label = platform === 'openai' ? '降智固定' : '手动'
+      expect(cellOf(list, 'sched')).toContain(
+        `<b>P${vm.schedule_level}</b> <small>${label}</small>`
+      )
       expect(list).not.toMatch(/等级|权重/)
 
       const detail = renderToStaticMarkup(
@@ -605,15 +734,25 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(detail).toContain('>调度优先级</span>')
-      expect(detail).toContain('>8 · 手动</span>')
+      expect(detail).toContain(`>${vm.schedule_level} · ${label}</span>`)
 
       const editor = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor vm={vm} />
         </QueryClientProvider>
       )
-      expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      const priority = 'role="radiogroup" aria-label="调度优先级"'
+      if (platform === 'openai') {
+        expect(editor).not.toContain(priority)
+        expect(editor).toContain('降智固定为 1')
+        const draft = draftOf(vm)
+        draft.level = 10
+        draft.weight = { own: true, value: 17 }
+        expect(patchOf(vm, draft)).toEqual({ weight: 17 })
+      } else {
+        expect(editor).toContain(priority)
+        expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      }
       const limits = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor

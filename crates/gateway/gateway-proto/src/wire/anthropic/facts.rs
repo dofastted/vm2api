@@ -575,7 +575,7 @@ pub(super) fn extract_anthropic_facts_streaming(
     raw: &[u8],
     headers: &HeaderMap,
     count_tokens: bool,
-) -> Result<RoutingFacts, WireError> {
+) -> Result<(RoutingFacts, Option<bool>), WireError> {
     struct TopVisitor;
     impl<'de> Visitor<'de> for TopVisitor {
         type Value = AnthropicStreamingFacts;
@@ -824,7 +824,9 @@ pub(super) fn extract_anthropic_facts_streaming(
     facts.has_remote_images = sf.has_remote_images;
     facts.has_sealed_context = sf.has_sealed_context;
 
-    Ok(facts)
+    // A proxied client can be recognized even when no CCH was supplied.
+    let cch = (!detailed.billing.cch.is_empty()).then_some(detailed.billing.cch_verified);
+    Ok((facts, cch))
 }
 
 pub(super) fn append_system_value_to_preview(sys: &Value, preview: &mut BoundedPreviewBuffers) {

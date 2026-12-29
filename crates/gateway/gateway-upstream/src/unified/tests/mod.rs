@@ -558,3 +558,18 @@ fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized()
 fn bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory() {
     caller_paths_4806::bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory();
 }
+
+#[tokio::test]
+async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn() {
+    caller_paths_4806::home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn().await;
+}
+
+#[tokio::test]
+async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_exempt() {
+    caller_paths_4806::home_path_unify_e2e_codex_incremental_gemini_and_api_direct_exempt().await;
+}
+
+#[tokio::test]
+async fn home_path_unify_e2e_six_bug_regressions() {
+    caller_paths_4806::home_path_unify_e2e_six_bug_regressions().await;
+}

@@ -1169,7 +1169,7 @@ describe('CRAG buyer presentation and activation wire', () => {
       )
       .mockRejectedValueOnce(
         new ApiError(
-          '宿主机尚未安装可信的 CRAGGemini 加密载荷，请前往「设置 → Gemini 维护」安装或修复后再试。',
+          'CRAGGemini 加密载荷或发行公钥未通过校验，请前往「设置 → Gemini 维护」修复后再试。',
           409,
           'gemini_subscription_package_unready'
         )
@@ -1182,7 +1182,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
 
     const html = render()
-    expect(html).toContain('宿主机尚未安装可信的 CRAGGemini 加密载荷')
+    expect(html).toContain('CRAGGemini 加密载荷或发行公钥未通过校验')
     expect(html).not.toContain('此码不可用于本机订阅或已失效')
     expect(state.hostInput?.value).toBe(code)
   })

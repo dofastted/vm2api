@@ -80,6 +80,31 @@ async fn assert_inbound_gate_log(
     (usage.clone(), body)
 }
 
+#[tokio::test]
+async fn claude_native_fidelity_relay_headers_alone_do_not_grant_admission() {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("user-agent", "synthetic-relay/1"),
+        ("x-app", "cli"),
+        ("x-stainless-lang", "js"),
+        ("anthropic-beta", "claude-code-20250219"),
+        (
+            "x-claude-code-session-id",
+            "11111111-1111-4111-8111-111111111111",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    let (_, body) = assert_inbound_gate_log(
+        "relay-unverified",
+        headers,
+        br#"{"model":"claude-haiku-4-5","max_tokens":128,"messages":[{"role":"user","content":"test"}]}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(body["error"]["code"], "claude_code_only");
+}
+
 pub(super) async fn inbound_gate_log_claude_code_only_rejection() {
     let (usage, body) = assert_inbound_gate_log(
         "req_cco",
@@ -285,6 +310,7 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
                 "claude_code_only": true,
                 "count_tokens": true,
                 "count_tokens_mode": "passthrough",
+                "home_path_unify": false,
                 "blocked_clients": { "openclaw": true }
             },
             "anthropic": {

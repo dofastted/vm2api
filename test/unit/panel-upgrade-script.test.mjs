@@ -774,17 +774,25 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with the g
   const match = vm2apiBlock.match(/^\s+stop_grace_period:\s*\$\{VM2API_STOP_GRACE_PERIOD:-(\d+)s\}/m)
   assert.ok(match, 'expected vm2api stop_grace_period default in docker-compose.yml')
   const defaultStopGraceSec = Number(match[1])
-  // kin-gateway drains in-flight requests (KIN_SHUTDOWN_DRAIN_TIMEOUT_MS) before its background jobs (3s).
+  // kin-gateway waits for requests (KIN_SHUTDOWN_DRAIN_TIMEOUT_MS), then settles and exits (FINISH_BUDGET).
   const gatewayConfig = fs.readFileSync(
     path.resolve(import.meta.dirname, '../../crates/gateway/gateway-bin/src/config.rs'),
     'utf8',
   )
   const drainMs = gatewayConfig.match(/KIN_SHUTDOWN_DRAIN_TIMEOUT_MS"\)[\s\S]*?unwrap_or\(([\d_]+)\)/)?.[1]
   assert.ok(drainMs, 'expected the gateway drain default in config.rs')
-  const standaloneWorstCaseSec = Math.ceil(Number(drainMs.replaceAll('_', '')) / 1000) + 3
+  const shutdown = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../../crates/gateway/gateway-bin/src/shutdown.rs'),
+    'utf8',
+  )
+  const finishSec = Number(shutdown.match(/FINISH_BUDGET: Duration = Duration::from_secs\((\d+)\)/)?.[1])
+  assert.ok(finishSec, 'expected the finish budget in shutdown.rs')
+  const standaloneWorstCaseSec = Math.ceil(Number(drainMs.replaceAll('_', '')) / 1000) + finishSec
+  const bgDeploy = fs.readFileSync(path.resolve(import.meta.dirname, '../../deploy/bluegreen/bg-deploy.sh'), 'utf8')
+  assert.ok(Number(bgDeploy.match(/^SETTLE_GRACE=(\d+)$/m)?.[1]) >= finishSec + 3, 'the second signal leaves time')
   assert.equal(defaultStopGraceSec, 45)
   assert.ok(
-    defaultStopGraceSec >= standaloneWorstCaseSec,
+    defaultStopGraceSec >= standaloneWorstCaseSec + 3,
     `stop_grace_period (${defaultStopGraceSec}s) must cover standalone shutdown budget (${standaloneWorstCaseSec}s)`,
   )
 

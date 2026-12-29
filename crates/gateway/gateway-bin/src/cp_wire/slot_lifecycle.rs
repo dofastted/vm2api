@@ -774,9 +774,11 @@ impl SlotJudgeRuntime for GatewaySlotJudgeRuntime {
             });
         };
         let vm = to_serde(&JsValue::Object(vm_js));
-        let Some(slot) =
-            crate::cp_wire::refresh_record::oauth_slot_ref(&self.slots.project_root, &vm)
-        else {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.slots.project_root,
+            &vm,
+            &self.slots.proxies,
+        ) else {
             return json!({
                 "ok": false,
                 "inconclusive": true,

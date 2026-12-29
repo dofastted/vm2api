@@ -714,7 +714,7 @@ impl PelicanBicycleMonitor {
                     "proxy_host": slot.proxy_host,
                     "proxy_port": slot.proxy_port,
                     "proxy_label": slot.proxy_label,
-                    "schedule_level": slot.schedule_level,
+                    "schedule_level": if deg.is_some_and(crate::openai_degraded::needs_recovery) { Some(1) } else { slot.schedule_level },
                     "plan_type": slot.plan_type,
                     "status": st.map_or("unknown", |r| r.status.as_str()),
                     "consecutive_degraded": st.map_or(0, |r| r.consecutive_degraded),

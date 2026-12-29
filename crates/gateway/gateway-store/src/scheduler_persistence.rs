@@ -646,6 +646,18 @@ impl SchedulerPersistenceStore {
         &self,
         batch: &DrainResponse,
     ) -> Result<DrainOutcome, StoreError> {
+        let mut client = None;
+        let outcome = self.persist_drain_with(&mut client, batch).await;
+        // Not reached when a stop or a handover gives up on it.
+        drop(client.map(crate::db::InUse::release));
+        outcome
+    }
+
+    async fn persist_drain_with(
+        &self,
+        client: &mut Option<crate::db::InUse>,
+        batch: &DrainResponse,
+    ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
@@ -726,11 +738,12 @@ impl SchedulerPersistenceStore {
 
         match &self.db {
             StoreDatabase::Postgres(pool) => {
-                let mut client = pool
+                let taken = pool
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
                 let tx = client
+                    .insert(crate::db::InUse::new(taken))
                     .transaction()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;

@@ -26,6 +26,7 @@ use super::{
     restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
     trim_compact_flat_draft, validate_gemini_tool_history_strictly_paired,
 };
+use scheduler_core::engine::CodexTurn;
 
 pub(super) fn is_model_only_from_overlay(
     snap: &scheduler_core::snapshot::IndexedSnapshot,
@@ -39,7 +40,13 @@ pub(super) fn is_model_only_from_overlay(
 
 // Only inline text history can move without resolving response, tool or file ownership.
 fn self_contained_responses_history(body: &Value) -> bool {
-    if body.get("store") != Some(&Value::Bool(false))
+    body.get("store") == Some(&Value::Bool(false))
+        && body["input"].is_array()
+        && inline_text_history(body)
+}
+
+fn inline_text_history(body: &Value) -> bool {
+    if body.get("store").is_some_and(|v| v != false)
         || body.get("generate").is_some_and(|v| v != true)
         || body.get("background").is_some_and(|v| v != false)
         || body.get("tools").is_some_and(|tools| {
@@ -65,7 +72,9 @@ fn self_contained_responses_history(body: &Value) -> bool {
         return false;
     }
     let Some(items) = body.get("input").and_then(Value::as_array) else {
-        return false;
+        return body["input"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty());
     };
     let mut saw_user = false;
     for item in items {
@@ -102,6 +111,298 @@ fn self_contained_responses_history(body: &Value) -> bool {
     items.last().is_some_and(|item| item["role"] == "user")
 }
 
+// Only declarations. A tool invocation, result, file or hosted resource is
+// never evidence that a second independent turn can run on this account.
+fn cli_declaration(tool: &Value) -> bool {
+    let function = |t: &Value| {
+        t["type"] == "function"
+            && t["name"].is_string()
+            && only_keys(
+                t,
+                &[
+                    "type",
+                    "name",
+                    "description",
+                    "parameters",
+                    "strict",
+                    "defer_loading",
+                ],
+            )
+    };
+    match tool["type"].as_str() {
+        Some("namespace") => {
+            only_keys(tool, &["type", "name", "description", "tools"])
+                && tool["name"].is_string()
+                && tool["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().all(function))
+        }
+        Some("web_search") => {
+            only_keys(tool, &["type", "external_web_access"])
+                && tool
+                    .get("external_web_access")
+                    .is_none_or(Value::is_boolean)
+        }
+        _ => function(tool),
+    }
+}
+
+fn only_keys(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| obj.keys().all(|k| keys.contains(&k.as_str())))
+}
+
+fn cli_message(item: &Value) -> bool {
+    let assistant = item["role"] == "assistant";
+    item["type"] == "message"
+        && only_keys(item, &["type", "id", "role", "status", "content"])
+        && matches!(
+            item["role"].as_str(),
+            Some("developer" | "system" | "user" | "assistant")
+        )
+        && item["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("msg_") && id.len() > 4)
+        && item.get("status").is_none_or(|s| s == "completed")
+        && item["content"].as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts.iter().all(|p| {
+                    only_keys(p, &["type", "text", "annotations"])
+                        && p["type"]
+                            == if assistant {
+                                "output_text"
+                            } else {
+                                "input_text"
+                            }
+                        && p["text"].as_str().is_some_and(|t| !t.is_empty())
+                        && p.get("annotations")
+                            .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty))
+                })
+        })
+}
+
+// Hash the unmodified, complete history, including message IDs. A marker
+// only identifies a prefix boundary. The scheduler must own a matching
+// one-shot cancellation for this authenticated key, pool, session and grant.
+fn cli_turn(
+    body: &Value,
+    owner: &str,
+    machine: Option<&CompactString>,
+    model: &str,
+) -> Option<CodexTurn> {
+    use sha2::{Digest, Sha256};
+    let items = body["input"].as_array()?;
+    let meta = &body["client_metadata"];
+    if owner.is_empty()
+        || body["store"] != false
+        || items.last()?["role"] != "user"
+        || !only_keys(
+            body,
+            &[
+                "model",
+                "stream",
+                "store",
+                "input",
+                "instructions",
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "reasoning",
+                "include",
+                "prompt_cache_key",
+                "client_metadata",
+                "service_tier",
+                "type",
+            ],
+        )
+        || body.get("type").is_some_and(|t| t != "response.create")
+        || body.get("tool_choice").is_some_and(|t| t != "auto")
+        || body.get("instructions").is_some_and(|i| !i.is_string())
+        || !only_keys(
+            meta,
+            &[
+                "session_id",
+                "thread_id",
+                "x-codex-window-id",
+                "x-codex-installation-id",
+                "x-codex-turn-metadata",
+                "turn_id",
+                "root_turn_id",
+                "originator",
+            ],
+        )
+        || !body["tools"].as_array()?.iter().all(cli_declaration)
+        || !items.iter().all(cli_message)
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            "codex-cli",
+            owner,
+            machine,
+            model,
+            meta["session_id"].as_str()?,
+            meta["thread_id"].as_str()?,
+            meta["x-codex-window-id"].as_str()?,
+            meta["x-codex-installation-id"].as_str()?,
+            &body["prompt_cache_key"],
+            &body["instructions"],
+            &body["tools"],
+        ),
+    )
+    .ok()?;
+    let mut prefix = None;
+    let mut interrupted = false;
+    for (i, item) in items.iter().enumerate() {
+        if i + 2 == items.len() && i > 0 && items[i - 1]["role"] == "user" {
+            interrupted = item["role"] == "user"
+                && item["content"].as_array()?.len() == 1
+                && item["content"][0]["text"].as_str().is_some_and(|text| {
+                    text.starts_with("<turn_aborted>\n") && text.ends_with("\n</turn_aborted>")
+                });
+            if interrupted || item["role"] == "assistant" {
+                prefix = Some(hash.clone().finalize().into());
+            }
+        }
+        serde_json::to_writer(&mut hash, item).ok()?;
+    }
+    Some(CodexTurn::Cli {
+        current: hash.finalize().into(),
+        prefix,
+        interrupted,
+    })
+}
+
+impl AcquireRequestBuildCtx<'_> {
+    pub(super) fn codex_turn(&self, req: &AcquireRequest, auxiliary: bool) -> Option<CodexTurn> {
+        use sha2::{Digest, Sha256};
+        let body = self.inbound_body_json;
+        if req.skip_session_gate
+            || self.model_family != ModelFamily::Openai
+            || self.inbound_proto != WireProtocol::OpenAiResponses
+        {
+            return None;
+        }
+        if self.has_previous_response_id
+            || self.is_tool_continuation
+            || self.has_trailing_tool_results
+            || self.codex_slot_pin.is_some()
+            || self.ctx.headers.contains_key("x-codex-turn-state")
+        {
+            return Some(CodexTurn::Serial);
+        }
+        if !req.self_contained_responses && !inline_text_history(body) {
+            if !auxiliary
+                && req.attempt_no == 1
+                && self.facts.stream
+                && self.effective_parent_session_id.is_none()
+                && let Some(owner) = self.ctx.api_key.owner_id.as_deref()
+                && let Some(turn) = cli_turn(body, owner, self.machine_id, self.sched_model)
+            {
+                return Some(turn);
+            }
+            return Some(CodexTurn::Serial);
+        }
+        if auxiliary
+            || req.attempt_no != 1
+            || !self.facts.stream
+            || self.effective_parent_session_id.is_some()
+        {
+            return None;
+        }
+        // Only the digest survives cancellation. A retry can repeat the input or
+        // append partial assistant output and a new user message to that history.
+        let mut history = Sha256::new();
+        serde_json::to_writer(
+            &mut history,
+            &(self.machine_id, self.sched_model, &body["instructions"]),
+        )
+        .ok()?;
+        let mut previous = None;
+        if let Some(items) = body["input"].as_array() {
+            for (i, item) in items.iter().enumerate() {
+                serde_json::to_writer(&mut history, item).ok()?;
+                if item["role"] == "user" && i + 1 < items.len() {
+                    previous = Some(history.clone().finalize().into());
+                }
+            }
+        } else {
+            serde_json::to_writer(&mut history, &body["input"]).ok()?;
+        }
+        Some(CodexTurn::Text {
+            current: history.finalize().into(),
+            previous,
+        })
+    }
+}
+
+#[test]
+fn cli_resume_fingerprints_the_full_history_without_rewriting_it() {
+    use serde_json::json;
+    let user = |id: &str, text: &str| json!({"type":"message","role":"user","id":id,"content":[{"type":"input_text","text":text}]});
+    let mut body = json!({"store":false,"stream":true,"input":[user("msg_first","question")],
+        "tools":[{"type":"namespace","name":"local","tools":[{"type":"function","name":"read"}]},{"type":"web_search","external_web_access":false}],
+        "client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"win","x-codex-installation-id":"install"}});
+    let classify = |value: &Value, owner: &str| cli_turn(value, owner, None, "gpt-5.4");
+    let Some(CodexTurn::Cli { current, .. }) = classify(&body, "caller") else {
+        panic!()
+    };
+    body["input"].as_array_mut().unwrap().extend([
+        user("msg_abort", "<turn_aborted>\ninterrupted\n</turn_aborted>"),
+        user("msg_next", "continue"),
+    ]);
+    let original = body.clone();
+    let matches = |value: &Value, owner: &str| matches!(classify(value,owner),Some(CodexTurn::Cli {prefix:Some(prefix),interrupted:true,..}) if prefix==current);
+    assert!(matches(&body, "caller"));
+    assert_eq!(body, original);
+    assert!(!matches(&body, "other"));
+    assert!(!inline_text_history(&body));
+    for path in [
+        "/client_metadata/thread_id",
+        "/client_metadata/x-codex-installation-id",
+        "/input/0/id",
+        "/input/0/content/0/text",
+        "/input/1/content/0/text",
+        "/tools/0/name",
+    ] {
+        let mut changed = body.clone();
+        *changed.pointer_mut(path).unwrap() = json!("msg_other");
+        assert!(!matches(&changed, "caller"), "{path}");
+    }
+    for extra in [
+        json!({"previous_response_id":"resp_other"}),
+        json!({"conversation":"c"}),
+        json!({"turn_state":"state"}),
+        json!({"encrypted_content":"opaque"}),
+        json!({"tools":[{"type":"namespace","name":"a","tools":[{"type":"file_search"}]}]}),
+        json!({"tools":[{"type":"web_search","id":"ws_1"}]}),
+    ] {
+        let mut invalid = body.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(classify(&invalid, "caller").is_none());
+    }
+    for item in [
+        json!({"type":"item_reference","id":"msg_other"}),
+        json!({"type":"function_call","call_id":"c"}),
+        json!({"type":"function_call_output","call_id":"c"}),
+        json!({"type":"web_search_call"}),
+        json!({"type":"reasoning","encrypted_content":"opaque"}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["input"].as_array_mut().unwrap().insert(1, item);
+        assert!(classify(&invalid, "caller").is_none());
+    }
+    body["client_metadata"]["x-codex-turn-state"] = json!("state");
+    assert!(classify(&body, "caller").is_none());
+}
+
 #[test]
 fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
     use serde_json::json;
@@ -111,6 +412,10 @@ fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
     };
     let mut body = json!({"store":false, "tools":[{"type":"function","name":"lookup"}], "input":[message("developer"), message("developer"), message("user")]});
     assert!(self_contained_responses_history(&body));
+    for text in [json!({"input":"retry"}), json!({"input":[message("user")]})] {
+        assert!(inline_text_history(&text));
+        assert!(!self_contained_responses_history(&text));
+    }
     body["input"].as_array_mut().unwrap().extend([
         json!({"role":"assistant", "content":[{"type":"output_text","text":"answer"}]}),
         message("user"),
@@ -132,6 +437,7 @@ fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         assert!(!self_contained_responses_history(&invalid));
+        assert!(!inline_text_history(&invalid));
     }
     for item in [
         json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
@@ -142,6 +448,7 @@ fn codex_history_accepts_inline_restarts_but_not_stateful_items() {
         let mut invalid = body.clone();
         invalid["input"].as_array_mut().unwrap().insert(3, item);
         assert!(!self_contained_responses_history(&invalid));
+        assert!(!inline_text_history(&invalid));
     }
 }
 
@@ -202,7 +509,9 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) target_channel: TargetChannel,
     pub(super) prompt_policy: &'a ResolvedPromptPolicy,
     pub(super) is_official_aux: bool,
+    pub(super) is_auxiliary_or_side_call: bool,
     pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_scheduler_session: bool,
     pub(super) sticky_switched: bool,
     pub(super) gemini_compact_trim_pass: u8,
     pub(super) gemini_state_mismatch_retry_salt: Option<u8>,
@@ -219,6 +528,19 @@ pub(super) struct AttemptPrepInput<'a> {
     pub(super) native_redactor: &'a NativeRedactor,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingHomePathCommit {
+    pub(super) session_key: Option<String>,
+    pub(super) resp_key_prefix: String,
+    pub(super) state: Arc<gateway_ir::HomePathSessionState>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingBrandCommit {
+    pub(super) session_key: Option<String>,
+    pub(super) state: Arc<gateway_ir::BrandSessionState>,
+}
+
 pub(super) struct PreparedAttemptDraft {
     pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) draft: AttemptDraft,
@@ -226,6 +548,8 @@ pub(super) struct PreparedAttemptDraft {
     pub(super) attempt_continuation_binding: Option<GeminiToolContinuationEntry>,
     pub(super) session_acp: Option<GeminiSessionAcp>,
     pub(super) pending_sanitizer_commit: Option<(SanitizerChannel, SanitizerPrefixCommit)>,
+    pub(super) pending_home_path_commit: Option<PendingHomePathCommit>,
+    pub(super) pending_brand_commit: Option<PendingBrandCommit>,
     pub(super) attempt_continuation_call_ids: Vec<String>,
     pub(super) attempt_base_gemini_conv_id: Option<String>,
     pub(super) attempt_routed_gemini_conv_id: Option<String>,
@@ -260,7 +584,9 @@ impl FailoverRunner {
             target_channel,
             prompt_policy,
             is_official_aux,
+            is_auxiliary_or_side_call,
             is_ephemeral_probe,
+            has_stable_scheduler_session,
             sticky_switched,
             gemini_compact_trim_pass,
             gemini_state_mismatch_retry_salt,
@@ -693,6 +1019,131 @@ impl FailoverRunner {
         } else {
             prefix_session_seed
         };
+
+        let home_path_key_scope = if ctx.api_key.id.is_empty() {
+            "anon"
+        } else {
+            ctx.api_key.id.as_str()
+        };
+        let home_path_resp_key_prefix = format!(
+            "{home_path_key_scope}:{}:{}:resp:",
+            slot_ctx.slot_id, slot_ctx.reset_generation
+        );
+        // Short non-tool turns on an explicit session (e.g., Turn 1 with a short path prompt or
+        // Turn 2 `"status?"`) set `is_ephemeral_probe = true` for scheduler/FIFO exemption, yet MUST
+        // still look up and persist `SessionHomePathStore` bindings under the caller's stable
+        // session ID. Prefer the canonical `effective_pre_session_id` over raw `facts.session_key`
+        // so explicit header sessions stay stable across `previous_response_id` continuations,
+        // while excluding shared Gemini `cachedContent` pins (`gcache:...`) from cross-caller
+        // sharing. Truly anonymous probes (`!has_stable_scheduler_session`, random UUID) and
+        // unvalidated session tokens are skipped; auxiliary side-calls and `count_tokens` may read
+        // existing bindings without overwriting them.
+        let sanitized_facts_session = facts
+            .session_key
+            .as_deref()
+            .and_then(gateway_proto::session_identity::sanitize_explicit_session_id);
+        let stable_non_cache_session = effective_pre_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("gcache:"));
+        let home_path_seed_id = if has_stable_scheduler_session {
+            if stable_non_cache_session.is_some() {
+                stable_non_cache_session
+                    .or_else(|| {
+                        explicit_history_session
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or(sanitized_facts_session)
+            } else {
+                // Shared Gemini `cachedContent` (`gcache:...`) must never merge independent
+                // callers' bindings; only key when the caller also sent an explicit session key.
+                sanitized_facts_session
+            }
+        } else {
+            explicit_history_session
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    is_auxiliary_or_side_call
+                        .then_some(sanitized_facts_session)
+                        .flatten()
+                })
+        };
+        let home_path_lookup_key = slot_ctx
+            .home_path_unify
+            .then(|| {
+                home_path_seed_id.map(|seed| {
+                    format!(
+                        "{home_path_key_scope}:{}:{}:{seed}",
+                        slot_ctx.slot_id, slot_ctx.reset_generation
+                    )
+                })
+            })
+            .flatten();
+        let home_path_session_key = home_path_lookup_key.clone().filter(|_| {
+            !is_auxiliary_or_side_call
+                && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+        });
+        let inbound_prev_resp_id = slot_ctx
+            .home_path_unify
+            .then(|| {
+                shared_flat
+                    .passthrough
+                    .previous_response_id
+                    .as_deref()
+                    .or_else(|| {
+                        parsed_inbound.raw_json().and_then(|raw| {
+                            let (body, outer) =
+                                gateway_proto::session_identity::unwrap_ws_response_envelope(raw);
+                            body.get("previous_response_id")
+                                .or_else(|| outer.and_then(|o| o.get("previous_response_id")))
+                                .and_then(Value::as_str)
+                        })
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+        if slot_ctx.home_path_unify {
+            let target_native =
+                gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(slot_ctx).native;
+            draft.home_path_seed = home_path_lookup_key
+                .as_deref()
+                .and_then(|k| self.session_home_paths().lookup(k, &target_native))
+                .or_else(|| {
+                    inbound_prev_resp_id.and_then(|prev_id| {
+                        let k = format!("{home_path_resp_key_prefix}{prev_id}");
+                        self.session_home_paths().lookup(&k, &target_native)
+                    })
+                });
+        }
+        let brand_session_active = (anthropic_sanitizer_cfg.enabled
+            || anthropic_sanitizer_cfg.scrub_third_party_agent_headers)
+            && matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+            );
+        let brand_lookup_key = brand_session_active
+            .then(|| {
+                home_path_seed_id.map(|seed| {
+                    format!(
+                        "{home_path_key_scope}:{}:{}:{seed}",
+                        slot_ctx.slot_id, slot_ctx.reset_generation
+                    )
+                })
+            })
+            .flatten();
+        let brand_session_key = brand_lookup_key.clone().filter(|_| {
+            !is_auxiliary_or_side_call
+                && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+        });
+        if brand_session_active {
+            draft.brand_seed = brand_lookup_key
+                .as_deref()
+                .and_then(|k| self.session_brands().lookup(k));
+        }
+
         let pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
             self.sanitizer_prefix_cache(),
             target_channel,
@@ -716,6 +1167,19 @@ impl FailoverRunner {
                 return Err(("sanitize_rejected", err));
             }
         };
+        let pending_home_path_commit =
+            draft
+                .home_path_result
+                .take()
+                .map(|state| PendingHomePathCommit {
+                    session_key: home_path_session_key,
+                    resp_key_prefix: home_path_resp_key_prefix,
+                    state: Arc::new(state),
+                });
+        let pending_brand_commit = draft.brand_result.take().map(|state| PendingBrandCommit {
+            session_key: brand_session_key,
+            state: Arc::new(state),
+        });
 
         // CRAG can echo retained history. Never let an old numbered token resolve
         // against this attempt's secrets. Other channels own their replay policy.
@@ -833,6 +1297,8 @@ impl FailoverRunner {
             attempt_continuation_binding,
             session_acp,
             pending_sanitizer_commit,
+            pending_home_path_commit,
+            pending_brand_commit,
             attempt_continuation_call_ids,
             attempt_base_gemini_conv_id,
             attempt_routed_gemini_conv_id,
@@ -864,7 +1330,9 @@ pub(super) struct SlotContextAssemblyInput<'a> {
     pub(super) ep_rec: &'a Option<Arc<ApiEndpointRecord>>,
     pub(super) global_persona_preset: &'a Option<String>,
     pub(super) redaction_enabled: bool,
+    pub(super) home_path_unify: bool,
     pub(super) codex_mapped_model: &'a Option<String>,
+    pub(super) ciphertext_scope: &'a CompactString,
 }
 
 pub(super) struct AssembledAttemptSlotContext {
@@ -906,7 +1374,9 @@ impl FailoverRunner {
             ep_rec,
             global_persona_preset,
             redaction_enabled,
+            home_path_unify,
             codex_mapped_model,
+            ciphertext_scope,
         } = input;
         let continuation_account_changed = target_channel == TargetChannel::GeminiCrag
             && direct_continuation_binding
@@ -959,14 +1429,52 @@ impl FailoverRunner {
                 &acquired.prompt_policy,
             );
 
+        let gemini_host_profile = (node.node_type == NodeType::GeminiEnv)
+            .then(|| {
+                self.fleet_store()
+                    .gemini_host_profile(node.node_key.as_str())
+            })
+            .flatten();
         let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
-        let slot_os_family = vm_rec.as_ref().and_then(|v| {
-            v.slot_os_family
-                .clone()
-                .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
-        });
-        let effective_work_root = vm_rec.as_ref().and_then(|v| v.slot_work_root.clone());
-        let slot_guest_home = vm_rec.as_ref().and_then(|v| v.slot_guest_home.clone());
+        let slot_os_family = vm_rec
+            .as_ref()
+            .and_then(|v| {
+                v.slot_os_family
+                    .clone()
+                    .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
+            })
+            .or_else(|| {
+                gemini_host_profile
+                    .as_ref()
+                    .and_then(|p| p.slot_os_family.clone())
+            });
+        let effective_work_root = vm_rec
+            .as_ref()
+            .and_then(|v| v.slot_work_root.clone())
+            .or_else(|| {
+                gemini_host_profile
+                    .as_ref()
+                    .and_then(|p| p.slot_work_root.clone())
+            });
+        let slot_guest_home = vm_rec
+            .as_ref()
+            .and_then(|v| v.slot_guest_home.clone())
+            .or_else(|| {
+                gemini_host_profile
+                    .as_ref()
+                    .and_then(|p| p.slot_guest_home.clone())
+            })
+            .or_else(|| {
+                // Production Linux bwrap `gemini-host.py` sandboxes run with `HOME=/home/agy`
+                // even when no `vms/*.json` or host profile snapshot is present.
+                (target_channel == TargetChannel::GeminiCrag
+                    && effective_work_root.is_none()
+                    && virtual_cwd.is_none()
+                    && slot_os_family
+                        .as_deref()
+                        .is_none_or(|os| os.eq_ignore_ascii_case("linux")))
+                .then(|| "/home/agy".to_owned())
+            });
         let crag_memory_aligns_to_caller_cwd = vm_rec.as_ref().is_some_and(|v| {
             super::request_prep::vm_supports_caller_cwd_memory_align(self.engine(), v)
         });
@@ -1024,6 +1532,9 @@ impl FailoverRunner {
             slot_guest_home,
             crag_memory_aligns_to_caller_cwd,
             crag_caller_paths_verbatim,
+            home_path_unify: home_path_unify
+                && !target_channel.is_api_direct()
+                && target_channel != TargetChannel::GoogleAiPlan,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
                 (target_channel == TargetChannel::CodexOAuth)
@@ -1056,6 +1567,7 @@ impl FailoverRunner {
             } else {
                 None
             },
+            ciphertext_scope: ciphertext_scope.clone(),
         };
         AssembledAttemptSlotContext {
             sticky_switched,

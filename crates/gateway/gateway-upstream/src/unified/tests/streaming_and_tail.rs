@@ -119,6 +119,31 @@ fn committed_stream_releases_wire_bytes_and_keeps_billing_input() {
     assert_eq!(inbound["messages"][0]["content"], "hi");
 }
 
+#[tokio::test]
+async fn responses_failure_with_usage_does_not_commit_before_content() {
+    for ending in ["\n\n", ""] {
+        let payload = json!({"type":"response.failed","response":{
+            "status":"failed","error":{"code":"server_error","message":"synthetic failure"},
+            "usage":{"input_tokens":17,"output_tokens":2}
+        }});
+        let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(Some(
+            Bytes::from(format!("data: {payload}{ending}")),
+        )));
+        let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+        let err = hold_until_first_stream_commit(
+            &mut AttemptDiagnostics::default(),
+            &mut stream,
+            &mut decoder,
+            true,
+            "gpt-5.4",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("usage alone must not commit the response");
+        assert_eq!(err.message, "synthetic failure");
+    }
+}
+
 pub(super) async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
     // One frame, then EOF. Reading again would fail as a truncated stream.
     for frame in [
@@ -243,6 +268,16 @@ pub(super) fn non_stream_collection_ignores_ping_and_malformed_starts() {
     assert_eq!(effective_pre_commit_deadline_ms(120_000, false), 55_000);
     assert_eq!(effective_pre_commit_deadline_ms(120_000, true), 120_000);
     assert_eq!(effective_pre_commit_deadline_ms(150, false), 150);
+
+    // Images get 300s, and no default upstream timeout ends them earlier.
+    assert_eq!(crate::effective_image_deadline_ms(120_000), 300_000);
+    assert_eq!(crate::effective_image_deadline_ms(150), 150);
+    for (configured, expected) in [(180, 300), (600, 600), (5, 5)] {
+        assert_eq!(
+            crate::effective_image_timeout(Duration::from_secs(configured)),
+            Duration::from_secs(expected)
+        );
+    }
 }
 
 pub(super) fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {

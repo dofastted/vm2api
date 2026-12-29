@@ -469,7 +469,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             if !has_claude_credential(&vm) {
                 continue;
             }
-            if oauth_slot_ref(&self.slots.project_root, &vm).is_none() {
+            if oauth_slot_ref(&self.slots.project_root, &vm, &self.slots.proxies).is_none() {
                 continue;
             }
             targets.push(vm);
@@ -488,7 +488,8 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             if successes >= CLAUDE_ACCOUNTS_PER_SYNC {
                 break;
             }
-            let Some(slot) = oauth_slot_ref(&self.slots.project_root, vm) else {
+            let Some(slot) = oauth_slot_ref(&self.slots.project_root, vm, &self.slots.proxies)
+            else {
                 continue;
             };
             let res = self

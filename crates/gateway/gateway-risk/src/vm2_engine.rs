@@ -28,7 +28,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use vm2_admission::classify::ClientClass;
+use vm2_admission::classify::{ClientClass, is_claude_desktop_connection_probe};
+use vm2_admission::client_release_guard::{
+    ClientReleaseStore, ClientVersionGateConfig, VersionGateAction, client_version_outdated_error,
+    evaluate_client_version_gate,
+};
 use vm2_admission::gate::{
     MessagesAdmission, MessagesGateInput, blocked_client_rejection, count_tokens_rejection,
     desktop_probe_response,
@@ -1071,6 +1075,7 @@ pub struct Vm2RiskEngine {
     gate_config_snapshot_ts: AtomicU64,
     relay_verifier: Arc<RelayVerifier>,
     replay400: Arc<Upstream400Replay>,
+    client_releases: Arc<ClientReleaseStore>,
     bg_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     usage_writer: Mutex<Option<UsageWriter>>,
 }
@@ -1176,6 +1181,7 @@ impl Vm2RiskEngine {
             gate_config_snapshot_ts: AtomicU64::new(initial_snap.loaded_at_ms),
             relay_verifier: Arc::new(RelayVerifier::default()),
             replay400: Arc::new(Upstream400Replay::new(UPSTREAM_400_REPLAY_MAX_ENTRIES)),
+            client_releases: Arc::new(ClientReleaseStore::new()),
             bg_handles: Mutex::new(bg_handles),
             usage_writer: Mutex::new(Some(usage_writer)),
         });
@@ -1248,6 +1254,10 @@ impl Vm2RiskEngine {
         &self.replay400
     }
 
+    pub fn client_releases(&self) -> Arc<ClientReleaseStore> {
+        Arc::clone(&self.client_releases)
+    }
+
     pub fn current_gate_config(&self) -> Arc<GateConfig> {
         let snap = self.snapshot_store.refusal_policy_snapshot();
         let prev = self.gate_config_snapshot_ts.load(Ordering::Acquire);
@@ -1302,9 +1312,13 @@ impl Vm2RiskEngine {
                 },
             );
         let effective_routing = routing.clone().with_pool_policy(pool_policy);
+        let version_gate_cfg = ClientVersionGateConfig::from_routing(Some(check.routing_raw));
 
-        // Fast zero-overhead pass when neither client policy nor blocked clients is configured.
-        if !effective_routing.restricts_clients() && effective_routing.blocked_clients.is_empty() {
+        // Fast zero-overhead pass when neither client policy, blocked clients, nor version gate is active.
+        if !effective_routing.restricts_clients()
+            && effective_routing.blocked_clients.is_empty()
+            && !version_gate_cfg.enabled
+        {
             return ClaudeAdmissionOutcome::Allowed {
                 restricted: false,
                 client_class: None,
@@ -1313,9 +1327,47 @@ impl Vm2RiskEngine {
         }
 
         let nh = NodeHeaders::from_header_map(check.headers);
+        let now_ms = self.store.now_ms();
+        let is_desktop_probe = !check.is_count_tokens
+            && !check.panel_diagnostics
+            && is_claude_desktop_connection_probe(&nh, check.body);
+
+        // Evaluate desktop connection probe version gate BEFORE any 200 OK probe short-circuit.
+        if is_desktop_probe && version_gate_cfg.enabled {
+            let snap = self.client_releases.snapshot();
+            let decision = evaluate_client_version_gate(
+                &nh,
+                check.body,
+                check.routing_raw,
+                &snap,
+                now_ms,
+                true,
+            );
+            match decision.action {
+                VersionGateAction::Shadow => {
+                    tracing::info!(
+                        request_id = check.request_id,
+                        decision = %decision.to_log_value(),
+                        "client_version_gate shadow hit (desktop probe)"
+                    );
+                }
+                VersionGateAction::Reject => {
+                    let err = client_version_outdated_error(&decision);
+                    return ClaudeAdmissionOutcome::Rejected {
+                        http_status: err.status,
+                        code: CompactString::from(err.code()),
+                        message: err.message().to_owned(),
+                        body: err.body,
+                        final_state: "client_version_outdated",
+                        relay_reject: None,
+                    };
+                }
+                VersionGateAction::Allow | VersionGateAction::Skip => {}
+            }
+        }
+
         let secret = secret_from_env();
         let digest = (!check.raw_body.is_empty()).then(|| body_digest(check.raw_body));
-        let now_ms = self.store.now_ms();
         let mut relay_accepted = false;
 
         let make_relay_req = || RelayRequest {
@@ -1369,6 +1421,38 @@ impl Vm2RiskEngine {
                     final_state: rej.final_state,
                     relay_reject: None,
                 };
+            }
+            if !check.panel_diagnostics && check.is_anthropic_model && version_gate_cfg.enabled {
+                let snap = self.client_releases.snapshot();
+                let decision = evaluate_client_version_gate(
+                    &nh,
+                    check.body,
+                    check.routing_raw,
+                    &snap,
+                    now_ms,
+                    false,
+                );
+                match decision.action {
+                    VersionGateAction::Shadow => {
+                        tracing::info!(
+                            request_id = check.request_id,
+                            decision = %decision.to_log_value(),
+                            "client_version_gate shadow hit (count_tokens)"
+                        );
+                    }
+                    VersionGateAction::Reject => {
+                        let err = client_version_outdated_error(&decision);
+                        return ClaudeAdmissionOutcome::Rejected {
+                            http_status: err.status,
+                            code: CompactString::from(err.code()),
+                            message: err.message().to_owned(),
+                            body: err.body,
+                            final_state: "client_version_outdated",
+                            relay_reject: None,
+                        };
+                    }
+                    VersionGateAction::Allow | VersionGateAction::Skip => {}
+                }
             }
             return ClaudeAdmissionOutcome::Allowed {
                 restricted: effective_routing.restricts_clients() && check.is_anthropic_model,
@@ -1431,6 +1515,39 @@ impl Vm2RiskEngine {
                 final_state: rej.final_state,
                 relay_reject: None,
             };
+        }
+
+        if !check.panel_diagnostics && check.is_anthropic_model && version_gate_cfg.enabled {
+            let snap = self.client_releases.snapshot();
+            let decision = evaluate_client_version_gate(
+                &nh,
+                check.body,
+                check.routing_raw,
+                &snap,
+                now_ms,
+                is_desktop_probe,
+            );
+            match decision.action {
+                VersionGateAction::Shadow => {
+                    tracing::info!(
+                        request_id = check.request_id,
+                        decision = %decision.to_log_value(),
+                        "client_version_gate shadow hit"
+                    );
+                }
+                VersionGateAction::Reject => {
+                    let err = client_version_outdated_error(&decision);
+                    return ClaudeAdmissionOutcome::Rejected {
+                        http_status: err.status,
+                        code: CompactString::from(err.code()),
+                        message: err.message().to_owned(),
+                        body: err.body,
+                        final_state: "client_version_outdated",
+                        relay_reject: None,
+                    };
+                }
+                VersionGateAction::Allow | VersionGateAction::Skip => {}
+            }
         }
 
         ClaudeAdmissionOutcome::Allowed {
@@ -1702,13 +1819,13 @@ impl Vm2RiskEngine {
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
     pub(crate) async fn run_gate(
         &self,
-        request_id: &str,
+        input: &crate::pre_dispatch::PreDispatchInput<'_>,
         review: PreparedReview,
-        is_auto_mode_classifier: bool,
-        account: Option<&JsonValue>,
+        jev_only_exempt: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         clipped_from: Option<&JsonValue>,
     ) -> GateOutcome {
+        let request_id = input.request_id.as_str();
         let cfg = self.current_gate_config();
         // Use the same policy snapshot as Gate::run. With JEV disabled the
         // evaluator returns before the judge, but refusal and regex still run.
@@ -1724,14 +1841,15 @@ impl Vm2RiskEngine {
                 key: request_id,
             }
         });
-        let req = Arc::new(build_gate_request(
+        let mut req = build_gate_request(
             review,
             request_id,
-            is_auto_mode_classifier,
-            account,
+            input.is_auto_mode_classifier,
+            input.account.as_deref(),
             body_ctx,
-        ));
-        self.gate.run(&cfg, &req).await
+        );
+        req.jev_only_exempt = jev_only_exempt;
+        self.gate.run(&cfg, &Arc::new(req)).await
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.

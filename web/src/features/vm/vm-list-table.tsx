@@ -76,6 +76,11 @@ import {
 } from './gemini-account-quota'
 import { HealthScopePills } from './health-status-badges'
 import type { VmTableSort } from './list-view-state'
+import {
+  codexCreditSnapshot,
+  hasCodexQuota,
+  resetCreditsText,
+} from './openai-credits'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
@@ -98,6 +103,7 @@ import {
   type SlotQuota,
 } from './vm-brief-model'
 import {
+  CodexBalance,
   HealthPulse,
   KernelTag,
   LeftTrack,
@@ -193,6 +199,17 @@ const SORT_VALUE = {
   health: (r: RowData) => r.health,
   '5h': leftOf('5h'),
   '7d': leftOf('7d'),
+  credits: ({ vm }: RowData) => {
+    const credits = codexCreditSnapshot(vm)
+    if (!hasCodexQuota(vm) || !credits) return null
+    const { unlimited, balance, has_credits } = credits
+    if (unlimited) return Infinity
+    if (balance == null) return has_credits === false ? 0 : null
+    const value = Number(balance)
+    return Number.isFinite(value) ? value : null
+  },
+  resetCredits: ({ vm }: RowData) =>
+    hasCodexQuota(vm) ? (vm.reset_credits?.available_count ?? null) : null,
   fable: (r: RowData) =>
     r.vm.gemini
       ? r.vm.gemini.models_discovered
@@ -490,7 +507,12 @@ function PriorityText({ vm }: { vm: Vm }) {
   if (!Number.isInteger(level) || level < 1 || level > 10) {
     return <span title='没有调度优先级'>P—</span>
   }
-  const mode = vm.schedule_level_mode === 'manual' ? '手动' : '自动'
+  const mode =
+    vm.schedule_level_mode === 'fixed'
+      ? '降智固定'
+      : vm.schedule_level_mode === 'manual'
+        ? '手动'
+        : '自动'
   return (
     <span title={`${mode} · 有效值 ${level}（1–10，数字越大越优先）`}>
       <b>P{level}</b> <small>{mode}</small>
@@ -912,6 +934,21 @@ const COLS: Record<string, Col> = {
   health: { cell: (r) => <HealthCell vm={r.vm} /> },
   '5h': { cell: (r, now) => <QuotaCell r={r} window='5h' now={now} /> },
   '7d': { cell: (r, now) => <QuotaCell r={r} window='7d' now={now} /> },
+  credits: {
+    num: true,
+    cell: ({ vm }, now) =>
+      hasCodexQuota(vm) ? (
+        <div className='flex flex-col text-xs tabular-nums'>
+          <CodexBalance vm={vm} now={now} />
+        </div>
+      ) : (
+        NONE
+      ),
+  },
+  resetCredits: {
+    num: true,
+    cell: ({ vm }) => (hasCodexQuota(vm) ? resetCreditsText(vm) : NONE),
+  },
   fable: { cell: (r, now) => <PlatformCell r={r} now={now} /> },
   today: {
     num: true,
@@ -1238,9 +1275,9 @@ export function VmTable({
     () =>
       sortRows(
         vms.map((vm) => rowData(vm, now)),
-        sort
+        sort.filter(({ key }) => colAllowed(key, readOnly))
       ),
-    [vms, sort, now]
+    [vms, sort, now, readOnly]
   )
   const pages = Math.max(1, Math.ceil(rows.length / VM_TABLE_PAGE_SIZE))
   const current = Math.min(page, pages)
