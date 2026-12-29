@@ -2268,10 +2268,7 @@ pub(super) fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value)
     }
 }
 
-pub(super) fn effective_api_direct_cache_ttl(
-    payload: &gateway_platform::api_direct::AnthropicApiDirectPayload,
-    fallback: ProtoCacheTtl,
-) -> ProtoCacheTtl {
+pub(super) fn effective_api_direct_cache_ttl(payload: &Value) -> ProtoCacheTtl {
     let mut saw_1h = false;
     let mut saw_5m = false;
     let mut inspect = |cc: Option<&Value>| {
@@ -2280,35 +2277,36 @@ pub(super) fn effective_api_direct_cache_ttl(
         };
         match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
             Some("1h") => saw_1h = true,
-            Some("5m") => saw_5m = true,
-            _ => {}
+            _ => saw_5m = true,
         }
     };
-    if let Some(tools) = &payload.tools {
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
         for t in tools {
             inspect(t.get("cache_control"));
         }
     }
-    if let Some(system) = &payload.system {
+    if let Some(system) = payload.get("system").and_then(Value::as_array) {
         for s in system {
             inspect(s.get("cache_control"));
         }
     }
-    for msg in &payload.messages {
-        inspect(msg.get("cache_control"));
-        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                inspect(b.get("cache_control"));
+    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            inspect(msg.get("cache_control"));
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    inspect(b.get("cache_control"));
+                }
             }
         }
     }
-    inspect(payload.cache_control.as_ref());
-    if saw_1h {
+    inspect(payload.get("cache_control"));
+    if saw_1h && !saw_5m {
         ProtoCacheTtl::OneHour
-    } else if saw_5m {
-        ProtoCacheTtl::FiveMin
     } else {
-        fallback
+        // A missing or mixed TTL cannot be charged as 1h when upstream only returns
+        // aggregate cache-creation tokens. Anthropic's documented default is 5m.
+        ProtoCacheTtl::FiveMin
     }
 }
 
@@ -3100,5 +3098,60 @@ pub(super) fn resolve_continuing_node_keys_for_family(
         )
     } else {
         lookup(session_id)
+    }
+}
+
+#[cfg(test)]
+mod effective_api_direct_cache_ttl_tests {
+    use super::{ProtoCacheTtl, Value, effective_api_direct_cache_ttl};
+
+    fn payload(cache_control: Value) -> Value {
+        serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 128,
+            "stream": false,
+            "cache_control": cache_control,
+        })
+    }
+
+    #[test]
+    fn final_payload_ttl_overrides_routing_fallback_and_missing_ttl_uses_five_minutes() {
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(serde_json::json!({"type": "ephemeral"}))),
+            ProtoCacheTtl::FiveMin,
+            "an outbound breakpoint without ttl uses Anthropic's 5-minute default"
+        );
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            )),
+            ProtoCacheTtl::OneHour,
+        );
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(
+                serde_json::json!({"type": "ephemeral", "ttl": "5m"})
+            )),
+            ProtoCacheTtl::FiveMin,
+        );
+    }
+
+    #[test]
+    fn mixed_outbound_breakpoint_ttls_use_the_conservative_five_minute_bucket() {
+        let payload = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "five", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                {"type": "text", "text": "one", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ]}],
+            "max_tokens": 128,
+            "stream": false,
+        });
+
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload),
+            ProtoCacheTtl::FiveMin,
+            "aggregate-only upstream usage cannot attribute mixed TTLs, so it must not overcharge"
+        );
     }
 }
