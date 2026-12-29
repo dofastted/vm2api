@@ -89,6 +89,8 @@ pub struct ImageTokens {
     pub output: u64,
     pub image_output: u64,
     pub thoughts: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub image_usage_incomplete: bool,
 }
 
 fn modality(details: &Value, total: u64) -> Option<u64> {
@@ -156,6 +158,7 @@ impl ImageTokens {
             output,
             image_output,
             thoughts,
+            image_usage_incomplete: false,
         })
     }
 
@@ -170,6 +173,7 @@ impl ImageTokens {
             output: usage.output_tokens,
             image_output: usage.output_tokens,
             thoughts: 0,
+            image_usage_incomplete: ImageUsageInput::cache_count_omitted(u),
         })
     }
 }
@@ -454,6 +458,24 @@ mod tests {
         }
         for v in [0., -1., 0.000000001, 1e30, f64::INFINITY] {
             assert!(positive_price(v).is_none());
+        }
+    }
+
+    #[test]
+    fn omitted_image_cache_bills_full_inputs_without_claiming_a_reported_zero() {
+        let mut usage = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}});
+        let quote = quote("gpt-image-2.6-flare", json!({"mode":"actual"}));
+        for missing in [true, false] {
+            let tokens = ImageTokens::openai(&usage).unwrap();
+            assert_eq!(quote.settle(2, Some(tokens), false).unwrap().base, 665000);
+            assert_eq!(
+                json!(tokens)
+                    .get("image_usage_incomplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                missing
+            );
+            usage["cached_tokens"] = json!(0);
         }
     }
 

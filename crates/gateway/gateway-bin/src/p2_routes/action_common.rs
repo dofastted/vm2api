@@ -1578,7 +1578,8 @@ pub(crate) async fn record_action_billing_and_log(
         image_usage: if is_images
             && status < 300
             && media.is_none()
-            && !cost.as_ref().is_some_and(|c| c.known)
+            && (!cost.as_ref().is_some_and(|c| c.known)
+                || usage_json.is_some_and(ImageUsageInput::cache_count_omitted))
         {
             let mut fields = usage_json
                 .and_then(Value::as_object)

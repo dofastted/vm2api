@@ -3776,21 +3776,37 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
             }
         }
     }));
-    let mut partial = ExtraBillingUsage::default();
-    partial.merge_from_json(&json!({"type":"response.failed","response":{"tool_usage":{"image_gen":{"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}}}}}));
-    assert!(
-        partial
-            .image_usage_json
-            .as_deref()
-            .unwrap()
-            .contains("image_usage_incomplete")
-    );
-    assert_eq!(
-        price_catalog
-            .image_cost_from_usage(partial.image.as_ref().unwrap(), 0)
-            .image_cost,
-        Some(0.006)
-    );
+    for terminal in ["response.completed", "response.failed"] {
+        let mut partial = ExtraBillingUsage::default();
+        let mut aggregate = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}});
+        for (cache, expected, incomplete) in [
+            (None, 0.00665, true),
+            (Some(0), 0.00665, false),
+            (Some(20), 0.006, true),
+        ] {
+            if let Some(n) = cache {
+                aggregate["cached_tokens"] = json!(n);
+            }
+            partial.merge_from_json(
+                &json!({"type":terminal,"response":{"tool_usage":{"image_gen":aggregate}}}),
+            );
+            assert_eq!(
+                partial
+                    .image_usage_json
+                    .as_deref()
+                    .unwrap()
+                    .contains("image_usage_incomplete"),
+                incomplete
+            );
+            assert_eq!(
+                price_catalog
+                    .image_cost_from_usage(partial.image.as_ref().unwrap(), 0)
+                    .image_cost,
+                Some(expected),
+                "{terminal}"
+            );
+        }
+    }
     let usage = FlatUsage {
         input_tokens: Some(1_000),
         output_tokens: Some(250),

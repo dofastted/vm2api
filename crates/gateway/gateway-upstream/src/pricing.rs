@@ -837,6 +837,17 @@ pub struct ImageUsageInput {
 }
 
 impl ImageUsageInput {
+    /// An omitted cache count keeps the historical full input price, but is
+    /// different evidence from an upstream-confirmed zero. A complete split
+    /// can also establish the count without a separate total.
+    pub fn cache_count_omitted(usage: &Value) -> bool {
+        let details = &usage["input_tokens_details"];
+        usage["input_tokens"].as_u64().is_some_and(|n| n > 0)
+            && ["cached_tokens", "cached_tokens_details"]
+                .iter()
+                .all(|key| usage[*key].is_null() && details[*key].is_null())
+    }
+
     pub(crate) fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
         let split = self.cached_split;
         let input = self.input_tokens;
@@ -931,10 +942,13 @@ impl ImageUsageInput {
         // historical nested shape as a fallback, never add the two together.
         let cache = obj
             .get("cached_tokens")
+            .filter(|v| !v.is_null())
             .or_else(|| in_details?.get("cached_tokens"));
         let parts = obj
             .get("cached_tokens_details")
-            .or_else(|| in_details?.get("cached_tokens_details"));
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens_details"))
+            .filter(|v| !v.is_null());
         let cached_split = parts.and_then(|v| {
             Some((
                 json_safe_u64(v.get("cached_text_tokens").or_else(|| v.get("text_tokens")))?,
@@ -948,10 +962,9 @@ impl ImageUsageInput {
             _ if parts.is_some() && cached_split.is_none() => None,
             Some(v) if !v.is_null() => json_safe_u64(Some(v)),
             _ if cached_split.is_some() => cached_split.and_then(|(a, b)| a.checked_add(b)),
-            // Direct Images has no required cache count. An omitted Responses
-            // cache count, by contrast, explicitly means unknown.
-            _ if only || input_tokens == 0 => Some(0),
-            _ => None,
+            // No cache evidence. Price both modalities as uncached and mark
+            // the omission separately in the usage log.
+            _ => Some(0),
         };
         if cached_input_tokens.is_none() {
             return Self {
