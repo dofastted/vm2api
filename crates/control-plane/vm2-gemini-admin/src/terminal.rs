@@ -272,7 +272,11 @@ fn limit() -> PanelError {
 }
 
 enum Item {
-    Bytes { bytes: Vec<u8>, offset: usize },
+    Bytes {
+        bytes: Vec<u8>,
+        offset: usize,
+        user_input: bool,
+    },
     Resize(i64, i64),
 }
 
@@ -586,6 +590,19 @@ impl TerminalBridge {
                 if had_output {
                     ws.send_binary(output).await;
                 }
+                if let Some(message) =
+                    result
+                        .get("auth_error")
+                        .and_then(Value::as_str)
+                        .filter(|message| {
+                            !message.is_empty()
+                                && message.len() <= 256
+                                && !message.chars().any(char::is_control)
+                        })
+                {
+                    fail(ws, &mut st.active, message).await;
+                    return Ok(None);
+                }
                 if closed {
                     ws.send_text(r#"{"t":"exit"}"#.to_owned()).await;
                     ws.close(1000).await;
@@ -806,6 +823,7 @@ fn parse_frame(raw: &str) -> Option<Item> {
             Some(Value::String(d)) if !d.is_empty() => Some(Item::Bytes {
                 bytes: d.as_bytes().to_vec(),
                 offset: 0,
+                user_input: frame.get("user").and_then(Value::as_bool).unwrap_or(false),
             }),
             _ => None,
         },
@@ -826,7 +844,11 @@ fn next_input(queue: &mut VecDeque<Item>, queued_bytes: &mut usize, io: &mut Map
             io.insert("rows".into(), Value::from(*r));
             queue.pop_front();
         }
-        Some(Item::Bytes { bytes, offset }) => {
+        Some(Item::Bytes {
+            bytes,
+            offset,
+            user_input,
+        }) => {
             let start = *offset;
             let mut end = (start + MAX_INPUT).min(bytes.len());
             while end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
@@ -839,6 +861,9 @@ fn next_input(queue: &mut VecDeque<Item>, queued_bytes: &mut usize, io: &mut Map
                 queue.pop_front();
             }
             io.insert("input".into(), Value::from(chunk));
+            if *user_input {
+                io.insert("user_input".into(), Value::Bool(true));
+            }
         }
     }
 }
@@ -860,5 +885,54 @@ fn fill_random(buf: &mut [u8]) {
     // A ticket must be unguessable; without an OS RNG no ticket is issued that could be guessed.
     if getrandom::getrandom(buf).is_err() {
         buf.fill(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, MAX_INPUT, next_input, parse_frame};
+    use serde_json::{Map, Value};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn terminal_input_frame_preserves_user_marker() {
+        let item = parse_frame(r#"{"t":"d","d":"\u001b[A","user":true}"#).expect("input frame");
+        assert!(matches!(
+            item,
+            Item::Bytes {
+                user_input: true,
+                ..
+            }
+        ));
+        let plain =
+            parse_frame(r#"{"t":"d","d":"\u001b[?2026;1$y"}"#).expect("terminal response frame");
+        assert!(matches!(
+            plain,
+            Item::Bytes {
+                user_input: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn next_input_forwards_user_marker_only_for_real_input() {
+        for user_input in [false, true] {
+            let mut queue = VecDeque::from([Item::Bytes {
+                bytes: b"enter".to_vec(),
+                offset: 0,
+                user_input,
+            }]);
+            let mut queued_bytes = 5;
+            let mut io = Map::new();
+            next_input(&mut queue, &mut queued_bytes, &mut io);
+            assert_eq!(io.get("input"), Some(&Value::from("enter")));
+            if user_input {
+                assert_eq!(io.get("user_input"), Some(&Value::Bool(true)));
+            } else {
+                assert!(!io.contains_key("user_input"));
+            }
+            assert!(queued_bytes <= MAX_INPUT);
+        }
     }
 }

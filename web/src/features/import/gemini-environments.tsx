@@ -1605,6 +1605,7 @@ export function GeminiLogin({
   const [connected, setConnected] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [loggedIn, setLoggedIn] = useState(false)
+  const [credentialStepStarted, setCredentialStepStarted] = useState(false)
   // After the login frame the panel shows the onboarding progress instead of the terminal.
   const [onboarding, setOnboarding] = useState<{
     initial: GeminiOnboarding | null
@@ -1617,6 +1618,7 @@ export function GeminiLogin({
     if (!authUrl) return
     if (await copyText(authUrl)) {
       setCopyState('copied')
+      setCredentialStepStarted(true)
       toast.success('已复制授权链接')
     } else {
       setCopyState('failed')
@@ -1638,6 +1640,7 @@ export function GeminiLogin({
     }
     setCodeError(null)
     setCodeInput('')
+    setCredentialStepStarted(true)
     setSubmitted(true)
     toast.success('授权码已回填到 agy CLI 终端，等待登录完成')
   }
@@ -1649,9 +1652,16 @@ export function GeminiLogin({
     setCopyState(null)
     setSubmitted(false)
     setLoggedIn(false)
+    setCredentialStepStarted(false)
   }
 
-  const loginStep = loggedIn ? 4 : submitted ? 3 : authUrl ? 2 : 1
+  const loginStep = loggedIn
+    ? 4
+    : credentialStepStarted || submitted || codeInput.trim()
+      ? 3
+      : authUrl
+        ? 2
+        : 1
   const loginStepLabels = [
     '准备中',
     '打开链接登录',
@@ -1698,6 +1708,7 @@ export function GeminiLogin({
             <li
               key={label}
               className={`rounded-md border px-2 py-1.5 ${active ? 'border-primary bg-primary/10 text-foreground' : complete ? 'border-border/80 text-muted-foreground' : 'border-border/50 text-muted-foreground/70'}`}
+              aria-current={active ? 'step' : undefined}
             >
               {step}. {label}
             </li>
@@ -1742,7 +1753,12 @@ export function GeminiLogin({
               {copyState === 'copied' ? '已复制链接' : '复制链接'}
             </Button>
             <Button asChild size='sm' variant='outline'>
-              <a href={authUrl} target='_blank' rel='noreferrer'>
+              <a
+                href={authUrl}
+                target='_blank'
+                rel='noreferrer'
+                onClick={() => setCredentialStepStarted(true)}
+              >
                 <ExternalLink className='size-4' aria-hidden='true' />
                 打开 Google 授权页
               </a>
@@ -1793,6 +1809,7 @@ export function GeminiLogin({
             className='min-w-0 flex-1 font-mono text-xs'
             onChange={(event) => {
               setCodeInput(event.target.value)
+              if (event.target.value.trim()) setCredentialStepStarted(true)
               setCodeError(null)
             }}
           />
@@ -1847,17 +1864,23 @@ export function GeminiLogin({
             onAuthUrl={(url) => {
               if (url) {
                 setAuthUrl(url)
+                setCredentialStepStarted(false)
                 setSubmitted(false)
               }
+            }}
+            onAuthError={(message) => {
+              setSubmitted(false)
+              setCodeError(message)
             }}
             onConnectionChange={(next) => {
               setConnected(next)
               if (!next) {
-                if (connected && !loggedIn) {
+                if (connected && !loggedIn)
                   setCodeError(
-                    '授权终端已断开，当前链接可能已过期。请点击“重启终端”生成新链接后再试'
+                    (previous) =>
+                      previous ||
+                      '授权终端已断开，当前链接可能已过期。请点击“重启终端”生成新链接后再试'
                   )
-                }
                 setSubmitted(false)
               }
             }}

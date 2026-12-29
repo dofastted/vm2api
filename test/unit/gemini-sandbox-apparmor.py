@@ -369,6 +369,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
+        terminal._auth_error = None
         terminal._eof = False
         terminal.display = self.mod.Display()
         terminal.input = bytearray()
@@ -546,7 +547,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.alive = lambda: True
         terminal.live_profile = lambda: True
 
-        terminal.relay(b"\x1b[A", None)
+        terminal.relay(b"\x1b[A", None, user_input=True)
         terminal._maybe_select_oauth_menu(
             b"Select login method:\r\n> 1. Continue with Google\r\n"
         )
@@ -558,6 +559,30 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal._plain_tail = ""
         terminal._maybe_select_oauth_menu(b"> 1. Continue with Google\r\n")
         self.assertEqual(bytes(terminal.input), b"")
+
+    def test_login_relay_keeps_terminal_queries_automatic_and_classifies_auth_outcomes(self):
+        terminal, slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal.alive = lambda: True
+        terminal.live_profile = lambda: True
+
+        os.write(slave, b"terminal query response\r\n")
+        terminal.relay(b"\x1b[?2026;1$y", None, user_input=False)
+        self.assertTrue(terminal._oauth_auto_enabled)
+        self.assertIsNone(terminal._auth_error)
+
+        os.write(slave, b"Authentication succeeded\r\n")
+        terminal.relay(b"code\r", None, user_input=True)
+        self.assertIsNone(terminal._auth_error)
+
+        for rendered, expected in (
+            (b"Authentication failed: invalid_grant\r\n", "\u6388\u6743\u7801\u65e0\u6548\u6216\u5df2\u5931\u6548\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u6388\u6743\u94fe\u63a5\u540e\u518d\u8bd5"),
+            (b"Authorization code expired\r\n", "\u6388\u6743\u7801\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u6388\u6743\u94fe\u63a5\u540e\u518d\u8bd5"),
+        ):
+            terminal._auth_error = None
+            os.write(slave, rendered)
+            terminal.relay(b"code\r", None, user_input=True)
+            self.assertEqual(terminal._auth_error, expected)
 
     def test_login_terminal_relay_drains_final_pty_output_after_process_exit_before_409(self):
         master, slave = pty.openpty()
