@@ -15,6 +15,8 @@ use super::{
     target_channel_auth_method, target_channel_via,
 };
 
+use super::billing_and_logging::cache_ttl_for_pricing;
+
 /// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
 /// `vm2api:live:req:{id}`), mirroring Node `RequestLogger` + legacy `failover::InflightGuard`.
 /// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
@@ -793,6 +795,7 @@ impl Drop for ClientCancelDropGuard {
                 auth_store: self.state.billing_store(&deps.auth_store),
                 price_catalog: &deps.price_catalog,
                 inbound_json,
+                headers: &self.ctx.headers,
                 target_channel,
                 observed_usage: Some(&self.state.observed_usage),
                 extra_billing: Some(&self.state.extra_billing),
@@ -858,6 +861,7 @@ pub(super) struct CancelledUsageBilling<'a> {
     pub(super) auth_store: &'a Arc<dyn gateway_store::AuthStore>,
     pub(super) price_catalog: &'a Arc<PriceCatalog>,
     pub(super) inbound_json: Option<&'a Value>,
+    pub(super) headers: &'a HeaderMap,
     pub(super) target_channel: TargetChannel,
     pub(super) observed_usage: Option<&'a FlatUsage>,
     pub(super) extra_billing: Option<&'a ExtraBillingUsage>,
@@ -962,7 +966,17 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cache_creation_tokens: cache_total,
                 cache_creation_5m_tokens: cache_5m,
                 cache_creation_1h_tokens: cache_1h,
-                cache_ttl: b.cache_ttl,
+                cache_ttl: if cache_total > cache_5m.saturating_add(cache_1h) {
+                    let explicit_ttl =
+                        cache_ttl_for_pricing(b.inbound_json, b.headers, cache_5m, cache_1h);
+                    if explicit_ttl.is_some() || b.inbound_json.is_some() {
+                        explicit_ttl
+                    } else {
+                        b.cache_ttl
+                    }
+                } else {
+                    b.cache_ttl
+                },
                 web_search_requests: extra.web_search_requests,
                 speed: b.fast_mode.then(|| "fast".to_owned()),
                 service_tier: effective_service_tier.map(str::to_owned),
