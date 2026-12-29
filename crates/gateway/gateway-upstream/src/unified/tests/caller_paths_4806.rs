@@ -2875,6 +2875,84 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
         ..Default::default()
     };
 
+    // A document locks the media, but its sibling text and the safeguards paths still
+    // describe the same workspace as the tool invocation.
+    for enabled in [false, true] {
+        *fleet.routing_raw.lock().unwrap() = json!({"compatibility":{"home_path_unify":enabled}});
+        let path = "/Users/Test 张/app/main.rs".to_owned();
+        let cmd = format!("if X:\n    read('{path}')");
+        let pdf = "JVBERi0xLjQKJSVFT0Y=";
+        let body = json!({
+            "model": "claude-opus-4-6", "stream": false, "max_tokens": 4096,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "safeguards": [{"type": "dangerous_tool_use", "context": {
+                "cwd": path, "nested": [{"path": path, "command": cmd}],
+                "signature": path, "encrypted_content": path
+            }}],
+            "messages": [
+                {"role": "user", "content": "inspect"},
+                {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"command": cmd}
+                }]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": [
+                    {"type": "text", "text": path},
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}
+                ]}]}]
+        });
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req-attached-{enabled}")),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: claude_key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected json")
+        };
+        assert_eq!(resp.status, StatusCode::OK);
+        let sent = crag_captured.lock().unwrap().last().unwrap()["body"].clone();
+        let slot = fleet.vms.lock().unwrap()[0]
+            .slot_guest_home
+            .clone()
+            .unwrap();
+        let expected = if enabled {
+            format!("{slot}/app/main.rs")
+        } else {
+            path.clone()
+        };
+        let context = &sent["safeguards"][0]["context"];
+        assert_eq!(context["cwd"], expected);
+        assert_eq!(context["nested"][0]["path"], expected);
+        assert_eq!(
+            context["nested"][0]["command"],
+            cmd.replace(&path, &expected)
+        );
+        assert_eq!(context["signature"], path);
+        assert_eq!(context["encrypted_content"], path);
+        let msgs = &sent["messages"];
+        assert_eq!(
+            msgs[1]["content"][0]["input"]["command"],
+            cmd.replace(&path, &expected)
+        );
+        let content = &msgs[2]["content"][0]["content"];
+        assert_eq!(content[0]["text"], expected);
+        assert_eq!(content[1]["source"]["data"], pdf);
+        let reply: Value = serde_json::from_slice(&resp.body).unwrap();
+        let returned = if enabled {
+            path
+        } else {
+            format!("{slot}/app/main.rs")
+        };
+        assert_eq!(reply["content"][0]["text"], format!("Checked {returned}"));
+    }
+
     // --- Bug #4: Omitted / null `compatibility.home_path_unify` fails ON; explicit `false` fails OFF ---
     for (label, routing_val, expect_unified) in [
         ("omitted", json!({}), true),

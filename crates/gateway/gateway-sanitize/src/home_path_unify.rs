@@ -47,7 +47,7 @@ static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
 /// `\\wsl.localhost\<distro>\mnt\<drive>\Users\<user>` (and `\\wsl$`, `\\?\UNC\...`, `//`, `\\\\`, `file://`).
 static RE_WSL_UNC_MNT_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\|/)mnt(\\\\|\\|/)([a-z])(\\\\|\\|/)Users(\\\\|\\|/)([A-Za-z0-9._-]+)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+)/mnt/([a-z])/Users/([A-Za-z0-9._-]+))"#,
+        r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\|/)mnt(\\\\|\\|/)([a-z])(\\\\|\\|/)Users(\\\\|\\|/)([\p{L}\p{M}\p{N}._-]+)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+)/mnt/([a-z])/Users/([\p{L}\p{M}\p{N}._-]+))"#,
     )
     .expect("valid wsl unc mnt home regex")
 });
@@ -57,7 +57,7 @@ static RE_WSL_UNC_MNT_HOME: LazyLock<Regex> = LazyLock::new(|| {
 /// JSON-escaped `\\\\wsl...`, and `\\wsl...\<distro>\root`.
 static RE_WSL_UNC_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\|/)(?:home(\\\\|\\|/)([A-Za-z0-9._-]+)|root)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+)/(?:home/([A-Za-z0-9._-]+)|root))"#,
+        r#"(?i)(?:(\\\\\\\\[?]\\\\UNC\\\\|\\\\[?]\\UNC\\|\\\\\\\\|\\\\|//)(wsl(?:\.localhost|\$))(\\\\|\\|/)([^\\/\s"'`<>),;\r\n]+)(\\\\|\\|/)(?:home(\\\\|\\|/)([\p{L}\p{M}\p{N}._-]+)|root)|(wsl(?:\.localhost|\$))/([^\\/\s"'`<>),;\r\n]+)/(?:home/([\p{L}\p{M}\p{N}._-]+)|root))"#,
     )
     .expect("valid wsl unc home regex")
 });
@@ -72,7 +72,8 @@ static RE_WSL_UNC_OTHER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// WSL mount of Windows user home: `/mnt/<drive>/Users/<user>`.
 static RE_WSL_MNT_HOME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)/mnt/([a-z])/Users/([A-Za-z0-9._-]+)"#).expect("valid wsl mnt home regex")
+    Regex::new(r#"(?i)/mnt/([a-z])/Users/([\p{L}\p{M}\p{N}._-]+)"#)
+        .expect("valid wsl mnt home regex")
 });
 
 /// WSL single-letter Windows drive mount: `/mnt/<drive>` followed by `/<segment>`.
@@ -85,7 +86,7 @@ static RE_WSL_MNT_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
 /// like `/v/users/profile` or `/a/users/me` are never rewritten).
 static RE_MSYS_CYGWIN_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:/(?i:cygdrive)/([A-Za-z])/(?i:Users)/([A-Za-z0-9._-]+)|/([A-Za-z])/Users/([A-Za-z0-9._-]+))"#,
+        r#"(?:/(?i:cygdrive)/([A-Za-z])/(?i:Users)/([\p{L}\p{M}\p{N}._-]+)|/([A-Za-z])/Users/([\p{L}\p{M}\p{N}._-]+))"#,
     )
     .expect("valid msys/cygwin home regex")
 });
@@ -100,7 +101,7 @@ static RE_CYGDRIVE_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
 /// and extended-length `\\?\C:\Users\<user>` / JSON `\\\\?\\C:\\Users\\<user>`.
 static RE_WIN_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(\\\\\\\\[?]\\\\|\\\\[?]\\)?([a-z]):(\\\\|\\|/)Users(\\\\|\\|/)([A-Za-z0-9._-]+)"#,
+        r#"(?i)(\\\\\\\\[?]\\\\|\\\\[?]\\)?([a-z]):(\\\\|\\|/)Users(\\\\|\\|/)([\p{L}\p{M}\p{N}._-]+)"#,
     )
     .expect("valid win user home regex")
 });
@@ -114,12 +115,14 @@ static RE_WIN_NON_USER_DRIVE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// macOS user home: `/Users/<user>` (case-sensitive `/Users/` so lowercase REST routes like
 /// `/users/profile`, `/users/me`, or `/users/123/sessions` are never rewritten).
-static RE_MAC_USER_HOME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"/Users/([A-Za-z0-9._-]+)"#).expect("valid mac home regex"));
+static RE_MAC_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"/Users/([\p{L}\p{M}\p{N}._-]+)"#).expect("valid mac home regex")
+});
 
 /// Linux user home: `/home/<user>`.
-static RE_LINUX_USER_HOME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"/home/([A-Za-z0-9._-]+)"#).expect("valid linux home regex"));
+static RE_LINUX_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"/home/([\p{L}\p{M}\p{N}._-]+)"#).expect("valid linux home regex")
+});
 
 /// Resolved target VM/KVM slot OS and 2-layer account home directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -749,12 +752,27 @@ struct Candidate {
     sub_slug: Option<String>,
 }
 
-fn trim_trailing_dot_span(s: &str, start: usize, end: usize) -> usize {
-    let mut e = end;
-    while e > start && s.as_bytes()[e - 1] == b'.' {
-        e -= 1;
+fn home_end(s: &str, root: regex::Match<'_>, is_json: bool) -> usize {
+    // Don't consume prose after a bare home ("/home/alice and /home/bob"). A separator
+    // or matching quotes delimit a multi-word username; a JSON escape isn't a separator.
+    static EXTRA_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?: +[\p{L}\p{M}\p{N}._-]+)+").expect("valid username continuation")
+    });
+    let rest = &s[root.end()..];
+    if rest.starts_with(' ')
+        && let Some(words) = EXTRA_WORDS.find(rest)
+    {
+        let after = &rest[words.end()..];
+        let quote = s[..root.start()].chars().next_back();
+        if after.starts_with('/')
+            || after.starts_with(if is_json { r"\\" } else { r"\" })
+            || quote.is_some_and(|c| matches!(c, '\'' | '"' | '`') && after.starts_with(c))
+            || (root.start() == 0 && after.is_empty())
+        {
+            return root.end() + words.end();
+        }
     }
-    e
+    root.start() + root.as_str().trim_end_matches('.').len()
 }
 
 fn collect_candidates(
@@ -774,7 +792,6 @@ fn collect_candidates(
             for caps in RE_WSL_UNC_MNT_HOME.captures_iter(s) {
                 let full = caps.get(0).unwrap();
                 let start = full.start();
-                let raw_end = full.end();
                 let before = &s[..start];
                 let is_uri_branch = caps.get(11).is_some();
                 if is_uri_branch {
@@ -784,7 +801,7 @@ fn collect_candidates(
                 } else if !is_valid_before_boundary(before, is_json) {
                     continue;
                 }
-                let end = trim_trailing_dot_span(s, start, raw_end);
+                let end = home_end(s, full, is_json);
                 if !is_valid_after_home_boundary(&s[end..]) {
                     continue;
                 }
@@ -793,7 +810,7 @@ fn collect_candidates(
                         caps.get(11).unwrap().as_str(),
                         caps.get(12).unwrap().as_str(),
                         caps.get(13).unwrap().as_str(),
-                        caps.get(14).unwrap().as_str().trim_end_matches('.'),
+                        &s[caps.get(14).unwrap().start()..end],
                         "//",
                     )
                 } else {
@@ -801,7 +818,7 @@ fn collect_candidates(
                         caps.get(2).unwrap().as_str(),
                         caps.get(4).unwrap().as_str(),
                         caps.get(7).unwrap().as_str(),
-                        caps.get(10).unwrap().as_str().trim_end_matches('.'),
+                        &s[caps.get(10).unwrap().start()..end],
                         caps.get(1).unwrap().as_str(),
                     )
                 };
@@ -848,7 +865,6 @@ fn collect_candidates(
         for caps in RE_WSL_UNC_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
-            let raw_end = full.end();
             let before = &s[..start];
             let is_uri_branch = caps.get(8).is_some();
             if is_uri_branch {
@@ -858,7 +874,11 @@ fn collect_candidates(
             } else if !is_valid_before_boundary(before, is_json) {
                 continue;
             }
-            let end = trim_trailing_dot_span(s, start, raw_end);
+            let end = if caps.get(7).or_else(|| caps.get(10)).is_some() {
+                home_end(s, full, is_json)
+            } else {
+                full.end()
+            };
             if !is_valid_after_home_boundary(&s[end..]) {
                 continue;
             }
@@ -866,14 +886,14 @@ fn collect_candidates(
                 (
                     caps.get(8).unwrap().as_str(),
                     caps.get(9).unwrap().as_str(),
-                    caps.get(10).map(|m| m.as_str().trim_end_matches('.')),
+                    caps.get(10).map(|m| &s[m.start()..end]),
                     "//",
                 )
             } else {
                 (
                     caps.get(2).unwrap().as_str(),
                     caps.get(4).unwrap().as_str(),
-                    caps.get(7).map(|m| m.as_str().trim_end_matches('.')),
+                    caps.get(7).map(|m| &s[m.start()..end]),
                     caps.get(1).unwrap().as_str(),
                 )
             };
@@ -995,7 +1015,7 @@ fn collect_candidates(
             for caps in RE_WSL_MNT_HOME.captures_iter(s) {
                 let full = caps.get(0).unwrap();
                 let start = full.start();
-                let end = trim_trailing_dot_span(s, start, full.end());
+                let end = home_end(s, full, is_json);
                 let before = &s[..start];
                 let is_file_uri = ends_with_valid_file_uri(before, "file://", is_json);
                 if !is_file_uri
@@ -1007,7 +1027,7 @@ fn collect_candidates(
                     continue;
                 }
                 let drive = caps.get(1).unwrap().as_str();
-                let user = caps.get(2).unwrap().as_str().trim_end_matches('.');
+                let user = &s[caps.get(2).unwrap().start()..end];
                 if user.is_empty() || is_skipped_windows_system_user(user) {
                     continue;
                 }
@@ -1092,7 +1112,7 @@ fn collect_candidates(
         for caps in RE_MSYS_CYGWIN_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
-            let end = trim_trailing_dot_span(s, start, full.end());
+            let end = home_end(s, full, is_json);
             let before = &s[..start];
             let is_file_uri = ends_with_valid_file_uri(before, "file://", is_json);
             if !is_file_uri
@@ -1104,16 +1124,12 @@ fn collect_candidates(
                 continue;
             }
             let (is_cygdrive, drive, user) = if let Some(d) = caps.get(1) {
-                (
-                    true,
-                    d.as_str(),
-                    caps.get(2).unwrap().as_str().trim_end_matches('.'),
-                )
+                (true, d.as_str(), &s[caps.get(2).unwrap().start()..end])
             } else {
                 (
                     false,
                     caps.get(3).unwrap().as_str(),
-                    caps.get(4).unwrap().as_str().trim_end_matches('.'),
+                    &s[caps.get(4).unwrap().start()..end],
                 )
             };
             if user.is_empty() || is_skipped_windows_system_user(user) {
@@ -1201,7 +1217,7 @@ fn collect_candidates(
         for caps in RE_WIN_USER_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
-            let end = trim_trailing_dot_span(s, start, full.end());
+            let end = home_end(s, full, is_json);
             let before = &s[..start];
             let ext_prefix = caps.get(1).map(|m| m.as_str());
             let is_file_triple =
@@ -1215,7 +1231,7 @@ fn collect_candidates(
             let drive = caps.get(2).unwrap().as_str();
             let sep1 = caps.get(3).unwrap().as_str();
             let sep2 = caps.get(4).unwrap().as_str();
-            let user = caps.get(5).unwrap().as_str().trim_end_matches('.');
+            let user = &s[caps.get(5).unwrap().start()..end];
             if user.is_empty() || is_skipped_windows_system_user(user) {
                 continue;
             }
@@ -1254,7 +1270,7 @@ fn collect_candidates(
         for caps in RE_MAC_USER_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
-            let end = trim_trailing_dot_span(s, start, full.end());
+            let end = home_end(s, full, is_json);
             let before = &s[..start];
             let is_file_uri = ends_with_valid_file_uri(before, "file://", is_json);
             if !is_file_uri
@@ -1265,7 +1281,7 @@ fn collect_candidates(
             if !is_valid_after_home_boundary(&s[end..]) {
                 continue;
             }
-            let user = caps.get(1).unwrap().as_str().trim_end_matches('.');
+            let user = &s[caps.get(1).unwrap().start()..end];
             if user.is_empty() || user.eq_ignore_ascii_case("shared") {
                 continue;
             }
@@ -1292,7 +1308,7 @@ fn collect_candidates(
         for caps in RE_LINUX_USER_HOME.captures_iter(s) {
             let full = caps.get(0).unwrap();
             let start = full.start();
-            let end = trim_trailing_dot_span(s, start, full.end());
+            let end = home_end(s, full, is_json);
             let before = &s[..start];
             let is_file_uri = ends_with_valid_file_uri(before, "file://", is_json);
             if !is_file_uri
@@ -1303,7 +1319,7 @@ fn collect_candidates(
             if !is_valid_after_home_boundary(&s[end..]) {
                 continue;
             }
-            let user = caps.get(1).unwrap().as_str().trim_end_matches('.');
+            let user = &s[caps.get(1).unwrap().start()..end];
             if user.is_empty() {
                 continue;
             }
@@ -1333,6 +1349,11 @@ fn collect_candidates(
             let ext_prefix = caps.get(1).map(|m| m.as_str());
             let drive_m = caps.get(2).unwrap();
             let sep_m = caps.get(3).unwrap();
+            // Serialized tool input encodes a real backslash as `\\`. In `if x:\n`,
+            // the single backslash starts a JSON escape, not a drive path.
+            if is_json && sep_m.as_str() == r"\" {
+                continue;
+            }
             let seg_m = caps.get(4).unwrap();
             let start = full.start();
             let end = drive_m.end() + 1; // optional `\\?\` + `<Drive>:` only; separator starts the tail!
@@ -1905,22 +1926,18 @@ impl HomeUnifierState {
             let Some(input) = val.as_object_mut().and_then(|o| o.get_mut("input")) else {
                 return false;
             };
-            return self.rewrite_anthropic_opaque_tool_value(input, false);
+            return self.rewrite_anthropic_tool_value(input, false);
         }
         if is_anthropic_opaque_tool_result_block(val) {
             let Some(content) = val.as_object_mut().and_then(|o| o.get_mut("content")) else {
                 return false;
             };
-            return self.rewrite_anthropic_opaque_tool_value(content, true);
+            return self.rewrite_anthropic_tool_value(content, true);
         }
         false
     }
 
-    fn rewrite_anthropic_opaque_tool_value(
-        &mut self,
-        val: &mut Value,
-        is_tool_result: bool,
-    ) -> bool {
+    fn rewrite_anthropic_tool_value(&mut self, val: &mut Value, is_tool_result: bool) -> bool {
         match val {
             Value::String(s) => {
                 if s.is_empty() {
@@ -1939,23 +1956,29 @@ impl HomeUnifierState {
             Value::Array(arr) => {
                 let mut changed = false;
                 for elem in arr {
-                    if self.rewrite_anthropic_opaque_tool_value(elem, is_tool_result) {
+                    if self.rewrite_anthropic_tool_value(elem, is_tool_result) {
                         changed = true;
                     }
                 }
                 changed
             }
             Value::Object(map) => {
-                let is_base64 = map.get("type").and_then(Value::as_str) == Some("base64");
+                if matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some("base64" | "redacted_thinking" | "thinking")
+                ) {
+                    return false;
+                }
                 let mut changed = false;
                 for (k, v) in map.iter_mut() {
                     if matches!(
                         k.as_str(),
-                        "signature" | "encrypted_content" | "encrypted_index"
+                        "signature"
+                            | "thoughtSignature"
+                            | "thought_signature"
+                            | "encrypted_content"
+                            | "encrypted_index"
                     ) {
-                        continue;
-                    }
-                    if is_base64 && k == "data" {
                         continue;
                     }
                     if is_tool_result
@@ -1974,7 +1997,7 @@ impl HomeUnifierState {
                     {
                         continue;
                     }
-                    if self.rewrite_anthropic_opaque_tool_value(v, is_tool_result) {
+                    if self.rewrite_anthropic_tool_value(v, is_tool_result) {
                         changed = true;
                     }
                 }
@@ -2374,6 +2397,18 @@ pub fn apply_home_path_unification(
         }
     });
 
+    // The native builder forwards safeguards separately from messages. Reuse the same
+    // bindings and leave the shared request untouched for retries on another slot.
+    if matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && let Some(mut safeguards) = draft.passthrough().safeguards.clone()
+        && state.rewrite_anthropic_tool_value(&mut safeguards, true)
+    {
+        draft.passthrough_mut().safeguards = Some(safeguards);
+        modified_slices += 1;
+    }
+
     // Also unify readonly-protected `FlatBlock::Thinking` history items skipped by
     // `FlatTextVisitor`, preserving COW when untouched and NEVER mutating cryptographic
     // signatures (`signature: Some(_)`) or encrypted payloads (`encrypted_content`):
@@ -2385,7 +2420,8 @@ pub fn apply_home_path_unification(
     // - OpenAI Responses `reasoning` summaries (`SealedBlob::ResponsesEncryptedContent.summary`
     //   and unsigned `readonly_protected` `FlatBlock::Thinking.text`), which Codex itself
     //   generated against the slot home on earlier turns
-    enum PendingThinkingEdit {
+    enum PendingEdit {
+        AttachedToolText(String),
         Opaque(Value),
         ResponsesEncrypted {
             text: Option<String>,
@@ -2393,9 +2429,22 @@ pub fn apply_home_path_unification(
         },
         UnsignedText(String),
     }
-    let mut pending_thinking_edits: Vec<(usize, PendingThinkingEdit)> = Vec::new();
+    let mut pending_edits: Vec<(usize, PendingEdit)> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         match &item.block {
+            // Invariant 5 locks the entire result when it carries media. Only its
+            // sibling plain text can be rewritten; never visit the attachments.
+            FlatBlock::ToolResult {
+                output_text,
+                attachments,
+                ..
+            } if item.readonly_protected && !attachments.is_empty() => {
+                if let Some(updated) =
+                    state.rewrite_slice(output_text, is_json_payload(output_text), false)
+                {
+                    pending_edits.push((idx, PendingEdit::AttachedToolText(updated)));
+                }
+            }
             FlatBlock::Thinking {
                 sealed:
                     Some(SealedBlob::Opaque {
@@ -2406,7 +2455,7 @@ pub fn apply_home_path_unification(
             } if is_responses_local_tool_item(payload) => {
                 let mut cloned = payload.clone();
                 if state.rewrite_responses_local_tool_item(&mut cloned) {
-                    pending_thinking_edits.push((idx, PendingThinkingEdit::Opaque(cloned)));
+                    pending_edits.push((idx, PendingEdit::Opaque(cloned)));
                 }
             }
             FlatBlock::Thinking {
@@ -2419,7 +2468,7 @@ pub fn apply_home_path_unification(
             } if is_anthropic_opaque_tool_block(payload) => {
                 let mut cloned = payload.clone();
                 if state.rewrite_anthropic_opaque_tool_block(&mut cloned) {
-                    pending_thinking_edits.push((idx, PendingThinkingEdit::Opaque(cloned)));
+                    pending_edits.push((idx, PendingEdit::Opaque(cloned)));
                 }
             }
             FlatBlock::Thinking {
@@ -2450,9 +2499,9 @@ pub fn apply_home_path_unification(
                     None => None,
                 };
                 if any_changed {
-                    pending_thinking_edits.push((
+                    pending_edits.push((
                         idx,
-                        PendingThinkingEdit::ResponsesEncrypted {
+                        PendingEdit::ResponsesEncrypted {
                             text: new_text,
                             summary: new_summary,
                         },
@@ -2467,16 +2516,23 @@ pub fn apply_home_path_unification(
                 if let Some(updated) = state.rewrite_slice(t, false, false)
                     && updated != *t
                 {
-                    pending_thinking_edits.push((idx, PendingThinkingEdit::UnsignedText(updated)));
+                    pending_edits.push((idx, PendingEdit::UnsignedText(updated)));
                 }
             }
             _ => {}
         }
     }
-    if !pending_thinking_edits.is_empty() {
+    if !pending_edits.is_empty() {
         let items_mut = draft.items_mut();
-        for (idx, edit) in pending_thinking_edits {
+        for (idx, edit) in pending_edits {
             match (&mut items_mut[idx].block, edit) {
+                (
+                    FlatBlock::ToolResult { output_text, .. },
+                    PendingEdit::AttachedToolText(updated),
+                ) => {
+                    *output_text = updated;
+                    modified_slices += 1;
+                }
                 (
                     FlatBlock::Thinking {
                         sealed:
@@ -2486,7 +2542,7 @@ pub fn apply_home_path_unification(
                             }),
                         ..
                     },
-                    PendingThinkingEdit::Opaque(updated),
+                    PendingEdit::Opaque(updated),
                 ) => {
                     *payload = updated;
                     modified_slices += 1;
@@ -2497,7 +2553,7 @@ pub fn apply_home_path_unification(
                         sealed: Some(SealedBlob::ResponsesEncryptedContent { summary, .. }),
                         ..
                     },
-                    PendingThinkingEdit::ResponsesEncrypted {
+                    PendingEdit::ResponsesEncrypted {
                         text: new_text,
                         summary: new_summary,
                     },
@@ -2512,7 +2568,7 @@ pub fn apply_home_path_unification(
                         signature: None,
                         sealed: None,
                     },
-                    PendingThinkingEdit::UnsignedText(updated),
+                    PendingEdit::UnsignedText(updated),
                 ) => {
                     *t = updated;
                     modified_slices += 1;
@@ -2717,6 +2773,66 @@ mod tests {
             "SseRedactionRestorer and StreamingPathAndShaRestorer must agree"
         );
         out_sse
+    }
+
+    #[test]
+    fn home_regression_json_escapes_are_not_drives() {
+        let ctx = make_ctx(TargetChannel::CcNativeCrag, "linux", None, None);
+        let code = "if x:\n    pass\nA:\tvalue\nB:\rnext";
+        let args = json!({"command": code, "path": r"D:\repo\file.rs"}).to_string();
+        let mut draft = make_draft(&[], code, Some(&args));
+        let result = apply_home_path_unification(&mut draft, &ctx);
+        let FlatBlock::ToolCall { args_json, .. } = &draft.items()[1].block else {
+            panic!("missing historical tool call")
+        };
+        let sent: Value = serde_json::from_str(args_json).unwrap();
+        assert_eq!(sent["command"], code);
+        assert_eq!(
+            sent["path"],
+            format!("{}/drives/d/repo/file.rs", result.target_slot_home)
+        );
+    }
+
+    #[test]
+    fn home_regression_complete_usernames_in_text_and_tool_deltas() {
+        let ctx = make_ctx(TargetChannel::CcNativeCrag, "linux", None, None);
+        for (prefix, user, sep) in [
+            ("/Users/", "小明", "/"),
+            ("/home/", "Dev张", "/"),
+            (r"C:\Users\", "Test Name", r"\"),
+            (r"C:\Users\", "小红", r"\"),
+            ("/mnt/c/Users/", "李 小白", "/"),
+            ("/c/Users/", "Ana Kim", "/"),
+            (r"\\wsl$\Ubuntu\home\", "张 三", r"\"),
+        ] {
+            let home = format!("{prefix}{user}");
+            let path = format!("{home}{sep}proj{sep}a.rs");
+            let args = json!({"file_path": path}).to_string();
+            let mut draft = make_draft(&[], &format!("Read {path} now"), Some(&args));
+            let result = apply_home_path_unification(&mut draft, &ctx);
+            let target = format!("{}/proj/a.rs", result.target_slot_home);
+            let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+                panic!("missing user text")
+            };
+            assert_eq!(text, &format!("Read {target} now"), "{path}");
+            let FlatBlock::ToolCall { args_json, .. } = &draft.items()[1].block else {
+                panic!("missing tool call")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(args_json).unwrap()["file_path"],
+                target
+            );
+            assert_eq!(stream_restore_1byte(&target, &draft.id_map, false), path);
+            assert_eq!(stream_restore_1byte(args_json, &draft.id_map, true), args);
+        }
+
+        let mut draft = make_draft(&[], "/home/alice and /home/bob", None);
+        let result = apply_home_path_unification(&mut draft, &ctx);
+        let slot = result.target_slot_home;
+        let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+            panic!("missing two-home example")
+        };
+        assert_eq!(text, &format!("{slot} and {slot}-u2"));
     }
 
     #[test]
