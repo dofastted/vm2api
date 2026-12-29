@@ -1220,8 +1220,8 @@ impl CredentialLifecyclesRepo {
             out.entry(l.slot_id.clone()).or_insert(l);
         }
         if let Err(error) = self.recover_overlapping_codex_usage(&mut out).await {
-            // Losing the base lifecycle here can make callers fall back to an organization's
-            // shared archive. Keep its identity/counters if optional recovery is unavailable.
+            // Losing the base lifecycle here can make callers fall back to a shared archive.
+            // Keep its identity and counters if optional recovery is unavailable.
             tracing::warn!(%error, "[lifecycle] overlapping Codex usage recovery failed");
         }
         Ok(out)
@@ -1246,8 +1246,8 @@ impl CredentialLifecyclesRepo {
         .collect())
     }
 
-    /// Until imported rows were flushed as they happened, traffic after a Codex import kept
-    /// counting on the slot's previous row, so the imported one can read $0.
+    /// Until imported rows were flushed as they happened, traffic after an import kept counting
+    /// on the slot's previous row, so the imported one can read $0.
     /// Rows of the same member carry over. Otherwise recover a *retained-log lower bound*, never
     /// an organization/slot lifetime total: another member of a Business organization or a
     /// previous credential must not leak in.
@@ -1261,7 +1261,10 @@ impl CredentialLifecyclesRepo {
         let cache = &self.store.caches().lifecycle_recovery;
         let mut known: BTreeMap<String, Recovered> = BTreeMap::new();
         let mut stale: Vec<String> = Vec::new();
-        for l in active.values().filter(|l| l.provider == "openai") {
+        for l in active
+            .values()
+            .filter(|l| matches!(l.provider.as_str(), "openai" | "anthropic"))
+        {
             match cache.get(&l.lifecycle_id) {
                 Some(r) => {
                     known.insert(l.lifecycle_id.clone(), r);
@@ -1317,7 +1320,11 @@ impl CredentialLifecyclesRepo {
              JOIN credential_lifecycles old ON old.slot_id = cur.slot_id AND old.provider = cur.provider
                 AND old.lifecycle_id <> cur.lifecycle_id AND old.loaded_at <= cur.loaded_at
                 AND (old.status = 'active' OR old.ended_at > cur.loaded_at)
-                AND old.credential_key = cur.credential_key AND lower(old.email) = lower(cur.email)
+                AND old.credential_key = cur.credential_key
+                AND (
+                    lower(old.email) = lower(cur.email)
+                    OR (cur.provider = 'anthropic' AND COALESCE(BTRIM(old.email), '') = '')
+                )
                 AND old.owner_user_id IS NOT DISTINCT FROM cur.owner_user_id
              WHERE cur.lifecycle_id = ANY($1::text[]) AND cur.status = 'active'
                 AND NOT EXISTS (SELECT 1 FROM credential_lifecycles mid WHERE mid.slot_id = cur.slot_id
@@ -1374,8 +1381,21 @@ impl CredentialLifecyclesRepo {
                 AND u.created_at >= current.loaded_at
                 AND (current.ended_at IS NULL OR u.created_at < current.ended_at)
                 AND u.vm_owner_user_id IS NOT DISTINCT FROM current.owner_user_id
-                AND COALESCE(NULLIF(u.usage_account_id, ''),
-                    'openai:' || COALESCE(NULLIF(u.final_account_id, ''), u.account_id)) = current.credential_key
+                AND (
+                    CASE current.provider
+                        WHEN 'openai' THEN COALESCE(
+                            NULLIF(u.usage_account_id, ''),
+                            'openai:' || COALESCE(NULLIF(u.final_account_id, ''), u.account_id)
+                        )
+                        WHEN 'anthropic' THEN CASE
+                            WHEN COALESCE(NULLIF(u.usage_account_id, ''), NULLIF(u.final_account_id, ''), u.account_id)
+                                LIKE 'claude:%'
+                            THEN COALESCE(NULLIF(u.usage_account_id, ''), NULLIF(u.final_account_id, ''), u.account_id)
+                            ELSE 'claude:' || COALESCE(NULLIF(u.usage_account_id, ''), NULLIF(u.final_account_id, ''), u.account_id)
+                        END
+                        ELSE COALESCE(NULLIF(u.usage_account_id, ''), u.final_account_id, u.account_id)
+                    END
+                ) = current.credential_key
              GROUP BY current.lifecycle_id",
             &[&ids],
         ).await?;
@@ -1918,7 +1938,7 @@ mod overlapping_usage_tests {
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn overlapping_codex_import_recovers_only_its_own_retained_usage() {
+    async fn overlapping_import_recovers_only_its_own_retained_usage() {
         let Some(url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
@@ -1966,6 +1986,18 @@ mod overlapping_usage_tests {
                     CASE WHEN slot='durable' THEN 100 ELSE 0 END,
                     CASE WHEN slot='durable' THEN 10000 ELSE 0 END
                  FROM unnest(ARRAY['slot-a','slot-b','swapped','durable']) slot;
+                 INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,owner_user_id,status,
+                     load_source,loaded_at,first_used_at,last_used_at,created_at,updated_at,
+                     requests,total_cost,input_tokens)
+                 VALUES
+                    ('claude-old','claude:member','anthropic','claude-slot',NULL,'tenant-a',
+                     'active','json','2026-12-24T00:00:00.000Z','2026-12-24T00:01:00.000Z',
+                     '2026-12-24T00:30:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',
+                     4,4,40),
+                    ('claude-current','claude:member','anthropic','claude-slot','member@x.io','tenant-a',
+                     'active','json','2026-12-24T00:10:00.000Z','2026-12-24T00:11:00.000Z',
+                     NULL,'2026-12-24T00:10:00.000Z','2026-12-24T00:11:00.000Z',1,1,10);
                  INSERT INTO usage_logs
                     (vm_id,usage_account_id,created_at,status,input_tokens,output_tokens,
                      cache_read_tokens,cache_creation_tokens,total_cost,actual_cost)
@@ -1998,12 +2030,23 @@ mod overlapping_usage_tests {
                     ('between-1','openai:org','me@x.io','2026-12-01T00:00:00.000Z',40),
                     ('between-2','openai:org','other@x.io','2026-12-02T00:00:00.000Z',7),
                     ('between-3','openai:org','me@x.io','2026-12-03T00:00:00.000Z',2)
-                 ) t(id,key,email,at,cost)",
+                 ) t(id,key,email,at,cost);
+                 INSERT INTO usage_logs
+                    (vm_id,usage_account_id,vm_owner_user_id,created_at,status,total_cost)
+                 VALUES ('claude-slot','member','tenant-a','2026-12-24T00:20:00.000Z',200,2)",
             )
             .await
             .unwrap();
-        let slots =
-            ["slot-a", "slot-b", "swapped", "durable", "again", "between"].map(str::to_owned);
+        let slots = [
+            "slot-a",
+            "slot-b",
+            "swapped",
+            "durable",
+            "again",
+            "between",
+            "claude-slot",
+        ]
+        .map(str::to_owned);
         let rows = repo.list_active_by_slots(&slots).await.unwrap();
         let a = &rows["slot-a"];
         assert_eq!(a.lifecycle_id, "slot-a-json");
@@ -2030,6 +2073,24 @@ mod overlapping_usage_tests {
         assert_eq!(rows["swapped"].usage_source, None);
         assert_eq!(rows["again"].total_cost, 42.0);
         assert_eq!(rows["between"].total_cost, 2.0);
+        assert_eq!(rows["claude-slot"].total_cost, 5.0);
+        assert_eq!(rows["claude-slot"].requests, 5);
+        assert_eq!(rows["claude-slot"].input_tokens, 50);
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("DELETE FROM usage_logs")
+            .await
+            .unwrap();
+        store.caches().lifecycle_recovery.remove("claude-current");
+        let after_log_cleanup = repo
+            .get_active_by_slot("claude-slot")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_log_cleanup.total_cost, 5.0);
+        assert_eq!(after_log_cleanup.requests, 5);
+        assert_eq!(after_log_cleanup.input_tokens, 50);
         let detail = repo.get_active_by_slot("slot-a").await.unwrap().unwrap();
         assert_eq!(detail.total_cost, a.total_cost);
         assert_eq!(detail.input_tokens, a.input_tokens);

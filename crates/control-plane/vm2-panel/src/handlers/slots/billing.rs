@@ -447,21 +447,15 @@ pub(crate) fn index_lifetime_accounts(billing: &Value) -> Option<HashMap<String,
     )
 }
 
-fn is_synthetic_lifecycle_source(lc: &Value) -> bool {
-    lc.get("load_source")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|s| matches!(s.as_str(), "backfill" | "traffic_auto_open"))
-}
-
 /// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
     // The slot changed tenants: its own lifecycle, zero included, or nothing.
     if truthy(vm.get("billing_restarted")) {
         return;
     }
+    let is_codex = super::summary::is_codex_vm_val(&Value::Object(vm.clone()));
     let key = if truthy(vm.get("has_token")) {
-        if super::summary::is_codex_vm_val(&Value::Object(vm.clone())) {
+        if is_codex {
             truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
         } else {
             truthy(vm.get("account_uuid")).then(|| string(vm.get("account_uuid")))
@@ -470,44 +464,58 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
         None
     };
     let row = key.and_then(|key| index.get(&key).copied());
-    let archive_cost = number_or0(row.and_then(|r| r.get("total_cost")));
-    let archive_tokens = number_or0(row.and_then(|r| r.get("total_tokens")));
-    let archive_has_cost = archive_cost > 0.0;
-    let archive_has_usage = archive_has_cost || archive_tokens > 0.0;
-    // A zero-cost lifecycle (e.g. only failed/0-cost requests) must never shadow positive archived
-    // account spend. Synthetic lifecycles created mid-history (`backfill` / `traffic_auto_open`)
-    // also must not shadow larger archived spend on the same bound account.
-    let lifecycle = vm.get("credential_lifecycle").filter(|lc| {
-        if !truthy(Some(lc)) {
-            return false;
-        }
-        if !archive_has_usage {
-            return true;
-        }
-        let lc_cost = number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")));
-        let lc_tokens = number_or0(lc.get("total_tokens"));
-        let has_matching_usage = if archive_has_cost {
-            lc_cost > 0.0
-        } else {
-            lc_cost > 0.0 || lc_tokens > 0.0
-        };
-        if !has_matching_usage {
-            return false;
-        }
-        !(is_synthetic_lifecycle_source(lc)
-            && (archive_cost > lc_cost || (archive_cost == lc_cost && archive_tokens > lc_tokens)))
-    });
-    let usage = match lifecycle {
-        Some(lc) => json!({
-            "cost": num(number_or0(lc.get("actual_cost").or_else(|| lc.get("total_cost")))),
-            "tokens": num(number_or0(lc.get("total_tokens"))),
-            "requests": num(number_or0(lc.get("requests"))),
-        }),
-        None => json!({
-            "cost": num(archive_cost),
-            "tokens": num(archive_tokens),
-        }),
+    // `lifetime_accounts` is the same-account aggregate for Claude and Gemini. Codex rows are
+    // organization-scoped, so an active lifecycle is the member-safe source there. A lifecycle
+    // may still lag the billing rollup, therefore merge independent lower bounds by maximum and
+    // never add overlapping counters.
+    let archive_cost = if !is_codex {
+        number_or0(row.and_then(|r| r.get("total_cost")))
+    } else {
+        0.0
     };
+    let archive_tokens = if !is_codex {
+        number_or0(row.and_then(|r| r.get("total_tokens")))
+    } else {
+        0.0
+    };
+    let archive_requests = if !is_codex {
+        number_or0(row.and_then(|r| r.get("requests")))
+    } else {
+        0.0
+    };
+    let lifecycle = vm.get("credential_lifecycle").filter(|lc| truthy(Some(lc)));
+    let lifecycle_cost =
+        number_or0(lifecycle.and_then(|lc| lc.get("actual_cost").or_else(|| lc.get("total_cost"))));
+    let lifecycle_tokens = number_or0(lifecycle.and_then(|lc| lc.get("total_tokens")));
+    let lifecycle_requests = number_or0(lifecycle.and_then(|lc| lc.get("requests")));
+    let cost = [
+        archive_cost,
+        lifecycle_cost,
+        number_or0(vm.get("window_7d_cost")),
+        number_or0(vm.get("today_cost")),
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
+    let tokens = [
+        archive_tokens,
+        lifecycle_tokens,
+        number_or0(vm.get("window_7d_tokens")),
+        number_or0(vm.get("today_tokens")),
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
+    let requests = [
+        archive_requests,
+        lifecycle_requests,
+        number_or0(vm.get("window_7d_requests")),
+        number_or0(vm.get("today_requests")),
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
+    let mut usage = json!({"cost": num(cost), "tokens": num(tokens)});
+    if lifecycle.is_some() || requests > 0.0 {
+        usage["requests"] = num(requests);
+    }
     vm.insert("lifetime_usage".into(), usage);
 }
 
@@ -820,31 +828,74 @@ mod tests {
                 json!({"cost": 20.5, "tokens": 1000}),
             ),
         ] {
+            let codex = crate::handlers::slots::summary::is_codex_vm_val(&raw);
+            let archived_or_zero = if codex {
+                json!({"cost": 0, "tokens": 0})
+            } else {
+                archived.clone()
+            };
             for (lifecycle, expected) in [
-                (Value::Null, archived.clone()),
+                (Value::Null, archived_or_zero.clone()),
                 (
                     json!({"requests": 0, "total_cost": 0, "total_tokens": 0}),
-                    archived.clone(),
+                    {
+                        let mut v = archived_or_zero.clone();
+                        v["requests"] = 0.into();
+                        v
+                    },
                 ),
                 (
                     json!({"requests": 3, "total_cost": 0, "total_tokens": 0}),
-                    archived.clone(),
+                    {
+                        let mut v = archived_or_zero.clone();
+                        v["requests"] = 3.into();
+                        v
+                    },
                 ),
                 (
                     json!({"requests": 10, "total_cost": 0, "total_tokens": 500}),
-                    archived.clone(),
+                    {
+                        let mut v = archived_or_zero.clone();
+                        v["tokens"] = if codex { 500.into() } else { 900.into() };
+                        v["requests"] = 10.into();
+                        v
+                    },
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5, "load_source": "backfill"}),
-                    archived.clone(),
+                    if codex {
+                        json!({"cost": 2.5, "tokens": 180, "requests": 5})
+                    } else {
+                        {
+                            let mut v = archived.clone();
+                            v["requests"] = 5.into();
+                            v
+                        }
+                    },
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5, "load_source": "traffic_auto_open"}),
-                    archived,
+                    if codex {
+                        json!({"cost": 2.5, "tokens": 180, "requests": 5})
+                    } else {
+                        {
+                            let mut v = archived.clone();
+                            v["requests"] = 5.into();
+                            v
+                        }
+                    },
                 ),
                 (
                     json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5}),
-                    json!({"cost": 2.5, "tokens": 180, "requests": 5}),
+                    if codex {
+                        json!({"cost": 2.5, "tokens": 180, "requests": 5})
+                    } else {
+                        {
+                            let mut v = archived.clone();
+                            v["requests"] = 5.into();
+                            v
+                        }
+                    },
                 ),
                 (
                     json!({"total_cost": 30, "total_tokens": 1500, "requests": 20, "load_source": "backfill"}),
@@ -937,6 +988,85 @@ mod tests {
                 assert_eq!(dashboard[0]["lifetime_usage"], expected);
             }
         }
+    }
+
+    #[test]
+    fn lifetime_usage_keeps_all_same_account_history_when_current_lifecycle_is_smaller() {
+        let billing = json!({
+            "accounts": [{
+                "account_id": "claude-account",
+                "vm_id": "slot-01",
+                "today_cost": 312.4,
+                "window_7d_cost": 1376.97,
+                "window_7d_tokens": 90000,
+                "today_requests": 22
+            }],
+            "lifetime_accounts": [{
+                "account_id": "claude-account",
+                "total_cost": 1728.63,
+                "total_tokens": 125000
+            }]
+        });
+        let raw = json!({
+            "id": "slot-01",
+            "platform": "anthropic",
+            "claude": {"has_access": true, "account_uuid": "claude-account"}
+        });
+        let facts = DetailFacts {
+            lifecycle_detail: Some(json!({
+                "credential_lifecycle": {
+                    "lifecycle_id": "current",
+                    "credential_key": "claude-account",
+                    "provider": "anthropic",
+                    "requests": 5,
+                    "total_tokens": 30000,
+                    "total_cost": 405.80,
+                    "actual_cost": 405.80
+                }
+            })),
+            ..Default::default()
+        };
+        let inputs = ListInputs {
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        let detail = build_vm_detail(
+            "slot-01",
+            Some(&raw),
+            &[],
+            &inputs,
+            &facts,
+            "admin",
+            None,
+            true,
+            0.0,
+        )
+        .unwrap();
+        let expected = json!({"cost": 1728.63, "tokens": 125000, "requests": 22});
+        assert_eq!(detail["data"]["vm"]["lifetime_usage"], expected);
+
+        let mut list = [detail["data"]["vm"].clone()];
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(list[0]["lifetime_usage"], expected);
+        assert_eq!(dashboard[0]["lifetime_usage"], expected);
+        assert!(
+            list[0]["lifetime_usage"]["cost"].as_f64().unwrap()
+                >= list[0]["window_7d_cost"].as_f64().unwrap()
+        );
+        assert!(
+            list[0]["lifetime_usage"]["cost"].as_f64().unwrap()
+                >= list[0]["today_cost"].as_f64().unwrap()
+        );
+        assert!(
+            list[0]["lifetime_usage"]["tokens"].as_f64().unwrap()
+                >= list[0]["window_7d_tokens"].as_f64().unwrap()
+        );
+        assert!(
+            list[0]["lifetime_usage"]["requests"].as_f64().unwrap()
+                >= list[0]["today_requests"].as_f64().unwrap()
+        );
     }
 
     #[test]
