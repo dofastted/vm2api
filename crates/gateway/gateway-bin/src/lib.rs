@@ -1537,6 +1537,7 @@ mod tests {
         // 5. Every Rust-owned entry point (not just `/v1/messages`) stamps one id on header and error body.
         for (method, uri, body) in [
             (Method::GET, "/v1/me/quota", ""),
+            (Method::GET, "/api/usage/token", ""),
             (Method::GET, "/v1/me/usage", ""),
             (Method::GET, "/v1/usage?platform=claude", ""),
             (Method::POST, "/v1/alpha/search", r#"{"query":"x"}"#),

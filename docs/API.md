@@ -37,6 +37,7 @@ x-api-key: sk-vm-…
 | `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 仅本地 CJK 感知与结构化开销估算 `{ input_tokens }`，不请求上游、不选号、不绑定 sticky、不耗 RPM 与计费。**默认开**（显式 `false` 关），见下 |
 | `GET` | `/v1/usage` | — | 当前账户 5H/7D，Claude 与 GPT 均可（`unit=percent_used`） |
 | `GET` | `/v1/me/quota` | — | 本 Key 的额度、窗口、RPM、并发，以及现在会不会被拦（只限托管 Key） |
+| `GET` | `/api/usage/token` | — | 本 Key 的美元总额度和余额，兼容 New API 格式 |
 | `GET` | `/v1/me/usage` | — | 本 Key 今天 / 近 7 天 / 近 30 天用量（按模型）和最近请求（只限托管 Key） |
 | `POST` | `/v1/chat/completions` 或 `/chat/completions` | OpenAI Chat | OpenAI Chat / SSE |
 | `POST` | `/v1/completions` 或 `/completions` | OpenAI Completions | OpenAI Completions |
@@ -379,12 +380,32 @@ curl -sS http://127.0.0.1:8787/v1/usage -H "Authorization: Bearer $KEY"
 
 ## Key 自助查询
 
-`/v1/usage` 看的是上游账户；拿托管 Key（`sk-vm-…`）的人要看**这把 Key 自己**的已用 / 剩余，用下面两个只读接口。鉴权同其他 `/v1/*`（`Authorization: Bearer` 或 `x-api-key`）。
+`/v1/usage` 看的是上游账户；拿托管 Key（`sk-vm-…`）的人要看**这把 Key 自己**的已用 / 剩余，用下面的只读接口。鉴权同其他 `/v1/*`（`Authorization: Bearer` 或 `x-api-key`）。
 
 - 只返回本 Key 的数据：不含槽位、上游账户、代理 / 出口、属主用户、客户端 IP 或其他 Key。
 - 已到期、额度用尽、窗口超限、RPM / 并发已满的 Key **照常可查**，用来看被拦的原因；停用、删除或属主被停用的 Key → `401`（停用为 `api_key_disabled`）。主密钥和面板会话 → `400 managed_key_required`。
 - 不占并发、不计 RPM、不记用量、不进调度；另有按 Key 的自助查询限频，每分钟 60 次（突发 60、每秒补 1），超出 `429 gateway_rate_limit` 并带 `retry-after`。
 - 限额字段 `limit` 为 `null` 表示不限（面板里填 0）。
+
+### `GET /api/usage/token`
+
+Magpie 等客户端可用 New API 格式读取托管 Key 的美元余额。鉴权、查询限频和停用规则同 `/v1/me/quota`。每美元对应 500,000 个额度单位，客户端用 `data.total_available / 500000` 得到美元余额。示例中还剩 7.5 美元。
+
+```json
+{
+  "code": true,
+  "message": "ok",
+  "data": {
+    "object": "token_usage",
+    "total_granted": 5000000,
+    "total_used": 1250000,
+    "total_available": 3750000,
+    "unlimited_quota": false
+  }
+}
+```
+
+额度用尽时余额为 0。没有美元总上限时，`unlimited_quota` 为 `true`，`total_granted` 和 `total_available` 为 `null`，客户端可能显示无可用余额信息。接口不返回属主余额或其他 Key 的信息。窗口、次数和过期状态仍通过 `/v1/me/quota` 查询。
 
 ### `GET /v1/me/quota`
 

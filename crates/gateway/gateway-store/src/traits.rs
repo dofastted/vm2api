@@ -342,6 +342,11 @@ pub trait LogSink: Send + Sync {
 pub trait RiskDataStore: Send + Sync {
     fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot>;
 
+    /// A cached match alone cannot authorize skipping review after a revocation.
+    async fn confirm_jev_only_exemption(&self, _key_id: &str) -> bool {
+        false
+    }
+
     async fn find_device_or_session_ban(
         &self,
         principal: &RiskPrincipal,

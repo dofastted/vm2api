@@ -3560,6 +3560,67 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!(lc_deltas[0].input_tokens, 1_000);
     assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
 
+    // An unsplit cache write on the cancellation path uses the same outbound TTL
+    // decision as a completed request.
+    let mut unsplit_ctx = ctx.clone();
+    unsplit_ctx.request_id = CompactString::const_new("req-499-unsplit");
+    let unsplit = FlatUsage {
+        cache_creation_input_tokens: Some(1_000),
+        ..Default::default()
+    };
+    let (unsplit_delta, unsplit_staged) = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &unsplit_ctx,
+        "claude-sonnet-4-6",
+        Some("claude-sonnet-4-6"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-cancel-unsplit"),
+        Some("acct-cancel-unsplit"),
+        Some("claude:acct-cancel-unsplit"),
+        Some("api-direct"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            observed_usage: Some(&unsplit),
+            extra_billing: None,
+            persona_hide: None,
+            cache_ttl: Some(ProtoCacheTtl::OneHour),
+            fast_mode: false,
+            service_tier: None,
+            upstream_service_tier: None,
+        }),
+    )
+    .expect("unsplit cancellation with observed usage must emit billing delta");
+    auth_store_dyn
+        .record_billing_delta_with_stage(unsplit_delta, unsplit_staged)
+        .await
+        .unwrap();
+    let unsplit_rows = log_sink.take_usage_rows();
+    assert_eq!(unsplit_rows.len(), 1);
+    assert_eq!(unsplit_rows[0].cache_creation_tokens, Some(1_000));
+    assert_eq!(unsplit_rows[0].cache_creation_5m_tokens, 0);
+    assert_eq!(unsplit_rows[0].cache_creation_1h_tokens, 1_000);
+    assert!((unsplit_rows[0].cache_creation_cost.unwrap() - 0.006).abs() < 1e-12);
+    let unsplit_billed = auth_store.take_deltas();
+    assert_eq!(unsplit_billed.len(), 1);
+    assert!((unsplit_billed[0].cost_usd - 0.009).abs() < 1e-12);
+
     // A Gemini prefix hit is already excluded from uncached input by the decoder.
     let observed_google = FlatUsage {
         input_tokens: Some(12),

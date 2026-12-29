@@ -15,6 +15,8 @@ use super::{
     target_channel_auth_method, target_channel_via,
 };
 
+use super::billing_and_logging::cache_ttl_for_pricing;
+
 /// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
 /// `vm2api:live:req:{id}`), mirroring Node `RequestLogger` + legacy `failover::InflightGuard`.
 /// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
@@ -962,7 +964,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cache_creation_tokens: cache_total,
                 cache_creation_5m_tokens: cache_5m,
                 cache_creation_1h_tokens: cache_1h,
-                cache_ttl: b.cache_ttl,
+                cache_ttl: cache_ttl_for_pricing(b.cache_ttl, cache_5m, cache_1h),
                 web_search_requests: extra.web_search_requests,
                 speed: b.fast_mode.then(|| "fast".to_owned()),
                 service_tier: effective_service_tier.map(str::to_owned),

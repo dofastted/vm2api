@@ -359,7 +359,7 @@ pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
-    NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata,
+    NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata, SessionBrandStore,
     SessionHomePathStore, ToolContinuationBlockReason,
 };
 pub(crate) use session_stores::{
@@ -2197,6 +2197,7 @@ impl FailoverRunner {
                     session_acp,
                     mut pending_sanitizer_commit,
                     mut pending_home_path_commit,
+                    mut pending_brand_commit,
                     attempt_continuation_call_ids,
                     attempt_base_gemini_conv_id,
                     attempt_routed_gemini_conv_id,
@@ -3278,8 +3279,11 @@ impl FailoverRunner {
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
                     let mut local_cooldown_sec = None;
+                    let mut anthropic_body_veto = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        anthropic_body_veto =
+                            is_anthropic_target && gateway_proto::anthropic_retry_veto(&body);
                         if matches!(
                             target_channel,
                             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -3310,6 +3314,9 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+                    let failover_veto = anthropic_body_veto
+                        || should_failover_header_or_body(&up_headers, Some(&err_text))
+                            == Some(false);
                     // Passive telemetry can lock an account before failover classification.
                     // Keep model text out of both that path and the reactive 400 retries.
                     let crag_class = (target_channel == TargetChannel::GeminiCrag).then(|| {
@@ -3468,19 +3475,21 @@ impl FailoverRunner {
                                 learned_any = true;
                             }
                         }
-                        if learned_any && beta_strip_retries < 2 {
+                        if !failover_veto && learned_any && beta_strip_retries < 2 {
                             beta_strip_retries += 1;
                             continue;
                         }
                     }
 
-                    if should_repair_thinking_signature(
-                        eff_cfg.signature_repair,
-                        draft.preserve_thinking_signatures,
-                        target_channel,
-                        up_status,
-                        &err_text,
-                    ) {
+                    if !failover_veto
+                        && should_repair_thinking_signature(
+                            eff_cfg.signature_repair,
+                            draft.preserve_thinking_signatures,
+                            target_channel,
+                            up_status,
+                            &err_text,
+                        )
+                    {
                         if !thinking_sig_pool_retried
                             && !thinking_sig_retried
                             && attempt_anthropic_sanitizer_cfg.thinking_signature_pool.mode
@@ -3523,12 +3532,9 @@ impl FailoverRunner {
                     // Anthropic `Advisor tool result content could not be processed` 400 (foreign /
                     // corrupted / replayed advisor `encrypted_content`): mark every replayed advisor
                     // blob invalid and retry once on the same slot with advisor history stripped.
-                    if matches!(
-                        target_channel,
-                        TargetChannel::CcNativeCrag
-                            | TargetChannel::CcNativeShm
-                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    ) && !advisor_result_retried
+                    if is_anthropic_target
+                        && !failover_veto
+                        && !advisor_result_retried
                         && is_advisor_tool_result_unprocessable_400(up_status, &err_text)
                     {
                         advisor_result_retried = true;
@@ -3832,8 +3838,6 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                         class.reason = reason;
                     }
-                    let failover_veto =
-                        should_failover_header_or_body(&up_headers, Some(&err_text)) == Some(false);
                     if failover_veto {
                         class.retryable = false;
                         class.retry_same_account = false;
@@ -3943,6 +3947,7 @@ impl FailoverRunner {
                         }
                     }
                     let sub_key_retryable = !is_ctx_overflow
+                        && !(is_anthropic_target && failover_veto)
                         && (class.retryable
                             || up_status == StatusCode::UNAUTHORIZED
                             || (up_status == StatusCode::FORBIDDEN
@@ -4300,6 +4305,8 @@ impl FailoverRunner {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let upstream_is_sse = content_type_lower.contains("text/event-stream");
+                diagnostics.anthropic_retry_veto = (is_anthropic_target && upstream_is_sse)
+                    .then(|| should_failover_header_or_body(&up_headers, None) == Some(false));
 
                 // Only terminal errors from an SSE upstream qualify. Retry/repair decisions
                 // have already run, and the log must retain the original provider message.
@@ -4450,6 +4457,12 @@ impl FailoverRunner {
                                     self.session_home_paths()
                                         .record_shared(sk.clone(), Arc::clone(&hp.state));
                                 }
+                                if let Some(br) = pending_brand_commit.take()
+                                    && let Some(ref sk) = br.session_key
+                                {
+                                    self.session_brands()
+                                        .record_shared(sk.clone(), Arc::clone(&br.state));
+                                }
                                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                     hb.stop();
                                 }
@@ -4519,7 +4532,9 @@ impl FailoverRunner {
                             }
                             Err(err) => {
                                 cancel_state.reset_attempt_observed_billing();
-                                if let Ok(st) = StatusCode::from_u16(err.status)
+                                let retry_veto = diagnostics.anthropic_retry_veto == Some(true);
+                                if !retry_veto
+                                    && let Ok(st) = StatusCode::from_u16(err.status)
                                     && should_repair_thinking_signature(
                                         eff_cfg.signature_repair,
                                         draft.preserve_thinking_signatures,
@@ -4582,7 +4597,8 @@ impl FailoverRunner {
                                         .and_then(|(g, _)| g.frame_observation())
                                         .as_ref(),
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
-                                );
+                                )
+                                .with_retry_veto(retry_veto);
                                 push_pre_commit_auth_dead_telemetry_with_hook(
                                     self.engine(),
                                     &node.node_key,
@@ -4706,6 +4722,12 @@ impl FailoverRunner {
                             {
                                 self.session_home_paths()
                                     .record_shared(sk.clone(), Arc::clone(&hp.state));
+                            }
+                            if let Some(br) = pending_brand_commit.take()
+                                && let Some(ref sk) = br.session_key
+                            {
+                                self.session_brands()
+                                    .record_shared(sk.clone(), Arc::clone(&br.state));
                             }
                             if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                 hb.stop();
@@ -5055,10 +5077,10 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
                             }
-                            if force_non_retryable {
-                                pending.canonical.retryable = false;
-                                pending.retry_same_account = false;
-                            }
+                            pending = pending.with_retry_veto(
+                                force_non_retryable
+                                    || diagnostics.anthropic_retry_veto == Some(true),
+                            );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
                             }
@@ -5350,6 +5372,14 @@ impl FailoverRunner {
                             }
                         }
 
+                        // Raw telemetry is size-limited. The processor sees complete control
+                        // frames even if the transport later fails before an error frame.
+                        if processor_opt
+                            .as_ref()
+                            .is_some_and(SseStreamProcessor::retry_veto)
+                        {
+                            diagnostics.anthropic_retry_veto = Some(true);
+                        }
                         if delivery_mode == SseMode::Realtime
                             && pre_commit_err.is_none()
                             && pre_commit_sse_err.is_none()
@@ -5372,6 +5402,7 @@ impl FailoverRunner {
                                         pre_commit_sse_err = Some(PreCommitSseError {
                                             error_class: ec,
                                             retryable: false,
+                                            retry_veto: false,
                                             error_type: CompactString::const_new(
                                                 "upstream_stream_error",
                                             ),
@@ -5446,8 +5477,10 @@ impl FailoverRunner {
                             }
                         }
 
-                        if let Some(sse_err) = pre_commit_sse_err {
+                        if let Some(mut sse_err) = pre_commit_sse_err {
                             cancel_state.reset_attempt_observed_billing();
+                            sse_err.retry_veto |= diagnostics.anthropic_retry_veto == Some(true);
+                            let retry_veto = sse_err.retry_veto;
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
                                     .with_sse_timeout_signature(target_channel, true)
@@ -5459,7 +5492,8 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
-                            if let Ok(st) = StatusCode::from_u16(pending.canonical.status)
+                            if !retry_veto
+                                && let Ok(st) = StatusCode::from_u16(pending.canonical.status)
                                 && should_repair_thinking_signature(
                                     eff_cfg.signature_repair,
                                     draft.preserve_thinking_signatures,
@@ -5582,7 +5616,7 @@ impl FailoverRunner {
                                 code: CompactString::from(stream_err.kind.code()),
                                 message: stream_err.message,
                                 status,
-                                retryable: true,
+                                retryable: diagnostics.anthropic_retry_veto != Some(true),
                                 is_context_length_exceeded: false,
                             };
                             let pending = PendingAttemptFailure {
@@ -5592,7 +5626,7 @@ impl FailoverRunner {
                                 retry_after_sec: None,
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,
-                                retry_same_account: true,
+                                retry_same_account: diagnostics.anthropic_retry_veto != Some(true),
                                 wording_only_ban: false,
                                 upstream_reason: None,
                                 action_url: None,
@@ -5712,6 +5746,12 @@ impl FailoverRunner {
                         {
                             self.session_home_paths()
                                 .record_shared(sk.clone(), Arc::clone(&hp.state));
+                        }
+                        if let Some(br) = pending_brand_commit.take()
+                            && let Some(ref sk) = br.session_key
+                        {
+                            self.session_brands()
+                                .record_shared(sk.clone(), Arc::clone(&br.state));
                         }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         if let Some(ticket) = &session_confirmation {
@@ -6203,10 +6243,10 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
                             }
-                            if force_non_retryable {
-                                pending.canonical.retryable = false;
-                                pending.retry_same_account = false;
-                            }
+                            pending = pending.with_retry_veto(
+                                force_non_retryable
+                                    || diagnostics.anthropic_retry_veto == Some(true),
+                            );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
                             }
@@ -6319,6 +6359,12 @@ impl FailoverRunner {
                     {
                         self.session_home_paths()
                             .record_shared(sk.clone(), Arc::clone(&hp.state));
+                    }
+                    if let Some(br) = pending_brand_commit.take()
+                        && let Some(ref sk) = br.session_key
+                    {
+                        self.session_brands()
+                            .record_shared(sk.clone(), Arc::clone(&br.state));
                     }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     if let Some(ticket) = &session_confirmation {

@@ -145,7 +145,10 @@ pub(super) async fn collect_native_anthropic_non_stream(
         if let Some(err) = stream_err {
             Err(err)
         } else {
-            frames.extend(framer.finish_events());
+            if let Some((name, data)) = framer.finish_events() {
+                diagnostics.observe_frame(name.as_deref(), &data);
+                frames.push((name, data));
+            }
             assemble_native_anthropic_message_from_sse_with_id_map(
                 &frames,
                 Some(account_id),
