@@ -242,37 +242,21 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     service_tier
 }
 
-/// Resolve the TTL used only for an aggregate cache-creation billing fallback.
+/// Resolve the cache TTL used by pricing from the final outbound request.
 ///
 /// Anthropic's unsplit `cache_creation_input_tokens` does not identify its write
-/// TTL. The request's explicit `cache_control.ttl` or the explicit gateway TTL
-/// header can identify it. A routing default cannot, so `None` deliberately lets
-/// pricing use Anthropic's documented 5-minute default.
+/// TTL. The dispatch path records the TTL from the final outbound payload or
+/// envelope. When upstream already split the usage, its two token fields are the
+/// source of truth and this fallback must stay unused.
 pub(super) fn cache_ttl_for_pricing(
-    inbound_json: Option<&Value>,
-    headers: &HeaderMap,
+    effective_outbound_ttl: Option<ProtoCacheTtl>,
     cache_5m: u64,
     cache_1h: u64,
 ) -> Option<ProtoCacheTtl> {
     if cache_5m > 0 || cache_1h > 0 {
         return None;
     }
-    if let Some(ttl) = headers
-        .get("x-kin-cache-ttl")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-    {
-        match ttl {
-            "5m" => return Some(ProtoCacheTtl::FiveMin),
-            "1h" => return Some(ProtoCacheTtl::OneHour),
-            _ => {}
-        }
-    }
-    match inbound_json.and_then(gateway_proto::body_cache_ttl) {
-        Some(gateway_proto::CacheTtl::FiveMin) => Some(ProtoCacheTtl::FiveMin),
-        Some(gateway_proto::CacheTtl::OneHour) => Some(ProtoCacheTtl::OneHour),
-        Some(gateway_proto::CacheTtl::None) | None => None,
-    }
+    effective_outbound_ttl
 }
 
 pub(super) struct DispatchedAttemptMeta {
@@ -502,16 +486,7 @@ pub(super) async fn record_usage_and_billing_impl(
     let cache_total = usage
         .cache_creation_input_tokens
         .unwrap_or(cache_5m + cache_1h);
-    let pricing_cache_ttl = if cache_total > cache_5m.saturating_add(cache_1h) {
-        let explicit_ttl = cache_ttl_for_pricing(inbound_json, &ctx.headers, cache_5m, cache_1h);
-        if explicit_ttl.is_some() || inbound_json.is_some() {
-            explicit_ttl
-        } else {
-            cache_ttl
-        }
-    } else {
-        cache_ttl
-    };
+    let pricing_cache_ttl = cache_ttl_for_pricing(cache_ttl, cache_5m, cache_1h);
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -915,7 +890,6 @@ impl FailoverRunner {
                 auth_store: cancel.auth_store,
                 price_catalog: self.price_catalog(),
                 inbound_json: cancel.parsed_inbound.raw_json(),
-                headers: &cancel.ctx.headers,
                 target_channel: cancel.target_channel,
                 observed_usage: Some(&telemetry.observed_usage),
                 extra_billing: Some(&telemetry.observed_extra_billing),
@@ -2196,44 +2170,41 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod stop_category_tests {
-    use super::{HeaderMap, ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category};
+    use super::{ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category};
 
     #[test]
-    fn unsplit_cache_pricing_uses_only_explicit_request_ttl() {
-        let omitted_ttl = serde_json::json!({
-            "cache_control": {"type": "ephemeral"}
-        });
-        let explicit_5m = serde_json::json!({
-            "cache_control": {"type": "ephemeral", "ttl": "5m"}
-        });
-        let explicit_1h = serde_json::json!({
-            "cache_control": {"type": "ephemeral", "ttl": "1h"}
-        });
-
+    fn split_cache_pricing_ignores_fallback_ttl() {
         assert_eq!(
-            cache_ttl_for_pricing(Some(&omitted_ttl), &HeaderMap::new(), 0, 0),
-            None
-        );
-        assert_eq!(
-            cache_ttl_for_pricing(Some(&explicit_5m), &HeaderMap::new(), 0, 0),
-            Some(ProtoCacheTtl::FiveMin)
-        );
-        assert_eq!(
-            cache_ttl_for_pricing(Some(&explicit_1h), &HeaderMap::new(), 0, 0),
-            Some(ProtoCacheTtl::OneHour)
-        );
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-kin-cache-ttl", "1h".parse().unwrap());
-        assert_eq!(
-            cache_ttl_for_pricing(None, &headers, 0, 0),
-            Some(ProtoCacheTtl::OneHour)
-        );
-
-        assert_eq!(
-            cache_ttl_for_pricing(Some(&explicit_1h), &HeaderMap::new(), 10, 0),
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 10, 0),
             None,
             "explicit upstream 5m/1h split makes the fallback TTL irrelevant"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_filled_outbound_one_hour_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 0, 0),
+            Some(ProtoCacheTtl::OneHour),
+            "the outbound payload was filled to 1h, even though the inbound body omitted ttl"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_capped_outbound_five_minute_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::FiveMin), 0, 0),
+            Some(ProtoCacheTtl::FiveMin),
+            "the outbound payload was capped to 5m, even though the inbound body requested 1h"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_upstream_default_for_preserved_caller_body() {
+        assert_eq!(
+            cache_ttl_for_pricing(None, 0, 0),
+            None,
+            "preserve-caller-body leaves the breakpoint at the upstream default 5m"
         );
     }
 
