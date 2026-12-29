@@ -358,7 +358,7 @@ pub fn normalize_key_scope(
             vm_pool_id,
         }));
     }
-    if group_type == "all" && effective_tier != "resource" {
+    if group_type == "all" && effective_tier != "resource" && !has_vms {
         allowed_vms.clear();
     }
     let owner_src = if is_nullish(get(input, "owner_id")) {

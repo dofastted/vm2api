@@ -14,6 +14,8 @@ import type {
   KeyPlatform,
   KeyScope,
 } from '@/types/panel-keys'
+import type { Vm } from '@/types/panel-vm'
+import { isCodexVm, platformLabel, slotDisplayTitle } from '@/lib/vm-kind'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -113,6 +115,9 @@ export type KeyLimitsDialogProps = {
   pending: boolean
   saveError?: Error | null
   onSubmit: (draft: KeyDraft) => void
+  vms?: Vm[]
+  vmsReady?: boolean
+  vmsError?: boolean
   /** 更换用途并新建，沿用当前名称。 */
   onReissue?: (name: string) => void
 }
@@ -128,6 +133,9 @@ export function KeyLimitsDialog({
   pending,
   saveError,
   onSubmit,
+  vms = [],
+  vmsReady = false,
+  vmsError = false,
   onReissue,
 }: KeyLimitsDialogProps) {
   const uid = useId()
@@ -223,6 +231,20 @@ export function KeyLimitsDialog({
     id
   const userName = (id: string) =>
     users.data?.items?.find((u) => u.id === id)?.username || id
+
+  const listedVms = vms.filter((vm) => {
+    if (!scope) return false
+    if (vm.gemini) return false
+    const platform: KeyPlatform = isCodexVm(vm) ? 'openai' : 'anthropic'
+    if (scope.platforms.length && !scope.platforms.includes(platform)) {
+      return false
+    }
+    if (scope.owner_id && vm.owner_user_id !== scope.owner_id) return false
+    return true
+  })
+  const listedVmIds = new Set(listedVms.map((vm) => vm.id))
+  const selectedVms = scope?.allowed_vms ?? []
+  const staleVms = selectedVms.filter((id) => !listedVmIds.has(id))
 
   function fail(field: string, text: string) {
     setError({ field, text })
@@ -512,7 +534,9 @@ export function KeyLimitsDialog({
                     onChange={(access_mode) =>
                       patchScope({
                         access_mode,
-                        ...(access_mode === 'all' ? { platforms: [] } : {}),
+                        ...(access_mode === 'all'
+                          ? { platforms: [], allowed_vms: [] }
+                          : {}),
                       })
                     }
                     choices={[
@@ -557,13 +581,26 @@ export function KeyLimitsDialog({
                           count={preview.data?.platforms[p]}
                           loading={preview.isPending}
                           checked={scope.platforms.includes(p)}
-                          onChange={(on) =>
+                          onChange={(on) => {
+                            const platforms = KEY_PLATFORMS.filter((x) =>
+                              x === p ? on : scope.platforms.includes(x)
+                            )
                             patchScope({
-                              platforms: KEY_PLATFORMS.filter((x) =>
-                                x === p ? on : scope.platforms.includes(x)
+                              platforms,
+                              allowed_vms: (scope.allowed_vms ?? []).filter(
+                                (id) => {
+                                  const vm = vms.find((item) => item.id === id)
+                                  return (
+                                    !vm ||
+                                    !platforms.length ||
+                                    platforms.includes(
+                                      isCodexVm(vm) ? 'openai' : 'anthropic'
+                                    )
+                                  )
+                                }
                               ),
                             })
-                          }
+                          }}
                         />
                       ))}
                     </div>
@@ -590,6 +627,15 @@ export function KeyLimitsDialog({
                     }
                   />
                 ) : null}
+                <VmScopePicker
+                  uid={uid}
+                  listed={listedVms}
+                  selected={selectedVms}
+                  stale={staleVms}
+                  ready={vmsReady}
+                  failed={vmsError}
+                  onChange={(ids) => patchScope({ allowed_vms: ids })}
+                />
                 {errorText('scope')}
               </section>
             )}
@@ -1030,5 +1076,101 @@ function PlatformTile({
         {checked ? <RowIcon d={ICON.check} className='size-3' /> : null}
       </span>
     </label>
+  )
+}
+
+function VmScopePicker({
+  uid,
+  listed,
+  selected,
+  stale,
+  ready,
+  failed,
+  onChange,
+}: {
+  uid: string
+  listed: Vm[]
+  selected: string[]
+  stale: string[]
+  ready: boolean
+  failed: boolean
+  onChange: (ids: string[]) => void
+}) {
+  const toggle = (id: string, checked: boolean) =>
+    onChange(
+      checked
+        ? [...new Set([...selected, id])]
+        : selected.filter((value) => value !== id)
+    )
+  return (
+    <fieldset className='space-y-1.5 sm:col-span-2'>
+      <div className='flex items-center justify-between gap-2'>
+        <legend className='text-sm font-medium'>绑定 VM 槽位</legend>
+        {listed.length > 0 && ready ? (
+          <div className='flex items-center gap-2 text-xs'>
+            <button
+              type='button'
+              className='text-primary hover:underline'
+              onClick={() =>
+                onChange([
+                  ...new Set([...selected, ...listed.map((vm) => vm.id)]),
+                ])
+              }
+            >
+              全选
+            </button>
+            <button
+              type='button'
+              className='text-muted-foreground hover:underline'
+              onClick={() => onChange([])}
+            >
+              清空
+            </button>
+          </div>
+        ) : null}
+      </div>
+      <p className='text-xs text-muted-foreground'>
+        留空表示按上面的平台或分组池范围选择资源，选择后只允许这些槽位。
+      </p>
+      <div className='max-h-48 space-y-1 overflow-y-auto rounded-md border p-2'>
+        {!ready && !failed ? (
+          <div className='space-y-1.5 py-1' role='status' aria-busy='true'>
+            <Skeleton className='h-5 w-full' />
+            <Skeleton className='h-5 w-4/5' />
+          </div>
+        ) : failed && listed.length === 0 ? (
+          <p className='text-xs text-destructive'>VM 列表加载失败</p>
+        ) : listed.length === 0 ? (
+          <p className='text-xs text-muted-foreground'>当前范围没有可选 VM</p>
+        ) : (
+          listed.map((vm) => {
+            const id = `${uid}-vm-${vm.id}`
+            return (
+              <label
+                key={vm.id}
+                htmlFor={id}
+                className='flex min-h-7 cursor-pointer items-center gap-2 text-sm'
+              >
+                <input
+                  id={id}
+                  type='checkbox'
+                  className='size-3.5'
+                  checked={selected.includes(vm.id)}
+                  disabled={!ready}
+                  onChange={(event) => toggle(vm.id, event.target.checked)}
+                />
+                <span className='truncate'>{slotDisplayTitle(vm)}</span>
+                <span className='text-xs text-muted-foreground'>{platformLabel(vm)}</span>
+              </label>
+            )
+          })
+        )}
+        {stale.length ? (
+          <p className='pt-1 text-xs text-muted-foreground'>
+            当前列表中找不到已选槽位：{stale.join(', ')}
+          </p>
+        ) : null}
+      </div>
+    </fieldset>
   )
 }

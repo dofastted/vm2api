@@ -180,6 +180,7 @@ describe('API key payload', () => {
       expires_in_days: 30,
       access_mode: 'all',
       platforms: [],
+      allowed_vms: [],
       allowed_pool_ids: [],
       default_pool_id: null,
       owner_id: null,
@@ -218,6 +219,40 @@ describe('API key payload', () => {
       scope: { ...draft.scope!, platforms: [], allowed_pool_ids: [] },
     }
     expect(() => keyPayload(empty, admin)).toThrow('平台或分组池')
+  })
+
+  it('submits selected VM slots and clears them when switching to all resources', () => {
+    const draft: KeyDraft = {
+      ...keyDraftOf(),
+      name: 'ops',
+      scope: {
+        access_mode: 'scoped',
+        platforms: ['openai'],
+        allowed_vms: ['vm-1', 'vm-1'],
+        allowed_pool_ids: [],
+        default_pool_id: null,
+        owner_id: null,
+      },
+    }
+    expect(keyPayload(draft, admin)).toMatchObject({
+      access_mode: 'scoped',
+      platforms: ['openai'],
+      allowed_vms: ['vm-1'],
+    })
+    expect(
+      keyPayload(
+        {
+          ...draft,
+          scope: {
+            ...draft.scope!,
+            access_mode: 'all',
+            platforms: [],
+            allowed_vms: [],
+          },
+        },
+        admin
+      )
+    ).toMatchObject({ access_mode: 'all', platforms: [], allowed_vms: [] })
   })
 
   it('never sends admin-only fields for a normal user', () => {

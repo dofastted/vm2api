@@ -211,10 +211,10 @@ export function KeysPage({
       else next.delete(id)
       return next
     })
-  // 密钥列表本身不展示单台 VM 名称，仅在打开密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
+  // 密钥列表本身不展示单台 VM 名称，仅在编辑密钥或打开统计弹窗时按需拉取 VM 列表。
   const vms = useQuery({
     ...vmsListQueryOptions(),
-    enabled: !!statsId,
+    enabled: !!statsId || !!editor?.open,
   })
   const vmItems = vms.data?.items || []
   const keys = q.data?.keys || []
@@ -472,6 +472,9 @@ export function KeysPage({
             defaultConcurrency={q.data?.default_key_concurrency}
             pending={create.isPending || edit.isPending}
             saveError={editor.item ? edit.error : create.error}
+            vms={vmItems}
+            vmsReady={!vms.isPending && !vms.isError}
+            vmsError={vms.isError}
             onSubmit={(draft) =>
               editor.item
                 ? edit.mutate({ item: editor.item, draft })
@@ -1062,7 +1065,12 @@ export function ScopeTags({
         {view.text}
       </div>
     )
-  if (!view.all && !view.platforms.length && !view.pools.length)
+  if (
+    !view.all &&
+    !view.platforms.length &&
+    !view.pools.length &&
+    !view.vms.length
+  )
     return (
       <span className='text-xs text-(--status-caution)'>
         没有可用资源，请求都会被拒绝
@@ -1091,6 +1099,11 @@ export function ScopeTags({
           <span className='truncate'>{p.name}</span>
         </span>
       ))}
+      {view.vms.length ? (
+        <span className={cn(TAG, 'border-dashed bg-card')}>
+          {view.vms.length} 个 VM 槽位
+        </span>
+      ) : null}
       {view.hasChannels ? (
         <span className='text-xs text-muted-foreground'>含 API 渠道</span>
       ) : null}

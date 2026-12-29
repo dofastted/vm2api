@@ -30,6 +30,7 @@ export type KeyAccessMode = 'all' | 'scoped'
 export type KeyScope = {
   access_mode: KeyAccessMode
   platforms: KeyPlatform[]
+  allowed_vms?: string[]
   allowed_pool_ids: string[]
   default_pool_id: string | null
   owner_id: string | null
@@ -57,6 +58,7 @@ export type KeyConversionReason =
 export type KeyScopeConversion = KeyScopeChange & {
   access_mode: KeyAccessMode
   platforms: KeyPlatform[]
+  allowed_vms?: string[]
   allowed_pool_ids: string[]
   default_pool_id: string | null
   requires_selection: boolean
@@ -70,6 +72,7 @@ export type KeyScopeSummary = {
   access_mode: KeyAccessMode | null
   platforms: KeyPlatform[] | null
   owner_id: string | null
+  allowed_vms?: string[]
   pool_ids: string[]
   pools?: { id: string; name: string; is_default: boolean }[]
   account_count: number | null

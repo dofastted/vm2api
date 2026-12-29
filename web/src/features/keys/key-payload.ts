@@ -59,6 +59,7 @@ export function keyDraftOf(
       : {
           access_mode: 'all',
           platforms: [],
+          allowed_vms: [],
           allowed_pool_ids: [],
           default_pool_id: null,
           owner_id: null,
@@ -83,6 +84,7 @@ export function scopeKey(scope: KeyScope | null): string {
     scope && [
       scope.access_mode,
       [...scope.platforms].sort(),
+      [...(scope.allowed_vms ?? [])].sort(),
       [...scope.allowed_pool_ids].sort(),
       scope.default_pool_id,
       scope.owner_id,
@@ -160,6 +162,7 @@ export function keyPayload(
       throw new Error(`请至少选一个平台${isAdmin ? '或分组池' : ''}`)
     body.access_mode = scope.access_mode
     body.platforms = scope.access_mode === 'all' ? [] : scope.platforms
+    body.allowed_vms = [...new Set(scope.allowed_vms ?? [])]
     if (isAdmin) {
       body.allowed_pool_ids = scope.allowed_pool_ids
       body.default_pool_id = scope.default_pool_id

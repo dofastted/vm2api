@@ -1671,9 +1671,7 @@ async fn create_inner(
             get(body, "group_type").cloned().unwrap_or(Value::Null)
         },
     );
-    if strict {
-        scope_in.insert("allowed_vms".into(), json!([]));
-    } else if let Some(v) = get(body, "allowed_vms") {
+    if let Some(v) = get(body, "allowed_vms") {
         scope_in.insert("allowed_vms".into(), v.clone());
     }
     scope_in.insert("category".into(), json!(tier.category));
@@ -2325,9 +2323,7 @@ async fn update_inner(
             get(body, "group_type").cloned().unwrap_or(Value::Null)
         },
     );
-    if strict {
-        scope_in.insert("allowed_vms".into(), json!([]));
-    } else if let Some(v) = get(body, "allowed_vms") {
+    if let Some(v) = get(body, "allowed_vms") {
         scope_in.insert("allowed_vms".into(), v.clone());
     }
     scope_in.insert(
