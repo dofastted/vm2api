@@ -375,7 +375,10 @@ pub(super) fn normalize(
             "scoped"
         }
         Some("scoped")
-            if allow_empty || !platforms.is_empty() || !ids.is_empty() || !allowed_vms.is_empty() =>
+            if allow_empty
+                || !platforms.is_empty()
+                || !ids.is_empty()
+                || !allowed_vms.is_empty() =>
         {
             "scoped"
         }
