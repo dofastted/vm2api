@@ -1866,15 +1866,27 @@ impl GatewayAuthStore {
     ) -> Result<SettlementOutcome, StoreError> {
         let error = |e: &dyn std::fmt::Display| StoreError::Database(e.to_string());
         let client = self.db.pool().get().await.map_err(|e| error(&e))?;
-        let row = client
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM billing_applied_ops WHERE op_id=$1 AND api_key_id=$2),
-                 EXISTS(SELECT 1 FROM request_quota_holds
-                        WHERE op_id=$1 AND api_key_id=$2 AND terminal_delta IS NOT NULL)",
-                &[&op, &key_id],
-            )
+        // The settlement deadline no longer covers this detached read.
+        let mut client = crate::db::InUse::new(client);
+        let read = async {
+            let tx = client.transaction().await?;
+            tx.batch_execute(crate::db::LIMIT_STATEMENT_SQL).await?;
+            let row = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM billing_applied_ops WHERE op_id=$1 AND api_key_id=$2),
+                     EXISTS(SELECT 1 FROM request_quota_holds
+                            WHERE op_id=$1 AND api_key_id=$2 AND terminal_delta IS NOT NULL)",
+                    &[&op, &key_id],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok::<_, tokio_postgres::Error>(row)
+        };
+        let result = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read)
             .await
-            .map_err(|e| error(&e))?;
+            .map_err(|_| StoreError::Timeout("settlement receipt lookup timed out".into()))?;
+        drop(client.release());
+        let row = result.map_err(|e| error(&e))?;
         Ok(match (row.get(0), row.get(1)) {
             (true, _) => SettlementOutcome::Applied,
             (false, true) => SettlementOutcome::Journaled,
