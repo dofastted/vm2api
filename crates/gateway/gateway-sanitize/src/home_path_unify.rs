@@ -333,7 +333,7 @@ fn extract_two_layer_home_for_os(path: &str, os: CwdOsFamily) -> Option<String> 
             if b.len() < 9 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
                 return None;
             }
-            if !fwd[2..9].eq_ignore_ascii_case("/users/") {
+            if !b[2..9].eq_ignore_ascii_case(b"/users/") {
                 return None;
             }
             let drive = (b[0] as char).to_ascii_uppercase();
@@ -2717,6 +2717,25 @@ mod tests {
             "SseRedactionRestorer and StreamingPathAndShaRestorer must agree"
         );
         out_sse
+    }
+
+    #[test]
+    fn windows_home_with_multibyte_guest_path_uses_work_root() {
+        let ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "win32",
+            Some(r"D:\work项目"),
+            Some(r"E:\uSeRs\slot\work"),
+        );
+        let mut draft = make_draft(&[], "/home/alice/notes.txt", None);
+
+        let outcome = apply_home_path_unification(&mut draft, &ctx);
+
+        assert_eq!(outcome.target_slot_home, r"E:\Users\slot");
+        let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+            panic!("expected user text");
+        };
+        assert_eq!(text, r"E:\Users\slot\notes.txt");
     }
 
     #[test]
