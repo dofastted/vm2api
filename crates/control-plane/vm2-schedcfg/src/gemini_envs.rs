@@ -60,6 +60,12 @@ fn pick(src: &Value, keys: &[(&str, &str)]) -> Value {
 /// Map source of `model_catalog` has no JSON form (an array `model_catalog` only).
 pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
     let mut head = Map::new();
+    if let Some(reset) = prop(account, "reset_7d") {
+        head.insert("reset_7d".into(), reset.clone());
+    }
+    if let Some(reset) = prop(prop(account, "quota"), "reset_at") {
+        head.insert("quota".into(), json!({"reset_at":reset}));
+    }
     for k in ["state", "eligibility", "plan", "plan_id"] {
         if let Some(s @ Value::String(v)) = prop(account, k)
             && !v.is_empty()
@@ -109,11 +115,24 @@ pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
                 }
                 Value::Object(m)
             };
-            if let Some(Value::Array(ws)) = g.get("windows") {
-                json!({ "windows": ws.iter().filter(|w| truthy(Some(w))).map(|w| win(w, "id", "period", "window")).collect::<Vec<_>>() })
+            // A dedicated bucket can have a generic id. Keep the group discriminator
+            // when normalizing the host's flat buckets into nested windows.
+            let (mut group, windows) = if let Some(Value::Array(ws)) = g.get("windows") {
+                (
+                    pick(g, &[("name", "name")]),
+                    ws.iter()
+                        .filter(|w| truthy(Some(w)))
+                        .map(|w| win(w, "id", "period", "window"))
+                        .collect(),
+                )
             } else {
-                json!({ "windows": [win(g, "id", "period", "window")] })
-            }
+                (
+                    pick(g, &[("name", "group")]),
+                    vec![win(g, "id", "period", "window")],
+                )
+            };
+            group["windows"] = Value::Array(windows);
+            group
         })
         .collect();
     let catalog: Vec<Value> = list(prop(account, "model_catalog"))
@@ -299,6 +318,11 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
         ]);
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
+        for key in ["reset_7d", "quota_reset_at", "reset_at"] {
+            if let Some(reset) = env.get(key) {
+                m.insert(key.into(), reset.clone());
+            }
+        }
         if let Some(generation) = env.get("credential_generation") {
             m.insert("credential_generation".into(), generation.clone());
         }
@@ -457,6 +481,25 @@ mod gemini_env_tests {
             e["onboarding"] = o;
         }
         e
+    }
+
+    #[test]
+    fn projection_preserves_shared_weekly_priority_over_dedicated_and_short_windows() {
+        let now = 1_800_000_000_000u64;
+        let weekly = now + 84 * 3_600_000;
+        let mut raw = env("grouped", None);
+        raw["account"]["quota_groups"] = json!([
+            {"name":"Claude", "windows":[{"id":"other-weekly", "reset_at":now+3_600_000}]},
+            {"group":"Gemini", "id":"shared-weekly", "reset_at":weekly}
+        ]);
+        let mut direct = env("explicit", None);
+        direct["account"]["reset_7d"] = json!(weekly);
+        direct["account"]["quotas"] = json!([{"model":"gemini-3-flash", "reset_at":now+3_600_000}]);
+        let levels = project(&[raw, direct])
+            .iter()
+            .map(|e| crate::tier::gemini_schedule_level_at(Some(e), None, None, now as f64, true).0)
+            .collect::<Vec<_>>();
+        assert_eq!(levels, [4.0, 4.0]);
     }
 
     #[test]

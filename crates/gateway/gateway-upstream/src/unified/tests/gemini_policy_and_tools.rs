@@ -3516,6 +3516,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         Empty200Eof,
         CompactOverflowOver(usize),
         AdmissionUnavailable,
+        HostAdmissionBusy,
         Draining,
         EnvironmentConflict,
         PermissionDenied {
@@ -3575,6 +3576,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                             if matches!(
                                 mode,
                                 SlotAMode::AdmissionUnavailable
+                                    | SlotAMode::HostAdmissionBusy
                                     | SlotAMode::Draining
                                     | SlotAMode::EnvironmentConflict
                             ) && admit_a["id"]
@@ -3583,15 +3585,23 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                             {
                                 hits_ref.lock().unwrap().push(path);
                                 return Ok(http::Response::builder()
-                                    .status(if matches!(mode, SlotAMode::EnvironmentConflict) {
-                                        StatusCode::CONFLICT
-                                    } else {
-                                        StatusCode::SERVICE_UNAVAILABLE
-                                    })
+                                    .status(
+                                        if matches!(
+                                            mode,
+                                            SlotAMode::EnvironmentConflict
+                                                | SlotAMode::HostAdmissionBusy
+                                        ) {
+                                            StatusCode::CONFLICT
+                                        } else {
+                                            StatusCode::SERVICE_UNAVAILABLE
+                                        },
+                                    )
                                     .header("content-type", "application/json")
                                     .body(http_body_util::Full::new(Bytes::from_static(
                                         if matches!(mode, SlotAMode::Draining) {
                                             br#"{"code":"gemini_maintenance_draining"}"#
+                                        } else if matches!(mode, SlotAMode::HostAdmissionBusy) {
+                                            br#"{"code":"gemini_operation_busy"}"#
                                         } else {
                                             b"{}"
                                         },
@@ -3719,6 +3729,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 SlotAMode::CompactOverflowOver(_)
                                 | SlotAMode::Ok
                                 | SlotAMode::AdmissionUnavailable
+                                | SlotAMode::HostAdmissionBusy
                                 | SlotAMode::Draining
                                 | SlotAMode::EnvironmentConflict => {}
                             }
@@ -4051,6 +4062,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             assert_eq!((deltas[0].tokens_in, deltas[0].cache_read), (input, read));
             assert!((deltas[0].cost_usd - cost).abs() < 1e-12);
         }
+    }
+
+    // A common system prompt is a cache hint, not a continuation of the first user.
+    for (strategy, second) in [
+        (scheduler_proto::IntraTierStrategy::Balanced, "genv-b"),
+        (scheduler_proto::IntraTierStrategy::CacheFirst, "genv-a"),
+    ] {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        let bindings = BTreeMap::from([
+            ("gemini_env:genv-a".into(), valid_binding("proxy-a")),
+            ("gemini_env:genv-b".into(), valid_binding("proxy-b")),
+        ]);
+        let (runner, engine, ..) = build_runner(bindings, true);
+        let mut config = engine.config_snapshot().raw.clone();
+        config.nodes[1].weight_tier = config.nodes[0].weight_tier;
+        config.pools[0].intra_tier_strategy = strategy;
+        assert!(
+            engine
+                .sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version: 2,
+                    config_snapshot: config,
+                })
+                .applied
+        );
+        for (i, (user, expected)) in [(1, "genv-a"), (2, second), (1, "genv-a")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut req = make_gem_req(&format!("prefix-{i}"), "unused", false);
+            req.headers.remove("x-session-id");
+            req.raw_body = Bytes::from(serde_json::to_vec(&json!({
+                "systemInstruction":{"parts":[{"text":"Shared project instructions. ".repeat(100)}]},
+                "contents":[{"role":"user","parts":[{"text":format!("Project {user}: Explain ownership and lifetimes in a complete example with detailed annotations.")}]}]
+            })).unwrap());
+            hits.lock().unwrap().clear();
+            let UnifiedExecutionOutcome::Immediate(resp) =
+                runner.execute_unified(req).await.unwrap()
+            else {
+                panic!("expected Gemini JSON")
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+            let paths = hits.lock().unwrap();
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p.ends_with(&format!("/{expected}@example.com/messages"))),
+                "{strategy:?} turn {i}: {paths:?}"
+            );
+        }
+        billing.take_deltas();
     }
 
     // 1) A different session can concurrently use an account with an active turn.
@@ -4772,6 +4833,316 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             rows[0].queue_wait_ms.is_some(),
             "unlogged trim consumed the lease wait"
         );
+    }
+
+    // 6) Account-scoped host admission `409 gemini_operation_busy` STILL fails over to genv-b.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::HostAdmissionBusy;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let out = runner
+            .execute_unified(make_gem_req(
+                "req-host-busy-switch",
+                "sess-host-busy",
+                false,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected failover 200 on host admission 409 gemini_operation_busy");
+        };
+        assert_eq!(resp.status, StatusCode::OK);
+        let (cd_a, sink_a, _, _) = engine.node_health_snapshot("gemini_env:genv-a");
+        assert_eq!((cd_a, sink_a), (0, 0), "host busy must not penalize genv-a");
+        assert!(
+            attempts.lock().unwrap().iter().any(|a| {
+                a.error_code.as_deref() == Some("gemini_operation_busy")
+                    && a.action.as_deref() == Some("switch")
+            }),
+            "expected switch attempt row for account-scoped host admission busy"
+        );
+    }
+
+    // 7) Session-scoped TurnPool `gemini_operation_busy` stops on hop 1 (no healthy-node thrash),
+    //    emits `Retry-After: 1`, and preserves `GeminiToolContinuationStore` bindings for retry.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let branch_conv = "cs_aaaa11112222333344445555";
+        let shared_derived_sid = "sess-derived-preserve";
+        runner.gemini_tool_continuations().record(
+            "genv-a@example.com",
+            branch_conv,
+            Some(shared_derived_sid),
+            "req-parent-preserve",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: "call_keep_1".to_owned(),
+                raw_call_id: Some("call_keep_1".to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
+        let scoped_branch_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-503"),
+            "",
+            branch_conv,
+        );
+        let mut held_outbound = gateway_platform::OutboundRequest {
+            endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
+            headers: HeaderMap::new(),
+            payload: gateway_platform::gemini_native::GeminiNativePayload {
+                model: Some("gemini-2.5-pro".to_owned()),
+                contents: vec![json!({"role":"user","parts":[{"text":"hold"}]})],
+                ..Default::default()
+            },
+            transport_envelope: Some(json!({"model":"gemini-2.5-pro","body":{"contents":[]}})),
+        };
+        let mut held_resp = gemini_client
+            .dispatch_turn(
+                Some(&make_vm("genv-a", "proxy-a")),
+                &mut held_outbound,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Some(&valid_binding("proxy-a")),
+                Some(&scoped_branch_lock),
+            )
+            .await
+            .unwrap();
+
+        let make_tool_cont_req = |req_id: &str, call_id: &str, explicit_sid: Option<&str>| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            if let Some(sid) = explicit_sid {
+                hdrs.insert("x-session-id", HeaderValue::from_str(sid).unwrap());
+            }
+            let body = json!({
+                "model": "gemini-2.5-pro",
+                "stream": false,
+                "max_tokens": 128,
+                "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "Inspect the repository authentication module and summarize findings."},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "read_file", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]}
+                ]
+            });
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+
+        let out = runner
+            .execute_unified(make_tool_cont_req("req-sess-busy-1", "call_keep_1", None))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate 503 on session-scoped TurnPool busy");
+        };
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "session-scoped busy must advertise Retry-After: 1"
+        );
+        {
+            let rows = attempts.lock().unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "session-scoped busy must stop on hop 1 without thrashing genv-b: {rows:?}"
+            );
+            assert_eq!(rows[0].error_code.as_deref(), Some("gemini_operation_busy"));
+            assert_eq!(rows[0].action.as_deref(), Some("stop"));
+        }
+        assert_eq!(engine.node_health_snapshot("gemini_env:genv-a").0, 0);
+        assert!(
+            runner
+                .gemini_tool_continuations()
+                .resolve_by_call_ids(&["call_keep_1".to_owned()])
+                .is_some(),
+            "pre-submission session busy must preserve tool continuation binding"
+        );
+
+        // Once the active turn finishes, retrying the preserved continuation succeeds 200 OK.
+        let _ = held_resp.body.collect_bounded(1024).await;
+        let retry_out = runner
+            .execute_unified(make_tool_cont_req("req-sess-busy-2", "call_keep_1", None))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(retry_resp) = retry_out else {
+            panic!("expected 200 OK after releasing held session turn");
+        };
+        assert_eq!(retry_resp.status, StatusCode::OK);
+    }
+
+    // 8) Parallel derived tool-continuation branches sharing the same derived `session_id`
+    //    run concurrently without colliding, while mixed explicit/derived continuation on the
+    //    SAME `conversation_id` still serializes.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, _engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let branch_a_conv = "cs_111111111111111111111111";
+        let branch_b_conv = "cs_222222222222222222222222";
+        let shared_derived_sid = "sess-shared-parallel-branches";
+        runner.gemini_tool_continuations().record(
+            "genv-a@example.com",
+            branch_a_conv,
+            Some(shared_derived_sid),
+            "req-parent-a",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: "call_branch_a".to_owned(),
+                raw_call_id: Some("call_branch_a".to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
+        runner.gemini_tool_continuations().record(
+            "genv-a@example.com",
+            branch_b_conv,
+            Some(shared_derived_sid),
+            "req-parent-b",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: "call_branch_b".to_owned(),
+                raw_call_id: Some("call_branch_b".to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
+        let branch_a_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-503"),
+            "",
+            branch_a_conv,
+        );
+        let shared_sid_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-503"),
+            "",
+            shared_derived_sid,
+        );
+        let make_hold_outbound = |label: &str| gateway_platform::OutboundRequest {
+            endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
+            headers: HeaderMap::new(),
+            payload: gateway_platform::gemini_native::GeminiNativePayload {
+                model: Some("gemini-2.5-pro".to_owned()),
+                contents: vec![json!({"role":"user","parts":[{"text":label}]})],
+                ..Default::default()
+            },
+            transport_envelope: Some(json!({"model":"gemini-2.5-pro","body":{"contents":[]}})),
+        };
+        let mut held_outbound_a = make_hold_outbound("hold-a");
+        let mut held_branch_a = gemini_client
+            .dispatch_turn(
+                Some(&make_vm("genv-a", "proxy-a")),
+                &mut held_outbound_a,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Some(&valid_binding("proxy-a")),
+                Some(&branch_a_lock),
+            )
+            .await
+            .unwrap();
+        let mut held_outbound_sid = make_hold_outbound("hold-sid");
+        let mut held_shared_sid = gemini_client
+            .dispatch_turn(
+                Some(&make_vm("genv-a", "proxy-a")),
+                &mut held_outbound_sid,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Some(&valid_binding("proxy-a")),
+                Some(&shared_sid_lock),
+            )
+            .await
+            .unwrap();
+
+        let make_branch_req = |req_id: &str, call_id: &str, explicit_sid: Option<&str>| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            if let Some(sid) = explicit_sid {
+                hdrs.insert("x-session-id", HeaderValue::from_str(sid).unwrap());
+            }
+            let body = json!({
+                "model": "gemini-2.5-pro",
+                "stream": false,
+                "max_tokens": 128,
+                "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "Inspect the repository authentication module and summarize findings."},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "read_file", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]}
+                ]
+            });
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+
+        // Branch B (derived, different `cs_*`, same derived `session_id`) MUST succeed
+        // concurrently even while BOTH Branch A's `cs_*` AND the shared derived `session_id`
+        // lock are held.
+        let out_b = runner
+            .execute_unified(make_branch_req("req-branch-b", "call_branch_b", None))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_b) = out_b else {
+            panic!("expected parallel derived Branch B to succeed concurrently");
+        };
+        assert_eq!(resp_b.status, StatusCode::OK);
+
+        // Release `shared_sid_lock` while keeping ONLY `branch_a_lock` held so the next
+        // assertion proves explicit requests collide specifically on `branch_a_conv`.
+        let _ = held_shared_sid.body.collect_bounded(1024).await;
+
+        // Mixed explicit request targeting held Branch A (`call_branch_a`) MUST still serialize.
+        attempts.lock().unwrap().clear();
+        let out_a_mix = runner
+            .execute_unified(make_branch_req(
+                "req-branch-a-mix",
+                "call_branch_a",
+                Some("sess-explicit-mix"),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_a_mix) = out_a_mix else {
+            panic!("expected explicit continuation targeting active Branch A to serialize");
+        };
+        assert_eq!(resp_a_mix.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+
+        let _ = held_branch_a.body.collect_bounded(1024).await;
     }
 
     uds_server.abort();

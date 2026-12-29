@@ -330,6 +330,64 @@ fn usage() -> BillingDelta {
 }
 
 #[tokio::test]
+async fn stalled_foreign_charge_receipt_frees_the_client_without_charging_again() {
+    let Some(pg) = fixture().await else { return };
+    set_quota(&pg, 1).await;
+    let (url, fault) = relay(&pg).await;
+    let auth = gateway(&url);
+    let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
+    assert!(held.stage_billing_overlay(&usage()));
+    let op = live_op(&pg).await.unwrap();
+    let delta = AccumulatedBillingDelta::from_billing_delta(&usage());
+    store(&pg)
+        .commit_billing_ops_to_db(&[(op.clone(), delta)], &now_iso(), true)
+        .await
+        .unwrap();
+    // A peer retired the overlay before the local flusher captured its receipt.
+    let message = serde_json::json!({
+        "origin": "peer",
+        "committed_billing_ops": [["k", op]],
+    });
+    auth.cache.apply_remote_invalidation(&message.to_string());
+    assert_eq!(auth.staged_bill_count(), 0);
+    fault.stick("SELECT EXISTS(SELECT 1 FROM billing_applied_ops");
+    let read = held.record_billing_delta_with_stage(usage(), true);
+    let result = tokio::time::timeout(Duration::from_secs(6), read)
+        .await
+        .expect("settlement receipt lookup never ended");
+    assert_eq!(fault.stuck.load(Ordering::SeqCst), 1);
+    assert!(matches!(result, Err(StoreError::Timeout(_))), "{result:?}");
+    assert_eq!(outcome(&held), SettlementOutcome::Pending);
+    let status = auth.db.pool().status();
+    assert_eq!(status.available, status.size);
+    pool_answers(auth.db.pool()).await;
+
+    // With a responsive connection PG itself should end the blocked read.
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE billing_applied_ops IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let read = held.record_billing_delta_with_stage(usage(), true);
+    let result = tokio::time::timeout(Duration::from_secs(6), read)
+        .await
+        .expect("receipt lookup still waiting for the ledger lock");
+    assert!(matches!(result, Err(StoreError::Database(_))), "{result:?}");
+    assert_eq!(lock_waiters(&locker, "billing_applied_ops").await, 0);
+    assert_eq!(outcome(&held), SettlementOutcome::Pending);
+    pool_answers(auth.db.pool()).await;
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    drop(locker);
+
+    held.record_billing_delta_with_stage(usage(), true)
+        .await
+        .unwrap();
+    assert_eq!(outcome(&held), SettlementOutcome::Applied);
+    assert_eq!(ledger(&pg).await, [1, 1, 42, 1, 0, 0]);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
     // UPDATE 1 is the terminal journal, DELETE 1 the accounting transaction.
     for (tag, cut, charged) in [

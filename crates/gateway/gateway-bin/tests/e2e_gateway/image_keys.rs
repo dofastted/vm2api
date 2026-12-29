@@ -308,6 +308,15 @@ async fn image_key_migration_preserves_legacy_text_and_enforces_exclusive_policy
 }
 
 async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    image_runtime_with_engine(pg, tmp, engine).await
+}
+
+async fn image_runtime_with_engine(
+    pg: &TestPg,
+    tmp: &TempDir,
+    engine: Arc<SchedulerEngine>,
+) -> WiredGatewayRuntime {
     std::fs::write(tmp.path.join("routing.json"), "{}").unwrap();
     let cfg = GatewayConfig {
         project_root: tmp.path.clone(),
@@ -321,10 +330,7 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
         external_topology: true,
         ..Default::default()
     };
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    let mut wired = WiredGatewayRuntime::open(&cfg, engine.clone())
-        .await
-        .unwrap();
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
     wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), false));
     wired
 }
@@ -2240,6 +2246,258 @@ async fn image_holds_serialize_independent_pools_and_replay_once() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn image_only_codex_reauth_requires_new_credentials() {
+    check_image_rejections(false, &[(401, "access_token_expired", Some("0"), 503)]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn image_only_switches_only_on_confirmed_unsent_codex_auth_failure() {
+    check_image_rejections(
+        true,
+        &[
+            (401, "access_token_expired", Some("0"), 200),
+            (401, "reauth_required", Some("0"), 200),
+            (401, "reauth_required", Some("1"), 503),
+            (401, "reauth_required", Some("unknown"), 503),
+            (401, "reauth_required", None, 503),
+            (401, "internal_unauthorized", Some("0"), 503),
+            (401, "token_expired", Some("0"), 503),
+            (401, "access_token_expired", Some("1"), 503),
+            (409, "credential_busy", Some("0"), 409),
+            (502, "upstream_transport", Some("0"), 502),
+        ],
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn check_image_rejections(spare: bool, cases: &[(u16, &str, Option<&str>, u16)]) {
+    use axum::{Json, extract::Path, response::IntoResponse, routing::post};
+    use tokio::net::UnixListener;
+
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let Some(gateway) = HoldGateway::with_engine("img_auth", engine.clone()).await else {
+        return;
+    };
+    let db = gateway.pg.pool.get().await.unwrap();
+    // Claiming the grant for a health write also checks the slot's runtime row.
+    db.batch_execute(include_str!(
+        "../../../../../migrations/013_codex_slot_runtime.sql"
+    ))
+    .await
+    .unwrap();
+    let dir = gateway.tmp.path.join("vms/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = UnixListener::bind(dir.join("codex-shared-kernel.sock")).unwrap();
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let rejection = Arc::new(parking_lot::Mutex::new(None));
+    let reply = rejection.clone();
+    let reject_first = move |Path(slot): Path<String>| {
+        seen.lock().push(slot);
+        let first = reply.lock().take();
+        async move { first.unwrap_or_else(|| Json(codex_image_response()).into_response()) }
+    };
+    let mock = Router::new().route(
+        "/internal/v1/accounts/{slot}/ops/images_generate",
+        post(reject_first),
+    );
+    let kernel = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let mut nodes = vec![json!({"node_key":"codex_vm:o","node_id":"o","node_type":"codex_vm"})];
+    if spare {
+        nodes.push(json!({"node_key":"codex_vm:plat","node_id":"plat","node_type":"codex_vm"}));
+    }
+    let pools = json!([{"id":"p1","provider_scope":"openai","members":nodes}]);
+    for node in &mut nodes {
+        node["provider"] = json!("openai");
+        node["plan_tier"] = json!("plus");
+    }
+    let version = engine.config_snapshot().config_version() + 1;
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: serde_json::from_value(json!({
+                    "config_version":version,"pools":pools,"nodes":nodes,
+                    "codex_quota":{"daily_image_limit":1}
+                }))
+                .unwrap(),
+            })
+            .applied
+    );
+    let addr = gateway.addr;
+    let client = reqwest::Client::new();
+    let draw = || {
+        client
+            .post(format!("http://{addr}/v1/images/generations"))
+            .bearer_auth(IMAGE)
+            .header("x-no-queue", "1")
+            .json(&json!({"model":"gpt-image-2","prompt":"draw"}))
+            .send()
+    };
+    let mut total = 0.0;
+    for (i, &(status, code, sent, expected)) in cases.iter().enumerate() {
+        // Each case starts a new quota day with a fresh credential on the rejected slot.
+        clock.advance_ms(86_400_000);
+        calls.lock().clear();
+        let message = match code {
+            "access_token_expired" => "access token expired and no refresh token is available",
+            "reauth_required" => "account requires reauthorization",
+            _ => "rejected",
+        };
+        let kind = if status == 401 {
+            "authentication_error"
+        } else {
+            "api_error"
+        };
+        let error = json!({"error":{"code":code,"type":kind,"message":message}});
+        let mut upstream = (StatusCode::from_u16(status).unwrap(), Json(error)).into_response();
+        if let Some(sent) = sent {
+            upstream
+                .headers_mut()
+                .insert("x-kin-upstream-sent", sent.parse().unwrap());
+        }
+        *rejection.lock() = Some(upstream);
+        let response = draw().await.unwrap();
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let reauth =
+            code == "reauth_required" || (code == "access_token_expired" && sent == Some("0"));
+        let switched = expected == 200;
+        assert_eq!(
+            response.status(),
+            expected,
+            "{code} {sent:?} {:?}",
+            calls.lock()
+        );
+        let body = response.json::<Value>().await.unwrap();
+        if expected == 503 {
+            assert_eq!(body["error"]["code"], "pool_unavailable");
+        }
+        let attempts = calls.lock().clone();
+        assert_eq!(attempts.len(), 1 + usize::from(switched));
+        if switched {
+            assert_ne!(attempts[0], attempts[1]);
+            assert_eq!(body["data"][0]["b64_json"], PNG);
+        }
+        let key = format!("codex_vm:{}", attempts[0]);
+        assert_eq!(
+            engine.daily_image_counts(&key, "UTC", engine.now_ms()),
+            (0, 0)
+        );
+        if switched {
+            let winner = format!("codex_vm:{}", attempts[1]);
+            assert_eq!(
+                engine.daily_image_counts(&winner, "UTC", engine.now_ms()),
+                (1, 0)
+            );
+        }
+        if !spare {
+            assert!(!draw().await.unwrap().status().is_success());
+            clock.advance_ms(601_000);
+            assert!(
+                !draw().await.unwrap().status().is_success(),
+                "expired credential was selected again"
+            );
+            assert_eq!(calls.lock().len(), 1);
+        }
+        let live = engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == key.as_str())
+            .unwrap();
+        assert_eq!(live.schedulable, !reauth, "{code} {sent:?}");
+        if reauth {
+            assert_eq!(
+                live.unschedulable_reason.as_deref(),
+                Some("reauth_required")
+            );
+            assert_eq!(
+                live.health_verdict.unwrap()["credential"]["action"],
+                "reauth"
+            );
+        }
+        assert_eq!(engine.health().active_leases, 0);
+        until("image settlement", async || {
+            db.query_opt("SELECT 1 FROM image_billing_holds", &[])
+                .await
+                .unwrap()
+                .is_none()
+        })
+        .await;
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM committed", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            (i + 1) as i64
+        );
+        let row = db
+            .query_one(
+                "SELECT vm_id,final_account_id,attempt_count,actual_cost,image_billing_snapshot,
+                (SELECT quota_used FROM api_keys WHERE id='images')
+           FROM usage_logs WHERE api_key_id='images' AND request_id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        let last = attempts.last().unwrap();
+        let cost = if switched { 0.04 } else { 0.0 };
+        assert_eq!(row.get::<_, String>(0), *last);
+        assert_eq!(row.get::<_, String>(1), format!("account-{last}"));
+        assert_eq!(row.get::<_, i32>(2), attempts.len() as i32);
+        assert_eq!(row.get::<_, f64>(3), cost);
+        assert_eq!(
+            row.get::<_, Value>(4)["charged_requests"],
+            u32::from(switched)
+        );
+        total += cost;
+        assert_eq!(row.get::<_, f64>(5), total);
+        let credential = "SELECT code FROM scheduler_credential_health_states
+                      WHERE node_type='codex_vm' AND node_id=$1 AND axis='credential'";
+        gateway.wired.flush_scheduler_and_observability().await;
+        let saved = db.query_opt(credential, &[&attempts[0]]).await.unwrap();
+        assert_eq!(
+            saved.map(|r| r.get::<_, String>(0)).as_deref(),
+            reauth.then_some("reauth")
+        );
+        if status == 401 {
+            clock.advance_ms(1);
+            assert!(
+                engine
+                    .credential_replaced(scheduler_proto::HealthCredentialReplacedRequest {
+                        node_key: key.into(),
+                        ..Default::default()
+                    })
+                    .cleared
+            );
+            gateway.wired.flush_scheduler_and_observability().await;
+            assert!(
+                db.query_opt(credential, &[&attempts[0]])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if !spare {
+            assert_eq!(draw().await.unwrap().status(), 200);
+        }
+    }
+    drop(db);
+    kernel.abort();
+    gateway.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_writes() {
     use axum::{Json, response::IntoResponse, routing::post};
     use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
@@ -2963,11 +3221,19 @@ struct HoldGateway {
 
 impl HoldGateway {
     async fn open(tag: &str) -> Option<Self> {
+        Self::with_engine(
+            tag,
+            Arc::new(SchedulerEngine::new(EngineOptions::default())),
+        )
+        .await
+    }
+
+    async fn with_engine(tag: &str, engine: Arc<SchedulerEngine>) -> Option<Self> {
         use gateway_bin::image_transport::{GatewayConnection, GatewayListener};
         let pg = TestPg::open(tag).await?;
         seed(&pg).await;
         let tmp = TempDir::new(tag);
-        let mut wired = image_runtime(&pg, &tmp).await;
+        let mut wired = image_runtime_with_engine(&pg, &tmp, engine).await;
         wire_image_clients(&mut wired, &tmp);
         image_topology(&wired.dataplane.engine, true);
         let billing = build_pg_pool(&pg.url, 2).unwrap();
@@ -3622,7 +3888,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     ] {
         check(&app, Request::get(path), "", 404, "model_not_found").await;
     }
-    for path in ["/v1/me/quota", "/v1/me/usage"] {
+    for path in ["/v1/me/quota", "/v1/me/usage", "/api/usage/token"] {
         check(
             &app,
             Request::get(path).header("x-vm2api-pool", "p1"),

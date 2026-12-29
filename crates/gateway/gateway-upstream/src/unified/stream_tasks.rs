@@ -379,7 +379,12 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                     }
                     Ok(Some(Err(err))) => {
                         transport_timed_out = err.kind.as_error_class() == ErrorClass::Timeout;
-                        truncated = true;
+                        // Keep truncated settlement on delivery. A closed downstream
+                        // follows the existing protocol_error cancellation path.
+                        match processor.flush_truncated_public_prefix().await {
+                            Ok(()) => truncated = true,
+                            Err(error) => protocol_error = Some(error),
+                        }
                         break;
                     }
                     Ok(None) => break,

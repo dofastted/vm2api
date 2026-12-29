@@ -402,6 +402,7 @@ async fn handle_gateway_request(
     let is_agent_sessions = is_agent_sessions_request(&method, req.uri());
     if state.restoring.load(Ordering::Acquire)
         && (is_agent_sessions
+            || path == "/api/usage/token"
             || path.starts_with("/v1/")
             || path.starts_with("/v1beta/")
             || path == "/messages"
@@ -541,7 +542,7 @@ async fn handle_gateway_request(
                 .await;
                 return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
             }
-            if path == "/v1/me/quota" {
+            if path == "/v1/me/quota" || path == "/api/usage/token" {
                 let req_id = resolve_request_id(req.headers());
                 let resp =
                     crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri()).await;

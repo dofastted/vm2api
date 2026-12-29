@@ -55,8 +55,12 @@ impl RedisCircuitState {
         self.open_until.and_then(|u| u.checked_duration_since(now))
     }
 
-    /// Returns `(tripped_now, cooldown)` if this error opened/re-opened the circuit.
+    /// Returns the cooldown only on a transition to open.
     fn record_failure(&mut self, now: Instant) -> Option<Duration> {
+        // Errors from commands already in flight count, but cannot defer the probe.
+        if self.is_open_now(now) {
+            return None;
+        }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= self.failure_threshold {
             let idx = (self.trip_count as usize).min(self.cooldowns.len().saturating_sub(1));
@@ -349,6 +353,27 @@ impl RedisSlot {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_failures_preserve_the_first_cooldown_until_a_failed_probe() {
+    let mut circuit = RedisCircuitState::new(3, &[5_000, 10_000, 30_000]);
+    let start = Instant::now();
+    assert_eq!(circuit.record_failure(start), None);
+    assert_eq!(circuit.record_failure(start), None);
+    assert_eq!(circuit.record_failure(start), Some(Duration::from_secs(5)));
+    // Late replies from the same outage must not postpone the next probe.
+    let late = start + Duration::from_secs(4);
+    assert_eq!(circuit.record_failure(late), None);
+    assert_eq!(
+        circuit.remaining_cooldown(late),
+        Some(Duration::from_secs(1))
+    );
+    let probe = start + Duration::from_secs(5);
+    assert_eq!(circuit.record_failure(probe), Some(Duration::from_secs(10)));
+    assert!(circuit.record_success());
+    assert_eq!(circuit.record_failure(probe), None);
 }
 
 #[cfg(test)]

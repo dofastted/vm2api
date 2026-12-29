@@ -221,6 +221,19 @@ async fn commit(
     let setup =
         tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
     let update = async {
+        if let ([op], [scheduler]) = (ops, schedulers) {
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE request_quota_holds h SET prepare_until=NULL,
+                     dispatch_intent_at=clock_timestamp(), scheduler_request_id=$2
+                     WHERE h.op_id=$1 AND h.api_key_id=$3 AND h.owner_id=$4
+                     AND h.prepare_until>clock_timestamp() AND h.terminal_delta IS NULL
+                     AND h.scheduler_request_id IS NULL AND h.dispatch_intent_at IS NULL
+                     RETURNING h.op_id",
+                )
+                .await?;
+            return tx.query(&stmt, &[op, scheduler, &key, &owner]).await;
+        }
         let stmt = tx
             .prepare_cached(
                 "UPDATE request_quota_holds h SET prepare_until=NULL,

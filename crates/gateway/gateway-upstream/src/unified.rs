@@ -286,8 +286,8 @@ use failure_and_retry::{
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
     is_unsatisfiable_schema_400, merge_gemini_lineage_telemetry_for_error,
     observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry_with_hook, quota_guard_rejection,
-    release_active_lease_with_failure, render_pending_terminal_response,
+    preserves_gemini_tool_continuations_on_blocked, push_pre_commit_auth_dead_telemetry_with_hook,
+    quota_guard_rejection, release_active_lease_with_failure, render_pending_terminal_response,
     render_wire_error_response, resolve_unified_pre_commit_failure, scheduler_attempt_timings,
     scheduler_wait_ms, selection_notes, should_repair_thinking_signature, truncate_utf8,
     with_no_retry_header,
@@ -798,7 +798,7 @@ impl FailoverRunner {
             gap_canonical_model,
             sched_model,
             scheduler_request_id,
-            turn_session,
+            turn_sessions,
         } = match self
             .prepare_unified_loop_policy(pre_dispatch::UnifiedLoopPolicyInput {
                 ctx: &ctx,
@@ -818,7 +818,9 @@ impl FailoverRunner {
                 panel_diagnostics,
                 is_ephemeral_probe,
                 has_stable_scheduler_session,
-                has_direct_continuation_binding: direct_continuation_binding.is_some(),
+                direct_continuation_conversation_id: direct_continuation_binding
+                    .as_ref()
+                    .map(|b| b.conversation_id.as_str()),
                 account_cap,
                 max_switches,
                 eff_cfg: &eff_cfg,
@@ -919,6 +921,10 @@ impl FailoverRunner {
         // ranked candidate list and exclusion diagnostics on every grant.
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
         let mut last_attempt_failure: Option<PendingAttemptFailure> = None;
+        // Request-scoped monotonic record of the first Gemini tool continuation that reached a
+        // potentially state-mutating or binding-invalidating failure, so a subsequent failover
+        // hop hitting a pre-submission block cannot mask the need to clear it.
+        let mut pending_gemini_continuation_clear: Option<(Option<String>, Vec<String>)> = None;
         // Lives across attempts: at most one WebSocket -> HTTP resend per request.
         let mut codex_http_fallback = codex_ws_fallback::CodexHttpFallback::default();
         let mut last_attempt_log_snap: Option<LastAttemptLogSnapshot> = None;
@@ -1114,6 +1120,14 @@ impl FailoverRunner {
                         (next, allowed_keys)
                     }
                     Err(sched_err) => {
+                        if let Some((cid, cids)) = pending_gemini_continuation_clear.take() {
+                            clear_gemini_continuation_ids(
+                                self.gemini_tool_continuations(),
+                                None,
+                                cid.as_deref(),
+                                &cids,
+                            );
+                        }
                         if let Some(fail) = last_attempt_failure.take() {
                             let resp = render_pending_terminal_response(
                                 inbound_proto,
@@ -2346,11 +2360,13 @@ impl FailoverRunner {
                 }
                 // Keep the large dispatch future out of the timeout's inline storage and
                 // the debug poll frame shared by all unified request paths.
+                let mut gemini_session_turn_busy = false;
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
+                        &mut gemini_session_turn_busy,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -2368,7 +2384,7 @@ impl FailoverRunner {
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
                         turn_binding,
-                        turn_session.as_deref(),
+                        &turn_sessions,
                         Some(deadline),
                         Some(&mut inflight_guard),
                     )),
@@ -2452,12 +2468,29 @@ impl FailoverRunner {
                                 }
                                 message = format!("Gemini host unavailable ({code})");
                             }
+                            let preserves_continuations =
+                                preserves_gemini_tool_continuations_on_blocked(code.as_str());
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_gemini_compact
+                                && !preserves_continuations
+                                && pending_gemini_continuation_clear.is_none()
+                                && (attempt_continuation_binding.is_some()
+                                    || !attempt_continuation_call_ids.is_empty())
+                            {
+                                pending_gemini_continuation_clear = Some((
+                                    attempt_continuation_binding
+                                        .as_ref()
+                                        .map(|b| b.conversation_id.clone()),
+                                    attempt_continuation_call_ids.clone(),
+                                ));
+                            }
                             if let Some((error_class, hard_exclude_this_node)) =
                                 classify_retryable_gemini_turn_blocked(
                                     target_channel,
                                     http_status,
                                     code.as_str(),
                                     pinned_node_key.is_some(),
+                                    gemini_session_turn_busy,
                                 )
                             {
                                 let pending = PendingAttemptFailure {
@@ -2530,14 +2563,26 @@ impl FailoverRunner {
                                     }
                                     UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
                                         if !is_gemini_compact {
-                                            clear_gemini_continuation_ids(
-                                                self.gemini_tool_continuations(),
-                                                None,
-                                                attempt_continuation_binding
-                                                    .as_ref()
-                                                    .map(|b| b.conversation_id.as_str()),
-                                                &attempt_continuation_call_ids,
-                                            );
+                                            if !preserves_continuations {
+                                                clear_gemini_continuation_ids(
+                                                    self.gemini_tool_continuations(),
+                                                    None,
+                                                    attempt_continuation_binding
+                                                        .as_ref()
+                                                        .map(|b| b.conversation_id.as_str()),
+                                                    &attempt_continuation_call_ids,
+                                                );
+                                            }
+                                            if let Some((cid, cids)) =
+                                                pending_gemini_continuation_clear.take()
+                                            {
+                                                clear_gemini_continuation_ids(
+                                                    self.gemini_tool_continuations(),
+                                                    None,
+                                                    cid.as_deref(),
+                                                    &cids,
+                                                );
+                                            }
                                         }
                                         self.record_terminal_attempt_failure(
                                             &ctx,
@@ -2556,18 +2601,30 @@ impl FailoverRunner {
                                     }
                                 }
                             }
+                            if !is_gemini_compact
+                                && let Some((cid, cids)) = pending_gemini_continuation_clear.take()
+                            {
+                                clear_gemini_continuation_ids(
+                                    self.gemini_tool_continuations(),
+                                    None,
+                                    cid.as_deref(),
+                                    &cids,
+                                );
+                            }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_aborted(Some("blocked".into()));
                             }
+                            let retryable_block = host_block
+                                || (gemini_session_turn_busy && last_attempt_failure.is_none());
                             let err = CanonicalStreamError {
                                 code: code.clone(),
                                 message: message.clone(),
                                 status: http_status,
-                                retryable: host_block,
+                                retryable: retryable_block,
                                 is_context_length_exceeded: false,
                             };
                             let mut rendered_err = write_error_as(inbound_proto, &err);
-                            if host_block {
+                            if retryable_block {
                                 rendered_err.headers.insert(
                                     http::header::RETRY_AFTER,
                                     HeaderValue::from_static("1"),
@@ -2836,6 +2893,19 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     last_attempt_log_snap =
                                         Some(make_pre_dispatch_log_snap(&slot_ctx, None));
                                     last_attempt_failure = Some(pending);
@@ -2856,6 +2926,16 @@ impl FailoverRunner {
                                                 .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
+                                        if let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                        {
+                                            clear_gemini_continuation_ids(
+                                                self.gemini_tool_continuations(),
+                                                None,
+                                                cid.as_deref(),
+                                                &cids,
+                                            );
+                                        }
                                     }
                                     self.record_terminal_attempt_failure(
                                         &ctx,
@@ -3198,8 +3278,11 @@ impl FailoverRunner {
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
                     let mut local_cooldown_sec = None;
+                    let mut anthropic_body_veto = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        anthropic_body_veto =
+                            is_anthropic_target && gateway_proto::anthropic_retry_veto(&body);
                         if matches!(
                             target_channel,
                             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -3230,6 +3313,9 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+                    let failover_veto = anthropic_body_veto
+                        || should_failover_header_or_body(&up_headers, Some(&err_text))
+                            == Some(false);
                     // Passive telemetry can lock an account before failover classification.
                     // Keep model text out of both that path and the reactive 400 retries.
                     let crag_class = (target_channel == TargetChannel::GeminiCrag).then(|| {
@@ -3388,19 +3474,21 @@ impl FailoverRunner {
                                 learned_any = true;
                             }
                         }
-                        if learned_any && beta_strip_retries < 2 {
+                        if !failover_veto && learned_any && beta_strip_retries < 2 {
                             beta_strip_retries += 1;
                             continue;
                         }
                     }
 
-                    if should_repair_thinking_signature(
-                        eff_cfg.signature_repair,
-                        draft.preserve_thinking_signatures,
-                        target_channel,
-                        up_status,
-                        &err_text,
-                    ) {
+                    if !failover_veto
+                        && should_repair_thinking_signature(
+                            eff_cfg.signature_repair,
+                            draft.preserve_thinking_signatures,
+                            target_channel,
+                            up_status,
+                            &err_text,
+                        )
+                    {
                         if !thinking_sig_pool_retried
                             && !thinking_sig_retried
                             && attempt_anthropic_sanitizer_cfg.thinking_signature_pool.mode
@@ -3443,12 +3531,9 @@ impl FailoverRunner {
                     // Anthropic `Advisor tool result content could not be processed` 400 (foreign /
                     // corrupted / replayed advisor `encrypted_content`): mark every replayed advisor
                     // blob invalid and retry once on the same slot with advisor history stripped.
-                    if matches!(
-                        target_channel,
-                        TargetChannel::CcNativeCrag
-                            | TargetChannel::CcNativeShm
-                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    ) && !advisor_result_retried
+                    if is_anthropic_target
+                        && !failover_veto
+                        && !advisor_result_retried
                         && is_advisor_tool_result_unprocessable_400(up_status, &err_text)
                     {
                         advisor_result_retried = true;
@@ -3752,8 +3837,6 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                         class.reason = reason;
                     }
-                    let failover_veto =
-                        should_failover_header_or_body(&up_headers, Some(&err_text)) == Some(false);
                     if failover_veto {
                         class.retryable = false;
                         class.retry_same_account = false;
@@ -3863,6 +3946,7 @@ impl FailoverRunner {
                         }
                     }
                     let sub_key_retryable = !is_ctx_overflow
+                        && !(is_anthropic_target && failover_veto)
                         && (class.retryable
                             || up_status == StatusCode::UNAUTHORIZED
                             || (up_status == StatusCode::FORBIDDEN
@@ -4220,6 +4304,8 @@ impl FailoverRunner {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let upstream_is_sse = content_type_lower.contains("text/event-stream");
+                diagnostics.anthropic_retry_veto = (is_anthropic_target && upstream_is_sse)
+                    .then(|| should_failover_header_or_body(&up_headers, None) == Some(false));
 
                 // Only terminal errors from an SSE upstream qualify. Retry/repair decisions
                 // have already run, and the log must retain the original provider message.
@@ -4439,7 +4525,9 @@ impl FailoverRunner {
                             }
                             Err(err) => {
                                 cancel_state.reset_attempt_observed_billing();
-                                if let Ok(st) = StatusCode::from_u16(err.status)
+                                let retry_veto = diagnostics.anthropic_retry_veto == Some(true);
+                                if !retry_veto
+                                    && let Ok(st) = StatusCode::from_u16(err.status)
                                     && should_repair_thinking_signature(
                                         eff_cfg.signature_repair,
                                         draft.preserve_thinking_signatures,
@@ -4502,7 +4590,8 @@ impl FailoverRunner {
                                         .and_then(|(g, _)| g.frame_observation())
                                         .as_ref(),
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
-                                );
+                                )
+                                .with_retry_veto(retry_veto);
                                 push_pre_commit_auth_dead_telemetry_with_hook(
                                     self.engine(),
                                     &node.node_key,
@@ -4975,10 +5064,10 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
                             }
-                            if force_non_retryable {
-                                pending.canonical.retryable = false;
-                                pending.retry_same_account = false;
-                            }
+                            pending = pending.with_retry_veto(
+                                force_non_retryable
+                                    || diagnostics.anthropic_retry_veto == Some(true),
+                            );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
                             }
@@ -5036,6 +5125,19 @@ impl FailoverRunner {
                                         false,
                                     );
                                     snap.error_details = gem_nonstream_details;
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     last_attempt_log_snap = Some(snap);
                                     last_attempt_failure = Some(pending);
                                     break;
@@ -5055,6 +5157,16 @@ impl FailoverRunner {
                                                 .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
+                                        if let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                        {
+                                            clear_gemini_continuation_ids(
+                                                self.gemini_tool_continuations(),
+                                                None,
+                                                cid.as_deref(),
+                                                &cids,
+                                            );
+                                        }
                                     }
                                     let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
@@ -5072,6 +5184,9 @@ impl FailoverRunner {
                     // Native Anthropic SSE bridge (`SseStreamProcessor` + `RawFastPath` /
                     // `StatefulTransform` + `native_handoff_v1`): preserves official Anthropic
                     // SSE frames verbatim byte-for-byte without lossy `FlatStreamEvent` re-encoding.
+                    let native_caller_sse = target_channel
+                        == TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                        && ep_rec.as_deref().is_some_and(dispatch::uses_caller_body);
                     if let Some(response_stream::BuiltRawSseProcessor {
                         delivery_mode,
                         channel_cap,
@@ -5080,6 +5195,7 @@ impl FailoverRunner {
                         processor,
                     }) = response_stream::try_build_raw_sse_processor(
                         response_stream::RawSseFastPathInput {
+                            native_caller_sse,
                             reply_translation: reply_translation.is_some(),
                             inbound_proto,
                             upstream_is_sse,
@@ -5243,6 +5359,14 @@ impl FailoverRunner {
                             }
                         }
 
+                        // Raw telemetry is size-limited. The processor sees complete control
+                        // frames even if the transport later fails before an error frame.
+                        if processor_opt
+                            .as_ref()
+                            .is_some_and(SseStreamProcessor::retry_veto)
+                        {
+                            diagnostics.anthropic_retry_veto = Some(true);
+                        }
                         if delivery_mode == SseMode::Realtime
                             && pre_commit_err.is_none()
                             && pre_commit_sse_err.is_none()
@@ -5265,6 +5389,7 @@ impl FailoverRunner {
                                         pre_commit_sse_err = Some(PreCommitSseError {
                                             error_class: ec,
                                             retryable: false,
+                                            retry_veto: false,
                                             error_type: CompactString::const_new(
                                                 "upstream_stream_error",
                                             ),
@@ -5339,8 +5464,10 @@ impl FailoverRunner {
                             }
                         }
 
-                        if let Some(sse_err) = pre_commit_sse_err {
+                        if let Some(mut sse_err) = pre_commit_sse_err {
                             cancel_state.reset_attempt_observed_billing();
+                            sse_err.retry_veto |= diagnostics.anthropic_retry_veto == Some(true);
+                            let retry_veto = sse_err.retry_veto;
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
                                     .with_sse_timeout_signature(target_channel, true)
@@ -5352,7 +5479,8 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
-                            if let Ok(st) = StatusCode::from_u16(pending.canonical.status)
+                            if !retry_veto
+                                && let Ok(st) = StatusCode::from_u16(pending.canonical.status)
                                 && should_repair_thinking_signature(
                                     eff_cfg.signature_repair,
                                     draft.preserve_thinking_signatures,
@@ -5475,7 +5603,7 @@ impl FailoverRunner {
                                 code: CompactString::from(stream_err.kind.code()),
                                 message: stream_err.message,
                                 status,
-                                retryable: true,
+                                retryable: diagnostics.anthropic_retry_veto != Some(true),
                                 is_context_length_exceeded: false,
                             };
                             let pending = PendingAttemptFailure {
@@ -5485,7 +5613,7 @@ impl FailoverRunner {
                                 retry_after_sec: None,
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,
-                                retry_same_account: true,
+                                retry_same_account: diagnostics.anthropic_retry_veto != Some(true),
                                 wording_only_ban: false,
                                 upstream_reason: None,
                                 action_url: None,
@@ -5528,6 +5656,19 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     last_attempt_log_snap = Some(make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -5551,6 +5692,16 @@ impl FailoverRunner {
                                                 .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
+                                        if let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                        {
+                                            clear_gemini_continuation_ids(
+                                                self.gemini_tool_continuations(),
+                                                None,
+                                                cid.as_deref(),
+                                                &cids,
+                                            );
+                                        }
                                     }
                                     self.record_terminal_attempt_failure(
                                         &ctx,
@@ -5660,10 +5811,14 @@ impl FailoverRunner {
                         let resp_headers_for_debug = resp_headers.clone();
                         let raw_outbound_capture = attempt_outbound_capture;
                         let raw_persona_hide = attempt_persona_hide;
-                        let raw_keepalive_interval_ms = gateway_proto::stream_keepalive_ms(
-                            Some(&routing_snap.raw),
-                            Some(15_000),
-                        );
+                        let raw_keepalive_interval_ms = if native_caller_sse {
+                            0
+                        } else {
+                            gateway_proto::stream_keepalive_ms(
+                                Some(&routing_snap.raw),
+                                Some(15_000),
+                            )
+                        };
                         let keepalive_protocol = ctx.endpoint_kind.log_protocol();
                         let keepalive_ua = ctx
                             .headers
@@ -6069,10 +6224,10 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
                             }
-                            if force_non_retryable {
-                                pending.canonical.retryable = false;
-                                pending.retry_same_account = false;
-                            }
+                            pending = pending.with_retry_veto(
+                                force_non_retryable
+                                    || diagnostics.anthropic_retry_veto == Some(true),
+                            );
                             if let Some(sec) = codex_stall_cooldown_sec {
                                 pending = pending.with_codex_zero_output_stall(sec);
                             }
@@ -6124,6 +6279,19 @@ impl FailoverRunner {
                                     {
                                         hard_exclude_nodes.push(node.node_key.clone());
                                     }
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -6135,6 +6303,18 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                    {
+                                        clear_gemini_continuation_ids(
+                                            self.gemini_tool_continuations(),
+                                            None,
+                                            cid.as_deref(),
+                                            &cids,
+                                        );
+                                    }
                                     let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -6492,6 +6672,14 @@ impl FailoverRunner {
             }
         }
 
+        if let Some((cid, cids)) = pending_gemini_continuation_clear.take() {
+            clear_gemini_continuation_ids(
+                self.gemini_tool_continuations(),
+                None,
+                cid.as_deref(),
+                &cids,
+            );
+        }
         let final_failure = last_attempt_failure.unwrap_or_else(|| {
             PendingAttemptFailure::from_canonical(
                 CanonicalStreamError {

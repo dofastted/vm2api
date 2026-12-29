@@ -394,6 +394,8 @@ export type JevInterceptConfig = {
   account_ids: string[]
   /** Single server-authenticated API Key record exempt from hard regex, distill, and JEV. */
   bypass_api_key_id?: string
+  /** Only skip the semantic judge for this authenticated key record. */
+  jev_only_api_key_id?: string
   account_scope?: JevScopeInventory
   provider: 'jev' | 'laya' | 'modernbert'
   providers?: {

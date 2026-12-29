@@ -44,6 +44,7 @@ import {
   type SlotGroup,
 } from './vm-brief-model'
 import {
+  CodexCreditSummary,
   HealthPulse,
   KernelTag,
   QuotaSummary,
@@ -224,6 +225,7 @@ const BriefRow = memo(function BriefRow({
       </div>
       <div className='quota'>
         <QuotaSummary vm={vm} now={now} />
+        <CodexCreditSummary vm={vm} now={now} />
       </div>
       <div className='ve-health'>
         <HealthPulse raw={vm.health_24h} />

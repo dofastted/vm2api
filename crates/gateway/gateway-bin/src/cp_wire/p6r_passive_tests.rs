@@ -952,6 +952,103 @@ fn precise_snapshot_wins_over_the_lossy_engine_sample_of_the_same_response() {
 }
 
 #[test]
+fn late_official_result_does_not_revert_a_newer_probe() {
+    let book = book_with_row();
+    let deliver = |at, five| {
+        book.ingest_oauth_usage(
+            "acct",
+            &probe_doc(at, five, 0.3),
+            &Default::default(),
+            (NOW + 6000) as f64,
+        )
+        .unwrap()
+        .0
+    };
+    let latest = deliver(NOW + 5000, 0.66);
+    let saved = deliver(NOW, 0.10);
+    assert_eq!(saved["unified"]["last_probe"], latest["last_probe"]);
+    assert_eq!(
+        saved["unified"]["official"]["5h"]["utilization"],
+        json!(0.66)
+    );
+    let limited = |at| {
+        book.ingest_oauth_usage(
+            "acct",
+            &json!({"usage_status": 429, "probed_at": iso(at)}),
+            &Default::default(),
+            (NOW + 6000) as f64,
+        )
+        .unwrap()
+        .0
+    };
+    assert!(limited(NOW)["unified"]["usage_rate_limited_until"].is_null());
+    let paused = limited(NOW + 6000);
+    let cached = deliver(NOW + 5000, 0.66);
+    assert_eq!(cached["last_probe"], paused["last_probe"]);
+    assert_eq!(
+        cached["unified"]["usage_rate_limited_until"],
+        paused["unified"]["usage_rate_limited_until"]
+    );
+}
+
+#[test]
+fn stale_account_edit_keeps_probe_and_check_clocks_independent() {
+    let book = book_with_row();
+    let mut edit = book.account("acct").unwrap();
+    let at = NOW + 5000;
+    let (mut probed, _) = book
+        .ingest_oauth_usage(
+            "acct",
+            &probe_doc(at, 0.66, 0.3),
+            &Default::default(),
+            at as f64,
+        )
+        .unwrap();
+    probed["unified"]["last_probe_check"] = json!({"at":iso(at), "ok":true});
+    book.load(probed.clone());
+    let saved = book.load(edit.clone());
+    assert_eq!(saved["last_probe"], probed["last_probe"]);
+    assert_eq!(
+        saved["unified"]["last_probe_check"],
+        probed["unified"]["last_probe_check"]
+    );
+
+    // A later check can use passive headers without doing a new official probe.
+    edit["unified"]["last_probe_check"] = json!({"at":iso(at + 500), "via":"passive-headers"});
+    let saved = book.load(edit);
+    assert_eq!(
+        saved["unified"]["last_probe_check"]["via"],
+        "passive-headers"
+    );
+    assert_eq!(saved["unified"]["last_probe"], probed["last_probe"]);
+    assert_eq!(saved["unified"]["usage_probe_attempted_at"], iso(at));
+    assert_eq!(
+        quota_of(&saved, at + 1000)["last_probe"],
+        probed["last_probe"]
+    );
+
+    // /usage 429 advances attempted_at but keeps the last good sample's at.
+    let (limited, _) = book
+        .ingest_oauth_usage(
+            "acct",
+            &json!({"usage_status":429,"probed_at":iso(at + 2000)}),
+            &Default::default(),
+            (at + 2000) as f64,
+        )
+        .unwrap();
+    let mut kept = book.load(saved);
+    assert_eq!(kept["unified"]["last_probe"], limited["last_probe"]);
+    assert_eq!(
+        kept["unified"]["usage_rate_limited_until"],
+        limited["unified"]["usage_rate_limited_until"]
+    );
+    assert_eq!(acct::clear_usage_flags(&mut kept), Some((true, false)));
+    let cleared = book.load(kept);
+    assert_eq!(cleared["unified"]["last_probe"]["rate_limited"], false);
+    assert!(cleared["unified"]["usage_rate_limited_until"].is_null());
+}
+
+#[test]
 fn saving_a_row_read_before_a_passive_update_does_not_revert_it() {
     let book = book_with_row();
     book.ingest_passive_headers(&event(NOW), NOW as f64)

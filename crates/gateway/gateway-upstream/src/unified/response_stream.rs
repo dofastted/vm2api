@@ -1470,6 +1470,7 @@ pub(super) fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
 }
 
 pub(super) struct RawSseFastPathInput<'a> {
+    pub(super) native_caller_sse: bool,
     pub(super) inbound_proto: WireProtocol,
     pub(super) upstream_is_sse: bool,
     pub(super) target_channel: TargetChannel,
@@ -1596,6 +1597,7 @@ pub(super) fn try_build_raw_sse_processor(
         .then(|| Arc::new(input.draft.id_map.clone()));
     let processor =
         SseStreamProcessor::with_config(input.delivery_mode, transform_plan, sse_cfg, body_tx)
+            .with_public_sse_fields(input.native_caller_sse)
             .with_cc_identity(input.cc_identity.cloned())
             .with_text_path_id_map(text_path_id_map);
 

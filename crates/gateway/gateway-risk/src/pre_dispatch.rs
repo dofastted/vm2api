@@ -4042,7 +4042,7 @@ impl UnifiedPreDispatchGate {
         // =========================================================================
         // Tier 2: 6 Preflight Hard Rules gated by `risk_audit_policy.hard_rules_enabled`
         // =========================================================================
-        let (jev_profile, _) = Self::trusted_profile(input);
+        let (jev_profile, review_forced) = Self::trusted_profile(input);
 
         let mut local_conc_guard: Option<PreflightConcurrencyGuard> = None;
 
@@ -4395,13 +4395,23 @@ impl UnifiedPreDispatchGate {
         // =========================================================================
         // Tier 3: JEV Routing (fused `vm2-gate` or standalone `JevClassifier`)
         // =========================================================================
+        let key_id = input.api_key.id.as_str();
+        let jev_only_exempt = !review_forced
+            && !input.is_auto_mode_classifier
+            && !key_id.is_empty()
+            && snapshot.jev_config.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            && snapshot
+                .jev_config
+                .get("jev_only_api_key_id")
+                .and_then(|v| v.as_str())
+                == Some(key_id)
+            && self.store.confirm_jev_only_exemption(key_id).await;
         if let Some((vm2, review)) = prepared_review {
             let outcome = vm2
                 .run_gate(
-                    input.request_id.as_str(),
+                    input,
                     review,
-                    input.is_auto_mode_classifier,
-                    input.account.as_deref(),
+                    jev_only_exempt,
                     body_ctx,
                     original_body.filter(|_| prefix.is_some()),
                 )
@@ -4458,6 +4468,15 @@ impl UnifiedPreDispatchGate {
 
         if input.is_auto_mode_classifier {
             *intercept_out = Some(pass_intercept_json("classifier"));
+            *out_concurrency_guard = local_conc_guard;
+            return Ok(PreDispatchDecision::Allow);
+        }
+
+        if jev_only_exempt {
+            *intercept_out = vm2_gate::decision::Decision::jev_only_exemption()
+                .intercept
+                .as_deref()
+                .map(vm2_jscompat::string::lossy);
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }

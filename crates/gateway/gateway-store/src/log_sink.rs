@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -383,15 +384,21 @@ fn debug_unnest_sql() -> &'static str {
 
 /// Strip NUL bytes (PostgreSQL TEXT rejects `0x00`).
 pub fn strip_nul(s: &str) -> String {
+    pg_text(s).into_owned()
+}
+
+// The source rows outlive the UNNEST parameters. Only sanitized values need
+// their own storage while the driver encodes the batch.
+fn pg_text(s: &str) -> Cow<'_, str> {
     if s.contains('\0') {
-        s.replace('\0', "")
+        Cow::Owned(s.replace('\0', ""))
     } else {
-        s.to_string()
+        Cow::Borrowed(s)
     }
 }
 
-fn strip_nul_opt(opt: &Option<String>) -> Option<String> {
-    opt.as_deref().map(strip_nul)
+fn strip_nul_opt(opt: &Option<String>) -> Option<Cow<'_, str>> {
+    opt.as_deref().map(pg_text)
 }
 
 const MAX_TRUNCATED_DEBUG_HEADERS_BYTES: usize = 8 * 1024;
@@ -3008,6 +3015,46 @@ mod tests {
             request_id: id.to_string(),
             ..UsageLogRow::default()
         }
+    }
+
+    #[tokio::test]
+    async fn usage_fallback_preserves_commit_policy_and_reports_only_committed_rows() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("usage_fallback", 1).await else {
+            return;
+        };
+        let columns = USAGE_LOG_COLUMNS
+            .iter()
+            .map(|(name, ty)| format!("{name} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        pg.pool
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "CREATE TABLE usage_logs ({columns}, PRIMARY KEY (id), UNIQUE (request_id),
+                 CHECK (id <> 'bad'), policy TEXT DEFAULT current_setting('synchronous_commit'))"
+            ))
+            .await
+            .unwrap();
+        for (sync, expected) in [(false, "off"), (true, "on")] {
+            let rows = [usage_row("bad"), usage_row(expected)];
+            let result = flush_batch_pg(&pg.pool, &rows, &[], &[], &[], 4096, sync).await;
+            assert!(result.committed);
+            assert_eq!(result.usage_ok, 1);
+            assert_eq!(result.committed_request_ids, [expected]);
+        }
+        let db = pg.pool.get().await.unwrap();
+        let rows = db
+            .query("SELECT id, policy FROM usage_logs", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.get::<_, &str>(0), row.get::<_, &str>(1));
+        }
+        drop(db);
+        pg.cleanup().await;
     }
 
     #[tokio::test]

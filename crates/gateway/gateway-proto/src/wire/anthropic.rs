@@ -728,6 +728,16 @@ impl AnthropicWireParser {
         headers: &HeaderMap,
         count_tokens: bool,
     ) -> Result<RoutingFacts, WireError> {
+        self.extract_facts_and_cch(raw, headers, count_tokens)
+            .map(|(facts, _)| facts)
+    }
+
+    pub(crate) fn extract_facts_and_cch(
+        &self,
+        raw: &[u8],
+        headers: &HeaderMap,
+        count_tokens: bool,
+    ) -> Result<(RoutingFacts, Option<bool>), WireError> {
         let is_count = count_tokens || is_count_tokens_header(headers);
         extract_anthropic_facts_streaming(raw, headers, is_count)
     }

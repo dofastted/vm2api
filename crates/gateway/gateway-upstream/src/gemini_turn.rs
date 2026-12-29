@@ -92,10 +92,20 @@ impl Lease {
 
 type Cancel = Pin<Box<dyn Future<Output = bool> + Send>>;
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum SubmissionPhase {
+    #[default]
+    Open,
+    Cancelling,
+    Done,
+}
+
 #[derive(Default)]
 struct Submission {
     cancel: Option<Cancel>,
-    closed: bool,
+    armed: bool,
+    phase: SubmissionPhase,
+    deferred_drops: Vec<Box<dyn Send>>,
 }
 
 #[derive(Clone, Default)]
@@ -106,20 +116,49 @@ impl TurnTarget {
         &self,
         cancel: impl Future<Output = bool> + Send + 'static,
     ) -> Result<(), GatewayError> {
-        let mut state = self.0.lock();
-        if state.closed {
-            return Err(blocked("gemini_turn_state_unavailable"));
-        }
-        state.cancel = Some(Box::pin(cancel));
+        let previous = {
+            let mut state = self.0.lock();
+            if state.phase != SubmissionPhase::Open {
+                return Err(blocked("gemini_turn_state_unavailable"));
+            }
+            state.armed = true;
+            state.cancel.replace(Box::pin(cancel))
+        };
+        drop(previous);
         Ok(())
     }
 
     pub fn submitted(&self) -> bool {
-        self.0.lock().cancel.is_some()
+        self.0.lock().armed
     }
 
     pub fn rejected(&self) {
-        self.0.lock().cancel = None;
+        let dropped = {
+            let mut state = self.0.lock();
+            state.armed = false;
+            (
+                state.cancel.take(),
+                std::mem::take(&mut state.deferred_drops),
+            )
+        };
+        drop(dropped);
+    }
+
+    /// Keep an in-flight transport handle (e.g. UDS `/messages` request future or response body)
+    /// alive until the supervisor finishes or times out its `/cancel` request, preventing EOF
+    /// from racing ahead of explicit cancellation and causing `{"cancelled": false}` quarantines.
+    pub fn defer_drop_until_cancelled<T: Send + 'static>(&self, resource: T) {
+        let boxed: Box<dyn Send> = Box::new(resource);
+        let rejected = {
+            let mut state = self.0.lock();
+            if state.phase == SubmissionPhase::Done {
+                Some(boxed)
+            } else {
+                state.deferred_drops.push(boxed);
+                None
+            }
+        };
+        drop(rejected);
     }
 }
 
@@ -139,9 +178,10 @@ impl TurnGuard {
         }
     }
 
-    /// Abort this attempt so a failover hop can claim another account for the same session
-    /// immediately, while the background supervisor cancels and (if unconfirmed) quarantines
-    /// the failing account's resources (`env`, `proxy`, `ip`, `principal`).
+    /// Abort this attempt and wait for cancellation to finish. When cancellation is confirmed,
+    /// the supervisor releases the lease before unblocking failover so the next hop cannot race
+    /// ahead of the unlock; when unconfirmed, failover is unblocked immediately while the lease
+    /// stays held in the background until TTL expiry to block replay.
     pub async fn abort_for_failover(self) {
         drop(self.finish);
         let _ = self.session_released.await;
@@ -165,12 +205,20 @@ impl TurnPool {
         self.claim_with_ttl(keys, None, TTL).await
     }
 
+    #[cfg(test)]
     pub async fn claim_scoped(
         &self,
         account_keys: Vec<String>,
         session_key: Option<String>,
     ) -> Result<TurnGuard, GatewayError> {
         self.claim_with_ttl(account_keys, session_key, TTL).await
+    }
+
+    pub async fn claim_session_keys(
+        &self,
+        session_keys: Vec<String>,
+    ) -> Result<TurnGuard, GatewayError> {
+        self.claim_with_ttl(session_keys, None, TTL).await
     }
 
     async fn claim_with_ttl(
@@ -224,25 +272,58 @@ impl TurnPool {
                     false
                 }
             };
-            let cancel = {
-                let mut state = submission.0.lock();
-                state.closed = true;
-                state.cancel.take()
-            };
             if complete {
+                let dropped = {
+                    let mut state = submission.0.lock();
+                    state.phase = SubmissionPhase::Done;
+                    (
+                        state.cancel.take(),
+                        std::mem::take(&mut state.deferred_drops),
+                    )
+                };
+                drop(dropped);
                 lease.release(&all_keys, ttl, true).await;
                 let _ = session_done_tx.send(());
                 return;
             }
-            let confirmed = match cancel {
-                Some(cancel) => matches!(timeout(CANCEL_LIMIT, cancel).await, Ok(true)),
-                None => true,
+            let cancel = {
+                let mut state = submission.0.lock();
+                state.phase = SubmissionPhase::Cancelling;
+                state.cancel.take()
             };
+            let (confirmed, timed_out) = match cancel {
+                Some(cancel) => match timeout(CANCEL_LIMIT, cancel).await {
+                    Ok(true) => (true, false),
+                    Ok(false) => (false, false),
+                    Err(_) => (false, true),
+                },
+                None => (true, false),
+            };
+            // Drop deferred transport handles outside the lock right after cancellation
+            // finishes or times out so sockets never linger across a TTL quarantine.
+            let deferred = {
+                let mut state = submission.0.lock();
+                state.phase = SubmissionPhase::Done;
+                std::mem::take(&mut state.deferred_drops)
+            };
+            drop(deferred);
             if !confirmed {
-                tracing::warn!("Gemini cancellation unconfirmed; waiting for turn expiry");
+                tracing::warn!(
+                    timed_out,
+                    "Gemini cancellation unconfirmed; waiting for turn expiry"
+                );
             }
-            let _ = session_done_tx.send(());
-            lease.release(&all_keys, ttl, confirmed).await;
+            if confirmed {
+                // Release before notifying failover so the next hop cannot race ahead of
+                // Redis `DEL` / local unlock and hit a spurious `gemini_operation_busy`.
+                lease.release(&all_keys, ttl, true).await;
+                let _ = session_done_tx.send(());
+            } else {
+                // Unblock failover immediately (critical when `Lease::Local` sleeps for
+                // the full TTL) while keeping the unconfirmed lease held until expiry.
+                let _ = session_done_tx.send(());
+                lease.release(&all_keys, ttl, false).await;
+            }
         });
         Ok(TurnGuard {
             target,
@@ -255,7 +336,7 @@ impl TurnPool {
 }
 
 pub struct GeminiBody {
-    inner: CodexBodyStream,
+    inner: Option<CodexBodyStream>,
     pub(crate) turn: Option<TurnGuard>,
     received: bool,
     finished: bool,
@@ -264,7 +345,7 @@ pub struct GeminiBody {
 impl GeminiBody {
     pub(crate) fn new(inner: CodexBodyStream, turn: Option<TurnGuard>) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
             turn,
             received: false,
             finished: false,
@@ -275,15 +356,16 @@ impl GeminiBody {
         if self.finished {
             return None;
         }
+        let inner = self.inner.as_mut()?;
         let Some(turn) = self.turn.as_mut() else {
-            return self.inner.next_chunk().await;
+            return inner.next_chunk().await;
         };
         let result = tokio::select! {
             biased;
             _ = &mut turn.lost => Some(Err(UpstreamStreamError::new(
                 UpstreamTransportKind::StreamReset, "Gemini turn ownership lost",
             ))),
-            chunk = self.inner.next_chunk() => chunk,
+            chunk = inner.next_chunk() => chunk,
         };
         match &result {
             Some(Ok(_)) => self.received = true,
@@ -310,7 +392,14 @@ impl GeminiBody {
     pub(crate) async fn abort_for_failover(&mut self) {
         self.finished = true;
         if let Some(turn) = self.turn.take() {
+            if let Some(inner) = self.inner.take()
+                && turn.target.submitted()
+            {
+                turn.target.defer_drop_until_cancelled(inner);
+            }
             turn.abort_for_failover().await;
+        } else {
+            self.inner.take();
         }
     }
 
@@ -330,6 +419,19 @@ impl GeminiBody {
             output.extend_from_slice(&chunk);
         }
         Ok(Bytes::from(output))
+    }
+}
+
+impl Drop for GeminiBody {
+    fn drop(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            if let Some(inner) = self.inner.take()
+                && turn.target.submitted()
+            {
+                turn.target.defer_drop_until_cancelled(inner);
+            }
+            drop(turn);
+        }
     }
 }
 
@@ -590,5 +692,203 @@ mod tests {
         ));
         other_session.complete().await;
         first.complete().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_drop_stays_alive_until_cancel_finishes_and_releases_before_failover_returns()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let pool = TurnPool::default();
+        let key = digest("session:defer-order");
+        let guard = pool.claim_session_keys(vec![key.clone()]).await.unwrap();
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_in_cancel = Arc::clone(&dropped);
+        let (cancel_started_tx, cancel_started_rx) = oneshot::channel();
+        let (finish_cancel_tx, finish_cancel_rx) = oneshot::channel();
+
+        guard
+            .target
+            .arm(async move {
+                // Resource MUST still be alive when `/cancel` begins.
+                assert!(
+                    !dropped_in_cancel.load(Ordering::SeqCst),
+                    "deferred transport resource dropped before cancel started"
+                );
+                let _ = cancel_started_tx.send(());
+                let confirmed = finish_cancel_rx.await.unwrap();
+                // Resource MUST still be alive right up until `/cancel` completes.
+                assert!(
+                    !dropped_in_cancel.load(Ordering::SeqCst),
+                    "deferred transport resource dropped before cancel finished"
+                );
+                confirmed
+            })
+            .unwrap();
+
+        guard
+            .target
+            .defer_drop_until_cancelled(DropFlag(Arc::clone(&dropped)));
+        let abort_task = tokio::spawn(guard.abort_for_failover());
+        cancel_started_rx.await.unwrap();
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "resource must stay alive while cancel is in flight"
+        );
+        finish_cancel_tx.send(true).unwrap();
+        abort_task.await.unwrap();
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "deferred resource must drop promptly after cancel finishes"
+        );
+        // Confirmed cancellation MUST have released the lease BEFORE `abort_for_failover`
+        // returned, so an immediate failover re-claim succeeds without a spurious busy 503.
+        pool.claim_session_keys(vec![key])
+            .await
+            .expect("confirmed cancel must release session lease before failover returns")
+            .complete()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_cancel_drops_deferred_resource_before_quarantine_ttl() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let pool = TurnPool::default();
+        let key = digest("session:unconfirmed-drop");
+        let ttl = Duration::from_millis(250);
+        let guard = pool
+            .claim_with_ttl(Vec::new(), Some(key.clone()), ttl)
+            .await
+            .unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        guard.target.arm(async { false }).unwrap();
+        guard
+            .target
+            .defer_drop_until_cancelled(DropFlag(Arc::clone(&dropped)));
+
+        let started = Instant::now();
+        guard.abort_for_failover().await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "deferred handle must drop right after unconfirmed cancel instead of waiting for TTL"
+        );
+        assert!(
+            started.elapsed() < ttl,
+            "abort_for_failover must not block on the local quarantine TTL sleep"
+        );
+        assert!(matches!(
+            pool.claim_session_keys(vec![key.clone()]).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        tokio::time::sleep(ttl + Duration::from_millis(40)).await;
+        pool.claim_session_keys(vec![key])
+            .await
+            .unwrap()
+            .complete()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn claim_session_keys_serializes_mixed_explicit_and_derived_continuation_keys() {
+        let pool = TurnPool::default();
+        let explicit_sid = digest("explicit:sess-1");
+        let branch_a = digest("conv:cs_aaa");
+        let branch_b = digest("conv:cs_bbb");
+
+        // Derived Branch A and Branch B run concurrently.
+        let guard_a = pool
+            .claim_session_keys(vec![branch_a.clone()])
+            .await
+            .unwrap();
+        let guard_b = pool
+            .claim_session_keys(vec![branch_b.clone()])
+            .await
+            .unwrap();
+
+        // Explicit request targeting Branch A locks `[explicit_sid, branch_a]` and MUST collide
+        // with derived Branch A without leaking `explicit_sid`.
+        assert!(matches!(
+            pool.claim_session_keys(vec![explicit_sid.clone(), branch_a.clone()]).await,
+            Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
+        ));
+        // `explicit_sid` was NOT leaked by the rejected partial claim above.
+        let explicit_only = pool
+            .claim_session_keys(vec![explicit_sid.clone()])
+            .await
+            .unwrap();
+
+        explicit_only.complete().await;
+        guard_b.complete().await;
+        guard_a.complete().await;
+        assert!(pool.local.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_deferred_drop_during_cancelling_phase_still_waits_for_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let pool = TurnPool::default();
+        let key = digest("session:late-defer-cancelling");
+        let guard = pool.claim_session_keys(vec![key]).await.unwrap();
+        let target = guard.target.clone();
+        let (cancel_started_tx, cancel_started_rx) = oneshot::channel();
+        let (finish_cancel_tx, finish_cancel_rx) = oneshot::channel();
+
+        target
+            .arm(async move {
+                let _ = cancel_started_tx.send(());
+                finish_cancel_rx.await.unwrap()
+            })
+            .unwrap();
+
+        let abort_task = tokio::spawn(guard.abort_for_failover());
+        cancel_started_rx.await.unwrap();
+
+        // Even after cancellation has entered `SubmissionPhase::Cancelling`, `submitted()` must
+        // remain true and a late-arriving deferred resource (e.g. after `turn.lost`) must still
+        // be retained until `/cancel` finishes.
+        assert!(target.submitted());
+        let dropped = Arc::new(AtomicBool::new(false));
+        target.defer_drop_until_cancelled(DropFlag(Arc::clone(&dropped)));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "late deferred drop must wait while cancel is still in flight"
+        );
+
+        finish_cancel_tx.send(true).unwrap();
+        abort_task.await.unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "late deferred drop must be released once cancel finishes"
+        );
+
+        // Once `SubmissionPhase::Done` is reached, subsequent deferred drops release immediately.
+        let immediate_dropped = Arc::new(AtomicBool::new(false));
+        target.defer_drop_until_cancelled(DropFlag(Arc::clone(&immediate_dropped)));
+        assert!(immediate_dropped.load(Ordering::SeqCst));
     }
 }

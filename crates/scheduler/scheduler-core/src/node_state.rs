@@ -2049,6 +2049,8 @@ pub struct NodeRuntimeState {
     /// Local requests that could bring a root online while awaiting the board.
     /// No session, lease or Redis grant is issued by this counter.
     pub(crate) pending_new_roots: AtomicU32,
+    /// Ranking only. A pending choice has neither a lease nor a capacity grant.
+    pub(crate) pending_balanced: AtomicU32,
     /// A cancelled claim may never produce a Redis release event.
     pub(crate) pending_root_wake: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>,
 }

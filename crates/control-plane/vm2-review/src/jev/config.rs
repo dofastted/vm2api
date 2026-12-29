@@ -563,6 +563,12 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
         "strip_reminders",
         Value::Bool(not_false(get(raw, "strip_reminders"))),
     );
+    if let Some(id) = raw
+        .get_str("jev_only_api_key_id")
+        .filter(|id| !id.is_empty())
+    {
+        o.set("jev_only_api_key_id", Value::String(id.to_vec()));
+    }
     o.set("patterns", str_arr(&patterns));
     o.set(
         "rules",
@@ -947,6 +953,9 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     o.set("max_state_chars", clone_field(&c, "max_state_chars"));
     o.set("expand_base64", clone_field(&c, "expand_base64"));
     o.set("strip_reminders", clone_field(&c, "strip_reminders"));
+    if let Some(id) = c.get("jev_only_api_key_id") {
+        o.set("jev_only_api_key_id", id.clone());
+    }
     if let Some(fb) = public_fallback_value(&c) {
         o.set("fallback", fb);
     }
@@ -1046,6 +1055,11 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     }
     if has(o, "hard_regex_enabled") && !is_bool("hard_regex_enabled") {
         problems.push(w("hard_regex_enabled 必须是布尔"));
+    }
+    if let Some(value) = o.get("jev_only_api_key_id")
+        && !matches!(value, Value::String(id) if id.len() <= 128 && trim(id) == id.as_slice())
+    {
+        problems.push(w("jev_only_api_key_id 必须是记录 ID 或空字符串"));
     }
     if has(o, "provider")
         && !POLICY_PROVIDERS.iter().any(|p| {
