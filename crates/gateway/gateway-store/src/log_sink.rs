@@ -3011,6 +3011,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_fallback_preserves_commit_policy_and_reports_only_committed_rows() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("usage_fallback", 1).await else {
+            return;
+        };
+        let columns = USAGE_LOG_COLUMNS
+            .iter()
+            .map(|(name, ty)| format!("{name} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        pg.pool
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "CREATE TABLE usage_logs ({columns}, PRIMARY KEY (id), UNIQUE (request_id),
+                 CHECK (id <> 'bad'), policy TEXT DEFAULT current_setting('synchronous_commit'))"
+            ))
+            .await
+            .unwrap();
+        for (sync, expected) in [(false, "off"), (true, "on")] {
+            let rows = [usage_row("bad"), usage_row(expected)];
+            let result = flush_batch_pg(&pg.pool, &rows, &[], &[], &[], 4096, sync).await;
+            assert!(result.committed);
+            assert_eq!(result.usage_ok, 1);
+            assert_eq!(result.committed_request_ids, [expected]);
+        }
+        let db = pg.pool.get().await.unwrap();
+        let rows = db
+            .query("SELECT id, policy FROM usage_logs", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.get::<_, &str>(0), row.get::<_, &str>(1));
+        }
+        drop(db);
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn timed_out_flush_finishes_once_and_releases_the_pg_transaction() {
         let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("log_timeout", 2).await else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
