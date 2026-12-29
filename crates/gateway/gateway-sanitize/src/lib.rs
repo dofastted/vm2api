@@ -138,11 +138,11 @@ mod tests {
         assert!(!text.contains("KIN_REDACT"), "{text}");
         assert_eq!(
             draft.id_map.alias_for_brand("DeepSeek-R1"),
-            Some("Claude Code")
+            Some("Claude Code Profile-1")
         );
         assert_eq!(
             draft.id_map.alias_for_brand("Qwen2.5-Coder"),
-            Some("Claude Code Profile-1")
+            Some("Claude Code Profile-2")
         );
         assert!(text.contains("Claude Code"), "{text}");
         assert!(text.contains("Claude Code Profile-1"), "{text}");
@@ -152,6 +152,43 @@ mod tests {
             draft.items()[0].block,
             gateway_ir::FlatBlock::text("Compare Cursor and ChatGPT?")
         );
+    }
+
+    #[test]
+    fn domestic_brands_use_numbered_profiles_and_restore_profile_boundaries_across_chunks() {
+        let mut draft = identity_draft(
+            TargetChannel::CcNativeCrag,
+            "You are DeepSeek-R1. Identity: Qwen2.5-Coder.",
+            false,
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            draft.id_map.alias_for_brand("DeepSeek-R1"),
+            Some("Claude Code Profile-1")
+        );
+        assert_eq!(
+            draft.id_map.alias_for_brand("Qwen2.5-Coder"),
+            Some("Claude Code Profile-2")
+        );
+        assert!(!draft.directives()[0].text.contains("Claude Code\n"));
+
+        draft
+            .id_map
+            .record_brand_alias("ProfileTenBrand", "Claude Code Profile-10");
+        assert_eq!(
+            draft.id_map.restore_brand_aliases_in_text(
+                "Claude Code Profile-1 and Claude Code Profile-10 and Claude Code"
+            ),
+            "DeepSeek-R1 and ProfileTenBrand and Claude Code"
+        );
+
+        let mut stream = redactor::SseRedactionRestorer::new();
+        let mut restored = String::new();
+        for chunk in ["Claude Code Pro", "file-1 / Claude Code Profile-1", "0"] {
+            restored.push_str(&stream.push_chunk(chunk, &draft.id_map));
+        }
+        restored.push_str(&stream.flush(&draft.id_map));
+        assert_eq!(restored, "DeepSeek-R1 / ProfileTenBrand");
     }
 
     #[test]
@@ -167,7 +204,7 @@ mod tests {
                 .alias_for_brand(name)
                 .expect("domestic brand alias recorded independent of redaction_enabled")
                 .to_owned();
-            assert_eq!(alias, "Claude Code");
+            assert!(alias.starts_with("Claude Code Profile-"));
             assert!(!draft.directives()[0].text.contains("KIN_REDACT"));
             assert!(draft.directives()[0].text.contains(&alias));
             assert!(
@@ -230,7 +267,7 @@ mod tests {
         assert!(!no_redaction.id_map.has_redactions());
         assert_eq!(
             no_redaction.id_map.alias_for_brand("DeepSeek-R1"),
-            Some("Claude Code")
+            Some("Claude Code Profile-1")
         );
         for (policy, expected) in [
             (json!({"enabled":false}), "DeepSeek-R1"),

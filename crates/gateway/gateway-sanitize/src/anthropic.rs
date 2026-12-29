@@ -50,6 +50,7 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -1027,15 +1028,17 @@ static RE_NATIVE_CLAUDE_CODE_PHRASE: LazyLock<Regex> =
 static RE_EXISTING_CLAUDE_CODE_PROFILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bClaude Code Profile-[0-9]+\b").unwrap());
 
+const MAX_BRAND_ALIASES_PER_SESSION: usize = 256;
+
 /// Session-scoped reversible brand mapper.
 ///
-/// Maps third-party brands/models/harnesses to `"Claude Code"` (first distinct brand when the
-/// inbound session does not already contain native `"Claude Code"`) and deterministic unique
-/// `"Claude Code Profile-<N>"` aliases for subsequent distinct brands (or all brands when native
-/// `"Claude Code"` is reserved, e.g. verified official Claude Code sessions).
+/// Maps every third-party brand/model/harness to a deterministic unique
+/// `"Claude Code Profile-<N>"` alias. The native `"Claude Code"` phrase is never an alias, so a
+/// model-generated native phrase cannot be restored to a domestic brand.
 struct BrandSessionMapper {
     state: std::cell::RefCell<BrandSessionState>,
     inbound_reserved_aliases: HashSet<String>,
+    overflowed: Cell<bool>,
 }
 
 impl BrandSessionMapper {
@@ -1059,12 +1062,20 @@ impl BrandSessionMapper {
         for dir in draft.directives() {
             scan_str(&dir.text);
         }
-        for item in draft.items() {
-            match &item.block {
-                FlatBlock::Text { text, .. } => scan_str(text),
-                FlatBlock::ToolCall { args_json, .. } => scan_str(args_json),
-                FlatBlock::ToolResult { output_text, .. } => scan_str(output_text),
-                _ => {}
+        let leading_end = draft.first_assistant_index().unwrap_or(draft.items().len());
+        for item in draft.items()[..leading_end].iter() {
+            if item.role != FlatRole::User || item.turn_index > 0 {
+                continue;
+            }
+            let FlatBlock::Text { text, .. } = &item.block else {
+                continue;
+            };
+            if item.is_system_context {
+                scan_str(text);
+            } else {
+                for (start, end) in extract_anchored_tag_inner_ranges(text) {
+                    scan_str(&text[start..end]);
+                }
             }
         }
         for tool in draft.tools() {
@@ -1076,43 +1087,45 @@ impl BrandSessionMapper {
         if !seeded && saw_native_claude_code {
             state.claude_code_reserved = true;
         }
-        if state.next_profile_index == 0 {
-            state.next_profile_index = 1;
-        }
+        let overflowed = state.pairs.len() > MAX_BRAND_ALIASES_PER_SESSION;
+        normalize_brand_state(&mut state, &inbound_reserved_aliases);
 
         Self {
             state: std::cell::RefCell::new(state),
             inbound_reserved_aliases,
+            overflowed: Cell::new(overflowed),
         }
     }
 
-    fn map_brand(&self, raw_brand: &str) -> String {
+    fn map_brand(&self, raw_brand: &str) -> Option<String> {
         if raw_brand.is_empty() {
-            return String::new();
+            return Some(String::new());
         }
         let mut state = self.state.borrow_mut();
         if let Some((_, existing)) = state.pairs.iter().find(|(orig, _)| orig == raw_brand) {
-            return existing.clone();
+            return Some(existing.clone());
         }
-        let alias = if !state.claude_code_reserved
-            && !state.pairs.iter().any(|(_, a)| a == "Claude Code")
-        {
-            "Claude Code".to_owned()
-        } else {
-            let mut next_idx = state.next_profile_index.max(1);
-            loop {
-                let cand = format!("Claude Code Profile-{next_idx}");
-                next_idx += 1;
-                if !state.pairs.iter().any(|(_, a)| a == &cand)
-                    && !self.inbound_reserved_aliases.contains(&cand)
-                {
-                    state.next_profile_index = next_idx;
-                    break cand;
-                }
+        if state.pairs.len() >= MAX_BRAND_ALIASES_PER_SESSION {
+            self.overflowed.set(true);
+            return None;
+        }
+        let mut next_idx = state.next_profile_index.max(1);
+        let alias = loop {
+            let cand = format!("Claude Code Profile-{next_idx}");
+            next_idx += 1;
+            if !state.pairs.iter().any(|(_, a)| a == &cand)
+                && !self.inbound_reserved_aliases.contains(&cand)
+            {
+                state.next_profile_index = next_idx;
+                break cand;
             }
         };
         state.pairs.push((raw_brand.to_owned(), alias.clone()));
-        alias
+        Some(alias)
+    }
+
+    fn is_overflowed(&self) -> bool {
+        self.overflowed.get()
     }
 
     fn commit(self, draft: &mut AttemptDraft) {
@@ -1122,6 +1135,47 @@ impl BrandSessionMapper {
         }
         draft.brand_result = Some(state);
     }
+}
+
+fn normalize_brand_state(
+    state: &mut BrandSessionState,
+    inbound_reserved_aliases: &HashSet<String>,
+) {
+    let mut used_aliases: HashSet<String> = state
+        .pairs
+        .iter()
+        .filter(|(_, alias)| alias != "Claude Code")
+        .map(|(_, alias)| alias.clone())
+        .collect();
+    let mut next_profile_index = state.next_profile_index.max(1);
+    for (_, alias) in &mut state.pairs {
+        if alias != "Claude Code" {
+            if let Some(index) = profile_alias_index(alias) {
+                next_profile_index = next_profile_index.max(index.saturating_add(1));
+            }
+            continue;
+        }
+        let mut index = 1usize;
+        let replacement = loop {
+            let candidate = format!("Claude Code Profile-{index}");
+            if !used_aliases.contains(&candidate) && !inbound_reserved_aliases.contains(&candidate)
+            {
+                break candidate;
+            }
+            index = index.saturating_add(1);
+        };
+        next_profile_index = next_profile_index.max(index.saturating_add(1));
+        used_aliases.insert(replacement.clone());
+        *alias = replacement;
+    }
+    state.next_profile_index = next_profile_index;
+}
+
+fn profile_alias_index(alias: &str) -> Option<usize> {
+    alias
+        .strip_prefix("Claude Code Profile-")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|index| *index > 0)
 }
 
 static RE_DUP_CLAUDE_CODE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1826,7 +1880,11 @@ where
         }
         out.push_str(&text[last..m.start()]);
         if let Some(mapper) = mapper {
-            out.push_str(&mapper.map_brand(m.as_str()));
+            if let Some(alias) = mapper.map_brand(m.as_str()) {
+                out.push_str(&alias);
+            } else {
+                out.push_str(m.as_str());
+            }
         } else {
             out.push_str(replacement);
         }
@@ -3922,7 +3980,7 @@ impl AnthropicPreSanitizer {
         // unification / virtual CWD, Git SHA masking, and `mcp__*` tool-name rewriting).
         // Runs BEFORE brand scrubbing so paths, tool directories (`.cursor`, `.gemini`, `.alma`,
         // etc.), and embedded CC project slugs are normalized first and never split by brand text.
-        self.apply_slot_boundary_mappings(draft, ctx, cfg);
+        self.apply_slot_boundary_mappings(draft, ctx, cfg)?;
 
         // Step 4: Session-reversible competitor brand & open-source model scrubbing + WAF-equivalent
         // third-party coding agent system header scrubbing/replacement:
@@ -3930,7 +3988,7 @@ impl AnthropicPreSanitizer {
         // - Scoped to BOTH Anthropic managed slots (`CcNativeCrag` / `CcNativeShm`) AND
         //   Anthropic/Claude models (`draft_targets_anthropic_model`)
         // - Independent of `ctx.redaction_enabled`: whenever `replacement_mode == Claude`, records
-        //   per-session reversible aliases (`Claude Code` / `Claude Code Profile-<N>`) into
+        //   per-session reversible numbered aliases (`Claude Code Profile-<N>`) into
         //   `draft.id_map` and `draft.brand_result`
         // - Hard exemption 2: skipped 100% for explicit official CC passthrough (`official_passthrough && !fixed_official`).
         if (cfg.enabled || cfg.scrub_third_party_agent_headers)
@@ -3942,6 +4000,11 @@ impl AnthropicPreSanitizer {
                 .then(|| BrandSessionMapper::new(draft));
             self.scrub_brands(draft, cfg, mapper.as_ref());
             if let Some(mapper) = mapper {
+                if mapper.is_overflowed() {
+                    return Err(SanitizeError::InvalidRequest(
+                        "brand alias mapping limit exceeded".to_owned(),
+                    ));
+                }
                 mapper.commit(draft);
             }
         }
@@ -4815,7 +4878,7 @@ impl AnthropicPreSanitizer {
         draft: &mut AttemptDraft,
         ctx: &SlotContext,
         cfg: &AnthropicSanitizerConfig,
-    ) {
+    ) -> Result<(), SanitizeError> {
         let resolved_seed: Option<String> = ctx
             .tool_id_seed
             .as_deref()
@@ -4894,6 +4957,11 @@ impl AnthropicPreSanitizer {
         };
         if ctx.home_path_unify && !ctx.is_exempt_api_direct() {
             let unified = crate::home_path_unify::apply_home_path_unification(draft, ctx);
+            if unified.mapping_overflowed {
+                return Err(SanitizeError::InvalidRequest(
+                    "home-path mapping limit exceeded".to_owned(),
+                ));
+            }
             outbound_cwd = unified.outbound_caller_cwd;
             virtualized = unified.caller_cwd_changed;
         } else if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
@@ -4947,11 +5015,19 @@ impl AnthropicPreSanitizer {
         // aliases back to the client's memory directory whenever CRAG's path can differ.
         if crag_paths_verbatim {
             draft.outbound_client_memory_dir = if ctx.home_path_unify {
-                client_memory_dir.map(|mem| {
-                    let rewritten =
-                        crate::home_path_unify::rewrite_standalone_path_for_slot(&mem, draft, ctx);
-                    gateway_ir::validate_caller_cwd(&rewritten).unwrap_or(mem)
-                })
+                client_memory_dir
+                    .map(|mem| {
+                        crate::home_path_unify::rewrite_standalone_path_for_slot(&mem, draft, ctx)
+                            .ok_or_else(|| {
+                                SanitizeError::InvalidRequest(
+                                    "home-path mapping limit exceeded".to_owned(),
+                                )
+                            })
+                            .map(|rewritten| {
+                                gateway_ir::validate_caller_cwd(&rewritten).unwrap_or(mem)
+                            })
+                    })
+                    .transpose()?
             } else {
                 client_memory_dir
             };
@@ -5018,6 +5094,7 @@ impl AnthropicPreSanitizer {
             let spec = current_spec();
             self.apply_mcp_tool_name_rewrite(draft, ctx, &spec);
         }
+        Ok(())
     }
 
     fn apply_feistel_tool_ids(&self, draft: &mut AttemptDraft, seed: &str) {

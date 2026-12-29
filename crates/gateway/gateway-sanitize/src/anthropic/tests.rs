@@ -593,7 +593,7 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
     assert!(!sys.contains("深度求索"), "{sys}");
     assert!(!sys.contains("KIN_REDACT"), "{sys}");
     assert!(
-        sys.contains("You are Claude Code, developed by Claude Code Profile-1."),
+        sys.contains("You are Claude Code Profile-1, developed by Claude Code Profile-2."),
         "{sys}"
     );
     assert!(
@@ -661,7 +661,7 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
     assert_eq!(
         draft
             .id_map
-            .restore_brand_aliases_in_text("As Claude Code from Claude Code Profile-1"),
+            .restore_brand_aliases_in_text("As Claude Code Profile-1 from Claude Code Profile-2"),
         "As DeepSeek-R1 from 深度求索"
     );
     // Tool input_schema keys untouched
@@ -673,6 +673,89 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
         .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
         .unwrap();
     assert_eq!(draft.directives()[0].text, snapshot_sys);
+}
+
+#[test]
+fn legacy_bare_claude_code_brand_alias_is_migrated_before_new_profiles() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are DeepSeek-R1. Identity: Qwen2.5-Coder.",
+    ));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    draft.brand_seed = Some(Arc::new(BrandSessionState {
+        claude_code_reserved: false,
+        pairs: vec![("LegacyBrand".to_owned(), "Claude Code".to_owned())],
+        next_profile_index: 1,
+    }));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-legacy-brand");
+    let cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        replacement_mode: BrandReplacementMode::Claude,
+        ..AnthropicSanitizerConfig::default()
+    };
+
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &cfg)
+        .unwrap();
+
+    assert_eq!(
+        draft.id_map.alias_for_brand("LegacyBrand"),
+        Some("Claude Code Profile-1")
+    );
+    assert_eq!(
+        draft.id_map.alias_for_brand("DeepSeek-R1"),
+        Some("Claude Code Profile-2")
+    );
+    assert_eq!(
+        draft.id_map.alias_for_brand("Qwen2.5-Coder"),
+        Some("Claude Code Profile-3")
+    );
+    assert!(!draft.directives()[0].text.contains("Claude Code\""));
+}
+
+#[test]
+fn brand_alias_mapping_limit_rejects_unbounded_session_state() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives
+        .push(SystemDirective::custom_leading("You are DeepSeek-R1."));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    draft.brand_seed = Some(Arc::new(BrandSessionState {
+        claude_code_reserved: false,
+        pairs: (1..=256)
+            .map(|index| {
+                (
+                    format!("LegacyBrand-{index}"),
+                    format!("Claude Code Profile-{index}"),
+                )
+            })
+            .collect(),
+        next_profile_index: 257,
+    }));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-brand-limit");
+    let cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        replacement_mode: BrandReplacementMode::Claude,
+        ..AnthropicSanitizerConfig::default()
+    };
+
+    let error = AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &cfg)
+        .expect_err("a new alias beyond the session cap must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("brand alias mapping limit exceeded")
+    );
 }
 
 #[test]

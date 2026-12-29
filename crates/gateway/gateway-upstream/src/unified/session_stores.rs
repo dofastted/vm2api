@@ -106,8 +106,8 @@ struct SessionBrandEntry {
 }
 
 /// Bounded in-memory store of per-session + per-slot reversible brand aliasing state so
-/// multi-turn conversations and prefix-cache hits keep identical `Claude Code` /
-/// `Claude Code Profile-<N>` mappings and 100% lossless response restoration.
+/// multi-turn conversations and prefix-cache hits keep identical numbered brand aliases and 100%
+/// lossless response restoration.
 #[derive(Debug, Default)]
 pub struct SessionBrandStore {
     inner: Mutex<HashMap<String, SessionBrandEntry>>,

@@ -115,8 +115,7 @@ pub struct AttemptIdMap {
     /// Reversible third-party tool directory segment mappings (e.g. `.claude/ext/d1` <-> `.cursor`),
     /// applied right after home/drive/WSL path restoration so cross-OS tails are also restored.
     tool_dir_aliases: BidirectionalMap,
-    /// Session-scoped reversible brand aliases (e.g. `Claude Code` <-> `Cursor`,
-    /// `Claude Code Profile-1` <-> `DeepSeek`).
+    /// Session-scoped reversible brand aliases (e.g. `Claude Code Profile-1` <-> `DeepSeek`).
     brand_aliases: BidirectionalMap,
     git_shas: BidirectionalMap,
     /// `placeholder -> raw_sensitive_secret` (never printed in `Debug` output).
@@ -1962,12 +1961,9 @@ pub struct HomePathSessionState {
 
 /// Session-scoped reversible brand aliasing state carried across turns on a VM/KVM slot.
 ///
-/// - When `!claude_code_reserved`, the first distinct brand replaced in the session maps to
-///   literal `"Claude Code"`, and subsequent distinct brands map to `"Claude Code Profile-1"`,
-///   `"Claude Code Profile-2"`, ...
-/// - When `claude_code_reserved` (the inbound session already contained native `"Claude Code"`
-///   or verified official Claude Code identity), literal `"Claude Code"` is never overwritten and
-///   all third-party brands map to distinct `"Claude Code Profile-<N>"` aliases.
+/// - Every distinct third-party brand maps to a numbered `"Claude Code Profile-<N>"` alias.
+/// - The `claude_code_reserved` field remains for compatibility with existing in-memory session
+///   state and records whether the inbound session contained the native `"Claude Code"` phrase.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrandSessionState {
     pub claude_code_reserved: bool,

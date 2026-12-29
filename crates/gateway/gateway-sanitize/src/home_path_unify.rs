@@ -728,7 +728,12 @@ pub struct HomePathUnifyOutcome {
     pub rewrote_any: bool,
     pub outbound_caller_cwd: Option<String>,
     pub caller_cwd_changed: bool,
+    pub mapping_overflowed: bool,
 }
+
+const MAX_HOME_PATH_BINDINGS_PER_SESSION: usize = 256;
+const MAX_HOME_PATH_SLUG_PAIRS_PER_SESSION: usize = 256;
+const MAX_HOME_PATH_TOOL_DIR_PAIRS_PER_SESSION: usize = 256;
 
 fn trim_trailing_sep(s: &str) -> &str {
     let trimmed = s.trim_end_matches(['/', '\\']);
@@ -2158,6 +2163,7 @@ struct HomeUnifierState {
     caller_cwd_drive_prefix: Option<String>,
     forward_ac_cache: CachedForwardAcSlot,
     forward_ac: Option<Arc<SessionForwardAc>>,
+    mapping_overflowed: bool,
 }
 
 impl HomeUnifierState {
@@ -2189,6 +2195,7 @@ impl HomeUnifierState {
             caller_cwd_drive_prefix,
             forward_ac_cache: CachedForwardAcSlot::default(),
             forward_ac: None,
+            mapping_overflowed: false,
         };
 
         // 1. Pre-seed from prior turns of this session on the SAME target slot home,
@@ -2199,6 +2206,9 @@ impl HomeUnifierState {
             state.bindings = prev.bindings.clone();
             state.slug_pairs = prev.slug_pairs.clone();
             state.tool_dir_pairs = prev.tool_dir_pairs.clone();
+            state.mapping_overflowed = state.bindings.len() > MAX_HOME_PATH_BINDINGS_PER_SESSION
+                || state.slug_pairs.len() > MAX_HOME_PATH_SLUG_PAIRS_PER_SESSION
+                || state.tool_dir_pairs.len() > MAX_HOME_PATH_TOOL_DIR_PAIRS_PER_SESSION;
             state.forward_ac_cache = prev.forward_ac_cache.clone();
             let fp = (
                 state.bindings.len(),
@@ -2361,6 +2371,10 @@ impl HomeUnifierState {
             && cand.canonical_key == self.target_home_key
             && !self.slot_native_in_use(&self.target.native)
         {
+            if self.bindings.len() >= MAX_HOME_PATH_BINDINGS_PER_SESSION {
+                self.mapping_overflowed = true;
+                return None;
+            }
             self.bindings.push(HomePathBindingRecord {
                 kind: HomePathBindingKind::Home,
                 canonical_key: cand.canonical_key.clone(),
@@ -2458,6 +2472,10 @@ impl HomeUnifierState {
             cand.client_native.clone()
         };
 
+        if self.bindings.len() >= MAX_HOME_PATH_BINDINGS_PER_SESSION {
+            self.mapping_overflowed = true;
+            return None;
+        }
         self.bindings.push(HomePathBindingRecord {
             kind: cand.kind,
             canonical_key: cand.canonical_key.clone(),
@@ -2474,6 +2492,10 @@ impl HomeUnifierState {
             return;
         }
         if !self.slug_pairs.iter().any(|(_, s)| s == &slot_path) {
+            if self.slug_pairs.len() >= MAX_HOME_PATH_SLUG_PAIRS_PER_SESSION {
+                self.mapping_overflowed = true;
+                return;
+            }
             self.slug_pairs.push((client_path, slot_path));
         }
     }
@@ -2485,6 +2507,10 @@ impl HomeUnifierState {
             .find(|(c, _)| c == client_dir_posix)
         {
             return existing_slot.clone();
+        }
+        if self.tool_dir_pairs.len() >= MAX_HOME_PATH_TOOL_DIR_PAIRS_PER_SESSION {
+            self.mapping_overflowed = true;
+            return client_dir_posix.to_owned();
         }
         let mut idx = self
             .tool_dir_pairs
@@ -2506,6 +2532,10 @@ impl HomeUnifierState {
     fn resolve_or_allocate_private_tmp(&mut self, client_tmp: &str) -> String {
         if let Some((_, existing_slot)) = self.slug_pairs.iter().find(|(c, _)| c == client_tmp) {
             return existing_slot.clone();
+        }
+        if self.slug_pairs.len() >= MAX_HOME_PATH_SLUG_PAIRS_PER_SESSION {
+            self.mapping_overflowed = true;
+            return client_tmp.to_owned();
         }
         let mut uid = 1000usize;
         loop {
@@ -2666,6 +2696,10 @@ impl HomeUnifierState {
         let scrubbed_tail = scrub_brand_components_in_slug_tail(raw_tail);
         let mut slot_slug = format!("{slot_home_slug}{scrubbed_tail}");
         if slot_slug == client_slug {
+            return None;
+        }
+        if self.tool_dir_pairs.len() >= MAX_HOME_PATH_TOOL_DIR_PAIRS_PER_SESSION {
+            self.mapping_overflowed = true;
             return None;
         }
         if self.tool_dir_pairs.iter().any(|(_, s)| s == &slot_slug) {
@@ -3996,7 +4030,9 @@ pub fn apply_home_path_unification(
         draft.home_path_rewrote_text = true;
     }
 
-    state.commit_to_draft(draft);
+    if !state.mapping_overflowed {
+        state.commit_to_draft(draft);
+    }
 
     HomePathUnifyOutcome {
         target_slot_home: target.native,
@@ -4004,6 +4040,7 @@ pub fn apply_home_path_unification(
         rewrote_any: modified_slices > 0 || caller_cwd_changed,
         outbound_caller_cwd,
         caller_cwd_changed,
+        mapping_overflowed: state.mapping_overflowed,
     }
 }
 
@@ -4013,12 +4050,12 @@ pub fn rewrite_standalone_path_for_slot(
     path: &str,
     draft: &mut AttemptDraft,
     ctx: &SlotContext,
-) -> String {
+) -> Option<String> {
     if !ctx.home_path_unify
         || ctx.is_exempt_api_direct()
         || ctx.channel == TargetChannel::GoogleAiPlan
     {
-        return path.to_owned();
+        return Some(path.to_owned());
     }
     let target = SlotHomeTarget::resolve(ctx);
     let seed = draft
@@ -4030,8 +4067,11 @@ pub fn rewrite_standalone_path_for_slot(
     let out = state
         .rewrite_slice(path, false, false)
         .unwrap_or_else(|| path.to_owned());
+    if state.mapping_overflowed {
+        return None;
+    }
     state.commit_to_draft(draft);
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -6280,6 +6320,45 @@ mod tests {
             msg2.contains(".claude/projects/-Users-alice-app2/memory/MEMORY.md"),
             "boundary guard must not partially corrupt -Users-alice-app2: {msg2}"
         );
+    }
+
+    #[test]
+    fn seeded_home_mapping_limit_is_reported_before_state_is_persisted() {
+        let ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.items
+            .push(FlatItem::user_text(0, "Read /home/alice/project/file.txt"));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        draft.home_path_seed = Some(Arc::new(HomePathSessionState {
+            target_slot_home: "/home/techacc".to_owned(),
+            bindings: (0..=256)
+                .map(|index| HomePathBindingRecord {
+                    kind: HomePathBindingKind::Home,
+                    canonical_key: format!("linux:/home/legacy-{index}"),
+                    client_native: format!("/home/legacy-{index}"),
+                    client_uses_backslash: false,
+                    slot_native: format!("/home/techacc-u{index}"),
+                    file_uri_pair: None,
+                })
+                .collect(),
+            slug_pairs: Vec::new(),
+            tool_dir_pairs: Vec::new(),
+            forward_ac_cache: CachedForwardAcSlot::default(),
+        }));
+
+        let outcome = apply_home_path_unification(&mut draft, &ctx);
+        assert!(outcome.mapping_overflowed);
+        assert!(draft.home_path_result.is_none());
     }
 
     #[test]

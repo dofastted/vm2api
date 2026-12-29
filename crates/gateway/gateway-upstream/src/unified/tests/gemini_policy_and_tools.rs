@@ -322,6 +322,87 @@ fn third_party_header_and_brand_switches_are_independent_on_reload() {
 }
 
 #[test]
+fn home_and_brand_switches_are_independent_for_wire_and_response_roundtrip() {
+    for home_enabled in [false, true] {
+        for brand_enabled in [false, true] {
+            let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            req.directives.push(SystemDirective::custom_leading(
+                "# Environment\n - Primary working directory: /home/alice/demo\n - Platform: linux\nYou are DeepSeek-R1.",
+            ));
+            req.items
+                .push(FlatItem::user_text(0, "Open /home/alice/demo/README.md"));
+            req.tools.push(FlatToolDef::function(
+                "lookup",
+                Some("Provider DeepSeek-R1.".to_owned()),
+                json!({"type":"object"}),
+            ));
+            req.after_parse();
+
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "switch-matrix");
+            slot.slot_os_family = Some(CompactString::const_new("linux"));
+            slot.slot_guest_home = Some("/home/techacc".to_owned());
+            slot.home_path_unify = home_enabled;
+            let cfg = AnthropicSanitizerConfig {
+                enabled: brand_enabled,
+                ..Default::default()
+            };
+
+            run_sanitizer_with_prefix_cache(
+                &Mutex::default(),
+                slot.channel,
+                &mut draft,
+                &slot,
+                &cfg,
+                &GeminiWafConfig::default(),
+                "matrix-key",
+                Some("matrix-session"),
+                1,
+            )
+            .unwrap();
+
+            let wire =
+                serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                    .unwrap();
+            if home_enabled {
+                assert!(!wire.contains("/home/alice"), "{wire}");
+                assert!(wire.contains("/home/techacc"), "{wire}");
+            } else {
+                assert!(wire.contains("/home/alice"), "{wire}");
+                assert!(!wire.contains("/home/techacc"), "{wire}");
+            }
+            if brand_enabled {
+                assert!(!wire.contains("DeepSeek-R1"), "{wire}");
+                assert!(wire.contains("Claude Code Profile-1"), "{wire}");
+            } else {
+                assert!(wire.contains("DeepSeek-R1"), "{wire}");
+                assert!(!wire.contains("Claude Code Profile-1"), "{wire}");
+            }
+
+            let outbound_brand = draft
+                .id_map
+                .alias_for_brand("DeepSeek-R1")
+                .unwrap_or("DeepSeek-R1");
+            let outbound_home = if home_enabled {
+                "/home/techacc/demo"
+            } else {
+                "/home/alice/demo"
+            };
+            let restored = draft.id_map.restore_virtual_paths_in_text(
+                &draft
+                    .id_map
+                    .restore_brand_aliases_in_text(&format!("{outbound_brand} at {outbound_home}")),
+            );
+            assert_eq!(restored, "DeepSeek-R1 at /home/alice/demo");
+        }
+    }
+}
+
+#[test]
 fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
     for channel in [TargetChannel::CcNativeCrag, TargetChannel::GeminiCrag] {
         let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
@@ -387,8 +468,8 @@ fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
         assert!(wire.contains("Keep Cursor and Codex intact."), "{wire}");
         let first = ids.alias_for_brand("DeepSeek-R1").unwrap();
         let second = ids.alias_for_brand("Qwen2.5-Coder").unwrap();
-        assert_eq!(first, "Claude Code");
-        assert_eq!(second, "Claude Code Profile-1");
+        assert_eq!(first, "Claude Code Profile-1");
+        assert_eq!(second, "Claude Code Profile-2");
         assert!(wire.contains(first) && wire.contains(second));
         assert_eq!(
             ids.restore_brand_aliases_in_text(&format!("Reply: {second}, {first}, {second}")),
