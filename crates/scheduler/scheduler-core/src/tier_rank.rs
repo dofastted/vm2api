@@ -29,6 +29,7 @@ use scheduler_proto::{
 };
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TierBucketKey {
@@ -418,6 +419,62 @@ fn sort_swrr_prefix(
     for (out_idx, (src_idx, _)) in scored.into_iter().enumerate() {
         prefix[out_idx] = orig[src_idx];
     }
+}
+
+pub(crate) struct PendingPick<'a>(&'a AtomicU32);
+
+impl Drop for PendingPick<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::Release);
+    }
+}
+
+/// Publish the choice before asynchronous authorization. Concurrent acquisitions can
+/// have identical admission snapshots. Keep the SWRR order for equal live loads and
+/// never hold the bucket lock across a capacity check, Redis I/O or cancellation.
+pub(crate) fn mark_balanced_pick<'a>(
+    pool: &PoolConfig,
+    peers: &mut [&'a AdmittedCandidate<'_>],
+    states: &DashMap<TierBucketKey, Mutex<SwrrRound>>,
+) -> Option<PendingPick<'a>> {
+    let first = *peers.first()?;
+    if first.restricted_band != 0 || first.is_ban_probe || !first.metrics.has_free_seat() {
+        return None;
+    }
+    let key = TierBucketKey {
+        pool_id: pool.id.clone(),
+        role_ord: role_ordinal(first.member_role),
+        weight_tier: first.effective_weight_tier,
+    };
+    let bucket = states
+        .get(&key)
+        .unwrap_or_else(|| states.entry(key).or_default().downgrade());
+    let _round = bucket.lock();
+    let mut pos = 0;
+    let mut best = u64::MAX;
+    for (i, c) in peers.iter().enumerate() {
+        if !c.metrics.has_free_seat() || c.metrics.sink_seq != first.metrics.sink_seq {
+            break;
+        }
+        let mut metrics = c.metrics;
+        if let Some(rt) = &c.node_rt {
+            let pending = rt.pending_balanced.load(AtomicOrdering::Acquire);
+            let (local, external, ..) = rt.fast.load_packed();
+            metrics.in_flight = (u32::from(local) + u32::from(external)).saturating_add(pending);
+        }
+        let score = metrics.weighted_load_score(c.sub_weight);
+        if score < best {
+            pos = i;
+            best = score;
+            if best == 0 {
+                break;
+            }
+        }
+    }
+    peers[..=pos].rotate_right(1);
+    let pending = &peers[0].node_rt.as_ref()?.pending_balanced;
+    pending.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(PendingPick(pending))
 }
 
 /// Advance clamped SWRR credits AFTER a real slot reservation succeeded (`!dry_run`).

@@ -4053,6 +4053,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
+    // A common system prompt is a cache hint, not a continuation of the first user.
+    for (strategy, second) in [
+        (scheduler_proto::IntraTierStrategy::Balanced, "genv-b"),
+        (scheduler_proto::IntraTierStrategy::CacheFirst, "genv-a"),
+    ] {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        let bindings = BTreeMap::from([
+            ("gemini_env:genv-a".into(), valid_binding("proxy-a")),
+            ("gemini_env:genv-b".into(), valid_binding("proxy-b")),
+        ]);
+        let (runner, engine, ..) = build_runner(bindings, true);
+        let mut config = engine.config_snapshot().raw.clone();
+        config.nodes[1].weight_tier = config.nodes[0].weight_tier;
+        config.pools[0].intra_tier_strategy = strategy;
+        assert!(
+            engine
+                .sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version: 2,
+                    config_snapshot: config,
+                })
+                .applied
+        );
+        for (i, (user, expected)) in [(1, "genv-a"), (2, second), (1, "genv-a")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut req = make_gem_req(&format!("prefix-{i}"), "unused", false);
+            req.headers.remove("x-session-id");
+            req.raw_body = Bytes::from(serde_json::to_vec(&json!({
+                "systemInstruction":{"parts":[{"text":"Shared project instructions. ".repeat(100)}]},
+                "contents":[{"role":"user","parts":[{"text":format!("Project {user}: Explain ownership and lifetimes in a complete example with detailed annotations.")}]}]
+            })).unwrap());
+            hits.lock().unwrap().clear();
+            let UnifiedExecutionOutcome::Immediate(resp) =
+                runner.execute_unified(req).await.unwrap()
+            else {
+                panic!("expected Gemini JSON")
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+            let paths = hits.lock().unwrap();
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p.ends_with(&format!("/{expected}@example.com/messages"))),
+                "{strategy:?} turn {i}: {paths:?}"
+            );
+        }
+        billing.take_deltas();
+    }
+
     // 1) A different session can concurrently use an account with an active turn.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
