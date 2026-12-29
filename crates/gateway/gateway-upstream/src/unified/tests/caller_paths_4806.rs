@@ -1375,7 +1375,8 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
             Arc::new(gateway_store::RoutingSnapshot {
                 raw: json!({
                     "compatibility": {
-                        "home_path_unify": true
+                        "home_path_unify": true,
+                        "craggemini_preserve_thought_signatures": true
                     },
                     "codex": {
                         "upstream_transport": "http"
@@ -2363,10 +2364,20 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
     );
 
     // --- 2. Gemini CRAG (`GeminiCrag`) path unification & restoration ---
+    let signature = "opaque-sig-keep-1234567890==";
     let gem_body = json!({
         "contents": [{
             "role": "user",
             "parts": [{ "text": r"Inspect C:\Users\admin\gemapp\index.ts" }]
+        }, {
+            "role": "model",
+            "parts": [{
+                "functionCall": {"name": "read_file", "args": {"path": r"C:\Users\admin\gemapp\history.ts"}},
+                "thoughtSignature": signature
+            }]
+        }, {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]
         }],
         "tools": [{
             "functionDeclarations": [{
@@ -2396,7 +2407,23 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
         panic!("expected Immediate JSON for gemini non-stream");
     };
     assert_eq!(resp_g.status, StatusCode::OK);
-    let g_cap_str = gem_captured.lock().unwrap()[0].to_string();
+    let g_cap = gem_captured.lock().unwrap()[0].clone();
+    let signed = g_cap["body"]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|msg| msg["parts"].as_array().unwrap())
+        .find(|part| part.get("functionCall").is_some())
+        .unwrap();
+    assert_eq!(
+        signed["thoughtSignature"].as_str().unwrap().as_bytes(),
+        signature.as_bytes()
+    );
+    assert_eq!(
+        signed["functionCall"]["args"]["path"],
+        "/home/techacc/gemapp/history.ts"
+    );
+    let g_cap_str = g_cap.to_string();
     assert!(
         g_cap_str.contains("/home/techacc/gemapp/index.ts")
             && !g_cap_str.contains(r"C:\\Users\\admin"),

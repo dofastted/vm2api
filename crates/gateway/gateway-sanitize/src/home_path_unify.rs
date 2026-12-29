@@ -1926,18 +1926,18 @@ impl HomeUnifierState {
             let Some(input) = val.as_object_mut().and_then(|o| o.get_mut("input")) else {
                 return false;
             };
-            return self.rewrite_anthropic_tool_value(input, false);
+            return self.rewrite_tool_value(input, false);
         }
         if is_anthropic_opaque_tool_result_block(val) {
             let Some(content) = val.as_object_mut().and_then(|o| o.get_mut("content")) else {
                 return false;
             };
-            return self.rewrite_anthropic_tool_value(content, true);
+            return self.rewrite_tool_value(content, true);
         }
         false
     }
 
-    fn rewrite_anthropic_tool_value(&mut self, val: &mut Value, is_tool_result: bool) -> bool {
+    fn rewrite_tool_value(&mut self, val: &mut Value, preserve_ids: bool) -> bool {
         match val {
             Value::String(s) => {
                 if s.is_empty() {
@@ -1956,7 +1956,7 @@ impl HomeUnifierState {
             Value::Array(arr) => {
                 let mut changed = false;
                 for elem in arr {
-                    if self.rewrite_anthropic_tool_value(elem, is_tool_result) {
+                    if self.rewrite_tool_value(elem, preserve_ids) {
                         changed = true;
                     }
                 }
@@ -1981,7 +1981,7 @@ impl HomeUnifierState {
                     ) {
                         continue;
                     }
-                    if is_tool_result
+                    if preserve_ids
                         && matches!(
                             k.as_str(),
                             "type"
@@ -1997,7 +1997,7 @@ impl HomeUnifierState {
                     {
                         continue;
                     }
-                    if self.rewrite_anthropic_tool_value(v, is_tool_result) {
+                    if self.rewrite_tool_value(v, preserve_ids) {
                         changed = true;
                     }
                 }
@@ -2403,7 +2403,7 @@ pub fn apply_home_path_unification(
         ctx.channel,
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     ) && let Some(mut safeguards) = draft.passthrough().safeguards.clone()
-        && state.rewrite_anthropic_tool_value(&mut safeguards, true)
+        && state.rewrite_tool_value(&mut safeguards, true)
     {
         draft.passthrough_mut().safeguards = Some(safeguards);
         modified_slices += 1;
@@ -2421,6 +2421,7 @@ pub fn apply_home_path_unification(
     //   and unsigned `readonly_protected` `FlatBlock::Thinking.text`), which Codex itself
     //   generated against the slot home on earlier turns
     enum PendingEdit {
+        GeminiToolArgs(String),
         AttachedToolText(String),
         Opaque(Value),
         ResponsesEncrypted {
@@ -2432,6 +2433,19 @@ pub fn apply_home_path_unification(
     let mut pending_edits: Vec<(usize, PendingEdit)> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         match &item.block {
+            // The visitor skips the entire Gemini part when a thought signature is
+            // present. Only the sibling function arguments contain caller-local paths.
+            FlatBlock::ToolCall {
+                args_json,
+                signature: Some(sig),
+                ..
+            } if ctx.channel == TargetChannel::GeminiCrag && sig.proto == VendorProto::Gemini => {
+                if let Ok(mut args) = serde_json::from_str::<Value>(args_json)
+                    && state.rewrite_tool_value(&mut args, true)
+                {
+                    pending_edits.push((idx, PendingEdit::GeminiToolArgs(args.to_string())));
+                }
+            }
             // Invariant 5 locks the entire result when it carries media. Only its
             // sibling plain text can be rewritten; never visit the attachments.
             FlatBlock::ToolResult {
@@ -2526,6 +2540,10 @@ pub fn apply_home_path_unification(
         let items_mut = draft.items_mut();
         for (idx, edit) in pending_edits {
             match (&mut items_mut[idx].block, edit) {
+                (FlatBlock::ToolCall { args_json, .. }, PendingEdit::GeminiToolArgs(updated)) => {
+                    *args_json = updated;
+                    modified_slices += 1;
+                }
                 (
                     FlatBlock::ToolResult { output_text, .. },
                     PendingEdit::AttachedToolText(updated),
