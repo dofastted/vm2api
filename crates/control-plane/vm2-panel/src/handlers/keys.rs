@@ -2510,6 +2510,24 @@ mod scope_equivalence_tests {
     use super::*;
 
     #[test]
+    fn resource_scope_replaces_legacy_vm_pins() {
+        let current = json!({"group_type":"openai","allowed_vms":["vm-openai-1"]});
+        for mut body in [
+            json!({"access_mode":"all"}),
+            json!({"access_mode":"scoped","platforms":["openai"]}),
+        ] {
+            resources::normalize(&mut body, true, &current, &[], &[], false).unwrap();
+            assert_eq!(body["allowed_vms"], json!([]));
+            assert_eq!(body["group_type"], "all");
+        }
+        for preview in [false, true] {
+            let mut mixed = json!({"access_mode":"all","allowed_vms":["vm-openai-1"]});
+            let result = resources::normalize(&mut mixed, true, &current, &[], &[], preview);
+            assert_eq!(result.unwrap_err().status, Some(400));
+        }
+    }
+
+    #[test]
     fn legacy_scope_is_equivalent_only_when_proven() {
         let snapshot = |trusted: Value| -> scheduler_proto::ConfigSnapshot {
             let vm = json!({"node_key":"codex_vm:a","node_id":"a","node_type":"codex_vm","provider":"openai"});
@@ -3608,6 +3626,7 @@ mod p0_keys_cache_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{converted}");
+        assert_eq!(converted["item"]["allowed_vms"], json!([]));
         assert_eq!(converted["item"]["scope_summary"]["channel_count"], 0);
         assert_eq!(converted["item"]["scope_summary"]["account_count"], 1);
         // Scope preview: same numbers as the saved summary, owner-checked, no side effects.

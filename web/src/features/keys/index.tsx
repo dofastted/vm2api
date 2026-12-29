@@ -1066,12 +1066,7 @@ export function ScopeTags({
         {view.text}
       </div>
     )
-  if (
-    !view.all &&
-    !view.platforms.length &&
-    !view.pools.length &&
-    !view.vms.length
-  )
+  if (!view.all && !view.platforms.length && !view.pools.length)
     return (
       <span className='text-xs text-(--status-caution)'>
         没有可用资源，请求都会被拒绝
@@ -1100,11 +1095,6 @@ export function ScopeTags({
           <span className='truncate'>{p.name}</span>
         </span>
       ))}
-      {view.vms.length ? (
-        <span className={cn(TAG, 'border-dashed bg-card')}>
-          {view.vms.length} 个 VM 槽位
-        </span>
-      ) : null}
       {view.hasChannels ? (
         <span className='text-xs text-muted-foreground'>含 API 渠道</span>
       ) : null}

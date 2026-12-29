@@ -54,7 +54,6 @@ export type KeyScopeView =
       kind: 'scope'
       all: boolean
       platforms: KeyPlatform[]
-      vms: string[]
       pools: { id: string; name: string }[]
       /** 新规则下渠道只可能来自分组池。 */
       hasChannels: boolean
@@ -85,14 +84,14 @@ export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
       (!reason || reason === 'pinned_resources') &&
       k.category === 'oauth' &&
       (k.group_type === 'anthropic' || k.group_type === 'openai') &&
-      k.allowed_vms?.length === 1 &&
+      k.allowed_vms?.length &&
       !s.pool_ids.length &&
       !k.vm_pool_id
     ) {
       return {
         kind: 'legacy',
-        text: `${KEY_PLATFORM_LABELS[k.group_type]} · 1 台 · ${k.allowed_vms[0]}`,
-        why: '改用平台或分组池后会解除单台 VM 限制。',
+        text: `${KEY_PLATFORM_LABELS[k.group_type]} · ${k.allowed_vms.length} 台 · ${k.allowed_vms.join('、')}`,
+        why: '改用平台或分组池后会解除指定 VM 限制。',
       }
     }
     const [text, why] = reason
@@ -108,7 +107,6 @@ export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
     kind: 'scope',
     all: userAll || from.access_mode === 'all',
     platforms: userAll ? [] : (from.platforms ?? []),
-    vms: from.allowed_vms ?? k.allowed_vms ?? [],
     pools: ids.map((id) => ({
       id,
       name: names.get(id) || (id === k.vm_pool_id && k.vm_pool_name) || id,
@@ -127,7 +125,6 @@ export function keyScopeOf(k: ApiKeyItem, isAdmin = true): KeyScope | null {
   return {
     access_mode: userAll ? 'all' : (s.access_mode ?? 'scoped'),
     platforms: userAll ? [] : (s.platforms ?? []),
-    allowed_vms: s.allowed_vms ?? k.allowed_vms ?? [],
     allowed_pool_ids: s.pool_ids,
     default_pool_id: k.default_pool_id ?? null,
     owner_id: k.owner_id ?? null,
@@ -140,7 +137,6 @@ export function convertedScope(k: ApiKeyItem): KeyScope {
   return {
     access_mode: c?.access_mode ?? 'scoped',
     platforms: c?.platforms ?? [],
-    allowed_vms: c?.allowed_vms ?? k.allowed_vms ?? [],
     allowed_pool_ids: c?.allowed_pool_ids ?? [],
     default_pool_id:
       c?.default_pool_id && c.allowed_pool_ids.includes(c.default_pool_id)
@@ -154,7 +150,6 @@ export function scopeIsEmpty(scope: KeyScope): boolean {
   return (
     scope.access_mode === 'scoped' &&
     !scope.platforms.length &&
-    !(scope.allowed_vms ?? []).length &&
     !scope.allowed_pool_ids.length
   )
 }
@@ -225,12 +220,8 @@ export function scopeSentence(
     )
     parts.push(`分组池${names.join('')}里的资源`)
   }
-  if (scope.allowed_vms?.length) {
-    parts.push(`指定 ${scope.allowed_vms.length} 个 VM 槽位`)
-  }
   const auto =
-    !scope.allowed_vms?.length &&
-    (scope.access_mode === 'all' || scope.platforms.length)
+    scope.access_mode === 'all' || scope.platforms.length
       ? '以后新增的账号也自动可用。'
       : ''
   const head = `能用${parts.join('，再加上')}。${auto}`

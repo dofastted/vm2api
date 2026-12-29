@@ -197,7 +197,7 @@ describe('API key payload', () => {
     const draft: KeyDraft = {
       ...keyDraftOf(),
       name: 'pin',
-      vmPin: options[0].pin,
+      vmPins: [options[0].pin],
       scope: {
         access_mode: 'scoped',
         platforms: ['anthropic'],
@@ -214,13 +214,13 @@ describe('API key payload', () => {
       allowed_vms: ['vm-c-02'],
       owner_id: 'u1',
     })
-    expect(() => keyPayload({ ...draft, vmPin: null }, admin)).toThrow(
+    expect(() => keyPayload({ ...draft, vmPins: [] }, admin)).toThrow(
       '至少选择一台 VM'
     )
     expect(() =>
       keyPayload(draft, { ...admin, initial: { id: 'existing' } })
     ).toThrow('仅新建')
-    expect(keyPayload({ ...draft, vmPin: undefined }, admin)).toMatchObject(
+    expect(keyPayload({ ...draft, vmPins: undefined }, admin)).toMatchObject(
       draft.scope!
     )
   })
@@ -232,7 +232,6 @@ describe('API key payload', () => {
       expires_in_days: 30,
       access_mode: 'all',
       platforms: [],
-      allowed_vms: [],
       allowed_pool_ids: [],
       default_pool_id: null,
       owner_id: null,
@@ -273,38 +272,41 @@ describe('API key payload', () => {
     expect(() => keyPayload(empty, admin)).toThrow('平台或分组池')
   })
 
-  it('submits selected VM slots and clears them when switching to all resources', () => {
+  it('keeps multiple slots in the legacy scope and rejects mixed platforms', () => {
     const draft: KeyDraft = {
       ...keyDraftOf(),
       name: 'ops',
-      scope: {
-        access_mode: 'scoped',
-        platforms: ['openai'],
-        allowed_vms: ['vm-1', 'vm-1'],
-        allowed_pool_ids: [],
-        default_pool_id: null,
-        owner_id: null,
-      },
+      vmPins: [
+        { id: 'vm-1', group: 'openai' },
+        { id: 'vm-1', group: 'openai' },
+        { id: 'vm-2', group: 'openai' },
+      ],
     }
-    expect(keyPayload(draft, admin)).toMatchObject({
-      access_mode: 'scoped',
-      platforms: ['openai'],
-      allowed_vms: ['vm-1'],
+    const payload = keyPayload(draft, admin)
+    expect(payload).toMatchObject({
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-1', 'vm-2'],
     })
-    expect(
-      keyPayload(
-        {
-          ...draft,
-          scope: {
-            ...draft.scope!,
-            access_mode: 'all',
-            platforms: [],
-            allowed_vms: [],
-          },
-        },
-        admin
+    expect(payload).not.toHaveProperty('access_mode')
+    expect(payload).not.toHaveProperty('platforms')
+    expect(payload).not.toHaveProperty('allowed_pool_ids')
+    draft.vmPins!.push({ id: 'vm-3', group: 'anthropic' })
+    expect(() => keyPayload(draft, admin)).toThrow('同一平台')
+  })
+
+  it('drops legacy VM pins from both preview and save when converting a key', () => {
+    const initial = { ...legacy(false), allowed_vms: ['vm-openai-1'] }
+    const scope = convertedScope(initial)
+    expect(scope).not.toHaveProperty('allowed_vms')
+    for (const next of [scope, keyDraftOf().scope]) {
+      const payload = keyPayload(
+        { ...keyDraftOf(initial), scope: next },
+        { ...admin, initial }
       )
-    ).toMatchObject({ access_mode: 'all', platforms: [], allowed_vms: [] })
+      expect(payload.access_mode).toBe(next!.access_mode)
+      expect(payload).not.toHaveProperty('allowed_vms')
+    }
   })
 
   it('never sends admin-only fields for a normal user', () => {
@@ -590,7 +592,7 @@ describe('key editor', () => {
         formMock.forms[0].onSubmit!({ preventDefault() {} } as never)
       const initial = render()
       expect(initial).toContain('可用 VM')
-      expect(initial).toContain('绑定 VM 槽位')
+      expect(initial).not.toContain('绑定 VM 槽位')
       formMock.chooseScope!('vm')
       const single = render()
       expect(single).toContain('可用 VM（已选 0 / 1）')

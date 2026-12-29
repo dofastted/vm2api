@@ -8,8 +8,8 @@ export type KeyDraft = {
   name: string
   /** null = 旧配置，不动范围。 */
   scope: KeyScope | null
-  /** 仅创建普通密钥时使用。undefined 沿用平台/池规则，null 表示尚未选槽。 */
-  vmPin?: VmPin | null
+  /** 仅创建普通密钥时使用。undefined 沿用平台/池规则，空数组表示尚未选槽。 */
+  vmPins?: VmPin[]
   image?: ImagePolicy
   imageVersion?: string
   /** null = 跟随系统默认，仅创建时可选。 */
@@ -62,7 +62,6 @@ export function keyDraftOf(
       : {
           access_mode: 'all',
           platforms: [],
-          allowed_vms: [],
           allowed_pool_ids: [],
           default_pool_id: null,
           owner_id: null,
@@ -87,7 +86,6 @@ export function scopeKey(scope: KeyScope | null): string {
     scope && [
       scope.access_mode,
       [...scope.platforms].sort(),
-      [...(scope.allowed_vms ?? [])].sort(),
       [...scope.allowed_pool_ids].sort(),
       scope.default_pool_id,
       scope.owner_id,
@@ -156,13 +154,17 @@ export function keyPayload(
   }
 
   if (!initial && !draft.scope) throw new Error('请选择密钥能用什么')
-  // 单台 VM 沿用旧版接口，避免混入平台和分组池的授权范围。
-  if (draft.vmPin !== undefined) {
+  // 新版范围字段会让后端清空 allowed_vms，两种请求必须互斥。
+  if (draft.vmPins !== undefined) {
     if (initial) throw new Error('仅新建密钥时可以选择可用 VM')
-    if (!draft.vmPin?.id.trim()) throw new Error('至少选择一台 VM')
+    const pins = draft.vmPins
+    if (!pins.length || pins.some((pin) => !pin.id.trim()))
+      throw new Error('至少选择一台 VM')
+    if (pins.some((pin) => pin.group !== pins[0].group))
+      throw new Error('请选择同一平台的 VM')
     body.category = 'oauth'
-    body.group_type = draft.vmPin.group
-    body.allowed_vms = [draft.vmPin.id]
+    body.group_type = pins[0].group
+    body.allowed_vms = [...new Set(pins.map((pin) => pin.id))]
     if (isAdmin) body.owner_id = draft.scope?.owner_id ?? null
   } else if (
     draft.scope &&
@@ -173,7 +175,6 @@ export function keyPayload(
       throw new Error(`请至少选一个平台${isAdmin ? '或分组池' : ''}`)
     body.access_mode = scope.access_mode
     body.platforms = scope.access_mode === 'all' ? [] : scope.platforms
-    body.allowed_vms = [...new Set(scope.allowed_vms ?? [])]
     if (isAdmin) {
       body.allowed_pool_ids = scope.allowed_pool_ids
       body.default_pool_id = scope.default_pool_id

@@ -242,7 +242,6 @@ pub(super) fn summary(
     let mut result = json!({
         "kind":kind, "access_mode":raw["access_mode"], "platforms":raw["platforms"],
         "owner_id":key.resolve_scheduler_owner_scope(false).0,
-        "allowed_vms":key.allowed_vms,
         "pool_ids":key.allowed_pool_ids, "account_count":null, "channel_count":null, "conversion":null
     });
     let Some(snapshot) = snapshot.filter(|_| role.is_some() || raw["user_id"].is_null()) else {
@@ -298,13 +297,9 @@ pub(super) fn summary(
         let (accounts_added, channels_added) = after.beyond(&before);
         let (accounts_removed, channels_removed) = before.beyond(&after);
         result["conversion"] = json!({
-            "access_mode":mode, "platforms":platforms, "allowed_vms":key.allowed_vms,
-            "allowed_pool_ids":key.allowed_pool_ids,
+            "access_mode":mode, "platforms":platforms, "allowed_pool_ids":key.allowed_pool_ids,
             "default_pool_id":key.policy_str("default_pool_id"),
-            "requires_selection": mode == "scoped"
-                && platforms.is_empty()
-                && key.allowed_pool_ids.is_empty()
-                && key.allowed_vms.is_empty(),
+            "requires_selection":mode == "scoped" && platforms.is_empty() && key.allowed_pool_ids.is_empty(),
             "equivalent":reason.is_none(), "reason":reason,
             "accounts_added":accounts_added, "accounts_removed":accounts_removed,
             "channels_added":channels_added, "channels_removed":channels_removed
@@ -351,10 +346,16 @@ pub(super) fn normalize(
         Some(value) => list(value)?,
         None => bound.to_vec(),
     };
-    let allowed_vms = match body.get("allowed_vms") {
-        Some(value) => list(value)?,
-        None => ks::parse_allowed_vms(current.get("allowed_vms")),
-    };
+    // A resource scope replaces legacy VM pins. Never silently discard an explicit restriction.
+    if let Some(value) = body.get("allowed_vms")
+        && !list(value)?.is_empty()
+    {
+        return Err(KeyError::new(
+            "invalid_resource_scope",
+            "请单独选择「可用 VM」，不能同时设置全部可用、平台或分组池",
+        )
+        .with_status(400));
+    }
     if !admin
         && (!ids.is_empty()
             || !bound.is_empty()
@@ -374,14 +375,7 @@ pub(super) fn normalize(
             platforms = vec!["anthropic".into(), "openai".into()];
             "scoped"
         }
-        Some("scoped")
-            if allow_empty
-                || !platforms.is_empty()
-                || !ids.is_empty()
-                || !allowed_vms.is_empty() =>
-        {
-            "scoped"
-        }
+        Some("scoped") if allow_empty || !platforms.is_empty() || !ids.is_empty() => "scoped",
         _ => return Err(invalid()),
     };
     if ids
@@ -415,8 +409,7 @@ pub(super) fn normalize(
     body["group_type"] = json!("all");
     body["api_endpoint_id"] = Value::Null;
     body["vm_pool_id"] = Value::Null;
-    body["allowed_vms"] = json!(allowed_vms);
-    for key in ["allowed_endpoints", "allowed_gemini_envs"] {
+    for key in ["allowed_vms", "allowed_endpoints", "allowed_gemini_envs"] {
         body[key] = json!([]);
     }
     Ok(())
