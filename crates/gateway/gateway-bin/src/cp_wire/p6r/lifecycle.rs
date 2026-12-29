@@ -300,7 +300,8 @@ mod tests {
             gateway.flush().await.unwrap();
         };
 
-        // The slots held `me@x.io` of `org` before the import, except the swapped ones.
+        // The slots held `me@x.io` of `org` before the import, except the swapped ones. The
+        // import path passes this pre-import record before the lifecycle flush creates the new row.
         for slot in ["same", "mixed"] {
             repo.name_auto_opened_codex(slot, "openai:org", Some("me@x.io"))
                 .await

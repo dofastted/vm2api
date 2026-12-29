@@ -1046,6 +1046,8 @@ export type Vm = {
   total_cost?: number
   /** 累计 token（含缓存），与 total_cost 同源。 */
   total_tokens?: number
+  /** 当前槽位是否刚切换到新的账号或租户，切换后只展示当前生命周期。 */
+  billing_restarted?: boolean
   lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null

@@ -262,6 +262,23 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     service_tier
 }
 
+/// Resolve the cache TTL used by pricing from the final outbound request.
+///
+/// Anthropic's unsplit `cache_creation_input_tokens` does not identify its write
+/// TTL. The dispatch path records the TTL from the final outbound payload or
+/// envelope. When upstream already split the usage, its two token fields are the
+/// source of truth and this fallback must stay unused.
+pub(super) fn cache_ttl_for_pricing(
+    effective_outbound_ttl: Option<ProtoCacheTtl>,
+    cache_5m: u64,
+    cache_1h: u64,
+) -> Option<ProtoCacheTtl> {
+    if cache_5m > 0 || cache_1h > 0 {
+        return None;
+    }
+    effective_outbound_ttl
+}
+
 pub(super) struct DispatchedAttemptMeta {
     pub(super) upstream_model: String,
     pub(super) outbound_session_id: Option<String>,
@@ -489,6 +506,7 @@ pub(super) async fn record_usage_and_billing_impl(
     let cache_total = usage
         .cache_creation_input_tokens
         .unwrap_or(cache_5m + cache_1h);
+    let pricing_cache_ttl = cache_ttl_for_pricing(cache_ttl, cache_5m, cache_1h);
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -516,7 +534,7 @@ pub(super) async fn record_usage_and_billing_impl(
         cache_creation_tokens: cache_total,
         cache_creation_5m_tokens: cache_5m,
         cache_creation_1h_tokens: cache_1h,
-        cache_ttl,
+        cache_ttl: pricing_cache_ttl,
         web_search_requests: extra_billing.web_search_requests,
         speed: fast_mode.then(|| "fast".to_owned()),
         service_tier: effective_service_tier.map(str::to_owned),
@@ -2173,7 +2191,43 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod stop_category_tests {
-    use super::enrich_intercept_stop_category;
+    use super::{ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category};
+
+    #[test]
+    fn split_cache_pricing_ignores_fallback_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 10, 0),
+            None,
+            "explicit upstream 5m/1h split makes the fallback TTL irrelevant"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_filled_outbound_one_hour_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 0, 0),
+            Some(ProtoCacheTtl::OneHour),
+            "the outbound payload was filled to 1h, even though the inbound body omitted ttl"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_capped_outbound_five_minute_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::FiveMin), 0, 0),
+            Some(ProtoCacheTtl::FiveMin),
+            "the outbound payload was capped to 5m, even though the inbound body requested 1h"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_upstream_default_for_preserved_caller_body() {
+        assert_eq!(
+            cache_ttl_for_pricing(None, 0, 0),
+            None,
+            "preserve-caller-body leaves the breakpoint at the upstream default 5m"
+        );
+    }
 
     #[test]
     fn enriches_existing_and_missing_intercept_with_stop_category() {

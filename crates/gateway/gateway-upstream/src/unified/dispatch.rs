@@ -542,7 +542,7 @@ impl FailoverRunner {
                         .and_then(|env| env.get("cache_ttl"))
                         .and_then(Value::as_str)
                         .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
-                        .unwrap_or(effective_requested_ttl)
+                        .unwrap_or(ProtoCacheTtl::FiveMin)
                 };
                 let upstream_model = outbound.payload.model.clone();
                 let outbound_session_id = extract_session_id_from_metadata(
@@ -1433,10 +1433,6 @@ impl FailoverRunner {
                                     e.to_string(),
                                 ))
                             })?;
-                        let sent_cache_ttl = effective_api_direct_cache_ttl(
-                            &outbound.payload,
-                            effective_requested_ttl,
-                        );
                         let upstream_model = outbound.payload.model.clone();
                         let outbound_session_id =
                             extract_session_id_from_anthropic_body(inbound_val)
@@ -1477,6 +1473,13 @@ impl FailoverRunner {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
                             })?)
                         };
+                        let outbound_json =
+                            serde_json::from_slice::<Value>(&body_bytes).map_err(|e| {
+                                GatewayError::Upstream(format!(
+                                    "parse outbound payload for billing: {e}"
+                                ))
+                            })?;
+                        let sent_cache_ttl = effective_api_direct_cache_ttl(&outbound_json);
                         let endpoint_path = outbound.endpoint_path.as_str();
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),

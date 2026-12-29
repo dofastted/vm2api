@@ -889,6 +889,17 @@ async fn capture_native_request(
     policy: Option<serde_json::Value>,
     preserve_signatures: bool,
 ) -> (HeaderMap, Bytes) {
+    let (headers, body, _) =
+        capture_native_exchange(ctx, policy, preserve_signatures, MESSAGE_START).await;
+    (headers, body)
+}
+
+async fn capture_native_exchange(
+    ctx: UnifiedRequestContext,
+    policy: Option<serde_json::Value>,
+    preserve_signatures: bool,
+    start: &'static [u8],
+) -> (HeaderMap, Bytes, Arc<MockLogSink>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut captured) = mpsc::channel(1);
@@ -905,7 +916,7 @@ async fn capture_native_request(
                     Response::builder()
                         .header("content-type", "text/event-stream")
                         .body(http_body_util::Full::new(Bytes::from(
-                            [MESSAGE_START, MESSAGE_END].concat(),
+                            [start, MESSAGE_END].concat(),
                         )))
                         .unwrap(),
                 )
@@ -915,7 +926,7 @@ async fn capture_native_request(
             .serve_connection(TokioIo::new(stream), service)
             .await;
     });
-    let (runner, ..) = endpoint_runner(
+    let (runner, engine, _, logs) = endpoint_runner(
         url,
         SseMode::Realtime,
         false,
@@ -928,9 +939,70 @@ async fn capture_native_request(
         panic!("expected native stream");
     };
     collect_rx_bytes(response.body_rx).await;
-    let observed = captured.recv().await.unwrap();
+    wait_until_zero_leases(&engine, 1000).await;
+    let (headers, body) = captured.recv().await.unwrap();
     server.abort();
-    observed
+    (headers, body, logs)
+}
+
+async fn assert_unsplit_cache_write(
+    caller: bool,
+    requested: Option<&str>,
+    header: Option<&'static str>,
+    expected: Option<&str>,
+) {
+    use serde_json::{Value, json};
+    let mut ctx = raw_request("cache-write");
+    let mut body: Value = serde_json::from_slice(&ctx.raw_body).unwrap();
+    body["cache_control"] = json!({"type": "ephemeral"});
+    if let Some(ttl) = requested {
+        body["cache_control"]["ttl"] = json!(ttl);
+    }
+    if let Some(ttl) = header {
+        ctx.headers
+            .insert("x-kin-cache-ttl", HeaderValue::from_static(ttl));
+    }
+    let original = Bytes::from(serde_json::to_vec(&body).unwrap());
+    ctx.raw_body = original.clone();
+    let (_, sent, logs) = capture_native_exchange(
+        ctx, caller.then(|| json!("caller")), false,
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cache\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":1000}}}\n\n",
+    ).await;
+    if caller {
+        assert_eq!(sent, original);
+    }
+    let actual: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(actual["cache_control"]["type"], "ephemeral");
+    assert_eq!(actual["cache_control"]["ttl"].as_str(), expected);
+    let rows = logs.usage.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    let (short, long, cost) = if expected == Some("1h") {
+        (0, 1000, 0.006)
+    } else {
+        (1000, 0, 0.00375)
+    };
+    assert_eq!(
+        (row.cache_creation_5m_tokens, row.cache_creation_1h_tokens),
+        (short, long)
+    );
+    assert!((row.cache_creation_cost.unwrap() - cost).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn unsplit_cache_write_prices_filled_ttl() {
+    assert_unsplit_cache_write(false, None, None, Some("1h")).await;
+}
+
+#[tokio::test]
+async fn unsplit_cache_write_prices_capped_ttl() {
+    assert_unsplit_cache_write(false, Some("1h"), Some("5m"), Some("5m")).await;
+}
+
+#[tokio::test]
+async fn unsplit_cache_write_prices_preserved_breakpoint_without_ttl() {
+    assert_unsplit_cache_write(true, None, Some("1h"), None).await;
+    assert_unsplit_cache_write(true, None, None, None).await;
 }
 
 #[tokio::test]

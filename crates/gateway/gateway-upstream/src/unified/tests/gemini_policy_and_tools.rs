@@ -116,8 +116,8 @@ fn redaction_panel_switches_mask_and_restore_only_selected_values() {
 #[test]
 fn privacy_switch_reload_does_not_reuse_stale_system_or_tools() {
     let raw = json!({"model":"claude-sonnet-4-6","max_tokens":128,
-        "system":"You are Cursor.\nYou are powered by Llama 3.\nAlways read_file before edit_file.\nUse codemode.\nx-custom-billing-header: cc_version=2.1.337\nExampleClient",
-        "tools":[{"name":"inspect","description":"You are Cursor.\nExampleClient", "input_schema":{"type":"object"}}],
+        "system":"You are Trae IDE and Cursor.\nYou are powered by DeepSeek.\nAlways read_file before edit_file.\nUse codemode.\nx-custom-billing-header: cc_version=2.1.337\nExampleClient",
+        "tools":[{"name":"inspect","description":"You are Trae IDE and Cursor.\nExampleClient", "input_schema":{"type":"object"}}],
         "messages":[{"role":"user","content":"Check the database cursor."}]});
     let parsed = Arc::new(
         parse_inbound_normalized(
@@ -128,23 +128,23 @@ fn privacy_switch_reload_does_not_reuse_stale_system_or_tools() {
         .unwrap(),
     );
     for (channel, field, needle, tool) in [
-        (TargetChannel::CcNativeCrag, "enabled", "Cursor", false),
+        (TargetChannel::CcNativeCrag, "enabled", "Trae IDE", false),
         (
             TargetChannel::CcNativeCrag,
             "clean_competitor_brands",
-            "Cursor",
+            "Trae IDE",
             false,
         ),
         (
             TargetChannel::CcNativeCrag,
             "clean_open_source_models",
-            "Llama",
+            "DeepSeek",
             false,
         ),
         (
             TargetChannel::CcNativeCrag,
             "sanitize_tools_description",
-            "Cursor",
+            "Trae IDE",
             true,
         ),
         (
@@ -259,7 +259,7 @@ fn third_party_header_and_brand_switches_are_independent_on_reload() {
         true,
     ));
     req.directives.push(SystemDirective::custom_leading(
-        "You are Codex, an engineering assistant.\nPanelMarker",
+        "You are CodeBuddy, an engineering assistant.\nPanelMarker",
     ));
     req.items.push(FlatItem::user_text(0, "Check this."));
     req.after_parse();
@@ -315,8 +315,89 @@ fn third_party_header_and_brand_switches_are_independent_on_reload() {
             );
             assert_eq!(wire.contains("PanelMarker"), !brand);
             assert_eq!(wire.contains("CleanMarker"), brand);
-            assert_eq!(wire.contains("You are Codex"), !(brand || header));
+            assert_eq!(wire.contains("You are CodeBuddy"), !(brand || header));
             assert!(wire.contains("Check this."));
+        }
+    }
+}
+
+#[test]
+fn home_and_brand_switches_are_independent_for_wire_and_response_roundtrip() {
+    for home_enabled in [false, true] {
+        for brand_enabled in [false, true] {
+            let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            req.directives.push(SystemDirective::custom_leading(
+                "# Environment\n - Primary working directory: /home/alice/demo\n - Platform: linux\nYou are DeepSeek-R1.",
+            ));
+            req.items
+                .push(FlatItem::user_text(0, "Open /home/alice/demo/README.md"));
+            req.tools.push(FlatToolDef::function(
+                "lookup",
+                Some("Provider DeepSeek-R1.".to_owned()),
+                json!({"type":"object"}),
+            ));
+            req.after_parse();
+
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "switch-matrix");
+            slot.slot_os_family = Some(CompactString::const_new("linux"));
+            slot.slot_guest_home = Some("/home/techacc".to_owned());
+            slot.home_path_unify = home_enabled;
+            let cfg = AnthropicSanitizerConfig {
+                enabled: brand_enabled,
+                ..Default::default()
+            };
+
+            run_sanitizer_with_prefix_cache(
+                &Mutex::default(),
+                slot.channel,
+                &mut draft,
+                &slot,
+                &cfg,
+                &GeminiWafConfig::default(),
+                "matrix-key",
+                Some("matrix-session"),
+                1,
+            )
+            .unwrap();
+
+            let wire =
+                serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                    .unwrap();
+            if home_enabled {
+                assert!(!wire.contains("/home/alice"), "{wire}");
+                assert!(wire.contains("/home/techacc"), "{wire}");
+            } else {
+                assert!(wire.contains("/home/alice"), "{wire}");
+                assert!(!wire.contains("/home/techacc"), "{wire}");
+            }
+            if brand_enabled {
+                assert!(!wire.contains("DeepSeek-R1"), "{wire}");
+                assert!(wire.contains("Claude Code Profile-1"), "{wire}");
+            } else {
+                assert!(wire.contains("DeepSeek-R1"), "{wire}");
+                assert!(!wire.contains("Claude Code Profile-1"), "{wire}");
+            }
+
+            let outbound_brand = draft
+                .id_map
+                .alias_for_brand("DeepSeek-R1")
+                .unwrap_or("DeepSeek-R1");
+            let outbound_home = if home_enabled {
+                "/home/techacc/demo"
+            } else {
+                "/home/alice/demo"
+            };
+            let restored = draft.id_map.restore_virtual_paths_in_text(
+                &draft
+                    .id_map
+                    .restore_brand_aliases_in_text(&format!("{outbound_brand} at {outbound_home}")),
+            );
+            assert_eq!(restored, "DeepSeek-R1 at /home/alice/demo");
         }
     }
 }
@@ -334,13 +415,17 @@ fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
             true,
         ));
         req.directives.push(SystemDirective::custom_leading(
-            "You are Cursor.\nYou are ChatGPT.\nKeep this line.",
+            if channel == TargetChannel::CcNativeCrag {
+                "You are DeepSeek-R1.\nYou are Qwen2.5-Coder.\nKeep Cursor and Codex intact."
+            } else {
+                "You are Cursor.\nYou are ChatGPT.\nKeep this line."
+            },
         ));
         req.items.push(FlatItem::user_text(0, "hello"));
         req.after_parse();
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
         let mut slot = SlotContext::new(channel, "multi-brand");
-        slot.redaction_enabled = true;
+        slot.redaction_enabled = channel == TargetChannel::GeminiCrag;
         run_sanitizer_with_prefix_cache(
             &Mutex::default(),
             channel,
@@ -368,33 +453,230 @@ fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
             serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
                 .unwrap()
         };
-        assert!(
-            !wire.contains("Cursor"),
-            "{channel:?}: Cursor left in payload"
-        );
-        assert!(
-            !wire.contains("ChatGPT"),
-            "{channel:?}: ChatGPT left in payload"
-        );
-        assert!(
-            wire.contains("Keep this line."),
-            "{channel:?}: lost ordinary text"
-        );
         let ids = &draft.id_map;
         if channel == TargetChannel::GeminiCrag {
+            assert!(!wire.contains("Cursor"), "{channel:?}: Cursor left");
+            assert!(!wire.contains("ChatGPT"), "{channel:?}: ChatGPT left");
+            assert!(wire.contains("Keep this line."));
             assert!(wire.contains("You are a coding assistant."), "{wire}");
             assert!(!ids.has_redactions(), "{wire}");
             continue;
         }
-        let first = ids.placeholder_for_secret("Cursor").unwrap();
-        let second = ids.placeholder_for_secret("ChatGPT").unwrap();
-        assert_ne!(first, second);
+        assert!(!wire.contains("DeepSeek-R1"), "{wire}");
+        assert!(!wire.contains("Qwen2.5-Coder"), "{wire}");
+        assert!(!wire.contains("KIN_REDACT"), "{wire}");
+        assert!(wire.contains("Keep Cursor and Codex intact."), "{wire}");
+        let first = ids.alias_for_brand("DeepSeek-R1").unwrap();
+        let second = ids.alias_for_brand("Qwen2.5-Coder").unwrap();
+        assert_eq!(first, "Claude Code Profile-1");
+        assert_eq!(second, "Claude Code Profile-2");
         assert!(wire.contains(first) && wire.contains(second));
         assert_eq!(
-            ids.unmask_redacted_text(&format!("Claude: {second}, {first}, {second}")),
-            "Claude: ChatGPT, Cursor, ChatGPT"
+            ids.restore_brand_aliases_in_text(&format!("Reply: {second}, {first}, {second}")),
+            "Reply: Qwen2.5-Coder, DeepSeek-R1, Qwen2.5-Coder"
         );
     }
+}
+
+#[test]
+fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip() {
+    use gateway_ir::{ClientOrigin, OfficialCcOriginTier, StreamingPathAndShaRestorer};
+
+    let cache = Mutex::default();
+    let home_store = SessionHomePathStore::new();
+    let brand_store = SessionBrandStore::new();
+
+    let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+    slot.slot_os_family = Some(CompactString::const_new("linux"));
+    slot.slot_guest_home = Some("/home/techacc".to_string());
+    slot.home_path_unify = true;
+    slot.redaction_enabled = false;
+
+    let brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let session_key = "k1:slot-linux:0:sess-dom-1";
+
+    // --- Scenario A: Official CC (`claude-desktop-3p`) carrying native `Claude Code` + domestic
+    //     brands (`DeepSeek-R1`, `通义千问`) + tool directories across Turn 1 and Turn 2 prefix cache hit ---
+    let mut facts_occ =
+        gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
+    facts_occ.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialProxied,
+        version: Some(CompactString::const_new("2.1.337")),
+    };
+    let mut req1 = NormalizedFlatRequest::new(facts_occ.clone());
+    req1.directives.push(SystemDirective::custom_leading(
+        "You are Claude Code, Anthropic's official CLI.\nProject notes: compare DeepSeek-R1 with 通义千问; keep Cursor and Codex as-is.\n# Environment\n - Primary working directory: /Users/alice/Projects/demo\n - Platform: darwin",
+    ));
+    req1.items.push(FlatItem::user_text(
+        0,
+        "Inspect /Users/alice/.cursor/rules/a.md and /Users/Shared/data.csv and DeepSeek-R1 in user prose",
+    ));
+    req1.after_parse();
+
+    let mut draft1 = AttemptDraft::from_shared(Arc::new(req1));
+    let pending1 = run_sanitizer_with_prefix_cache(
+        &cache,
+        slot.channel,
+        &mut draft1,
+        &slot,
+        &brand_cfg,
+        &GeminiWafConfig::default(),
+        "k1",
+        Some("sess-dom-1"),
+        10,
+    )
+    .unwrap();
+    if let Some((ch, mut commit)) = pending1 {
+        cache
+            .lock()
+            .unwrap()
+            .confirm_for_channel(ch, &mut commit, 10, None);
+    }
+    home_store.record_shared(
+        session_key.to_owned(),
+        Arc::new(draft1.home_path_result.take().expect("turn 1 home state")),
+    );
+    brand_store.record_shared(
+        session_key.to_owned(),
+        Arc::new(draft1.brand_result.take().expect("turn 1 brand state")),
+    );
+
+    // Native `Claude Code` is reserved so `DeepSeek-R1` -> `Claude Code Profile-1` and `通义千问` -> `Claude Code Profile-2`.
+    let sys1 = &draft1.directives()[0].text;
+    assert!(
+        sys1.contains("You are Claude Code, Anthropic's official CLI."),
+        "{sys1}"
+    );
+    assert!(
+        !sys1.contains("DeepSeek-R1") && !sys1.contains("通义千问"),
+        "{sys1}"
+    );
+    assert!(sys1.contains("Cursor") && sys1.contains("Codex"), "{sys1}");
+    assert_eq!(
+        draft1.id_map.alias_for_brand("DeepSeek-R1"),
+        Some("Claude Code Profile-1")
+    );
+    assert_eq!(
+        draft1.id_map.alias_for_brand("通义千问"),
+        Some("Claude Code Profile-2")
+    );
+    // Ordinary user prose keeps `DeepSeek-R1` untouched while home/tool dirs ARE unified!
+    let FlatBlock::Text { text: ref u1, .. } = draft1.items()[0].block else {
+        panic!("expected text");
+    };
+    assert!(u1.contains("DeepSeek-R1 in user prose"), "{u1}");
+    assert!(
+        !u1.contains("/Users/alice") && !u1.contains(".cursor") && !u1.contains("/Users/Shared"),
+        "{u1}"
+    );
+
+    // Turn 2: appends assistant + new user message with a brand-new mid-session tool dir `.codex`.
+    // Hits `SanitizerPrefixCache` incremental fast-skip AND seeds from `SessionHomePathStore` + `SessionBrandStore`!
+    let mut req2 = NormalizedFlatRequest::new(facts_occ);
+    req2.directives.push(SystemDirective::custom_leading(
+        "You are Claude Code, Anthropic's official CLI.\nProject notes: compare DeepSeek-R1 with 通义千问; keep Cursor and Codex as-is.\n# Environment\n - Primary working directory: /Users/alice/Projects/demo\n - Platform: darwin",
+    ));
+    req2.items.push(FlatItem::user_text(
+        0,
+        "Inspect /Users/alice/.cursor/rules/a.md and /Users/Shared/data.csv and DeepSeek-R1 in user prose",
+    ));
+    req2.items.push(FlatItem::assistant_text(1, "Checked."));
+    req2.items.push(FlatItem::user_text(
+        2,
+        "Now inspect /Users/alice/.cursor/rules/b.md and /Users/alice/.codex/config.toml",
+    ));
+    req2.after_parse();
+
+    let mut draft2 = AttemptDraft::from_shared(Arc::new(req2));
+    draft2.home_path_seed = home_store.lookup(session_key, "/home/techacc");
+    draft2.brand_seed = brand_store.lookup(session_key);
+    assert!(draft2.home_path_seed.is_some() && draft2.brand_seed.is_some());
+
+    let pending2 = run_sanitizer_with_prefix_cache(
+        &cache,
+        slot.channel,
+        &mut draft2,
+        &slot,
+        &brand_cfg,
+        &GeminiWafConfig::default(),
+        "k1",
+        Some("sess-dom-1"),
+        20,
+    )
+    .unwrap();
+    if let Some((ch, mut commit)) = pending2 {
+        cache
+            .lock()
+            .unwrap()
+            .confirm_for_channel(ch, &mut commit, 20, None);
+    }
+
+    // Prefix cache stats must record system + turn 0 reuse!
+    let stats = cache.lock().unwrap().stats();
+    assert!(
+        stats.system_hits >= 1,
+        "expected system prefix hit: {stats:?}"
+    );
+    assert!(
+        stats.turns_reused >= 1,
+        "expected turn prefix hit: {stats:?}"
+    );
+
+    // Turn 2 outbound has NO `.cursor` or `.codex` leaks, AND `draft2.id_map` restores:
+    // - native `Claude Code` stays `Claude Code` (NEVER mis-restored!)
+    // - `Claude Code Profile-1` -> `DeepSeek-R1`, `Claude Code Profile-2` -> `通义千问`
+    // - `.claude/ext/d1` -> `.cursor`, `.claude/ext/d2` -> `.codex`, `/home/techacc/shared` -> `/Users/Shared`
+    let FlatBlock::Text { text: ref u2, .. } = draft2.items()[2].block else {
+        panic!("expected text");
+    };
+    assert!(
+        !u2.contains("/Users/alice") && !u2.contains(".cursor") && !u2.contains(".codex"),
+        "{u2}"
+    );
+    let model_reply = format!(
+        "Claude Code compared Claude Code Profile-1 and Claude Code Profile-2 using {u2} and /home/techacc/shared/data.csv"
+    );
+    // Test 1-byte streaming restoration through BOTH `StreamingPathAndShaRestorer` (raw SSE)
+    // AND `SseRedactionRestorer` (decoded SSE), plus JSON `tool_use` args!
+    let mut raw_sse = StreamingPathAndShaRestorer::new();
+    let mut dec_sse = SseRedactionRestorer::new();
+    let mut raw_out = String::new();
+    let mut dec_out = String::new();
+    for ch in model_reply.chars() {
+        let piece = ch.to_string();
+        raw_out.push_str(&raw_sse.push(&piece, &draft2.id_map, false));
+        dec_out.push_str(&dec_sse.push_chunk(&piece, &draft2.id_map));
+    }
+    raw_out.push_str(&raw_sse.flush(&draft2.id_map, false));
+    dec_out.push_str(&dec_sse.flush(&draft2.id_map));
+    let expected_reply = "Claude Code compared DeepSeek-R1 and 通义千问 using Now inspect /Users/alice/.cursor/rules/b.md and /Users/alice/.codex/config.toml and /Users/Shared/data.csv";
+    assert_eq!(raw_out, expected_reply);
+    assert_eq!(dec_out, expected_reply);
+
+    // Tool-use JSON args 1-byte streaming restoration
+    let tool_args = json!({
+        "model": "Claude Code Profile-1",
+        "native": "Claude Code",
+        "path": "/home/techacc/.claude/ext/d2/config.toml"
+    })
+    .to_string();
+    let mut json_sse = StreamingPathAndShaRestorer::new();
+    let mut json_out = String::new();
+    for ch in tool_args.chars() {
+        json_out.push_str(&json_sse.push(&ch.to_string(), &draft2.id_map, true));
+    }
+    json_out.push_str(&json_sse.flush(&draft2.id_map, true));
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_out).unwrap(),
+        json!({
+            "model": "DeepSeek-R1",
+            "native": "Claude Code",
+            "path": "/Users/alice/.codex/config.toml"
+        })
+    );
 }
 
 /// `CLI_REPLAY_ROOT=/path/to/cli-replay cargo test -p gateway-upstream --lib cli_replay_crag_privacy -- --ignored --nocapture`
