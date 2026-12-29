@@ -8,6 +8,9 @@ pub const OPENAI_403_COOLDOWN_MS: u64 = 600_000;
 pub const OPENAI_403_STRIKE_THRESHOLD: u8 = 3;
 pub const OPENAI_403_STRIKE_WINDOW_MS: u64 = 10_800_000;
 pub const OPENAI_401_REFRESH_COOLDOWN_MS: u64 = 600_000;
+/// Normalized by the gateway after verifying the shared kernel's credential rejection.
+/// A provider's expired access token alone may still be refreshable.
+pub const CODEX_KERNEL_REAUTH_SIGNATURE: &str = "codex_kernel_reauth_required";
 pub const OPENAI_TRANSIENT_429_COOLDOWN_MS: u64 = 30_000;
 const OPENAI_TRANSIENT_429_CAP_MS: u64 = 120_000;
 
@@ -173,6 +176,10 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
                 .with_strikes(OPENAI_403_STRIKE_THRESHOLD, OPENAI_403_STRIKE_WINDOW_MS),
             ),
         ]
+    } else if http.http_status == Some(401)
+        && http.error_code.as_deref() == Some(CODEX_KERNEL_REAUTH_SIGNATURE)
+    {
+        vec![http.decorate(Signal::account(Reauth))]
     } else if http.http_status == Some(401) {
         vec![
             http.decorate(Signal::scoped(
