@@ -4,12 +4,12 @@ use axum::body::Body;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
-use gateway_store::{ApiKeyAuthRecord, BillingDelta, UsageLogRow};
+use gateway_store::{ApiKeyAuthRecord, BillingDelta, CredentialLifecycleDelta, UsageLogRow};
 use gateway_upstream::{
     AgentSessionStreamEvent, AgentSessionTerminalUsage, DebugOutboundCapture, DebugRecordInput,
     DebugResponseCapture, LeaseGuard, PricingChannelContext, ResolvedRequestLog,
     UnifiedPricingInput, api_key_kind_for_log, build_request_debug_row, compute_model_mismatch,
-    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
+    emit_sideband_observability_with_billing, extract_upstream_error_type, format_utc_rfc3339_ms,
     group_id_for_log, should_force_sync_flush,
 };
 use scheduler_proto::{ErrorClass, FailureReport, ReleaseOutcome};
@@ -489,7 +489,39 @@ impl AgentSessionBillingCtx {
                 .await;
         }
 
+        let is_billed = has_billable || completed;
         if self.log_cfg.is_off() {
+            if let Some(obs) = self.dp.observability.as_ref() {
+                let minimal_row = UsageLogRow {
+                    created_at: format_utc_rfc3339_ms(now_ms),
+                    status: Some(status as i32),
+                    upstream_status: Some(status as i32),
+                    duration_ms: Some(duration_ms),
+                    vm_id: Some(self.vm_id.clone()),
+                    account_id: self.account_id.clone(),
+                    final_account_id: self.account_id.clone(),
+                    vm_owner_user_id: self
+                        .dp
+                        .engine
+                        .resolve_vm_owner_user_id(Some(self.vm_id.as_str())),
+                    via: Some("crag-agent-sessions".to_owned()),
+                    error_code: error_code.map(str::to_owned),
+                    input_tokens: in_tok as i64,
+                    output_tokens: out_tok as i64,
+                    cache_read_tokens: cr_tok as i64,
+                    cache_creation_tokens: Some(cc_tok as i64),
+                    total_cost: cost.known.then_some(cost.total_cost),
+                    actual_cost: cost.known.then_some(cost.actual_cost),
+                    ..UsageLogRow::default()
+                };
+                if let Some(delta) = CredentialLifecycleDelta::from_usage_log_with_billing(
+                    &minimal_row,
+                    Some(is_billed),
+                    false,
+                ) {
+                    obs.record_lifecycle_delta(delta);
+                }
+            }
             return;
         }
         let final_state = if is_err || status >= 400 {
@@ -597,7 +629,14 @@ impl AgentSessionBillingCtx {
             ));
         }
         if let Some(obs) = self.dp.observability.as_ref() {
-            emit_sideband_observability(obs, &row, now_ms, Some(&self.inbound_body));
+            emit_sideband_observability_with_billing(
+                obs,
+                &row,
+                now_ms,
+                Some(&self.inbound_body),
+                Some(is_billed),
+                false,
+            );
         }
         self.dp.log_sink.enqueue_usage(row);
     }

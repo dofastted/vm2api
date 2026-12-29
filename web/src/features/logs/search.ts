@@ -33,6 +33,8 @@ export type LogsSearch = {
   debug?: boolean
   /** 关键词全文搜索（path / request_id / error_code / error_message）。 */
   q?: string
+  /** 日志层级：`hot`（详细日志）或 `archive`（30 天清洗归档样本）。 */
+  tier?: 'hot' | 'archive'
 }
 
 /** 筛选面板编辑的草稿形状；`kind=error` 在这里已折叠成 `excludeStatus200`。 */
@@ -54,6 +56,7 @@ export type LogsFilterState = {
   errorClass?: string
   debugOnly?: boolean
   q?: string
+  tier?: 'hot' | 'archive'
 }
 
 function str(value: unknown): string | undefined {
@@ -104,6 +107,12 @@ export function validateLogsSearch(
     kind: search.kind === 'error' ? 'error' : undefined,
     debug: flag(search.debug),
     q: str(search.q),
+    tier:
+      search.tier === 'archive'
+        ? 'archive'
+        : search.tier === 'hot'
+          ? 'hot'
+          : undefined,
   }
 }
 
@@ -128,6 +137,7 @@ export function searchToFilters(search: LogsSearch): LogsFilterState {
     errorClass: search.error_class,
     debugOnly: search.debug,
     q: search.q,
+    tier: search.tier,
   }
 }
 
@@ -151,6 +161,7 @@ export function filtersToSearch(filters: LogsFilterState): LogsSearch {
   if (filters.errorClass) out.error_class = filters.errorClass
   if (filters.debugOnly) out.debug = true
   if (filters.q?.trim()) out.q = filters.q.trim()
+  if (filters.tier === 'archive') out.tier = 'archive'
   return out
 }
 
@@ -184,6 +195,7 @@ export function filtersToApi(
   if (filters.endTime != null)
     out.endTime = new Date(filters.endTime).toISOString()
   if (filters.q?.trim()) out.q = filters.q.trim()
+  if (filters.tier === 'archive') out.tier = 'archive'
   return out
 }
 
@@ -218,6 +230,7 @@ export function usageLogFiltersQuery(
   set('start_time', filters.startTime)
   set('end_time', filters.endTime)
   set('q', filters.q)
+  if (filters.tier === 'archive') qs.set('tier', 'archive')
   return qs
 }
 

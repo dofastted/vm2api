@@ -1944,13 +1944,51 @@ const SYSTEM: readonly SettingPage[] = [
     label: '日志保留',
     icon: ScrollText,
     basic: [
-      G('日志', [
+      G('详细日志（热层）', [
         C('记录内容', 'logging.mode', [
           ['normal', '只记摘要'],
           ['debug', '记完整内容'],
         ]),
-        N('保留', 'logging.retain_days', '天', 1, 90),
+        N('详细请求日志保留', 'logging.retain_days', '天', 1, 90, {
+          hint: '默认 7 天（常用 7 / 3 / 1 天）；槽位历史与计费统计永久保留不受影响。',
+        }),
+        N('Debug 报文保留', 'logging.debug_retain_days', '天', 1, 90, {
+          maxAt: 'logging.retain_days',
+          hint: '默认 3 天（常用 7 / 3 / 1 天），不能超过详细请求日志保留天数。',
+        }),
+        N('路由尝试明细保留', 'logging.attempts_retain_days', '天', 1, 90, {
+          maxAt: 'logging.retain_days',
+          hint: '默认 3 天（常用 7 / 3 / 1 天），记录每次切号/重试跳数。',
+        }),
       ]),
+      G(
+        '30 天清洗归档（冷层）',
+        [
+          S('启用清洗归档', 'logging.archive_enabled', {
+            hint: '详细日志清理前，先按端抽样清洗入冷表（含免费请求），仅供排查、不参与计费与聚合。',
+          }),
+          N('归档保留', 'logging.archive_retain_days', '天', 7, 365, {
+            needs: 'logging.archive_enabled',
+            hint: '默认 30 天，不低于详细请求日志保留天数。',
+          }),
+          N('每端保留行数', 'logging.archive_rows_per_scope', '行', 10, 2000, {
+            needs: 'logging.archive_enabled',
+            hint: '默认约 100 行，跨 30 天按天均衡裁剪并优先保留异常请求。',
+          }),
+          C(
+            '归档分组口径',
+            'logging.archive_scope',
+            [
+              ['user', '按用户（默认）'],
+              ['api_key', '按 API Key'],
+              ['slot', '按槽位'],
+              ['user_and_slot', '用户 + 槽位'],
+            ],
+            { needs: 'logging.archive_enabled' }
+          ),
+        ],
+        '热日志超期前先切片清洗进冷表，未清洗的切片不会被提前删除。'
+      ),
       G(
         '证据文件',
         [
@@ -1964,12 +2002,16 @@ const SYSTEM: readonly SettingPage[] = [
       ),
     ],
     more: [
-      G('完整内容', [
-        N('保留', 'logging.debug_retain_days', '天', 1, 90),
+      G('Debug 与审计细项', [
         N('每条最多', 'logging.debug_body_chars', '字', 1000, 500000, {
           empty: '自动',
         }),
-        N('总大小', 'logging.max_mb', 'MiB', 0, 102400, { hint: '0 不限。' }),
+        N('Debug 总大小上限', 'logging.max_mb', 'MiB', 0, 102400, {
+          hint: '0 不限。',
+        }),
+        N('通知与风控审计保留', 'logging.audit_retain_days', '天', 1, 365, {
+          hint: '默认 7 天，统一清理通知投递、JEV 用量事件与已送达同步队列。',
+        }),
       ]),
     ],
   },

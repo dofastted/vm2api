@@ -840,6 +840,30 @@ describe('settings input', () => {
         'vendors.anthropic.redaction.personal': false,
       })?.message
     ).toBe('至少选一类要替换的内容。')
+
+    const logDocs = docsOf({
+      logging: {
+        retain_days: 7,
+        debug_retain_days: 3,
+        attempts_retain_days: 3,
+        archive_enabled: true,
+        archive_retain_days: 30,
+        archive_rows_per_scope: 100,
+        archive_scope: 'user',
+      },
+    })
+    const logProblem = (changes: Record<string, unknown>) =>
+      crossFieldProblem(logDocs, edit(logDocs, 'system', changes), 'system')
+    expect(logProblem({ 'logging.attempts_retain_days': 8 })?.path).toBe(
+      'logging.attempts_retain_days'
+    )
+    expect(logProblem({ 'logging.archive_retain_days': 7 })).toBeNull()
+    expect(
+      logProblem({
+        'logging.retain_days': 14,
+        'logging.archive_retain_days': 10,
+      })?.path
+    ).toBe('logging.archive_retain_days')
   })
 
   it('locks a setting whose parent is off and says when nothing was read', () => {

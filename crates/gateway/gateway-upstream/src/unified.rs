@@ -139,7 +139,8 @@ use crate::error::{GatewayError, UpstreamStreamError};
 use crate::failover::{
     CodexAccessRefreshOutcome, FailoverConfig, FailoverRunner, GatewayStreamResponse,
     acquired_with_session_pin, build_session_home_slot_busy_payload, emit_sideband_observability,
-    extract_rejected_betas_from_error_body, fable_cooldown_scope, is_zero_execution_slot_busy,
+    emit_sideband_observability_with_billing, extract_rejected_betas_from_error_body,
+    fable_cooldown_scope, is_zero_execution_slot_busy,
 };
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
@@ -3868,17 +3869,12 @@ impl FailoverRunner {
                     let exempt_gemini_429_attempt_err = target_channel == TargetChannel::GeminiCrag
                         && up_status == StatusCode::TOO_MANY_REQUESTS
                         && !gemini_ban_eligible_429;
-                    if !exempt_gemini_429_attempt_err && !image_blocked {
+                    let is_api_direct = matches!(target_channel, TargetChannel::ApiDirect(_));
+                    if !exempt_gemini_429_attempt_err && !image_blocked && !is_api_direct {
                         if let Some(obs) = self.observability() {
                             let prov = match target_channel {
-                                TargetChannel::CodexOAuth
-                                | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
-                                | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
-                                    "openai"
-                                }
-                                TargetChannel::GeminiCrag
-                                | TargetChannel::GoogleAiPlan
-                                | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
+                                TargetChannel::CodexOAuth => "openai",
+                                TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan => "gemini",
                                 _ => "anthropic",
                             };
                             if let Some(delta) =

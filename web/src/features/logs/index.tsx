@@ -282,6 +282,7 @@ export function LogsPage() {
   const errorCollection = stats.data?.window?.error_collection as
     ErrorCollection | undefined
 
+  const isArchiveTier = filters.tier === 'archive'
   const apiFilters = useMemo(
     () => filtersToApi(filters, muted),
     [filters, muted]
@@ -339,7 +340,7 @@ export function LogsPage() {
 
   const live = useLiveUsageLogs({
     filters: apiFilters,
-    enabled: isAutoRefresh || isFullscreen,
+    enabled: !isArchiveTier && (isAutoRefresh || isFullscreen),
     snapshotReady,
     isFetching: listFetching,
     queryKey: batchQueryKey,
@@ -650,18 +651,20 @@ export function LogsPage() {
   ) => (
     <VirtualizedLogsTable
       filters={apiFilters}
-      autoRefreshEnabled={!isFullscreen && isAutoRefresh}
+      autoRefreshEnabled={!isArchiveTier && !isFullscreen && isAutoRefresh}
       hiddenColumns={hiddenColumns}
       columnWidths={columnWidths}
       onColumnWidthChange={handleColumnWidthChange}
       onResetColumnWidth={handleResetColumnWidth}
       appearance={appearance}
       onOpenDetail={openDetail}
-      liveStatus={isAutoRefresh ? live.status : undefined}
-      liveActive={live.liveActive}
-      livePollingFallback={isAutoRefresh ? live.pollingFallback : undefined}
-      livePendingCount={live.pendingCount}
-      liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+      liveStatus={!isArchiveTier && isAutoRefresh ? live.status : undefined}
+      liveActive={!isArchiveTier && live.liveActive}
+      livePollingFallback={
+        !isArchiveTier && isAutoRefresh ? live.pollingFallback : undefined
+      }
+      livePendingCount={isArchiveTier ? 0 : live.pendingCount}
+      liveScrolledPastHalfRow={isArchiveTier ? false : live.scrolledPastHalfRow}
       livePaginationError={live.paginationError}
       onLiveFlush={live.flush}
       onRetryLogs={live.retryLogs}
@@ -789,29 +792,67 @@ export function LogsPage() {
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
         <Collapsible open={isFilterOpen} onOpenChange={handleFilterOpenChange}>
           <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
-            <CollapsibleTrigger asChild>
-              <button
-                type='button'
-                className='inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/60 bg-card px-3 py-1.5 text-sm text-muted-foreground transition-colors select-none hover:border-border hover:text-foreground'
+            <div className='flex flex-wrap items-center gap-2'>
+              <div
+                role='group'
+                aria-label='日志存储层级'
+                className='inline-flex items-center rounded-lg border border-border/60 bg-muted/40 p-0.5 text-xs'
               >
-                <Filter className='h-3.5 w-3.5' />
-                <span>筛选条件</span>
-                {filterCount > 0 ? (
-                  <Badge
-                    variant='secondary'
-                    className='h-4.5 min-w-[18px] rounded-full bg-primary/10 px-1 text-[10px] text-primary'
-                  >
-                    {filterCount}
-                  </Badge>
-                ) : null}
-                <ChevronDown
+                <button
+                  type='button'
+                  aria-pressed={!isArchiveTier}
+                  onClick={() =>
+                    applyFilters({ ...filtersRef.current, tier: undefined })
+                  }
                   className={cn(
-                    'h-3.5 w-3.5 text-muted-foreground/50 transition-transform duration-200',
-                    isFilterOpen && 'rotate-180'
+                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    !isArchiveTier
+                      ? 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
                   )}
-                />
-              </button>
-            </CollapsibleTrigger>
+                >
+                  详细日志（热）
+                </button>
+                <button
+                  type='button'
+                  aria-pressed={isArchiveTier}
+                  onClick={() =>
+                    applyFilters({ ...filtersRef.current, tier: 'archive' })
+                  }
+                  className={cn(
+                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    isArchiveTier
+                      ? 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  30 天清洗归档
+                </button>
+              </div>
+              <CollapsibleTrigger asChild>
+                <button
+                  type='button'
+                  className='inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/60 bg-card px-3 py-1.5 text-sm text-muted-foreground transition-colors select-none hover:border-border hover:text-foreground'
+                >
+                  <Filter className='h-3.5 w-3.5' />
+                  <span>筛选条件</span>
+                  {filterCount > 0 ? (
+                    <Badge
+                      variant='secondary'
+                      className='h-4.5 min-w-[18px] rounded-full bg-primary/10 px-1 text-[10px] text-primary'
+                    >
+                      {filterCount}
+                    </Badge>
+                  ) : null}
+                  <ChevronDown
+                    className={cn(
+                      'h-3.5 w-3.5 text-muted-foreground/50 transition-transform duration-200',
+                      isFilterOpen && 'rotate-180'
+                    )}
+                  />
+                </button>
+              </CollapsibleTrigger>
+            </div>
             <div className='flex flex-wrap items-center gap-1'>
               {canExport ? (
                 <Button
@@ -892,6 +933,23 @@ export function LogsPage() {
             ) : null}
           </CollapsibleContent>
         </Collapsible>
+        {isArchiveTier ? (
+          <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/35 px-3 py-2 text-xs text-muted-foreground'>
+            <span>
+              当前为 30 天清洗归档冷表（默认每用户保留约 100
+              条代表性请求，含免费请求，优先保留异常与慢请求，仅供历史排查）。
+            </span>
+            <button
+              type='button'
+              onClick={() =>
+                applyFilters({ ...filtersRef.current, tier: undefined })
+              }
+              className='font-medium text-foreground underline-offset-4 hover:underline'
+            >
+              返回详细日志
+            </button>
+          </div>
+        ) : null}
         <div className='overflow-hidden rounded-lg border border-border/60'>
           {renderTable()}
         </div>

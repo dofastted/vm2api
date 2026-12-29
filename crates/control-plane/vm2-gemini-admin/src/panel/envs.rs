@@ -1232,6 +1232,7 @@ impl GeminiPanel {
         self.deps
             .slot_sync
             .sync_for_read(std::slice::from_ref(&host_env), false);
+        let lc_detail = self.deps.slot_sync.lifecycle_detail(id);
         let view = self.to_env_view(
             &host_env,
             ToEnvOpts {
@@ -1239,6 +1240,15 @@ impl GeminiPanel {
                 with_proxy_ready: true,
                 usage: gemini_usage_view(billing.get(id)),
                 lifetime: Some(&billing.lifetime),
+                credential_lifecycle: lc_detail
+                    .as_ref()
+                    .and_then(|d| d.get("credential_lifecycle").cloned()),
+                credential_aggregate: lc_detail
+                    .as_ref()
+                    .and_then(|d| d.get("credential_aggregate").cloned()),
+                credential_history: lc_detail
+                    .as_ref()
+                    .and_then(|d| d.get("credential_history").cloned()),
                 ..ToEnvOpts::default()
             },
         )?;
@@ -2215,5 +2225,120 @@ mod tests {
             })
         );
         assert_eq!(stamp_live_node(Value::Null), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn environment_detail_and_stats_project_full_lifecycle_detail() {
+        struct SingleHost;
+        #[async_trait]
+        impl crate::host_api::HostApi for SingleHost {
+            async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+                assert_eq!(op, "get");
+                let id = payload["id"].as_str().unwrap_or("gemini-lc-1");
+                Ok(json!({
+                    "id": id,
+                    "proxy_id": "px-0",
+                    "auth_state": "authorized",
+                    "status": "ready"
+                }))
+            }
+        }
+        struct FakeBilling;
+        #[async_trait]
+        impl crate::collab::BillingStats for FakeBilling {
+            async fn billing_stats(&self, _bypass: bool) -> Option<Value> {
+                Some(json!({ "accounts": [] }))
+            }
+            async fn cost_by_model(&self, _vm_id: &str) -> Option<Value> {
+                Some(json!([]))
+            }
+            async fn vm_usage_stats(&self, _vm_id: &str, _days: i64) -> Option<Value> {
+                Some(json!({ "days": [] }))
+            }
+        }
+        struct DetailSlotSync;
+        impl SlotSync for DetailSlotSync {
+            fn has_lifecycle(&self) -> bool {
+                true
+            }
+            fn lifecycle_detail(&self, env_id: &str) -> Option<Value> {
+                Some(json!({
+                    "credential_lifecycle": {
+                        "lifecycle_id": "lc-cur",
+                        "credential_key": "gemini:email:a@example.com",
+                        "provider": "gemini",
+                        "slot_id": format!("gemini:{env_id}"),
+                        "status": "active",
+                        "loaded_at": "2026-12-01T00:00:00.000Z",
+                        "requests": 42,
+                        "billed_requests": 40,
+                        "actual_cost": 3.5,
+                    },
+                    "credential_aggregate": {
+                        "credential_key": "gemini:email:a@example.com",
+                        "lifecycles": 2,
+                        "slot_count": 2,
+                        "requests": 100,
+                        "billed_requests": 96,
+                        "actual_cost": 8.25,
+                    },
+                    "credential_history": [
+                        {
+                            "lifecycle_id": "lc-cur",
+                            "credential_key": "gemini:email:a@example.com",
+                            "provider": "gemini",
+                            "slot_id": format!("gemini:{env_id}"),
+                            "status": "active",
+                            "loaded_at": "2026-12-01T00:00:00.000Z",
+                            "requests": 42,
+                            "billed_requests": 40,
+                        },
+                        {
+                            "lifecycle_id": "lc-old",
+                            "credential_key": "gemini:email:old@example.com",
+                            "provider": "gemini",
+                            "slot_id": format!("gemini:{env_id}"),
+                            "status": "swapped",
+                            "loaded_at": "2026-11-01T00:00:00.000Z",
+                            "ended_at": "2026-12-01T00:00:00.000Z",
+                            "requests": 18,
+                            "billed_requests": 17,
+                        }
+                    ],
+                }))
+            }
+        }
+
+        let mut deps = GeminiPanelDeps::new(Arc::new(SingleHost), Arc::new(NoMaint));
+        deps.billing = Some(Arc::new(FakeBilling));
+        deps.slot_sync = Arc::new(DetailSlotSync);
+        let panel = Arc::new(GeminiPanel::new(deps));
+
+        let detail = panel
+            .environment_detail(
+                &PanelRequest::new("GET", "/api/panel/gemini/environments/gemini-lc-1"),
+                "gemini-lc-1",
+            )
+            .await
+            .expect("detail");
+        assert_eq!(detail.status, 200);
+        let d = &detail.body.as_ref().unwrap()["data"];
+        assert_eq!(d["credential_lifecycle"]["billed_requests"], 40);
+        assert_eq!(d["credential_aggregate"]["billed_requests"], 96);
+        assert_eq!(d["credential_history"].as_array().unwrap().len(), 2);
+        assert_eq!(d["credential_history"][1]["billed_requests"], 17);
+
+        let stats = panel
+            .handle(&PanelRequest::new(
+                "GET",
+                "/api/panel/gemini/environments/gemini-lc-1/stats",
+            ))
+            .await
+            .expect("stats");
+        assert_eq!(stats.status, 200);
+        let s = &stats.body.as_ref().unwrap()["data"];
+        assert_eq!(s["credential_lifecycle"]["billed_requests"], 40);
+        assert_eq!(s["credential_aggregate"]["billed_requests"], 96);
+        assert_eq!(s["credential_history"].as_array().unwrap().len(), 2);
     }
 }

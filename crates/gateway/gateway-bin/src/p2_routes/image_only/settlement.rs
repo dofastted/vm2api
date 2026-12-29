@@ -217,7 +217,14 @@ impl Settlement {
                             let at = current_time_ms();
                             log_sink.record_live_recent(&row, at);
                             if let Some(obs) = observability.as_ref() {
-                                gateway_upstream::emit_sideband_observability(obs, &row, at, None);
+                                gateway_upstream::emit_sideband_observability_with_billing(
+                                    obs,
+                                    &row,
+                                    at,
+                                    None,
+                                    Some(true),
+                                    true,
+                                );
                             }
                         }
                         return;

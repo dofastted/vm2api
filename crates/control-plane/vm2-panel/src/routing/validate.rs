@@ -1432,6 +1432,8 @@ pub fn logging(body: &Value, current_logging: Js<'_>) -> VResult {
     };
     let has_r = l.contains_key("retain_days");
     let has_d = l.contains_key("debug_retain_days");
+    let has_a = l.contains_key("attempts_retain_days");
+    let has_ar = l.contains_key("archive_retain_days");
     let current = super::config::normalize_logging_config(current_logging.unwrap_or(&Value::Null));
     let r = if has_r {
         strict(l.get("retain_days"), 1.0, 90.0, "logging.retain_days")?
@@ -1453,6 +1455,72 @@ pub fn logging(body: &Value, current_logging: Js<'_>) -> VResult {
             code,
             "logging.debug_retain_days 不能大于 logging.retain_days",
         ));
+    }
+    let a = if has_a {
+        strict(
+            l.get("attempts_retain_days"),
+            1.0,
+            90.0,
+            "logging.attempts_retain_days",
+        )?
+    } else {
+        to_number(current.get("attempts_retain_days"))
+    };
+    if (has_r || has_a) && a > r {
+        return Err(bad(
+            code,
+            "logging.attempts_retain_days 不能大于 logging.retain_days",
+        ));
+    }
+    if l.contains_key("audit_retain_days") {
+        strict(
+            l.get("audit_retain_days"),
+            1.0,
+            365.0,
+            "logging.audit_retain_days",
+        )?;
+    }
+    if l.contains_key("archive_enabled")
+        && !matches!(l.get("archive_enabled"), Some(Value::Bool(_)))
+    {
+        return Err(bad(code, "logging.archive_enabled 必须是布尔值"));
+    }
+    let ar = if has_ar {
+        strict(
+            l.get("archive_retain_days"),
+            7.0,
+            365.0,
+            "logging.archive_retain_days",
+        )?
+    } else {
+        to_number(current.get("archive_retain_days"))
+    };
+    if (has_r || has_ar) && ar < r {
+        return Err(bad(
+            code,
+            "logging.archive_retain_days 不能小于 logging.retain_days",
+        ));
+    }
+    if l.contains_key("archive_rows_per_scope") {
+        strict(
+            l.get("archive_rows_per_scope"),
+            10.0,
+            2000.0,
+            "logging.archive_rows_per_scope",
+        )?;
+    }
+    if l.contains_key("archive_scope") {
+        let ok = matches!(
+            l.get("archive_scope"),
+            Some(Value::String(s))
+                if ["user", "api_key", "slot", "user_and_slot"].contains(&lower(trim(s)).as_str())
+        );
+        if !ok {
+            return Err(bad(
+                code,
+                "logging.archive_scope 必须是 user / api_key / slot / user_and_slot",
+            ));
+        }
     }
     if l.contains_key("max_mb") {
         strict(l.get("max_mb"), 0.0, 102_400.0, "logging.max_mb")?;

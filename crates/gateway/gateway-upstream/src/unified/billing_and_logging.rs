@@ -14,7 +14,8 @@ use super::{
     UpstreamRefusalRememberInput, UsageLogRow, Value, WireProtocol,
     advisor_usage_from_iterations_json, api_key_kind_for_log, build_health_probe_target,
     build_request_debug_row, codex_overload, compute_model_mismatch, decide_health_probe_intercept,
-    decide_probe_block_with_cfg, emit_sideband_observability, enqueue_client_cancelled_usage_log,
+    decide_probe_block_with_cfg, emit_sideband_observability,
+    emit_sideband_observability_with_billing, enqueue_client_cancelled_usage_log,
     extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log, inbound_body_has_tools,
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
     is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
@@ -568,6 +569,59 @@ pub(super) async fn record_usage_and_billing_impl(
         None
     };
 
+    let is_image_billed = (cost.known && cost.image_cost.unwrap_or(0.0) > 0.0)
+        || extra_billing
+            .image
+            .as_ref()
+            .is_some_and(|img| img.input_tokens > 0 || img.output_tokens > 0);
+    let is_billed = billing_pending.is_some() || meta.error_code.is_none() || is_image_billed;
+
+    if meta.log_cfg.is_off() {
+        if let Some(obs) = observability {
+            let logged_vm_id = canonical_logged_vm_id(target_channel, slot_id);
+            let logged_usage_account_id =
+                canonical_logged_usage_account_id(target_channel, slot_id, account_id);
+            let minimal_row = UsageLogRow {
+                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                status: Some(200),
+                upstream_status: Some(200),
+                duration_ms: Some(duration_ms),
+                first_token_ms: meta.first_token_ms,
+                vm_owner_user_id: engine.and_then(|e| {
+                    e.resolve_vm_owner_user_id(
+                        (!logged_vm_id.is_empty())
+                            .then_some(logged_vm_id.as_str())
+                            .or(Some(slot_id)),
+                    )
+                }),
+                vm_id: (!logged_vm_id.is_empty()).then_some(logged_vm_id),
+                account_id: Some(account_id.to_owned()),
+                final_account_id: Some(account_id.to_owned()),
+                usage_account_id: (!logged_usage_account_id.is_empty())
+                    .then_some(logged_usage_account_id),
+                via: Some(via_str.to_owned()),
+                error_code: meta.error_code.clone(),
+                input_tokens: in_tok as i64,
+                output_tokens: out_tok as i64,
+                cache_read_tokens: cache_read as i64,
+                cache_creation_tokens: Some(cache_total as i64),
+                image_cost: cost.known.then_some(cost.image_cost).flatten(),
+                total_cost: cost.known.then_some(cost.total_cost),
+                actual_cost: cost.known.then_some(cost.actual_cost),
+                ..UsageLogRow::default()
+            };
+            if let Some(delta) =
+                gateway_store::CredentialLifecycleDelta::from_usage_log_with_billing(
+                    &minimal_row,
+                    Some(is_billed),
+                    is_image_billed,
+                )
+            {
+                obs.record_lifecycle_delta(delta);
+            }
+        }
+    }
+
     if !meta.log_cfg.is_off() || meta.overload.is_some() {
         let final_state = if meta.final_state.is_empty() {
             "verified"
@@ -786,7 +840,14 @@ pub(super) async fn record_usage_and_billing_impl(
                 ));
             }
             if let Some(obs) = observability {
-                emit_sideband_observability(obs, &usage_row, now_ms, inbound_val);
+                emit_sideband_observability_with_billing(
+                    obs,
+                    &usage_row,
+                    now_ms,
+                    inbound_val,
+                    Some(is_billed),
+                    is_image_billed,
+                );
             }
             codex_overload::enqueue_attempt(
                 log_sink.as_ref(),
@@ -1369,6 +1430,38 @@ impl FailoverRunner {
         snap: LastAttemptLogSnapshot,
     ) {
         if log_cfg.is_off() {
+            if let Some(obs) = self.observability() {
+                let now_ms = self.engine().now_ms();
+                let upstream_status = snap.upstream_status.or_else(|| {
+                    (pending.canonical.status > 0).then_some(pending.canonical.status as i32)
+                });
+                let minimal_row = UsageLogRow {
+                    created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                    status: Some(resp.status.as_u16() as i32),
+                    upstream_status,
+                    duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                    vm_owner_user_id: self
+                        .engine()
+                        .resolve_vm_owner_user_id(Some(snap.logged_vm_id.as_str())),
+                    vm_id: Some(snap.logged_vm_id),
+                    account_id: Some(snap.account_id.clone()),
+                    final_account_id: Some(snap.account_id),
+                    usage_account_id: (!snap.logged_usage_account_id.is_empty())
+                        .then_some(snap.logged_usage_account_id),
+                    via: Some(snap.via_str.to_owned()),
+                    error_code: Some(pending.canonical.code.to_string()),
+                    ..UsageLogRow::default()
+                };
+                if let Some(delta) =
+                    gateway_store::CredentialLifecycleDelta::from_usage_log_with_billing(
+                        &minimal_row,
+                        Some(false),
+                        false,
+                    )
+                {
+                    obs.record_lifecycle_delta(delta);
+                }
+            }
             return;
         }
         let now_ms = self.engine().now_ms();
@@ -1462,7 +1555,14 @@ impl FailoverRunner {
             ));
         }
         if let Some(obs) = self.observability() {
-            emit_sideband_observability(obs, &err_row, now_ms, inbound_val);
+            emit_sideband_observability_with_billing(
+                obs,
+                &err_row,
+                now_ms,
+                inbound_val,
+                Some(false),
+                false,
+            );
         }
         self.log_sink().enqueue_usage(err_row);
     }

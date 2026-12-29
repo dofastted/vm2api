@@ -28,7 +28,8 @@ pub const LIFECYCLE_STATUSES: &[&str] = &[
 const SELECT_COLS: &str = "lifecycle_id, credential_key, provider, auth_method, slot_id, slot_code, \
      external_account_id, email, status, loaded_at, first_used_at, last_used_at, ended_at, end_reason, active_since, \
      active_ms, last_state, refresh_count, refresh_fail_count, last_refreshed_at, requests, success_requests, \
-     error_requests, status_429_count, status_401_count, status_403_count, status_5xx_count, status_529_count, \
+     error_requests, billed_requests, unbilled_requests, image_billed_requests, first_billed_at, last_billed_at, \
+     status_429_count, status_401_count, status_403_count, status_5xx_count, status_529_count, \
      attempt_errors, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, actual_cost, \
      duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at, owner_user_id, load_source, end_detail, actor, \
      last_reason, last_detail";
@@ -80,15 +81,24 @@ const APPLY_DELTAS_SQL: &str = "UPDATE credential_lifecycles AS t SET active_ms 
      output_tokens = t.output_tokens + d.output_tokens, cache_read_tokens = t.cache_read_tokens + d.cache_read_tokens, \
      cache_creation_tokens = t.cache_creation_tokens + d.cache_creation_tokens, total_cost = t.total_cost + d.total_cost, \
      actual_cost = t.actual_cost + d.actual_cost, duration_ms_sum = t.duration_ms_sum + d.duration_ms_sum, \
-     ttft_ms_sum = t.ttft_ms_sum + d.ttft_ms_sum, ttft_count = t.ttft_count + d.ttft_count, updated_at = d.updated_at \
+     ttft_ms_sum = t.ttft_ms_sum + d.ttft_ms_sum, ttft_count = t.ttft_count + d.ttft_count, \
+     billed_requests = t.billed_requests + d.billed_requests, unbilled_requests = t.unbilled_requests + d.unbilled_requests, \
+     image_billed_requests = t.image_billed_requests + d.image_billed_requests, \
+     first_billed_at = CASE WHEN d.first_billed_at IS NULL THEN t.first_billed_at \
+       WHEN t.first_billed_at IS NULL OR d.first_billed_at < t.first_billed_at THEN d.first_billed_at ELSE t.first_billed_at END, \
+     last_billed_at = CASE WHEN d.last_billed_at IS NULL THEN t.last_billed_at \
+       WHEN t.last_billed_at IS NULL OR d.last_billed_at > t.last_billed_at THEN d.last_billed_at ELSE t.last_billed_at END, \
+     updated_at = d.updated_at \
      FROM UNNEST($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[], \
      $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[], $14::bigint[], \
      $15::bigint[], $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[], $20::bigint[], \
-     $21::double precision[], $22::double precision[], $23::bigint[], $24::bigint[], $25::bigint[], $26::text[]) \
+     $21::double precision[], $22::double precision[], $23::bigint[], $24::bigint[], $25::bigint[], $26::text[], \
+     $27::bigint[], $28::bigint[], $29::bigint[], $30::text[], $31::text[]) \
      AS d(lifecycle_id, active_ms_delta, refresh_count, refresh_fail_count, last_refreshed_at, first_used_at, \
      last_used_at, requests, success_requests, error_requests, status_429_count, status_401_count, status_403_count, \
      status_5xx_count, status_529_count, attempt_errors, input_tokens, output_tokens, cache_read_tokens, \
-     cache_creation_tokens, total_cost, actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, updated_at) \
+     cache_creation_tokens, total_cost, actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, updated_at, \
+     billed_requests, unbilled_requests, image_billed_requests, first_billed_at, last_billed_at) \
      WHERE t.lifecycle_id = d.lifecycle_id";
 
 const INSERT_EVENTS_SQL: &str = "INSERT INTO credential_lifecycle_events (event_id, idempotency_key, lifecycle_id, \
@@ -292,6 +302,16 @@ pub struct Lifecycle {
     pub requests: i64,
     pub success_requests: i64,
     pub error_requests: i64,
+    #[serde(default)]
+    pub billed_requests: i64,
+    #[serde(default)]
+    pub unbilled_requests: i64,
+    #[serde(default)]
+    pub image_billed_requests: i64,
+    #[serde(default)]
+    pub first_billed_at: Option<String>,
+    #[serde(default)]
+    pub last_billed_at: Option<String>,
     pub status_429_count: i64,
     pub status_401_count: i64,
     pub status_403_count: i64,
@@ -335,6 +355,9 @@ pub struct UsageSum {
     requests: i64,
     success_requests: i64,
     error_requests: i64,
+    billed_requests: i64,
+    unbilled_requests: i64,
+    image_billed_requests: i64,
     input_tokens: i64,
     output_tokens: i64,
     cache_read_tokens: i64,
@@ -346,6 +369,8 @@ pub struct UsageSum {
     ttft_count: i64,
     first_used_at: Option<String>,
     last_used_at: Option<String>,
+    first_billed_at: Option<String>,
+    last_billed_at: Option<String>,
 }
 
 impl UsageSum {
@@ -354,6 +379,9 @@ impl UsageSum {
             requests: r.get("requests"),
             success_requests: r.get("success_requests"),
             error_requests: r.get("error_requests"),
+            billed_requests: r.try_get("billed_requests").unwrap_or(0),
+            unbilled_requests: r.try_get("unbilled_requests").unwrap_or(0),
+            image_billed_requests: r.try_get("image_billed_requests").unwrap_or(0),
             input_tokens: r.get("input_tokens"),
             output_tokens: r.get("output_tokens"),
             cache_read_tokens: r.get("cache_read_tokens"),
@@ -365,6 +393,8 @@ impl UsageSum {
             ttft_count: r.get("ttft_count"),
             first_used_at: r.get("first_used_at"),
             last_used_at: r.get("last_used_at"),
+            first_billed_at: r.try_get("first_billed_at").ok().flatten(),
+            last_billed_at: r.try_get("last_billed_at").ok().flatten(),
         }
     }
 
@@ -372,6 +402,9 @@ impl UsageSum {
         l.requests += self.requests;
         l.success_requests += self.success_requests;
         l.error_requests += self.error_requests;
+        l.billed_requests += self.billed_requests;
+        l.unbilled_requests += self.unbilled_requests;
+        l.image_billed_requests += self.image_billed_requests;
         l.input_tokens += self.input_tokens;
         l.output_tokens += self.output_tokens;
         l.cache_read_tokens += self.cache_read_tokens;
@@ -395,6 +428,16 @@ impl UsageSum {
         {
             l.last_used_at = Some(last.clone());
         }
+        if let Some(first) = &self.first_billed_at
+            && l.first_billed_at.as_ref().is_none_or(|s| first < s)
+        {
+            l.first_billed_at = Some(first.clone());
+        }
+        if let Some(last) = &self.last_billed_at
+            && l.last_billed_at.as_ref().is_none_or(|s| last > s)
+        {
+            l.last_billed_at = Some(last.clone());
+        }
     }
 
     /// Independent lower bounds: pruned logs and a slower observability flush must never reduce
@@ -410,6 +453,9 @@ impl UsageSum {
         }
         l.success_requests = l.success_requests.max(self.success_requests);
         l.error_requests = l.error_requests.max(self.error_requests);
+        l.billed_requests = l.billed_requests.max(self.billed_requests);
+        l.unbilled_requests = l.unbilled_requests.max(self.unbilled_requests);
+        l.image_billed_requests = l.image_billed_requests.max(self.image_billed_requests);
         l.requests = l
             .requests
             .max(self.requests)
@@ -473,6 +519,11 @@ impl Lifecycle {
             requests: non_neg_int(m.get("requests")),
             success_requests: n("success_requests"),
             error_requests: n("error_requests"),
+            billed_requests: n("billed_requests"),
+            unbilled_requests: n("unbilled_requests"),
+            image_billed_requests: n("image_billed_requests"),
+            first_billed_at: clean(pick(m, "first_billed_at")),
+            last_billed_at: clean(pick(m, "last_billed_at")),
             status_429_count: n("status_429_count"),
             status_401_count: n("status_401_count"),
             status_403_count: n("status_403_count"),
@@ -558,6 +609,16 @@ pub struct LifecycleDelta {
     pub duration_ms_sum: i64,
     pub ttft_ms_sum: i64,
     pub ttft_count: i64,
+    #[serde(default)]
+    pub billed_requests: i64,
+    #[serde(default)]
+    pub unbilled_requests: i64,
+    #[serde(default)]
+    pub image_billed_requests: i64,
+    #[serde(default)]
+    pub first_billed_at: Option<String>,
+    #[serde(default)]
+    pub last_billed_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -583,6 +644,11 @@ impl LifecycleDelta {
             duration_ms_sum: l.duration_ms_sum,
             ttft_ms_sum: l.ttft_ms_sum,
             ttft_count: l.ttft_count,
+            billed_requests: l.billed_requests,
+            unbilled_requests: l.unbilled_requests,
+            image_billed_requests: l.image_billed_requests,
+            first_billed_at: l.first_billed_at,
+            last_billed_at: l.last_billed_at,
             updated_at: clean(pick(m, "updated_at")).unwrap_or_else(|| now_iso.into()),
         })
     }
@@ -608,6 +674,16 @@ impl LifecycleDelta {
                 self.last_used_at = Some(x.clone());
             }
         }
+        if let Some(x) = &d.first_billed_at {
+            if self.first_billed_at.as_ref().is_none_or(|p| x < p) {
+                self.first_billed_at = Some(x.clone());
+            }
+        }
+        if let Some(x) = &d.last_billed_at {
+            if self.last_billed_at.as_ref().is_none_or(|p| x > p) {
+                self.last_billed_at = Some(x.clone());
+            }
+        }
         for i in 0..13 {
             self.counters[i] += d.counters[i];
         }
@@ -616,6 +692,9 @@ impl LifecycleDelta {
         self.duration_ms_sum += d.duration_ms_sum;
         self.ttft_ms_sum += d.ttft_ms_sum;
         self.ttft_count += d.ttft_count;
+        self.billed_requests += d.billed_requests;
+        self.unbilled_requests += d.unbilled_requests;
+        self.image_billed_requests += d.image_billed_requests;
         if d.updated_at > self.updated_at {
             self.updated_at = d.updated_at.clone();
         }
@@ -1010,7 +1089,7 @@ pub fn empty_summary() -> Value {
         "by_status": {"active": 0, "swapped": 0, "unloaded": 0, "revoked": 0, "banned": 0, "disabled": 0, "deleted": 0, "migrated": 0},
         "dead_total": 0,
         "by_provider": {"anthropic": empty_provider_bucket(), "openai": empty_provider_bucket(), "gemini": empty_provider_bucket()},
-        "totals": {"requests": 0, "success_requests": 0, "error_requests": 0, "input_tokens": 0, "output_tokens": 0,
+        "totals": {"requests": 0, "success_requests": 0, "error_requests": 0, "billed_requests": 0, "unbilled_requests": 0, "image_billed_requests": 0, "input_tokens": 0, "output_tokens": 0,
                    "cache_read_tokens": 0, "cache_creation_tokens": 0, "total_tokens": 0, "total_cost": 0, "actual_cost": 0,
                    "active_ms": 0},
     })
@@ -1033,6 +1112,8 @@ fn add_num(m: &mut Value, key: &str, n: f64) {
 
 const SUMMARY_COLS: &str = "provider, status, COUNT(*) AS cnt, COALESCE(SUM(requests), 0)::float8 AS requests, \
      COALESCE(SUM(success_requests), 0)::float8 AS success_requests, COALESCE(SUM(error_requests), 0)::float8 AS error_requests, \
+     COALESCE(SUM(billed_requests), 0)::float8 AS billed_requests, COALESCE(SUM(unbilled_requests), 0)::float8 AS unbilled_requests, \
+     COALESCE(SUM(image_billed_requests), 0)::float8 AS image_billed_requests, \
      COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens, COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens, \
      COALESCE(SUM(cache_read_tokens), 0)::float8 AS cache_read_tokens, \
      COALESCE(SUM(cache_creation_tokens), 0)::float8 AS cache_creation_tokens, \
@@ -1041,9 +1122,12 @@ const SUMMARY_COLS: &str = "provider, status, COUNT(*) AS cnt, COALESCE(SUM(requ
 
 const AGGREGATE_COLS: &str = "COUNT(*) AS lifecycles_count, MIN(loaded_at) AS first_loaded_at, \
      MAX(loaded_at) AS last_loaded_at, MIN(first_used_at) AS first_used_at, MAX(last_used_at) AS last_used_at, \
+     MIN(first_billed_at) AS first_billed_at, MAX(last_billed_at) AS last_billed_at, \
      COALESCE(SUM(active_ms), 0)::float8 AS active_ms, COALESCE(SUM(refresh_count), 0)::float8 AS refresh_count, \
      COALESCE(SUM(refresh_fail_count), 0)::float8 AS refresh_fail_count, COALESCE(SUM(requests), 0)::float8 AS requests, \
      COALESCE(SUM(success_requests), 0)::float8 AS success_requests, COALESCE(SUM(error_requests), 0)::float8 AS error_requests, \
+     COALESCE(SUM(billed_requests), 0)::float8 AS billed_requests, COALESCE(SUM(unbilled_requests), 0)::float8 AS unbilled_requests, \
+     COALESCE(SUM(image_billed_requests), 0)::float8 AS image_billed_requests, \
      COALESCE(SUM(status_429_count), 0)::float8 AS status_429_count, COALESCE(SUM(status_401_count), 0)::float8 AS status_401_count, \
      COALESCE(SUM(status_403_count), 0)::float8 AS status_403_count, COALESCE(SUM(status_5xx_count), 0)::float8 AS status_5xx_count, \
      COALESCE(SUM(status_529_count), 0)::float8 AS status_529_count, COALESCE(SUM(attempt_errors), 0)::float8 AS attempt_errors, \
@@ -1305,6 +1389,9 @@ impl CredentialLifecyclesRepo {
                 "SELECT cur.lifecycle_id, SUM(old.requests)::bigint AS requests,
                 SUM(old.success_requests)::bigint AS success_requests,
                 SUM(old.error_requests)::bigint AS error_requests,
+                SUM(old.billed_requests)::bigint AS billed_requests,
+                SUM(old.unbilled_requests)::bigint AS unbilled_requests,
+                SUM(old.image_billed_requests)::bigint AS image_billed_requests,
                 SUM(old.input_tokens)::bigint AS input_tokens,
                 SUM(old.output_tokens)::bigint AS output_tokens,
                 SUM(old.cache_read_tokens)::bigint AS cache_read_tokens,
@@ -1312,7 +1399,8 @@ impl CredentialLifecyclesRepo {
                 SUM(old.total_cost) AS total_cost, SUM(old.actual_cost) AS actual_cost,
                 SUM(old.duration_ms_sum)::bigint AS duration_ms_sum,
                 SUM(old.ttft_ms_sum)::bigint AS ttft_ms_sum, SUM(old.ttft_count)::bigint AS ttft_count,
-                MIN(old.first_used_at) AS first_used_at, MAX(old.last_used_at) AS last_used_at
+                MIN(old.first_used_at) AS first_used_at, MAX(old.last_used_at) AS last_used_at,
+                MIN(old.first_billed_at) AS first_billed_at, MAX(old.last_billed_at) AS last_billed_at
              FROM credential_lifecycles cur
              JOIN credential_lifecycles old ON old.slot_id = cur.slot_id AND old.provider = cur.provider
                 AND old.lifecycle_id <> cur.lifecycle_id AND old.loaded_at <= cur.loaded_at
@@ -1359,6 +1447,17 @@ impl CredentialLifecyclesRepo {
                     AND COALESCE(BTRIM(u.error_code), '') = '')::bigint AS success_requests,
                 COUNT(*) FILTER (WHERE NOT (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
                     AND COALESCE(BTRIM(u.error_code), '') = ''))::bigint AS error_requests,
+                COUNT(*) FILTER (WHERE (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                    AND COALESCE(BTRIM(u.error_code), '') = '')
+                    OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                    OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                    OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0)::bigint AS billed_requests,
+                COUNT(*) FILTER (WHERE NOT ((COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                    AND COALESCE(BTRIM(u.error_code), '') = '')
+                    OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                    OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                    OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0))::bigint AS unbilled_requests,
+                0::bigint AS image_billed_requests,
                 COALESCE(SUM(u.input_tokens), 0)::bigint AS input_tokens,
                 COALESCE(SUM(u.output_tokens), 0)::bigint AS output_tokens,
                 COALESCE(SUM(u.cache_read_tokens), 0)::bigint AS cache_read_tokens,
@@ -1368,7 +1467,17 @@ impl CredentialLifecyclesRepo {
                 COALESCE(SUM(u.duration_ms), 0)::bigint AS duration_ms_sum,
                 COALESCE(SUM(u.first_token_ms) FILTER (WHERE u.first_token_ms > 0), 0)::bigint AS ttft_ms_sum,
                 COUNT(*) FILTER (WHERE u.first_token_ms > 0)::bigint AS ttft_count,
-                MIN(u.created_at) AS first_used_at, MAX(u.created_at) AS last_used_at
+                MIN(u.created_at) AS first_used_at, MAX(u.created_at) AS last_used_at,
+                MIN(u.created_at) FILTER (WHERE (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                    AND COALESCE(BTRIM(u.error_code), '') = '')
+                    OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                    OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                    OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0) AS first_billed_at,
+                MAX(u.created_at) FILTER (WHERE (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                    AND COALESCE(BTRIM(u.error_code), '') = '')
+                    OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                    OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                    OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0) AS last_billed_at
              FROM candidates current
              JOIN usage_logs u ON u.vm_id = current.slot_id
                 AND u.created_at >= current.loaded_at
@@ -1383,6 +1492,101 @@ impl CredentialLifecyclesRepo {
             .iter()
             .map(|r| (r.get("lifecycle_id"), UsageSum::decode(r)))
             .collect())
+    }
+
+    /// Solidify overlapping Codex usage from `usage_logs` into `credential_lifecycles` before
+    /// `usage_logs` rows older than `cutoff` are pruned. Uses strictly monotonic `GREATEST`/`LEAST`
+    /// bounds so durable counters never decrease and repeated runs stay idempotent.
+    pub async fn persist_misattributed_codex_before_prune(
+        c: &impl tokio_postgres::GenericClient,
+        cutoff: &str,
+    ) -> Result<u64> {
+        let n = c
+            .execute(
+                "WITH candidates AS MATERIALIZED (
+                 SELECT current.* FROM credential_lifecycles current
+                 WHERE current.status = 'active'
+                    AND current.loaded_at < $1
+                    AND EXISTS (SELECT 1 FROM credential_lifecycles old
+                        WHERE old.slot_id = current.slot_id AND old.provider = current.provider
+                            AND old.lifecycle_id <> current.lifecycle_id
+                            AND old.end_reason IS DISTINCT FROM 'owner_changed'
+                            AND old.last_used_at::timestamptz >= current.loaded_at::timestamptz + interval '1 minute'
+                            AND (old.total_cost > 0 OR old.input_tokens > 0 OR old.output_tokens > 0
+                                OR old.cache_read_tokens > 0 OR old.cache_creation_tokens > 0))
+                 ),
+                 agg AS (
+                 SELECT current.lifecycle_id,
+                    COUNT(*)::bigint AS requests,
+                    COUNT(*) FILTER (WHERE u.status >= 200 AND u.status < 300
+                        AND COALESCE(BTRIM(u.error_code), '') = '')::bigint AS success_requests,
+                    COUNT(*) FILTER (WHERE NOT (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                        AND COALESCE(BTRIM(u.error_code), '') = ''))::bigint AS error_requests,
+                    COUNT(*) FILTER (WHERE (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                        AND COALESCE(BTRIM(u.error_code), '') = '')
+                        OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                        OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                        OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0)::bigint AS billed_requests,
+                    COUNT(*) FILTER (WHERE NOT ((COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                        AND COALESCE(BTRIM(u.error_code), '') = '')
+                        OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                        OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                        OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0))::bigint AS unbilled_requests,
+                    COALESCE(SUM(u.input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(u.output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(u.cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                    COALESCE(SUM(u.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+                    COALESCE(SUM(u.total_cost), 0)::float8 AS total_cost,
+                    COALESCE(SUM(u.actual_cost), 0)::float8 AS actual_cost,
+                    COALESCE(SUM(u.duration_ms), 0)::bigint AS duration_ms_sum,
+                    COALESCE(SUM(u.first_token_ms) FILTER (WHERE u.first_token_ms > 0), 0)::bigint AS ttft_ms_sum,
+                    COUNT(*) FILTER (WHERE u.first_token_ms > 0)::bigint AS ttft_count,
+                    MIN(u.created_at) AS first_used_at,
+                    MAX(u.created_at) AS last_used_at,
+                    MIN(u.created_at) FILTER (WHERE (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                        AND COALESCE(BTRIM(u.error_code), '') = '')
+                        OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                        OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                        OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0) AS first_billed_at,
+                    MAX(u.created_at) FILTER (WHERE (COALESCE(u.status, 0) >= 200 AND COALESCE(u.status, 0) < 300
+                        AND COALESCE(BTRIM(u.error_code), '') = '')
+                        OR COALESCE(u.actual_cost, 0) > 0 OR COALESCE(u.total_cost, 0) > 0
+                        OR COALESCE(u.input_tokens, 0) > 0 OR COALESCE(u.output_tokens, 0) > 0
+                        OR COALESCE(u.cache_read_tokens, 0) > 0 OR COALESCE(u.cache_creation_tokens, 0) > 0) AS last_billed_at
+                 FROM candidates current
+                 JOIN usage_logs u ON u.vm_id = current.slot_id
+                    AND u.created_at >= current.loaded_at
+                    AND (current.ended_at IS NULL OR u.created_at < current.ended_at)
+                    AND u.vm_owner_user_id IS NOT DISTINCT FROM current.owner_user_id
+                    AND COALESCE(NULLIF(u.usage_account_id, ''),
+                        'openai:' || COALESCE(NULLIF(u.final_account_id, ''), u.account_id)) = current.credential_key
+                 GROUP BY current.lifecycle_id
+                 )
+                 UPDATE credential_lifecycles AS t SET
+                    success_requests = GREATEST(t.success_requests, a.success_requests),
+                    error_requests = GREATEST(t.error_requests, a.error_requests),
+                    billed_requests = GREATEST(t.billed_requests, a.billed_requests),
+                    unbilled_requests = GREATEST(t.unbilled_requests, a.unbilled_requests),
+                    requests = GREATEST(t.requests, a.requests, GREATEST(t.success_requests, a.success_requests) + GREATEST(t.error_requests, a.error_requests)),
+                    input_tokens = GREATEST(t.input_tokens, a.input_tokens),
+                    output_tokens = GREATEST(t.output_tokens, a.output_tokens),
+                    cache_read_tokens = GREATEST(t.cache_read_tokens, a.cache_read_tokens),
+                    cache_creation_tokens = GREATEST(t.cache_creation_tokens, a.cache_creation_tokens),
+                    total_cost = GREATEST(t.total_cost, a.total_cost),
+                    actual_cost = GREATEST(t.actual_cost, a.actual_cost),
+                    duration_ms_sum = GREATEST(t.duration_ms_sum, a.duration_ms_sum),
+                    ttft_ms_sum = GREATEST(t.ttft_ms_sum, a.ttft_ms_sum),
+                    ttft_count = GREATEST(t.ttft_count, a.ttft_count),
+                    first_used_at = CASE WHEN a.first_used_at IS NULL THEN t.first_used_at WHEN t.first_used_at IS NULL OR a.first_used_at < t.first_used_at THEN a.first_used_at ELSE t.first_used_at END,
+                    last_used_at = CASE WHEN a.last_used_at IS NULL THEN t.last_used_at WHEN t.last_used_at IS NULL OR a.last_used_at > t.last_used_at THEN a.last_used_at ELSE t.last_used_at END,
+                    first_billed_at = CASE WHEN a.first_billed_at IS NULL THEN t.first_billed_at WHEN t.first_billed_at IS NULL OR a.first_billed_at < t.first_billed_at THEN a.first_billed_at ELSE t.first_billed_at END,
+                    last_billed_at = CASE WHEN a.last_billed_at IS NULL THEN t.last_billed_at WHEN t.last_billed_at IS NULL OR a.last_billed_at > t.last_billed_at THEN a.last_billed_at ELSE t.last_billed_at END
+                 FROM agg a
+                 WHERE t.lifecycle_id = a.lifecycle_id",
+                &[&cutoff],
+            )
+            .await?;
+        Ok(n)
     }
 
     /// `listSlotCredentialLifecyclesPgAsync(slotId, { includeActive, limit, offset })`.
@@ -1455,6 +1659,8 @@ impl CredentialLifecyclesRepo {
             "last_loaded_at",
             "first_used_at",
             "last_used_at",
+            "first_billed_at",
+            "last_billed_at",
         ] {
             o.insert(
                 k.into(),
@@ -1465,6 +1671,15 @@ impl CredentialLifecyclesRepo {
             o.insert(k.into(), Value::from(n(k)));
         }
         o.insert("requests".into(), Value::from(req));
+        o.insert("billed_requests".into(), Value::from(n("billed_requests")));
+        o.insert(
+            "unbilled_requests".into(),
+            Value::from(n("unbilled_requests")),
+        );
+        o.insert(
+            "image_billed_requests".into(),
+            Value::from(n("image_billed_requests")),
+        );
         for k in &COUNTERS[1..9] {
             o.insert((*k).into(), Value::from(n(k)));
         }
@@ -1574,7 +1789,14 @@ impl CredentialLifecyclesRepo {
                 n("cache_read_tokens"),
                 n("cache_creation_tokens"),
             );
-            for k in ["requests", "success_requests", "error_requests"] {
+            for k in [
+                "requests",
+                "success_requests",
+                "error_requests",
+                "billed_requests",
+                "unbilled_requests",
+                "image_billed_requests",
+            ] {
                 add_int(&mut s, &["totals", k], n(k));
             }
             add_int(&mut s, &["totals", "input_tokens"], it);
@@ -1739,11 +1961,28 @@ impl CredentialLifecyclesRepo {
         let tt: Vec<i64> = merged.iter().map(|d| d.ttft_ms_sum).collect();
         let ttc: Vec<i64> = merged.iter().map(|d| d.ttft_count).collect();
         let up: Vec<String> = merged.iter().map(|d| d.updated_at.clone()).collect();
+        let br: Vec<i64> = merged.iter().map(|d| d.billed_requests).collect();
+        let ubr: Vec<i64> = merged.iter().map(|d| d.unbilled_requests).collect();
+        let ibr: Vec<i64> = merged.iter().map(|d| d.image_billed_requests).collect();
+        let fb: Vec<Option<String>> = merged.iter().map(|d| d.first_billed_at.clone()).collect();
+        let lb: Vec<Option<String>> = merged.iter().map(|d| d.last_billed_at.clone()).collect();
         let mut p: Vec<&(dyn ToSql + Sync)> = vec![&ids, &am, &rc, &rfc, &lr, &fu, &lu];
         for c in &counters {
             p.push(c);
         }
-        p.extend([&tc as &(dyn ToSql + Sync), &ac, &dur, &tt, &ttc, &up]);
+        p.extend([
+            &tc as &(dyn ToSql + Sync),
+            &ac,
+            &dur,
+            &tt,
+            &ttc,
+            &up,
+            &br,
+            &ubr,
+            &ibr,
+            &fb,
+            &lb,
+        ]);
         c.execute(APPLY_DELTAS_SQL, &p).await?;
         Ok(merged.len())
     }
@@ -1949,6 +2188,7 @@ mod overlapping_usage_tests {
                     vm_owner_user_id text, created_at text, status int, error_code text,
                     input_tokens bigint, output_tokens bigint, cache_read_tokens bigint,
                     cache_creation_tokens bigint, total_cost float8, actual_cost float8,
+                    image_cost float8, image_output_tokens bigint,
                     duration_ms bigint, first_token_ms bigint);
                  INSERT INTO credential_lifecycles
                     (lifecycle_id,credential_key,provider,slot_id,status,load_source,loaded_at,

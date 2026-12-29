@@ -616,10 +616,16 @@ impl ControlPlaneRuntime {
                     vm2_panel::usage::LogLimits {
                         retain_days: cfg.retain_days,
                         debug_retain_days: cfg.debug_retain_days,
+                        attempts_retain_days: cfg.attempts_retain_days,
+                        audit_retain_days: cfg.audit_retain_days,
                         max_mb: cfg.max_mb,
                         debug_body_chars: gateway_store::resolve_debug_body_chars(
                             runtime.routing().raw.get("logging"),
                         ),
+                        archive_enabled: cfg.archive_enabled,
+                        archive_retain_days: cfg.archive_retain_days,
+                        archive_rows_per_scope: cfg.archive_rows_per_scope,
+                        archive_scope: cfg.archive_scope.as_str().to_owned(),
                     }
                 })
             });

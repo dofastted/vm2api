@@ -22,8 +22,14 @@ pub type ModeSink = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct LogLimits {
     pub retain_days: f64,
     pub debug_retain_days: f64,
+    pub attempts_retain_days: f64,
+    pub audit_retain_days: f64,
     pub max_mb: f64,
     pub debug_body_chars: usize,
+    pub archive_enabled: bool,
+    pub archive_retain_days: f64,
+    pub archive_rows_per_scope: i64,
+    pub archive_scope: String,
 }
 
 /// What the P4 handlers need from the rest of vm2d.
@@ -366,6 +372,12 @@ pub fn usage_log_filters(auth: &AuthContext, q: &Query) -> Map<String, Value> {
     put("start_time", q.val("start_time"));
     put("end_time", q.val("end_time"));
     put("q", q.val("q"));
+    if let Some(tier) = q.non_empty("tier") {
+        let normalized = tier.trim().to_ascii_lowercase();
+        if normalized == "archive" || normalized == "hot" {
+            put("tier", json!(normalized));
+        }
+    }
     put("owner_user_id", json!(tenant_id(auth)));
     m
 }

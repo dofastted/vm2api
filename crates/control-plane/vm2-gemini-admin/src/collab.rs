@@ -364,6 +364,11 @@ pub trait SlotSync: Send + Sync {
     fn lifecycle_summary(&self, _env_id: &str) -> Option<Value> {
         None
     }
+    /// Full single-slot lifecycle detail (`{ credential_lifecycle, credential_aggregate,
+    /// credential_history }`) for `GET /api/panel/gemini/environments/:id`.
+    fn lifecycle_detail(&self, _env_id: &str) -> Option<Value> {
+        None
+    }
     /// A lifecycle / registry side effect (`onCredentialStateChange`, `onCredentialEnded`,
     /// `recordEvent`, `syncSlotMetadata`, `markSlotInactive`, `onCredentialRefresh`); `event` is
     /// the Node argument object plus `"fn"`.

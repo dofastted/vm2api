@@ -47,7 +47,7 @@ use gateway_store::{ApiKeyAuthRecord, BillingDelta, NO_ELIGIBLE_NODE_SENTINEL, U
 use gateway_upstream::{
     GeminiTransportOverride, GoogleAiPlanClient, GoogleAiPlanOAuthError, LeaseGuard,
     PricingChannelContext, StandaloneGoogleAiPlanEnv, UnifiedPricingInput, api_key_kind_for_log,
-    emit_sideband_observability, format_utc_rfc3339_ms, group_id_for_log,
+    emit_sideband_observability_with_billing, format_utc_rfc3339_ms, group_id_for_log,
     resolve_gemini_transport_override, should_force_sync_flush, summarize_schedule_error,
 };
 use scheduler_core::snapshot::IndexedSnapshot;
@@ -1806,9 +1806,14 @@ fn enqueue_and_stage_native_interactions_usage(
         || cache_read_tokens > 0
         || cost.actual_cost > 0.0;
     if let Some(obs) = dp.observability.as_ref() {
-        if has_billable_or_ok {
-            emit_sideband_observability(obs, &row, now_ms, None);
-        }
+        emit_sideband_observability_with_billing(
+            obs,
+            &row,
+            now_ms,
+            None,
+            Some(has_billable_or_ok),
+            false,
+        );
     }
     dp.log_sink.enqueue_usage(row);
 

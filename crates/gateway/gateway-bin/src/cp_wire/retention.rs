@@ -18,12 +18,24 @@ use std::path::{Component, Path, PathBuf};
 
 const DEFAULT_RETAIN_DAYS: f64 = 7.0;
 const DEFAULT_DEBUG_RETAIN_DAYS: f64 = 3.0;
+const DEFAULT_ATTEMPTS_RETAIN_DAYS: f64 = 3.0;
+const DEFAULT_AUDIT_RETAIN_DAYS: f64 = 7.0;
 const DEFAULT_MAX_MB: f64 = 2048.0;
+const DEFAULT_ARCHIVE_ENABLED: bool = true;
+const DEFAULT_ARCHIVE_RETAIN_DAYS: f64 = 30.0;
+const DEFAULT_ARCHIVE_ROWS_PER_SCOPE: i64 = 100;
+const BILLING_OPS_MIN_RETAIN_DAYS: f64 = 30.0;
+const COMPACT_SLICE_MS: f64 = 6.0 * 3_600_000.0;
+const DEFAULT_COMPACT_MAX_SLICES: usize = 4;
+const ARCHIVE_TRIM_SCOPE_BATCH: i64 = 200;
+const HYGIENE_MAX_BATCHES: i64 = 40;
 pub const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const DEFAULT_CLEANUP_BATCH_SIZE: i64 = 5000;
 const DEFAULT_CLEANUP_MAX_BATCHES: i64 = 200;
 const RETENTION_LOCK_KEY: &str = "vm2api_retention_cleanup_v1";
 const PRUNED_THROUGH_KEY: &str = "usage_logs_pruned_through";
+const COMPACTED_THROUGH_KEY: &str = "usage_logs_compacted_through";
+const RETENTION_LAST_SUMMARY_KEY: &str = "retention_last_run_summary";
 const V2_WATERMARK_KEY: &str = "dashboard_rollup_v2_watermark";
 
 const PG_AGGREGATION_WATERMARK_SQL: &str = "
@@ -74,12 +86,87 @@ pub fn resolve_effective_usage_cutoff(
     Ok((clamped, true))
 }
 
-/// Retention settings of the request log (`retainDays` / `debugRetainDays` / `maxMb`).
+/// Grouping scope for the 30-day compacted request-log archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveScope {
+    /// Default: per user (`u:<user_id>`, falling back to `k:<api_key_id>` / `platform`).
+    User,
+    /// Per API key (`k:<api_key_id>`, falling back to `u:<user_id>` / `platform`).
+    ApiKey,
+    /// Per upstream slot/node (`vm_id`).
+    Slot,
+    /// Both per user and per slot (orthogonal quotas via `usage_logs_archive_scopes`).
+    UserAndSlot,
+}
+
+impl ArchiveScope {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "api_key" | "apikey" | "key" => Self::ApiKey,
+            "slot" | "vm" => Self::Slot,
+            "user_and_slot" | "slot_and_user" => Self::UserAndSlot,
+            _ => Self::User,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::ApiKey => "api_key",
+            Self::Slot => "slot",
+            Self::UserAndSlot => "user_and_slot",
+        }
+    }
+
+    fn scoped_raw_sql(self) -> &'static str {
+        match self {
+            Self::User => {
+                "SELECT 'user'::text AS scope_kind,
+                        COALESCE('u:' || NULLIF(BTRIM(user_id), ''), 'k:' || NULLIF(BTRIM(api_key_id), ''), 'platform') AS scope_key,
+                        base.*
+                 FROM base"
+            }
+            Self::ApiKey => {
+                "SELECT 'api_key'::text AS scope_kind,
+                        COALESCE('k:' || NULLIF(BTRIM(api_key_id), ''), 'u:' || NULLIF(BTRIM(user_id), ''), 'platform') AS scope_key,
+                        base.*
+                 FROM base"
+            }
+            Self::Slot => {
+                "SELECT 'slot'::text AS scope_kind,
+                        BTRIM(vm_id) AS scope_key,
+                        base.*
+                 FROM base
+                 WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''"
+            }
+            Self::UserAndSlot => {
+                "SELECT 'user'::text AS scope_kind,
+                        COALESCE('u:' || NULLIF(BTRIM(user_id), ''), 'k:' || NULLIF(BTRIM(api_key_id), ''), 'platform') AS scope_key,
+                        base.*
+                 FROM base
+                 UNION ALL
+                 SELECT 'slot'::text AS scope_kind,
+                        BTRIM(vm_id) AS scope_key,
+                        base.*
+                 FROM base
+                 WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''"
+            }
+        }
+    }
+}
+
+/// Retention settings of the request log and tiered cold archive.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RetentionConfig {
     pub retain_days: f64,
     pub debug_retain_days: f64,
+    pub attempts_retain_days: f64,
+    pub audit_retain_days: f64,
     pub max_mb: f64,
+    pub archive_enabled: bool,
+    pub archive_retain_days: f64,
+    pub archive_rows_per_scope: i64,
+    pub archive_scope: ArchiveScope,
 }
 
 fn js_number_env(v: Option<&str>, dflt: f64) -> f64 {
@@ -91,6 +178,17 @@ fn js_number_env(v: Option<&str>, dflt: f64) -> f64 {
     }
 }
 
+fn js_bool_env(v: Option<&str>, dflt: bool) -> bool {
+    match v.map(str::trim) {
+        Some(s) if !s.is_empty() => match s.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => dflt,
+        },
+        _ => dflt,
+    }
+}
+
 impl RetentionConfig {
     pub fn from_env(env: &vm2_core::EnvMap) -> Self {
         let retain = js_number_env(env.get("KIN_REQUEST_LOG_RETAIN_DAYS"), DEFAULT_RETAIN_DAYS);
@@ -98,60 +196,151 @@ impl RetentionConfig {
             env.get("KIN_REQUEST_LOG_DEBUG_RETAIN_DAYS"),
             DEFAULT_DEBUG_RETAIN_DAYS,
         );
+        let attempts = js_number_env(
+            env.get("KIN_REQUEST_LOG_ATTEMPTS_RETAIN_DAYS"),
+            DEFAULT_ATTEMPTS_RETAIN_DAYS,
+        );
+        let audit = js_number_env(
+            env.get("KIN_REQUEST_LOG_AUDIT_RETAIN_DAYS"),
+            DEFAULT_AUDIT_RETAIN_DAYS,
+        );
         let max_mb = js_number_env(env.get("KIN_REQUEST_LOG_MAX_MB"), DEFAULT_MAX_MB);
-        let retain_days = if retain.is_finite() && retain > 0.0 {
-            retain
+        let archive_enabled = js_bool_env(
+            env.get("KIN_REQUEST_LOG_ARCHIVE_ENABLED"),
+            DEFAULT_ARCHIVE_ENABLED,
+        );
+        let archive_retain = js_number_env(
+            env.get("KIN_REQUEST_LOG_ARCHIVE_RETAIN_DAYS"),
+            DEFAULT_ARCHIVE_RETAIN_DAYS,
+        );
+        let archive_rows = js_number_env(
+            env.get("KIN_REQUEST_LOG_ARCHIVE_ROWS_PER_SCOPE"),
+            DEFAULT_ARCHIVE_ROWS_PER_SCOPE as f64,
+        );
+        let archive_scope = env
+            .get("KIN_REQUEST_LOG_ARCHIVE_SCOPE")
+            .map(ArchiveScope::parse)
+            .unwrap_or(ArchiveScope::User);
+
+        let retain_days = if retain.is_finite() && retain >= 1.0 {
+            retain.min(90.0)
         } else {
             DEFAULT_RETAIN_DAYS
         };
-        let mut debug_retain_days = if debug.is_finite() && debug > 0.0 {
-            debug
+        let debug_retain_days = if debug.is_finite() && debug >= 1.0 {
+            debug.min(retain_days)
         } else {
-            DEFAULT_DEBUG_RETAIN_DAYS
+            DEFAULT_DEBUG_RETAIN_DAYS.min(retain_days)
         };
-        if debug_retain_days > retain_days {
-            debug_retain_days = retain_days;
-        }
+        let attempts_retain_days = if attempts.is_finite() && attempts >= 1.0 {
+            attempts.min(retain_days)
+        } else {
+            DEFAULT_ATTEMPTS_RETAIN_DAYS.min(retain_days)
+        };
+        let audit_retain_days = if audit.is_finite() && audit >= 1.0 {
+            audit.min(365.0)
+        } else {
+            DEFAULT_AUDIT_RETAIN_DAYS
+        };
         let max_mb = if max_mb.is_finite() && max_mb >= 0.0 {
             max_mb
         } else {
             DEFAULT_MAX_MB
         };
+        let archive_retain_days = if archive_retain.is_finite() && archive_retain >= 7.0 {
+            archive_retain.clamp(retain_days, 365.0)
+        } else {
+            DEFAULT_ARCHIVE_RETAIN_DAYS.max(retain_days)
+        };
+        let archive_rows_per_scope = if archive_rows.is_finite() && archive_rows >= 10.0 {
+            (archive_rows.trunc() as i64).clamp(10, 2000)
+        } else {
+            DEFAULT_ARCHIVE_ROWS_PER_SCOPE
+        };
         Self {
             retain_days,
             debug_retain_days,
+            attempts_retain_days,
+            audit_retain_days,
             max_mb,
+            archive_enabled,
+            archive_retain_days,
+            archive_rows_per_scope,
+            archive_scope,
         }
     }
 
     pub fn apply(&mut self, v: &Value) {
-        let num = |k: &str| -> Option<f64> {
-            match v.get(k) {
-                None | Some(Value::Null) => None,
-                x => Some(vm2_core::jscompat_local::value::to_number(x)),
-            }
+        let num = |a: &str, b: &str| -> Option<f64> {
+            let val = v
+                .get(a)
+                .filter(|x| !x.is_null())
+                .or_else(|| v.get(b).filter(|x| !x.is_null()))?;
+            Some(vm2_core::jscompat_local::value::to_number(Some(val)))
         };
-        if let Some(n) = num("retainDays") {
-            if n.is_finite() && n > 0.0 {
-                self.retain_days = n;
+        if let Some(n) = num("retainDays", "retain_days") {
+            if n.is_finite() && n >= 1.0 {
+                self.retain_days = n.min(90.0);
             }
         }
-        if let Some(n) = num("debugRetainDays") {
-            if n.is_finite() && n > 0.0 {
-                self.debug_retain_days = n;
+        if let Some(n) = num("debugRetainDays", "debug_retain_days") {
+            if n.is_finite() && n >= 1.0 {
+                self.debug_retain_days = n.min(90.0);
             }
         }
-        if let Some(n) = num("maxMb") {
+        if let Some(n) = num("attemptsRetainDays", "attempts_retain_days") {
+            if n.is_finite() && n >= 1.0 {
+                self.attempts_retain_days = n.min(90.0);
+            }
+        }
+        if let Some(n) = num("auditRetainDays", "audit_retain_days") {
+            if n.is_finite() && n >= 1.0 {
+                self.audit_retain_days = n.min(365.0);
+            }
+        }
+        if let Some(n) = num("maxMb", "max_mb") {
             if n.is_finite() && n >= 0.0 {
                 self.max_mb = n;
+            }
+        }
+        if let Some(b) = v
+            .get("archiveEnabled")
+            .and_then(Value::as_bool)
+            .or_else(|| v.get("archive_enabled").and_then(Value::as_bool))
+        {
+            self.archive_enabled = b;
+        }
+        if let Some(n) = num("archiveRetainDays", "archive_retain_days") {
+            if n.is_finite() && n >= 7.0 {
+                self.archive_retain_days = n.min(365.0);
+            }
+        }
+        if let Some(n) = num("archiveRowsPerScope", "archive_rows_per_scope") {
+            if n.is_finite() && n >= 10.0 {
+                self.archive_rows_per_scope = (n.trunc() as i64).clamp(10, 2000);
+            }
+        }
+        if let Some(s) = v
+            .get("archiveScope")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("archive_scope").and_then(Value::as_str))
+        {
+            if !s.trim().is_empty() {
+                self.archive_scope = ArchiveScope::parse(s);
             }
         }
         if self.debug_retain_days > self.retain_days {
             self.debug_retain_days = self.retain_days;
         }
+        if self.attempts_retain_days > self.retain_days {
+            self.attempts_retain_days = self.retain_days;
+        }
+        if self.archive_retain_days < self.retain_days {
+            self.archive_retain_days = self.retain_days;
+        }
     }
 
-    /// `{ retainDays, debugRetainDays, maxMb }` of a routing `logging` block.
+    /// Normalized patch of a routing `logging` block.
     pub fn logging_patch(logging: Option<&Value>) -> Value {
         let g = |k: &str| {
             logging
@@ -162,7 +351,13 @@ impl RetentionConfig {
         json!({
             "retainDays": g("retain_days"),
             "debugRetainDays": g("debug_retain_days"),
+            "attemptsRetainDays": g("attempts_retain_days"),
+            "auditRetainDays": g("audit_retain_days"),
             "maxMb": g("max_mb"),
+            "archiveEnabled": g("archive_enabled"),
+            "archiveRetainDays": g("archive_retain_days"),
+            "archiveRowsPerScope": g("archive_rows_per_scope"),
+            "archiveScope": g("archive_scope"),
         })
     }
 }
@@ -173,6 +368,14 @@ pub struct CleanupOptions {
     pub now_iso: String,
     pub usage_cutoff: String,
     pub debug_cutoff: String,
+    pub attempts_cutoff: String,
+    pub audit_cutoff: String,
+    pub archive_cutoff: String,
+    pub billing_ops_cutoff: String,
+    pub archive_enabled: bool,
+    pub archive_rows_per_scope: i64,
+    pub archive_scope: ArchiveScope,
+    pub compaction_max_slices: usize,
     pub max_bytes: i64,
     pub batch_size: i64,
     pub max_batches: i64,
@@ -188,11 +391,20 @@ impl CleanupOptions {
                 Some(x)
             }
         };
-        let retain = z(cfg.retain_days).unwrap_or(7.0).max(1.0);
-        let mut debug = z(cfg.debug_retain_days).unwrap_or(3.0).max(1.0);
-        if debug > retain {
-            debug = retain;
-        }
+        let retain = z(cfg.retain_days).unwrap_or(DEFAULT_RETAIN_DAYS).max(1.0);
+        let debug = z(cfg.debug_retain_days)
+            .unwrap_or(DEFAULT_DEBUG_RETAIN_DAYS)
+            .clamp(1.0, retain);
+        let attempts = z(cfg.attempts_retain_days)
+            .unwrap_or(DEFAULT_ATTEMPTS_RETAIN_DAYS)
+            .clamp(1.0, retain);
+        let audit = z(cfg.audit_retain_days)
+            .unwrap_or(DEFAULT_AUDIT_RETAIN_DAYS)
+            .clamp(1.0, 365.0);
+        let archive_days = z(cfg.archive_retain_days)
+            .unwrap_or(DEFAULT_ARCHIVE_RETAIN_DAYS)
+            .clamp(retain, 365.0);
+        let billing_ops_days = archive_days.max(BILLING_OPS_MIN_RETAIN_DAYS);
         let max_bytes = if cfg.max_mb > 0.0 {
             cfg.max_mb * 1024.0 * 1024.0
         } else {
@@ -203,6 +415,14 @@ impl CleanupOptions {
             now_iso: iso(now_ms),
             usage_cutoff: iso(now_ms - retain * 86_400_000.0),
             debug_cutoff: iso(now_ms - debug * 86_400_000.0),
+            attempts_cutoff: iso(now_ms - attempts * 86_400_000.0),
+            audit_cutoff: iso(now_ms - audit * 86_400_000.0),
+            archive_cutoff: iso(now_ms - archive_days * 86_400_000.0),
+            billing_ops_cutoff: iso(now_ms - billing_ops_days * 86_400_000.0),
+            archive_enabled: cfg.archive_enabled,
+            archive_rows_per_scope: cfg.archive_rows_per_scope.clamp(10, 2000),
+            archive_scope: cfg.archive_scope,
+            compaction_max_slices: DEFAULT_COMPACT_MAX_SLICES,
             max_bytes: max_bytes.max(0.0) as i64,
             batch_size: DEFAULT_CLEANUP_BATCH_SIZE,
             max_batches: DEFAULT_CLEANUP_MAX_BATCHES,
@@ -216,6 +436,17 @@ impl CleanupOptions {
 const PG_LIFETIME_ACCOUNT_SQL: &str = "COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))";
 const PG_TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
+
+const PG_BILLED_USAGE_ROW_SQL: &str = "(
+  (COALESCE(status, 0) >= 200 AND COALESCE(status, 0) < 300 AND COALESCE(BTRIM(error_code), '') = '')
+  OR COALESCE(actual_cost, 0) > 0
+  OR COALESCE(total_cost, 0) > 0
+  OR COALESCE(input_tokens, 0) > 0
+  OR COALESCE(output_tokens, 0) > 0
+  OR COALESCE(cache_read_tokens, 0) > 0
+  OR COALESCE(cache_creation_tokens, 0) > 0
+  OR COALESCE(image_cost, 0) > 0
+)";
 
 fn ctid_archive_and_delete_usage_sql() -> String {
     format!(
@@ -234,24 +465,49 @@ deleted AS (
     final_account_id,
     account_id,
     vm_id,
+    status,
+    error_code,
+    created_at,
+    total_cost,
     actual_cost,
+    image_cost,
     input_tokens,
     output_tokens,
     cache_read_tokens,
     cache_creation_tokens
 ),
 archived AS (
-  INSERT INTO account_lifetime_usage_archive (account_id, total_cost, total_tokens)
+  INSERT INTO account_lifetime_usage_archive (
+    account_id, total_cost, total_tokens, total_requests, billed_requests, first_used_at, last_used_at
+  )
   SELECT
     {PG_LIFETIME_ACCOUNT_SQL} AS acc_id,
     COALESCE(SUM(actual_cost), 0)::double precision AS total_cost,
-    COALESCE(SUM({PG_TOTAL_TOKENS_SQL}), 0)::bigint AS total_tokens
+    COALESCE(SUM({PG_TOTAL_TOKENS_SQL}), 0)::bigint AS total_tokens,
+    COUNT(*)::bigint AS total_requests,
+    COUNT(*) FILTER (WHERE {PG_BILLED_USAGE_ROW_SQL})::bigint AS billed_requests,
+    MIN(created_at) AS first_used_at,
+    MAX(created_at) AS last_used_at
   FROM deleted
   WHERE ({PG_LIFETIME_ACCOUNT_SQL}) IS NOT NULL
   GROUP BY 1
   ON CONFLICT (account_id) DO UPDATE SET
     total_cost = account_lifetime_usage_archive.total_cost + EXCLUDED.total_cost,
-    total_tokens = account_lifetime_usage_archive.total_tokens + EXCLUDED.total_tokens
+    total_tokens = account_lifetime_usage_archive.total_tokens + EXCLUDED.total_tokens,
+    total_requests = account_lifetime_usage_archive.total_requests + EXCLUDED.total_requests,
+    billed_requests = account_lifetime_usage_archive.billed_requests + EXCLUDED.billed_requests,
+    first_used_at = CASE
+      WHEN EXCLUDED.first_used_at IS NULL THEN account_lifetime_usage_archive.first_used_at
+      WHEN account_lifetime_usage_archive.first_used_at IS NULL OR EXCLUDED.first_used_at < account_lifetime_usage_archive.first_used_at
+        THEN EXCLUDED.first_used_at
+      ELSE account_lifetime_usage_archive.first_used_at
+    END,
+    last_used_at = CASE
+      WHEN EXCLUDED.last_used_at IS NULL THEN account_lifetime_usage_archive.last_used_at
+      WHEN account_lifetime_usage_archive.last_used_at IS NULL OR EXCLUDED.last_used_at > account_lifetime_usage_archive.last_used_at
+        THEN EXCLUDED.last_used_at
+      ELSE account_lifetime_usage_archive.last_used_at
+    END
   RETURNING 1
 )
 SELECT
@@ -260,6 +516,269 @@ SELECT
 "
     )
 }
+
+fn compact_usage_slice_sql(scope: ArchiveScope) -> String {
+    let scoped = scope.scoped_raw_sql();
+    format!(
+        "
+WITH base AS (
+  SELECT
+    u.*,
+    CASE
+      WHEN COALESCE(u.status, 0) < 200 OR COALESCE(u.status, 0) >= 300
+        OR COALESCE(BTRIM(u.error_code), '') <> ''
+        OR COALESCE(u.attempt_count, 1) > 1
+        OR COALESCE(u.upstream_status, 200) >= 400
+      THEN 1::smallint
+      WHEN COALESCE(u.duration_ms, 0) >= 30000 OR COALESCE(u.actual_cost, 0) >= 0.5
+      THEN 2::smallint
+      ELSE 3::smallint
+    END AS sample_priority,
+    CASE
+      WHEN COALESCE(u.status, 0) < 200 OR COALESCE(u.status, 0) >= 300
+        OR COALESCE(BTRIM(u.error_code), '') <> ''
+        OR COALESCE(u.upstream_status, 200) >= 400
+      THEN 'error'
+      WHEN COALESCE(u.attempt_count, 1) > 1
+      THEN 'retry'
+      WHEN COALESCE(u.duration_ms, 0) >= 30000
+      THEN 'slow'
+      WHEN COALESCE(u.actual_cost, 0) >= 0.5
+      THEN 'high_cost'
+      ELSE 'normal'
+    END AS sample_reason
+  FROM usage_logs u
+  WHERE u.created_at >= $1
+    AND u.created_at < $2
+    AND u.request_id IS NOT NULL
+    AND BTRIM(u.request_id) <> ''
+),
+scoped_raw AS (
+  {scoped}
+),
+prio_ranked AS (
+  SELECT
+    sr.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY sr.scope_kind, sr.scope_key, sr.sample_priority
+      ORDER BY
+        CASE WHEN sr.sample_priority = 3 THEN hashtext(sr.request_id) ELSE 0 END ASC,
+        sr.created_at DESC,
+        sr.id DESC
+    ) AS prio_rn
+  FROM scoped_raw sr
+),
+capped AS (
+  SELECT
+    pr.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY pr.scope_kind, pr.scope_key
+      ORDER BY
+        CASE
+          WHEN pr.sample_priority = 1 AND pr.prio_rn <= $3 THEN 0
+          WHEN pr.sample_priority = 2 AND pr.prio_rn <= $4 THEN 1
+          ELSE 2
+        END ASC,
+        CASE WHEN pr.sample_priority = 3 THEN hashtext(pr.request_id) ELSE 0 END ASC,
+        pr.created_at DESC,
+        pr.id DESC
+    ) AS scope_rn
+  FROM prio_ranked pr
+),
+picked AS (
+  SELECT * FROM capped WHERE scope_rn <= $5
+),
+dedup_rows AS (
+  SELECT DISTINCT ON (request_id) *
+  FROM picked
+  ORDER BY request_id, sample_priority ASC, created_at DESC, id DESC
+),
+ins_archive AS (
+  INSERT INTO usage_logs_archive (
+    id, request_id, created_at, sample_priority, sample_reason,
+    log_mode, method, path, protocol, via,
+    model, requested_model, upstream_model, model_mismatch,
+    stream, has_tools, status, upstream_status, upstream_type,
+    final_state, stop_reason, intercept, jev_state,
+    attempt_count, error_code, error_message, error_details,
+    duration_ms, first_byte_ms, first_token_ms, generation_ms,
+    api_key_kind, api_key_id, user_id, group_id,
+    vm_id, vm_owner_user_id, account_id, final_account_id, usage_account_id,
+    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+    total_cost, actual_cost, image_cost, pricing_model, rate_multiplier,
+    service_tier, speed, long_context, reasoning_effort, actual_reasoning_effort,
+    session_id, outbound_session_id, scheduler_session_id, inbound_device_id, ip_address
+  )
+  SELECT
+    id, request_id, created_at, sample_priority, sample_reason,
+    log_mode, method, path, protocol, via,
+    model, requested_model, upstream_model, model_mismatch,
+    stream, has_tools, status, upstream_status, upstream_type,
+    final_state, stop_reason, LEFT(intercept, 1024), LEFT(jev_state, 1024),
+    attempt_count, error_code, LEFT(error_message, 512), LEFT(error_details, 1024),
+    duration_ms, first_byte_ms, first_token_ms, generation_ms,
+    api_key_kind, api_key_id, user_id, group_id,
+    vm_id, vm_owner_user_id, account_id, final_account_id, usage_account_id,
+    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+    total_cost, actual_cost, image_cost, pricing_model, rate_multiplier,
+    service_tier, speed, long_context, reasoning_effort, actual_reasoning_effort,
+    session_id, outbound_session_id, scheduler_session_id, inbound_device_id, ip_address
+  FROM dedup_rows
+  ON CONFLICT (request_id) DO NOTHING
+  RETURNING 1
+),
+ins_scopes AS (
+  INSERT INTO usage_logs_archive_scopes (
+    scope_kind, scope_key, request_id, created_at, sample_priority
+  )
+  SELECT scope_kind, scope_key, request_id, created_at, sample_priority
+  FROM picked
+  ON CONFLICT (scope_kind, scope_key, request_id) DO NOTHING
+  RETURNING 1
+),
+adv_cursor AS (
+  INSERT INTO settings (key, value, updated_at)
+  VALUES ($6, $7, $8)
+  ON CONFLICT (key) DO UPDATE SET
+    value = CASE
+      WHEN settings.value IS NULL
+        OR settings.value IN ('', 'null', 'false', '0')
+        OR settings.value < EXCLUDED.value
+      THEN EXCLUDED.value
+      ELSE settings.value
+    END,
+    updated_at = EXCLUDED.updated_at
+  RETURNING 1
+)
+SELECT
+  (SELECT COUNT(*)::bigint FROM ins_archive) AS archived_rows,
+  (SELECT COUNT(*)::bigint FROM ins_scopes) AS archived_scopes
+"
+    )
+}
+
+const CTID_DELETE_EXPIRED_ARCHIVE_SCOPES_SQL: &str = "
+DELETE FROM usage_logs_archive_scopes
+WHERE ctid IN (
+  SELECT ctid FROM usage_logs_archive_scopes WHERE created_at < $1 LIMIT $2
+)
+";
+
+const CTID_DELETE_EXPIRED_ARCHIVE_ROWS_SQL: &str = "
+DELETE FROM usage_logs_archive
+WHERE ctid IN (
+  SELECT ctid FROM usage_logs_archive WHERE created_at < $1 LIMIT $2
+)
+";
+
+const FIND_OVERFLOW_ARCHIVE_SCOPES_SQL: &str = "
+SELECT scope_kind, scope_key
+FROM usage_logs_archive_scopes
+GROUP BY scope_kind, scope_key
+HAVING COUNT(*) > $1
+LIMIT $2
+";
+
+const TRIM_OVERFLOW_ARCHIVE_SCOPES_SQL: &str = "
+WITH per_day AS (
+  SELECT
+    scope_kind,
+    scope_key,
+    request_id,
+    created_at,
+    ROW_NUMBER() OVER (
+      PARTITION BY scope_kind, scope_key, LEFT(created_at, 10)
+      ORDER BY sample_priority ASC, created_at DESC, request_id DESC
+    ) AS day_rn
+  FROM usage_logs_archive_scopes
+  WHERE (scope_kind, scope_key) IN (
+    SELECT * FROM UNNEST($1::text[], $2::text[])
+  )
+),
+ranked AS (
+  SELECT
+    scope_kind,
+    scope_key,
+    request_id,
+    ROW_NUMBER() OVER (
+      PARTITION BY scope_kind, scope_key
+      ORDER BY day_rn ASC, created_at DESC, request_id DESC
+    ) AS keep_rn
+  FROM per_day
+)
+DELETE FROM usage_logs_archive_scopes s
+USING ranked r
+WHERE s.scope_kind = r.scope_kind
+  AND s.scope_key = r.scope_key
+  AND s.request_id = r.request_id
+  AND r.keep_rn > $3
+";
+
+const CTID_GC_ORPHAN_ARCHIVE_ROWS_SQL: &str = "
+DELETE FROM usage_logs_archive
+WHERE ctid IN (
+  SELECT a.ctid
+  FROM usage_logs_archive a
+  WHERE NOT EXISTS (
+    SELECT 1 FROM usage_logs_archive_scopes s WHERE s.request_id = a.request_id
+  )
+  LIMIT $1
+)
+";
+
+const CTID_DELETE_OLD_BILLING_OPS_SQL: &str = "
+DELETE FROM billing_applied_ops
+WHERE ctid IN (
+  SELECT b.ctid
+  FROM billing_applied_ops b
+  WHERE b.applied_at < $1
+    AND NOT EXISTS (
+      SELECT 1 FROM request_quota_holds h WHERE h.op_id = b.op_id
+    )
+  LIMIT $2
+)
+";
+
+const CTID_DELETE_OLD_NOTIFY_DELIVERIES_SQL: &str = "
+DELETE FROM notify_deliveries
+WHERE ctid IN (
+  SELECT ctid FROM notify_deliveries WHERE created_at < $1 LIMIT $2
+)
+";
+
+const CTID_DELETE_OLD_JEV_USAGE_EVENTS_SQL: &str = "
+DELETE FROM jev_usage_events
+WHERE ctid IN (
+  SELECT ctid FROM jev_usage_events WHERE created_at < $1 LIMIT $2
+)
+";
+
+const CTID_DELETE_DELIVERED_AFO_OUTBOX_SQL: &str = "
+DELETE FROM afo_sync_outbox
+WHERE ctid IN (
+  SELECT ctid
+  FROM afo_sync_outbox
+  WHERE status = 'delivered'
+    AND COALESCE(delivered_at, created_at) < ($1::text)::timestamptz
+  LIMIT $2
+)
+";
+
+const CTID_DELETE_LEGACY_SCHEDULER_OUTBOX_SQL: &str = "
+DELETE FROM scheduler_outbox
+WHERE ctid IN (
+  SELECT ctid FROM scheduler_outbox WHERE created_at < NOW() - INTERVAL '24 hours' LIMIT $1
+)
+";
+
+const CTID_DELETE_LEGACY_AUTH_OUTBOX_SQL: &str = "
+DELETE FROM auth_cache_invalidation_outbox
+WHERE ctid IN (
+  SELECT ctid FROM auth_cache_invalidation_outbox WHERE created_at < NOW() - INTERVAL '24 hours' LIMIT $1
+)
+";
 
 const CTID_DELETE_OLD_DEBUG_SQL: &str = "
 WITH doomed AS (
@@ -561,6 +1080,262 @@ pub async fn run_retention_cleanup(c: &Client, cfg: &CleanupOptions) -> Result<V
     out.map_err(err)
 }
 
+async fn compact_usage_logs_to_archive(
+    c: &Client,
+    cfg: &CleanupOptions,
+    effective_usage_cutoff: &str,
+) -> Result<(Option<String>, i64, i64, i64), PgError> {
+    let cutoff_ms = match vm2_core::jscompat_local::time::date_parse(effective_usage_cutoff)
+        .filter(|ms| ms.is_finite())
+    {
+        Some(ms) => ms,
+        None => return Ok((None, 0, 0, 0)),
+    };
+    let archive_floor_ms = vm2_core::jscompat_local::time::date_parse(&cfg.archive_cutoff)
+        .filter(|ms| ms.is_finite())
+        .unwrap_or(0.0);
+
+    let existing_raw = c
+        .query_opt(
+            "SELECT value FROM settings WHERE key = $1",
+            &[&COMPACTED_THROUGH_KEY],
+        )
+        .await?
+        .and_then(|r| r.try_get::<_, Option<String>>("value").ok().flatten());
+    let mut cursor_ms = parse_setting_iso_ms(existing_raw.as_deref());
+
+    if let Some(ms) = cursor_ms {
+        if ms >= cutoff_ms {
+            let iso = vm2_jscompat::time::iso_millis(ms)
+                .unwrap_or_else(|| effective_usage_cutoff.to_owned());
+            return Ok((Some(iso), 0, 0, 0));
+        }
+    } else {
+        // Bootstrap: start from the oldest row in [archive_cutoff, effective_usage_cutoff).
+        let min_row: Option<String> = c
+            .query_opt(
+                "SELECT MIN(created_at) AS min_ts FROM usage_logs WHERE created_at >= $1 AND created_at < $2",
+                &[&cfg.archive_cutoff, &effective_usage_cutoff],
+            )
+            .await?
+            .and_then(|r| r.try_get::<_, Option<String>>("min_ts").ok().flatten())
+            .filter(|s| !s.is_empty());
+        let Some(min_iso) = min_row else {
+            // No unarchived rows in the archive window; advance cursor straight to cutoff.
+            let _ = c
+                .execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+                     ON CONFLICT (key) DO UPDATE SET
+                       value = CASE
+                         WHEN settings.value IS NULL OR settings.value IN ('', 'null', 'false', '0') OR settings.value < EXCLUDED.value
+                         THEN EXCLUDED.value ELSE settings.value END,
+                       updated_at = EXCLUDED.updated_at",
+                    &[
+                        &COMPACTED_THROUGH_KEY,
+                        &serde_json::to_string(&effective_usage_cutoff).unwrap_or_default(),
+                        &cfg.now_iso,
+                    ],
+                )
+                .await?;
+            return Ok((Some(effective_usage_cutoff.to_owned()), 0, 0, 0));
+        };
+        cursor_ms = vm2_core::jscompat_local::time::date_parse(&min_iso)
+            .filter(|ms| ms.is_finite())
+            .map(|ms| ms.max(archive_floor_ms));
+    }
+
+    let Some(mut cur_ms) = cursor_ms else {
+        return Ok((None, 0, 0, 0));
+    };
+    if cur_ms < archive_floor_ms {
+        cur_ms = archive_floor_ms;
+    }
+
+    let per_scope_cap = cfg.archive_rows_per_scope.clamp(10, 2000);
+    let p1_cap = ((per_scope_cap * 40) / 100).max(1);
+    let p2_cap = ((per_scope_cap * 20) / 100).max(1);
+    let sql = compact_usage_slice_sql(cfg.archive_scope);
+    let max_slices = cfg.compaction_max_slices.max(1);
+    let mut total_rows = 0i64;
+    let mut total_scopes = 0i64;
+    let mut slices_run = 0i64;
+    let mut last_compacted_iso: Option<String> = vm2_jscompat::time::iso_millis(cur_ms);
+
+    for _ in 0..max_slices {
+        if cur_ms >= cutoff_ms {
+            break;
+        }
+        let next_ms = (cur_ms + COMPACT_SLICE_MS).min(cutoff_ms);
+        let Some(slice_start) = vm2_jscompat::time::iso_millis(cur_ms) else {
+            break;
+        };
+        let slice_end = if (next_ms - cutoff_ms).abs() < 1.0 {
+            effective_usage_cutoff.to_owned()
+        } else {
+            match vm2_jscompat::time::iso_millis(next_ms) {
+                Some(s) => s,
+                None => break,
+            }
+        };
+        let slice_end_json = serde_json::to_string(&slice_end).unwrap_or_default();
+        let row = match c
+            .query_one(
+                &sql,
+                &[
+                    &slice_start,
+                    &slice_end,
+                    &p1_cap,
+                    &p2_cap,
+                    &per_scope_cap,
+                    &COMPACTED_THROUGH_KEY,
+                    &slice_end_json,
+                    &cfg.now_iso,
+                ],
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if missing_table(&e) => return Ok((None, total_rows, total_scopes, slices_run)),
+            Err(e) => return Err(e),
+        };
+        total_rows += row.try_get::<_, i64>("archived_rows").unwrap_or(0);
+        total_scopes += row.try_get::<_, i64>("archived_scopes").unwrap_or(0);
+        slices_run += 1;
+        cur_ms = next_ms;
+        last_compacted_iso = Some(slice_end);
+    }
+
+    Ok((last_compacted_iso, total_rows, total_scopes, slices_run))
+}
+
+async fn prune_and_trim_usage_logs_archive(
+    c: &Client,
+    cfg: &CleanupOptions,
+) -> Result<(i64, i64, i64), PgError> {
+    // 1. Delete expired archive scopes and rows past `archive_cutoff`.
+    let mut expired = 0i64;
+    for _ in 0..HYGIENE_MAX_BATCHES {
+        let n = match c
+            .execute(
+                CTID_DELETE_EXPIRED_ARCHIVE_SCOPES_SQL,
+                &[&cfg.archive_cutoff, &cfg.batch_size],
+            )
+            .await
+        {
+            Ok(n) => n as i64,
+            Err(e) if missing_table(&e) => return Ok((0, 0, 0)),
+            Err(e) => return Err(e),
+        };
+        if n <= 0 {
+            break;
+        }
+        expired += n;
+        if n < cfg.batch_size {
+            break;
+        }
+    }
+    for _ in 0..HYGIENE_MAX_BATCHES {
+        let n = match c
+            .execute(
+                CTID_DELETE_EXPIRED_ARCHIVE_ROWS_SQL,
+                &[&cfg.archive_cutoff, &cfg.batch_size],
+            )
+            .await
+        {
+            Ok(n) => n as i64,
+            Err(e) if missing_table(&e) => return Ok((expired, 0, 0)),
+            Err(e) => return Err(e),
+        };
+        if n <= 0 {
+            break;
+        }
+        if n < cfg.batch_size {
+            break;
+        }
+    }
+
+    // 2. Cross-day Round-Robin trim for scopes exceeding target * 1.2 (20% hysteresis).
+    let target = cfg.archive_rows_per_scope.clamp(10, 2000);
+    let trigger = ((target * 6) / 5).max(target + 1);
+    let mut trimmed = 0i64;
+    for _ in 0..10 {
+        let overflow = match c
+            .query(
+                FIND_OVERFLOW_ARCHIVE_SCOPES_SQL,
+                &[&trigger, &ARCHIVE_TRIM_SCOPE_BATCH],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if missing_table(&e) => break,
+            Err(e) => return Err(e),
+        };
+        if overflow.is_empty() {
+            break;
+        }
+        let kinds: Vec<String> = overflow.iter().map(|r| r.get(0)).collect();
+        let keys: Vec<String> = overflow.iter().map(|r| r.get(1)).collect();
+        let n = c
+            .execute(TRIM_OVERFLOW_ARCHIVE_SCOPES_SQL, &[&kinds, &keys, &target])
+            .await? as i64;
+        trimmed += n;
+        if (overflow.len() as i64) < ARCHIVE_TRIM_SCOPE_BATCH || n <= 0 {
+            break;
+        }
+    }
+
+    // 3. Garbage-collect orphaned `usage_logs_archive` sample rows.
+    let mut orphan_gc = 0i64;
+    for _ in 0..HYGIENE_MAX_BATCHES {
+        let n = match c
+            .execute(CTID_GC_ORPHAN_ARCHIVE_ROWS_SQL, &[&cfg.batch_size])
+            .await
+        {
+            Ok(n) => n as i64,
+            Err(e) if missing_table(&e) => break,
+            Err(e) => return Err(e),
+        };
+        if n <= 0 {
+            break;
+        }
+        orphan_gc += n;
+        if n < cfg.batch_size {
+            break;
+        }
+    }
+
+    Ok((expired, trimmed, orphan_gc))
+}
+
+async fn batch_delete_optional(
+    c: &Client,
+    sql: &str,
+    cutoff: Option<&str>,
+    batch_size: i64,
+    max_batches: i64,
+) -> Result<i64, PgError> {
+    let mut total = 0i64;
+    for _ in 0..max_batches {
+        let res = match cutoff {
+            Some(cut) => c.execute(sql, &[&cut, &batch_size]).await,
+            None => c.execute(sql, &[&batch_size]).await,
+        };
+        let n = match res {
+            Ok(n) => n as i64,
+            Err(e) if missing_table(&e) => return Ok(total),
+            Err(e) => return Err(e),
+        };
+        if n <= 0 {
+            break;
+        }
+        total += n;
+        if n < batch_size {
+            break;
+        }
+    }
+    Ok(total)
+}
+
 async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> {
     // 0. Snapshot logs still referenced by active ban/refusal records before pruning.
     let refusal_evidence_archived =
@@ -619,11 +1394,74 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
                 (None, false, Some(reason))
             }
         };
+    let effective_attempts_cutoff =
+        resolve_effective_usage_cutoff(&cfg.attempts_cutoff, wm_at.as_deref(), v2_wm.as_deref())
+            .ok()
+            .map(|(cutoff, _)| cutoff);
+
+    // 0c. Compact expiring `usage_logs` into `usage_logs_archive` + `usage_logs_archive_scopes`
+    //     before hot deletion; clamp hot delete boundary to compacted cursor so uncompacted slices
+    //     are never lost.
+    let (mut archive_compacted_rows, mut archive_compacted_scopes, mut archive_compacted_slices) =
+        (0i64, 0i64, 0i64);
+    let mut compacted_through: Option<String> = None;
+    let effective_delete_cutoff: Option<String> = if let Some(ref uc) = effective_usage_cutoff {
+        if cfg.archive_enabled {
+            match compact_usage_logs_to_archive(c, cfg, uc).await {
+                Ok((Some(ct), rows, scopes, slices)) => {
+                    archive_compacted_rows = rows;
+                    archive_compacted_scopes = scopes;
+                    archive_compacted_slices = slices;
+                    let clamped = if ct.as_str() < uc.as_str() {
+                        ct.clone()
+                    } else {
+                        uc.clone()
+                    };
+                    compacted_through = Some(ct);
+                    Some(clamped)
+                }
+                Ok((None, rows, scopes, slices)) => {
+                    // Archive table missing (older test schema): fall back to normal usage cutoff.
+                    archive_compacted_rows = rows;
+                    archive_compacted_scopes = scopes;
+                    archive_compacted_slices = slices;
+                    Some(uc.clone())
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            Some(uc.clone())
+        }
+    } else {
+        None
+    };
+
+    // 0d. Solidify overlapping Codex lifecycles from hot logs before deleting them.
+    let codex_lifecycles_solidified = if let Some(delete_cutoff) =
+        effective_delete_cutoff.as_deref()
+    {
+        match vm2_store::repos::credential_lifecycles::CredentialLifecyclesRepo::persist_misattributed_codex_before_prune(
+            c,
+            delete_cutoff,
+        )
+        .await
+        {
+            Ok(n) => n as i64,
+            Err(vm2_store::StoreError::Db(ref e)) if missing_table(e) => 0,
+            Err(e) => {
+                tracing::warn!(error = %e, "[request-log] codex pre-prune lifecycle solidification skipped");
+                0
+            }
+        }
+    } else {
+        0
+    };
 
     // 1. Archive & delete expired usage_logs in ctid-bounded atomic batches.
     let usage_sql = ctid_archive_and_delete_usage_sql();
     let (mut usage_deleted, mut usage_batches) = (0i64, 0i64);
-    if let Some(usage_cutoff) = effective_usage_cutoff.as_deref() {
+    let mut usage_drained = true;
+    if let Some(usage_cutoff) = effective_delete_cutoff.as_deref() {
         for _ in 0..cfg.max_batches {
             let n = count_of(c, &usage_sql, &[&usage_cutoff, &cfg.batch_size]).await?;
             if n <= 0 {
@@ -635,11 +1473,25 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
                 break;
             }
         }
+        if usage_batches >= cfg.max_batches {
+            // Check whether backlog remains so we never jump `usage_logs_pruned_through` past
+            // undeleted rows on >1M backlogs.
+            let more = c
+                .query_opt(
+                    "SELECT 1 FROM usage_logs WHERE created_at < $1 LIMIT 1",
+                    &[&usage_cutoff],
+                )
+                .await?;
+            if more.is_some() {
+                usage_drained = false;
+            }
+        }
     }
 
-    // 2. Monotonically advance `settings.usage_logs_pruned_through`.
+    // 2. Monotonically advance `settings.usage_logs_pruned_through` only when fully drained.
     if usage_deleted > 0
-        && let Some(usage_cutoff) = effective_usage_cutoff.as_deref()
+        && usage_drained
+        && let Some(usage_cutoff) = effective_delete_cutoff.as_deref()
     {
         let prev = c
             .query_opt(
@@ -689,52 +1541,67 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
         }
     }
 
-    // 4. Trim oldest request_log_debug rows past maxBytes.
+    // 4. Trim oldest request_log_debug rows past maxBytes (with pg_total_relation_size fast-path
+    //    to avoid scanning/decompressing TOAST every 10 minutes when well under budget).
     let mut debug_by_size = 0i64;
     if cfg.max_bytes > 0 {
-        let cut = c
-            .query_opt(DEBUG_SIZE_CUTOFF_SQL, &[&cfg.max_bytes])
-            .await?;
-        let ts = cut
-            .as_ref()
-            .and_then(|r| r.try_get::<_, Option<String>>("cutoff_ts").ok().flatten())
-            .filter(|s| !s.is_empty());
-        let rid = cut
-            .as_ref()
-            .and_then(|r| {
-                r.try_get::<_, Option<String>>("cutoff_request_id")
-                    .ok()
-                    .flatten()
-            })
-            .filter(|s| !s.is_empty());
-        if let (Some(ts), Some(rid)) = (ts, rid) {
-            for _ in 0..cfg.max_batches {
-                let n = count_of(
-                    c,
-                    CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL,
-                    &[&ts, &rid, &cfg.batch_size, &cfg.now_iso],
-                )
+        let rel_bytes = c
+            .query_opt(
+                "SELECT pg_total_relation_size('request_log_debug'::regclass)::bigint AS total_bytes",
+                &[],
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.try_get::<_, Option<i64>>("total_bytes").ok().flatten());
+        // Account for up to ~4x TOAST compression on JSON payloads before skipping the exact scan.
+        let fast_skip_threshold = cfg.max_bytes / 4;
+        let needs_size_scan = rel_bytes.is_none_or(|bytes| bytes > fast_skip_threshold);
+        if needs_size_scan {
+            let cut = c
+                .query_opt(DEBUG_SIZE_CUTOFF_SQL, &[&cfg.max_bytes])
                 .await?;
-                if n <= 0 {
-                    break;
-                }
-                debug_by_size += n;
-                debug_batches += 1;
-                if n < cfg.batch_size {
-                    break;
+            let ts = cut
+                .as_ref()
+                .and_then(|r| r.try_get::<_, Option<String>>("cutoff_ts").ok().flatten())
+                .filter(|s| !s.is_empty());
+            let rid = cut
+                .as_ref()
+                .and_then(|r| {
+                    r.try_get::<_, Option<String>>("cutoff_request_id")
+                        .ok()
+                        .flatten()
+                })
+                .filter(|s| !s.is_empty());
+            if let (Some(ts), Some(rid)) = (ts, rid) {
+                for _ in 0..cfg.max_batches {
+                    let n = count_of(
+                        c,
+                        CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL,
+                        &[&ts, &rid, &cfg.batch_size, &cfg.now_iso],
+                    )
+                    .await?;
+                    if n <= 0 {
+                        break;
+                    }
+                    debug_by_size += n;
+                    debug_batches += 1;
+                    if n < cfg.batch_size {
+                        break;
+                    }
                 }
             }
         }
     }
 
-    // 5. Delete expired request_attempts rows (aligned with effective_usage_cutoff).
+    // 5. Delete expired request_attempts rows using independent `attempts_retain_days`.
     let (mut attempts_deleted, mut attempts_batches) = (0i64, 0i64);
-    if let Some(usage_cutoff) = effective_usage_cutoff.as_deref() {
+    if let Some(attempts_cutoff) = effective_attempts_cutoff.as_deref() {
         for _ in 0..cfg.max_batches {
             let n = c
                 .execute(
                     CTID_DELETE_OLD_ATTEMPTS_SQL,
-                    &[&usage_cutoff, &cfg.batch_size],
+                    &[&attempts_cutoff, &cfg.batch_size],
                 )
                 .await? as i64;
             if n <= 0 {
@@ -755,23 +1622,110 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
         Err(e) => return Err(e),
     };
 
-    Ok(json!({
+    // 7. Expire (> archive_retain_days), cross-day trim (~100 rows/scope), and orphan-GC archive.
+    let (archive_expired, archive_trimmed, archive_orphan_gc) =
+        prune_and_trim_usage_logs_archive(c, cfg).await?;
+
+    // 8. Prune old billing idempotency ledger rows (keeping any active quota hold op_ids).
+    let billing_ops_pruned = batch_delete_optional(
+        c,
+        CTID_DELETE_OLD_BILLING_OPS_SQL,
+        Some(&cfg.billing_ops_cutoff),
+        cfg.batch_size,
+        HYGIENE_MAX_BATCHES,
+    )
+    .await?;
+
+    // 9. Prune unified audit & delivered/legacy outbox tables.
+    let notify_deliveries_pruned = batch_delete_optional(
+        c,
+        CTID_DELETE_OLD_NOTIFY_DELIVERIES_SQL,
+        Some(&cfg.audit_cutoff),
+        cfg.batch_size,
+        HYGIENE_MAX_BATCHES,
+    )
+    .await?;
+    let jev_events_pruned = batch_delete_optional(
+        c,
+        CTID_DELETE_OLD_JEV_USAGE_EVENTS_SQL,
+        Some(&cfg.audit_cutoff),
+        cfg.batch_size,
+        HYGIENE_MAX_BATCHES,
+    )
+    .await?;
+    let afo_outbox_pruned = batch_delete_optional(
+        c,
+        CTID_DELETE_DELIVERED_AFO_OUTBOX_SQL,
+        Some(&cfg.audit_cutoff),
+        cfg.batch_size,
+        HYGIENE_MAX_BATCHES,
+    )
+    .await?;
+    let legacy_scheduler_outbox_pruned = batch_delete_optional(
+        c,
+        CTID_DELETE_LEGACY_SCHEDULER_OUTBOX_SQL,
+        None,
+        cfg.batch_size,
+        HYGIENE_MAX_BATCHES,
+    )
+    .await?;
+    let legacy_auth_outbox_pruned = batch_delete_optional(
+        c,
+        CTID_DELETE_LEGACY_AUTH_OUTBOX_SQL,
+        None,
+        cfg.batch_size,
+        HYGIENE_MAX_BATCHES,
+    )
+    .await?;
+
+    let summary = json!({
         "skipped": false,
+        "ran_at": cfg.now_iso,
         "usage_logs": usage_deleted,
         "request_log_debug": debug_by_age + debug_by_size,
         "request_attempts": attempts_deleted,
         "debug_by_age": debug_by_age,
         "debug_by_size": debug_by_size,
         "usage_batches": usage_batches,
+        "usage_drained": usage_drained,
         "debug_batches": debug_batches,
         "attempts_batches": attempts_batches,
         "refusal_evidence_archived": refusal_evidence_archived,
         "refusal_evidence_pruned": refusal_evidence_pruned,
         "usage_prune_skipped": effective_usage_cutoff.is_none(),
         "usage_prune_skip_reason": usage_prune_skip_reason,
-        "effective_usage_cutoff": effective_usage_cutoff,
+        "effective_usage_cutoff": effective_delete_cutoff,
+        "effective_attempts_cutoff": effective_attempts_cutoff,
         "usage_cutoff_clamped": usage_cutoff_clamped,
-    }))
+        "compacted_through": compacted_through,
+        "archive_compacted_rows": archive_compacted_rows,
+        "archive_compacted_scopes": archive_compacted_scopes,
+        "archive_compacted_slices": archive_compacted_slices,
+        "archive_expired": archive_expired,
+        "archive_trimmed": archive_trimmed,
+        "archive_orphan_gc": archive_orphan_gc,
+        "codex_lifecycles_solidified": codex_lifecycles_solidified,
+        "billing_ops_pruned": billing_ops_pruned,
+        "notify_deliveries_pruned": notify_deliveries_pruned,
+        "jev_events_pruned": jev_events_pruned,
+        "afo_outbox_pruned": afo_outbox_pruned,
+        "legacy_outbox_pruned": legacy_scheduler_outbox_pruned + legacy_auth_outbox_pruned,
+    });
+
+    // 10. Best-effort persist last run summary for `/api/panel/database/metrics`.
+    let _ = c
+        .execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+            &[
+                &RETENTION_LAST_SUMMARY_KEY,
+                &serde_json::to_string(&summary).unwrap_or_default(),
+                &cfg.now_iso,
+            ],
+        )
+        .await;
+
+    Ok(summary)
 }
 
 /// Remove legacy `YYYY-MM-DD*` entries whose day starts before `now - days`.
@@ -1657,6 +2611,236 @@ mod tests {
             assert!(fx.has_row(id).await, "{id} row");
         }
         assert!(outside.exists() && elsewhere.join("secret").exists());
+        fx.drop_schema().await;
+    }
+
+    #[test]
+    fn retention_config_defaults_and_clamping() {
+        let cfg = RetentionConfig::from_env(&vm2_core::EnvMap::default());
+        assert_eq!(cfg.retain_days, 7.0);
+        assert_eq!(cfg.debug_retain_days, 3.0);
+        assert_eq!(cfg.attempts_retain_days, 3.0);
+        assert_eq!(cfg.audit_retain_days, 7.0);
+        assert!(cfg.archive_enabled);
+        assert_eq!(cfg.archive_retain_days, 30.0);
+        assert_eq!(cfg.archive_rows_per_scope, 100);
+        assert_eq!(cfg.archive_scope, ArchiveScope::User);
+
+        let mut clamped = cfg;
+        clamped.apply(&json!({
+            "retain_days": 1,
+            "debug_retain_days": 7,
+            "attempts_retain_days": 7,
+            "archive_retain_days": 30,
+            "archive_rows_per_scope": 100,
+            "archive_scope": "user_and_slot"
+        }));
+        assert_eq!(clamped.retain_days, 1.0);
+        assert_eq!(clamped.debug_retain_days, 1.0);
+        assert_eq!(clamped.attempts_retain_days, 1.0);
+        assert_eq!(clamped.archive_retain_days, 30.0);
+        assert_eq!(clamped.archive_scope, ArchiveScope::UserAndSlot);
+    }
+
+    #[tokio::test]
+    async fn pg_tiered_compaction_archives_per_user_with_free_and_prunes_hygiene_tables() {
+        let Some(fx) = EvidenceFixture::new("tiered_archive").await else {
+            return;
+        };
+        let c = fx.store.db().write().await.unwrap();
+        let now_iso = fx.iso(0);
+        // Set dashboard watermarks to `now` so pruning is permitted.
+        c.execute(
+            "INSERT INTO usage_dashboard_aggregation_watermark (id, last_aggregated_at, last_aggregated_id, updated_at)
+             VALUES (1, $1, 'wm-1', NOW())
+             ON CONFLICT (id) DO UPDATE SET last_aggregated_at = EXCLUDED.last_aggregated_at",
+            &[&now_iso],
+        )
+        .await
+        .unwrap();
+        c.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[
+                &V2_WATERMARK_KEY,
+                &serde_json::to_string(&now_iso).unwrap(),
+                &now_iso,
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Seed user A: 140 expired rows across 2 archived days (days 9 and 10 ago), mix of free
+        // 200s, paid 200s, and 500 errors. Seed user B: 25 expired free 200 rows. Plus 5 fresh rows
+        // (1 day ago) that must remain in hot `usage_logs`.
+        for i in 0..140i64 {
+            let day = if i < 70 { 10 } else { 9 };
+            let ts = vm2_jscompat::time::iso_millis(
+                fx.now_ms - day as f64 * 86_400_000.0 + (i as f64) * 1000.0,
+            )
+            .unwrap();
+            let is_err = i % 20 == 0;
+            let status = if is_err { 500 } else { 200 };
+            let cost = if is_err || i % 2 == 0 { 0.0 } else { 0.05 };
+            let err_code: Option<&str> = is_err.then_some("upstream_error");
+            let id = format!("ua-{i:04}");
+            c.execute(
+                "INSERT INTO usage_logs (id, request_id, created_at, user_id, api_key_id, vm_id, account_id, status, error_code, total_cost, actual_cost, input_tokens, output_tokens)
+                 VALUES ($1, $1, $2, 'user-a', 'key-a', 'vm-01', 'acct-a', $3, $4, $5, $5, 10, 5)",
+                &[&id, &ts, &status, &err_code, &cost],
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..25i64 {
+            let ts = vm2_jscompat::time::iso_millis(
+                fx.now_ms - 10.0 * 86_400_000.0 + (i as f64) * 1000.0,
+            )
+            .unwrap();
+            let id = format!("ub-{i:04}");
+            c.execute(
+                "INSERT INTO usage_logs (id, request_id, created_at, user_id, api_key_id, vm_id, account_id, status, total_cost, actual_cost, input_tokens, output_tokens)
+                 VALUES ($1, $1, $2, 'user-b', 'key-b', 'vm-02', 'acct-b', 200, 0.0, 0.0, 0, 0)",
+                &[&id, &ts],
+            )
+            .await
+            .unwrap();
+        }
+        for i in 0..5i64 {
+            let ts = fx.iso(1);
+            let id = format!("hot-{i:04}");
+            c.execute(
+                "INSERT INTO usage_logs (id, request_id, created_at, user_id, api_key_id, vm_id, status, total_cost, actual_cost)
+                 VALUES ($1, $1, $2, 'user-a', 'key-a', 'vm-01', 200, 0.01, 0.01)",
+                &[&id, &ts],
+            )
+            .await
+            .unwrap();
+        }
+
+        // Seed request_attempts at 5 days ago (must be pruned by attempts_retain_days=3 while
+        // usage_logs retain_days=7 keeps 5-day usage_logs) and 1 day ago (must survive).
+        let five_days_ago = fx.iso(5);
+        let one_day_ago = fx.iso(1);
+        c.execute(
+            "INSERT INTO request_attempts (request_id, attempt_no, started_at) VALUES ('att-old', 1, $1), ('att-new', 1, $2)",
+            &[&five_days_ago, &one_day_ago],
+        )
+        .await
+        .unwrap();
+
+        // Seed billing_applied_ops: one >35d old (pruned), one >35d old with active hold (kept), one fresh (kept).
+        let old_op_ts = fx.iso(35);
+        c.execute(
+            "INSERT INTO api_keys (id, key) VALUES ('k1', 'sk-test-retention-k1')",
+            &[],
+        )
+        .await
+        .unwrap();
+        c.execute(
+            "INSERT INTO billing_applied_ops (op_id, api_key_id, applied_at)
+             VALUES ('req:op-old-free', 'k1', $1), ('req:op-old-held', 'k1', $1), ('req:op-fresh', 'k1', $2)",
+            &[&old_op_ts, &one_day_ago],
+        )
+        .await
+        .unwrap();
+        c.execute(
+            "INSERT INTO request_quota_holds (op_id, api_key_id, request_id)
+             VALUES ('req:op-old-held', 'k1', 'req-held-1')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let cfg = RetentionConfig::from_env(&vm2_core::EnvMap::default());
+        let mut opts = CleanupOptions::resolve(&cfg, fx.now_ms);
+        opts.compaction_max_slices = 16;
+        // Run cleanup pass.
+        let res = run_retention_cleanup(&c, &opts).await.unwrap();
+        assert_eq!(res["skipped"], json!(false));
+
+        // 1. Hot usage_logs kept only the 5 fresh rows; expired rows moved to lifetime archive.
+        let hot_cnt: i64 = c
+            .query_one("SELECT COUNT(*)::bigint FROM usage_logs", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(hot_cnt, 5);
+
+        let (acct_b_reqs, acct_b_billed): (i64, i64) = {
+            let row = c
+                .query_one(
+                    "SELECT total_requests, billed_requests FROM account_lifetime_usage_archive WHERE account_id = 'acct-b'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(acct_b_reqs, 25);
+        assert_eq!(acct_b_billed, 25, "free 200 requests must count as billed");
+
+        // 2. Cold archive kept user-a trimmed to <= 100 (across both days, preserving errors) and all 25 free rows of user-b.
+        let ua_archived: i64 = c
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM usage_logs_archive_scopes WHERE scope_kind = 'user' AND scope_key = 'u:user-a'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let ua_days: i64 = c
+            .query_one(
+                "SELECT COUNT(DISTINCT LEFT(created_at, 10))::bigint FROM usage_logs_archive_scopes WHERE scope_kind = 'user' AND scope_key = 'u:user-a'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let ua_errors: i64 = c
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM usage_logs_archive WHERE user_id = 'user-a' AND status = 500",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let ub_archived: i64 = c
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM usage_logs_archive_scopes WHERE scope_kind = 'user' AND scope_key = 'u:user-b'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(ua_archived, 100, "user-a archive trimmed to ~100 rows");
+        assert_eq!(ua_days, 2, "cross-day round-robin preserves both days");
+        assert_eq!(ua_errors, 7, "all error rows prioritized and retained");
+        assert_eq!(ub_archived, 25, "user-b free requests all retained");
+
+        // 3. Independent attempts_retain_days=3 pruned 5-day attempt while keeping 1-day attempt.
+        let rem_attempts: Vec<String> = c
+            .query(
+                "SELECT request_id FROM request_attempts ORDER BY request_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(rem_attempts, vec!["att-new"]);
+
+        // 4. billing_applied_ops pruned expired unheld op but preserved held op & fresh op.
+        let rem_ops: Vec<String> = c
+            .query("SELECT op_id FROM billing_applied_ops ORDER BY op_id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(rem_ops, vec!["req:op-fresh", "req:op-old-held"]);
+
         fx.drop_schema().await;
     }
 }

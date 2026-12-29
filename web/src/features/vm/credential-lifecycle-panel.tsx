@@ -89,6 +89,9 @@ export function CredentialLifecycleStrip({
       <span className='tabular-nums'>
         {fmtNum(reqs)} 请求
         {reqs > 0 ? ` (${successRateText(reqs, ok)})` : ''}
+        {Number(lifecycle.billed_requests || 0) > 0
+          ? ` · 计费 ${fmtNum(Number(lifecycle.billed_requests || 0))}`
+          : ''}
       </span>
       <span className='tabular-nums'>
         累计消耗{' '}
@@ -145,6 +148,7 @@ export function CredentialLifecyclePanel({
   const reqs = Number(lifecycle?.requests || 0)
   const succ = Number(lifecycle?.success_requests || 0)
   const errs = Number(lifecycle?.error_requests || 0)
+  const billedReqs = Number(lifecycle?.billed_requests || 0)
   const inTok = Number(lifecycle?.input_tokens || 0)
   const outTok = Number(lifecycle?.output_tokens || 0)
   const readTok = Number(lifecycle?.cache_read_tokens || 0)
@@ -308,6 +312,15 @@ export function CredentialLifecyclePanel({
                 </span>
               </div>
               <div className='mt-0.5 truncate text-[11px] text-muted-foreground tabular-nums'>
+                {billedReqs > 0 ? (
+                  <>
+                    计费{' '}
+                    <span className='font-medium text-foreground'>
+                      {fmtNum(billedReqs)}
+                    </span>{' '}
+                    ·{' '}
+                  </>
+                ) : null}
                 成功{' '}
                 <span className='text-[color:var(--status-ok)]'>
                   {fmtNum(succ)}
@@ -390,7 +403,17 @@ export function CredentialLifecyclePanel({
           <span className='font-mono font-medium text-foreground'>
             {' '}
             {fmtNum(aggregate.requests)} 请求
-          </span>{' '}
+          </span>
+          {Number(aggregate.billed_requests || 0) > 0 ? (
+            <>
+              {' '}
+              （计费{' '}
+              <span className='font-mono font-medium text-foreground'>
+                {fmtNum(Number(aggregate.billed_requests || 0))}
+              </span>
+              ）
+            </>
+          ) : null}{' '}
           ·{' '}
           <span className='font-mono font-medium text-foreground'>
             {fmtNum(aggregate.total_tokens)} tok
@@ -475,12 +498,24 @@ export function CredentialLifecyclePanel({
                       <td
                         data-label='请求'
                         className='py-1.5 pr-2 text-right whitespace-nowrap'
+                        title={
+                          item.billed_requests != null
+                            ? `总请求 ${fmtNum(itemReq)} · 计费请求（含免费）${fmtNum(item.billed_requests)} · 未计费 ${fmtNum(item.unbilled_requests ?? 0)}`
+                            : undefined
+                        }
                       >
-                        {fmtNum(itemReq)}
-                        {itemReq > 0 ? (
-                          <span className='ml-1 text-[10.5px] text-muted-foreground'>
-                            ({successRateText(itemReq, itemOk)})
-                          </span>
+                        <div>
+                          {fmtNum(itemReq)}
+                          {itemReq > 0 ? (
+                            <span className='ml-1 text-[10.5px] text-muted-foreground'>
+                              ({successRateText(itemReq, itemOk)})
+                            </span>
+                          ) : null}
+                        </div>
+                        {Number(item.billed_requests || 0) > 0 ? (
+                          <div className='text-[10px] text-muted-foreground'>
+                            计费 {fmtNum(Number(item.billed_requests || 0))}
+                          </div>
                         ) : null}
                       </td>
                       <td

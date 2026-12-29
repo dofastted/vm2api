@@ -70,9 +70,10 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
     let latency = health
         .ok
         .then(|| (started.elapsed().as_secs_f64() * 1e6).round() / 1e3);
-    let (mut sys, mut meta, mut sizes) = (None, None, None);
+    let (mut sys, mut meta, mut sizes, mut retention_settings, mut retention_tables) =
+        (None, None, None, None, None);
     if health.ok {
-        let (a, b, c) = tokio::join!(
+        let (a, b, c, r_settings, r_tables) = tokio::join!(
             query(
                 d,
                 "SELECT
@@ -123,10 +124,27 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
                 d,
                 "SELECT table_name, total_bytes, table_bytes, index_bytes, est_rows FROM vm2api_table_sizes() LIMIT 12"
             ),
+            query(
+                d,
+                "SELECT key, value, updated_at FROM settings WHERE key IN ('usage_logs_pruned_through', 'usage_logs_compacted_through', 'retention_last_run_summary')"
+            ),
+            query(
+                d,
+                "SELECT table_name, total_bytes, table_bytes, index_bytes, est_rows
+                 FROM vm2api_table_sizes()
+                 WHERE table_name IN (
+                   'usage_logs', 'usage_logs_archive', 'usage_logs_archive_scopes',
+                   'request_attempts', 'request_log_debug', 'credential_lifecycles',
+                   'billing_applied_ops', 'account_lifetime_usage_archive'
+                 )
+                 ORDER BY total_bytes DESC"
+            ),
         );
         sys = a.and_then(|r| r.into_iter().next());
         meta = b.and_then(|r| r.into_iter().next());
         sizes = c;
+        retention_settings = r_settings;
+        retention_tables = r_tables;
     }
     let g = |row: &Option<Value>, k: &str| row.as_ref().and_then(|r| r.get(k)).cloned();
     let db_size = num_or_null(g(&sys, "db_size_bytes").as_ref());
@@ -179,6 +197,39 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
         .map(|b| number_value((b / 8192.0).ceil()))
         .unwrap_or(Value::Null);
     let cache_metrics = d.cache.metrics_async().await;
+    let parse_setting = |rows: &Option<Vec<Value>>, key: &str| -> Value {
+        let Some(raw) = rows.as_ref().and_then(|list| {
+            list.iter()
+                .find(|r| r.get("key").and_then(Value::as_str) == Some(key))
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_str)
+        }) else {
+            return Value::Null;
+        };
+        serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+    };
+    let retention_tier_tables: Value = match &retention_tables {
+        Some(rows) => Value::Array(
+            rows.iter()
+                .map(|r| {
+                    json!({
+                        "table_name": to_js_string(r.get("table_name").unwrap_or(&Value::Null)),
+                        "total_bytes": num_or_null(r.get("total_bytes")),
+                        "table_bytes": num_or_null(r.get("table_bytes")),
+                        "index_bytes": num_or_null(r.get("index_bytes")),
+                        "est_rows": num_or_null(r.get("est_rows")),
+                    })
+                })
+                .collect(),
+        ),
+        None => Value::Null,
+    };
+    let retention_info = json!({
+        "pruned_through": parse_setting(&retention_settings, "usage_logs_pruned_through"),
+        "compacted_through": parse_setting(&retention_settings, "usage_logs_compacted_through"),
+        "last_run": parse_setting(&retention_settings, "retention_last_run_summary"),
+        "tables": retention_tier_tables,
+    });
     let mut out = json!({
         "sampled_at": iso_from_ms(d.store.now_ms()),
         "database": {
@@ -213,6 +264,7 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
             "pg_dashboard_watermark": watermark,
             "pg_pool": { "async": pool_stats(d, PoolRole::Heavy), "sync": pool_stats(d, PoolRole::Hot) },
         },
+        "retention": retention_info,
         "usage_cache": d.usage_cache_stats.read().as_ref().map(|f| f()).unwrap_or(Value::Null),
         "cache": cache_metrics,
         "usage_logs_stream": d.log_stream.metrics_snapshot(),

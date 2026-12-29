@@ -1466,10 +1466,24 @@ pub(crate) fn build_session_home_slot_busy_payload(
 pub fn emit_sideband_observability(
     obs: &Arc<dyn SidebandObservabilitySink>,
     row: &UsageLogRow,
-    _now_ms: u64,
+    now_ms: u64,
     inbound_body_json: Option<&serde_json::Value>,
 ) {
-    if let Some(delta) = CredentialLifecycleDelta::from_usage_log(row) {
+    emit_sideband_observability_with_billing(obs, row, now_ms, inbound_body_json, None, false);
+}
+
+/// Variant of [`emit_sideband_observability`] carrying explicit billing settlement flags.
+pub fn emit_sideband_observability_with_billing(
+    obs: &Arc<dyn SidebandObservabilitySink>,
+    row: &UsageLogRow,
+    _now_ms: u64,
+    inbound_body_json: Option<&serde_json::Value>,
+    is_billed: Option<bool>,
+    is_image_billed: bool,
+) {
+    if let Some(delta) =
+        CredentialLifecycleDelta::from_usage_log_with_billing(row, is_billed, is_image_billed)
+    {
         obs.record_lifecycle_delta(delta);
     }
 

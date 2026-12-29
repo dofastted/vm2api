@@ -322,6 +322,16 @@
     "rust"
    ]
   },
+  "usage_logs_archive": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "usage_logs_archive_scopes": {
+   "writers": [
+    "rust"
+   ]
+  },
   "users": {
    "writers": [
     "rust"

@@ -862,6 +862,43 @@ pub async fn list_batch(
     };
     let now = d.store.now_ms();
     let view = d.store.usage_logs_view(Some(d.muted()));
+    if filters.get("tier").and_then(Value::as_str) == Some("archive") {
+        let sessions = view.resolve_sessions(filters).await?;
+        let page = view.list_batch_excluding(filters, &sessions, &[]).await?;
+        let ids = logview::page_name_ids(&page.rows, &page.attempts);
+        let (names, continuations) = tokio::join!(
+            logview::lookup_names(&d.store, &ids),
+            logview::load_tool_continuations(&d.store, &page.rows)
+        );
+        let names = names?;
+        let mut logs =
+            logview::hydrate_with_names(&page.rows, &page.attempts, &names, &continuations);
+        for (idx, row) in logs.iter_mut().enumerate() {
+            if let Some(o) = row.as_object_mut() {
+                o.insert("in_flight".into(), Value::Bool(false));
+                o.insert("inFlight".into(), Value::Bool(false));
+                o.insert("archivedSample".into(), Value::Bool(true));
+                if let Some(reason) = page
+                    .rows
+                    .get(idx)
+                    .and_then(|raw| raw.get("sample_reason"))
+                    .and_then(Value::as_str)
+                {
+                    o.insert("sampleReason".into(), Value::String(reason.to_owned()));
+                }
+            }
+        }
+        let next_cursor = page
+            .next_cursor
+            .map(|c| json!({ "createdAt": c.created_at, "id": c.id }))
+            .unwrap_or(Value::Null);
+        return Ok(json!({
+            "logs": logs,
+            "nextCursor": next_cursor,
+            "hasMore": page.has_more,
+            "tier": "archive",
+        }));
+    }
     let mut query = filters.clone();
     let snapshot = resume_page(d, &mut query)?;
     let filters = &query;

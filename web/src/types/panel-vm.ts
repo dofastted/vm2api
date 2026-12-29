@@ -630,6 +630,9 @@ export type CredentialLifecycleOverviewSummary = {
     requests: number
     success_requests: number
     error_requests: number
+    billed_requests?: number
+    unbilled_requests?: number
+    image_billed_requests?: number
     input_tokens: number
     output_tokens: number
     cache_read_tokens: number
@@ -675,6 +678,11 @@ export type CredentialLifecycleSummary = {
   requests: number
   success_requests: number
   error_requests: number
+  billed_requests?: number
+  unbilled_requests?: number
+  image_billed_requests?: number
+  first_billed_at?: string | null
+  last_billed_at?: string | null
   status_429_count?: number
   status_401_count?: number
   status_403_count?: number
@@ -727,6 +735,11 @@ export type CredentialLifecycleAggregate = {
   requests: number
   success_requests: number
   error_requests: number
+  billed_requests?: number
+  unbilled_requests?: number
+  image_billed_requests?: number
+  first_billed_at?: string | null
+  last_billed_at?: string | null
   total_tokens: number
   input_tokens?: number
   output_tokens?: number

@@ -1047,6 +1047,49 @@ impl SlotSync for GeminiSlotSync {
         .flatten()
     }
 
+    fn lifecycle_detail(&self, env_id: &str) -> Option<Value> {
+        let canonical = canonical_gemini_slot_id(env_id);
+        let store = self.store.clone();
+        let owner = owner_of(&self.owners.read(), env_id).map(str::to_owned);
+        let now = vm2_jscompat::time::now_millis();
+        block_on_cp(async move {
+            let mut detail =
+                crate::cp_wire::panelwb::slot_lifecycle_detail(&store, &canonical, now).await?;
+            let filter_foreign = |v: &Value| -> bool {
+                !owned_by_another(
+                    v.get("owner_user_id").and_then(Value::as_str),
+                    owner.as_deref(),
+                )
+            };
+            let active_foreign = detail
+                .get("credential_lifecycle")
+                .is_some_and(|v| v.is_object() && !filter_foreign(v));
+            let agg_source_foreign = active_foreign
+                || (detail
+                    .get("credential_lifecycle")
+                    .is_none_or(Value::is_null)
+                    && detail
+                        .get("credential_history")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .is_some_and(|v| v.is_object() && !filter_foreign(v)));
+            if active_foreign {
+                detail["credential_lifecycle"] = Value::Null;
+            }
+            if agg_source_foreign {
+                detail["credential_aggregate"] = Value::Null;
+            }
+            if let Some(arr) = detail
+                .get_mut("credential_history")
+                .and_then(Value::as_array_mut)
+            {
+                arr.retain(filter_foreign);
+            }
+            Some(detail)
+        })
+        .flatten()
+    }
+
     fn billing_restarted(&self, env_id: &str) -> bool {
         let slot = [canonical_gemini_slot_id(env_id)];
         let store = self.store.clone();
