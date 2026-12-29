@@ -2544,6 +2544,70 @@ async fn reservation_and_settlement_do_not_wait_for_each_other() {
 }
 
 #[tokio::test]
+async fn reservation_locks_the_key_before_the_hold_foreign_key_check() {
+    let Some(pg) = fixture().await else { return };
+    let auth = store(&pg);
+    let mut gate = pg.pool.get().await.unwrap();
+    let mut peer = pg.pool.get().await.unwrap();
+    // A completed INSERT would already hold KEY SHARE through the foreign key,
+    // masking a missing lock in the gateway's preceding SELECT.
+    gate.batch_execute(
+        "ALTER TABLE api_keys ADD COLUMN key_mode text DEFAULT 'standard';
+         UPDATE api_keys SET quota_requests=2 WHERE id='k';
+         CREATE FUNCTION pause_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM 1 FROM api_keys WHERE id='other' FOR UPDATE;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_hold BEFORE INSERT ON request_quota_holds
+           FOR EACH ROW EXECUTE FUNCTION pause_hold()",
+    )
+    .await
+    .unwrap();
+    let tx = gate.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM api_keys WHERE id='other' FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let pending = auth.prepare_request("k", "before-fk", true);
+    tokio::pin!(pending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut pending => panic!("reservation bypassed the insert gate"),
+                blocked = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", &[]
+                ) => if blocked.unwrap().get::<_, bool>(0) { break; },
+            }
+        }
+    })
+    .await
+    .expect("reservation never reached the insert gate");
+    let edits = [
+        "UPDATE api_keys SET quota_requests=1 WHERE id='k'",
+        "DELETE FROM api_keys WHERE id='k'",
+    ];
+    for sql in edits {
+        let edit = peer.transaction().await.unwrap();
+        edit.batch_execute("SET LOCAL lock_timeout='100ms'")
+            .await
+            .unwrap();
+        let err = edit.execute(sql, &[]).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "55P03");
+        edit.rollback().await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let held = pending.await.unwrap().unwrap();
+    drop(held);
+    released(&pg).await;
+    for sql in edits {
+        assert_eq!(peer.execute(sql, &[]).await.unwrap(), 1);
+    }
+    drop((gate, peer));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn limit_cut_waits_for_an_open_reservation() {
     let Some(pg) = fixture().await else { return };
     let mut a = pg.pool.get().await.unwrap();
