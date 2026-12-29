@@ -50,6 +50,37 @@ pub const HOLD_MAINTENANCE: &str = "maintenance";
 pub const HOLD_PROXY: &str = "proxy_cooldown";
 const HOLD_REASONS: &[(&str, &str)] = &[(HOLD_MAINTENANCE, "维护中"), (HOLD_PROXY, "代理异常")];
 
+/// Panel tags are caller-chosen and reusable, including across overlapping drains.
+pub fn panel_hold_id(hold: &JsValue) -> Option<&str> {
+    if hold.get("reason")?.as_str()? != HOLD_MAINTENANCE {
+        return None;
+    }
+    hold.get("detail")?.get("panel_hold_id")?.as_str()
+}
+
+pub fn runtime_hold_tag(hold: &JsValue) -> Option<&str> {
+    if hold.get("reason")?.as_str()? != HOLD_MAINTENANCE || panel_hold_id(hold).is_some() {
+        return None;
+    }
+    hold.get("detail")?
+        .get("tag")?
+        .as_str()
+        .filter(|tag| tag.starts_with("slot-runtime:"))
+}
+
+/// Also used when an orphaned runtime hold is reaped after a restart.
+pub(crate) fn take_suspended_panel_hold(vm: &mut JsObject) -> Option<JsValue> {
+    let runtime = runtime_hold_tag(vm.get("schedule_hold")?)?;
+    let saved = vm.get("suspended_panel_hold")?;
+    if saved.get("runtime_tag")?.as_str()? != runtime {
+        return None;
+    }
+    let hold = saved.get("hold")?.clone();
+    panel_hold_id(&hold)?;
+    vm.remove("suspended_panel_hold");
+    Some(hold)
+}
+
 /// Who may lift 不可调度.
 pub const CLEAR_BY: &[&str] = &[
     "operator",
@@ -469,7 +500,11 @@ pub fn apply_clear_hold(vm: &mut JsObject, reason: &str, tag: Option<&JsValue>, 
             return;
         }
     }
-    vm.remove("schedule_hold");
+    if let Some(previous) = take_suspended_panel_hold(vm) {
+        vm.set("schedule_hold", previous);
+    } else {
+        vm.remove("schedule_hold");
+    }
     stamp(vm, now_ms);
     derive_schedule_fields(vm, true);
 }

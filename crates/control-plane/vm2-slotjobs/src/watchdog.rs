@@ -38,7 +38,7 @@ use serde_json::Value;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
 use vm2_slot::schedule_state::{
-    apply_clear_hold, apply_clear_unschedulable, migrate_schedule_record,
+    apply_clear_hold, apply_clear_unschedulable, migrate_schedule_record, runtime_hold_tag,
 };
 use vm2_slot::vm_file::Patch;
 
@@ -623,17 +623,9 @@ impl KernelWatchdog {
             return;
         }
         let hold = vm.get("schedule_hold");
-        let Some(tag) = hold
-            .and_then(|h| h.get("detail"))
-            .and_then(|d| d.get("tag"))
-            .and_then(JsValue::as_str)
-            .filter(|tag| tag.starts_with("slot-runtime:"))
-        else {
+        let Some(tag) = hold.and_then(runtime_hold_tag) else {
             return;
         };
-        if hold.and_then(|h| h.get("reason")).and_then(JsValue::as_str) != Some("maintenance") {
-            return;
-        }
         let now = self.now();
         if parse_ms(hold.and_then(|h| h.get("at"))) <= 0
             || now - parse_ms(hold.and_then(|h| h.get("at"))) < STALE_RUNTIME_LOCK_MS
@@ -654,14 +646,7 @@ impl KernelWatchdog {
                     }
                     migrate_schedule_record(record);
                     let current = record.get("schedule_hold");
-                    let same = current
-                        .and_then(|h| h.get("reason"))
-                        .and_then(JsValue::as_str)
-                        == Some("maintenance")
-                        && current
-                            .and_then(|h| h.get("detail"))
-                            .and_then(|d| d.get("tag"))
-                            == Some(&tag);
+                    let same = current.and_then(runtime_hold_tag) == tag.as_str();
                     let at = parse_ms(current.and_then(|h| h.get("at")));
                     if !same || at <= 0 || now - at < STALE_RUNTIME_LOCK_MS {
                         return Patch::Skip;
@@ -1225,12 +1210,15 @@ mod tests {
 
     #[tokio::test]
     async fn stale_runtime_hold_is_reaped_before_health_skips_and_active_hold_survives() {
-        for active in [false, true] {
+        for (active, panel) in [(false, false), (true, false), (false, true)] {
             let mut vm = JsObject::new();
             vm.set("id", "vm-1");
             vm.set("status", "stopped");
             let mut detail = JsObject::new();
             detail.set("tag", "slot-runtime:orphan");
+            if panel {
+                detail.set("panel_hold_id", "intentional");
+            }
             let mut hold = JsObject::new();
             hold.set("reason", "maintenance");
             hold.set("detail", detail);
@@ -1265,8 +1253,8 @@ mod tests {
             let saved = records.get("vm-1").unwrap();
             assert_eq!(
                 saved.get("schedule_hold").is_some(),
-                active,
-                "active={active}"
+                active || panel,
+                "active={active} panel={panel}"
             );
         }
     }
