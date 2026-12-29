@@ -837,12 +837,13 @@ fn parse_frame(raw: &str) -> Option<Item> {
 
 /// `nextInput()`: a resize, or up to 1024 input bytes cut at a UTF-8 boundary.
 fn next_input(queue: &mut VecDeque<Item>, queued_bytes: &mut usize, io: &mut Map<String, Value>) {
+    let mut pop_front = false;
     match queue.front_mut() {
         None => {}
         Some(Item::Resize(c, r)) => {
             io.insert("cols".into(), Value::from(*c));
             io.insert("rows".into(), Value::from(*r));
-            queue.pop_front();
+            pop_front = true;
         }
         Some(Item::Bytes {
             bytes,
@@ -858,13 +859,17 @@ fn next_input(queue: &mut VecDeque<Item>, queued_bytes: &mut usize, io: &mut Map
             *offset = end;
             if end == bytes.len() {
                 *queued_bytes -= bytes.len();
-                queue.pop_front();
+                pop_front = true;
             }
+            let is_user_input = *user_input;
             io.insert("input".into(), Value::from(chunk));
-            if *user_input {
+            if is_user_input {
                 io.insert("user_input".into(), Value::Bool(true));
             }
         }
+    }
+    if pop_front {
+        queue.pop_front();
     }
 }
 
