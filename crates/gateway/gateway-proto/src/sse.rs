@@ -140,6 +140,8 @@ pub struct PreCommitSseError {
     pub message: String,
     pub status: u16,
     pub retryable: bool,
+    /// Unlike an inferred `retryable: false`, this also forbids repair and account failover.
+    pub retry_veto: bool,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -443,6 +445,23 @@ fn only_unknown_public_events(frame: &str) -> bool {
         })
 }
 
+pub fn anthropic_retry_veto(event: &Value) -> bool {
+    event.get("error").unwrap_or(event)["details"]["retryable"] == false
+}
+
+/// A wrap slot can carry the provider's headers inside an already open SSE response.
+pub fn anthropic_response_headers_veto(event: &Value) -> bool {
+    event["headers"].as_object().is_some_and(|headers| {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("x-should-failover")
+                && value.as_str().is_some_and(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("false") || v == "0"
+                })
+        })
+    })
+}
+
 /// An explicit frame status wins over the generic Anthropic type (including 403/422).
 /// Only a typed bad request can imply 400 in the absence of a status.
 pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
@@ -495,9 +514,10 @@ pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
         message: message.to_owned(),
         status,
         // A synthetic 502 for an unknown error has no upstream retry signal.
-        retryable: matches!(status, 408 | 429 | 500 | 504 | 529)
-            || (explicit.is_some() && status >= 500)
-            || err.get("retryable") == Some(&Value::Bool(true)),
+        retryable: !anthropic_retry_veto(event)
+            && (matches!(status, 408 | 429 | 500 | 504 | 529)
+                || (explicit.is_some() && status >= 500)
+                || err.get("retryable") == Some(&Value::Bool(true))),
         is_context_length_exceeded: matches!(
             kind.as_str(),
             "request_too_large" | "model_context_window_exceeded"
@@ -508,7 +528,7 @@ pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
     }
 }
 
-fn pre_commit_sse_error(err: CanonicalStreamError) -> PreCommitSseError {
+fn pre_commit_sse_error(err: CanonicalStreamError, retry_veto: bool) -> PreCommitSseError {
     let error_class = sse_error_class(&err);
     // The scheduler distinguishes CRAG's exact first-output timeout marker.
     let timeout = err.code.trim() == "timeout_error";
@@ -526,6 +546,7 @@ fn pre_commit_sse_error(err: CanonicalStreamError) -> PreCommitSseError {
         },
         status: err.status,
         retryable: err.retryable,
+        retry_veto,
     }
 }
 
@@ -678,6 +699,7 @@ pub struct SseStreamProcessor {
     pre_commit_staging: Vec<StagedPreCommitFrame>,
     pre_commit_staging_bytes: usize,
     pre_commit_error: Option<PreCommitSseError>,
+    retry_veto: bool,
     upstream_headers: BTreeMap<String, String>,
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
@@ -731,6 +753,7 @@ impl SseStreamProcessor {
             pre_commit_staging: Vec::new(),
             pre_commit_staging_bytes: 0,
             pre_commit_error: None,
+            retry_veto: false,
             upstream_headers: BTreeMap::new(),
             outbound_headers: None,
             tool_indices: HashSet::new(),
@@ -862,6 +885,10 @@ impl SseStreamProcessor {
 
     pub fn take_pre_commit_error(&mut self) -> Option<PreCommitSseError> {
         self.pre_commit_error.take()
+    }
+
+    pub fn retry_veto(&self) -> bool {
+        self.retry_veto
     }
 
     pub fn recovered_thinking_only(&self) -> bool {
@@ -1264,6 +1291,7 @@ impl SseStreamProcessor {
                     self.outbound_headers = Some(event);
                 }
                 "response_headers" => {
+                    self.retry_veto |= anthropic_response_headers_veto(&event);
                     if let Some(hdrs) = event.get("headers").and_then(Value::as_object) {
                         if let Some(pr_hdr) =
                             hdrs.get("x-kin-provider-result").and_then(Value::as_str)
@@ -1476,6 +1504,7 @@ impl SseStreamProcessor {
             "error" => {
                 self.saw_error = true;
                 self.handoff.observe_error(&event);
+                self.retry_veto |= anthropic_retry_veto(&event);
                 let err = anthropic_sse_error(&event);
                 self.outcome.error_class = Some(sse_error_class(&err));
                 self.outcome.error_status = Some(err.status);
@@ -1485,7 +1514,7 @@ impl SseStreamProcessor {
                     && !self.outcome.committed
                     && (self.mode == SseMode::Realtime || err.status == 400)
                 {
-                    self.pre_commit_error = Some(pre_commit_sse_error(err));
+                    self.pre_commit_error = Some(pre_commit_sse_error(err, self.retry_veto));
                     self.pre_commit_staging.clear();
                     self.pre_commit_staging_bytes = 0;
                     return Ok(());

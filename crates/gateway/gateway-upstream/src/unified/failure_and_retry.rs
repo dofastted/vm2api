@@ -291,6 +291,15 @@ pub(super) struct PendingAttemptFailure {
 }
 
 impl PendingAttemptFailure {
+    /// Apply last so a quota or auth classification cannot re-enable replay.
+    pub(super) fn with_retry_veto(mut self, veto: bool) -> Self {
+        if veto {
+            self.canonical.retryable = false;
+            self.retry_same_account = false;
+        }
+        self
+    }
+
     pub(super) fn from_canonical(
         mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
@@ -838,6 +847,8 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    /// Only Anthropic SSE attempts track a veto, even when attempt logging is off.
+    pub(super) anthropic_retry_veto: Option<bool>,
     pub(super) refusal_details: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
@@ -1048,11 +1059,29 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_frame(&mut self, name: Option<&str>, data: &str) {
-        if matches!(
-            name,
-            Some("kin_provider_result" | "error" | "response_headers")
-        ) && let Ok(body) = serde_json::from_str::<Value>(data)
+        // Data-only Anthropic frames identify the event by their JSON type.
+        let unnamed =
+            self.anthropic_retry_veto == Some(false) && name.is_none_or(|s| s.trim().is_empty());
+        if (unnamed
+            || matches!(
+                name,
+                Some("kin_provider_result" | "error" | "response_headers")
+            ))
+            && let Ok(body) = serde_json::from_str::<Value>(data)
         {
+            if let Some(veto) = &mut self.anthropic_retry_veto {
+                let kind = if unnamed { body["type"].as_str() } else { name };
+                *veto |= match kind {
+                    Some("error") => gateway_proto::anthropic_retry_veto(&body),
+                    Some("response_headers") => {
+                        gateway_proto::anthropic_response_headers_veto(&body)
+                    }
+                    _ => false,
+                };
+            }
+            if unnamed {
+                return;
+            }
             if name == Some("kin_provider_result") {
                 self.observe_provider(&body);
             }
@@ -1907,6 +1936,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
         auth_dead,
         auth_dead_reason,
     }
+    .with_retry_veto(sse_err.retry_veto)
 }
 
 #[allow(clippy::too_many_arguments)]

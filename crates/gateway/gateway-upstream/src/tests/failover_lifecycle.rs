@@ -1251,6 +1251,12 @@ pub(super) fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
 }
 
 pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
+    for veto in [false, true] {
+        anthropic_sub_key_auth_error(veto).await;
+    }
+}
+
+async fn anthropic_sub_key_auth_error(veto: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1267,8 +1273,13 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
             if idx == 0 {
                 assert!(req_str.contains("x-api-key: sk-bad"));
                 let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+                let header = if veto {
+                    "x-should-failover: false\r\n"
+                } else {
+                    ""
+                };
                 let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 401 Unauthorized\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1338,10 +1349,16 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
             HeaderMap::new(),
         ))
         .await
-        .expect("should succeed on second sub-key");
+        .expect("expected an upstream response");
     let UnifiedExecutionOutcome::Immediate(resp) = out else {
-        panic!("expected Immediate non-streaming 200, got {out:?}");
+        panic!("expected non-streaming response, got {out:?}");
     };
+    if veto {
+        srv.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!resp.status.is_success());
+        return;
+    }
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(String::from_utf8_lossy(&resp.body).contains("subkey-ok"));

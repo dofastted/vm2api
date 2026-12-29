@@ -83,6 +83,8 @@ Codex `/internal/v1/codex/responses` 不套用 Messages 校验。
 不能删除 tool_result、改 ID、清空防重放状态或换槽重发来规避。排查需要本轮末尾内容与原批次交付/认领记录；
 仅有截断的请求前缀不足以区分真实重放和内核误判。
 
+Claude 上游通过 HTTP 响应头或流内 `response_headers` 传回 `x-should-failover: false`，或在 HTTP 错误正文、SSE 错误事件中返回布尔值 `error.details.retryable: false` 时，网关停止本次请求的重发。即使还没向客户端提交首帧，也不换槽、不轮换子密钥、不自动修复后重发。此规则同时适用于原生 Messages、跨协议转换和非流式聚合。未携带禁止信号时沿用原有重试策略。
+
 ## 面板拥有整流：原生交接 v1
 
 仅当受管 CRAG 的认证 health 在 `capabilities` 中声明 `native_handoff_v1`，面板才在内部
