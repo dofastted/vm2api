@@ -739,6 +739,7 @@ fn gemini_thought_signatures_preserved_in_responses_stream_and_render() {
 #[test]
 fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation_call() {
     let img_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/";
+    let image = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":30,"cached_tokens_details":{"cached_text_tokens":10,"cached_image_tokens":20}});
     let events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "resp_img_1".to_owned(),
@@ -761,6 +762,10 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
                 media_resolution: None,
             },
         },
+        FlatStreamEvent::Usage(FlatUsage {
+            image_tool: Some(serde_json::from_value(image.clone()).unwrap()),
+            ..Default::default()
+        }),
         FlatStreamEvent::Stop {
             reason: FlatStopReason::EndTurn,
             stop_sequence: None,
@@ -831,6 +836,8 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
         .unwrap();
     let body: Value = serde_json::from_slice(&rendered.body).unwrap();
     assert_eq!(body["output"][0]["type"], "image_generation_call");
+    assert_eq!(body["tool_usage"]["image_gen"], image);
+    assert_eq!(frames[5].1["response"]["tool_usage"]["image_gen"], image);
     assert_eq!(body["output"][0]["status"], "completed");
     assert_eq!(body["output"][0]["result"], img_b64);
 }

@@ -3729,7 +3729,8 @@ pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_o
 pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
-    let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+    let billing = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store: Arc<dyn gateway_store::AuthStore> = billing.clone();
     let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
 
     let inbound = json!({
@@ -3766,14 +3767,30 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
                     "output_tokens": 4160,
                     "total_tokens": 4280,
                     "input_tokens_details": {
-                        "text_tokens": 120,
-                        "image_tokens": 0,
-                        "cached_tokens": 0
+                        "text_tokens": 40, "image_tokens": 80
+                    },
+                    "cached_tokens":30, "cached_tokens_details": {
+                        "cached_text_tokens":10,"cached_image_tokens":20
                     }
                 }
             }
         }
     }));
+    let mut partial = ExtraBillingUsage::default();
+    partial.merge_from_json(&json!({"type":"response.failed","response":{"tool_usage":{"image_gen":{"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}}}}}));
+    assert!(
+        partial
+            .image_usage_json
+            .as_deref()
+            .unwrap()
+            .contains("image_usage_incomplete")
+    );
+    assert_eq!(
+        price_catalog
+            .image_cost_from_usage(partial.image.as_ref().unwrap(), 0)
+            .image_cost,
+        Some(0.006)
+    );
     let usage = FlatUsage {
         input_tokens: Some(1_000),
         output_tokens: Some(250),
@@ -3814,7 +3831,10 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
     assert_eq!(row.image_input_tokens, 120);
     assert_eq!(row.image_output_tokens, 4_160);
     assert!(row.image_usage.is_some());
-    assert!(row.image_cost.unwrap_or(0.0) > 0.0);
+    assert_eq!(row.image_cost, Some(0.1254825));
+    let debits = billing.take_deltas();
+    assert_eq!(debits.len(), 1);
+    assert_eq!(row.actual_cost, Some(debits[0].cost_usd));
     assert_eq!(row.service_tier.as_deref(), Some("fast"));
     assert_eq!(row.upstream_service_tier.as_deref(), Some("priority"));
 }

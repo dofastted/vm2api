@@ -830,21 +830,20 @@ pub struct ImageUsageInput {
     pub text_input_tokens: Option<u64>,
     pub image_input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_split: Option<(u64, u64)>,
     pub output_text_tokens: Option<u64>,
     pub output_image_tokens: Option<u64>,
 }
 
 impl ImageUsageInput {
-    fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
-        self.checked_inputs_with_cache(None)
-    }
-
-    fn checked_inputs_with_cache(&self, split: Option<(u64, u64)>) -> Option<(u64, u64, u64, u64)> {
+    pub(crate) fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
+        let split = self.cached_split;
         let input = self.input_tokens;
         let output = self.output_tokens;
         let text = self.text_input_tokens?;
         let img_in = self.image_input_tokens?;
-        let cached = self.cached_input_tokens.unwrap_or(0);
+        let cached = self.cached_input_tokens?;
 
         if text.checked_add(img_in) != Some(input) || cached > input {
             return None;
@@ -928,9 +927,31 @@ impl ImageUsageInput {
         let in_details = obj.get("input_tokens_details").and_then(Value::as_object);
         let text_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("text_tokens")));
         let image_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("image_tokens")));
-        let cached_input_tokens = match in_details.and_then(|d| d.get("cached_tokens")) {
-            None | Some(Value::Null) => Some(0),
-            Some(v) => json_safe_u64(Some(v)),
+        // Responses reports the cache alongside input_tokens_details. Accept the
+        // historical nested shape as a fallback, never add the two together.
+        let cache = obj
+            .get("cached_tokens")
+            .or_else(|| in_details?.get("cached_tokens"));
+        let parts = obj
+            .get("cached_tokens_details")
+            .or_else(|| in_details?.get("cached_tokens_details"));
+        let cached_split = parts.and_then(|v| {
+            Some((
+                json_safe_u64(v.get("cached_text_tokens").or_else(|| v.get("text_tokens")))?,
+                json_safe_u64(
+                    v.get("cached_image_tokens")
+                        .or_else(|| v.get("image_tokens")),
+                )?,
+            ))
+        });
+        let cached_input_tokens = match cache {
+            _ if parts.is_some() && cached_split.is_none() => None,
+            Some(v) if !v.is_null() => json_safe_u64(Some(v)),
+            _ if cached_split.is_some() => cached_split.and_then(|(a, b)| a.checked_add(b)),
+            // Direct Images has no required cache count. An omitted Responses
+            // cache count, by contrast, explicitly means unknown.
+            _ if only || input_tokens == 0 => Some(0),
+            _ => None,
         };
         if cached_input_tokens.is_none() {
             return Self {
@@ -973,6 +994,7 @@ impl ImageUsageInput {
             text_input_tokens,
             image_input_tokens,
             cached_input_tokens,
+            cached_split,
             output_text_tokens,
             output_image_tokens,
         }
@@ -3735,6 +3757,7 @@ mod tests {
             text_input_tokens: Some(100),
             image_input_tokens: Some(200),
             cached_input_tokens: Some(0),
+            cached_split: None,
             output_text_tokens: Some(0),
             output_image_tokens: Some(1000),
         }
