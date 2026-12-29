@@ -232,6 +232,7 @@ describe('API key payload', () => {
       expires_in_days: 30,
       access_mode: 'all',
       platforms: [],
+      allowed_vms: [],
       allowed_pool_ids: [],
       default_pool_id: null,
       owner_id: null,
@@ -270,6 +271,40 @@ describe('API key payload', () => {
       scope: { ...draft.scope!, platforms: [], allowed_pool_ids: [] },
     }
     expect(() => keyPayload(empty, admin)).toThrow('平台或分组池')
+  })
+
+  it('submits selected VM slots and clears them when switching to all resources', () => {
+    const draft: KeyDraft = {
+      ...keyDraftOf(),
+      name: 'ops',
+      scope: {
+        access_mode: 'scoped',
+        platforms: ['openai'],
+        allowed_vms: ['vm-1', 'vm-1'],
+        allowed_pool_ids: [],
+        default_pool_id: null,
+        owner_id: null,
+      },
+    }
+    expect(keyPayload(draft, admin)).toMatchObject({
+      access_mode: 'scoped',
+      platforms: ['openai'],
+      allowed_vms: ['vm-1'],
+    })
+    expect(
+      keyPayload(
+        {
+          ...draft,
+          scope: {
+            ...draft.scope!,
+            access_mode: 'all',
+            platforms: [],
+            allowed_vms: [],
+          },
+        },
+        admin
+      )
+    ).toMatchObject({ access_mode: 'all', platforms: [], allowed_vms: [] })
   })
 
   it('never sends admin-only fields for a normal user', () => {
@@ -522,10 +557,7 @@ describe('key scope wording', () => {
 
 describe('key editor', () => {
   it('requires a visible slot before submitting a VM key', () => {
-    // Static rendering never completes a background fetch. Use the seeded list as-is.
-    const client = new QueryClient({
-      defaultOptions: { queries: { refetchOnMount: false } },
-    })
+    const client = new QueryClient()
     const slots = [
       { id: 'vm-a-01', platform: 'anthropic', owner_user_id: 'u1' },
     ]
@@ -533,7 +565,7 @@ describe('key editor', () => {
     formMock.enabled = true
     formMock.values = []
     try {
-      const render = () => {
+      const render = (vms = slots) => {
         formMock.cursor = 0
         formMock.inputs = []
         formMock.forms = []
@@ -544,6 +576,8 @@ describe('key editor', () => {
             createElement(KeyLimitsDialog, {
               open: true,
               startName: 'pin',
+              vms,
+              vmsReady: true,
               isAdmin: false,
               pending: false,
               onOpenChange: () => {},
@@ -554,21 +588,22 @@ describe('key editor', () => {
       }
       const submit = () =>
         formMock.forms[0].onSubmit!({ preventDefault() {} } as never)
-      client.setQueryData(['panel', 'vms'], { items: slots })
-      expect(render()).toContain('可用 VM')
+      const initial = render()
+      expect(initial).toContain('可用 VM')
+      expect(initial).toContain('绑定 VM 槽位')
       formMock.chooseScope!('vm')
-      expect(render()).toContain('可用 VM（已选 0 / 1）')
+      const single = render()
+      expect(single).toContain('可用 VM（已选 0 / 1）')
+      expect(single).not.toContain('绑定 VM 槽位')
       submit()
       expect(submitted).toHaveLength(0)
       formMock.inputs.find((i) => i.value === 'vm-a-01')!.onChange!({} as never)
       const selected = render()
       expect(selected).toContain('可用 VM（已选 1 / 1）')
       expect(selected).toContain('仅可使用 Claude')
-      client.setQueryData(['panel', 'vms'], { items: [] })
-      render()
+      render([])
       submit()
       expect(submitted).toHaveLength(0)
-      client.setQueryData(['panel', 'vms'], { items: slots })
       render()
       submit()
       expect(submitted).toHaveLength(1)
