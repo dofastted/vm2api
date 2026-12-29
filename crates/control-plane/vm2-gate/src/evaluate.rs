@@ -652,6 +652,10 @@ pub fn prepare(
         d.document_hash = Some(sha256_js(&raw_document));
         return Prepared::Done(Box::new(d));
     }
+    // Deferred distill evidence still requires a mandatory source-aware check.
+    if req.jev_only_exempt && !deferred_tool_review {
+        return Prepared::Done(Box::new(Decision::jev_only_exemption()));
+    }
     // S9 inputs.
     let model_doc = match &ectx.document_override {
         Some(doc) => doc.clone(),

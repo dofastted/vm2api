@@ -250,6 +250,38 @@ async fn a_keyless_secondary_endpoint_receives_its_own_unauthenticated_request()
 }
 
 #[test]
+fn jev_only_exemption_round_trips_and_clears_without_rearming_judges() {
+    let builtins = JevBuiltins::fallback_graceful();
+    let mut current = None;
+    for (patch, expected) in [
+        ("{}", ""),
+        (r#"{"jev_only_api_key_id":"key-a"}"#, "key-a"),
+        (r#"{"expand_base64":false}"#, "key-a"),
+        (r#"{"jev_only_api_key_id":""}"#, ""),
+    ] {
+        let PatchOutcome::Applied {
+            stored,
+            public,
+            api_keys_changed,
+        } = apply_jev_patch(&builtins, current.as_ref(), &json::parse(patch).unwrap())
+        else {
+            panic!("valid setting rejected")
+        };
+        assert!(!api_keys_changed);
+        for config in [&stored, &public] {
+            assert_eq!(
+                config
+                    .get_str("jev_only_api_key_id")
+                    .map(lossy)
+                    .unwrap_or_default(),
+                expected
+            );
+        }
+        current = Some(stored);
+    }
+}
+
+#[test]
 fn the_settings_page_replaces_a_key_through_endpoints() {
     let builtins = JevBuiltins::fallback_graceful();
     let raw = json::parse(&format!(
