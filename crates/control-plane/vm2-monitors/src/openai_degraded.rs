@@ -317,7 +317,7 @@ pub fn scheduled_eligible(vm_status: &str, st: Option<&PluginSlotStateRecord>) -
         && st.is_none_or(|r| !is_manual_pelican_hold(r) && (r.restricted || r.status != "normal"))
 }
 
-fn needs_recovery(st: &PluginSlotStateRecord) -> bool {
+pub fn needs_recovery(st: &PluginSlotStateRecord) -> bool {
     st.restricted || st.status == "degraded"
 }
 
@@ -772,14 +772,7 @@ pub trait OpenAiDegradedWorld: Send + Sync {
         rec: &'a PluginSlotStateRecord,
         expected: Option<&'a PluginSlotStateRecord>,
     ) -> BoxFut<'a, Result<(), String>>;
-    fn set_degraded_restricted<'a>(
-        &'a self,
-        _vm_id: &'a str,
-        _restricted: bool,
-        _reason: Option<&'a str>,
-    ) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
+    fn publish_degradation(&self, rec: &PluginSlotStateRecord);
     fn insert_run<'a>(
         &'a self,
         rec: &'a PluginRunRecord,
@@ -1003,7 +996,7 @@ impl OpenAiDegradedMonitor {
                     "proxy_host": slot.proxy_host,
                     "proxy_port": slot.proxy_port,
                     "proxy_label": slot.proxy_label,
-                    "schedule_level": slot.schedule_level,
+                    "schedule_level": if st.is_some_and(needs_recovery) { Some(1) } else { slot.schedule_level },
                     "plan_type": slot.plan_type,
                     "status": st.map_or("unknown", |r| r.status.as_str()),
                     "consecutive_degraded": st.map_or(0, |r| r.consecutive_degraded),
@@ -1264,7 +1257,7 @@ impl OpenAiDegradedMonitor {
         st_rec.plugin_id = PLUGIN_ID.to_owned();
         st_rec.vm_id = vm_id.clone();
 
-        let was_restricted = st_rec.restricted;
+        let previous = (needs_recovery(&st_rec), st_rec.restricted);
         st_rec.detection_source = Some("passive".to_owned());
         // A passive normal resets the streak and replaces the signal payload. Carry forward
         // the previous decision so a degradation followed by normal still invalidates a probe.
@@ -1284,7 +1277,6 @@ impl OpenAiDegradedMonitor {
         st_rec.last_error_at = None;
         st_rec.updated_at = ts.clone();
 
-        let mut restrict_changed_to_true = false;
         if input.degraded {
             let reached_threshold = record_degraded_signal(&mut st_rec, cfg.degraded_threshold);
             st_rec.last_probe_detail = Some(input.detail);
@@ -1295,9 +1287,6 @@ impl OpenAiDegradedMonitor {
                 }
                 st_rec.restricted_reason = Some(RESTRICT_REASON_OPENAI_DEGRADED.to_owned());
                 st_rec.last_action = Some("RESTRICTED (passive)".to_owned());
-                if !was_restricted {
-                    restrict_changed_to_true = true;
-                }
             } else {
                 st_rec.last_action = Some(format!(
                     "PASSIVE_DEGRADED ({}/{})",
@@ -1317,18 +1306,8 @@ impl OpenAiDegradedMonitor {
         }
 
         self.world.save_slot_state(&st_rec).await?;
-        if restrict_changed_to_true {
-            if let Err(e) = self
-                .world
-                .set_degraded_restricted(&vm_id, true, Some(RESTRICT_REASON_OPENAI_DEGRADED))
-                .await
-            {
-                tracing::warn!(
-                    vm_id = %vm_id,
-                    error = %e,
-                    "[plugin:openai-degraded] failed to push degraded restriction to scheduler"
-                );
-            }
+        if previous != (needs_recovery(&st_rec), st_rec.restricted) {
+            self.world.publish_degradation(&st_rec);
         }
         self.world.on_state_changed();
         Ok(Some(st_rec))
@@ -1368,9 +1347,7 @@ impl OpenAiDegradedMonitor {
             return Ok(());
         }
         self.world.save_slot_state(&rec).await?;
-        self.world
-            .set_degraded_restricted(vm_id, degraded, degraded.then_some(MANUAL_RESTRICTION))
-            .await?;
+        self.world.publish_degradation(&rec);
         self.world.on_state_changed();
         Ok(())
     }
@@ -1460,10 +1437,7 @@ impl OpenAiDegradedMonitor {
             .save_slot_state(&st_rec)
             .await
             .map_err(PluginRunError::internal)?;
-        self.world
-            .set_degraded_restricted(vm_id, false, None)
-            .await
-            .map_err(PluginRunError::internal)?;
+        self.world.publish_degradation(&st_rec);
         self.world.on_state_changed();
 
         Ok(json!({
@@ -2417,18 +2391,12 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn set_degraded_restricted<'a>(
-            &'a self,
-            vm_id: &'a str,
-            restricted: bool,
-            reason: Option<&'a str>,
-        ) -> BoxFut<'a, Result<(), String>> {
+        fn publish_degradation(&self, rec: &PluginSlotStateRecord) {
             self.st.lock().restrict_calls.push((
-                vm_id.to_owned(),
-                restricted,
-                reason.map(str::to_owned),
+                rec.vm_id.clone(),
+                rec.restricted,
+                rec.restricted_reason.clone(),
             ));
-            Box::pin(async { Ok(()) })
         }
 
         fn load_plugin(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
@@ -2512,13 +2480,10 @@ mod tests {
             assert_eq!(self.st.lock().slot_states.get(&slot.id), expected);
             Box::pin(async move {
                 self.save_slot_state(rec).await?;
-                if rec.restricted != expected.is_some_and(|r| r.restricted) {
-                    self.set_degraded_restricted(
-                        &slot.id,
-                        rec.restricted,
-                        rec.restricted_reason.as_deref(),
-                    )
-                    .await?;
+                if rec.restricted != expected.is_some_and(|r| r.restricted)
+                    || needs_recovery(rec) != expected.is_some_and(needs_recovery)
+                {
+                    self.publish_degradation(rec);
                 }
                 Ok(())
             })
@@ -2875,6 +2840,24 @@ mod tests {
             );
         }
 
+        // A verdict without a gate still needs immediate publication, including recovery.
+        mon.update(&json!({"config":{"restrict_on_degraded":false}}))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            mon.record_passive_observation(mk_obs(true)).await.unwrap();
+        }
+        {
+            let st = world.st.lock();
+            assert_eq!(st.slot_states["vm-pass"].status, "degraded");
+            assert!(!st.slot_states["vm-pass"].restricted);
+            assert_eq!(st.restrict_calls.len(), 3);
+        }
+        mon.record_passive_observation(mk_obs(false)).await.unwrap();
+        assert_eq!(world.st.lock().slot_states["vm-pass"].status, "degraded");
+        mon.recover_slot("vm-pass").await.unwrap();
+        assert_eq!(world.st.lock().restrict_calls.len(), 4);
+
         // Disabling `passive_detect_enabled` turns off passive recording.
         let _ = mon
             .update(&json!({ "config": { "passive_detect_enabled": false } }))
@@ -3156,14 +3139,17 @@ mod tests {
             assert_eq!(r.restricted_at, None);
             assert_eq!(r.restricted_reason, None);
             assert_eq!(r.last_action.as_deref(), Some("AUTO_RECOVER"));
-            assert_eq!(st.restrict_calls, vec![("vm-r".into(), false, None)]);
+            assert_eq!(st.restrict_calls.len(), 2);
+            for id in ["vm-r", "vm-d"] {
+                assert!(st.restrict_calls.contains(&(id.into(), false, None)));
+            }
             assert!(
                 st.level_calls.is_empty(),
                 "probe normal must not write schedule_level"
             );
             assert_eq!(st.slots[0].schedule_level, Some(5));
             assert_eq!(st.slots[1].schedule_level, Some(7));
-            // The unrestricted slot recovers without a scheduler push.
+            // Both recoveries update the weight, only the first lifts a gate.
             assert!(!st.slot_states["vm-d"].restricted);
         }
 

@@ -83,11 +83,13 @@ function ResultText({
       return (
         <div>
           <strong>{label} 已保存，但没有完全生效</strong>
-          <p>
-            {outcome.total
-              ? `${outcome.total} 个进程中有 ${outcome.updated ?? 0} 个已更新。`
-              : '本地宿主没有更新，还在用原来的设置。'}
-          </p>
+          {scope === 'google' && (
+            <p>
+              {outcome.total
+                ? `${outcome.total} 个进程中有 ${outcome.updated ?? 0} 个已更新。`
+                : '本地宿主没有更新，还在用原来的设置。'}
+            </p>
+          )}
           {notes}
         </div>
       )

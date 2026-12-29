@@ -15,9 +15,9 @@ use super::{
     GenericStreamMaskState, HeaderMap, InboundEndpointKind, Instant, KeepaliveTarget, LeaseGuard,
     LogSink, NonResumableToolContinuationStore, PersonaHideConfig, PersonaResponseMaskConfig,
     PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry,
-    ReleaseOutcome, ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink,
-    SseMode, SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome,
-    SystemDirective, TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
+    ReleaseOutcome, ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink, SseMode,
+    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
+    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
     UnifiedRequestContext, UnifiedUsageLogMeta, Utf8SseFrameDecoder, Value, VmRuntimeRecord,
     WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
     apply_persona_hide_to_flat_usage, classify_upstream_400_error, clear_gemini_continuation_ids,
@@ -178,10 +178,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
-    pub(super) risk_platform: Option<&'static str>,
-    pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
-    pub(super) risk_principal: RiskPrincipal,
+    pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
     pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) resume_session_key_clone: Option<String>,
     pub(super) slot_id_str: String,
@@ -200,7 +197,13 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) raw_id_map: AttemptIdMap,
 }
 
-pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+// Construct both stream futures inside synchronous spawn helpers. In debug builds
+// their temporaries otherwise occupy the dispatcher's poll frame even before commit.
+pub(super) fn spawn_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+    tokio::spawn(run_raw_sse_stream_task(args));
+}
+
+async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let RawSseStreamTaskArgs {
         history,
         stream_inflight,
@@ -247,9 +250,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         quota_hdrs,
         pending_read,
         raw_persona_hide,
-        risk_platform,
-        pre_dispatch,
-        risk_principal,
+        guard_400,
         inbound_json,
         resume_session_key_clone,
         slot_id_str,
@@ -304,6 +305,17 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 billing,
             )
         };
+    let guard_result = Arc::new(std::sync::OnceLock::new());
+    if let (Some(processor), Some(guard)) = (&mut processor_opt, guard_400) {
+        let result = Arc::clone(&guard_result);
+        let ctx = ctx_clone.clone();
+        processor.set_bad_request_mapper(move |error| async move {
+            let block = guard.evaluate(&ctx, &error, None, None).await?;
+            let client = block.client.clone();
+            result.get_or_init(|| block);
+            Some(client)
+        });
+    }
     let mut raw_finish_error_message: Option<String> = None;
     let mut transport_timed_out = false;
     let (outcome, truncated_resp_cap) = if let Some(done_outcome) = pre_commit_verified_outcome {
@@ -488,7 +500,6 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     let (
         mut usage,
         saw_refusal,
-        raw_stop_details_category,
         stream_err_class,
         stream_err_type,
         stream_err_message,
@@ -507,7 +518,6 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             out.stop_reason
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
-            out.stop_details_category.clone(),
             out.error_class,
             out.error_type.as_deref().map(str::to_owned),
             out.error_message.clone(),
@@ -520,28 +530,18 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .observed_stop_reason
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
-            telemetry
-                .observed_extra_billing
-                .stop_details_category
-                .as_deref()
-                .map(CompactString::from),
             None,
             None,
             None,
             telemetry.observed_service_tier.clone(),
         )
     };
-    let mid_stream_verdict = stream_err_message
-        .as_deref()
-        .filter(|_| {
-            gateway_proto::sse_error_type_allows_policy_refusal(
-                stream_err_type.as_deref().unwrap_or(""),
-            )
-        })
-        .and_then(|msg| classify_upstream_400_error(400, stream_err_type.as_deref(), msg, None))
-        .filter(|v| v.is_policy_refusal);
-    let mid_stream_refusal =
-        stream_err_class == Some(ErrorClass::Refusal) || mid_stream_verdict.is_some();
+    let frame_status = outcome.as_ref().and_then(|out| out.error_status);
+    let mid_stream_refusal = frame_status == Some(400)
+        && (stream_err_class == Some(ErrorClass::Refusal)
+            || guard_result
+                .get()
+                .is_some_and(|b| b.client.code == "refusal_guard"));
     // A refused stream cut off without an error frame is still a refusal, not an account fault.
     let ended_as_refusal = mid_stream_refusal || (truncated && saw_refusal && !transport_timed_out);
     if !truncated
@@ -554,17 +554,6 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     if let Some(ref hide_cfg) = raw_persona_hide {
         apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
     }
-
-    // HTTP 200 SSE streams (including `stop_reason == "refusal"` and mid-stream `event: error`
-    // frames) never record session/device bans or poison `refusal_guards`: only genuine upstream
-    // HTTP 400 responses may ban a session. Keep `saw_refusal` / `mid_stream_refusal` strictly
-    // for `ended_as_refusal` lease accounting so accounts are not penalized as 502.
-    let _ = (
-        &pre_dispatch,
-        &risk_principal,
-        &risk_platform,
-        &raw_stop_details_category,
-    );
 
     if truncated || stream_err_class.is_some() {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
@@ -580,7 +569,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 ReleaseOutcome::Error
             },
             FailureReport {
-                http_status: if ended_as_refusal { 400 } else { 502 },
+                http_status: frame_status.unwrap_or(if ended_as_refusal { 400 } else { 502 }),
                 error_class: release_err_class,
                 error_message: stream_err_message
                     .clone()
@@ -682,7 +671,10 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
     } else {
         "verified"
     };
-    let error_code = if ended_as_refusal {
+    let error_code = if let Some(block) = guard_result.get() {
+        stream_diagnostics.refusal_details = Some(block.details.clone());
+        Some(block.client.code.to_string())
+    } else if ended_as_refusal {
         stream_err_type.or_else(|| Some("refusal".to_owned()))
     } else if truncated || stream_err_class.is_some() {
         Some(
@@ -854,10 +846,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) history_complete: bool,
     pub(super) base_dirs: Vec<SystemDirective>,
     pub(super) base_tools: Vec<FlatToolDef>,
-    /// Platform of the serving account when a refusal may be written back, else `None`.
-    pub(super) risk_platform: Option<&'static str>,
-    pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
-    pub(super) risk_principal: RiskPrincipal,
+    pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
     pub(super) inbound_json: Option<Arc<Value>>,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) resume_session_key_clone: Option<String>,
@@ -888,6 +877,8 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) codex_http_fallback: super::codex_ws_fallback::CodexHttpFallback,
     pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
     pub(super) non_resumable_tool_continuations: Arc<NonResumableToolContinuationStore>,
+    pub(super) session_home_paths: Arc<super::SessionHomePathStore>,
+    pub(super) committed_home_path: Option<super::attempt_prep::PendingHomePathCommit>,
 }
 
 pub(super) enum CodexInterruptTransport {
@@ -1177,7 +1168,11 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
     }
 }
 
-pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
+pub(super) fn spawn_decoded_response_stream_task(args: DecodedStreamTaskArgs) {
+    tokio::spawn(run_decoded_stream_task(args));
+}
+
+async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let DecodedStreamTaskArgs {
         history,
         reply_injection,
@@ -1214,7 +1209,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         generic_persona_hide,
         record_prev,
         record_gemini_lineage,
-        initial_events,
+        mut initial_events,
         initial_extra_billing,
         mut decoder,
         mut encoder,
@@ -1247,9 +1242,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         history_complete,
         base_dirs,
         base_tools,
-        risk_platform,
-        pre_dispatch,
-        risk_principal,
+        mut guard_400,
         inbound_json,
         quota_hdrs,
         resume_session_key_clone,
@@ -1278,6 +1271,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut codex_http_fallback,
         codex_degraded_cell,
         non_resumable_tool_continuations,
+        session_home_paths,
+        committed_home_path,
     } = args;
     let _stream_inflight = stream_inflight;
     // The bilingual transcript's response side: created once per stream, so the per-request
@@ -1350,6 +1345,24 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut collector = (record_prev || record_gemini_lineage).then(FlatResultCollector::new);
     let mut truncated = false;
     let mut saw_error_event = false;
+    let mut guard_result = None;
+    let mut guard_events = async |events: &mut [FlatStreamEvent]| {
+        if guard_400.is_none() {
+            return;
+        }
+        for event in events {
+            if let FlatStreamEvent::Error(err) = event
+                && err.status == 400
+                && let Some(guard) = guard_400.take()
+            {
+                guard_result = guard.evaluate(&ctx_clone, err, None, None).await;
+                if let Some(block) = &guard_result {
+                    *err = block.client.clone();
+                }
+                break;
+            }
+        }
+    };
     let mut stream_error = None;
     let mut transport_error = None;
     let mut saw_refusal = false;
@@ -1371,6 +1384,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut observed_stop_reason,
         &mut stream_error,
     );
+    guard_events(&mut initial_events).await;
     if first_token_ms.is_some() {
         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
     }
@@ -1429,7 +1443,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         if tx.send(frozen).await.is_err() {
             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            lease_guard.client_disconnected(
+                !limiter_triggered && !decoder.responses_has_emitted_stop() && !saw_error_event,
+            );
             if !stream_already_eof && !limiter_triggered {
                 drain_codex_on_cancel(
                     CodexCancelDrainCtx {
@@ -1551,7 +1567,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     let forward_to_downstream =
                         matches!(signal, DecodedReadSignal::ClientCancelled);
                     // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    lease_guard.client_disconnected(true);
                     // The human is gone: no more reply translation work on this stream.
                     if let Some(stream) = reply_stream.as_ref() {
                         stream.cancel();
@@ -1696,6 +1712,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &mut observed_stop_reason,
                         &mut stream_error,
                     );
+                    guard_events(&mut raw_evs).await;
                     if !had_first_token && first_token_ms.is_some() && hop_first_token_ms.is_none()
                     {
                         hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
@@ -1739,7 +1756,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         }
                         if tx.send(frozen).await.is_err() {
                             // The slot is free as soon as the client is gone. Only the final usage is still awaited.
-                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                            lease_guard.client_disconnected(
+                                !truncated
+                                    && !limiter_triggered
+                                    && !decoder.responses_has_emitted_stop()
+                                    && !saw_error_event,
+                            );
                             if !truncated && !limiter_triggered {
                                 drain_codex_on_cancel(
                                     CodexCancelDrainCtx {
@@ -1957,6 +1979,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             &mut observed_stop_reason,
             &mut stream_error,
         );
+        guard_events(&mut tail_evs).await;
         if flush_stream_tail(
             &tx,
             tail_evs,
@@ -2221,8 +2244,18 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+            let wire_id =
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id);
+            if let Some(ref hp) = committed_home_path
+                && !wire_id.is_empty()
+            {
+                session_home_paths.record_shared(
+                    format!("{}{wire_id}", hp.resp_key_prefix),
+                    Arc::clone(&hp.state),
+                );
+            }
             prev_store.record_turn_with_metadata(
-                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
+                wire_id,
                 base_dirs,
                 full_items,
                 base_tools,
@@ -2243,19 +2276,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     drop(stream_gemini_lineage_lease);
 
-    let mid_stream_verdict = stream_error
+    let mid_stream_refusal = stream_error
         .as_ref()
-        .filter(|err| {
-            // Decoders prefer `error.code` over `error.type`; an `invalid_request_error` type then
-            // only survives as status 400.
-            err.status == 400
-                || gateway_proto::sse_error_type_allows_policy_refusal(err.code.as_str())
-        })
         .and_then(|err| {
-            classify_upstream_400_error(400, Some(err.code.as_str()), &err.message, None)
+            classify_upstream_400_error(err.status, Some(&err.code), &err.message, None)
         })
-        .filter(|v| v.is_policy_refusal);
-    let mid_stream_refusal = mid_stream_verdict.is_some();
+        .is_some_and(|v| v.is_policy_refusal);
     // The Anthropic decoder holds `Stop` back until `message_stop`, which a truncated stream lacks.
     saw_refusal |= truncated && decoder.has_pending_refusal();
     // A refused stream cut off without an error frame is still a refusal, not an account fault.
@@ -2270,17 +2296,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .map(|error| error.message.trim())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    // HTTP 200 SSE streams (including `stop_reason == "refusal"` and mid-stream `event: error`
-    // frames) never record session/device bans or poison `refusal_guards`: only genuine upstream
-    // HTTP 400 responses may ban a session. Keep `saw_refusal` / `mid_stream_refusal` strictly
-    // for `ended_as_refusal` lease accounting so accounts are not penalized as 502.
-    let _ = (
-        &pre_dispatch,
-        &risk_principal,
-        &risk_platform,
-        &stream_error_code,
-    );
-
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
         let failure = if ended_as_refusal {
@@ -2393,6 +2408,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             transport_error,
             stream_error_code.as_deref(),
         )
+    };
+    let error_code = if let Some(block) = guard_result {
+        stream_diagnostics.refusal_details = Some(block.details);
+        Some(block.client.code.to_string())
+    } else {
+        error_code
     };
     let observed_stop_reason =
         observed_stop_reason.or_else(|| ended_as_refusal.then(|| "refusal".to_owned()));

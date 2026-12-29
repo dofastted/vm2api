@@ -603,7 +603,7 @@ async fn settled_spend_matches_key_logs_slots_and_rollups() {
             debit,
         );
         let key = stats.key_usage_stats(Some(model), 7.0).await.unwrap();
-        let slot = slot_usage::cost_by_model(&store, Some(model), None)
+        let slot = slot_usage::cost_by_model(&store, Some(model), None, None)
             .await
             .unwrap();
         let usage = wired
@@ -1379,7 +1379,8 @@ fn codex_image_response() -> Value {
 #[cfg(unix)]
 #[tokio::test]
 async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
-    use axum::{Json, routing::post};
+    use axum::{Json, response::IntoResponse, routing::post};
+    use futures_util::{StreamExt, stream};
     use gateway_store::LogSink;
     use http_body_util::BodyExt;
     use std::time::Duration;
@@ -1406,10 +1407,18 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         "/internal/v1/accounts/o/ops/{op}",
         post(move |Json(v): Json<Value>| async move {
             let mut response = fixture;
+            if v["body"]["prompt"] == "hang" {
+                let image = format!(
+                    "data: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{PNG}\"}}\n\n"
+                );
+                let image = stream::once(async move { Ok::<_, std::io::Error>(image) });
+                let body = Body::from_stream(image.chain(stream::pending()));
+                return ([("content-type", "text/event-stream")], body).into_response();
+            }
             if v["body"]["prompt"] == "empty" {
                 response["data"] = json!([]);
             }
-            ([("x-image-gen-primary-used-percent", "37")], Json(response))
+            ([("x-image-gen-primary-used-percent", "37")], Json(response)).into_response()
         }),
     );
     let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
@@ -1503,6 +1512,56 @@ async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
         assert!(cost.unwrap() > 0.0);
         assert_eq!(cost, baseline);
     }
+
+    // An upstream event stream which stalls is kept alive, then ends with an error event at
+    // the deadline. As before, a failed stream of a standard key is not charged.
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: "codex_vm:o".into(),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    std::fs::write(
+        tmp.path.join("routing.json"),
+        r#"{"failover":{"total_retry_deadline_ms":2000,"stream_keepalive_ms":50}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.reload_routing_now();
+    let request = Request::post("/v1/images/generations")
+        .header("x-api-key", STANDARD)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"gpt-image-2","prompt":"hang","stream":true}"#,
+        ))
+        .unwrap();
+    let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+    assert_eq!(parts.status, StatusCode::OK);
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let (image, rest) = text.split_once("\n\n").unwrap();
+    assert!(image.contains(PNG), "{text}");
+    let (beats, error) = rest.split_once("event: error\n").unwrap();
+    assert!(beats.len() > 13 && beats.replace(": keepalive\n\n", "").is_empty());
+    assert!(error.contains("image_stream_failed"), "{error}");
+    until("the stalled stream is logged as failed", async || {
+        wired
+            .store
+            .logs
+            .flush_pending(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let id = parts.headers["x-request-id"].to_str().unwrap();
+        db.query_opt(
+            "SELECT 1 FROM usage_logs WHERE request_id=$1 AND status=502 AND COALESCE(actual_cost,0)=0",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .is_some()
+    })
+    .await;
+    assert_eq!(engine.health().active_leases, 0);
     wired.store.auth.drain_billing().await.unwrap();
     let key = db
         .query_one(
@@ -2697,6 +2756,8 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     let codex = UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
     // The clients have read the first frame, so the upstream may fail.
     static FAIL: Semaphore = Semaphore::const_new(0);
+    // The clients of the slow requests have read a heartbeat, so the upstream may answer.
+    static ANSWER: Semaphore = Semaphore::const_new(0);
     async fn codex_images(Json(v): Json<Value>) -> Body {
         let prompt = v["body"]["prompt"].as_str().unwrap().to_owned();
         let first = if prompt == "none" {
@@ -2717,17 +2778,26 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
     let mock = Router::new().route(
         "/internal/v1/accounts/o/ops/{op}",
         post(|body: Json<Value>| async move {
-            (
-                [("content-type", "text/event-stream")],
-                codex_images(body).await,
-            )
+            let prompt = body.0["body"]["prompt"].as_str().unwrap().to_owned();
+            if prompt.starts_with("slow") {
+                ANSWER.acquire().await.unwrap().forget();
+            }
+            let sse = [("content-type", "text/event-stream")];
+            match prompt.as_str() {
+                "slow" => {
+                    let image = format!("data: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{PNG}\"}}\n\n");
+                    (StatusCode::OK, sse, Body::from(image))
+                }
+                "slow refusal" => (StatusCode::BAD_REQUEST, sse, Body::empty()),
+                _ => (StatusCode::OK, sse, codex_images(body).await),
+            }
         }),
     );
     let upstream = tokio::spawn(async move { axum::serve(codex, mock).await.unwrap() });
     let mut wired = image_runtime(&pg, &tmp).await;
     std::fs::write(
         tmp.path.join("routing.json"),
-        r#"{"failover":{"total_retry_deadline_ms":5000}}"#,
+        r#"{"failover":{"total_retry_deadline_ms":5000,"queue_keepalive_delay_ms":500,"stream_keepalive_ms":50}}"#,
     )
     .unwrap();
     wired.store.runtime_view.reload_routing_now();
@@ -2766,17 +2836,36 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         while !text.ends_with(b"\n\n") {
             text.extend_from_slice(&response.chunk().await.unwrap().unwrap());
         }
-        response
+        (response, String::from_utf8(text).unwrap())
     };
-    let (failed, hung, none) = tokio::join!(begin("fail"), begin("hang"), begin("none"));
+    let (failed, hung, none, slow, refused) = tokio::join!(
+        begin("fail"),
+        begin("hang"),
+        begin("none"),
+        begin("slow"),
+        begin("slow refusal")
+    );
+    for (_, first) in [&slow, &refused] {
+        assert!(first.starts_with(": keepalive\n\n"), "{first}");
+    }
+    ANSWER.add_permits(2);
+    // Let a few heartbeats pass between the batches too. They are never counted as delivery.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     FAIL.add_permits(2);
-    for (response, delivered) in [(failed, 1), (none, 0), (hung, 1)] {
+    for ((response, _), delivered, state, status, last) in [
+        (failed, 1, "failed", 502, "image_stream_failed"),
+        (none, 0, "failed", 502, "image_stream_failed"),
+        (hung, 1, "failed", 502, "image_stream_failed"),
+        (slow, 1, "success", 200, PNG),
+        (refused, 0, "failed", 400, "event: error\ndata: "),
+    ] {
         let id = response.headers()["x-request-id"]
             .to_str()
             .unwrap()
             .to_owned();
         let rest = response.text().await.unwrap();
-        assert!(rest.contains("image_stream_failed"), "{rest}");
+        assert!(rest.contains(last), "{rest}");
+        assert!(state == "success" || rest.contains(": keepalive\n\n") || status == 400);
         let row = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let row = db
@@ -2798,12 +2887,12 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         .unwrap();
         let log: Value = row.get(0);
         let cost = 0.04 * f64::from(delivered);
-        assert_eq!(log["outcome"], "failed", "{log}");
+        assert_eq!(log["outcome"], state, "{log}");
         assert_eq!(log["delivered_images"], delivered, "{log}");
         assert_eq!(log["charged_requests"], delivered, "{log}");
         assert_eq!(log["actual_usd"], cost, "{log}");
-        assert_eq!(row.get::<_, i64>(1), 502);
-        assert_eq!(row.get::<_, String>(2), "failed");
+        assert_eq!(row.get::<_, i64>(1), status);
+        assert_eq!(row.get::<_, String>(2), state);
         assert_eq!(row.get::<_, f64>(3), cost);
         assert_eq!(row.get::<_, i64>(4), 0, "{log}");
     }
@@ -2812,7 +2901,7 @@ async fn image_stream_failing_midway_charges_only_confirmed_images() {
         .await
         .unwrap()
         .get(0);
-    assert!((used - 0.08).abs() < 1e-9, "{used}");
+    assert!((used - 0.12).abs() < 1e-9, "{used}");
     drop(db);
     server.abort();
     upstream.abort();
@@ -3453,7 +3542,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
             &json!({"model":model,"prompt":"draw"}),
             "/v1/images/generations",
             format!("plan-{model}").into(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(300),
         )
         .await;
         if status != 200 {
@@ -3464,6 +3553,7 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
         }
         let req = result.unwrap();
         assert_eq!(req.origin_pool_id, code);
+        assert_eq!(req.max_wait_ms, Some(55_000));
         assert_eq!(
             req.min_config_version,
             engine.config_snapshot().config_version()

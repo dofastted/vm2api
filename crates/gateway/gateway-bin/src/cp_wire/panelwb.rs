@@ -818,10 +818,11 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
 // ------------------------------------------------------------------------------ outbound profile
 
 /// P7's `RoutingView` = `buildOutboundProfile(ctx.routingConfig)` backed by `gateway-proto`'s
-/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency).
+/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency), plus cached client release views.
 pub struct OutboundProfile {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
 }
 
 const SAMPLE_MODEL: &str = "claude-opus-5-5";
@@ -831,6 +832,7 @@ fn is_legacy_haiku(model: &str) -> bool {
     lower.contains("haiku-3") || lower.contains("3-5-haiku") || lower.contains("3-haiku")
 }
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::RoutingView for OutboundProfile {
     fn outbound_profile(&self) -> Value {
         let routing = (self.routing)();
@@ -864,6 +866,37 @@ impl vm2_panel::p7::RoutingView for OutboundProfile {
             "beta_sample_model": SAMPLE_MODEL,
         })
     }
+
+    async fn client_releases(&self) -> Value {
+        let routing = (self.routing)();
+        match &self.client_releases {
+            Some(tracker) => tracker.panel_payload(&routing),
+            None => gateway_risk::client_release_guard::build_client_releases_payload(
+                None,
+                &routing,
+                vm2_jscompat::time::now_millis() as i64,
+            ),
+        }
+    }
+
+    async fn refresh_client_releases(&self) -> Value {
+        let routing = (self.routing)();
+        match &self.client_releases {
+            Some(tracker) => {
+                let snap = tracker.refresh().await;
+                gateway_risk::client_release_guard::build_client_releases_payload(
+                    Some(&snap),
+                    &routing,
+                    vm2_jscompat::time::now_millis() as i64,
+                )
+            }
+            None => gateway_risk::client_release_guard::build_client_releases_payload(
+                None,
+                &routing,
+                vm2_jscompat::time::now_millis() as i64,
+            ),
+        }
+    }
 }
 
 /// Leader startup hydration: backfill missing lifecycle owner IDs and bootstrap the env admin
@@ -893,13 +926,14 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
 }
 
 /// Per-slot active lifecycle summaries for `/api/panel/vms`, and the slots whose billing restarted
-/// with a change of tenant. A lifecycle that still names another owner is not shown as the slot's.
+/// with a change of tenant and when that was (`None`: the change is not recorded yet). A lifecycle
+/// that still names another owner is not shown as the slot's.
 pub async fn slot_lifecycles(
     store: &vm2_store::Store,
     records: &[Value],
 ) -> Option<(
     std::collections::HashMap<String, Value>,
-    std::collections::HashSet<String>,
+    std::collections::HashMap<String, Option<i64>>,
 )> {
     use vm2_panel::handlers::slots::js::date_parse;
     let mut ids: Vec<String> = Vec::new();
@@ -915,7 +949,7 @@ pub async fn slot_lifecycles(
     let repo = store.credential_lifecycles();
     let mut found = repo.list_active_by_slots(&ids).await.ok()?;
     let changes = repo.owner_changes_by_slot(&ids).await.ok()?;
-    let mut restarted = std::collections::HashSet::new();
+    let mut restarted = std::collections::HashMap::new();
     for (id, slot) in slots {
         let owner = clean(slot.get("owner_user_id"));
         let foreign = found.get(&id).is_some_and(|l| {
@@ -926,9 +960,13 @@ pub async fn slot_lifecycles(
         }
         // Slot ids are reused: a change from before this slot was created is not about it.
         let created = clean(slot.get("created_at")).and_then(|at| date_parse(&at));
-        let changed = changes.get(&id).is_some_and(|at| date_parse(at) >= created);
-        if foreign || changed {
-            restarted.insert(id);
+        let changed = changes
+            .get(&id)
+            .map(|at| date_parse(at))
+            .filter(|at| *at >= created);
+        if foreign || changed.is_some() {
+            let at = changed.flatten().filter(|_| !foreign);
+            restarted.insert(id, at.map(|ms| ms as i64));
         }
     }
     let now = vm2_jscompat::time::now_millis();

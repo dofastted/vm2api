@@ -530,6 +530,56 @@ pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) 
     }
 }
 
+/// A tenant's `(cost row, log coverage start)` of a slot that changed tenants; `None` = the shared
+/// row applies. The coverage starts at the change, so a window that began earlier gets no estimate.
+pub(crate) fn cost_since_change(
+    inputs: &super::view::ListInputs,
+    slot: &Value,
+) -> Option<(Option<Value>, Option<Value>)> {
+    let since = inputs.billing_since_change.as_ref()?;
+    let changed_at = *inputs.billing_restarted.get(&string(slot.get("id")))?;
+    let cost = lookup_billing(&index_billing_accounts(since), slot).cloned();
+    let logs = inputs
+        .billing
+        .as_ref()
+        .and_then(|b| date_parse(b.get("log_coverage_start")?.as_str()?));
+    let covered = logs
+        .zip(changed_at)
+        .map(|(logs, at)| json!(super::js::iso(logs.max(at as f64))));
+    Some((cost, covered))
+}
+
+/// The account's running counters span its tenants.
+pub(crate) fn clear_account_counters(m: &mut Map<String, Value>) {
+    for k in [
+        "requests",
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    ] {
+        if let Some(v) = m.get_mut(k) {
+            *v = json!(0);
+        }
+    }
+}
+
+/// [`stamp_vm_billing`] again for the slots of [`cost_since_change`].
+pub(crate) fn stamp_billing_since_change(
+    items: &mut [Value],
+    inputs: &super::view::ListInputs,
+    now: f64,
+) {
+    for item in items {
+        if let Some((cost, covered)) = cost_since_change(inputs, item)
+            && let Value::Object(m) = item
+        {
+            clear_account_counters(m);
+            apply_cost_fields(m, cost.as_ref(), covered.as_ref(), now);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,7 +883,7 @@ mod tests {
             // The slot changed tenants: the archive holds the previous one's spend.
             let restarted = ListInputs {
                 billing: Some(billing.clone()),
-                billing_restarted: ["vm-01".to_owned()].into(),
+                billing_restarted: [("vm-01".to_owned(), None)].into(),
                 ..Default::default()
             };
             for (lifecycle, expected) in [

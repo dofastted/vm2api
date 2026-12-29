@@ -41,7 +41,7 @@ use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectivePos, DirectiveRole,
     FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef,
     FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, RoutingFacts, SealedBlob,
-    SystemDirective, ThinkingMode, ToolChoice, VendorProto, WireProtocol,
+    SystemDirective, ThinkingMode, ToolChoice, UpstreamItem, VendorProto, WireProtocol,
     extract_custom_tool_raw_input,
 };
 use http::{HeaderMap, StatusCode};
@@ -49,16 +49,35 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODEX_ENC_MIN_CHARS: usize = 8;
 const CODEX_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
 const CODEX_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
+const CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES: usize = 16_384;
+/// As long as the scheduler keeps the mark of a session that switched accounts.
+const CODEX_NAMED_CIPHERTEXT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Default)]
 struct CodexEncryptedOwnerRegistry {
     owners: HashMap<String, CompactString>,
     order: VecDeque<String>,
+}
+
+impl CodexEncryptedOwnerRegistry {
+    fn insert(&mut self, key: String, account: &str) {
+        let known = self
+            .owners
+            .insert(key.clone(), CompactString::from(account));
+        if known.is_none() {
+            if self.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.owners.remove(&oldest);
+            }
+            self.order.push_back(key);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -69,6 +88,43 @@ struct CodexEncryptedInvalidRegistry {
 
 static CODEX_ENCRYPTED_CONTENT_OWNERS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+/// Ciphertext nobody recorded the issuer of, by the account it was first sent to.
+static CODEX_CIPHERTEXT_CLAIMS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+/// Tool arguments a session has named as ciphertext, by [`codex_ciphertext_scope`] and value, with the
+/// time they were last sent. The oldest goes first when full.
+#[derive(Default)]
+struct CodexNamedCiphertext {
+    seen: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl CodexNamedCiphertext {
+    fn holds(&self, key: &str, now: Instant) -> bool {
+        let seen = self.seen.get(key);
+        seen.is_some_and(|at| now.duration_since(*at) < CODEX_NAMED_CIPHERTEXT_TTL)
+    }
+
+    fn insert(&mut self, key: String, now: Instant) {
+        if let Some(at) = self.seen.get_mut(&key) {
+            *at = now;
+            return;
+        }
+        while let Some(oldest) = self.order.front()
+            && (self.order.len() >= CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES || !self.holds(oldest, now))
+        {
+            self.seen.remove(oldest);
+            self.order.pop_front();
+        }
+        self.order.push_back(key.clone());
+        self.seen.insert(key, now);
+    }
+}
+
+static CODEX_NAMED_CIPHERTEXT: LazyLock<RwLock<CodexNamedCiphertext>> =
+    LazyLock::new(|| RwLock::new(CodexNamedCiphertext::default()));
 
 static INVALID_CODEX_ENCRYPTED_CONTENT: LazyLock<RwLock<CodexEncryptedInvalidRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedInvalidRegistry::default()));
@@ -98,16 +154,7 @@ pub fn record_codex_encrypted_content_owner(raw_enc: &str, account_id: &str) {
         }
     }
     if let Ok(mut guard) = CODEX_ENCRYPTED_CONTENT_OWNERS.write() {
-        let existed = guard.owners.contains_key(&key);
-        guard.owners.insert(key.clone(), CompactString::from(acct));
-        if !existed {
-            if guard.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES {
-                if let Some(oldest) = guard.order.pop_front() {
-                    guard.owners.remove(&oldest);
-                }
-            }
-            guard.order.push_back(key);
-        }
+        guard.insert(key, acct);
     }
 }
 
@@ -116,6 +163,12 @@ pub fn mark_codex_encrypted_content_invalid(raw_enc: &str) {
     let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
         return;
     };
+    // The account it was sent to could not read it, so it may belong to another one.
+    if let Ok(mut claims) = CODEX_CIPHERTEXT_CLAIMS.write()
+        && claims.owners.remove(&key).is_some()
+    {
+        claims.order.retain(|claimed| *claimed != key);
+    }
     if let Ok(guard) = INVALID_CODEX_ENCRYPTED_CONTENT.read() {
         if guard.keys.contains(&key) {
             return;
@@ -151,14 +204,92 @@ pub fn codex_encrypted_content_allowed_on_account(
             return false;
         }
     }
-    let owner = CODEX_ENCRYPTED_CONTENT_OWNERS
-        .read()
-        .ok()
-        .and_then(|g| g.owners.get(&key).cloned());
-    match owner {
+    match codex_encrypted_content_owner(raw_enc) {
         Some(issuing) => issuing.as_str() == target_account_id.trim(),
         None => !switched_or_purified,
     }
+}
+
+/// The account on record as the issuer of `raw_enc`.
+pub fn codex_encrypted_content_owner(raw_enc: &str) -> Option<CompactString> {
+    let key = codex_encrypted_content_owner_key(raw_enc)?;
+    let registry = CODEX_ENCRYPTED_CONTENT_OWNERS.read().ok()?;
+    registry.owners.get(&key).cloned()
+}
+
+/// Ties ciphertext without a recorded issuer to the account it is sent to, unless it is tied already.
+/// Kept apart from the issuers: the markers it was found by come from the client.
+pub fn claim_codex_ciphertext(raw_enc: &str, account_id: &str) {
+    let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(mut claims) = CODEX_CIPHERTEXT_CLAIMS.write()
+        && !claims.owners.contains_key(&key)
+    {
+        claims.insert(key, account_id.trim());
+    }
+}
+
+/// The account [`claim_codex_ciphertext`] tied `raw_enc` to.
+pub fn codex_ciphertext_claim(raw_enc: &str) -> Option<CompactString> {
+    let key = codex_encrypted_content_owner_key(raw_enc)?;
+    let claims = CODEX_CIPHERTEXT_CLAIMS.read().ok()?;
+    claims.owners.get(&key).cloned()
+}
+
+/// One session of one API key, for [`codex_named_ciphertext`]. Empty when either is not known.
+pub fn codex_ciphertext_scope(api_key_id: &str, session_id: &str) -> CompactString {
+    if api_key_id.is_empty() || session_id.is_empty() {
+        return CompactString::default();
+    }
+    let digest = sha256(format!("{api_key_id}\0{session_id}").as_bytes());
+    CompactString::from(&hex_encode_lower(&digest)[..32])
+}
+
+/// Whether `raw` is ciphertext by what the session says: the request at hand does (`named`), or an
+/// earlier one of the same `scope` did. A client can lose the label on the way. What it says counts
+/// for its own session only: elsewhere the same words may be plain text.
+pub fn codex_named_ciphertext(scope: &str, raw: &str, named: bool) -> bool {
+    let key = Some(scope).filter(|scope| !scope.is_empty());
+    let key = key.and_then(|scope| {
+        Some(format!(
+            "{scope}{}",
+            codex_encrypted_content_owner_key(raw)?
+        ))
+    });
+    let Some(key) = key else {
+        return named;
+    };
+    let now = Instant::now();
+    let known = named || (CODEX_NAMED_CIPHERTEXT.read()).is_ok_and(|table| table.holds(&key, now));
+    if known && let Ok(mut table) = CODEX_NAMED_CIPHERTEXT.write() {
+        table.insert(key, now);
+    }
+    known
+}
+
+/// Sealed values of a `function_call`: `encrypted_function_args` only names the parameters, their
+/// ciphertext sits in `arguments`.
+pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
+    let names = codex_sealed_arg_names(item).unwrap_or_default();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let args: Value = item["arguments"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    names
+        .iter()
+        .filter_map(|name| args.get(name))
+        .map(|arg| arg.as_str().map_or_else(|| arg.to_string(), str::to_owned))
+        .collect()
+}
+
+/// The parameters a `function_call` labels as sealed; `None` without a label.
+pub fn codex_sealed_arg_names(item: &Value) -> Option<Vec<String>> {
+    let names = item["encrypted_function_args"].as_array()?.iter();
+    Some(names.filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 /// Cross-account auth/identity keys always stripped inside Codex `client_metadata`
@@ -1326,6 +1457,13 @@ fn parse_responses_input_items(
                     serde_json::to_string(&json!({ "input": raw_input }))
                         .unwrap_or_else(|_| "{}".to_owned())
                 } else {
+                    if let Some(sealed) = codex_sealed_arg_names(item_val) {
+                        req.passthrough
+                            .sealed_tool_args
+                            .entry(call_id.clone())
+                            .or_default()
+                            .extend(sealed);
+                    }
                     normalize_responses_arguments(iobj.get("arguments"))
                 };
 
@@ -2066,7 +2204,7 @@ fn extract_responses_tool_output(
     }
 }
 
-fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
+pub fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
     for (idx, tool_val) in arr.iter().enumerate() {
         let tobj = tool_val.as_object().ok_or_else(|| {
             WireError::InvalidRequest(format!("tools[{idx}] must be a JSON object"))
@@ -2406,7 +2544,9 @@ pub fn is_responses_tool_search_item(item: &Value) -> bool {
 /// Native Responses callback items that reserve an output index on `.added` and emit their
 /// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
 pub fn is_responses_callback_item(item: &Value) -> bool {
-    is_responses_video_item(item) || is_responses_tool_search_item(item)
+    is_responses_video_item(item)
+        || is_responses_tool_search_item(item)
+        || gateway_ir::is_responses_local_tool_item(item)
 }
 
 #[derive(Debug)]
@@ -2652,7 +2792,27 @@ struct ActiveToolCallItem {
     is_custom: bool,
     args_buf: String,
     custom_stream: CustomInputStreamState,
+    /// `*.done` for the arguments went out; `output_item.done` may still wait for the upstream item.
+    args_done: bool,
     closed: bool,
+}
+
+/// Text of every part when all of them have `kind`, the only shape official clients can replay.
+fn joined_part_text(parts: &Value, kind: &str) -> Option<String> {
+    parts
+        .as_array()?
+        .iter()
+        .map(|part| part["text"].as_str().filter(|_| part["type"] == kind))
+        .collect()
+}
+
+/// Overwrites `fields` with the upstream values, so the next turn replays them as issued.
+fn restore_upstream_fields(target: &mut Map<String, Value>, upstream: &Value, fields: &[&str]) {
+    for field in fields {
+        if !upstream[*field].is_null() {
+            target.insert((*field).to_owned(), upstream[*field].clone());
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2669,6 +2829,7 @@ pub struct OpenAiResponsesStreamEncoder {
     pending_item_ids: HashMap<u32, String>,
     pending_revised_prompts: HashMap<u32, String>,
     pending_text_logprobs: HashSet<u32>,
+    upstream_items: HashMap<u32, UpstreamItem>,
     response_id: String,
     model: String,
     created_at: u64,
@@ -2818,20 +2979,34 @@ impl OpenAiResponsesStreamEncoder {
         self.emit_event(out, "response.in_progress", in_prog_fields);
     }
 
+    fn take_upstream_item(&mut self, upstream_index: u32) -> Option<Box<Value>> {
+        match self.upstream_items.remove(&upstream_index) {
+            Some(UpstreamItem::Done(item)) => Some(item),
+            _ => None,
+        }
+    }
+
+    // The upstream original is used only when the client received exactly its text. Masking,
+    // redaction, translation or truncation in between keeps the rebuilt item.
     fn close_active_item(&mut self, out: &mut BytesMut) {
         let Some(active) = self.active_item.take() else {
             return;
         };
         match active {
             ActiveResponsesItem::Reasoning {
+                upstream_index,
                 output_index,
                 item_id,
                 summary_opened,
                 text_buf,
                 encrypted_content,
                 preset_summary,
-                ..
             } => {
+                let upstream = self.take_upstream_item(upstream_index).filter(|item| {
+                    // Raw `reasoning_text` also reaches the client as summary text and stays there:
+                    // replayed as `content`, the upstream would refuse it.
+                    joined_part_text(&item["summary"], "summary_text").as_ref() == Some(&text_buf)
+                });
                 if summary_opened {
                     let mut done_txt = Map::new();
                     done_txt.insert("item_id".to_owned(), Value::String(item_id.clone()));
@@ -2882,6 +3057,13 @@ impl OpenAiResponsesStreamEncoder {
                 if let Some(enc) = encrypted_content {
                     item_obj.insert("encrypted_content".to_owned(), Value::String(enc));
                 }
+                if let Some(item) = upstream {
+                    restore_upstream_fields(
+                        &mut item_obj,
+                        &item,
+                        &["summary", "encrypted_content"],
+                    );
+                }
                 let item_val = Value::Object(item_obj);
 
                 let mut done_item = Map::new();
@@ -2894,14 +3076,17 @@ impl OpenAiResponsesStreamEncoder {
                 self.completed_output.push((output_index, item_val));
             }
             ActiveResponsesItem::Message {
+                upstream_index,
                 output_index,
                 item_id,
                 text_buf,
                 phase,
                 annotations,
                 has_logprobs,
-                ..
             } => {
+                let upstream = self.take_upstream_item(upstream_index).filter(|item| {
+                    joined_part_text(&item["content"], "output_text").as_ref() == Some(&text_buf)
+                });
                 let mut done_txt = Map::new();
                 done_txt.insert("item_id".to_owned(), Value::String(item_id.clone()));
                 done_txt.insert(
@@ -2939,6 +3124,18 @@ impl OpenAiResponsesStreamEncoder {
                     item_obj.insert("phase".to_owned(), Value::String(p.to_string()));
                 }
                 item_obj.insert("content".to_owned(), Value::Array(vec![part_val]));
+                if let Some(mut item) = upstream {
+                    for part in item["content"].as_array_mut().into_iter().flatten() {
+                        if part["annotations"].is_null() {
+                            part["annotations"] = json!([]);
+                        }
+                    }
+                    restore_upstream_fields(
+                        &mut item_obj,
+                        &item,
+                        &["status", "phase", "content", "encrypted_content"],
+                    );
+                }
                 let item_val = Value::Object(item_obj);
                 let mut done_item = Map::new();
                 done_item.insert(
@@ -2949,6 +3146,23 @@ impl OpenAiResponsesStreamEncoder {
                 self.emit_event(out, "response.output_item.done", done_item);
                 self.completed_output.push((output_index, item_val));
             }
+        }
+    }
+
+    fn close_open_tools(
+        &mut self,
+        out: &mut BytesMut,
+        select: impl Fn(&ActiveToolCallItem) -> bool,
+    ) {
+        let mut open: Vec<(usize, u32)> = self
+            .tool_items
+            .iter()
+            .filter(|(_, slot)| !slot.closed && select(slot))
+            .map(|(index, slot)| (slot.output_index, *index))
+            .collect();
+        open.sort_unstable();
+        for (_, index) in open {
+            self.close_tool_call(out, index);
         }
     }
 
@@ -2964,19 +3178,16 @@ impl OpenAiResponsesStreamEncoder {
         output_index
     }
 
-    fn close_tool_call(&mut self, out: &mut BytesMut, upstream_index: u32) {
+    fn finish_tool_args(&mut self, out: &mut BytesMut, upstream_index: u32) {
         let Some(slot) = self.tool_items.get_mut(&upstream_index) else {
             return;
         };
-        if slot.closed {
+        if slot.args_done {
             return;
         }
-        slot.closed = true;
+        slot.args_done = true;
         let output_index = slot.output_index;
         let item_id = slot.item_id.clone();
-        let call_id = slot.call_id.clone();
-        let name = slot.name.clone();
-        let namespace = slot.namespace.clone();
         let is_custom = slot.is_custom;
         let args_buf = slot.args_buf.clone();
         let emitted_input = slot.custom_stream.emitted_input.clone();
@@ -3008,14 +3219,52 @@ impl OpenAiResponsesStreamEncoder {
             }
 
             let mut input_done = Map::new();
-            input_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
+            input_done.insert("item_id".to_owned(), Value::String(item_id));
             input_done.insert(
                 "output_index".to_owned(),
                 Value::Number(output_index.into()),
             );
-            input_done.insert("input".to_owned(), Value::String(final_input.clone()));
+            input_done.insert("input".to_owned(), Value::String(final_input));
             self.emit_event(out, "response.custom_tool_call_input.done", input_done);
+            return;
+        }
 
+        let args = if args_buf.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            args_buf
+        };
+        let mut args_done = Map::new();
+        args_done.insert("item_id".to_owned(), Value::String(item_id));
+        args_done.insert(
+            "output_index".to_owned(),
+            Value::Number(output_index.into()),
+        );
+        args_done.insert("arguments".to_owned(), Value::String(args));
+        self.emit_event(out, "response.function_call_arguments.done", args_done);
+    }
+
+    fn close_tool_call(&mut self, out: &mut BytesMut, upstream_index: u32) {
+        self.finish_tool_args(out, upstream_index);
+        let upstream = self.take_upstream_item(upstream_index);
+        let Some(slot) = self.tool_items.get_mut(&upstream_index) else {
+            return;
+        };
+        if slot.closed {
+            return;
+        }
+        slot.closed = true;
+        let output_index = slot.output_index;
+        let item_id = slot.item_id.clone();
+        let call_id = slot.call_id.clone();
+        let name = slot.name.clone();
+        let namespace = slot.namespace.clone();
+        let is_custom = slot.is_custom;
+        let args_buf = slot.args_buf.clone();
+
+        if is_custom {
+            let final_input = extract_custom_tool_raw_input(&args_buf);
+            let upstream = upstream.filter(|item| item["input"] == final_input);
             let mut completed_obj = Map::new();
             completed_obj.insert(
                 "type".to_owned(),
@@ -3029,6 +3278,13 @@ impl OpenAiResponsesStreamEncoder {
             }
             completed_obj.insert("input".to_owned(), Value::String(final_input));
             completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+            if let Some(item) = upstream {
+                restore_upstream_fields(
+                    &mut completed_obj,
+                    &item,
+                    &["status", "encrypted_content"],
+                );
+            }
             let completed_item = Value::Object(completed_obj);
             let mut item_done = Map::new();
             item_done.insert(
@@ -3041,21 +3297,12 @@ impl OpenAiResponsesStreamEncoder {
             return;
         }
 
+        let upstream = upstream.filter(|item| item["arguments"] == args_buf);
         let args = if args_buf.trim().is_empty() {
             "{}".to_owned()
         } else {
             args_buf
         };
-
-        let mut args_done = Map::new();
-        args_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
-        args_done.insert(
-            "output_index".to_owned(),
-            Value::Number(output_index.into()),
-        );
-        args_done.insert("arguments".to_owned(), Value::String(args.clone()));
-        self.emit_event(out, "response.function_call_arguments.done", args_done);
-
         let mut completed_obj = Map::new();
         completed_obj.insert("type".to_owned(), Value::String("function_call".to_owned()));
         completed_obj.insert("id".to_owned(), Value::String(item_id));
@@ -3066,6 +3313,18 @@ impl OpenAiResponsesStreamEncoder {
         }
         completed_obj.insert("arguments".to_owned(), Value::String(args));
         completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+        if let Some(item) = upstream {
+            restore_upstream_fields(
+                &mut completed_obj,
+                &item,
+                &[
+                    "arguments",
+                    "status",
+                    "encrypted_function_args",
+                    "encrypted_content",
+                ],
+            );
+        }
         let completed_item = Value::Object(completed_obj);
         let mut item_done = Map::new();
         item_done.insert(
@@ -3142,7 +3401,22 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 item_id,
                 revised_prompt,
                 has_output_logprobs,
+                upstream_item,
             } => {
+                match upstream_item {
+                    Some(UpstreamItem::Pending) => {
+                        self.upstream_items
+                            .entry(index)
+                            .or_insert(UpstreamItem::Pending);
+                    }
+                    Some(done) => {
+                        self.upstream_items.insert(index, done);
+                        if self.tool_items.get(&index).is_some_and(|s| s.args_done) {
+                            self.close_tool_call(out, index);
+                        }
+                    }
+                    None => {}
+                }
                 if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
                     self.pending_item_ids.insert(index, id);
                 }
@@ -3731,6 +4005,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         is_custom: effective_custom,
                         args_buf: String::new(),
                         custom_stream: CustomInputStreamState::default(),
+                        args_done: false,
                         closed: false,
                     },
                 );
@@ -3756,7 +4031,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     },
                 }
                 let maybe_delta = if let Some(slot) = self.tool_items.get_mut(&index) {
-                    if !slot.closed {
+                    if !slot.args_done {
                         slot.args_buf.push_str(&partial_json);
                         if slot.is_custom {
                             let piece = slot.custom_stream.push_json_chunk(&partial_json);
@@ -3833,7 +4108,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 if self.ignored_indices.contains(&index) {
                     return Ok(());
                 }
-                self.close_tool_call(out, index);
+                self.finish_tool_args(out, index);
+                if self.upstream_items.get(&index) != Some(&UpstreamItem::Pending) {
+                    self.close_tool_call(out, index);
+                }
             }
             FlatStreamEvent::Usage(u) => {
                 self.usage.merge_from(&u);
@@ -3846,17 +4124,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             FlatStreamEvent::Stop { reason, .. } => {
                 self.ensure_preamble(out);
                 self.close_active_item(out);
-
-                let mut unclosed_tools: Vec<(usize, u32)> = self
-                    .tool_items
-                    .iter()
-                    .filter(|(_, s)| !s.closed)
-                    .map(|(u_idx, s)| (s.output_index, *u_idx))
-                    .collect();
-                unclosed_tools.sort_unstable_by_key(|(o_idx, _)| *o_idx);
-                for (_, u_idx) in unclosed_tools {
-                    self.close_tool_call(out, u_idx);
-                }
+                self.close_open_tools(out, |_| true);
 
                 self.completed_output.sort_by_key(|(idx, _)| *idx);
                 let output_items: Vec<Value> = self
@@ -3894,6 +4162,8 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.saw_stop = true;
             }
             FlatStreamEvent::Error(err) => {
+                // Calls that already ended are complete, even if the upstream item never came.
+                self.close_open_tools(out, |slot| slot.args_done);
                 let id = self.effective_response_id();
                 let code = responses_error_code(&err);
                 let mut fields = Map::new();

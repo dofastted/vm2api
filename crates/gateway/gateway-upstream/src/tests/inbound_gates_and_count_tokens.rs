@@ -285,6 +285,7 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
                 "claude_code_only": true,
                 "count_tokens": true,
                 "count_tokens_mode": "passthrough",
+                "home_path_unify": false,
                 "blocked_clients": { "openclaw": true }
             },
             "anthropic": {

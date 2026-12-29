@@ -1,10 +1,11 @@
 //! Image generation/edit routes (`POST /v1/images/{generations,edits}`, image-model bridge),
 //! including the independent Gemini-images failover chain and Codex-images SSE/JSON dispatch.
 
+use super::image_keepalive::{self, Heartbeat};
 use super::image_only::delivery;
 use super::{
     ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, CodexAccountOpSpec,
-    CodexImageStreamEvidence, ImageBridgeRendered, MAX_ACTION_RESPONSE_BYTES,
+    CodexImageStreamEvidence, ImageBridgeRendered, MAX_ACTION_RESPONSE_BYTES, QueueBudget,
     acquire_action_conc_and_recheck_quota, action_failure_report, body_has_gif_data_url,
     build_action_acquire_request, canonicalize_gemini_image_model, classify_action_failed_node,
     codex_vm_is_free_plan, desensitize_action_terminal_outcome,
@@ -201,7 +202,8 @@ pub(crate) async fn handle_image_model_bridge(
         .and_then(Value::as_bool)
         == Some(true);
 
-    let outcome = execute_images_authorized(
+    // On the heap, so that the shared text route does not carry the image chain on its stack.
+    let outcome = Box::pin(execute_images_authorized(
         dp,
         dp.fleet_store.routing(),
         turn.kind,
@@ -216,7 +218,8 @@ pub(crate) async fn handle_image_model_bridge(
         action_deadline,
         false,
         proto,
-    )
+        None,
+    ))
     .await;
 
     match outcome {
@@ -273,7 +276,15 @@ pub async fn handle_images(
     inflight: InflightGuard,
 ) -> Response {
     let ingress = crate::proxy::IngressIdentity::new(req.headers_mut());
-    let resp = handle_images_inner(state, dp, kind, ingress.id.clone(), req, inflight).await;
+    let resp = Box::pin(handle_images_inner(
+        state,
+        dp,
+        kind,
+        ingress.id.clone(),
+        req,
+        inflight,
+    ))
+    .await;
     ingress.finish(resp, WireProtocol::OpenAiResponses).await
 }
 
@@ -288,7 +299,8 @@ async fn handle_images_inner(
     let started_at = Instant::now();
     let routing = dp.fleet_store.routing();
     let eff_cfg = dp.failover.config().before_classification(&routing.raw);
-    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let eff_deadline_ms =
+        gateway_upstream::effective_image_deadline_ms(eff_cfg.total_retry_deadline_ms);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
     let (parts, plain_bytes) = match read_decompressed_request_parts(
         state,
@@ -389,40 +401,55 @@ async fn handle_images_inner(
             );
         }
     };
-    match execute_images_authorized(
-        dp,
-        routing,
-        kind,
-        req_id,
-        parts,
-        body,
-        parsed_from_multipart,
-        api_key,
-        conc_permit,
-        inflight,
-        started_at,
-        action_deadline,
-        true,
-        WireProtocol::OpenAiResponses,
-    )
-    .await
-    {
-        ImagesAuthorizedOutcome::DirectResponse(resp) => resp,
-        ImagesAuthorizedOutcome::Json {
-            status,
-            headers: up_headers,
-            payload,
-        } => {
-            let mut resp = (status, Json(payload)).into_response();
-            if let Some(ra) = parse_retry_after_header(&up_headers) {
-                if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    let model = body["model"].as_str().map(str::trim).unwrap_or_default();
+    // A Gemini image is answered as JSON even for `stream: true`, so it cannot be kept alive.
+    let streams =
+        body["stream"] == true && !model.is_empty() && !is_gemini_routed_image_model(model);
+    let keepalive = if streams {
+        let routing = dp.fleet_store.routing_for_vendor(routing.clone(), "openai");
+        gateway_upstream::plan_image_keepalive(None, &parts.headers, &routing.raw)
+    } else {
+        None
+    };
+    let (dp, plan) = (dp.clone(), keepalive.clone());
+    let run = Box::pin(async move {
+        match Box::pin(execute_images_authorized(
+            &dp,
+            routing,
+            kind,
+            req_id,
+            parts,
+            body,
+            parsed_from_multipart,
+            api_key,
+            conc_permit,
+            inflight,
+            started_at,
+            action_deadline,
+            true,
+            WireProtocol::OpenAiResponses,
+            plan,
+        ))
+        .await
+        {
+            ImagesAuthorizedOutcome::DirectResponse(resp) => resp,
+            ImagesAuthorizedOutcome::Json {
+                status,
+                headers: up_headers,
+                payload,
+            } => {
+                let mut resp = (status, Json(payload)).into_response();
+                if let Some(ra) = parse_retry_after_header(&up_headers) {
+                    if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+                        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                    }
                 }
+                forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+                resp
             }
-            forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
-            resp
         }
-    }
+    });
+    image_keepalive::respond(keepalive, None, String::new(), run).await
 }
 
 #[expect(
@@ -444,6 +471,7 @@ async fn execute_images_authorized(
     action_deadline: tokio::time::Instant,
     allow_upstream_sse_passthrough: bool,
     error_proto: WireProtocol,
+    keepalive: Option<gateway_upstream::PreCommitKeepalivePlan>,
 ) -> ImagesAuthorizedOutcome {
     let raw_model = body
         .get("model")
@@ -516,7 +544,9 @@ async fn execute_images_authorized(
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let action_deadline = if routing.raw.get("vendors").is_some() {
         tokio::time::Instant::from_std(started_at)
-            + Duration::from_millis(eff_cfg.total_retry_deadline_ms)
+            + Duration::from_millis(gateway_upstream::effective_image_deadline_ms(
+                eff_cfg.total_retry_deadline_ms,
+            ))
     } else {
         action_deadline
     };
@@ -658,8 +688,10 @@ async fn execute_images_authorized(
                 Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
             };
         let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
-        let fb_timeout = Duration::from_millis(fb_ms.max(1));
-        let idle_timeout = Duration::from_millis(idle_ms.max(1));
+        let fb_timeout =
+            gateway_upstream::effective_image_timeout(Duration::from_millis(fb_ms.max(1)));
+        let idle_timeout =
+            gateway_upstream::effective_image_timeout(Duration::from_millis(idle_ms.max(1)));
         let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw);
         let max_attempts = max_switches
             .saturating_add(1)
@@ -679,6 +711,7 @@ async fn execute_images_authorized(
         let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
             std::collections::HashMap::new();
         let mut queue_recovered = false;
+        let mut queue = QueueBudget::new("openai.images");
         let mut active_lease: Option<LeaseGuard> = None;
         let mut last_outcome: Option<(
             StatusCode,
@@ -713,14 +746,15 @@ async fn execute_images_authorized(
                     jev_downgrade_pool_id: risk.downgrade_pool_id(),
                     exclude_nodes: hard_exclude_nodes.clone(),
                     transient_tried_nodes: transient_tried_nodes.clone(),
-                    force_no_queue: queue_recovered,
+                    force_no_queue: queue_recovered || queue.spent(),
                     session_id_override: None,
-                    max_wait_ms: Some(attempt_rem_ms),
+                    max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
                 },
             ) {
                 Ok(req) => req,
                 Err(err) => return ImagesAuthorizedOutcome::DirectResponse(err.into_response()),
             };
+            let queued = tokio::time::Instant::now();
             let acquired = if let Some(prev_guard) = active_lease.take() {
                 let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                     .as_ref()
@@ -793,11 +827,14 @@ async fn execute_images_authorized(
                     .await
                 {
                     Ok(acq) => {
-                        active_lease = Some(LeaseGuard::with_node(
-                            Arc::clone(&dp.engine),
-                            acq.lease_id.clone(),
-                            acq.selected_node.node_key.clone(),
-                        ));
+                        active_lease = Some(
+                            LeaseGuard::with_node(
+                                Arc::clone(&dp.engine),
+                                acq.lease_id.clone(),
+                                acq.selected_node.node_key.clone(),
+                            )
+                            .renewing(),
+                        );
                         acq
                     }
                     Err(sched_err) if inventory_withdrawn(&dp.engine, &sched_err) => {
@@ -826,6 +863,7 @@ async fn execute_images_authorized(
                     }
                 }
             };
+            queue.charge(queued);
 
             match risk
                 .review(dp, &acquired, &mut active_lease, action_deadline)
@@ -1541,29 +1579,47 @@ async fn execute_images_authorized(
                 gateway_proto::sse::Utf8SseFrameDecoder::new(MAX_ACTION_RESPONSE_BYTES);
             let mut evidence = CodexImageStreamEvidence::default();
             let mut transport_err: Option<String> = None;
-            while let Some(next) = up_body.next_chunk().await {
-                let chunk = match next {
-                    Ok(chunk) => chunk,
-                    Err(e) => {
+            let mut beat = Heartbeat::new(keepalive.as_ref());
+            loop {
+                let read = beat.during(up_body.next_chunk(), &tx, decoder.at_frame_boundary());
+                let chunk = match tokio::time::timeout_at(action_deadline, read).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(e))) => {
                         transport_err = Some(e.to_string());
-                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        transport_err = Some("Image stream deadline exceeded".to_owned());
                         break;
                     }
                 };
                 let Ok(events) = decoder.push_events(&chunk) else {
                     transport_err =
                         Some("Image stream frame exceeded the response limit".to_owned());
-                    let _ = tx
-                        .send(Err(std::io::Error::other("Oversized image stream frame")))
-                        .await;
                     break;
                 };
                 for (name, data) in events {
                     evidence.observe(name.as_deref(), &data);
                 }
-                if tx.send(Ok(chunk)).await.is_err() {
+                // A client which stopped reading must not hold the account past the deadline.
+                let sent = tokio::time::timeout_at(action_deadline, tx.send(Ok(chunk))).await;
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
+                beat.reset();
+            }
+            if let Some(err) = &transport_err {
+                // An event inside an unfinished frame would be read as a part of it.
+                let last = if decoder.at_frame_boundary() {
+                    Ok(image_keepalive::error_event(
+                        "image_stream_failed",
+                        "Image request could not be completed",
+                    ))
+                } else {
+                    Err(std::io::Error::other(err.clone()))
+                };
+                let _ = tokio::time::timeout_at(action_deadline, tx.send(last)).await;
             }
             if let Some((name, data)) = decoder.finish_events() {
                 evidence.observe(name.as_deref(), &data);

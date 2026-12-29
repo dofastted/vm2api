@@ -203,9 +203,8 @@ pub fn normalize_image_edit_body(
         let text = std::str::from_utf8(part_bytes)
             .map_err(|_| "Image edit multipart body is invalid".to_owned())?;
         if matches!(name.as_str(), "n" | "output_compression" | "partial_images") {
-            if name == "n"
-                && let Ok(n) = serde_json::from_str::<u64>(text)
-            {
+            // Keep integers as integers: later checks read these fields with `as_u64`.
+            if let Ok(n) = serde_json::from_str::<u64>(text) {
                 body.insert(name, Value::from(n));
                 continue;
             }

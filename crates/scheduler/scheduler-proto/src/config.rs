@@ -961,6 +961,9 @@ impl BackendNodeConfig {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
     }
     pub fn effective_base_weight_tier(&self) -> u16 {
+        if self.node_type == NodeType::CodexVm {
+            return 1;
+        }
         let raw = match self.weight_tier_mode {
             WeightTierMode::Manual => self.weight_tier,
             WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
@@ -971,27 +974,23 @@ impl BackendNodeConfig {
     /// Resolve effective base weight tier using live `quota_reset_7d_at_ms` when
     /// `weight_tier_mode == Auto7dReset`. Matches `automaticScheduleLevel()` in
     /// `src/lib/pool/credential-weight.mjs` (`7 - floor((reset - now) / 24h)` clamped to `1..=7`).
-    /// Falls back to pre-computed `auto_weight_tier` / `weight_tier` when no live reset is known.
+    /// Codex requires a dated weekly boundary even for legacy manual snapshots.
     pub fn effective_base_weight_tier_at(
         &self,
         live_reset_7d_at_ms: Option<u64>,
         now_ms: u64,
     ) -> u16 {
-        match self.weight_tier_mode {
-            WeightTierMode::Manual => self.weight_tier.clamp(1, 10),
-            WeightTierMode::Auto7dReset => {
-                if let Some(reset_ms) = live_reset_7d_at_ms.filter(|&ms| ms > 0) {
-                    if reset_ms > now_ms {
-                        let full_days_remaining = (reset_ms - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
-                        return 7u64.saturating_sub(full_days_remaining).clamp(1, 7) as u16;
-                    }
-                    return 1;
-                }
-                self.auto_weight_tier
-                    .unwrap_or(self.weight_tier)
-                    .clamp(1, 10)
-            }
+        if self.node_type != NodeType::CodexVm && self.weight_tier_mode == WeightTierMode::Manual {
+            return self.effective_base_weight_tier();
         }
+        let Some(reset) = live_reset_7d_at_ms.filter(|&ms| ms > 0) else {
+            return self.effective_base_weight_tier();
+        };
+        if reset <= now_ms {
+            return 1;
+        }
+        let full_days_remaining = (reset - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
+        7u64.saturating_sub(full_days_remaining).max(1) as u16
     }
 
     pub fn is_anthropic_prompt_eligible(&self) -> bool {

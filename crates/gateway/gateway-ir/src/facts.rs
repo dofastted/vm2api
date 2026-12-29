@@ -259,6 +259,12 @@ pub struct SlotContext {
     /// unmapped and records no slot-path reverse aliases. False = old (or unknown) kernel.
     #[serde(default)]
     pub crag_caller_paths_verbatim: bool,
+    /// True when VM/KVM 2-layer home-path unification is enabled for this slot
+    /// (`routing.compatibility.home_path_unify == true`), unifying inbound caller home paths
+    /// (macOS, Linux, Windows, WSL) into the target slot's OS account directory and restoring
+    /// them symmetrically in responses and tool calls.
+    #[serde(default)]
+    pub home_path_unify: bool,
     /// Optional persona preset (`official` | `official_full` | `zero` | `custom`).
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
@@ -273,6 +279,9 @@ pub struct SlotContext {
     /// - `Some(false)`: force disable even when global `enabled` is true
     #[serde(default)]
     pub thinking_signature_replace_override: Option<bool>,
+    /// The API key and session this request belongs to, hashed. Empty without a stable session.
+    #[serde(default)]
+    pub ciphertext_scope: CompactString,
 }
 
 impl Default for SlotContext {
@@ -299,10 +308,12 @@ impl Default for SlotContext {
             slot_guest_home: None,
             crag_memory_aligns_to_caller_cwd: false,
             crag_caller_paths_verbatim: false,
+            home_path_unify: false,
             persona_preset: None,
             model_override: None,
             previous_message_id: None,
             thinking_signature_replace_override: None,
+            ciphertext_scope: CompactString::default(),
         }
     }
 }
@@ -342,6 +353,7 @@ impl SlotContext {
             && !self.session_purified
             && self.reset_generation == 0
             && !self.slot_rewrite_required
+            && !self.home_path_unify
             && !self.needs_signature_strip
             && !self.needs_advisor_strip
             && self.thinking_signature_replace_override != Some(true)

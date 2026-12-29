@@ -1437,3 +1437,529 @@ fn bare_cwd_key_ignores_code_fences_and_unclosed_env_tags() {
         );
     }
 }
+
+#[test]
+fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    id_map.record_reverse_path_alias("file:///home/techacc", "file:///C:/Users/admin");
+    id_map.record_path_mapping(
+        r"C:\Users\admin\.claude\projects\C--Users-admin-demo",
+        "/home/techacc/.claude/projects/-home-techacc-demo",
+    );
+    id_map.record_path_mapping(
+        ".claude/projects/C--Users-admin-demo",
+        ".claude/projects/-home-techacc-demo",
+    );
+
+    // Remote URLs (including IPv6 `[::1]`, `key=https://...`, and double-slash paths) and
+    // invalid preceding `/`, `\`, `-` boundaries MUST NOT be rewritten.
+    for untouched in [
+        "https://[::1]/home/techacc/main.rs",
+        "http://[::1]:8080/home/techacc/main.rs",
+        "https://example.com//home/techacc/main.rs",
+        "ftp://files.local/home/techacc/main.rs",
+        "s3://bucket/home/techacc/main.rs",
+        "[link](https://[::1]/home/techacc/main.rs)",
+        "[https://[::1]/home/techacc/main.rs]",
+        "origin=https://[::1]/home/techacc/main.rs",
+        "endpoint=https://example.com/?p=/home/techacc/main.rs",
+        "URL:https://[::1]/home/techacc/main.rs",
+        "/var/log//home/techacc/main.rs",
+        "my-app-/home/techacc/main.rs",
+        "foo -/home/techacc/main.rs",
+        "---/home/techacc/main.rs",
+        r"foo\/home/techacc/main.rs",
+        "/var/log/file:///home/techacc/main.rs",
+        "my-file:///home/techacc/main.rs",
+        "https://example.com/.claude/projects/-home-techacc-demo/memory",
+    ] {
+        assert_eq!(
+            id_map.restore_virtual_paths_in_text(untouched),
+            untouched,
+            "must leave untouched: {untouched}"
+        );
+        // 1-byte streaming parity for every untouched boundary case.
+        let mut r = StreamingPathAndShaRestorer::new();
+        let mut streamed = String::new();
+        for ch in untouched.chars() {
+            streamed.push_str(&r.push(&ch.to_string(), &id_map, false));
+        }
+        streamed.push_str(&r.flush(&id_map, false));
+        assert_eq!(
+            streamed, untouched,
+            "1-byte streaming must leave untouched: {untouched}"
+        );
+    }
+
+    // Valid `file://` URI links, relative `~/.claude/projects/...`, unified-diff line-start `-`,
+    // and JSON newline escapes restore cleanly (including across 1-byte streaming splits).
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("[main.rs](file:///home/techacc/main.rs)"),
+        "[main.rs](file:///C:/Users/admin/main.rs)"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("~/.claude/projects/-home-techacc-demo/memory"),
+        "~/.claude/projects/C--Users-admin-demo/memory"
+    );
+    let diff_text = "@@ -1,2 +1,2 @@\n-/home/techacc/old.rs\n+/home/techacc/new.rs\n-file:///home/techacc/old.rs";
+    let expected_diff = "@@ -1,2 +1,2 @@\n-C:\\Users\\admin\\old.rs\n+C:\\Users\\admin\\new.rs\n-file:///C:/Users/admin/old.rs";
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(diff_text),
+        expected_diff
+    );
+    let mut diff_r = StreamingPathAndShaRestorer::new();
+    let mut diff_streamed = String::new();
+    for ch in diff_text.chars() {
+        diff_streamed.push_str(&diff_r.push(&ch.to_string(), &id_map, false));
+    }
+    diff_streamed.push_str(&diff_r.flush(&id_map, false));
+    assert_eq!(diff_streamed, expected_diff);
+
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(
+            r#"{"text":"https://[::1]/home/techacc\n/home/techacc/main.rs","diff":"-/home/techacc/old.rs\n-/home/techacc/old2.rs","cmd":"rm -/home/techacc/keep"}"#
+        ),
+        r#"{"text":"https://[::1]/home/techacc\nC:\\Users\\admin\\main.rs","diff":"-C:\\Users\\admin\\old.rs\n-C:\\Users\\admin\\old2.rs","cmd":"rm -/home/techacc/keep"}"#
+    );
+
+    // Cyclic collision streaming regression: restored client path `/home/techacc` MUST NEVER be
+    // re-held or double-rewritten into `C:\Users\admin` on subsequent chunks!
+    let mut collide_map = AttemptIdMap::new();
+    collide_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    collide_map.record_path_mapping("/home/techacc", "/home/techacc-u2");
+    let mut col_r = StreamingPathAndShaRestorer::new();
+    let mut col_out = String::new();
+    col_out.push_str(&col_r.push("See /home/techacc-u2/foo", &collide_map, false));
+    col_out.push_str(&col_r.push("/bar.rs\n", &collide_map, false));
+    col_out.push_str(&col_r.flush(&collide_map, false));
+    assert_eq!(col_out, "See /home/techacc/foo/bar.rs\n");
+
+    // Even without an explicit `file://` reverse alias, cross-OS Windows mapping must NEVER mangle
+    // `file:///home/techacc/main.rs` into `file://C:\Users\admin\main.rs`, whereas same-OS POSIX
+    // `file:///home/slot/app` still restores cleanly.
+    let mut cross_no_uri = AttemptIdMap::new();
+    cross_no_uri.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    assert_eq!(
+        cross_no_uri.restore_virtual_paths_in_text("file:///home/techacc/main.rs"),
+        "file:///home/techacc/main.rs"
+    );
+    let mut posix_no_uri = AttemptIdMap::new();
+    posix_no_uri.record_path_mapping("/Users/admin", "/home/techacc");
+    assert_eq!(
+        posix_no_uri.restore_virtual_paths_in_text("[a](file:///home/techacc/main.rs)"),
+        "[a](file:///Users/admin/main.rs)"
+    );
+}
+
+#[test]
+fn apply_reverse_mappings_restores_responses_local_tool_items_only() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+
+    // 1. `ResponsesCallbackItemAdded` (`shell_call`) restores `action` while keeping identifiers intact.
+    let mut added_shell = FlatStreamEvent::SealedThinking {
+        index: 0,
+        sealed: SealedBlob::ResponsesCallbackItemAdded {
+            item: json!({
+                "type": "shell_call",
+                "id": "sh_/home/techacc/1",
+                "call_id": "call_/home/techacc/1",
+                "status": "in_progress",
+                "action": {
+                    "commands": ["cat /home/techacc/repo/main.rs"]
+                }
+            }),
+        },
+    };
+    added_shell.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::ResponsesCallbackItemAdded { item },
+        ..
+    } = added_shell
+    else {
+        panic!("expected ResponsesCallbackItemAdded");
+    };
+    assert_eq!(item["id"], "sh_/home/techacc/1");
+    assert_eq!(item["call_id"], "call_/home/techacc/1");
+    assert_eq!(item["type"], "shell_call");
+    assert_eq!(item["status"], "in_progress");
+    assert_eq!(
+        item["action"]["commands"][0],
+        r"cat C:\Users\admin\repo\main.rs"
+    );
+
+    // 2. `Opaque(OpenAiResponses)` for `local_shell_call`, `apply_patch_call`, and `*_output`
+    //    (including embedded JSON string in `local_shell_call_output.output`).
+    for (mut payload, check_ptr, expected) in [
+        (
+            json!({
+                "type": "local_shell_call",
+                "id": "lsh_1",
+                "call_id": "call_lsh_1",
+                "status": "completed",
+                "action": {
+                    "type": "exec",
+                    "command": ["bash", "-lc", "ls /home/techacc/repo"],
+                    "working_directory": "/home/techacc/repo",
+                    "env": { "HOME": "/home/techacc" }
+                }
+            }),
+            "/action/working_directory",
+            r"C:\Users\admin\repo",
+        ),
+        (
+            json!({
+                "type": "apply_patch_call",
+                "id": "ap_1",
+                "call_id": "call_ap_1",
+                "status": "completed",
+                "operation": {
+                    "type": "update_file",
+                    "path": "/home/techacc/repo/lib.rs",
+                    "diff": "@@ -1 +1 @@\n+// /home/techacc/repo/lib.rs"
+                }
+            }),
+            "/operation/path",
+            r"C:\Users\admin\repo\lib.rs",
+        ),
+        (
+            json!({
+                "type": "shell_call_output",
+                "id": "sho_1",
+                "call_id": "call_sh_1",
+                "output": [{ "stdout": "/home/techacc/repo/main.rs\n", "stderr": "", "outcome": { "type": "exit", "exit_code": 0 } }]
+            }),
+            "/output/0/stdout",
+            "C:\\Users\\admin\\repo\\main.rs\n",
+        ),
+        (
+            json!({
+                "type": "local_shell_call_output",
+                "id": "lsho_1",
+                "call_id": "call_lsh_1",
+                "output": r#"{"output":"/home/techacc/repo\n","metadata":{"exit_code":0}}"#
+            }),
+            "/output",
+            r#"{"output":"C:\\Users\\admin\\repo\n","metadata":{"exit_code":0}}"#,
+        ),
+        (
+            json!({
+                "type": "apply_patch_call_output",
+                "id": "apo_1",
+                "call_id": "call_ap_1",
+                "status": "completed",
+                "output": "Updated /home/techacc/repo/lib.rs"
+            }),
+            "/output",
+            r"Updated C:\Users\admin\repo\lib.rs",
+        ),
+    ] {
+        let orig_type = payload["type"].clone();
+        let orig_id = payload["id"].clone();
+        let orig_call_id = payload["call_id"].clone();
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 1,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload: payload.clone(),
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(out["type"], orig_type);
+        assert_eq!(out["id"], orig_id);
+        assert_eq!(out["call_id"], orig_call_id);
+        assert_eq!(
+            out.pointer(check_ptr).and_then(serde_json::Value::as_str),
+            Some(expected),
+            "{orig_type}: {out}"
+        );
+        if orig_type == "local_shell_call_output" {
+            let parsed: serde_json::Value =
+                serde_json::from_str(out["output"].as_str().unwrap()).expect("valid inner JSON");
+            assert_eq!(parsed["output"], "C:\\Users\\admin\\repo\n");
+        }
+        let _ = &mut payload;
+    }
+
+    // 3. Hosted / encrypted opaque items MUST remain 100% untouched.
+    for hosted in [
+        json!({"type": "compaction", "encrypted_content": "/home/techacc/secret"}),
+        json!({"type": "reasoning", "encrypted_content": "/home/techacc/enc"}),
+        json!({"type": "item_reference", "id": "/home/techacc/ref"}),
+        json!({"type": "web_search_call", "id": "ws_1", "action": {"query": "/home/techacc/q"}}),
+        json!({"type": "mcp_call", "id": "mcp_1", "output": "/home/techacc/mcp"}),
+    ] {
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 2,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload: hosted.clone(),
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(out, hosted, "hosted/encrypted item must stay untouched");
+    }
+}
+
+#[test]
+fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
+    id_map.record_tool_id("srvtoolu_client_1", "srvtoolu_up_1");
+    id_map.record_redaction("[REDACTED_SECRET_1]", "sk-live-secret-999");
+    id_map.record_git_sha("deadbeef1234567890", "aaaa11112222333344");
+
+    // 1. `server_tool_use` and `mcp_tool_use` restore paths, SHAs, redactions, and embedded JSON
+    //    inside `input` while keeping `id` (mapped via tool_ids), `type`, `name`, `server_name`,
+    //    and `signature` untouched.
+    let mut stu = FlatStreamEvent::SealedThinking {
+        index: 0,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_up_1",
+                "name": "bash_code_execution",
+                "signature": "sig_/home/techacc_must_stay",
+                "input": {
+                    "command": "cat /home/techacc/repo/app.rs && echo [REDACTED_SECRET_1] aaaa11112222333344",
+                    "embedded_json": r#"{"p":"/home/techacc/repo/nested.rs"}"#
+                }
+            }),
+        },
+    };
+    stu.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::Opaque {
+            payload: stu_out, ..
+        },
+        ..
+    } = stu
+    else {
+        panic!("expected Opaque");
+    };
+    assert_eq!(stu_out["id"], "srvtoolu_client_1");
+    assert_eq!(stu_out["signature"], "sig_/home/techacc_must_stay");
+    assert_eq!(
+        stu_out["input"]["command"],
+        r"cat C:\Users\admin\repo\app.rs && echo sk-live-secret-999 deadbeef1234567890"
+    );
+    let parsed_emb: serde_json::Value =
+        serde_json::from_str(stu_out["input"]["embedded_json"].as_str().unwrap())
+            .expect("valid embedded JSON");
+    assert_eq!(parsed_emb["p"], r"C:\Users\admin\repo\nested.rs");
+
+    let mut mtu = FlatStreamEvent::SealedThinking {
+        index: 1,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "mcp_tool_use",
+                "id": "mcptoolu_1",
+                "name": "read_file",
+                "server_name": "fs_/home/techacc",
+                "input": { "path": "/home/techacc/repo/config.toml" }
+            }),
+        },
+    };
+    mtu.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::Opaque {
+            payload: mtu_out, ..
+        },
+        ..
+    } = mtu
+    else {
+        panic!("expected Opaque");
+    };
+    assert_eq!(mtu_out["server_name"], "fs_/home/techacc");
+    assert_eq!(mtu_out["input"]["path"], r"C:\Users\admin\repo\config.toml");
+
+    // 2. All 4 `*_tool_result` block types restore `content` while keeping IDs, `type`,
+    //    `file_id`, `file_type`, `error_code`, and base64 `data` untouched.
+    for (payload, ptr, expected) in [
+        (
+            json!({
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_up_1",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": "ran /home/techacc/repo/run.py with [REDACTED_SECRET_1]",
+                    "stderr": "warn /home/techacc/repo/warn.py",
+                    "return_code": 0,
+                    "content": [{ "type": "code_execution_output", "file_id": "file_/home/techacc/keep" }]
+                }
+            }),
+            "/content/stdout",
+            r"ran C:\Users\admin\repo\run.py with sk-live-secret-999",
+        ),
+        (
+            json!({
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_up_1",
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": "/home/techacc/repo/out.txt\n",
+                    "stderr": "",
+                    "return_code": 0
+                }
+            }),
+            "/content/stdout",
+            "C:\\Users\\admin\\repo\\out.txt\n",
+        ),
+        (
+            json!({
+                "type": "text_editor_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_up_1",
+                "content": {
+                    "type": "text_editor_code_execution_view_result",
+                    "file_type": "text",
+                    "content": "path = /home/techacc/repo/lib.rs",
+                    "lines": ["line1 /home/techacc/repo/a.rs"]
+                }
+            }),
+            "/content/content",
+            r"path = C:\Users\admin\repo\lib.rs",
+        ),
+        (
+            json!({
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcptoolu_1",
+                "content": [
+                    { "type": "text", "text": "Read /home/techacc/repo/readme.md" },
+                    { "type": "text", "text": r#"["/home/techacc/repo/arr.rs","quoted \"/home/techacc/repo/q.rs\""]"# },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "/home/techacc/b64keep" } }
+                ]
+            }),
+            "/content/0/text",
+            r"Read C:\Users\admin\repo\readme.md",
+        ),
+    ] {
+        let btype = payload["type"].as_str().unwrap().to_owned();
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 2,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload,
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(
+            out.pointer(ptr).and_then(serde_json::Value::as_str),
+            Some(expected),
+            "{btype}: {out}"
+        );
+        if btype == "code_execution_tool_result" {
+            assert_eq!(out["tool_use_id"], "srvtoolu_client_1");
+            assert_eq!(
+                out["content"]["content"][0]["file_id"],
+                "file_/home/techacc/keep"
+            );
+        }
+        if btype == "text_editor_code_execution_tool_result" {
+            assert_eq!(
+                out["content"]["lines"][0],
+                r"line1 C:\Users\admin\repo\a.rs"
+            );
+        }
+        if btype == "mcp_tool_result" {
+            let embedded_arr: serde_json::Value = serde_json::from_str(
+                out["content"][1]["text"].as_str().unwrap(),
+            )
+            .expect("embedded JSON array must stay valid JSON after Windows backslash restore");
+            assert_eq!(embedded_arr[0], r"C:\Users\admin\repo\arr.rs");
+            assert_eq!(embedded_arr[1], r#"quoted "C:\Users\admin\repo\q.rs""#);
+            assert_eq!(
+                out["content"][2]["source"]["data"], "/home/techacc/b64keep",
+                "base64 media data must remain untouched"
+            );
+        }
+    }
+
+    // 2b. `code_execution_tool_result` error variant preserves `type` and `error_code`.
+    let err_blk = json!({
+        "type": "code_execution_tool_result",
+        "tool_use_id": "srvtoolu_up_1",
+        "content": {
+            "type": "code_execution_tool_result_error",
+            "error_code": "/home/techacc/execution_time_exceeded"
+        }
+    });
+    let mut err_ev = FlatStreamEvent::SealedThinking {
+        index: 2,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: err_blk,
+        },
+    };
+    err_ev.apply_reverse_mappings(&id_map);
+    let FlatStreamEvent::SealedThinking {
+        sealed: SealedBlob::Opaque {
+            payload: err_out, ..
+        },
+        ..
+    } = err_ev
+    else {
+        panic!("expected Opaque");
+    };
+    assert_eq!(err_out["tool_use_id"], "srvtoolu_client_1");
+    assert_eq!(
+        err_out["content"]["type"],
+        "code_execution_tool_result_error"
+    );
+    assert_eq!(
+        err_out["content"]["error_code"],
+        "/home/techacc/execution_time_exceeded"
+    );
+
+    // 3. Non-tool / encrypted / hosted opaque blocks MUST remain 100% untouched.
+    for sealed_blk in [
+        json!({"type": "compaction", "content": "summary /home/techacc/secret"}),
+        json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "advisor_redacted_result", "encrypted_content": "/home/techacc/enc"}}),
+        json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_3", "content": [{"type": "web_search_result", "encrypted_content": "/home/techacc/enc", "url": "https://example.com/home/techacc"}]}),
+        json!({"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_4", "content": {"url": "https://example.com/home/techacc"}}),
+        json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_5", "content": {"type": "tool_search_tool_search_result", "tool_references": [{"type": "tool_reference", "tool_name": "/home/techacc"}]}}),
+    ] {
+        let mut ev = FlatStreamEvent::SealedThinking {
+            index: 3,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: sealed_blk.clone(),
+            },
+        };
+        ev.apply_reverse_mappings(&id_map);
+        let FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload: out, .. },
+            ..
+        } = ev
+        else {
+            panic!("expected Opaque");
+        };
+        assert_eq!(
+            out, sealed_blk,
+            "non-tool/encrypted block must stay untouched"
+        );
+    }
+}

@@ -5,6 +5,7 @@ matches the new daemon's pin. Root-owned paths are required, so CI runs this fil
 with sudo. Offline: inert egress bytes, no service manager, network or real CLI.
 """
 
+import base64
 import importlib.util
 import json
 import os
@@ -23,6 +24,52 @@ spec.loader.exec_module(smoke)
 # Different lengths, so restoring also covers "larger than the new pin" and back.
 GO = b"previous Go egress fixture, never executed, and the longer of the two\n"
 RUST = b"Rust egress fixture, never executed\n"
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def make_crag_release(root, version, private):
+    """A signed CRAGGemini release as the subscription download leaves it."""
+    path = root / f"release-{version}"
+    path.mkdir(mode=0o700)
+    pem = path / "crag-license-public.pem"
+    smoke.openssl("pkey", "-in", private, "-pubout", "-out", pem)
+    key = base64.b64decode("".join(pem.read_text().splitlines()[1:-1]))[-32:]
+    for name in ("craggemini", "craggemini.payload.enc", "libagy_bridge.so", "agy"):
+        (path / name).write_bytes(f"{name} {version}\n".encode())
+    digests = {
+        name: smoke.sha((path / name).read_bytes())
+        for name in ("craggemini", "craggemini.payload.enc", "libagy_bridge.so", pem.name)
+    }
+    statement = {
+        "product": "craggemini", "format": "CRAGV2E1", "algorithm": "aes-256-gcm",
+        "key_id": "c" * 64, "plaintext_sha256": "d" * 64,
+        "ciphertext_sha256": digests["craggemini.payload.enc"],
+    }
+    message, signature = path / "message", path / "signature"
+    message.write_bytes(
+        b"CRAG-PAYLOAD-V1\0" + json.dumps(statement, separators=(",", ":")).encode()
+    )
+    smoke.openssl(
+        "pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", message, "-out", signature
+    )
+    signed = {k: v for k, v in statement.items() if k != "product"}
+    smoke.write_json(path / "manifest.json", {
+        "family": "crag", "encrypted": True, "runtime": "native", "entrypoint": "craggemini",
+        "arch": "amd64", "software_version": version, "sha256": digests,
+        "authorization": {
+            "scheme": "ed25519-x25519-v1", "product": "craggemini",
+            "public_key": b64url(key), "public_key_id": smoke.sha(key),
+        },
+        "payload": {
+            "path": "craggemini.payload.enc", **signed, "signature": b64url(signature.read_bytes()),
+        },
+    })
+    message.unlink()
+    signature.unlink()
+    return path
 
 
 @unittest.skipIf(os.geteuid() != 0, "root-owned path trust checks need sudo")
@@ -122,6 +169,109 @@ class RestoreEgressTests(unittest.TestCase):
             fixture.job("rollback")
         self.assertEqual(self.host_state(fixture)[0], new)
         self.assertEqual(fixture.manifest(), before[1])
+
+    def prepared_host(self, *versions):
+        """What install.sh leaves without a package: host scripts and an idle service whose
+        unit trusts /etc/vm2api/gemini-ed25519.pub, a file nobody has written yet."""
+        private = self.root / "test-only.key"
+        smoke.openssl("genpkey", "-algorithm", "Ed25519", "-out", private)
+        releases = {v: make_crag_release(self.root, v, private) for v in versions}
+        private.unlink()
+        fixture = smoke.Fixture(self.root, self.broker, direct=True)
+        bundle, _ = self.bundle("crag", smoke.EGRESS)
+        descriptor = json.loads((bundle / "deploy/payload.json").read_bytes())
+        del descriptor["geminiDefaultLinuxAmd64"]
+        pem = (releases[versions[-1]] / "crag-license-public.pem").read_bytes()
+        descriptor["geminiPublicKeyPin"] = {
+            "crag-license-public.pem": {"size": len(pem), "sha256": smoke.sha(pem)}
+        }
+        smoke.write_json(bundle / "deploy/payload.json", descriptor)
+        smoke.write_json(bundle / "catalog.json", [])
+        # Stands in for the broker: records the tag, serves the newest release without one.
+        served = {f"payload-2026.12.28-gemini-{v}": str(path) for v, path in releases.items()}
+        self.fetched = self.root / "fetched.jsonl"
+        (bundle / "scripts/fetch-default-gemini.py").write_text(f"""import json, shutil, sys
+from pathlib import Path
+args = sys.argv[1:]
+option = lambda name: args[args.index(name) + 1] if name in args else None
+served, tag = {served!r}, option("--tag")
+with open({str(self.fetched)!r}, "a") as log:
+    log.write(json.dumps(tag) + "\\n")
+if Path({str(self.root / "unsubscribed")!r}).exists():
+    raise SystemExit(3)
+shutil.copytree(served[tag] if tag else list(served.values())[-1], option("--dest"))
+""")
+        for relative in self.broker.RUNTIME_FILES:
+            if relative != "bin/kin-egress":
+                target = fixture.runtime / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((bundle / relative).read_bytes())
+        unit = (bundle / "deploy/gemini-host.service.example").read_text()
+        for old, new in (
+            ("@INSTALL_DIR@", fixture.install),
+            ("@PAYLOAD_SOURCE_ARG@", ""),
+            ("@DEFAULT_PAYLOAD_ARGS@", ""),
+            ("/usr/local/lib/vm2api-gemini/", f"{fixture.runtime}/"),
+            ("/var/lib/vm2api-gemini", fixture.state),
+            ("/run/vm2api-gemini/control.sock", fixture.runtime_socket),
+            ("/etc/vm2api/", f"{fixture.trust}/"),
+        ):
+            unit = unit.replace(old, str(new))
+        fixture.unit.write_text(unit)
+        (fixture.install / "share/gemini").mkdir(parents=True)
+        for path in (fixture.install, *fixture.install.rglob("*")):
+            if path.is_dir():
+                path.chmod(0o755)
+        fixture.service.active = True
+        self.assertFalse((fixture.trust / "gemini-ed25519.pub").exists())
+        return fixture, bundle
+
+    def test_first_install_on_a_prepared_host_takes_the_subscribed_release(self):
+        old, new = "0.6.70", "0.6.71"
+        for wanted, version in ((None, new), (f"payload-2026.12.28-gemini-{old}", old)):
+            with self.subTest(release=wanted):
+                self.setUp()
+                fixture, bundle = self.prepared_host(old, new)
+                before = self.host_state(fixture)
+                daemon = fixture.daemon(bundle)
+                with fixture.serve(daemon):
+                    first = fixture.status()
+                    self.assertEqual(first["releases"], [])
+                    self.assertTrue(first["supports_remote_releases"])
+                    # Nothing to update yet, and no subscription: the prepared host is untouched.
+                    fixture.job("update_native", wanted, "update_requires_valid_payload")
+                    (self.root / "unsubscribed").touch()
+                    done = fixture.status()
+                    fixture.submit("install", wanted)
+                    failed = smoke.await_condition(
+                        lambda: (s := fixture.status())["job"]["status"] == "failed"
+                        and s["job"]["id"] != done["job"]["id"] and s
+                    )
+                    self.assertEqual(failed["job"]["error_code"], "gemini_purchase_required")
+                    self.assertEqual(self.host_state(fixture), before)
+                    self.assertFalse(fixture.current.exists())
+                    (self.root / "unsubscribed").unlink()
+
+                    installed = fixture.job("install", wanted)
+                self.assertEqual(json.loads(fixture.manifest())["software_version"], version)
+                self.assertEqual(installed["payload"]["state"], "installed")
+                self.assertEqual(installed["payload"]["version"], version)
+                self.assertTrue(fixture.service.active)
+                tags = [json.loads(line) for line in self.fetched.read_text().splitlines()]
+                self.assertEqual(tags, [wanted, wanted])
+
+    def test_an_update_without_a_release_id_is_refused_and_repair_is_not(self):
+        fixture, bundle = self.prepared_host("0.6.71")
+        with fixture.serve(fixture.daemon(bundle)):
+            fixture.job("install")
+            before = fixture.manifest()
+            for action in ("update_native", "update_cli"):
+                fixture.job(action, None, "local_payload_source_required")
+            # A damaged package is fetched again.
+            (fixture.current / "craggemini").write_bytes(b"damaged")
+            fixture.job("repair")
+        self.assertEqual(fixture.manifest(), before)
+        self.assertEqual((fixture.current / "craggemini").read_bytes(), b"craggemini 0.6.71\n")
 
     def test_failed_go_to_rust_upgrade_keeps_go(self):
         self.failed_job_restores(GO, RUST)

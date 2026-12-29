@@ -2264,6 +2264,14 @@ pub(crate) fn resolve_live_effective_weight_tier(
     node_rt: Option<&NodeRuntimeState>,
     now_ms: u64,
 ) -> u16 {
+    if node.node_type == NodeType::CodexVm {
+        let reset = node_rt.map(|rt| {
+            rt.fast
+                .codex_weight_reset_ms
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        return node.effective_base_weight_tier_at(reset, now_ms);
+    }
     let live_reset_7d_at_ms = node_rt.and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
     member
         .weight_tier_override
@@ -3304,7 +3312,11 @@ pub(crate) fn evaluate_pool_member_live<'a>(
     accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> LiveMemberState<'a> {
-    let base_tier = member.weight_tier_override.unwrap_or(5).clamp(1, 10);
+    let base_tier = if member.node_type == NodeType::CodexVm {
+        1
+    } else {
+        member.weight_tier_override.unwrap_or(5).clamp(1, 10)
+    };
     let base_sub = member.sub_weight_override.unwrap_or(10).clamp(1, 1000);
     let Some(node) = snap.get_node(&member.node_key) else {
         let mut reasons = SmallVec::new();
@@ -4585,7 +4597,7 @@ mod api_endpoint_protocol_tests {
                     node_id: deg_node.node_id.clone(),
                     enabled: true,
                     member_role: MemberRole::Active,
-                    weight_tier_override: None,
+                    weight_tier_override: Some(10),
                     sub_weight_override: None,
                     prompt_mask_override: None,
                     member_order: 0,
@@ -4651,7 +4663,79 @@ mod api_endpoint_protocol_tests {
         pin_first.pin_node_key = Some(deg_node.node_key.clone());
         let first_lease = engine.acquire(pin_first).await.expect("seed acquire");
         assert_eq!(first_lease.selected_node.node_key, deg_node.node_key);
+        assert_eq!(first_lease.selected_node.effective_weight_tier, 1);
         release_ok(first_lease.lease_id);
+
+        // Unrestricted degradation changes ranking only. A reset refresh and a config
+        // reload must retain the verdict, while recovery uses the latest live reset.
+        let now = engine.now_ms();
+        let hour = 3_600_000;
+        let push = |degraded, reset: Option<u64>| {
+            engine.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::Full,
+                nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                    node_key: deg_node.node_key.clone(),
+                    openai_degraded: degraded,
+                    quota_reset_7d_at_ms: reset.map(Some),
+                    ..Default::default()
+                }],
+            });
+        };
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: ok_node.node_key.clone(),
+                codex_weight_reset_7d_at_ms: Some(now + 84 * hour),
+                ..Default::default()
+            }],
+        });
+        for (n, (degraded, reset, tier)) in [
+            (Some(false), Some(now + 60 * hour), 5),
+            (Some(true), None, 1),
+            (None, Some(now + 12 * hour), 1),
+            (Some(false), None, 7),
+            (None, Some(now - 1), 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            push(degraded, reset);
+            if n == 2 {
+                assert!(
+                    engine
+                        .sync_config(ConfigSyncRequest {
+                            config_version: 2,
+                            config_snapshot: ConfigSnapshot {
+                                config_version: 2,
+                                pools: vec![pool.clone()],
+                                nodes: vec![deg_node.clone(), ok_node.clone()],
+                                ..Default::default()
+                            },
+                        })
+                        .ok
+                );
+            }
+            let live = engine.live_snapshot();
+            let slot = live
+                .nodes
+                .iter()
+                .find(|v| v.node_key == deg_node.node_key)
+                .unwrap();
+            assert_eq!(slot.weight_tier, tier, "round {n}");
+            assert!(!slot.restricted);
+            let mut fresh = reg.clone();
+            fresh.session_id = format!("fresh-{n}").into();
+            fresh.request_id = format!("rank-{n}").into();
+            let lease = engine.acquire(fresh).await.unwrap();
+            assert_eq!(
+                lease.selected_node.node_key,
+                if tier > 4 { &deg_node } else { &ok_node }.node_key,
+                "round {n}"
+            );
+            assert_eq!(lease.selected_node.effective_weight_tier, tier.max(4));
+            release_ok(lease.lease_id);
+        }
+        push(None, Some(now + 36 * hour));
 
         engine.update_telemetry(TelemetryBatchRequest {
             source: TelemetrySource::Full,
@@ -4676,6 +4760,7 @@ mod api_endpoint_protocol_tests {
         diag_pin.pin_node_key = Some(deg_node.node_key.clone());
         let resp_diag = engine.acquire(diag_pin).await.expect("admin pin allowed");
         assert_eq!(resp_diag.selected_node.node_key, deg_node.node_key);
+        assert_eq!(resp_diag.selected_node.effective_weight_tier, 1);
         release_ok(resp_diag.lease_id);
 
         // 3. Dedicated image-gen API key explicitly bound to `deg-1` still acquires `deg-1`.
@@ -4740,6 +4825,7 @@ mod api_endpoint_protocol_tests {
         reg.request_id = "req-after-recovery".into();
         let recovered = engine.acquire(reg).await.expect("plugin recovered");
         assert_eq!(recovered.selected_node.node_key, deg_node.node_key);
+        assert_eq!(recovered.selected_node.effective_weight_tier, 6);
         release_ok(recovered.lease_id);
         let live_after = engine.live_snapshot();
         let live_deg_after = live_after

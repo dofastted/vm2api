@@ -4,6 +4,8 @@ use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/outbound-profile").done(),
+    get("/api/panel/client-releases").done(),
+    post("/api/panel/client-releases/refresh").done(),
     get("/api/panel/proxies").done(),
     put("/api/panel/proxies/:id").done(),
     delete("/api/panel/proxies/:id").done(),

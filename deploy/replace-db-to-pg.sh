@@ -324,9 +324,101 @@ resolve_host_pg_module() {
   fi
 }
 
+# 做完才返回，Ctrl-C 和断开 SSH 都打断不了（与 bg-deploy.sh 的 uninterrupted 相同）。只用 trap '' 不够：
+# docker 和 git 自己接管 Ctrl-C，所以放进单独的进程组。里面是子 shell：改的变量带不出来。
+uninterrupted() {
+  local rc=0
+  # TTOU：终端开了 stty tostop 时，别的进程组往终端写会被挂起
+  trap '' INT TERM HUP PIPE TTOU
+  set -m
+  { set +m; { "$@" 2>&1 >&3 3>&- | relay >&2; } 3>&1 | relay; } </dev/null &
+  set +m
+  wait $! || rc=$?
+  # PIPE 仍然忽略：后面还有结果要写
+  trap - INT TERM HUP TTOU
+  return "$rc"
+}
+relay() { cat 2>/dev/null || cat >/dev/null; }
+
+# 同一个安装目录同时只能有一次改动，bg-deploy.sh 锁的也是这个目录（不能锁 data/，运行中的控制面锁着它）。
+# 锁跟着描述符 9 走：uninterrupted 里的命令继承它，外层没了也占着，进程都结束后自动释放。
+lock_install() {
+  local rc=0
+  if ! command -v flock >/dev/null 2>&1; then
+    warn "系统里没有 flock，无法阻止同时执行两次部署或回滚，继续回滚"
+    return 0
+  fi
+  # 打开失败也返回 1，换成 2，和 flock 的“已被占用”分开
+  { exec 9<"$INSTALL_DIR"; } 2>/dev/null || rc=2
+  [ "$rc" != 0 ] || flock -n 9 || rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      err "已有一次部署、重启、续切、初始化或回滚还没做完，这次什么都没有改。按过 Ctrl-C 或断开过 SSH，它也会继续做完。看进度：
+  - bash $(printf '%q' "$INSTALL_DIR")/deploy/replace-db-to-pg.sh --status（蓝绿另有 deploy/bluegreen/bg-deploy.sh --status）
+  - 蓝绿部署日志 deploy.log（默认在 ${INSTALL_DIR}/bluegreen/）
+  - 回滚日志：${BACKUP_ROOT}/ 下最新的 rollback-*"
+      return 1
+      ;;
+    *) warn "没能锁住 ${INSTALL_DIR}，无法阻止同时执行两次部署或回滚，继续回滚" ;;
+  esac
+}
+# git 可能留下常驻进程（core.fsmonitor），不能让它占着锁
+git() { command git "$@" 9>&-; }
+
+# 断开 SSH 后回滚仍会做完，结果要能事后查到，所以写进 data/backups/ 下的日志。写不了不影响回滚。
+ROLLBACK_LOG=""
+open_rollback_log() {
+  # mktemp 建的文件只有属主能读写
+  if ROLLBACK_LOG="$(mktemp "${BACKUP_ROOT}/rollback-$(date -u +%Y%m%dT%H%M%SZ).log.XXXXXX" 2>/dev/null)"; then
+    info "回滚日志: ${ROLLBACK_LOG}"
+  else
+    ROLLBACK_LOG=""
+    warn "没能在 ${BACKUP_ROOT} 建立回滚日志，继续回滚"
+  fi
+}
+note() {
+  [ -z "$ROLLBACK_LOG" ] || { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$ROLLBACK_LOG"; } 2>/dev/null || true
+}
+# 先写日志再写终端：终端可能已经断了
+say() { # say <info|ok|warn|err> <message>
+  note "$2"
+  "$1" "$2" || true
+}
+logged() { { "$@" 2>&1 >&3 3>&- | record >&2; } 3>&1 | record; }
+record() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    note "$line"
+    printf '%s\n' "$line" || true
+  done
+}
+
+# 回滚只停当前颜色。另一个颜色还在运行时会继续写 PostgreSQL，bg-deploy.sh --restart 也会因为它拒绝启动。
+# 停它可能切断没跑完的请求，它也可能已经是主控，所以不代为决定，停服前就拒绝。
+require_other_color_stopped() {
+  local other=blue c state bg="${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh"
+  [ "$1" != blue ] || other=green
+  c="${SERVICE_NAME}-${other}"
+  state="$(docker inspect -f '{{.State.Running}}' "$c" 2>&1)" || true
+  case "$state" in
+    false | *"o such object"* | *"o such container"*) return 0 ;;
+    true)
+      err "$c 还在运行，未回滚，服务和配置没有改动。先执行 $bg --status，看 ${other} 那一行，处理完再重新回滚：
+  - http=down 或 role=draining：在排空上次部署前的请求，最长 1 小时，等它退出。bluegreen/deploy.log 末尾有 FAILED 时，先照它的提示做。
+    不想等就执行 docker stop -t 20 $c，会断开剩下的请求。v2.0.282 及更早的版本不认第二次停止信号，会被强杀，没跑完的请求可能漏扣。
+  - role=leader：它已经是主控，只是流量没切过去，不会自己退出。先修好 haproxy，执行 $bg --cutover $1 ${other}，再等 $1 退出。
+  - role=standby：上次部署中断留下的，没有接班，也不会自己退出。执行 docker stop -t 20 $c，它没有在处理请求。"
+      ;;
+    *) err "无法确认 $c 是否还在运行，未回滚，服务和配置没有改动: ${state}" ;;
+  esac
+  return 1
+}
+
 # 蓝绿默认等请求最长 1 小时。第一次信号让请求继续跑，第二次让网关马上结算剩余请求再退出，
 # 60 秒内不退出才强杀（与 bg-deploy.sh 的 stop_for_restart 相同）。
 # 停不掉，或等待期间按了 Ctrl-C（等于取消回滚）时返回非 0，并让原容器重新运行。
+# 返回后信号一直是忽略的：停好之后不能再被打断，由 do_rollback 的 uninterrupted 接着做完。
 stop_bluegreen() {
   local c="$1" i rc=0 before cancelled=0
   before="$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)" || true
@@ -357,7 +449,6 @@ stop_bluegreen() {
       STOP_FAILURE+="；但控制面 $c 没能重新启动，服务现在不可用，请执行 docker start $c"
     fi
   fi
-  trap - INT TERM HUP PIPE
   return "$rc"
 }
 
@@ -408,7 +499,8 @@ start_control_plane() {
     systemctl start "$SYSTEMD_UNIT"
   elif [ -n "$bg_active" ]; then
     if [ -x "${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh" ]; then
-      bash "${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh" --restart
+      # 锁已经在手里，由它沿用
+      VM2API_DEPLOY_LOCKED=1 bash "${INSTALL_DIR}/deploy/bluegreen/bg-deploy.sh" --restart
     else
       docker start "${SERVICE_NAME}-${bg_active}"
     fi
@@ -545,7 +637,7 @@ rollback_staged_checkout_safe() (
   paths="$(mktemp)" || return 1
   trap 'rm -f -- "$paths"' EXIT
   git -C "$INSTALL_DIR" diff --cached --no-renames --name-only -z "$current" -- >"$paths" || return 1
-  [ ! -s "$paths" ] || xargs -0 git -C "$INSTALL_DIR" --literal-pathspecs diff --quiet "$current" "$prev" -- <"$paths" || {
+  [ ! -s "$paths" ] || xargs -0 git -C "$INSTALL_DIR" --literal-pathspecs diff --quiet "$current" "$prev" -- <"$paths" 9>&- || {
     err "检出原提交会覆盖或消耗已暂存的修改，未回滚"; return 1;
   }
 )
@@ -678,39 +770,86 @@ show_status() {
   fi
 }
 
-do_rollback() {
-  local mode latest_backup_dir port bg_active
-  BACKUP_ROOT="$(resolve_host_data_dir)/backups"
-  mode="$(detect_mode)"
-  bg_active="$(detect_bluegreen_active)"
-  latest_backup_dir="$(select_rollback_backup)" || return 1
-  verify_rollback_sqlite "$latest_backup_dir" || return 1
-  rollback_git_checkout "$latest_backup_dir" verify || return 1
-  info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
-
+stop_for_rollback() {
   stop_control_plane "$mode" "$bg_active" || {
     err "${STOP_FAILURE:-无法停止控制面，配置保持不变；请用 --status 确认服务是否在运行}"; return 1;
   }
+}
+
+# 停好之后失败时写明怎么恢复服务。stopped：配置没改，启动原来的；switched：配置已切好，按新配置启动
+start_command() { # start_command <stopped|switched>
+  local dir
+  dir="$(printf '%q' "$INSTALL_DIR")"
+  if [ "$mode" = systemd ]; then
+    echo "systemctl start $SYSTEMD_UNIT"
+  elif [ -n "$bg_active" ]; then
+    if [ "$1" = stopped ]; then echo "docker start ${SERVICE_NAME}-${bg_active}"; else echo "bash $dir/deploy/bluegreen/bg-deploy.sh --restart"; fi
+  elif [ "$1" = stopped ]; then
+    echo "cd $dir && docker compose start $SERVICE_NAME"
+  else
+    echo "cd $dir && docker compose up -d --no-deps --force-recreate $SERVICE_NAME"
+  fi
+}
+
+# 从停好到重新启动。被打断时选做完，不退回：SQLite 已核对与备份一致，配置照备份重放；
+# 而切换前的配置没有另存，切到一半没有东西可退。
+switch_to_sqlite() {
+  local rc=0
+  logged switch_configuration || return 1
+  # Rollback to SQLite must NEVER depend on PG/Redis containers.
+  # 输出不进日志：compose 读不懂 .env 时会把那一行原样打印出来，里面可能是密钥
+  ( start_control_plane "$mode" "$bg_active" 1 ) || rc=$?
+  [ "$rc" = 0 ] || say err "启动控制面失败（退出码 ${rc}），服务可能停着。配置已切到 SQLite。启动命令的报错只打印在终端；排除原因后执行: $(start_command switched)"
+  return "$rc"
+}
+
+switch_configuration() {
+  local script head
+  [ -n "$bg_active" ] || stop_for_rollback || return 1
   # Recheck after stopping: another writer may have changed the source since preflight.
   if ! verify_rollback_sqlite "$latest_backup_dir" ||
      ! rollback_git_checkout "$latest_backup_dir" apply; then
-    err "回滚检查失败，配置保持不变、控制面保持停止，请人工检查后恢复服务"
+    err "回滚检查失败，配置保持不变，控制面已停止。要恢复原来的服务，执行: $(start_command stopped)"
     return 1
   fi
-  restore_rollback_configuration "$latest_backup_dir" "$mode" || return 1
+  restore_rollback_configuration "$latest_backup_dir" "$mode" || {
+    script="$(printf '%q' "${INSTALL_DIR}/deploy/replace-db-to-pg.sh")"
+    err "恢复配置失败，控制面已停止，配置可能只切了一半。排除上面的原因后重新执行回滚: bash $script --dir $(printf '%q' "$INSTALL_DIR")${SQLITE_PATH:+ --sqlite $(printf '%q' "$SQLITE_PATH")} --rollback"
+    head="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null)" || head=""
+    [ "$head" = "$head_before" ] ||
+      err "源码已检出到旧提交，先取回本脚本: git -C $(printf '%q' "$INSTALL_DIR") show ${head_before}:deploy/replace-db-to-pg.sh > /tmp/replace-db-to-pg.sh，再用它执行上面的命令"
+    return 1
+  }
+}
 
-  # Rollback to SQLite must NEVER depend on PG/Redis containers.
-  start_control_plane "$mode" "$bg_active" 1
+do_rollback() {
+  local mode latest_backup_dir port bg_active head_before
+  BACKUP_ROOT="$(resolve_host_data_dir)/backups"
+  lock_install || return 1
+  mode="$(detect_mode)"
+  bg_active="$(detect_bluegreen_active)"
+  [ "$mode" != systemd ] || bg_active=""
+  latest_backup_dir="$(select_rollback_backup)" || return 1
+  verify_rollback_sqlite "$latest_backup_dir" || return 1
+  rollback_git_checkout "$latest_backup_dir" verify || return 1
+  [ -z "$bg_active" ] || require_other_color_stopped "$bg_active" || return 1
+  head_before="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null)" || head_before=""
+  open_rollback_log
+  say info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
+
+  # 蓝绿等容器退出期间按 Ctrl-C 还能取消，所以这一步在外面
+  [ -z "$bg_active" ] || stop_for_rollback || { note "${STOP_FAILURE:-}"; return 1; }
+  uninterrupted switch_to_sqlite
 
   port="$(resolve_control_plane_port "$mode")"
   for _ in $(seq 1 30); do
     if curl -fsS --noproxy '*' "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-      ok "回滚完成，控制面已切回 SQLite 并通过健康检查！(http://127.0.0.1:${port}/health)"
+      say ok "回滚完成，控制面已切回 SQLite 并通过健康检查！(http://127.0.0.1:${port}/health)"
       exit 0
     fi
     sleep 2
   done
-  err "回滚后控制面探活超时 (http://127.0.0.1:${port}/health)，请检查日志"
+  say err "配置已切到 SQLite，控制面已启动，但探活超时 (http://127.0.0.1:${port}/health)，请检查控制面日志"
   exit 1
 }
 

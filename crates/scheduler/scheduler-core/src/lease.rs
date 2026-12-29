@@ -98,6 +98,11 @@ pub(crate) enum SessionPublication {
     None,
     LinkOnly,
     Sticky,
+    /// The primary lease remains the sole publisher of the sticky binding.
+    CodexBranch {
+        holder: GateToken,
+        followup: Option<[u8; 32]>,
+    },
 }
 
 #[derive(Clone, Debug)]

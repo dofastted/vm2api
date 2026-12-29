@@ -820,6 +820,7 @@ impl AttemptCooldownScope {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) refusal_details: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
     pub(super) selection_reason: String,
@@ -974,6 +975,9 @@ impl AttemptDiagnostics {
     pub(super) fn failure_details(&self, status: u16, code: &str, ty: Option<&str>) -> String {
         let mut details = self.error_details.clone();
         details.insert("upstream_status".into(), Value::from(status));
+        if let Some(Value::Object(guard)) = &self.refusal_details {
+            details.extend(guard.clone());
+        }
         if let Some(ty) = ty {
             details.insert("upstream_type".into(), Value::from(ty));
         }
@@ -1862,8 +1866,8 @@ pub(super) fn pending_from_pre_commit_sse_error(
                 sse_err.message
             },
             status,
-            retryable: retryable || single_model_capacity,
-            is_context_length_exceeded: false,
+            retryable: sse_err.retryable || retryable || single_model_capacity,
+            is_context_length_exceeded: error_class == ErrorClass::ContextTooLong,
         },
         error_class,
         scheduler_signature: single_model_capacity.then(|| {

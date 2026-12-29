@@ -624,7 +624,7 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
   expect(reloaded.sticky_overflow_limit).toBeUndefined()
 })
 
-it('propagates Codex session items, live rpm, and auto weight_tier (for Codex and Gemini) without overriding manual mode', () => {
+it('updates Codex weekly tiers across verdicts and preserves Gemini manual mode', () => {
   const codexAuto = {
     id: 'vm-cx',
     platform: 'openai',
@@ -692,7 +692,20 @@ it('propagates Codex session items, live rpm, and auto weight_tier (for Codex an
   expect(nextAuto.seats_max).toBeNull()
 
   const nextManual = mergeSeatVm(codexManual, snap)
-  expect(nextManual.schedule_level).toBe(9)
+  expect(nextManual.schedule_level).toBe(3)
+  expect(nextManual.schedule_level_mode).toBe('auto')
+  const seat = snap.codex_seats!['vm-cx']
+  Object.assign(seat, { openai_degraded: true })
+  const fixed = mergeSeatVm(nextAuto, snap)
+  expect(fixed).toMatchObject({
+    schedule_level: 1,
+    schedule_level_mode: 'fixed',
+  })
+  Object.assign(seat, { openai_degraded: false, weight_tier: 6 })
+  expect(mergeSeatVm(fixed, snap)).toMatchObject({
+    schedule_level: 6,
+    schedule_level_mode: 'auto',
+  })
 
   const gemAuto = {
     id: 'gem-1',

@@ -148,7 +148,8 @@ async fn release_before(
     };
     let refunded = timeout_at(end, refund).await;
     let Ok(refunded) = refunded else {
-        drop(deadpool_postgres::Object::take(db));
+        // PG no longer applies its own limit once COMMIT has begun.
+        crate::db::abandon(db);
         return Err(db_error("refund timed out"));
     };
     refunded.map_err(db_error)
@@ -219,6 +220,8 @@ impl GatewayAuthStore {
             .await
             .map_err(|_| timed_out())?
             .map_err(db_error)?;
+        // The caller leaves when its client disconnects.
+        let db = crate::db::InUse::new(db);
         let confirmed = timeout_at(
             deadline,
             db.query_opt(
@@ -231,11 +234,9 @@ impl GatewayAuthStore {
                 &[&hold.op_id, &hold.key_id, &self.instance_id, &scheduler_id],
             ),
         )
-        .await;
-        let Ok(confirmed) = confirmed else {
-            crate::db::abandon(db);
-            return Err(timed_out());
-        };
+        .await
+        .map_err(|_| timed_out())?;
+        let db = db.release();
         if confirmed.map_err(db_error)?.is_none() {
             return Err(db_error("request commit could not be confirmed"));
         }
@@ -777,7 +778,7 @@ impl GatewayAuthStore {
             .request_hold
             .as_ref()
             .ok_or_else(|| db_error("missing prepared hold"))?;
-        let mut db = match checkout.into() {
+        let db = match checkout.into() {
             Checkout::Recorded(id, outcome) => {
                 if id != scheduler_id {
                     return Err(db_error("intent scheduler mismatch"));
@@ -800,7 +801,26 @@ impl GatewayAuthStore {
                 db
             }
         };
+        let mut db = crate::db::InUse::new(db);
         let began = intent::mono_us();
+        let committed = self.arm_on(&mut db, hold, scheduler_id).await;
+        // Not reached when the client disconnects meanwhile.
+        drop(db.release());
+        if !committed? {
+            drop(self.confirm_request_commit(Some(scheduler_id)).await?);
+            tracing::warn!(op_id = %hold.op_id, "confirmed dispatch intent after lost commit response");
+        }
+        intent::log_durable(&hold.op_id, began);
+        Ok(())
+    }
+
+    /// `false` when the answer to the COMMIT was lost.
+    async fn arm_on(
+        &self,
+        db: &mut deadpool_postgres::Client,
+        hold: &RequestHold,
+        scheduler_id: &str,
+    ) -> Result<bool, StoreError> {
         let tx = db.transaction().await.map_err(db_error)?;
         let setup =
             tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='3s'");
@@ -824,18 +844,9 @@ impl GatewayAuthStore {
             return Err(db_error("expired or superseded request reservation"));
         }
         match tx.commit().await {
-            Ok(()) => {
-                intent::log_durable(&hold.op_id, began);
-                Ok(())
-            }
+            Ok(()) => Ok(true),
             Err(err) if err.as_db_error().is_some() => Err(db_error(err)),
-            Err(_) => {
-                drop(db);
-                drop(self.confirm_request_commit(Some(scheduler_id)).await?);
-                intent::log_durable(&hold.op_id, began);
-                tracing::warn!(op_id = %hold.op_id, "confirmed dispatch intent after lost commit response");
-                Ok(())
-            }
+            Err(_) => Ok(false),
         }
     }
 
@@ -884,13 +895,24 @@ impl GatewayAuthStore {
                 failed = true;
                 continue;
             }
+            // A split can still own this key long after the journal became
+            // due. Leave the lease to expire rather than queue behind it.
+            let mut keys = self.settlements.keys();
+            if keys.claim(&key).is_err() {
+                continue;
+            }
             let ops = [(op, delta)];
             let now = current_time_ms();
             let mut checkout = None;
             let result = self
-                .commit_part(&ops, &ms_to_iso(now), true, &mut checkout)
+                .commit_part(
+                    &ops,
+                    &ms_to_iso(now),
+                    super::billing::BillingCommit::Recovery,
+                    &mut checkout,
+                )
                 .await;
-            drop(checkout);
+            drop((checkout, keys));
             match result {
                 Ok(committed) => {
                     applied += committed.keys.len();
@@ -934,7 +956,7 @@ impl GatewayAuthStore {
         };
         let claimed = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, claim).await;
         let Ok(claimed) = claimed else {
-            drop(deadpool_postgres::Object::take(db));
+            crate::db::abandon(db);
             return Err(db_error("recovery claim timed out"));
         };
         claimed.map_err(db_error)

@@ -528,6 +528,7 @@ pub(super) async fn stream_fixed(
     connection: GatewayConnection,
     deadline: Instant,
     lease: LeaseGuard,
+    mut beat: Heartbeat,
 ) -> Result<Response, Response> {
     let mut eof = false;
     while !eof && reader.events.output.is_empty() {
@@ -536,7 +537,8 @@ pub(super) async fn stream_fixed(
         bill.outcome = "failed";
         eof = read?;
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+    // One slot for a batch or a heartbeat, and one which is always left for the error event.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
     tokio::spawn(async move {
         let mut count = 0;
         let mut unconfirmed = None;
@@ -558,6 +560,7 @@ pub(super) async fn stream_fixed(
                     if written < size {
                         return "cancelled";
                     }
+                    beat.reset();
                 }
                 if eof {
                     return "success";
@@ -565,7 +568,7 @@ pub(super) async fn stream_fixed(
                 tokio::select! {
                     biased;
                     _=tx.closed()=>return "cancelled",
-                    next=reader.advance(&mut bill)=>match next {
+                    next=beat.during(reader.advance(&mut bill), &tx, true)=>match next {
                         Ok(done)=>eof=done,
                         Err(_)=>return "failed",
                     }
@@ -587,8 +590,9 @@ pub(super) async fn stream_fixed(
                 action_failure_report(502, Some("image_stream_failed"), None, None, None, None),
                 None,
             );
-            let _ = tx.try_send(Ok(bytes::Bytes::from_static(
-                b"event: error\ndata: {\"type\":\"error\",\"code\":\"image_stream_failed\"}\n\n",
+            let _ = tx.try_send(Ok(image_keepalive::error_event(
+                "image_stream_failed",
+                "Image request could not be completed",
             )));
         }
         // The time ran out during a write, which may have delivered some images.

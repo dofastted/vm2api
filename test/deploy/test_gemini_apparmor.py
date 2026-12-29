@@ -380,7 +380,7 @@ prepare_gemini_host v1.4.220 source required
         # Full-stack install/upgrade continues with warning rather than exiting non-zero.
         install_text = INSTALLER.read_text(encoding="utf-8")
         self.assertIn(
-            'prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"',
+            'prepare_gemini_host "$tag" "$mode" install || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"',
             install_text,
         )
         self.assertIn(

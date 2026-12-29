@@ -499,6 +499,8 @@ pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
 
 pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
     let mut map = Map::new();
+    // Even an older daemon must never fall back to its implicit shared target.
+    map.insert("warm_target".into(), json!(0));
     map.insert("global_connecting".into(), json!(0u64));
     map.insert("proxy_connecting".into(), json!(0u64));
     map.insert("proxy_retries_per_second".into(), json!(8u64));
@@ -552,6 +554,43 @@ pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
     Value::Object(map)
 }
 
+fn shared_ws_limits(routing: &Value) -> Value {
+    let mut ws = default_codex_ws_limits_json(Some(routing));
+    ws.as_object_mut().unwrap().extend(warm_settings(routing));
+    ws
+}
+
+pub(super) fn warm_settings(routing: &Value) -> Map<String, Value> {
+    let mut ws = Map::new();
+    let legacy;
+    let policy = if routing["vendors"].is_object() {
+        &routing["vendors"]["openai"]
+    } else {
+        legacy = vm2_core::routing::vendors::legacy_policy(routing, "openai");
+        &legacy
+    };
+    let session = &policy["session"];
+    let number = |v: &Value| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as u64);
+    ws.insert("warm_target".into(), json!(0));
+    ws.insert(
+        "sticky_ttl_ms".into(),
+        json!(if session["enabled"] == false {
+            0
+        } else {
+            number(&session["session_ttl_seconds"])
+                .unwrap_or(3600)
+                .min(604_800)
+                * 1000
+        }),
+    );
+
+    ws.insert(
+        "warm_account_limit".into(),
+        json!(vm2_schedcfg::codex::warm_account_limit(routing)),
+    );
+    ws
+}
+
 /// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
 /// the kernel honours it only with `test_endpoints` on, which also forces it here.
 pub fn build_shared_kernel_config_doc_with_routing(
@@ -567,7 +606,7 @@ pub fn build_shared_kernel_config_doc_with_routing(
         "internal_token": token,
         "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
         "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
-        "ws_limits": default_codex_ws_limits_json(routing),
+        "ws_limits": routing.map_or_else(|| default_codex_ws_limits_json(None), shared_ws_limits),
         "ingress_limits": default_codex_ingress_limits_json(routing),
         "test_endpoints": test_endpoints,
     });

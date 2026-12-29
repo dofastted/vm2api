@@ -19,6 +19,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = REPO_ROOT / "deploy" / "install.sh"
 INSTALL_PG = REPO_ROOT / "deploy" / "install-pg.sh"
+BG_DEPLOY = REPO_ROOT / "deploy" / "bluegreen" / "bg-deploy.sh"
 REPLACE_PG = REPO_ROOT / "deploy" / "replace-db-to-pg.sh"
 
 DEFINITIONS, DISPATCH, _ = INSTALLER.read_text(encoding="utf-8").partition('\nCOMMAND="install"\n')
@@ -1624,12 +1625,13 @@ class RollbackSafetyTests(unittest.TestCase):
             db.execute("INSERT INTO accounts VALUES ('original')")
             db.commit()
 
-    def run_script(self, body="do_rollback"):
+    def run_script(self, body="do_rollback", new_group=False):
         env = dict(os.environ, VM2API_DIR=str(self.root))
         for key in ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR", "VM2API_SQLITE_LAST_TAG"):
             env.pop(key, None)
         return subprocess.run(["bash", "-s"], input=ROLLBACK_DEFINITIONS + ROLLBACK_STUBS + body,
-                              env=env, text=True, capture_output=True, timeout=12)
+                              env=env, text=True, capture_output=True, timeout=12,
+                              start_new_session=new_group)
 
     def backup(self, stamp="20261207-120000", identity=False):
         backup = self.root / "data/backups" / ("pre-pg-migration-" + stamp)
@@ -1655,6 +1657,11 @@ class RollbackSafetyTests(unittest.TestCase):
 
     def test_no_backup_does_not_stop_or_switch_the_running_backend(self):
         self.assert_untouched(self.run_script())
+        # A mistyped --dir cannot be locked, which is not the same as another run holding the lock.
+        result = self.run_script('INSTALL_DIR="$INSTALL_DIR/missing"; do_rollback')
+        self.assert_untouched(result)
+        self.assertNotIn("已有一次部署", result.stderr)
+        self.assertIn("没能锁住", result.stdout)
 
     def test_missing_original_database_is_not_recreated_as_empty_sqlite(self):
         self.backup()
@@ -1764,6 +1771,56 @@ do_rollback
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
         self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+        log = self.rollback_log(result)
+        self.assertIn("原 SQLite 或 WAL 与备份不一致", log)
+        self.assertIn("控制面已停止", log)
+        self.assertIn("docker compose start vm2api", log)
+
+    def rollback_log(self, result=None):
+        """The one log of the rollback: private, and announced before the control plane is stopped."""
+        (path,) = (self.root / "data/backups").glob("rollback-*")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if result is not None:
+            self.assertIn(str(path), result.stdout)
+        return path.read_text()
+
+    def test_failed_start_is_logged_without_the_output_of_compose(self):
+        self.backup(identity=True)
+        # Compose quotes the line of .env it cannot read.
+        result = self.run_script('''
+start_control_plane() { echo 'unterminated quoted value "s3cret' >&2; return 7; }
+do_rollback
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("s3cret", result.stdout + result.stderr)
+        log = self.rollback_log(result)
+        self.assertNotIn("s3cret", log)
+        self.assertIn("退出码 7", log)
+        self.assertIn("docker compose up -d --no-deps --force-recreate vm2api", log)
+
+    def test_failed_configuration_switch_names_the_command_to_repeat(self):
+        self.backup(identity=True)
+        result = self.run_script("restore_rollback_metadata() { return 1; }; do_rollback")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
+        log = self.rollback_log(result)
+        self.assertIn("控制面已停止", log)
+        self.assertRegex(log, r"replace-db-to-pg\.sh --dir .* --rollback")
+
+    def test_rollback_goes_on_without_its_log(self):
+        self.backup(identity=True)
+        for label, stub in (("cannot be created", "return 1"), ("cannot be written", 'mkdir "$1"; echo "$1"')):
+            with self.subTest(label):
+                (self.root / "events").unlink(missing_ok=True)
+                self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+                result = self.run_script('''
+mktemp() { case "$1" in */rollback-*) touch "$INSTALL_DIR/asked"; %s ;; *) command mktemp "$@" ;; esac; }
+do_rollback
+''' % stub)
+                self.assertTrue((self.root / "asked").exists())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"])
+                self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
 
     def test_catchup_snapshot_requires_manual_recovery(self):
         backup = self.backup(identity=True)
@@ -1788,6 +1845,7 @@ stop_control_plane docker ""
         """A whole rollback against a stand-in for the Docker daemon. `state` is "running STARTED_AT"."""
         for name in ("events", "exiting", "policy", "away"):
             (self.root / name).unlink(missing_ok=True)
+        (self.root / "events").touch()
         (self.root / "state").write_text("true first\n")
         self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
         settings = "".join(f"{key}={value}\n" for key, value in case.items())
@@ -1796,6 +1854,13 @@ eval "$ORIGINAL_STOP"
 detect_bluegreen_active() { echo blue; }
 docker() {
   local running started left
+  if [ "${!#}" = vm2api-green ]; then
+    case "${OTHER:-absent}" in
+      absent) echo "Error response from daemon: No such container: vm2api-green" >&2; return 1 ;;
+      unknown) echo "failed to connect to the docker API at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: no such file or directory" >&2; return 1 ;;
+      *) echo "$OTHER"; return 0 ;;
+    esac
+  fi
   echo "docker $*" >> "$INSTALL_DIR/events"
   if [ "$1" = inspect ] && [ -s "$INSTALL_DIR/away" ]; then
     # One look less until the daemon is back. The text is what Docker 29 says.
@@ -1895,6 +1960,116 @@ do_rollback
                     self.assertEqual(events.count("docker start vm2api-blue"), 1)
                     self.assertIn("已重新启动", result.stderr)
                     self.assertEqual("已取消回滚" in result.stderr, any("CTRL_C" in key for key in case))
+
+    def test_bluegreen_rollback_is_refused_while_the_other_color_runs(self):
+        self.backup(identity=True)
+        for other, message in (("true", "vm2api-green 还在运行"), ("unknown", "无法确认 vm2api-green")):
+            with self.subTest(other):
+                result, events, state = self.run_bluegreen_rollback(OTHER=other)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                if other == "true":
+                    for hint in ("bg-deploy.sh --status", "--cutover blue green", "role=standby", "v2.0.282"):
+                        self.assertIn(hint, result.stderr)
+                self.assertEqual([e for e in events if not e.startswith("docker inspect")], [])
+                self.assertEqual(state, "true first")
+                self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+        with self.subTest("it has already exited"):
+            result, events, _ = self.run_bluegreen_rollback(OTHER="false")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("start", events)
+
+    def test_interrupted_rollback_still_switches_and_starts_the_control_plane(self):
+        self.backup(identity=True)
+        # `step` signals the process group as a terminal does. Its reader is gone as well, as after `| tee`. A command
+        # in that group stops: docker and git handle Ctrl-C themselves, even where the script ignores it.
+        stubs = '''
+step() {
+  [ "$1" = "$INTERRUPT_AT" ] && [ ! -e "$INSTALL_DIR/interrupted" ] || return 0
+  touch "$INSTALL_DIR/interrupted"
+  kill "$READER"
+  while kill -0 "$READER" 2>/dev/null; do sleep 0.05; done
+  kill -s "$SIGNAL" -- "-$$"
+  [ "$(ps -o pgid= -p "$BASHPID")" -ne "$$" ] || exit 130
+}
+wrap() { eval "real_$(declare -f "$1")"; eval "$1() { $2; real_$1 \\"\\$@\\"; }"; }
+wrap stop_control_plane 'step stop'
+wrap start_control_plane 'step start'
+wrap restore_rollback_metadata 'step "half switched"'
+wrap rollback_git_checkout 'step "git $2"'
+exec > >(exec cat >/dev/null) 2>&1
+READER=$!
+do_rollback
+'''
+        for at, signal_name in (("stop", "INT"), ("git apply", "INT"), ("half switched", "HUP"), ("start", "INT")):
+            with self.subTest(at):
+                for name in ("events", "interrupted"):
+                    (self.root / name).unlink(missing_ok=True)
+                for log in (self.root / "data/backups").glob("rollback-*"):
+                    log.unlink()
+                self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+                self.run_script(f"INTERRUPT_AT='{at}' SIGNAL={signal_name}\n{stubs}", new_group=True)
+                self.assertTrue((self.root / "interrupted").exists())
+                events = self.root / "events"
+                self.assertEqual(events.read_text().split() if events.exists() else [], ["stop", "start"])
+                self.assertEqual(self.env.read_text(), "VM2API_DB_DRIVER=sqlite\nVM2API_IMAGE_TAG=v1.5.160\n")
+                # Nobody was there to read the result.
+                self.assertIn("回滚完成", self.rollback_log())
+
+    def test_rollback_keeps_deploys_out_and_restarts_the_color_itself(self):
+        """Both real scripts, against a stand-in for Docker which waits in the rollback's stop signal."""
+        self.backup(identity=True)
+        for directory in ("bin", "bluegreen", "deploy/bluegreen"):
+            (self.root / directory).mkdir(parents=True)
+        deploy = self.root / "deploy/bluegreen/bg-deploy.sh"
+        shutil.copy2(BG_DEPLOY, deploy)
+        (self.root / "bluegreen/active").write_text("blue\n")
+        (self.root / "state").write_text("true first\n")
+        make_exe(self.root / "bin/docker", '''#!/usr/bin/env bash
+echo "docker $*" >>"$FIXTURE/calls"
+read -r running started <"$FIXTURE/state"
+case "$*" in
+  inspect*vm2api-green) echo "Error response from daemon: No such container: vm2api-green" >&2; exit 1 ;;
+  inspect*) out="${3//'{{.State.Running}}'/$running}"; echo "${out//'{{.State.StartedAt}}'/$started}" ;;
+  kill*)
+    for ((i = 0; i < 1200; i++)); do [ ! -e "$FIXTURE/go" ] && [ -d "$FIXTURE" ] || break; /bin/sleep 0.05; done
+    echo "false $started" >"$FIXTURE/state" ;;
+  compose*" up -d "*) echo "true again" >"$FIXTURE/state" ;;
+esac
+''')
+        make_exe(self.root / "bin/curl", "#!/bin/sh\necho '{\"status\":\"ok\"}'\n")
+        make_exe(self.root / "bin/sleep", "#!/bin/sh\nexit 0\n")
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("BG_", "VM2API_", "COMPOSE_"))}
+        # Whatever gets past the stand-in must not reach a real daemon.
+        env.update(FIXTURE=str(self.root), DOCKER_HOST="unix:///nonexistent/docker.sock", PATH=f"{self.root / 'bin'}:{env['PATH']}")
+        calls = self.root / "calls"
+        rollback = ["bash", str(REPLACE_PG), "--dir", str(self.root), "--rollback"]
+        with subprocess.Popen(rollback, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as running:
+            try:
+                for _ in range(200):
+                    if calls.exists() and "docker kill" in calls.read_text():
+                        break
+                    time.sleep(0.05)
+                before = calls.read_text()
+                self.assertIn("docker kill", before)
+                # The scripts agree on the lock whatever the state directory of blue/green is.
+                for command, extra in ((["bash", str(deploy)], {}), (["bash", str(deploy), "--restart"], {}),
+                                       (["bash", str(deploy)], {"BG_STATE_DIR": str(self.root / "elsewhere")}),
+                                       (rollback, {})):
+                    with self.subTest(command[1:], **extra):
+                        refused = subprocess.run(command, env={**env, **extra}, text=True, capture_output=True, timeout=10)
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertRegex(refused.stderr, "still running.*nothing was changed|还没做完.*什么都没有改")
+                        self.assertEqual(calls.read_text(), before)
+                        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+            finally:
+                (self.root / "go").touch()
+            output = running.communicate(timeout=30)[0]
+        self.assertEqual(running.returncode, 0, output)
+        self.assertRegex(calls.read_text(), "docker compose -p vm2api-blue .* up -d .*--force-recreate")
+        self.assertEqual((self.root / "state").read_text(), "true again\n")
+        self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
+        self.assertIn("回滚完成", output)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",

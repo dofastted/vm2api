@@ -2097,6 +2097,102 @@ fn sanitize_brand_sentence<'a>(
     }
 }
 
+/// 双语转录注记头（与 `gateway-translation` 的 `annotation.rs` HEADER 同款）：
+/// `\n\n〔vm2api:(en|zh):len:sum[:src]〕`。
+static RE_TRANSLATION_MARK_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\n\n〔vm2api:(en|zh):(\d{1,6}):([0-9a-f]{12})(?::([0-9a-f]{12}))?〕").unwrap()
+});
+
+/// 整段剥离双语转录注记（header + payload）。payload 长度按 header 的 `len`（UTF-16 单位）
+/// 从 header 结尾起算；解析失败或 payload 长度不足时只删 header 本身（保守策略，
+/// 与 `annotation.rs` 的「每个字段都校验通过才移除」一致）。
+fn strip_translation_segments(text: &str) -> Option<String> {
+    if !text.contains("〔vm2api:") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut changed = false;
+    for cap in RE_TRANSLATION_MARK_HEADER.captures_iter(text) {
+        let whole = cap.get(0).unwrap();
+        let header_end = whole.end();
+        let payload_units: Option<usize> = cap[2].parse::<usize>().ok().filter(|n| *n <= 256_000);
+        let seg_end = match payload_units {
+            Some(n) => {
+                let mut units = 0usize;
+                let mut end = header_end;
+                let mut matched = false;
+                for (i, ch) in text[header_end..].char_indices() {
+                    if units >= n {
+                        end = header_end + i;
+                        matched = true;
+                        break;
+                    }
+                    units += ch.len_utf16();
+                    end = header_end + i + ch.len_utf8();
+                }
+                if matched || units == n {
+                    end
+                } else {
+                    header_end
+                }
+            }
+            None => header_end,
+        };
+        out.push_str(&text[last..whole.start()]);
+        last = seg_end;
+        changed = true;
+    }
+    if changed {
+        out.push_str(&text[last..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 出站兜底：剥离草稿里残留的双语转录注记段（含中文显示份）。
+///
+/// `project`/`strip` 正常在请求构造早期就把注记段剥掉；但已知存在剥段失败的回放形态
+/// （如 OpenAI chat 端点单字符串合并回放），残留的 `〔vm2api:…〕` 头与显示份会随上下文
+/// 送上游——既是内容泄漏（双语显示份本不该进上游），也让上游看到网关注记指纹。
+/// 本函数作为最后一道防线在出站前统一剥离：header 校验通过即整段删除，失败只删 header。
+/// 只处理 Text / ToolCall `args_json` / ToolResult `output_text` 与 tools 描述、system
+/// directives；带签名的块（Thinking、带 vendor signature 的 Text/ToolCall）不动。
+pub fn strip_translation_marks_outbound(draft: &mut AttemptDraft) {
+    let rewrite = |text: &mut String| {
+        if text.contains("〔vm2api:") {
+            if let Some(next) = strip_translation_segments(text) {
+                *text = next;
+            }
+        }
+    };
+    for dir in draft.directives_mut() {
+        rewrite(&mut dir.text);
+    }
+    for item in draft.items_mut() {
+        match &mut item.block {
+            FlatBlock::Text {
+                text,
+                signature: None,
+                ..
+            } => rewrite(text),
+            FlatBlock::ToolCall {
+                args_json,
+                signature: None,
+                ..
+            } => rewrite(args_json),
+            FlatBlock::ToolResult { output_text, .. } => rewrite(output_text),
+            _ => {}
+        }
+    }
+    for tool in draft.tools_mut() {
+        if let Some(desc) = tool.description.as_mut() {
+            rewrite(desc);
+        }
+    }
+}
+
 fn apply_custom_rules_for_track<'a>(
     text: &'a str,
     cfg: &AnthropicSanitizerConfig,
@@ -4746,7 +4842,11 @@ impl AnthropicPreSanitizer {
         } else {
             None
         };
-        if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
+        if ctx.home_path_unify && !ctx.is_exempt_api_direct() {
+            let unified = crate::home_path_unify::apply_home_path_unification(draft, ctx);
+            outbound_cwd = unified.outbound_caller_cwd;
+            virtualized = unified.caller_cwd_changed;
+        } else if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
             let rewrote = self.apply_virtual_cwd_rewrite(
                 draft,
                 trimmed_vcwd,
@@ -4788,13 +4888,23 @@ impl AnthropicPreSanitizer {
         }
         // A `caller_paths_verbatim_v1` worker writes `# Memory` (`system[3]`) as exactly the
         // forwarded client directory, whatever OS the gateway resolved for the slot, so nothing
-        // needs restoring and no slot path is guessed (vm2api#4806).
+        // needs restoring and no slot path is guessed (vm2api#4806). When `home_path_unify` is
+        // active, the forwarded memory dir is also unified into the slot's 2-layer home root so
+        // the worker never sees a foreign caller home and `draft.id_map` restores it cleanly.
         // Older CRAG writes its own `# Memory` directory from the cwd it receives and the slot
         // home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare home
         // (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
         // aliases back to the client's memory directory whenever CRAG's path can differ.
         if crag_paths_verbatim {
-            draft.outbound_client_memory_dir = client_memory_dir;
+            draft.outbound_client_memory_dir = if ctx.home_path_unify {
+                client_memory_dir.map(|mem| {
+                    let rewritten =
+                        crate::home_path_unify::rewrite_standalone_path_for_slot(&mem, draft, ctx);
+                    gateway_ir::validate_caller_cwd(&rewritten).unwrap_or(mem)
+                })
+            } else {
+                client_memory_dir
+            };
         } else if let Some(client_mem) = client_memory_dir {
             let work_root = ctx.effective_work_root.as_deref();
             let guest_home = ctx.slot_guest_home.as_deref();

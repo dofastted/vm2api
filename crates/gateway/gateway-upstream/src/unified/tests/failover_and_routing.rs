@@ -2258,6 +2258,7 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         },
         ..Default::default()
     });
+    super::session_identity_and_codex::prefer_codex_slot_a(&eng);
     let vm = |id: &str, acct: &str, url: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key: CompactString::from(format!("codex_vm:{id}")),

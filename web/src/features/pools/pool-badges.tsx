@@ -252,13 +252,21 @@ export function WeightTierBadge({
       )}
       title={
         valid
-          ? `有效权重等级 ${n}（${override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
+          ? `有效权重等级 ${n}（${mode === 'fixed' ? '降智固定' : override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
           : '未设置权重等级'
       }
     >
       <span>有效 {valid ? n : '—'}</span>
       <span className='font-sans text-[10px] font-normal opacity-80'>
-        ({override ? '池覆写' : isManual ? 'manual' : 'auto'})
+        (
+        {mode === 'fixed'
+          ? '降智固定'
+          : override
+            ? '池覆写'
+            : isManual
+              ? 'manual'
+              : 'auto'}
+        )
       </span>
     </span>
   )

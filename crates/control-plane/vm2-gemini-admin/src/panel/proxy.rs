@@ -187,8 +187,10 @@ impl GeminiPanel {
         {
             return Ok(SeatHold::none());
         }
+        let auto = self.auto_reservations.lock();
         let mut pending = self.pending_seats.lock();
-        let in_flight = pending.get(proxy_id).copied().unwrap_or(0);
+        let in_flight = pending.get(proxy_id).copied().unwrap_or(0)
+            + auto.0.iter().filter(|id| *id == proxy_id).count();
         if (holders.len() + in_flight) as f64 >= limit {
             return Err(PanelError::host("gemini_proxy_seat_taken", 409));
         }
@@ -872,6 +874,26 @@ mod tests {
                 .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
                 .cloned()
         }
+    }
+
+    #[test]
+    fn auto_proxy_reuses_an_occupied_exit_until_the_configured_limit() {
+        let pool = StubPool {
+            rows: vec![json!({"id":"px-1", "enabled":true, "status":"ok", "geo_ip":"192.0.2.1"})],
+        };
+        let pick = |used, limit| {
+            super::super::create::pick_auto_proxy(
+                &pool,
+                None,
+                false,
+                &[("px-1".into(), used)],
+                &["192.0.2.1".into()],
+                limit,
+            )
+        };
+        assert_eq!(pick(0, 1), None);
+        assert_eq!(pick(4, 5).as_deref(), Some("px-1"));
+        assert_eq!(pick(5, 5), None);
     }
 
     #[test]

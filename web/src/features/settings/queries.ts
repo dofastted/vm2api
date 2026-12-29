@@ -257,6 +257,38 @@ export function outboundProfileQueryOptions() {
   })
 }
 
+export type ClientReleaseChannelStatus = {
+  latest: string | null
+  previous: string | null
+  effective_required: string | null
+  embedded_floor?: string | null
+  embedded_cli_floor?: string | null
+  in_grace_window: boolean
+  pub_date?: string | null
+  source: string | null
+  fetched_at: string | null
+  last_error: string | null
+}
+
+export type ClientReleasesPayload = {
+  config: Record<string, unknown>
+  claude_cli: ClientReleaseChannelStatus
+  claude_desktop: ClientReleaseChannelStatus
+}
+
+export function clientReleasesQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'client-releases'] as const,
+    queryFn: () => api<ClientReleasesPayload>('/api/panel/client-releases'),
+  })
+}
+
+export function refreshClientReleases() {
+  return api<ClientReleasesPayload>('/api/panel/client-releases/refresh', {
+    method: 'POST',
+  })
+}
+
 export type GeminiShmRingStats = {
   requests_total: number
   responses_total: number

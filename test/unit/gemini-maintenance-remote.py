@@ -73,8 +73,23 @@ def test_maintenance_remote_release_resolution_and_version_ordering():
         else:
             raise AssertionError(f"resolve_release accepted invalid tag {invalid!r}")
 
-    # Legacy non-CRAG bundles remain strictly pinned to catalog.json.
+    # Without a bundled release, no id means the newest release of the subscription.
+    pinned_release, daemon.release = daemon.release, None
+    assert daemon.resolve_release(None) == {
+        "id": None, "version": None, "cli_version": None, "pinned": False,
+    }
+    assert daemon.resolve_release("payload-2026.11.25-gemini-0.4.7")["version"] == "0.4.7"
     daemon.crag_bundle = False
+    for release_id in (None, "payload-2026.11.25-gemini-0.4.7"):
+        try:
+            daemon.resolve_release(release_id)
+        except gm.Failure as error:
+            assert (error.status, error.code) == (409, "gemini_maintenance_local_payload_source_required")
+        else:
+            raise AssertionError("local-only bundle resolved a release")
+    daemon.release = pinned_release
+
+    # Legacy non-CRAG bundles remain strictly pinned to catalog.json.
     try:
         daemon.resolve_release("payload-2026.11.25-gemini-0.4.7")
     except gm.Failure as error:

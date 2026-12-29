@@ -8,6 +8,7 @@ use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;
 use crate::jscompat_local::{iso_from_ms, json_stringify, to_js_string, to_number, truthy};
+use gateway_store::InUse;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -409,8 +410,24 @@ impl AccountsRepo {
         allocs: &mut [PendingAllocation],
         trim: &[String],
     ) -> Result<()> {
+        let mut conn = InUse::new(self.store.db().write().await?);
+        let applied = self
+            .apply_quota_batch_on(&mut conn, accounts, windows, allocs, trim)
+            .await;
+        // Not reached when the job or a handover gives up on it.
+        drop(conn.release());
+        applied
+    }
+
+    async fn apply_quota_batch_on(
+        &self,
+        conn: &mut InUse,
+        accounts: &BTreeMap<String, Map<String, Value>>,
+        windows: &BTreeMap<String, WindowUpdate>,
+        allocs: &mut [PendingAllocation],
+        trim: &[String],
+    ) -> Result<()> {
         let now = self.store.now_iso();
-        let mut conn = self.store.db().write().await?;
         let c = conn.transaction().await?;
         if !accounts.is_empty() {
             let mut cols_t: Vec<Vec<Option<String>>> = vec![Vec::new(); 7];

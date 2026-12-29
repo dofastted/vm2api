@@ -46,6 +46,16 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/outbound-profile",
             get(outbound_profile),
         ),
+        (
+            Method::Get,
+            "/api/panel/client-releases",
+            get(client_releases),
+        ),
+        (
+            Method::Post,
+            "/api/panel/client-releases/refresh",
+            post(refresh_client_releases),
+        ),
         (Method::Get, "/api/panel/proxies", get(list)),
         (Method::Post, "/api/panel/proxies/local", post(ensure_local)),
         (Method::Post, "/api/panel/proxies/import", post(import)),
@@ -622,6 +632,25 @@ async fn outbound_profile(State(state): State<PanelState>) -> Response {
     )
 }
 
+/// `GET /api/panel/client-releases` — cached official Claude CLI & Desktop latest releases + gate config.
+async fn client_releases(State(state): State<PanelState>) -> Response {
+    let Some(deps) = deps_or_500(&state) else {
+        return crate::p7::missing();
+    };
+    json(StatusCode::OK, &ok(deps.routing.client_releases().await))
+}
+
+/// `POST /api/panel/client-releases/refresh` — trigger an immediate upstream release check.
+async fn refresh_client_releases(State(state): State<PanelState>) -> Response {
+    let Some(deps) = deps_or_500(&state) else {
+        return crate::p7::missing();
+    };
+    json(
+        StatusCode::OK,
+        &ok(deps.routing.refresh_client_releases().await),
+    )
+}
+
 /// `GET /api/panel/proxies`.
 async fn list(
     State(state): State<PanelState>,
@@ -806,7 +835,7 @@ fn hide_admin_config(cfg: &mut Map<String, Value>) {
 }
 
 fn config_view(config: &JsObject, role: &str) -> Map<String, Value> {
-    let mut cfg = public_config(config, false);
+    let mut cfg = public_config(config);
     if role != "admin" {
         hide_admin_config(&mut cfg);
     }
@@ -925,12 +954,14 @@ fn proxy_edit_reloads_the_workers_whose_exit_was_rewritten() {
 #[test]
 fn proxy_totals_follow_the_same_slot_limit_as_binding() {
     let row = JsObject::new().with("id", "px-1").with("enabled", true);
-    let config = JsObject::new().with("bind_limit", 2.0);
+    let config = JsObject::new()
+        .with("bind_limit", 2.0)
+        .with("bind_limit_codex", 1.0)
+        .with("bind_limit_gemini", 1.0);
     let mut pool = Pool::load(&[row], Some(&config), 0);
     pool.pool.bind("px-1", "vm-a", false).unwrap();
     pool.pool.bind("px-1", "vm-b", false).unwrap();
-    let claude = vm2_slot::exit::BindPlatform::Claude;
-    assert_eq!(pool.pool.open_seats(Some("px-1"), claude), 0);
+    assert_eq!(pool.pool.open_seats(Some("px-1")), 0);
     let vms = [
         json!({"id":"vm-a"}),
         json!({"id":"vm-b","platform":"codex"}),
@@ -938,7 +969,7 @@ fn proxy_totals_follow_the_same_slot_limit_as_binding() {
     let snap = panel_snapshot(
         &SnapshotInput {
             rows: pool.rows(),
-            config: &pool.config,
+            config: &config,
             facts: SlotFacts {
                 vms: &vms,
                 nodes: &[],
@@ -949,6 +980,13 @@ fn proxy_totals_follow_the_same_slot_limit_as_binding() {
         "admin",
         None,
     );
+    for key in ["bind_limit", "bind_limit_codex", "bind_limit_gemini"] {
+        assert_eq!(snap["config"][key], 2);
+        assert_eq!(snap["proxies"][0][key], 2);
+        assert_eq!(snap["totals"][key], 2);
+        assert_eq!(config_view(&config, "admin")[key], 2);
+    }
+    assert_eq!(snap["totals"]["codex_slots_cap"], 2);
     assert_eq!(snap["totals"]["codex_slots_used"], 1);
     assert_eq!(
         snap["totals"]["slots_used"],
@@ -2443,20 +2481,9 @@ async fn bind(
             Err(resp) => return *resp,
         }
     }
-    let platform = target_vm_row
-        .as_ref()
-        .map(vm2_slot::exit_control::slot_bind_platform);
-    let (limit, kind_label) = match platform {
-        Some(vm2_slot::exit::BindPlatform::Codex) => (ctl.pool.pool.bind_limit_codex(), "codex"),
-        Some(vm2_slot::exit::BindPlatform::Gemini) => (ctl.pool.pool.bind_limit_gemini(), "gemini"),
-        _ => (
-            super::proxy_view::clamp_bind_limit(ctl.pool.config.get("bind_limit"), 5.0),
-            "claude",
-        ),
-    };
     let out = match ctl.explicit_bind(&id, &vm_id, &actor) {
         Ok(o) => o,
-        Err(e) => return bind_error(&ctl, &id, &vm_id, e, limit, kind_label),
+        Err(e) => return bind_error(&ctl, &id, &vm_id, e),
     };
     c.svc.emit(&out.audits);
     let row = out.row.clone().unwrap_or_default();
@@ -2488,10 +2515,9 @@ fn bind_error(
     proxy_id: &str,
     vm_id: &str,
     e: ControlError,
-    limit: f64,
-    kind_label: &str,
 ) -> Response {
-    use vm2_slot::exit::BindError;
+    use vm2_slot::exit::BindPlatform;
+    let limit = ctl.pool.pool.bind_limit() as u32;
     let mut details = Map::new();
     details.insert("ok".into(), json!(false));
     let (code, message) = match &e {
@@ -2502,7 +2528,7 @@ fn bind_error(
         }
         ControlError::Pool(code) => {
             let msg = match code.as_str() {
-                "proxy_bind_limit" => format!("SOCKS5 最多绑定 {} 台虚拟机", limit as u32),
+                "proxy_bind_limit" => format!("SOCKS5 最多绑定 {limit} 台虚拟机"),
                 "local_proxy_node_mismatch" => "本地代理只能绑定到它所在 VPS 上的槽位".to_owned(),
                 other => other.to_owned(),
             };
@@ -2519,18 +2545,17 @@ fn bind_error(
                 .row(proxy_id)
                 .map(vm2_slot::exit::bound_vm_ids_of)
                 .unwrap_or_default();
-            let _vm_kind = ctl
+            let kind_label = match ctl
                 .slots
                 .get(vm_id)
-                .map(|vm| {
-                    if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
-                        "codex"
-                    } else {
-                        "claude"
-                    }
-                })
-                .unwrap_or("claude");
-            details.insert("max".into(), json!(limit as u32));
+                .as_ref()
+                .map(vm2_slot::exit_control::slot_bind_platform)
+            {
+                Some(BindPlatform::Codex) => "codex",
+                Some(BindPlatform::Gemini) => "gemini",
+                _ => "claude",
+            };
+            details.insert("max".into(), json!(limit));
             details.insert("kind".into(), json!(kind_label));
             details.insert("bound_vm_ids".into(), json!(bound));
         }
@@ -2549,7 +2574,6 @@ fn bind_error(
         }
         _ => {}
     }
-    let _ = BindError::NotFound;
     json(
         StatusCode::BAD_REQUEST,
         &json!({ "ok": false, "error": { "type": "invalid_request_error", "code": code, "message": message, "details": Value::Object(details) } }),
@@ -3054,8 +3078,8 @@ mod proxy_risk_guard_tests {
         );
     }
 
-    #[test]
-    fn codex_bind_limit_enforced_through_exit_controller() {
+    #[tokio::test]
+    async fn bind_error_reports_shared_limit_for_every_platform() {
         let rows = vec![js_obj(json!({
             "id": "px-1",
             "host": "198.18.0.10",
@@ -3063,23 +3087,39 @@ mod proxy_risk_guard_tests {
             "enabled": true,
             "status": "ok"
         }))];
-        let mut slots = MemSlots::default();
-        slots.0.insert(
-            "codex-1".into(),
-            js_obj(json!({ "id": "codex-1", "platform": "openai", "family": "codex" })),
-        );
-        slots.0.insert(
-            "codex-2".into(),
-            js_obj(json!({ "id": "codex-2", "platform": "openai", "family": "codex" })),
-        );
-        let mut ctl = ExitController::new(
-            Pool::load(&rows, None, 0),
-            SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
-        );
-        assert!(ctl.explicit_bind("px-1", "codex-1", "admin").is_ok());
-        let err = ctl
-            .explicit_bind("px-1", "codex-2", "admin")
-            .expect_err("second codex slot must hit bind_limit_codex=1");
-        assert_eq!(err.to_string(), "proxy_bind_limit");
+        let config = js_obj(json!({"bind_limit":5, "bind_limit_codex":1, "bind_limit_gemini":1}));
+        for (platform, kind) in [
+            ("openai", "codex"),
+            ("google", "gemini"),
+            ("anthropic", "claude"),
+        ] {
+            let mut slots = MemSlots::default();
+            for i in 1..=6 {
+                let id = format!("vm-{i}");
+                slots.0.insert(
+                    id.clone(),
+                    js_obj(json!({ "id": id, "platform": platform, "family": kind })),
+                );
+            }
+            let mut ctl = ExitController::new(
+                Pool::load(&rows, Some(&config), 0),
+                SharedSlots::new(Box::new(slots), Arc::new(|| 0)),
+            );
+            for i in 1..=5 {
+                ctl.explicit_bind("px-1", &format!("vm-{i}"), "admin")
+                    .unwrap();
+            }
+            let err = ctl.explicit_bind("px-1", "vm-6", "admin").unwrap_err();
+            let response = bind_error(&ctl, "px-1", "vm-6", err);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], "proxy_bind_limit");
+            assert_eq!(body["error"]["message"], "SOCKS5 最多绑定 5 台虚拟机");
+            assert_eq!(body["error"]["details"]["max"], 5);
+            assert_eq!(body["error"]["details"]["kind"], kind);
+        }
     }
 }

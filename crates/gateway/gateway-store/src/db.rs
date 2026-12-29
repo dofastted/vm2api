@@ -85,15 +85,15 @@ fn cancel_tls() -> Option<PgMakeTlsConnect> {
 
 /// A client in the middle of its work. Without [`InUse::release`], after a
 /// timeout, a cancelled caller or a panic, it does not go back to the pool.
-pub(crate) struct InUse(Option<deadpool_postgres::Client>);
+pub struct InUse(Option<deadpool_postgres::Client>);
 
 impl InUse {
-    pub(crate) fn new(client: deadpool_postgres::Client) -> Self {
+    pub fn new(client: deadpool_postgres::Client) -> Self {
         Self(Some(client))
     }
 
     /// The work has ended, with whatever result.
-    pub(crate) fn release(mut self) -> deadpool_postgres::Client {
+    pub fn release(mut self) -> deadpool_postgres::Client {
         self.0.take().expect("only release and drop take it")
     }
 }

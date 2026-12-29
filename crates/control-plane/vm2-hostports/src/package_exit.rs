@@ -15,7 +15,7 @@
 use parking_lot::Mutex;
 use std::sync::Arc;
 use vm2_panel::handlers::proxies::{ProxyService, SharedSlots};
-use vm2_slot::exit::{ExitChange, apply_bind_vm_proxy};
+use vm2_slot::exit::{BindError, ExitChange, apply_bind_vm_proxy};
 use vm2_slot::exit_control::{
     BOUND_UNAVAILABLE_PREFIX, EXIT_RELEASED_PREFIX, ExitAudit, ExitController, with_auth,
 };
@@ -38,12 +38,12 @@ fn fail(code: &str, message: &str) -> Fail {
     (code.to_owned(), message.to_owned())
 }
 
-fn bind_message(code: &str) -> &'static str {
-    if code == "proxy_bind_limit" {
-        "代理绑定数量已满"
-    } else {
-        "绑定代理失败"
-    }
+fn bind_failure(error: BindError) -> Fail {
+    let message = match error {
+        BindError::BindLimit { max } => format!("SOCKS5 最多绑定 {max} 台虚拟机"),
+        _ => "绑定代理失败".to_owned(),
+    };
+    (error.to_string(), message)
 }
 
 impl ControllerPackageExit {
@@ -238,8 +238,7 @@ impl PackageExit for ControllerPackageExit {
                 Ok(b) => b,
                 Err(e) => {
                     revert(c);
-                    let code = e.to_string();
-                    return Err(fail(&code, bind_message(&code)));
+                    return Err(bind_failure(e));
                 }
             };
             match Self::write_bound(c, vm_id, Some(&bound), "explicit_import_bind") {
@@ -276,10 +275,11 @@ impl PackageExit for ControllerPackageExit {
             if c.pool.pool.row(proxy_id).is_none() {
                 return Err(fail("proxy_not_found", "指定的代理不存在"));
             }
-            let bound = c.pool.pool.bind(proxy_id, vm_id, false).map_err(|e| {
-                let code = e.to_string();
-                fail(&code, bind_message(&code))
-            })?;
+            let bound = c
+                .pool
+                .pool
+                .bind(proxy_id, vm_id, false)
+                .map_err(bind_failure)?;
             let id = bound
                 .get("id")
                 .map(JsValue::to_js_string)

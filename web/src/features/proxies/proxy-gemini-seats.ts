@@ -15,11 +15,11 @@ import {
 /**
  * Gemini seats for the proxy page, or `null` when the Gemini table stays hidden:
  * not an admin (the Gemini inventory is admin-only), an older server that does
- * not report `bind_limit_gemini`, or no Gemini host.
+ * not report `bind_limit`, or no Gemini host.
  */
 export function proxyPageGeminiSeats(
   canManage: boolean,
-  bindLimitGemini: unknown,
+  bindLimit: unknown,
   inventory:
     | {
         available?: boolean
@@ -32,10 +32,10 @@ export function proxyPageGeminiSeats(
     | null
     | undefined
 ): GeminiSeats | null {
-  if (!canManage || bindLimitGemini == null || !inventory?.available) {
+  if (!canManage || bindLimit == null || !inventory?.available) {
     return null
   }
-  return geminiSeats(Number(bindLimitGemini), inventory.environments)
+  return geminiSeats(Number(bindLimit), inventory.environments)
 }
 
 /** The Gemini table's rows: every row except local egress, which Gemini does not use. */

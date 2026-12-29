@@ -41,6 +41,7 @@ pub mod error_type {
 pub mod error_code {
     pub const CLAUDE_CODE_ONLY: &str = "claude_code_only";
     pub const CLIENT_BLOCKED: &str = "client_blocked";
+    pub const CLIENT_VERSION_OUTDATED: &str = "client_version_outdated";
     pub const UPSTREAM_AUTH: &str = "upstream_auth_error";
     pub const REFUSAL_GUARD: &str = "refusal_guard";
     pub const NOT_FOUND: &str = "not_found";

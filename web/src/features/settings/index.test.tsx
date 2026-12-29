@@ -166,7 +166,11 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   api,
 }))
 
-const plan = (n: number) => ({ max_concurrency: n, max_sessions: n })
+const plan = (n: number) => ({
+  max_concurrency: n,
+  max_sessions: n,
+  ws_warm_target: 2,
+})
 const vendor = () => ({
   scheduler: { strategy: 'balanced', queue_max: 50, queue_timeout_ms: 30000 },
   session: { enabled: true, session_ttl_seconds: 86400 },
@@ -310,6 +314,38 @@ describe('SettingsPage', () => {
     }
   })
 
+  it('toggles and saves compatibility.home_path_unify under Anthropic access settings', async () => {
+    const name = '统一家目录路径'
+    client.setQueryData(routingQueryOptions().queryKey, {
+      ...structuredClone(SERVER),
+      compatibility: { home_path_unify: true },
+    })
+    const before = render('anthropic-access')
+    expect(before).toContain(`data-switch="${name}" data-on="true"`)
+    expect(before).toContain('付费 API 直连与官方转发不受影响')
+
+    ui.switches.get(name)!(false)
+    render()
+    const disabled = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      ['/api/panel/routing', { compatibility: { home_path_unify: false } }],
+    ])
+    expect(disabled).toContain(`data-switch="${name}" data-on="false"`)
+
+    ui.switches.get(name)!(true)
+    render()
+    const reenabled = await press('保存 Anthropic')
+    expect(bodies()).toEqual([
+      ['/api/panel/routing', { compatibility: { home_path_unify: false } }],
+      ['/api/panel/routing', { compatibility: { home_path_unify: true } }],
+    ])
+    expect(reenabled).toContain(`data-switch="${name}" data-on="true"`)
+
+    for (const tab of ['openai-access', 'google-access']) {
+      expect(render(tab)).not.toContain(name)
+    }
+  })
+
   it('keeps unsaved edits when switching vendors and only guards leaving settings', () => {
     render('openai-scheduler')
     expect(ui.leave?.('/overview')).toBe(false)
@@ -393,11 +429,18 @@ describe('SettingsPage', () => {
     expect(render('openai-scheduler')).toMatch(
       /aria-checked="true"[^>]*>标准<\/button>/
     )
+    expect(render()).toContain('每账号 WS 预热数')
+    expect(render()).not.toContain('WebSocket 预热目标')
     button('高并发').run()
     expect(render()).toContain('OpenAI · 改了 2 项')
     reply({
       capacity_defaults: { openai_plus: plan(6) },
-      capacity_stats: { updated: 3, skipped: 1, failed: 0 },
+      capacity_stats: {
+        updated: 3,
+        skipped: 1,
+        failed: 0,
+        ws_warm_status: 'applied',
+      },
     })
     await press('保存 OpenAI')
     expect(bodies()).toEqual([
@@ -413,7 +456,7 @@ describe('SettingsPage', () => {
     ])
     expect(dialog()).toMatchObject({
       title: '同步到现有 3 个 OpenAI 账号？',
-      desc: '跟随默认值的账号已改用新上限，同步只更新账号记录。单独改过的账号保留自己的上限。',
+      desc: '跟随默认值的账号已改用新上限，同步更新账号记录和已注册账号的内核上限。单独改过的账号保留自己的上限。',
       cancelBtnText: '先不同步',
       confirmText: '立即同步',
     })

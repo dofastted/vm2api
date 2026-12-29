@@ -90,9 +90,9 @@ export const geminiProxyOptions = queryOptions({
   queryFn: ({ signal }) =>
     api<{
       proxies: GeminiProxy[]
-      /** `bind_limit_gemini` is present when the server caps Gemini environments per row. */
+      /** `bind_limit` is present when the server caps Gemini environments per row. */
       config?: {
-        bind_limit_gemini?: number | null
+        bind_limit?: number | null
         degraded_pool_ids?: string[]
       }
     }>('/api/panel/proxies', { signal }),
@@ -170,7 +170,7 @@ export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
 }
 
 /**
- * Gemini seats per proxy row. The cap is the pool's `bind_limit_gemini`; the use
+ * Gemini seats per proxy row. The cap is the pool's `bind_limit`; the use
  * is counted from the Gemini inventory itself (nothing is stored on the row).
  */
 export type GeminiSeats = {
@@ -185,7 +185,12 @@ export type GeminiSeats = {
 export function geminiSeats(
   limit: number | null | undefined,
   environments:
-    | readonly { id: string; name?: string | null; proxy_id?: string | null }[]
+    | readonly {
+        id: string
+        name?: string | null
+        proxy_id?: string | null
+        auth_state?: string
+      }[]
     | null
     | undefined
 ): GeminiSeats | null {
@@ -196,6 +201,7 @@ export function geminiSeats(
   const use = new Map<string, string[]>()
   const names = new Map<string, string>()
   for (const env of environments) {
+    if (env.auth_state === 'disabled') continue
     if (env.name) names.set(env.id, env.name)
     const proxyId = env.proxy_id?.trim()
     if (!proxyId) continue
@@ -571,7 +577,7 @@ export async function importGeminiProxyText({
     if (!pool.some((p) => p.id === resolved.id)) {
       client.setQueryData<{
         proxies?: GeminiProxy[]
-        config?: { bind_limit_gemini?: number | null }
+        config?: { bind_limit?: number | null }
       }>(geminiProxyOptions.queryKey, (current) =>
         current
           ? { ...current, proxies: [...(current.proxies ?? []), resolved] }
@@ -700,7 +706,8 @@ export async function ensureGeminiOAuthImport({
 
 export const PAYLOAD_ISSUES = {
   gemini_public_key_missing: '缺少 Gemini 发行公钥。',
-  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
+  gemini_payload_source_missing:
+    '尚未安装 CRAGGemini 内核，订阅后请到「设置 › Google › 宿主」下载安装。',
   gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
   gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
   gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',

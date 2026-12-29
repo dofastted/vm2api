@@ -55,8 +55,9 @@ pub(crate) use unified_http::pool_busy_response;
 pub(crate) use unified_http::mark_unstamped;
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    IngressIdentity, body_read_error_response, handle_unified_http, localized_error_response,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, PreCommitRace, PreCommitTail, body_read_error_response,
+    canonical_from_rendered, handle_unified_http, localized_error_response,
+    race_pre_commit_keepalive, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -256,6 +257,10 @@ async fn handle_gateway_request(
     let clock = tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG)
         .then(std::time::Instant::now);
     let mut timing = CredentialTiming::default();
+    // A client can finish its upload while the key lookup is still pending.
+    let auth_watch = classify_inbound_http_route(req.method(), req.uri()).and_then(|_| {
+        crate::image_transport::GatewayConnection::defer_eof(req.version(), req.extensions())
+    });
     let image_key = match image_key::check_credentials(
         &state,
         req.headers(),
@@ -273,6 +278,7 @@ async fn handle_gateway_request(
         Ok(None) => None,
         Err(resp) => return resp,
     };
+    drop(auth_watch);
     if let Some(start) = clock {
         timing.checked_us = start.elapsed().as_micros() as u64;
         req.extensions_mut().insert(timing);
@@ -410,7 +416,7 @@ async fn handle_gateway_request(
     }
 
     if let Some(key) = image_key {
-        return image_key::dispatch(&state, req, key, operation).await;
+        return Box::pin(image_key::dispatch(&state, req, key, operation)).await;
     }
     // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
     //     (`src/server.mjs:2870-2911`)

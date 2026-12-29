@@ -67,6 +67,7 @@ pub struct ProcessRoutingHooks {
     pub deps: OnceLock<HotDeps>,
     pub monitors: OnceLock<Arc<LateMonitors>>,
     pub usage_plane: OnceLock<Arc<Usage>>,
+    pub client_releases: OnceLock<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
     last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
 }
 
@@ -96,6 +97,7 @@ impl ProcessRoutingHooks {
             deps: OnceLock::new(),
             monitors: OnceLock::new(),
             usage_plane: OnceLock::new(),
+            client_releases: OnceLock::new(),
             last_reset_priority: parking_lot::Mutex::new(None),
         }
     }
@@ -116,6 +118,16 @@ impl ProcessRoutingHooks {
 
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
+    async fn ws_warm_reload(&self, routing: &Value) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({"status":"failed"});
+        };
+        d.host
+            .codex_supervisor
+            .reload_shared_warm_settings(routing)
+            .await
+    }
+
     fn routing_version(&self) -> Option<u64> {
         Some(self.gateway_store.runtime_view.routing().version)
     }
@@ -232,10 +244,14 @@ impl RoutingHooks for ProcessRoutingHooks {
             }
         }
         if vendor == "openai" {
-            d.host
-                .codex_supervisor
-                .reload_shared_request_limit(routing)
-                .await;
+            let supervisor = &d.host.codex_supervisor;
+            let warm = supervisor.reload_shared_warm_settings(routing).await;
+            let status = if failed != 0 {
+                json!("failed")
+            } else {
+                warm["status"].clone()
+            };
+            return json!({"updated":updated,"skipped":skipped,"failed":failed,"ws_warm_status":status});
         }
         if vendor != "google" {
             return json!({"updated":updated,"skipped":skipped,"failed":failed});
@@ -274,6 +290,12 @@ impl RoutingHooks for ProcessRoutingHooks {
     fn warmup(&self, cfg: &Value) {
         if let Some(m) = self.monitors.get() {
             RoutingHooks::warmup(m.as_ref(), cfg);
+        }
+    }
+
+    fn client_version_gate(&self, cfg: &Value) {
+        if let Some(tracker) = self.client_releases.get() {
+            tracker.on_config_saved(cfg);
         }
     }
 

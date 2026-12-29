@@ -42,14 +42,21 @@ fn iso_of(v: &Value) -> Option<String> {
 pub struct ReadFailed(pub String);
 
 /// `filterCond({ since, until, vmId, accountId })` with `$n` placeholders → `(cond, params)`.
+/// `owner_since_ms`: only requests started since the slot's last change of tenant.
 fn filter_cond(
     since: Option<&Value>,
     until: Option<&Value>,
     vm_id: Option<&str>,
     account_id: Option<&str>,
+    owner_since_ms: Option<i64>,
 ) -> Result<(String, Vec<String>), ReadFailed> {
     let mut parts: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
+    if let Some(ms) = owner_since_ms {
+        let (sql, p) = crate::billing_stats::started_since_cond(ms, 1);
+        parts.push(sql);
+        params.extend(p);
+    }
     if let Some(s) = since.filter(|v| truthy(v)) {
         params.push(iso_of(s).ok_or_else(|| ReadFailed("Invalid time value".into()))?);
         parts.push(format!("created_at >= ${}", params.len()));
@@ -111,8 +118,9 @@ pub async fn cost_by_model(
     store: &Store,
     vm_id: Option<&str>,
     account_id: Option<&str>,
+    owner_since_ms: Option<i64>,
 ) -> Result<Vec<Value>, ReadFailed> {
-    let (cond, params) = filter_cond(None, None, vm_id, account_id)?;
+    let (cond, params) = filter_cond(None, None, vm_id, account_id, owner_since_ms)?;
     let rows = query(store, &usage_stats::cost_by_model_sql(&cond), &params).await?;
     Ok(rows.iter().map(usage_stats::cost_row).collect())
 }
@@ -124,6 +132,7 @@ pub async fn vm_usage_stats(
     vm_id: Option<&str>,
     days: &Value,
     now_ms: i64,
+    owner_since_ms: Option<i64>,
 ) -> Result<Value, ReadFailed> {
     let Some(vm) = vm_id.filter(|v| !v.is_empty()) else {
         return Ok(
@@ -137,7 +146,13 @@ pub async fn vm_usage_stats(
     let day_start = crate::billing_stats::shanghai_day_start_iso(now_ms);
     let start_ms = vm2_core::jscompat_local::time::date_parse(&day_start).unwrap_or(0.0) as i64;
     let since = iso_from_ms(start_ms - (span - 1) * 86_400_000);
-    let (cond, params) = filter_cond(Some(&Value::String(since.clone())), None, Some(vm), None)?;
+    let (cond, params) = filter_cond(
+        Some(&Value::String(since.clone())),
+        None,
+        Some(vm),
+        None,
+        owner_since_ms,
+    )?;
     let hist_sql = usage_stats::history_sql(&cond);
     let models_sql = usage_stats::group_sql(usage_stats::MODEL_EXPR, &cond, 12);
     let ep_sql = usage_stats::group_sql("COALESCE(NULLIF(path, ''), '—')", &cond, 8);
@@ -165,8 +180,9 @@ pub async fn cost_between(
     until: Option<&Value>,
     vm_id: Option<&str>,
     account_id: Option<&str>,
+    owner_since_ms: Option<i64>,
 ) -> Result<Value, ReadFailed> {
-    let (cond, params) = filter_cond(since, until, vm_id, account_id)?;
+    let (cond, params) = filter_cond(since, until, vm_id, account_id, owner_since_ms)?;
     let sql = format!(
         "
       SELECT
@@ -387,7 +403,13 @@ pub async fn fill_detail_usage(
 ) {
     let vm = id_text(scope.vm_id.as_ref());
     let acc = id_text(scope.account_id.as_ref());
-    let by_model = cost_by_model(store, vm.as_deref(), acc.as_deref())
+    let owner_since = match scope.owner_change {
+        None => None,
+        Some(Some(ms)) => Some(ms),
+        // Nothing can be told apart: show nothing.
+        Some(None) => return,
+    };
+    let by_model = cost_by_model(store, vm.as_deref(), acc.as_deref(), owner_since)
         .await
         .unwrap_or_default();
     if !scope.reads_beyond_by_model(&by_model) {
@@ -396,7 +418,7 @@ pub async fn fill_detail_usage(
     }
     facts.cost_by_model = by_model;
     facts.usage_stats = match vm.as_deref() {
-        Some(v) => vm_usage_stats(store, Some(v), &json!(30), scope.now as i64)
+        Some(v) => vm_usage_stats(store, Some(v), &json!(30), scope.now as i64, owner_since)
             .await
             .unwrap_or(Value::Null),
         None => Value::Null,
@@ -408,6 +430,7 @@ pub async fn fill_detail_usage(
             Some(&json!(until)),
             vm.as_deref(),
             acc.as_deref(),
+            owner_since,
         )
         .await
         .unwrap_or(Value::Null);

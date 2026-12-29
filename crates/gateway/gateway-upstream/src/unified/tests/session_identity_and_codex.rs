@@ -2503,6 +2503,263 @@ const ISOLATION_IDS: [&str; 3] = [
     "019a5f3c-1d2e-7abc-8def-0123456789ad",
 ];
 
+#[tokio::test]
+async fn codex_resume_after_disconnect_before_and_after_output() {
+    for after_output in [false, true] {
+        exercise_cancelled_turn(after_output, false).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_cli_escape_before_output() {
+    exercise_cancelled_turn(false, true).await;
+}
+
+#[tokio::test]
+async fn codex_cli_escape_during_output() {
+    exercise_cancelled_turn(true, true).await;
+}
+
+async fn exercise_cancelled_turn(after_output: bool, cli: bool) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    async fn run(after_output: bool, cli: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (runner, mut api_key, _) = codex_two_slot_runner(
+            url.clone(),
+            url,
+            Arc::new(scheduler_core::SystemClock),
+            true,
+        );
+        if cli {
+            api_key.owner_id = Some("caller".into());
+            let mut snap = runner.engine().config_snapshot().raw.clone();
+            snap.config_version += 1;
+            for node in &mut snap.nodes {
+                use sha2::{Digest, Sha256};
+                let id = if node.node_id == "cvm-a" {
+                    "acct-codex-a"
+                } else {
+                    "acct-codex-b"
+                };
+                node.account_session_key = Some(format!("openai:{:x}", Sha256::digest(id)).into());
+            }
+            assert!(
+                runner
+                    .engine()
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: snap.config_version,
+                        config_snapshot: snap,
+                    })
+                    .applied
+            );
+        }
+        let (sent, mut hits) = tokio::sync::mpsc::channel(4);
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let end = finish.clone();
+        let server = tokio::spawn(async move {
+            // Leave room for a follow-up and a trap for an accidental resend.
+            for turn in (if cli { -1 } else { 0 })..5 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (sent, end) = (sent.clone(), end.clone());
+                tokio::spawn(async move {
+                    // Closing with unread request bytes can reset the response before
+                    // the terminal event, which must never qualify for a follow-up.
+                    let mut socket = BufReader::new(socket);
+                    let mut size = None;
+                    loop {
+                        let mut line = String::new();
+                        assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            size = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                    let mut buf = vec![0; size.unwrap()];
+                    socket.read_exact(&mut buf).await.unwrap();
+                    let mut head = format!(
+                        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{turn}\",\"status\":\"in_progress\"}}}}\n\n"
+                    );
+                    if after_output || turn != 0 {
+                        head.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n");
+                    }
+                    let tail = format!(
+                        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{turn}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}}}\n\n"
+                    );
+                    let len = head.len() + tail.len();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{head}").as_bytes()).await.unwrap();
+                    sent.send(turn).await.unwrap();
+                    if turn == 0 {
+                        let _ = socket.read(&mut buf).await;
+                        return;
+                    }
+                    if turn == 1 {
+                        end.notified().await;
+                    }
+                    socket.write_all(tail.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let request = |id: &str, text: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("session-id", HeaderValue::from_static(ISOLATION_IDS[0]));
+            let mut body = json!({"model":"gpt-5.4", "stream":true, "input":[{"role":"user","content":text.repeat(20)}]});
+            if cli && !matches!(id, "holder" | "initial") {
+                let user = |i: usize, text: &str| json!({"type":"message","role":"user","id":format!("msg_{}", ISOLATION_IDS[i]),"content":[{"type":"input_text","text":text}]});
+                body["store"] = json!(false);
+                body["client_metadata"] = json!({"session_id":ISOLATION_IDS[0],"thread_id":ISOLATION_IDS[0],"x-codex-installation-id":ISOLATION_IDS[1],"x-codex-window-id":format!("{}:0",ISOLATION_IDS[0])});
+                body["tools"] = json!([{"type":"namespace","name":"local","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}, {"type":"web_search","external_web_access":false}]);
+                body["input"] = json!([user(0, &text.repeat(20))]);
+                if id != "first" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        user(1,"<turn_aborted>\nThe user interrupted the previous turn on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>"),
+                        user(2,"continue"),
+                    ]);
+                }
+                if id == "third" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        json!({"type":"message","role":"assistant","id":"msg_2","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}),
+                        user(1,"one more"),
+                    ]);
+                }
+            } else if after_output {
+                body["store"] = json!(false);
+                if id == "resume" {
+                    body["input"].as_array_mut().unwrap().extend([
+                        json!({"role":"assistant", "content":"hello"}),
+                        json!({"role":"user", "content":"continue"}),
+                    ]);
+                }
+            }
+            UnifiedRequestContext {
+                request_id: id.into(),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                headers,
+                raw_body: Bytes::from(body.to_string()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+        // The real TUI already completed a turn in this session. Before first
+        // output a cancelled lease alone does not publish sticky ownership.
+        let mut home = None;
+        if cli {
+            let UnifiedExecutionOutcome::Stream(mut initial) = runner
+                .execute_unified(request("initial", "prior turn"))
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            while initial.body_rx.recv().await.is_some() {}
+            assert_eq!(hits.recv().await, Some(-1));
+            home = initial.selected_node;
+            assert!(home.is_some());
+        }
+        {
+            let mut first = Box::pin(runner.execute_unified(request("first", "original question")));
+            if after_output {
+                let UnifiedExecutionOutcome::Stream(mut stream) = first.await.unwrap() else {
+                    panic!()
+                };
+                while !String::from_utf8_lossy(&stream.body_rx.recv().await.unwrap())
+                    .contains("hello")
+                {}
+                assert_eq!(hits.recv().await, Some(0));
+            } else {
+                tokio::select! {
+                    out = &mut first => panic!("unexpected output {out:?}"),
+                    hit = hits.recv() => assert_eq!(hit, Some(0)),
+                }
+            }
+        }
+        while runner.engine().health().active_leases != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runner.engine().health().active_session_gates, 0);
+        let UnifiedExecutionOutcome::Stream(mut holder) = runner
+            .execute_unified(request("holder", "different question"))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(hits.recv().await, Some(1));
+        if cli {
+            assert_eq!(holder.selected_node, home);
+        }
+        assert_eq!(runner.engine().health().active_session_gates, 1);
+        let started = Instant::now();
+        let UnifiedExecutionOutcome::Stream(mut next) = timeout(
+            Duration::from_secs(1),
+            runner.execute_unified(request("resume", "original question")),
+        )
+        .await
+        .expect("resume blocked by the other turn")
+        .unwrap() else {
+            panic!()
+        };
+        eprintln!(
+            "after_output={after_output} loopback resume {:?}",
+            started.elapsed()
+        );
+        assert_eq!(hits.recv().await, Some(2));
+        assert_eq!(holder.selected_node == next.selected_node, cli);
+        let mut response = Vec::new();
+        while let Some(bytes) = next.body_rx.recv().await {
+            response.extend_from_slice(&bytes);
+        }
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.contains("response.completed"), "{response}");
+        if cli {
+            let UnifiedExecutionOutcome::Stream(mut third) = timeout(
+                Duration::from_secs(1),
+                runner.execute_unified(request("third", "original question")),
+            )
+            .await
+            .expect("third turn blocked")
+            .unwrap() else {
+                panic!()
+            };
+            assert_eq!(hits.recv().await, Some(3));
+            assert_eq!(holder.selected_node, third.selected_node);
+            while third.body_rx.recv().await.is_some() {}
+        }
+        assert_eq!(runner.engine().health().active_leases, 1);
+        finish.notify_one();
+        while holder.body_rx.recv().await.is_some() {}
+        assert_eq!(runner.engine().health().active_leases, 0);
+        assert_eq!(runner.engine().health().active_session_gates, 0);
+        assert!(hits.try_recv().is_err());
+        server.abort();
+    }
+    timeout(Duration::from_secs(5), run(after_output, cli))
+        .await
+        .unwrap();
+}
+
+// Codex ignores manual tiers. Without a weekly reset both slots tie, so the
+// second turn can rotate to B before A returns the scripted 429 or 503.
+pub(super) fn prefer_codex_slot_a(engine: &scheduler_core::SchedulerEngine) {
+    engine.update_telemetry(scheduler_proto::TelemetryBatchRequest {
+        source: scheduler_proto::TelemetrySource::ControlPlane,
+        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+            node_key: "codex_vm:cvm-a".into(),
+            codex_weight_reset_7d_at_ms: Some(engine.now_ms() + 36 * 3_600_000),
+            ..Default::default()
+        }],
+    });
+}
+
 /// Sends two turns of one fixed client session under `key` through a fresh runner and returns
 /// what the serving account received. `switch` makes the first account answer 429.
 async fn codex_isolation_turns(
@@ -2589,6 +2846,8 @@ async fn codex_isolation_turns(
         }),
     );
     api_key.id = key.into();
+
+    prefer_codex_slot_a(runner.engine());
 
     let [session, thread, parent] = ISOLATION_IDS;
     let window = format!("{thread}:2");
@@ -3337,6 +3596,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
 
     let (runner, api_key, bans) =
         codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock), true);
+    prefer_codex_slot_a(runner.engine());
     let mut hdrs = HeaderMap::new();
     hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sw-1"));
     hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));

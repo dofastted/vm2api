@@ -12879,6 +12879,8 @@ class Host:
             "active_slots": len(self.active_infers.get(env["id"], {})),
             "capabilities": list(FULL_CAPABILITIES if method == "api_key" else NATIVE_CAPABILITIES),
             "kernel_version": self.payload_version,
+            "slot_os_family": "linux",
+            "slot_guest_home": "/home/agy",
             "models": list(call_models) if has_call_models else [],
             "models_discovered": has_call_models,
             "account": copy.deepcopy(account) if isinstance(account, dict) else account,

@@ -213,7 +213,20 @@ pub enum FlatStreamEvent {
         revised_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         has_output_logprobs: bool,
+        /// Codex upstream only; every encoder except the Responses one ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_item: Option<UpstreamItem>,
     },
+}
+
+/// The upstream Responses item behind a flat block. The Codex kernel sends only the increment when
+/// the client replays each item as issued, so the Responses encoder needs the original.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamItem {
+    /// `output_item.done` is still to come, possibly after `ToolCallEnd`.
+    Pending,
+    Done(Box<Value>),
 }
 
 impl FlatStreamEvent {
@@ -255,6 +268,21 @@ impl FlatStreamEvent {
                 }
             }
             Self::SealedThinking {
+                sealed: SealedBlob::ResponsesEncryptedContent { summary, .. },
+                ..
+            } => {
+                if id_map.has_text_rewrites() {
+                    for part in summary.iter_mut() {
+                        if !part.is_empty()
+                            && let std::borrow::Cow::Owned(updated) =
+                                id_map.restore_mapped_text_cow(part)
+                        {
+                            *part = updated;
+                        }
+                    }
+                }
+            }
+            Self::SealedThinking {
                 sealed:
                     SealedBlob::Opaque {
                         proto: crate::model::VendorProto::Anthropic,
@@ -263,9 +291,102 @@ impl FlatStreamEvent {
                 ..
             } => {
                 restore_anthropic_opaque_tool_ids(payload, id_map);
+                restore_anthropic_opaque_tool_block(payload, id_map);
+            }
+            Self::SealedThinking {
+                sealed: SealedBlob::ResponsesCallbackItemAdded { item },
+                ..
+            } => {
+                restore_responses_local_tool_item(item, id_map);
+            }
+            Self::SealedThinking {
+                sealed:
+                    SealedBlob::Opaque {
+                        proto: crate::model::VendorProto::OpenAiResponses,
+                        payload,
+                    },
+                ..
+            } => {
+                restore_responses_local_tool_item(payload, id_map);
             }
             _ => {}
         }
+    }
+}
+
+/// Returns true iff `item` is an OpenAI Responses local tool call or output item whose
+/// `action` / `operation` / `output` payload may contain caller or slot filesystem paths
+/// (`shell_call`, `local_shell_call`, `apply_patch_call`, and their `*_output` variants).
+///
+/// Hosted/encrypted opaque items (`compaction`, `reasoning`, `item_reference`, `web_search_call`,
+/// `mcp_call`, etc.) return `false`.
+pub fn is_responses_local_tool_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some(
+            "shell_call"
+                | "local_shell_call"
+                | "apply_patch_call"
+                | "shell_call_output"
+                | "local_shell_call_output"
+                | "apply_patch_call_output"
+        )
+    )
+}
+
+/// Restores virtual paths, redaction placeholders, and masked Git SHAs inside mutable payload
+/// fields (`action`, `operation`, `output`) of OpenAI Responses local tool callback items while
+/// preserving encrypted/hosted opaque items and item identifiers (`id`, `call_id`, `type`, `status`).
+pub fn restore_responses_local_tool_item(val: &mut Value, id_map: &AttemptIdMap) {
+    if !id_map.has_text_rewrites() || !is_responses_local_tool_item(val) {
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for key in ["action", "operation", "output"] {
+        if let Some(field) = obj.get_mut(key) {
+            restore_responses_local_tool_value(field, id_map);
+        }
+    }
+}
+
+fn is_embedded_json_payload(s: &str) -> bool {
+    let trimmed = s.trim();
+    ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+fn restore_responses_local_tool_value(val: &mut Value, id_map: &AttemptIdMap) {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                return;
+            }
+            if is_embedded_json_payload(s) {
+                let updated = restore_mapped_text(id_map, s);
+                if updated != *s {
+                    *s = updated;
+                }
+            } else if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(s) {
+                *s = updated;
+            }
+        }
+        Value::Array(arr) => {
+            for elem in arr {
+                restore_responses_local_tool_value(elem, id_map);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "id" | "call_id" | "type" | "status") {
+                    continue;
+                }
+                restore_responses_local_tool_value(v, id_map);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -273,6 +394,132 @@ fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
     let text = id_map.unmask_redacted_json_fragment(text);
     let text = id_map.restore_virtual_paths_in_json(&text);
     id_map.restore_git_shas_in_text(&text)
+}
+
+/// Returns true iff `item` is an Anthropic opaque server/MCP tool call block (`server_tool_use`
+/// or `mcp_tool_use`) whose `"input"` field may carry caller or slot filesystem paths.
+pub fn is_anthropic_opaque_tool_use_block(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("server_tool_use" | "mcp_tool_use")
+    )
+}
+
+/// Returns true iff `item` is an Anthropic opaque code-execution or MCP tool result block whose
+/// `"content"` field may carry caller or slot filesystem paths.
+///
+/// Hosted/encrypted/non-local blocks (`compaction`, `redacted_thinking`, `advisor_tool_result`,
+/// `advisor_redacted_result`, `web_search_tool_result`, `web_fetch_tool_result`,
+/// `tool_search_tool_result`) return `false`.
+pub fn is_anthropic_opaque_tool_result_block(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some(
+            "code_execution_tool_result"
+                | "bash_code_execution_tool_result"
+                | "text_editor_code_execution_tool_result"
+                | "mcp_tool_result"
+        )
+    )
+}
+
+/// Returns true iff `item` is an Anthropic opaque tool call or local-execution/MCP tool result
+/// block eligible for home-path/SHA/redaction rewriting and restoration.
+pub fn is_anthropic_opaque_tool_block(item: &Value) -> bool {
+    is_anthropic_opaque_tool_use_block(item) || is_anthropic_opaque_tool_result_block(item)
+}
+
+/// Restores virtual paths, redaction placeholders, and masked Git SHAs inside mutable payload
+/// fields (`input` on `server_tool_use`/`mcp_tool_use`; `content` on `code_execution_tool_result`,
+/// `bash_code_execution_tool_result`, `text_editor_code_execution_tool_result`, `mcp_tool_result`)
+/// while leaving identifiers, signatures, encrypted blobs, base64 media payloads, and non-tool
+/// opaque blocks untouched.
+pub fn restore_anthropic_opaque_tool_block(val: &mut Value, id_map: &AttemptIdMap) -> bool {
+    if !id_map.has_text_rewrites() {
+        return false;
+    }
+    if is_anthropic_opaque_tool_use_block(val) {
+        let Some(input) = val.as_object_mut().and_then(|o| o.get_mut("input")) else {
+            return false;
+        };
+        return restore_anthropic_tool_value(input, id_map, false);
+    }
+    if is_anthropic_opaque_tool_result_block(val) {
+        let Some(content) = val.as_object_mut().and_then(|o| o.get_mut("content")) else {
+            return false;
+        };
+        return restore_anthropic_tool_value(content, id_map, true);
+    }
+    false
+}
+
+fn restore_anthropic_tool_value(
+    val: &mut Value,
+    id_map: &AttemptIdMap,
+    is_tool_result: bool,
+) -> bool {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                return false;
+            }
+            if is_embedded_json_payload(s) {
+                let updated = restore_mapped_text(id_map, s);
+                if updated != *s {
+                    *s = updated;
+                    true
+                } else {
+                    false
+                }
+            } else if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(s) {
+                *s = updated;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for elem in arr {
+                changed |= restore_anthropic_tool_value(elem, id_map, is_tool_result);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let is_base64 = map.get("type").and_then(Value::as_str) == Some("base64");
+            let mut changed = false;
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "signature" | "encrypted_content" | "encrypted_index"
+                ) {
+                    continue;
+                }
+                if is_base64 && k == "data" {
+                    continue;
+                }
+                if is_tool_result
+                    && matches!(
+                        k.as_str(),
+                        "type"
+                            | "id"
+                            | "tool_use_id"
+                            | "parent_tool_use_id"
+                            | "call_id"
+                            | "file_id"
+                            | "error_code"
+                            | "file_type"
+                            | "media_type"
+                    )
+                {
+                    continue;
+                }
+                changed |= restore_anthropic_tool_value(v, id_map, is_tool_result);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {
@@ -537,6 +784,7 @@ impl FlatResultCollector {
                 item_id,
                 revised_prompt,
                 has_output_logprobs,
+                upstream_item: _,
             } => {
                 if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
                     self.item_meta_ids.entry(index).or_insert(id);

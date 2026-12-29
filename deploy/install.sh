@@ -184,15 +184,15 @@ usage() {
 用法: $(basename "$0") [命令] [选项]
 
 命令:
-  install              安装到 ${INSTALL_DIR}（自动获取本机 CRAG，amd64 另含 Gemini）
-  upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
+  install              安装到 ${INSTALL_DIR}（自动获取本机 CRAG，amd64 另准备 Gemini 宿主环境）
+  upgrade | update     升级控制面、CRAG 和已启用的 Gemini 宿主（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
   crag-os-sync         校验并下发 crag-debian13 KVM OS 资产（share/os/crag-debian13）
   fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
   vm-maintain | maintain 统一巡检与修复 VM 状态、配置漂移与磁盘容量（默认 --dry-run 仅预览）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
   prepare-crag-host    仅准备 CRAG 订阅宿主 ID，不重启服务
-  prepare-gemini       启用宿主 Gemini 服务并安装签名载荷（amd64 默认自动获取）
+  prepare-gemini       准备 Gemini 宿主环境并启动服务（amd64；CRAGGemini 内核订阅后在面板下载安装）
   prepare-deps         检查并自动补装宿主基础/Docker/PostgreSQL 客户端依赖
   check                对比当前版本与最新 Release，打印 changelog
   changelog            打印本地 CHANGELOG.md
@@ -1186,6 +1186,10 @@ prepare_gemini_dependencies() {
   command -v bwrap >/dev/null || packages+=(bubblewrap)
   command -v curl >/dev/null || packages+=(curl)
   if [ "${#packages[@]}" -gt 0 ]; then
+    if [ "$AUTO_INSTALL_DEPS" != 1 ]; then
+      err "Gemini 缺少宿主依赖: ${packages[*]}（已启用 --no-install-deps，请手动安装）"
+      return 1
+    fi
     if ! command -v apt-get >/dev/null; then
       err "Gemini 缺少宿主依赖: ${packages[*]}；请先安装对应软件包"
       return 1
@@ -1742,6 +1746,8 @@ PY
   return 1
 )
 
+# $3: "install" (one-click install) and "required" (prepare-gemini) set the host up even without a
+# package; an upgrade passes nothing and leaves a host that never had Gemini alone.
 prepare_gemini_host() (
   local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   local tag="$1" mode="$2"
@@ -1839,8 +1845,10 @@ prepare_gemini_host() (
         # maintenance so the host stays in step with the upgraded control plane.
         info "${tag} 不再提供 Gemini 默认载荷；保留已安装的载荷，只更新宿主服务"
       else
-        info "${tag} 未提供 Gemini 默认载荷；CRAGGemini 载荷不再公开分发，请用 --gemini-payload-source DIR 指定本地签名载荷"
-        if [ "${3:-}" != required ] && [ ! -f "$unit" ]; then
+        info "CRAGGemini 内核需订阅后下载，本次只准备宿主环境（已有本地签名载荷可用 --gemini-payload-source DIR 指定）"
+        if [ ! -f "$unit" ] && [ "${3:-}" != required ] &&
+          { [ "${3:-}" != install ] || ! grep -Fq '"geminiPublicKeyPin"' "${staging}/${file}" 2>/dev/null; }; then
+          info "本机未启用 Gemini 宿主服务，已跳过；需要时执行 prepare-gemini，或订阅后在面板「设置 → Google → 宿主」安装"
           return 0
         fi
       fi
@@ -1864,8 +1872,12 @@ prepare_gemini_host() (
     err "旧版 gemini-host.service 正在运行；请先迁移该服务，避免争用控制 socket"
     return 1
   fi
+  local missing_dependencies=0
   if [ "$use_default" = 1 ]; then
     prepare_gemini_dependencies || return 1
+  elif [ -n "${3:-}" ]; then
+    # The service can wait for its package without them, and diagnosis names what is missing.
+    prepare_gemini_dependencies || missing_dependencies=1
   fi
   if ! command -v python3 >/dev/null; then
     err "Gemini 需要 python3（Ubuntu 24.04：apt-get install python3）"
@@ -2351,7 +2363,10 @@ else:
       fi
     fi
   else
-    ok "Gemini 控制 socket 已就绪；签名载荷与 CLI 出口状态请在面板检查"
+    ok "Gemini 宿主服务已启动，等待安装 CRAGGemini 内核；订阅后在面板「设置 → Google → 宿主」下载安装（会同时装好 agy）"
+  fi
+  if [ "$missing_dependencies" = 1 ]; then
+    warn "Gemini 宿主依赖未装齐，请按上面的提示补装；缺少时无法完成 Google 授权和推理"
   fi
 )
 
@@ -3538,7 +3553,7 @@ cmd_install() {
   prepare_arm64_host
   start_stack
   if [ "$NO_START" = 0 ]; then
-    prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"
+    prepare_gemini_host "$tag" "$mode" install || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"
   fi
   if [ "$NO_START" = 0 ] && [ "$SYNC_WRAP" = 1 ]; then
     update_default_crag || { err "CRAG 二进制更新失败，安装未完成"; exit 1; }

@@ -328,6 +328,11 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // fallback, and leading `ToolResult` anchor order.
         placement::apply_step_b2_place(draft, &cfg, is_compact_exempt, &is_operator_leading);
 
+        // VM / host 2-layer home-directory unification before optional ACP slash escaping.
+        if ctx.home_path_unify && ctx.channel == TargetChannel::GeminiCrag {
+            crate::home_path_unify::apply_home_path_unification(draft, ctx);
+        }
+
         // Post-WAF ACP slash escaping (`U+200B` zero-width separator before `/`, default off when
         // `supports_clean_acp_text` / `escape_slash_in_acp == false`, aligned with `postProcessCragContents`).
         if cfg.escape_slashes != SlashEscapeMode::None {

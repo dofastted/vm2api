@@ -44,10 +44,12 @@ import {
 import {
   ArtifactDownload,
   useArtifactAccess,
+  useArtifactCatalog,
 } from '@/features/wrap/artifact-download'
 import {
   buildGeminiHostUpgradeCommand,
   classifyMaintenanceSubmitError,
+  compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,
   GEMINI_LOCAL_PREPARE_COMMAND,
   geminiCheckLabels,
@@ -488,8 +490,14 @@ const GeminiTestPanel = lazy(() =>
   }))
 )
 
-function releaseLabel(release: MaintenanceRelease) {
-  return `CRAGGemini ${release.version} / CLI ${release.cli_version} · ${release.compatible ? '兼容' : '不兼容'}${release.installed ? ' · 已安装' : ''}`
+/** The download catalog does not say which CLI a release needs. */
+type PaneRelease = Omit<MaintenanceRelease, 'cli_version'> & {
+  cli_version: string | null
+}
+
+function releaseLabel(release: PaneRelease) {
+  const cli = release.cli_version ? ` / CLI ${release.cli_version}` : ''
+  return `CRAGGemini ${release.version}${cli} · ${release.compatible ? '兼容' : '不兼容'}${release.installed ? ' · 已安装' : ''}`
 }
 
 export function GeminiTestPanelFallback() {
@@ -691,15 +699,35 @@ export function GeminiInstallPane() {
   const running = jobStatus === 'running' || geminiHostSyncBusy(snapshot)
   const maintenanceBusy = running || submit.isPending
   const blocked = status.isError || maintenanceBusy || geminiBusy
-  const releases = snapshot?.releases ?? []
-  const selection = releases.find(({ id }) => id === releaseId)
-  const compatibleReleases = releases.filter(({ compatible }) => compatible)
-  const release =
-    selection ??
-    (compatibleReleases.length === 1 ? compatibleReleases[0] : undefined)
   const hasInstalledPayload =
     !!snapshot?.payload.version &&
     ['installed', 'awaiting_redemption'].includes(snapshot.payload.state)
+  const bundledReleases = snapshot?.releases ?? []
+  // A host without a bundled release installs what the subscription can download.
+  const fromCatalog =
+    snapshot?.supports_remote_releases === true && !bundledReleases.length
+  const catalog = useArtifactCatalog(
+    'craggemini',
+    downloadAllowed && fromCatalog
+  )
+  const releases: PaneRelease[] = fromCatalog
+    ? (downloadAllowed ? (catalog.data?.releases ?? []) : []).map(
+        ({ tag, version }) => {
+          const order = compareGeminiVersions(snapshot.payload.version, version)
+          return {
+            id: tag,
+            version,
+            cli_version: null,
+            installed: hasInstalledPayload && order === 0,
+            compatible: !hasInstalledPayload || (order !== null && order <= 0),
+          }
+        }
+      )
+    : bundledReleases
+  const selection = releases.find(({ id }) => id === releaseId)
+  const compatibleReleases = releases.filter(({ compatible }) => compatible)
+  // The catalog lists the newest version first.
+  const release = selection ?? compatibleReleases[0]
   const canUpdateCli = !!release?.compatible && hasInstalledPayload
   const submitError = submit.isError
     ? classifyMaintenanceSubmitError(submit.error)
@@ -944,7 +972,13 @@ export function GeminiInstallPane() {
                 className='max-w-prose text-sm text-muted-foreground'
               >
                 {!releases.length
-                  ? '没有可更新的版本。'
+                  ? fromCatalog && !downloadAllowed
+                    ? '订阅 CRAGGemini 后可以在这里选择版本。'
+                    : catalog.isLoading
+                      ? '正在读取版本列表…'
+                      : catalog.isError
+                        ? '读取版本列表失败，请在上方重试。'
+                        : '没有可更新的版本。'
                   : !compatibleReleases.length
                     ? '没有适合这台宿主的版本。'
                     : !release?.compatible

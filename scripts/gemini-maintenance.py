@@ -1134,9 +1134,13 @@ class Maintenance:
 
     def resolve_release(self, release_id):
         if release_id is None:
-            if self.release is None:
-                raise fail("local_payload_source_required", 409)
-            return {**self.release, "pinned": True}
+            if self.release is not None:
+                return {**self.release, "pinned": True}
+            if self.crag_bundle:
+                # No release is bundled: the newest one this host's subscription may
+                # download, known only once it was fetched and verified.
+                return {"id": None, "version": None, "cli_version": None, "pinned": False}
+            raise fail("local_payload_source_required", 409)
         if self.release is not None and release_id == self.release["id"]:
             return {**self.release, "pinned": True}
         if self.crag_bundle:
@@ -3023,8 +3027,8 @@ class Maintenance:
             str(self.descriptor),
             "--dest",
             str(source),
-            "--tag",
-            target["id"],
+            # Without a tag the fetcher takes the newest release of the subscription.
+            *(["--tag", target["id"]] if target["id"] is not None else []),
             "--subscription-dir",
             str(self.subscription_directory()),
         ]
@@ -3041,7 +3045,8 @@ class Maintenance:
             raise fail("payload_pin_mismatch")
         key = source / "crag-license-public.pem"
         candidate = self.transaction / "payload"
-        if self.verify(source, key, self.bundle, dest=candidate) != target["version"]:
+        version = self.verify(source, key, self.bundle, dest=candidate)
+        if target["version"] is not None and version != target["version"]:
             raise fail("release_payload_mismatch")
         manifest_raw = read_root(candidate / "manifest.json", 65536)
         digest = hashlib.sha256(manifest_raw).hexdigest()
@@ -3306,6 +3311,9 @@ class Maintenance:
             if current is None:
                 raise fail("update_requires_valid_payload", 409)
             target = self.resolve_release(release_id)
+            if target["version"] is None:
+                # An update names its release; only a first install or a repair may not.
+                raise fail("local_payload_source_required", 409)
             if not self.can_update(
                 current["version"],
                 current["cli_version"],
@@ -3380,7 +3388,8 @@ class Maintenance:
                 materialized = True
             if not materialized:
                 target = self.resolve_release(release_id)
-                pinned_digest = self.pins["manifest.json"]["sha256"]
+                # Without a bundled release no manifest is pinned.
+                pinned_digest = self.pins.get("manifest.json", {}).get("sha256")
                 configured_key = (
                     Path(options["--public-key"]) if before is not None else None
                 )
