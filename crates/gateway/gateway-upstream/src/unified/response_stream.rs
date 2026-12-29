@@ -770,6 +770,20 @@ pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
     matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
+// Responses failures may carry usage without any output. Preserve the same
+// retry decision for both framed and unterminated terminal events.
+fn only_precommit_metadata(decoder: &AnyUpstreamDecoder, buffered: &[FlatStreamEvent]) -> bool {
+    buffered.iter().all(|e| {
+        matches!(
+            e,
+            FlatStreamEvent::MessageStart { .. }
+                | FlatStreamEvent::KeepAlive
+                | FlatStreamEvent::Error(_)
+        ) || (matches!(decoder, AnyUpstreamDecoder::Responses(_))
+            && matches!(e, FlatStreamEvent::Usage(_)))
+    })
+}
+
 #[cfg(test)]
 pub(super) async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
@@ -966,14 +980,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
                 {
-                    if buffered.iter().all(|e| {
-                        matches!(
-                            e,
-                            FlatStreamEvent::MessageStart { .. }
-                                | FlatStreamEvent::KeepAlive
-                                | FlatStreamEvent::Error(_)
-                        )
-                    }) {
+                    if only_precommit_metadata(decoder, &buffered) {
                         if let UnifiedRawStream::Gemini(body) = up_stream {
                             body.complete().await;
                         }
@@ -1037,14 +1044,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
                 {
-                    if buffered.iter().all(|e| {
-                        matches!(
-                            e,
-                            FlatStreamEvent::MessageStart { .. }
-                                | FlatStreamEvent::KeepAlive
-                                | FlatStreamEvent::Error(_)
-                        )
-                    }) {
+                    if only_precommit_metadata(decoder, &buffered) {
                         return Err(err.clone());
                     }
                 }
