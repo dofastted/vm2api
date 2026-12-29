@@ -11878,6 +11878,8 @@ class Host:
                             "environment": self.view(updated_env),
                         }
                     auth_error = getattr(terminal, "_auth_error", None)
+                    if not isinstance(auth_error, str) or not auth_error:
+                        auth_error = None
                     response = {"data": output, "closed": bool(auth_error)}
                     if auth_error:
                         response["auth_error"] = auth_error
