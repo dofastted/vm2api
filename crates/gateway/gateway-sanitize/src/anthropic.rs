@@ -2938,7 +2938,7 @@ fn derive_slot_home_dir(
             let mut home = if slot_fwd.len() >= 9
                 && slot_fwd.as_bytes()[0].is_ascii_alphabetic()
                 && slot_fwd.as_bytes()[1] == b':'
-                && slot_fwd[2..9].eq_ignore_ascii_case("/users/")
+                && slot_fwd.as_bytes()[2..9].eq_ignore_ascii_case(b"/users/")
             {
                 if let Some(user) = slot_fwd[9..].split('/').next().filter(|s| !s.is_empty()) {
                     let drive = (slot_fwd.as_bytes()[0] as char).to_ascii_uppercase();
