@@ -2946,6 +2946,14 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
+        if matches!(
+            event_type,
+            "response.completed" | "response.incomplete" | "response.failed"
+        ) && let Some(image) = self.usage.image_tool
+            && let Some(response) = fields.get_mut("response")
+        {
+            response["tool_usage"] = json!({"image_gen":image});
+        }
         let seq = self.seq;
         self.seq += 1;
         fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
@@ -4179,6 +4187,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         }
                     }),
                 );
+                if self.usage.openai_write.is_some()
+                    && let Some(response) = fields.get_mut("response")
+                {
+                    response["usage"] = build_responses_usage_json(&self.usage);
+                }
                 self.emit_event(out, "response.failed", fields);
                 self.saw_error = true;
             }
@@ -4249,13 +4262,19 @@ fn responses_error_code(err: &CanonicalStreamError) -> &str {
 
 fn build_responses_usage_json(u: &FlatUsage) -> Value {
     let input = u.input_tokens.unwrap_or(0);
-    let cached =
-        u.cache_read_input_tokens.unwrap_or(0) + u.cache_creation_input_tokens.unwrap_or(0);
-    let prompt = input + cached;
+    let read = u.cache_read_input_tokens.unwrap_or(0);
+    let write = u.cache_creation_input_tokens.unwrap_or(0);
+    let cached = if u.openai_write.is_some() {
+        read
+    } else {
+        read + write
+    };
+    let prompt = input + read + write;
     let output = u.output_tokens.unwrap_or(0);
     let reasoning = u.reasoning_tokens.unwrap_or(0);
     let mut input_details = Map::new();
     input_details.insert("cached_tokens".to_owned(), Value::Number(cached.into()));
+    u.write_openai_cache(&mut input_details);
     if let Some(img_in) = u.image_input_tokens {
         input_details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
     }
@@ -4683,6 +4702,9 @@ impl OpenAiResponsesResponseRenderer {
             "usage".to_owned(),
             build_responses_usage_json(&response.usage),
         );
+        if let Some(image) = response.usage.image_tool {
+            body_map.insert("tool_usage".into(), json!({"image_gen":image}));
+        }
         if let Some(inc_reason) = incomplete_reason {
             body_map.insert(
                 "incomplete_details".to_owned(),

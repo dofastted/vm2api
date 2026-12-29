@@ -20,7 +20,7 @@ export function BackendModeBanner() {
   return (
     <div
       role='status'
-      className='flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-sky-500/20 bg-sky-500/[0.06] px-4 py-1.5 text-xs text-foreground'
+      className='flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-sky-500/20 bg-sky-500/[0.06] px-4 py-1.5 text-xs text-foreground max-md:hidden'
     >
       <span className='inline-flex items-center gap-1.5 font-semibold text-sky-700 dark:text-sky-300'>
         <Layers className='size-3.5 shrink-0' aria-hidden='true' />
