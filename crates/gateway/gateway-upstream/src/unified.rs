@@ -286,8 +286,8 @@ use failure_and_retry::{
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
     is_unsatisfiable_schema_400, merge_gemini_lineage_telemetry_for_error,
     observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry_with_hook, quota_guard_rejection,
-    release_active_lease_with_failure, render_pending_terminal_response,
+    preserves_gemini_tool_continuations_on_blocked, push_pre_commit_auth_dead_telemetry_with_hook,
+    quota_guard_rejection, release_active_lease_with_failure, render_pending_terminal_response,
     render_wire_error_response, resolve_unified_pre_commit_failure, scheduler_attempt_timings,
     scheduler_wait_ms, selection_notes, should_repair_thinking_signature, truncate_utf8,
     with_no_retry_header,
@@ -798,7 +798,7 @@ impl FailoverRunner {
             gap_canonical_model,
             sched_model,
             scheduler_request_id,
-            turn_session,
+            turn_sessions,
         } = match self
             .prepare_unified_loop_policy(pre_dispatch::UnifiedLoopPolicyInput {
                 ctx: &ctx,
@@ -818,7 +818,9 @@ impl FailoverRunner {
                 panel_diagnostics,
                 is_ephemeral_probe,
                 has_stable_scheduler_session,
-                has_direct_continuation_binding: direct_continuation_binding.is_some(),
+                direct_continuation_conversation_id: direct_continuation_binding
+                    .as_ref()
+                    .map(|b| b.conversation_id.as_str()),
                 account_cap,
                 max_switches,
                 eff_cfg: &eff_cfg,
@@ -919,6 +921,10 @@ impl FailoverRunner {
         // ranked candidate list and exclusion diagnostics on every grant.
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::SelectedNodeInfo)> = None;
         let mut last_attempt_failure: Option<PendingAttemptFailure> = None;
+        // Request-scoped monotonic record of the first Gemini tool continuation that reached a
+        // potentially state-mutating or binding-invalidating failure, so a subsequent failover
+        // hop hitting a pre-submission block cannot mask the need to clear it.
+        let mut pending_gemini_continuation_clear: Option<(Option<String>, Vec<String>)> = None;
         // Lives across attempts: at most one WebSocket -> HTTP resend per request.
         let mut codex_http_fallback = codex_ws_fallback::CodexHttpFallback::default();
         let mut last_attempt_log_snap: Option<LastAttemptLogSnapshot> = None;
@@ -1114,6 +1120,14 @@ impl FailoverRunner {
                         (next, allowed_keys)
                     }
                     Err(sched_err) => {
+                        if let Some((cid, cids)) = pending_gemini_continuation_clear.take() {
+                            clear_gemini_continuation_ids(
+                                self.gemini_tool_continuations(),
+                                None,
+                                cid.as_deref(),
+                                &cids,
+                            );
+                        }
                         if let Some(fail) = last_attempt_failure.take() {
                             let resp = render_pending_terminal_response(
                                 inbound_proto,
@@ -2346,11 +2360,13 @@ impl FailoverRunner {
                 }
                 // Keep the large dispatch future out of the timeout's inline storage and
                 // the debug poll frame shared by all unified request paths.
+                let mut gemini_session_turn_busy = false;
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
+                        &mut gemini_session_turn_busy,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -2368,7 +2384,7 @@ impl FailoverRunner {
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
                         turn_binding,
-                        turn_session.as_deref(),
+                        &turn_sessions,
                         Some(deadline),
                         Some(&mut inflight_guard),
                     )),
@@ -2452,12 +2468,29 @@ impl FailoverRunner {
                                 }
                                 message = format!("Gemini host unavailable ({code})");
                             }
+                            let preserves_continuations =
+                                preserves_gemini_tool_continuations_on_blocked(code.as_str());
+                            if target_channel == TargetChannel::GeminiCrag
+                                && !is_gemini_compact
+                                && !preserves_continuations
+                                && pending_gemini_continuation_clear.is_none()
+                                && (attempt_continuation_binding.is_some()
+                                    || !attempt_continuation_call_ids.is_empty())
+                            {
+                                pending_gemini_continuation_clear = Some((
+                                    attempt_continuation_binding
+                                        .as_ref()
+                                        .map(|b| b.conversation_id.clone()),
+                                    attempt_continuation_call_ids.clone(),
+                                ));
+                            }
                             if let Some((error_class, hard_exclude_this_node)) =
                                 classify_retryable_gemini_turn_blocked(
                                     target_channel,
                                     http_status,
                                     code.as_str(),
                                     pinned_node_key.is_some(),
+                                    gemini_session_turn_busy,
                                 )
                             {
                                 let pending = PendingAttemptFailure {
@@ -2530,14 +2563,26 @@ impl FailoverRunner {
                                     }
                                     UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
                                         if !is_gemini_compact {
-                                            clear_gemini_continuation_ids(
-                                                self.gemini_tool_continuations(),
-                                                None,
-                                                attempt_continuation_binding
-                                                    .as_ref()
-                                                    .map(|b| b.conversation_id.as_str()),
-                                                &attempt_continuation_call_ids,
-                                            );
+                                            if !preserves_continuations {
+                                                clear_gemini_continuation_ids(
+                                                    self.gemini_tool_continuations(),
+                                                    None,
+                                                    attempt_continuation_binding
+                                                        .as_ref()
+                                                        .map(|b| b.conversation_id.as_str()),
+                                                    &attempt_continuation_call_ids,
+                                                );
+                                            }
+                                            if let Some((cid, cids)) =
+                                                pending_gemini_continuation_clear.take()
+                                            {
+                                                clear_gemini_continuation_ids(
+                                                    self.gemini_tool_continuations(),
+                                                    None,
+                                                    cid.as_deref(),
+                                                    &cids,
+                                                );
+                                            }
                                         }
                                         self.record_terminal_attempt_failure(
                                             &ctx,
@@ -2556,18 +2601,30 @@ impl FailoverRunner {
                                     }
                                 }
                             }
+                            if !is_gemini_compact
+                                && let Some((cid, cids)) = pending_gemini_continuation_clear.take()
+                            {
+                                clear_gemini_continuation_ids(
+                                    self.gemini_tool_continuations(),
+                                    None,
+                                    cid.as_deref(),
+                                    &cids,
+                                );
+                            }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_aborted(Some("blocked".into()));
                             }
+                            let retryable_block = host_block
+                                || (gemini_session_turn_busy && last_attempt_failure.is_none());
                             let err = CanonicalStreamError {
                                 code: code.clone(),
                                 message: message.clone(),
                                 status: http_status,
-                                retryable: host_block,
+                                retryable: retryable_block,
                                 is_context_length_exceeded: false,
                             };
                             let mut rendered_err = write_error_as(inbound_proto, &err);
-                            if host_block {
+                            if retryable_block {
                                 rendered_err.headers.insert(
                                     http::header::RETRY_AFTER,
                                     HeaderValue::from_static("1"),
@@ -2836,6 +2893,19 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     last_attempt_log_snap =
                                         Some(make_pre_dispatch_log_snap(&slot_ctx, None));
                                     last_attempt_failure = Some(pending);
@@ -2856,6 +2926,16 @@ impl FailoverRunner {
                                                 .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
+                                        if let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                        {
+                                            clear_gemini_continuation_ids(
+                                                self.gemini_tool_continuations(),
+                                                None,
+                                                cid.as_deref(),
+                                                &cids,
+                                            );
+                                        }
                                     }
                                     self.record_terminal_attempt_failure(
                                         &ctx,
@@ -5036,6 +5116,19 @@ impl FailoverRunner {
                                         false,
                                     );
                                     snap.error_details = gem_nonstream_details;
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     last_attempt_log_snap = Some(snap);
                                     last_attempt_failure = Some(pending);
                                     break;
@@ -5055,6 +5148,16 @@ impl FailoverRunner {
                                                 .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
+                                        if let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                        {
+                                            clear_gemini_continuation_ids(
+                                                self.gemini_tool_continuations(),
+                                                None,
+                                                cid.as_deref(),
+                                                &cids,
+                                            );
+                                        }
                                     }
                                     let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
@@ -5532,6 +5635,19 @@ impl FailoverRunner {
                             {
                                 UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                 UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     last_attempt_log_snap = Some(make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -5555,6 +5671,16 @@ impl FailoverRunner {
                                                 .map(|b| b.conversation_id.as_str()),
                                             &attempt_continuation_call_ids,
                                         );
+                                        if let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                        {
+                                            clear_gemini_continuation_ids(
+                                                self.gemini_tool_continuations(),
+                                                None,
+                                                cid.as_deref(),
+                                                &cids,
+                                            );
+                                        }
                                     }
                                     self.record_terminal_attempt_failure(
                                         &ctx,
@@ -6132,6 +6258,19 @@ impl FailoverRunner {
                                     {
                                         hard_exclude_nodes.push(node.node_key.clone());
                                     }
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && pending_gemini_continuation_clear.is_none()
+                                        && (attempt_continuation_binding.is_some()
+                                            || !attempt_continuation_call_ids.is_empty())
+                                    {
+                                        pending_gemini_continuation_clear = Some((
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.clone()),
+                                            attempt_continuation_call_ids.clone(),
+                                        ));
+                                    }
                                     let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -6143,6 +6282,18 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                        && let Some((cid, cids)) =
+                                            pending_gemini_continuation_clear.take()
+                                    {
+                                        clear_gemini_continuation_ids(
+                                            self.gemini_tool_continuations(),
+                                            None,
+                                            cid.as_deref(),
+                                            &cids,
+                                        );
+                                    }
                                     let mut snap = make_post_dispatch_log_snap(
                                         Some(up_status.as_u16() as i32),
                                         None,
@@ -6500,6 +6651,14 @@ impl FailoverRunner {
             }
         }
 
+        if let Some((cid, cids)) = pending_gemini_continuation_clear.take() {
+            clear_gemini_continuation_ids(
+                self.gemini_tool_continuations(),
+                None,
+                cid.as_deref(),
+                &cids,
+            );
+        }
         let final_failure = last_attempt_failure.unwrap_or_else(|| {
             PendingAttemptFailure::from_canonical(
                 CanonicalStreamError {
