@@ -201,6 +201,10 @@ OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 
 
 体大小上限由设置 → 系统 → 请求体上限决定（`failover.max_request_mib`，未设置时入口与槽内 kernel 均为 32 MiB；Claude、GPT 与 Gemini 共用该值，指定走 Google 官方接口（`/v1/google-ai-plan/*`）的请求除外）。网关进程天花板是 `KIN_MAX_BODY`（默认 128MB），面板值不能超过它。超限在选号之前返回 `413 body_too_large`；Codex 转发还会按包含 headers/session/request_id 的实际序列化 envelope 检查槽内限额；封装后超限或内核返回的纯文本 413 均报告 `413 body_too_large`。改完保存后，各槽 kernel 在没有请求时重启一次才生效。
 
+统一 HTTP 推理入口（含 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`）单独计算上传时间。已验证的请求连续一个空闲时限（通常为 55 秒）没有收到新数据就会超时。上传总时间上限为 `min(空闲时限 + 已收字节数 ÷ 16 KiB/s, 600 秒)`。按解压前的实际字节数计算，分块上传也适用。未验证的请求仍受原截止时间限制。上传结束后，鉴权已用的时间仍计入派发预算，生图桥接仍沿用生图总时限。
+
+上传超时返回 `504 gateway_timeout`。开启请求日志时，已验证的上传失败可在 `GET /v1/me/usage` 的 `recent.items` 查询，用响应头 `x-kin-ingress-id` 对应 `request_id`。这类失败不派发上游、不计费。运维可在 `usage_logs.error_details` 查看 `stage`、`bytes_read`、`content_length` 和 `elapsed_ms`。
+
 ## Messages
 
 ```bash
