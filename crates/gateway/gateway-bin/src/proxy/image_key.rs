@@ -51,7 +51,7 @@ impl KeyOperation {
             (&Method::POST, "/v1/images/generations") => Self::Images(ImageOperation::Generations),
             (&Method::POST, "/v1/images/edits") => Self::Images(ImageOperation::Edits),
             (&Method::POST, "/v1/chat/completions" | "/v1/responses") => Self::Bridge,
-            (&Method::GET, "/v1/me/quota") => Self::SelfQuota,
+            (&Method::GET, "/v1/me/quota" | "/api/usage/token") => Self::SelfQuota,
             (&Method::GET, "/v1/me/usage") => Self::SelfUsage,
             (&Method::GET, _)
                 if (path.starts_with("/v1/models") || path.starts_with("/v1beta/models"))
