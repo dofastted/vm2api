@@ -1482,6 +1482,26 @@ fn responses_image_variants_and_image_token_usage_roundtrip() {
     assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
 }
 
+#[test]
+fn responses_write_duration_is_not_rendered_as_a_cache_hit() {
+    let usage = FlatUsage {
+        input_tokens: Some(1000),
+        cache_read_input_tokens: Some(4000),
+        cache_creation_input_tokens: Some(7000),
+        openai_write: Some(gateway_ir::OpenAiCacheWrite {
+            ttl_30m_tokens: Some(3000),
+            ttl_12h_tokens: Some(4000),
+        }),
+        ..Default::default()
+    };
+    let u = build_responses_usage_json(&usage);
+    assert_eq!(u["input_tokens"], 12000);
+    assert_eq!(
+        u["input_tokens_details"],
+        serde_json::json!({"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}})
+    );
+}
+
 fn spawn_agent_snapshot(description: &str) -> Value {
     json!({
         "type": "additional_tools", "role": "developer",

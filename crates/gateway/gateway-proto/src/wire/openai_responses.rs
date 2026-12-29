@@ -4187,6 +4187,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         }
                     }),
                 );
+                if self.usage.openai_write.is_some()
+                    && let Some(response) = fields.get_mut("response")
+                {
+                    response["usage"] = build_responses_usage_json(&self.usage);
+                }
                 self.emit_event(out, "response.failed", fields);
                 self.saw_error = true;
             }
@@ -4257,13 +4262,19 @@ fn responses_error_code(err: &CanonicalStreamError) -> &str {
 
 fn build_responses_usage_json(u: &FlatUsage) -> Value {
     let input = u.input_tokens.unwrap_or(0);
-    let cached =
-        u.cache_read_input_tokens.unwrap_or(0) + u.cache_creation_input_tokens.unwrap_or(0);
-    let prompt = input + cached;
+    let read = u.cache_read_input_tokens.unwrap_or(0);
+    let write = u.cache_creation_input_tokens.unwrap_or(0);
+    let cached = if u.openai_write.is_some() {
+        read
+    } else {
+        read + write
+    };
+    let prompt = input + read + write;
     let output = u.output_tokens.unwrap_or(0);
     let reasoning = u.reasoning_tokens.unwrap_or(0);
     let mut input_details = Map::new();
     input_details.insert("cached_tokens".to_owned(), Value::Number(cached.into()));
+    u.write_openai_cache(&mut input_details);
     if let Some(img_in) = u.image_input_tokens {
         input_details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
     }

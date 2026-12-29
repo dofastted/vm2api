@@ -78,6 +78,26 @@ pub(super) fn enrich_intercept_stop_category(
     }
 }
 
+pub(super) fn with_openai_cache(intercept: Option<String>, usage: &FlatUsage) -> Option<String> {
+    let Some(w) = usage.openai_write else {
+        return intercept;
+    };
+    let mut obj = match intercept.as_deref() {
+        None => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(o)) => o,
+            _ => return intercept,
+        },
+    };
+    let total = usage.cache_creation_input_tokens.unwrap_or(0);
+    usage.write_openai_cache(&mut obj);
+    let (_, _, unsplit) = w.split(total);
+    if unsplit > 0 {
+        obj.insert("cache_write_unsplit_tokens".into(), unsplit.into());
+    }
+    Some(Value::Object(obj).to_string())
+}
+
 impl ExtraBillingUsage {
     pub(super) fn has_billable(&self) -> bool {
         self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
@@ -556,6 +576,7 @@ pub(super) async fn record_usage_and_billing_impl(
             via: Some(via_str.to_owned()),
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
         },
+        openai_write: usage.openai_write,
     };
     let mut cost = price_catalog.calculate_cost(
         up_model,
@@ -790,7 +811,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
                 intercept: enrich_intercept_stop_category(
-                    meta.intercept,
+                    with_openai_cache(meta.intercept, usage),
                     extra_billing.stop_details_category.as_deref(),
                 ),
                 ..UsageLogRow::default()
