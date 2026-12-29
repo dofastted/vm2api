@@ -1191,6 +1191,8 @@ mod tests {
         assert_eq!(keys[2]["retired"], true);
         assert_eq!(keys[2]["paused_reason"], "rate_limited");
         assert_eq!(keys[2]["status"], "cooling");
+        assert!(matches!(keys[2]["seconds_left"].as_i64(), Some(1..=30)));
+        assert!(keys[0]["seconds_left"].is_null());
         assert_eq!(keys[2]["requests"], 0);
         assert_eq!(keys[2]["last_request_at"], Value::Null);
         assert_eq!(keys[2]["last_http_status"], Value::Null);
@@ -1202,5 +1204,9 @@ mod tests {
         assert_eq!(endpoints[1]["base_url"], "https://judge-2.example");
         assert_eq!(endpoints[1]["keys"][0]["key_fingerprint"], fp_429);
         assert_eq!(endpoints[1]["keys"][0]["status"], "cooling");
+        assert!(matches!(
+            endpoints[1]["keys"][0]["seconds_left"].as_i64(),
+            Some(1..=30)
+        ));
     }
 }
