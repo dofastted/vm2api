@@ -576,28 +576,21 @@ pub(super) async fn flush_batch_pg(
             return PgBatchFlushOutcome::uncommitted(1);
         }
     };
-    if !synchronous_commit {
-        if let Err(err) = client
-            .batch_execute("SET LOCAL synchronous_commit = off")
-            .await
-        {
-            tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
-            return PgBatchFlushOutcome::uncommitted(1);
-        }
-    } else if let Err(err) = client
-        .batch_execute("SET LOCAL synchronous_commit = on")
-        .await
-    {
-        tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
+    // Set the commit policy before the savepoint so a poison-row rollback
+    // preserves it. Send both in one round trip when usage is present.
+    let setup = match (synchronous_commit, usage_rows.is_empty()) {
+        (false, false) => "SET LOCAL synchronous_commit = off; SAVEPOINT sp_usage",
+        (true, false) => "SET LOCAL synchronous_commit = on; SAVEPOINT sp_usage",
+        (false, true) => "SET LOCAL synchronous_commit = off",
+        (true, true) => "SET LOCAL synchronous_commit = on",
+    };
+    if let Err(err) = client.batch_execute(setup).await {
+        tracing::warn!(error = %err, "pg log sink transaction setup failed");
         return PgBatchFlushOutcome::uncommitted(1);
     }
 
     // 1. usage_logs inside SAVEPOINT so poison-row fallback preserves remaining tables.
     if !usage_rows.is_empty() {
-        if let Err(err) = client.batch_execute("SAVEPOINT sp_usage").await {
-            tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_usage failed");
-            return PgBatchFlushOutcome::uncommitted(errors + 1);
-        }
         match exec_usage_unnest_pg(&client, usage_rows).await.map(|_| ()) {
             Ok(()) => {
                 if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_usage").await {
