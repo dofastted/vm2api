@@ -1239,6 +1239,29 @@ impl ResponsesUpstreamEventDecoder {
             .filter(|s| !s.is_empty())
             .map(|id| format!("id:{id}"));
 
+        let resp = val.get("response").unwrap_or(val);
+        let failed_terminal = matches!(
+            ev_type,
+            "response.completed" | "response.done" | "response.incomplete"
+        ) && (resp.get("status").and_then(Value::as_str) == Some("failed")
+            || resp.get("error").is_some_and(|e| !e.is_null()));
+        if matches!(ev_type, "response.failed" | "response.error" | "error") || failed_terminal {
+            if let Some(open_idx) = self.open_tool_slot {
+                self.close_tool_slot(open_idx, out);
+            }
+            // A failure can still report billable partial work. Do not synthesize
+            // a successful Stop or let accounting mark the stream as started.
+            if let Some(usage) =
+                extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
+            {
+                out.push(FlatStreamEvent::Usage(usage));
+            }
+            let err = extract_responses_stream_error(val, self.codex_oauth);
+            self.terminated = true;
+            out.push(FlatStreamEvent::Error(err));
+            return Ok(());
+        }
+
         match ev_type {
             "response.created" | "response.in_progress" => {
                 self.ensure_message_started(out);
@@ -1457,28 +1480,7 @@ impl ResponsesUpstreamEventDecoder {
                 };
                 self.reconcile_tool_done_args(slot_idx, full_args, true, out);
             }
-            "response.failed" | "error" => {
-                if let Some(open_idx) = self.open_tool_slot {
-                    self.close_tool_slot(open_idx, out);
-                }
-                let err = extract_responses_stream_error(val, self.codex_oauth);
-                self.terminated = true;
-                out.push(FlatStreamEvent::Error(err));
-                return Ok(());
-            }
             "response.completed" | "response.done" | "response.incomplete" => {
-                let resp = val.get("response").unwrap_or(val);
-                let status_str = resp.get("status").and_then(Value::as_str).unwrap_or("");
-                if status_str == "failed" || resp.get("error").is_some_and(|e| !e.is_null()) {
-                    if let Some(open_idx) = self.open_tool_slot {
-                        self.close_tool_slot(open_idx, out);
-                    }
-                    let err = extract_responses_stream_error(val, self.codex_oauth);
-                    self.terminated = true;
-                    out.push(FlatStreamEvent::Error(err));
-                    return Ok(());
-                }
-
                 self.ensure_message_started(out);
 
                 // Reconcile any output items present only on the terminal response envelope.

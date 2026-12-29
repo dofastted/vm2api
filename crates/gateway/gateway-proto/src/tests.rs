@@ -2243,6 +2243,14 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     assert_eq!(v_no_cch.tier, OfficialCcTier::OfficialProxied);
     assert!(v_no_cch.official);
     assert!(!v_no_cch.billing.cch_verified);
+    let parsed = crate::convert::ParsedInbound::from_raw(
+        crate::convert::InboundEndpointKind::AnthropicMessages,
+        no_cch_raw,
+        &relay_h,
+    )
+    .unwrap();
+    assert!(parsed.facts.client_origin.is_verified_official_cc());
+    assert_eq!(parsed.cch_verified(), None);
 
     // 5. Same Tier 3a `claude-desktop-3p` WITH sealed `cch` passes as OfficialProxied.
     let with_cch_placeholder = json!({
@@ -2273,6 +2281,13 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     assert_eq!(v_with_cch.tier, OfficialCcTier::OfficialProxied);
     assert!(v_with_cch.official);
     assert!(v_with_cch.billing.cch_verified);
+    let parsed = crate::convert::ParsedInbound::from_raw(
+        crate::convert::InboundEndpointKind::AnthropicMessages,
+        Bytes::copy_from_slice(&sealed_desktop),
+        &relay_h,
+    )
+    .unwrap();
+    assert_eq!(parsed.cch_verified(), Some(true));
 }
 
 #[test]

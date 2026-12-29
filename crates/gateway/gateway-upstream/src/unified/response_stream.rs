@@ -770,6 +770,20 @@ pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
     matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
+// Responses failures may carry usage without any output. Preserve the same
+// retry decision for both framed and unterminated terminal events.
+fn only_precommit_metadata(decoder: &AnyUpstreamDecoder, buffered: &[FlatStreamEvent]) -> bool {
+    buffered.iter().all(|e| {
+        matches!(
+            e,
+            FlatStreamEvent::MessageStart { .. }
+                | FlatStreamEvent::KeepAlive
+                | FlatStreamEvent::Error(_)
+        ) || (matches!(decoder, AnyUpstreamDecoder::Responses(_))
+            && matches!(e, FlatStreamEvent::Usage(_)))
+    })
+}
+
 #[cfg(test)]
 pub(super) async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
@@ -966,14 +980,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
                 {
-                    if buffered.iter().all(|e| {
-                        matches!(
-                            e,
-                            FlatStreamEvent::MessageStart { .. }
-                                | FlatStreamEvent::KeepAlive
-                                | FlatStreamEvent::Error(_)
-                        )
-                    }) {
+                    if only_precommit_metadata(decoder, &buffered) {
                         if let UnifiedRawStream::Gemini(body) = up_stream {
                             body.complete().await;
                         }
@@ -1037,14 +1044,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
                 {
-                    if buffered.iter().all(|e| {
-                        matches!(
-                            e,
-                            FlatStreamEvent::MessageStart { .. }
-                                | FlatStreamEvent::KeepAlive
-                                | FlatStreamEvent::Error(_)
-                        )
-                    }) {
+                    if only_precommit_metadata(decoder, &buffered) {
                         return Err(err.clone());
                     }
                 }
@@ -1470,6 +1470,7 @@ pub(super) fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
 }
 
 pub(super) struct RawSseFastPathInput<'a> {
+    pub(super) native_caller_sse: bool,
     pub(super) inbound_proto: WireProtocol,
     pub(super) upstream_is_sse: bool,
     pub(super) target_channel: TargetChannel,
@@ -1596,6 +1597,7 @@ pub(super) fn try_build_raw_sse_processor(
         .then(|| Arc::new(input.draft.id_map.clone()));
     let processor =
         SseStreamProcessor::with_config(input.delivery_mode, transform_plan, sse_cfg, body_tx)
+            .with_public_sse_fields(input.native_caller_sse)
             .with_cc_identity(input.cc_identity.cloned())
             .with_text_path_id_map(text_path_id_map);
 

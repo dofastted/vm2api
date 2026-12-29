@@ -3132,12 +3132,29 @@ impl SchedulerEngine {
                         {
                             ranked[tier_first..=tier_first + pos].rotate_right(1);
                         }
-                        let tier_slice = &ranked[tier_first..tier_end];
-                        for (offset, cand) in tier_slice.iter().enumerate() {
+                        for index in tier_first..tier_end {
+                            let _pending = if !dry_run
+                                && !allow_lru_evict
+                                && strategy == IntraTierStrategy::Balanced
+                                && matches!(
+                                    ranked[index].node_type,
+                                    NodeType::CodexVm | NodeType::GeminiEnv
+                                )
+                                && hint.is_none()
+                                && tier_end - tier_first > 1
+                            {
+                                tier_rank::mark_balanced_pick(
+                                    cur_pool,
+                                    &mut ranked[index..tier_end],
+                                    &self.swrr_states,
+                                )
+                            } else {
+                                None
+                            };
+                            let cand = ranked[index];
                             // Only the ranked pass knows whether there is a
                             // later compatible candidate to try in this pool.
-                            probe_budget.has_alternative =
-                                tier_end < ranked.len() || offset + 1 < tier_slice.len();
+                            probe_budget.has_alternative = index + 1 < ranked.len();
                             let is_machine_home_hit = machine_home_node_key
                                 .as_ref()
                                 .is_some_and(|hk| *hk == cand.node_key)

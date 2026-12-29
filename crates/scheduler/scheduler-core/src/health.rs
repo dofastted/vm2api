@@ -13,6 +13,7 @@ use crate::node_state::{
 };
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
+pub use credential_health::adapters::codex::CODEX_KERNEL_REAUTH_SIGNATURE;
 use dashmap::DashMap;
 use scheduler_proto::{
     ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,

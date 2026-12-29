@@ -2297,6 +2297,24 @@ fn codex_two_slot_runner_with_routing(
     clock: Arc<dyn scheduler_core::Clock>,
     routing: Value,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores(
+        url_a,
+        url_b,
+        clock,
+        routing,
+        Arc::new(QaTestAuthStore),
+        Arc::new(QaTestLogSink),
+    )
+}
+
+fn codex_two_slot_runner_with_stores(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
@@ -2476,9 +2494,9 @@ fn codex_two_slot_runner_with_routing(
     });
     let runner = FailoverRunner::new(
         Arc::clone(&eng),
-        Arc::new(QaTestAuthStore),
+        auth,
         fleet.clone(),
-        Arc::new(QaTestLogSink),
+        logs,
         gate.clone(),
         Arc::new(crate::crag_uds::CragUdsClient::new(
             std::path::PathBuf::from("/virtual"),
@@ -2495,6 +2513,123 @@ fn codex_two_slot_runner_with_routing(
         ..Default::default()
     };
     (runner, api_key, gate.bans.clone())
+}
+
+#[tokio::test]
+async fn responses_failed_usage_is_charged_once_only_after_commit() {
+    use futures_util::{StreamExt, stream};
+    use http_body_util::{Full, StreamBody};
+    use hyper::body::Frame;
+
+    for committed in [true, false] {
+        // Only send the post-commit error after the downstream has observed text.
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let gate = resume.clone();
+        let (a, server_a) = spawn_qa_mock_server(move |_| {
+            let gate = gate.clone();
+            async move {
+                let first = if committed {
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"})
+                } else {
+                    json!({"type":"response.created","response":{"id":"resp_a"}})
+                };
+                let failure = json!({"type":"response.failed","response":{
+                    "status":"failed","error":{"code":"rate_limit_exceeded","message":"busy"},
+                    "usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":60},"output_tokens":12}
+                }});
+                let frame = |v| {
+                    let bytes = Bytes::from(format!("data: {v}\n\n"));
+                    Ok::<_, std::convert::Infallible>(Frame::data(bytes))
+                };
+                let body = stream::iter([frame(first)]).chain(stream::once(async move {
+                    if committed {
+                        gate.notified().await;
+                    }
+                    frame(failure)
+                }));
+                http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(StreamBody::new(body))
+                    .unwrap()
+            }
+        })
+        .await;
+        let (b, server_b) = spawn_qa_mock_server(|_| async {
+            let ok = json!({"type":"response.completed","response":{
+                "id":"resp_b","status":"completed","usage":{"input_tokens":4,"output_tokens":2}
+            }});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!("data: {ok}\n\n"))))
+                .unwrap()
+        })
+        .await;
+        let logs = Arc::new(super::support::CaptureLogSink::new());
+        let auth = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
+        let (runner, mut key, _) = codex_two_slot_runner_with_stores(
+            a,
+            b,
+            Arc::new(scheduler_core::SystemClock),
+            json!({"failover":{"max_account_switches":1},"codex":{"upstream_transport":"http"}}),
+            auth.clone(),
+            logs.clone(),
+        );
+        prefer_codex_slot_a(runner.engine());
+        key.rate_multiplier = 1.0;
+        let request = codex_audio_request(&key, "usage-failover", "gpt-6.3-astra", false);
+        let wire = tokio::time::timeout(Duration::from_secs(5), async {
+            let UnifiedExecutionOutcome::Stream(mut response) =
+                runner.execute_unified(request).await.unwrap()
+            else {
+                panic!("expected SSE")
+            };
+            let mut body = Vec::new();
+            while let Some(bytes) = response.body_rx.recv().await {
+                body.extend_from_slice(&bytes);
+                if body.windows(7).any(|w| w == b"partial") {
+                    resume.notify_one();
+                }
+            }
+            String::from_utf8(body).unwrap()
+        })
+        .await
+        .expect("wait for client output before sending the failure");
+        server_a.abort();
+        server_b.abort();
+        assert_eq!(wire.contains("response.failed"), committed, "{wire}");
+        assert_eq!(wire.contains("response.completed"), !committed, "{wire}");
+        let rows = logs.take_usage_rows();
+        let deltas = auth.take_deltas();
+        assert_eq!((rows.len(), deltas.len()), (1, 1));
+        let (row, delta) = (&rows[0], &deltas[0]);
+        // Astra input excludes cached tokens in both the usage row and the debit.
+        let (tokens, usd, attempts, state) = if committed {
+            ((30, 12, 60), 0.000744, 1, "incomplete")
+        } else {
+            ((4, 2, 0), 0.000112, 2, "verified")
+        };
+        assert_eq!(row.attempt_count, Some(attempts));
+        assert_eq!(
+            row.vm_id.as_deref(),
+            Some(if committed { "cvm-a" } else { "cvm-b" })
+        );
+        assert_eq!(row.final_state.as_deref(), Some(state));
+        assert_eq!(
+            row.error_code.as_deref(),
+            committed.then_some("upstream_stream_error")
+        );
+        assert_eq!(
+            (row.input_tokens, row.output_tokens, row.cache_read_tokens),
+            tokens
+        );
+        assert_eq!(delta.requests, 1);
+        assert_eq!(
+            (delta.tokens_in, delta.tokens_out, delta.cache_read),
+            (tokens.0 as u64, tokens.1 as u64, tokens.2 as u64)
+        );
+        assert_eq!(row.actual_cost, Some(usd));
+        assert!((delta.cost_usd - usd).abs() < 1e-10);
+    }
 }
 
 const ISOLATION_IDS: [&str; 3] = [

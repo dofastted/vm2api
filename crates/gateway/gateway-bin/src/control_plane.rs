@@ -2164,6 +2164,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_limit_save_keeps_the_flushed_claude_probe() {
+        use crate::cp_wire::p6r::{Accounts, acct};
+
+        with_leader(false, async |cp, _, _| {
+            let accounts = Accounts {
+                quota: cp.account_quota_book.clone(),
+                flusher: cp.quota_flusher.clone(),
+                store: cp.vm2_store.clone(),
+                routing: cp.host.routing.clone(),
+                slots: cp.vm_store.clone(),
+            };
+            let old = "2026-01-01T00:00:00.000Z";
+            let at = "2026-01-01T00:42:00.000Z";
+            let mut row = acct::new_row("acct", Some("vm-a"), None, 2.0, 0.0);
+            row.insert("updated_at".into(), json!(old));
+            row["unified"]["last_probe"] = json!({"at": old, "ok": false});
+            let repo = accounts.store.accounts();
+            let _ = repo.insert(&row).await.unwrap();
+            hydrate_account_book(&accounts.store, &accounts.quota).await;
+            // A limits edit takes its copy before /probe completes and saves it after the flush.
+            let mut edit = accounts.get("acct").unwrap();
+            accounts
+                .quota
+                .ingest_oauth_usage(
+                    "acct",
+                    &json!({"ok": true, "usage_status": 200, "probed_at": at}),
+                    &Default::default(),
+                    now_ms() as f64,
+                )
+                .unwrap();
+            accounts.flusher.flush().await.unwrap();
+            let before = repo.get("acct").await.unwrap().unwrap();
+            assert_eq!(before.unified["last_probe"]["at"], at);
+            assert!(before.updated_at.as_deref().unwrap() > old);
+
+            acct::set_max_rpm(&mut edit, 27.0, true);
+            accounts.save(edit);
+            accounts.flusher.flush().await.unwrap();
+            let after = repo.get("acct").await.unwrap().unwrap();
+            assert_eq!(after.max_rpm, 27);
+            assert_eq!(after.unified["last_probe"], before.unified["last_probe"]);
+            assert_eq!(
+                accounts.get("acct").unwrap()["last_probe"],
+                before.unified["last_probe"]
+            );
+            assert!(after.updated_at >= before.updated_at);
+            cp.shutdown().await;
+        })
+        .await;
+    }
+
     /// A Codex kernel that is slow to stop must not use up the time to save the state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_saves_state_while_a_kernel_is_still_stopping() {

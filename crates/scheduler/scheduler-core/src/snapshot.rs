@@ -197,7 +197,7 @@ impl IndexedSnapshot {
     }
 
     /// `get_pool` with the settings of `family` when the pool is mixed.
-    pub(crate) fn get_vendor_pool(
+    pub fn get_vendor_pool(
         &self,
         pool_id: &str,
         family: scheduler_proto::ModelFamily,

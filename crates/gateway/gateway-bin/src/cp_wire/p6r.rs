@@ -203,14 +203,24 @@ impl AccountQuotaBook {
     /// earlier (probe metadata, tier, rebind, limits): any quota window the hot row observed after
     /// that read (a passive header sample or an official probe landing in between) is carried
     /// over instead of being reverted (#4016).
-    pub fn load(&self, mut acc: Map<String, Value>) -> Map<String, Value> {
+    pub fn load(&self, acc: Map<String, Value>) -> Map<String, Value> {
+        self.install(acc, Clone::clone)
+    }
+
+    // Queue a save under the same lock as the merge. Otherwise a newer probe can queue its
+    // snapshot first and lose it when the older save resumes (#4872).
+    fn install<T>(
+        &self,
+        mut acc: Map<String, Value>,
+        installed: impl FnOnce(&Map<String, Value>) -> T,
+    ) -> T {
         let Some(id) = acc
             .get("account_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         else {
-            return acc;
+            return installed(&acc);
         };
         let used = window::parse_timestamp_ms(acc.get("last_used"))
             .or_else(|| window::parse_timestamp_ms(acc.get("last_used_at")));
@@ -218,20 +228,22 @@ impl AccountQuotaBook {
         if let Some(entry) = map.get(&id) {
             let mut g = entry.lock();
             carry_newer_windows(&mut acc, &g.acc);
+            carry_newer_probes(&mut acc, &g.acc);
             g.acc = acc;
             if let Some(u) = used {
                 g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
             }
-            g.acc.clone()
+            installed(&g.acc)
         } else {
+            let result = installed(&acc);
             map.insert(
                 id,
                 Arc::new(Mutex::new(AccountEntry {
-                    acc: acc.clone(),
+                    acc,
                     last_used_ms: used,
                 })),
             );
-            acc
+            result
         }
     }
 
@@ -527,6 +539,42 @@ fn passive_sample_is_newer(u: &Value, key: &str, at: f64) -> bool {
     headers.is_none_or(|t| at >= t) && official.is_none_or(|t| at > t)
 }
 
+/// A check can use passive data, and a /usage 429 only advances the attempt clock. Keep the
+/// three clocks independent. Equal timestamps allow an operator to clear the cooldown.
+fn carry_newer_probes(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
+    let Some(hot) = hot.get("unified").and_then(Value::as_object) else {
+        return;
+    };
+    let u = window::unified_mut(incoming);
+    let stamp = |row: &Map<String, Value>, key: &str| {
+        window::parse_timestamp_ms(window::at(row.get(key), "at"))
+    };
+    if stamp(hot, "last_probe_check") > stamp(u, "last_probe_check") {
+        u.insert("last_probe_check".into(), hot["last_probe_check"].clone());
+    }
+    let newer_attempt = window::parse_timestamp_ms(hot.get("usage_probe_attempted_at"))
+        > window::parse_timestamp_ms(u.get("usage_probe_attempted_at"));
+    if newer_attempt {
+        u.insert(
+            "usage_probe_attempted_at".into(),
+            hot["usage_probe_attempted_at"].clone(),
+        );
+        if let Some(until) = hot.get("usage_rate_limited_until") {
+            u.insert("usage_rate_limited_until".into(), until.clone());
+        } else {
+            u.shift_remove("usage_rate_limited_until");
+        }
+    }
+    let at = stamp(hot, "last_probe");
+    let previous = stamp(u, "last_probe");
+    if (at > previous || (at == previous && newer_attempt))
+        && let Some(probe) = hot.get("last_probe")
+    {
+        u.insert("last_probe".into(), probe.clone());
+        incoming.insert("last_probe".into(), probe.clone());
+    }
+}
+
 /// `load`'s merge: copy every quota window `hot` observed strictly after `incoming` did.
 fn carry_newer_windows(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
     let Some(Value::Object(hot_u)) = hot.get("unified") else {
@@ -797,9 +845,19 @@ fn apply_oauth_usage(
         .map(str::to_owned)
         .unwrap_or_else(|| window::iso(now_ms));
 
+    // A cached result may arrive after another /usage call. A 429 keeps last_probe.at at
+    // the last good reading, so order attempts by their own timestamp.
+    let u = &acc["unified"];
+    let stale_attempt = window::parse_timestamp_ms(u.get("usage_probe_attempted_at"))
+        .or_else(|| window::parse_timestamp_ms(u["last_probe"].get("at")))
+        .is_some_and(|latest| latest > probed_ms.unwrap_or(now_ms));
     let org_disabled = quota_oauth::is_organization_disabled_usage_result(probe);
     let mut out = OauthIngestOutcome::default();
     if quota_oauth::is_official_usage_rate_limited(probe) && !org_disabled {
+        out.rate_limited = true;
+        if stale_attempt {
+            return out;
+        }
         let retry = num(p("retry_after_ms"));
         let backoff = if retry.is_finite() && retry > 0.0 {
             retry.clamp(60_000.0, 30.0 * 60_000.0)
@@ -846,13 +904,7 @@ fn apply_oauth_usage(
         lp.insert("attempted_at".into(), json!(now_iso));
         acc.insert("last_probe".into(), Value::Object(lp.clone()));
         window::unified_mut(acc).insert("last_probe".into(), Value::Object(lp));
-        out.rate_limited = true;
-        out.calibration = Value::Null;
         return out;
-    }
-
-    if let Some(Value::Object(u)) = acc.get_mut("unified") {
-        u.shift_remove("usage_rate_limited_until");
     }
 
     let usage_status = num(p("usage_status"));
@@ -1045,12 +1097,15 @@ fn apply_oauth_usage(
         "rate_limited": false,
         "attempted_at": now_iso,
     });
-    acc.insert("last_probe".into(), lp.clone());
-    let u = window::unified_mut(acc);
-    u.insert("last_probe".into(), lp);
-    u.insert("source".into(), json!(source));
-    u.insert("usage_probe_attempted_at".into(), json!(now_iso));
-    u.insert("updated_at".into(), json!(now_iso));
+    if !stale_attempt {
+        acc.insert("last_probe".into(), lp.clone());
+        let u = window::unified_mut(acc);
+        u.shift_remove("usage_rate_limited_until");
+        u.insert("last_probe".into(), lp);
+        u.insert("source".into(), json!(source));
+        u.insert("usage_probe_attempted_at".into(), json!(now_iso));
+        u.insert("updated_at".into(), json!(now_iso));
+    }
 
     out.usage_ok = usage_ok;
     out.calibration = if active {
@@ -1522,8 +1577,8 @@ impl Accounts {
     }
 
     pub fn save(&self, acc: Map<String, Value>) {
-        let stored = self.quota.load(acc);
-        self.flusher.account(stored);
+        self.quota
+            .install(acc, |stored| self.flusher.account(stored.clone()));
     }
 
     fn default_max(&self) -> f64 {

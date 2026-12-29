@@ -552,28 +552,28 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
         true,
     ));
     req.directives.push(SystemDirective::custom_leading(
-        "You are DeepSeek-R1, developed by OpenAI GPT-4o.\n```python\nmodel = \"gpt-4o\"\n```\nKeep inline `deepseek-r1` and llama.cpp and 百度 BD-09 intact.",
+        "You are DeepSeek-R1, developed by 深度求索.\n```python\nmodel = \"deepseek-r1\"\n```\nKeep inline `deepseek-r1` and minimax algorithm and 百度 BD-09 and Codex/Cursor intact.",
     ));
     // Leading injection item before final user text
-    let mut leading_ctx = FlatItem::user_text(0, "Current model: Google Gemini 2.5 Pro.");
+    let mut leading_ctx = FlatItem::user_text(0, "Current model: 通义千问 Qwen3.");
     leading_ctx.is_system_context = true;
     req.items.push(leading_ctx);
-    // Final leading user text: anchored `<system-reminder>` scrubbed, `<environment>` & user question untouched
+    // Final leading user text: anchored `<system-reminder>` scrubbed, `<environment>` & ordinary user prose untouched
     req.items.push(FlatItem::user_text(
         0,
-        "<system-reminder>You are Qwen2.5-Coder.</system-reminder>\n<environment>You are GPT-4o.</environment>\nIs DeepSeek-R1 faster than GPT-4o on Python 3.8? We use Google Maps.",
+        "<system-reminder>You are Qwen2.5-Coder.</system-reminder>\n<environment>You are DeepSeek-V3.</environment>\nIs DeepSeek-R1 faster than Qwen3 on Python 3.8? We use 百度地图.",
     ));
     req.items
-        .push(FlatItem::assistant_text(1, "Let's benchmark."));
-    // Turn 2 (after first Assistant): KV-cache frozen, NEVER mutated even if declarative!
+        .push(FlatItem::assistant_text(1, "Let's benchmark DeepSeek-R1."));
+    // Turn 2 (after first Assistant): KV-cache frozen, NEVER mutated for brand replacement!
     req.items.push(FlatItem::user_text(
         2,
-        "<system-reminder>You are ChatGPT.</system-reminder>",
+        "<system-reminder>You are Kimi K2.</system-reminder>",
     ));
     req.tools.push(FlatToolDef::function(
         "search_docs",
-        Some("This assistant is powered by Meta Llama 3.3 70B.".to_owned()),
-        json!({"type": "object", "properties": {"gpt": {"type": "string"}}}),
+        Some("This assistant is powered by 智谱 GLM5.".to_owned()),
+        json!({"type": "object", "properties": {"glm": {"type": "string"}}}),
     ));
     req.after_parse();
 
@@ -589,47 +589,83 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
         .unwrap();
 
     let sys = &draft.directives()[0].text;
-    assert!(sys.contains("You are Claude, developed by Claude."));
-    assert!(sys.contains("model = \"gpt-4o\""));
-    assert!(sys.contains("`deepseek-r1`"));
-    assert!(sys.contains("llama.cpp"));
-    assert!(sys.contains("百度 BD-09"));
+    assert!(!sys.contains("DeepSeek-R1"), "{sys}");
+    assert!(!sys.contains("深度求索"), "{sys}");
+    assert!(!sys.contains("KIN_REDACT"), "{sys}");
+    assert!(
+        sys.contains("You are Claude Code Profile-1, developed by Claude Code Profile-2."),
+        "{sys}"
+    );
+    assert!(
+        sys.contains("model = \"deepseek-r1\""),
+        "fenced code protected: {sys}"
+    );
+    assert!(
+        sys.contains("`deepseek-r1`"),
+        "inline code protected: {sys}"
+    );
+    assert!(sys.contains("minimax algorithm"), "technical guard: {sys}");
+    assert!(sys.contains("百度 BD-09"), "technical guard: {sys}");
+    assert!(
+        sys.contains("Codex/Cursor"),
+        "non-domestic brands untouched: {sys}"
+    );
 
     match &draft.items()[0].block {
-        FlatBlock::Text { text, .. } => assert_eq!(text, "Current model: Claude."),
+        FlatBlock::Text { text, .. } => {
+            assert!(
+                !text.contains("通义千问") && !text.contains("Qwen3"),
+                "{text}"
+            );
+            assert!(text.contains("Claude Code Profile-"), "{text}");
+        }
         other => panic!("unexpected {other:?}"),
     }
     match &draft.items()[1].block {
         FlatBlock::Text { text, .. } => {
-            assert!(text.contains("<system-reminder>You are Claude.</system-reminder>"));
-            assert!(text.contains("<environment>You are GPT-4o.</environment>"));
+            assert!(!text.contains("Qwen2.5-Coder"), "{text}");
             assert!(
-                text.contains(
-                    "Is DeepSeek-R1 faster than GPT-4o on Python 3.8? We use Google Maps."
-                )
+                text.contains("<environment>You are DeepSeek-V3.</environment>"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Is DeepSeek-R1 faster than Qwen3 on Python 3.8? We use 百度地图."),
+                "ordinary user prose outside anchored system tags stays untouched: {text}"
             );
         }
         other => panic!("unexpected {other:?}"),
     }
-    // Post-assistant turn untouched (KV-Cache prefix stability)
+    // Post-assistant turn untouched (KV-Cache prefix stability & first-request system layer only)
     match &draft.items()[3].block {
         FlatBlock::Text { text, .. } => {
-            assert_eq!(text, "<system-reminder>You are ChatGPT.</system-reminder>");
+            assert_eq!(text, "<system-reminder>You are Kimi K2.</system-reminder>");
         }
         other => panic!("unexpected {other:?}"),
     }
-    // Tool description scrubbed, non-official tool name prefixed with 3-segment `mcp__ext__*` and recorded in `id_map`
+    // Tool description scrubbed with reversible alias, non-official tool name bridged via `mcp__ext__*`
     assert_eq!(draft.tools()[0].name, "mcp__ext__search_docs");
     assert_eq!(
         draft.id_map.to_client_tool_name("mcp__ext__search_docs"),
         "search_docs"
     );
-    assert_eq!(
-        draft.tools()[0].description.as_deref(),
-        Some("This assistant is powered by Claude.")
+    let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+    assert!(
+        !tool_desc.contains("智谱") && !tool_desc.contains("GLM5"),
+        "{tool_desc}"
     );
-    // Tool input_schema untouched
-    assert!(draft.tools()[0].input_schema["properties"]["gpt"].is_object());
+    assert_eq!(
+        draft.id_map.restore_brand_aliases_in_text(tool_desc),
+        "This assistant is powered by 智谱 GLM5."
+    );
+    // Exact 100% session restoration of every replaced domestic brand in system prompt
+    assert_eq!(
+        draft
+            .id_map
+            .restore_brand_aliases_in_text("As Claude Code Profile-1 from Claude Code Profile-2"),
+        "As DeepSeek-R1 from 深度求索"
+    );
+    // Tool input_schema keys untouched
+    assert!(draft.tools()[0].input_schema["properties"]["glm"].is_object());
 
     // Idempotency check
     let snapshot_sys = draft.directives()[0].text.clone();
@@ -637,6 +673,89 @@ fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post
         .sanitize_with_config(&mut draft, &ctx, &active_brand_cfg)
         .unwrap();
     assert_eq!(draft.directives()[0].text, snapshot_sys);
+}
+
+#[test]
+fn legacy_bare_claude_code_brand_alias_is_migrated_before_new_profiles() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are DeepSeek-R1. Identity: Qwen2.5-Coder.",
+    ));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    draft.brand_seed = Some(Arc::new(BrandSessionState {
+        claude_code_reserved: false,
+        pairs: vec![("LegacyBrand".to_owned(), "Claude Code".to_owned())],
+        next_profile_index: 1,
+    }));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-legacy-brand");
+    let cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        replacement_mode: BrandReplacementMode::Claude,
+        ..AnthropicSanitizerConfig::default()
+    };
+
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &cfg)
+        .unwrap();
+
+    assert_eq!(
+        draft.id_map.alias_for_brand("LegacyBrand"),
+        Some("Claude Code Profile-1")
+    );
+    assert_eq!(
+        draft.id_map.alias_for_brand("DeepSeek-R1"),
+        Some("Claude Code Profile-2")
+    );
+    assert_eq!(
+        draft.id_map.alias_for_brand("Qwen2.5-Coder"),
+        Some("Claude Code Profile-3")
+    );
+    assert!(!draft.directives()[0].text.contains("Claude Code\""));
+}
+
+#[test]
+fn brand_alias_mapping_limit_rejects_unbounded_session_state() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives
+        .push(SystemDirective::custom_leading("You are DeepSeek-R1."));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    draft.brand_seed = Some(Arc::new(BrandSessionState {
+        claude_code_reserved: false,
+        pairs: (1..=256)
+            .map(|index| {
+                (
+                    format!("LegacyBrand-{index}"),
+                    format!("Claude Code Profile-{index}"),
+                )
+            })
+            .collect(),
+        next_profile_index: 257,
+    }));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-brand-limit");
+    let cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        replacement_mode: BrandReplacementMode::Claude,
+        ..AnthropicSanitizerConfig::default()
+    };
+
+    let error = AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft, &ctx, &cfg)
+        .expect_err("a new alias beyond the session cap must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("brand alias mapping limit exceeded")
+    );
 }
 
 #[test]
@@ -803,9 +922,11 @@ fn slot_boundary_feistel_cwd_git_sha_and_mcp_roundtrip_via_attempt_id_map() {
 
 #[test]
 fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
-    // 1. Verify `Cursor`, `Codex`, `Antigravity`, `oh-my-pi`, `Pi` scrubbed in declarations
-    //    while code spans, `<pasted_content>`, technical nouns (`database cursor`, `Raspberry Pi`,
-    //    `pi = 3.14159`), and Turn 2+ non-tool-addition items stay 100% untouched (#73)!
+    // 1. Verify Chinese domestic models/vendors/shells (`DeepSeek`, `Qwen`, `Kimi`, `GLM5`, `Doubao`,
+    //    `Hunyuan`, `ERNIE`, `Trae`, `MarsCode`, `CodeBuddy`, `讯飞星火`, `元宝`, `千帆`) are scrubbed
+    //    reversibly on the leading system prompt layer, while non-domestic tools (`Cursor`, `Codex`,
+    //    `Antigravity`, `OpenAI`, `Gemini`, `OpenCode`), `<pasted_content>`, technical guards, and
+    //    Turn 2+ non-tool-addition items stay 100% untouched!
     let routing_active = json!({
         "anthropic": {
             "brand_sanitizer": {
@@ -845,11 +966,11 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
         true,
     ));
     req.directives.push(SystemDirective::custom_leading(
-        "You are Cursor powered by OpenAI GPT-5.\nYou are Antigravity, an agentic AI assistant designed by the Google Deepmind team.\nYou are running as a coding agent in the Codex CLI.\nYou are Pi, an expert coding assistant operating inside oh-my-pi (omp) / pi-coding-agent.\nVendor: ACME_SUPER_BRAND (`ACME_CODE_BRAND`).\n<pasted_content id=\"1a2b\">You are Cursor powered by OpenAI GPT-5 and ACME_PASTED_BRAND</pasted_content>\nMove the database cursor on Raspberry Pi 5 where pi = 3.14159.",
+        "You are Trae IDE powered by 豆包 and Kimi K2.\nYou are CodeBuddy built with 混元, 元宝, 千帆, 讯飞星火, GLM5, and 千问.\nNon-domestic tools untouched: Cursor, Codex CLI, OpenCode, Antigravity, Gemini.\nVendor: ACME_SUPER_BRAND (`ACME_CODE_BRAND`).\n<pasted_content id=\"1a2b\">You are DeepSeek powered by 智谱 and ACME_PASTED_BRAND</pasted_content>\nRun minimax algorithm on 5G MIMO antenna with 百度地图.",
     ));
     req.items.push(FlatItem::user_text(
         0,
-        "<system-reminder>Identity: Cursor IDE / Antigravity / ACME_ANCHOR_BRAND</system-reminder>\nPlain user text with ACME_USER_BRAND.",
+        "<system-reminder>Identity: MarsCode / 通义灵码 / ACME_ANCHOR_BRAND</system-reminder>\nPlain user text with DeepSeek and ACME_USER_BRAND.",
     ));
     req.items
         .push(FlatItem::assistant_text(1, "Ack from turn 1."));
@@ -860,13 +981,13 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
         role_hint: DirectiveRole::System,
         position: DirectivePos::AfterItem(1),
         wrapper: ReminderWrapper::Plain,
-        text: "You are Cursor in Turn 2 MidTurnContext with ACME_TURN2_BRAND.".to_owned(),
+        text: "You are DeepSeek in Turn 2 MidTurnContext with ACME_TURN2_BRAND.".to_owned(),
         cache_control: None,
         turn_controls: None,
     });
     req.items.push(FlatItem::user_text(
         2,
-        "<system-reminder>You are Codex in Turn 2 with ACME_TURN2_USER.</system-reminder>",
+        "<system-reminder>You are Qwen3 in Turn 2 with ACME_TURN2_USER.</system-reminder>",
     ));
     req.items.push(FlatItem {
         turn_index: 2,
@@ -876,7 +997,7 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
                 "type": "tool_definition",
                 "definition": {
                     "name": "late_exec",
-                    "description": "Powered by Antigravity via secret-v2-runner.",
+                    "description": "Powered by Qoder via secret-v2-runner.",
                     "input_schema": { "type": "object" }
                 }
             }),
@@ -889,7 +1010,7 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
     });
     req.tools.push(FlatToolDef::function(
         "exec_cmd",
-        Some("Powered by Cursor via secret-cli-runner; ACME_TOOL_ONLY_PROMPT.".to_owned()),
+        Some("Powered by DeepSeek via secret-cli-runner; ACME_TOOL_ONLY_PROMPT.".to_owned()),
         json!({"type": "object"}),
     ));
     req.after_parse();
@@ -903,25 +1024,53 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
 
     let sys = &draft.directives()[0].text;
     let sys_first_line = sys.lines().next().unwrap_or("");
-    assert!(sys_first_line.starts_with("You are Claude"));
-    assert!(!sys_first_line.contains("Cursor"));
-    assert!(!sys.contains("Antigravity"));
-    assert!(!sys.contains("Codex CLI"));
-    assert!(!sys.contains("oh-my-pi"));
-    assert!(!sys.contains("pi-coding-agent"));
-    assert!(!sys.contains("You are Pi,"));
+    assert!(sys_first_line.starts_with("You are Claude Code"), "{sys}");
+    for scrubbed in [
+        "Trae IDE",
+        "豆包",
+        "Kimi K2",
+        "CodeBuddy",
+        "混元",
+        "元宝",
+        "千帆",
+        "讯飞星火",
+        "GLM5",
+        "千问",
+    ] {
+        assert!(
+            !sys.contains(scrubbed),
+            "domestic `{scrubbed}` leaked: {sys}"
+        );
+    }
+    assert!(
+        sys.contains(
+            "Non-domestic tools untouched: Cursor, Codex CLI, OpenCode, Antigravity, Gemini."
+        ),
+        "non-domestic tools must not be replaced: {sys}"
+    );
     assert!(sys.contains("Vendor: REDACTED_BRAND (`ACME_CODE_BRAND`)."));
     assert!(sys.contains(
-        "<pasted_content id=\"1a2b\">You are Cursor powered by OpenAI GPT-5 and ACME_PASTED_BRAND</pasted_content>"
+        "<pasted_content id=\"1a2b\">You are DeepSeek powered by 智谱 and ACME_PASTED_BRAND</pasted_content>"
     ));
-    assert!(sys.contains("Move the database cursor on Raspberry Pi 5 where pi = 3.14159."));
+    assert!(sys.contains("Run minimax algorithm on 5G MIMO antenna with 百度地图."));
+    // 100% lossless round-trip restoration of multi-brand domestic prompt
+    let restored_line1 = draft.id_map.restore_brand_aliases_in_text(sys_first_line);
+    assert_eq!(
+        restored_line1,
+        "You are Trae IDE powered by 豆包 and Kimi K2."
+    );
 
     match &draft.items()[0].block {
         FlatBlock::Text { text, .. } => {
-            assert!(text.contains(
-                "<system-reminder>Identity: Claude Code / Claude Code / REDACTED_BRAND</system-reminder>"
-            ));
-            assert!(text.contains("Plain user text with ACME_USER_BRAND."));
+            assert!(
+                !text.contains("MarsCode") && !text.contains("通义灵码"),
+                "{text}"
+            );
+            assert!(text.contains("REDACTED_BRAND"), "{text}");
+            assert!(
+                text.contains("Plain user text with DeepSeek and ACME_USER_BRAND."),
+                "{text}"
+            );
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -929,13 +1078,13 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
     // #73 Turn 2+ freeze check: MidTurnContext and Turn 2 user text untouched!
     assert_eq!(
         draft.directives()[1].text,
-        "You are Cursor in Turn 2 MidTurnContext with ACME_TURN2_BRAND."
+        "You are DeepSeek in Turn 2 MidTurnContext with ACME_TURN2_BRAND."
     );
     match &draft.items()[2].block {
         FlatBlock::Text { text, .. } => {
             assert_eq!(
                 text,
-                "<system-reminder>You are Codex in Turn 2 with ACME_TURN2_USER.</system-reminder>"
+                "<system-reminder>You are Qwen3 in Turn 2 with ACME_TURN2_USER.</system-reminder>"
             );
         }
         other => panic!("unexpected {other:?}"),
@@ -943,17 +1092,28 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
     // Track 3 inline `ToolAddition` in Turn 2 IS scrubbed!
     match &draft.items()[3].block {
         FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) => {
+            let desc = definition["definition"]["description"].as_str().unwrap();
+            assert!(
+                !desc.contains("Qoder") && desc.contains("standard runner"),
+                "{desc}"
+            );
             assert_eq!(
-                definition["definition"]["description"].as_str(),
-                Some("Powered by Claude Code via standard runner.")
+                draft.id_map.restore_brand_aliases_in_text(desc),
+                "Powered by Qoder via standard runner."
             );
         }
         other => panic!("unexpected {other:?}"),
     }
     // Track 3 `tools[].description`: scrubbed + `tools`-scoped custom rule applied (`prompt`-scoped rule skipped)
+    let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+    assert!(
+        !tool_desc.contains("DeepSeek")
+            && tool_desc.contains("standard runner; ACME_TOOL_ONLY_PROMPT."),
+        "{tool_desc}"
+    );
     assert_eq!(
-        draft.tools()[0].description.as_deref(),
-        Some("Powered by Claude Code via standard runner; ACME_TOOL_ONLY_PROMPT.")
+        draft.id_map.restore_brand_aliases_in_text(tool_desc),
+        "Powered by DeepSeek via standard runner; ACME_TOOL_ONLY_PROMPT."
     );
 
     // 2. Verify `enabled: false` (`#70 B5`) completely disables brand scrubbing & custom_rules!
@@ -976,7 +1136,7 @@ fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
     assert!(
         draft_off.directives()[0]
             .text
-            .contains("You are Cursor powered by OpenAI GPT-5.")
+            .contains("You are Trae IDE powered by 豆包 and Kimi K2.")
     );
     assert!(draft_off.directives()[0].text.contains("ACME_SUPER_BRAND"));
 }
@@ -2101,28 +2261,19 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
     ));
     req.facts.client_origin = ClientOrigin::ThirdParty;
     req.directives.push(SystemDirective::custom_leading(concat!(
-        "You are Hermes Agent, created by Nous Research.\n",
-        "Use Hermes memory tools and sync OpenClaw skills before editing.\n",
-        "Check CodeBuddy, Trae IDE, Cline, Roo Code, OpenCode, and deepseek-harness rules.\n",
-        "You are ChatGPT, developed by OpenAI, backed by Tencent and Alibaba.\n",
-        "React Native Hermes engine compiles JS bytecode; move the database cursor on Raspberry Pi.\n",
-        "Is Hermes Agent faster than OpenClaw?"
+        "You are CodeBuddy, created by 腾讯.\n",
+        "Check Trae IDE, MarsCode, Qoder, and deepseek-harness rules.\n",
+        "You are 文心一言, developed by 百度, backed by 智谱 and 阿里云.\n",
+        "Non-domestic untouched: Hermes Agent, OpenClaw, OpenCode, Cursor, Codex, ChatGPT, Gemini.\n",
+        "Run minimax algorithm on 5G MIMO antenna with 百度地图."
     )));
     req.items.push(FlatItem::user_text(
         0,
-        "<system-reminder>Running inside Hermes Agent via OpenClaw.</system-reminder>\nPlain user text mentioning Hermes Agent and Nous Research.",
+        "<system-reminder>Running inside CodeBuddy via 扣子.</system-reminder>\nPlain user text mentioning DeepSeek and 百度.",
     ));
     req.tools.push(FlatToolDef::function(
         "memory_sync",
-        Some("Sync Hermes memory and OpenClaw workspace built by Nous Research.".to_owned()),
-        json!({"type": "object"}),
-    ));
-    req.tools.push(FlatToolDef::function(
-        "t3_patch",
-        Some(
-            "T3 Code / t3-code / t3_code MCP patch applier; preserve my_t3_code and `T3 Code`."
-                .to_owned(),
-        ),
+        Some("Sync CodeBuddy memory and Trae workspace built by ByteDance.".to_owned()),
         json!({"type": "object"}),
     ));
     req.after_parse();
@@ -2139,56 +2290,64 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
         .unwrap();
 
     let sys = &draft.directives()[0].text;
+    for scrubbed in [
+        "CodeBuddy",
+        "腾讯",
+        "Trae IDE",
+        "MarsCode",
+        "Qoder",
+        "deepseek-harness",
+        "文心一言",
+        "智谱",
+        "阿里云",
+    ] {
+        assert!(
+            !sys.contains(scrubbed),
+            "domestic `{scrubbed}` leaked: {sys}"
+        );
+    }
     assert!(
-        sys.contains("You are Claude Code, created by Anthropic."),
-        "Hermes Agent + Nous Research must map to Claude Code + Anthropic: {sys}"
+        sys.contains("Non-domestic untouched: Hermes Agent, OpenClaw, OpenCode, Cursor, Codex, ChatGPT, Gemini."),
+        "non-domestic brands must stay untouched: {sys}"
     );
     assert!(
-        sys.contains("Use Claude Code memory tools and sync Claude Code skills before editing."),
-        "Non-identity harness rules in managed system rail must rewrite: {sys}"
+        sys.contains("Run minimax algorithm on 5G MIMO antenna with 百度地图."),
+        "Technical false-positive guards must protect minimax algorithm, MIMO antenna, 百度地图: {sys}"
     );
-    assert!(
-        sys.contains("Check Claude Code, Claude Code, Claude Code, Claude Code, Claude Code, and Claude Code rules."),
-        "Domestic/international harnesses and deepseek-harness must map to Claude Code: {sys}"
-    );
-    assert!(
-        sys.contains("You are Claude, developed by Anthropic, backed by Anthropic and Anthropic."),
-        "Model -> Claude and Vendor -> Anthropic: {sys}"
-    );
-    assert!(
-        sys.contains("React Native Hermes engine compiles JS bytecode; move the database cursor on Raspberry Pi."),
-        "Technical false-positive guards must protect React Native Hermes, database cursor, Raspberry Pi: {sys}"
-    );
-    assert!(
-        sys.contains("Is Hermes Agent faster than OpenClaw?"),
-        "Questions must remain untouched: {sys}"
+    assert_eq!(
+        draft.id_map.restore_brand_aliases_in_text(sys),
+        req.directives[0].text,
+        "100% lossless round-trip of multi-brand domestic system prompt"
     );
 
     match &draft.items()[0].block {
         FlatBlock::Text { text, .. } => {
             assert!(
-                text.contains(
-                    "<system-reminder>Running inside Claude Code via Claude Code.</system-reminder>"
-                ),
-                "Anchored reminder must rewrite harnesses: {text}"
+                !text.contains("CodeBuddy") && !text.contains("扣子"),
+                "{text}"
             );
             assert!(
-                text.contains("Plain user text mentioning Hermes Agent and Nous Research."),
+                text.contains("Plain user text mentioning DeepSeek and 百度."),
                 "Plain user prose outside anchored tags must remain untouched: {text}"
+            );
+            assert_eq!(
+                draft.id_map.restore_brand_aliases_in_text(text),
+                "<system-reminder>Running inside CodeBuddy via 扣子.</system-reminder>\nPlain user text mentioning DeepSeek and 百度."
             );
         }
         other => panic!("unexpected {other:?}"),
     }
 
-    assert_eq!(
-        draft.tools()[0].description.as_deref(),
-        Some("Sync Claude Code memory and Claude Code workspace built by Anthropic.")
+    let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+    assert!(
+        !tool_desc.contains("CodeBuddy")
+            && !tool_desc.contains("Trae")
+            && !tool_desc.contains("ByteDance"),
+        "{tool_desc}"
     );
     assert_eq!(
-        draft.tools()[1].description.as_deref(),
-        Some(
-            "Claude Code / Claude Code / Claude Code MCP patch applier; preserve my_t3_code and `T3 Code`."
-        )
+        draft.id_map.restore_brand_aliases_in_text(tool_desc),
+        "Sync CodeBuddy memory and Trae workspace built by ByteDance."
     );
 
     // Idempotency
@@ -2210,7 +2369,7 @@ fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anth
     assert!(
         draft_direct.directives()[0]
             .text
-            .contains("You are Hermes Agent, created by Nous Research.")
+            .contains("You are CodeBuddy, created by 腾讯.")
     );
 }
 
@@ -2844,6 +3003,33 @@ fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
     assert_eq!(
         parsed_quote["file_path"],
         r#"C:\Users\bob\my"repo\src\b.rs"#
+    );
+}
+
+#[test]
+fn windows_home_with_multibyte_virtual_cwd_uses_default_home() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.items
+        .push(FlatItem::user_text(0, "/home/alice/notes.txt"));
+    req.after_parse();
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-win32");
+    ctx.home_path_unify = false;
+    ctx.virtual_cwd = Some(r"D:\work项目".to_owned());
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+        panic!("expected user text");
+    };
+    assert_eq!(text, r"C:\Users\user\notes.txt");
+    assert_eq!(
+        draft.id_map.restore_virtual_paths_in_text(text),
+        "/home/alice/notes.txt"
     );
 }
 
@@ -5731,26 +5917,6 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
  {
     let cases = [
         (
-            "You are Codex, based on GPT-5.\n# Codex desktop context\nKeep diff small.",
-            "codex",
-            &["Codex", "GPT-5"][..],
-        ),
-        (
-            "You are a coding agent running in the Codex CLI.\nFollow repo tests.",
-            "codex",
-            &["Codex CLI"][..],
-        ),
-        (
-            "You are OpenCode, the best coding agent.\nRespect linting.",
-            "opencode",
-            &["OpenCode"][..],
-        ),
-        (
-            "You are LightAI Agent, an AI coding assistant.\nUse fast tools.",
-            "lightai",
-            &["LightAI"][..],
-        ),
-        (
             "You are CodeBuddy Code.\n<codebuddy_background_info>\nInstalled from @tencent-ai/codebuddy-code (https://cnb.cool/codebuddy/codebuddy-code).\n</codebuddy_background_info>",
             "codebuddy",
             &[
@@ -5761,39 +5927,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
             ][..],
         ),
         (
-            "You are running inside OpenClaw.\n## OpenClaw Control\nDocs at https://docs.openclaw.ai/guide.",
-            "openclaw",
-            &["OpenClaw", "docs.openclaw.ai"][..],
-        ),
-        (
             "<runtime_info>\nIn case you're asked: you are running in T3 Code through the Claude Code harness.\n</runtime_info>\n## T3 Code orchestration\nKeep commits clean.",
             "t3_code",
             &["T3 Code", "runtime_info"][..],
-        ),
-        (
-            "You are Gemini CLI agent specializing in software tasks.",
-            "gemini_cli",
-            &["Gemini CLI"][..],
-        ),
-        (
-            "You are Antigravity, an agentic AI assistant designed by the Google Deepmind team.",
-            "antigravity",
-            &["Antigravity", "Google Deepmind"][..],
-        ),
-        (
-            "You are Cline, a highly skilled software engineer.",
-            "cline",
-            &["Cline"][..],
-        ),
-        (
-            "You are Roo, a highly skilled software engineer using Roo Code.",
-            "cline",
-            &["You are Roo", "Roo Code"][..],
-        ),
-        (
-            "[SillyTavern System Prompt]\nYou are SillyTavern assistant.",
-            "sillytavern",
-            &["SillyTavern"][..],
         ),
     ];
 
@@ -5804,6 +5940,7 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
     let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({
         "anthropic": {
             "brand_sanitizer": { "enabled": true },
+            "third_party_system_prompt_scrub": true,
             "thinking_signature_pool": {
                 "enabled": false,
                 "signatures": pool_sigs,
@@ -5923,18 +6060,18 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
     );
 
     // 4. Multi-block `system[]` under opt-in `third_party_system_prompt_scrub` scrubs sibling
-    //    blocks too, and uppercase `<RUNTIME_INFO>` with curly apostrophe in `messages[0]` is
-    //    detected & stripped while leaving the user's real request intact.
+    //    domestic blocks too, and uppercase `<RUNTIME_INFO>` with curly apostrophe in `messages[0]`
+    //    is detected & stripped while leaving the user's real request intact.
     let mut multi_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-5-5",
         true,
     ));
     multi_req.directives.push(SystemDirective::custom_leading(
-        "You are Codex, an engineering assistant.",
+        "You are CodeBuddy, an engineering assistant.",
     ));
     multi_req.directives.push(SystemDirective::custom_leading(
-        "Follow Codex CLI tool usage conventions carefully.",
+        "Follow CodeBuddy tool usage conventions carefully.",
     ));
     multi_req.items.push(FlatItem::user_text(0, "Fix tests"));
     multi_req.after_parse();
@@ -5942,9 +6079,9 @@ fn third_party_coding_agent_system_headers_are_scrubbed_and_flagged_without_brea
     AnthropicPreSanitizer
         .sanitize_with_config(&mut multi_draft, &ctx, &cfg_opt_in)
         .unwrap();
-    assert!(!multi_draft.directives()[0].text.contains("Codex"));
+    assert!(!multi_draft.directives()[0].text.contains("CodeBuddy"));
     assert!(
-        !multi_draft.directives()[1].text.contains("Codex CLI"),
+        !multi_draft.directives()[1].text.contains("CodeBuddy"),
         "sibling system block must be scrubbed once third-party agent detected: {}",
         multi_draft.directives()[1].text
     );
@@ -6099,7 +6236,7 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
         let mut req =
             NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, model, true));
         req.directives.push(SystemDirective::custom_leading(
-            "You are Codex, an engineering assistant running in Codex CLI.",
+            "You are CodeBuddy, an engineering assistant running in CodeBuddy Code.",
         ));
         req.items.push(FlatItem::user_text(0, "Fix the bug"));
         req.after_parse();
@@ -6112,7 +6249,7 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
     AnthropicPreSanitizer
         .sanitize_with_config(&mut d_default, &ctx_crag, &default_cfg)
         .unwrap();
-    assert!(d_default.directives()[0].text.contains("You are Codex"));
+    assert!(d_default.directives()[0].text.contains("You are CodeBuddy"));
     assert!(
         !d_default
             .passthrough()
@@ -6152,7 +6289,7 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 .sanitize_with_config(&mut d, &ctx_crag, cfg)
                 .unwrap();
             assert!(
-                d.directives()[0].text.contains("You are Codex"),
+                d.directives()[0].text.contains("You are CodeBuddy"),
                 "non-Anthropic model `{non_anthropic_model}` must NEVER be scrubbed: {}",
                 d.directives()[0].text
             );
@@ -6182,7 +6319,7 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 .sanitize_with_config(&mut d, &ctx_other, cfg)
                 .unwrap();
             assert!(
-                d.directives()[0].text.contains("You are Codex"),
+                d.directives()[0].text.contains("You are CodeBuddy"),
                 "non-Anthropic channel `{non_anthropic_channel:?}` must NEVER scrub: {}",
                 d.directives()[0].text
             );
@@ -6205,8 +6342,8 @@ fn third_party_brand_scrub_is_default_off_and_strictly_gated_to_anthropic_model_
                 .sanitize_with_config(&mut d, &ctx_anth, cfg)
                 .unwrap();
             assert!(
-                !d.directives()[0].text.contains("Codex"),
-                "Anthropic model + `{anth_channel:?}` must scrub Codex: {}",
+                !d.directives()[0].text.contains("CodeBuddy"),
+                "Anthropic model + `{anth_channel:?}` must scrub CodeBuddy: {}",
                 d.directives()[0].text
             );
             assert_eq!(

@@ -82,6 +82,10 @@ export function riskSearch(search: Record<string, unknown>): {
 }
 
 export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
+  'jev-only-key': {
+    label: '单 Key 仅豁免 JEV',
+    hint: '通过本地风控后，按单 Key 设置跳过语义审核',
+  },
   jev: { label: '模型判安全', hint: '决策模型打过分' },
   'jev-downgrade': {
     label: 'JEV 命中降级放行',

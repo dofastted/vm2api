@@ -251,6 +251,13 @@
   },
   {
    "method": "GET",
+   "path": "/api/usage/token",
+   "aliases": [],
+   "group": "inference",
+   "status": "ported"
+  },
+  {
+   "method": "GET",
    "path": "/v1/me/quota",
    "aliases": [],
    "group": "inference",
