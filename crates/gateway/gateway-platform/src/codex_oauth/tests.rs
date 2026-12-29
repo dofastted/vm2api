@@ -4679,6 +4679,35 @@ fn codex_slots(account: &str, rebuilt: bool) -> [(&'static str, SlotContext); 3]
     })
 }
 
+#[test]
+fn codex_compaction_trigger_survives_session_rebuild() {
+    let trigger = json!({"type": "compaction_trigger"});
+    let history = [
+        json!({"type": "custom_tool_call", "name": "sample", "call_id": "call_1", "input": "go"}),
+        json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "done"}),
+        trigger.clone(),
+    ];
+    for (session, ctx) in codex_slots("acct-compact", true) {
+        let sent = codex_next_turn_input(&history, &ctx);
+        assert_eq!(sent.last(), Some(&trigger), "{session}");
+        assert_eq!(sent.iter().filter(|item| **item == trigger).count(), 1);
+    }
+}
+
+#[test]
+fn codex_compaction_trigger_does_not_carry_replay_state_across_sessions() {
+    let mut ctx = codex_slot("acct-compact");
+    ctx.session_purified = true;
+    ctx.redaction_enabled = true;
+    let history = [
+        json!({"type": "item_reference", "id": "item_prior"}),
+        json!({"type": "compaction_trigger", "id": "item_prior"}),
+    ];
+    let sent = codex_next_turn_input(&history, &ctx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["role"], "user");
+}
+
 /// `None` when `history` went out unchanged, else what happened to it.
 fn codex_replay_fault(history: &[Value], sent: Result<Value, BuildError>) -> Option<String> {
     let sent = match sent {
