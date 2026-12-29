@@ -243,37 +243,6 @@ pub struct NativeRedactor {
     panel_allow: HashSet<String>,
 }
 
-/// Collect only matched identity atoms while a platform sanitizer borrows the draft.
-/// Use the same wire grammar as NativeRedactor so later detection skips these tokens
-/// and the existing JSON and streaming restorers need no alternate lookup path.
-#[derive(Default)]
-pub(crate) struct IdentityMasks {
-    tokens: std::cell::RefCell<std::collections::HashMap<String, String>>,
-    nonce: std::cell::OnceCell<u128>,
-}
-
-impl IdentityMasks {
-    pub(crate) fn mask(&self, atom: &str) -> String {
-        use std::hash::{BuildHasher, RandomState};
-        let nonce = self.nonce.get_or_init(|| {
-            let state = RandomState::new();
-            (u128::from(state.hash_one(0u8)) << 64) | u128::from(state.hash_one(1u8))
-        });
-        let mut tokens = self.tokens.borrow_mut();
-        let n = tokens.len() + 1;
-        tokens
-            .entry(atom.to_owned())
-            .or_insert_with(|| format!("[[KIN_REDACT_{n:04}_{nonce:032X}]]"))
-            .clone()
-    }
-
-    pub(crate) fn commit(self, ids: &mut AttemptIdMap) {
-        for (atom, token) in self.tokens.into_inner() {
-            ids.record_redaction(token, atom);
-        }
-    }
-}
-
 impl NativeRedactor {
     /// Scope placeholders to one request when the upstream retains masked history.
     pub fn with_request_nonce(mut self, nonce: u128) -> Self {
@@ -702,12 +671,19 @@ impl NativeRedactor {
     }
 
     pub fn restore_json_value(val: &mut Value, id_map: &AttemptIdMap) {
-        if !id_map.has_redactions() {
+        if !id_map.has_redactions() && !id_map.has_brand_aliases() {
             return;
         }
         match val {
             Value::String(s) => {
-                let restored = id_map.unmask_redacted_text(s);
+                let mut restored = if id_map.has_redactions() {
+                    id_map.unmask_redacted_text(s)
+                } else {
+                    s.clone()
+                };
+                if id_map.has_brand_aliases() {
+                    restored = id_map.restore_brand_aliases_in_text(&restored);
+                }
                 if restored != *s {
                     *s = restored;
                 }
@@ -1291,12 +1267,16 @@ struct StreamChunkBuf {
     redact_buf: String,
     vp_buf: String,
     sha_buf: String,
+    brand_buf: String,
     prev_context: String,
 }
 
 impl StreamChunkBuf {
     fn is_empty(&self) -> bool {
-        self.redact_buf.is_empty() && self.vp_buf.is_empty() && self.sha_buf.is_empty()
+        self.redact_buf.is_empty()
+            && self.vp_buf.is_empty()
+            && self.sha_buf.is_empty()
+            && self.brand_buf.is_empty()
     }
 }
 
@@ -1645,34 +1625,69 @@ impl SseRedactionRestorer {
         };
 
         // Stage 3: Git-SHA restoration strictly downstream in its own `sha_buf`.
-        if !id_map.has_git_shas() && state.sha_buf.is_empty() {
-            return vp_restored;
+        let sha_restored = if !id_map.has_git_shas() && state.sha_buf.is_empty() {
+            vp_restored
+        } else {
+            state.sha_buf.push_str(&vp_restored);
+            if state.sha_buf.is_empty() {
+                String::new()
+            } else {
+                let next_is_non_hex = state
+                    .vp_buf
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| !b.is_ascii_hexdigit());
+                let sha_hold = if next_is_non_hex || !id_map.has_git_shas() {
+                    None
+                } else {
+                    find_trailing_candidate_git_sha_start(&state.sha_buf, id_map)
+                };
+                let ready = match sha_hold {
+                    Some(0) => String::new(),
+                    Some(pos) => {
+                        let head = state.sha_buf[..pos].to_owned();
+                        let tail = state.sha_buf[pos..].to_owned();
+                        state.sha_buf = tail;
+                        head
+                    }
+                    None => std::mem::take(&mut state.sha_buf),
+                };
+                if ready.is_empty() {
+                    String::new()
+                } else {
+                    id_map.restore_git_shas_in_text(&ready)
+                }
+            }
+        };
+
+        // Stage 4: Reversible brand alias restoration strictly downstream in its own `brand_buf`.
+        if !id_map.has_brand_aliases() && state.brand_buf.is_empty() {
+            return sha_restored;
         }
-        state.sha_buf.push_str(&vp_restored);
-        if state.sha_buf.is_empty() {
+        state.brand_buf.push_str(&sha_restored);
+        if state.brand_buf.is_empty() {
             return String::new();
         }
-        let next_is_non_hex = state
-            .vp_buf
-            .as_bytes()
-            .first()
-            .is_some_and(|b| !b.is_ascii_hexdigit());
-        let sha_hold = if next_is_non_hex || !id_map.has_git_shas() {
-            None
+        let brand_hold = if id_map.has_brand_aliases() {
+            id_map.find_trailing_incomplete_brand_alias_start(&state.brand_buf)
         } else {
-            find_trailing_candidate_git_sha_start(&state.sha_buf, id_map)
+            None
         };
-        let ready = match sha_hold {
+        let ready = match brand_hold {
             Some(0) => return String::new(),
             Some(pos) => {
-                let head = state.sha_buf[..pos].to_owned();
-                let tail = state.sha_buf[pos..].to_owned();
-                state.sha_buf = tail;
+                let head = state.brand_buf[..pos].to_owned();
+                let tail = state.brand_buf[pos..].to_owned();
+                state.brand_buf = tail;
                 head
             }
-            None => std::mem::take(&mut state.sha_buf),
+            None => std::mem::take(&mut state.brand_buf),
         };
-        id_map.restore_git_shas_in_text(&ready)
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&ready)
+        } else {
+            id_map.restore_brand_aliases_in_text(&ready)
+        }
     }
 
     fn flush_buf(state: &mut StreamChunkBuf, id_map: &AttemptIdMap, is_json_args: bool) -> String {
@@ -1696,7 +1711,17 @@ impl SseRedactionRestorer {
             state.sha_buf.push_str(&restored);
         }
         let raw_sha = std::mem::take(&mut state.sha_buf);
-        id_map.restore_git_shas_in_text(&raw_sha)
+        if !raw_sha.is_empty() {
+            state
+                .brand_buf
+                .push_str(&id_map.restore_git_shas_in_text(&raw_sha));
+        }
+        let raw_brand = std::mem::take(&mut state.brand_buf);
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&raw_brand)
+        } else {
+            id_map.restore_brand_aliases_in_text(&raw_brand)
+        }
     }
 }
 

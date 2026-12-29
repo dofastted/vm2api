@@ -393,7 +393,8 @@ fn restore_responses_local_tool_value(val: &mut Value, id_map: &AttemptIdMap) {
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
     let text = id_map.unmask_redacted_json_fragment(text);
     let text = id_map.restore_virtual_paths_in_json(&text);
-    id_map.restore_git_shas_in_text(&text)
+    let text = id_map.restore_git_shas_in_text(&text);
+    id_map.restore_brand_aliases_in_json(&text)
 }
 
 /// Returns true iff `item` is an Anthropic opaque server/MCP tool call block (`server_tool_use`
