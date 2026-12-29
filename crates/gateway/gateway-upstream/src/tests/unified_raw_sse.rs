@@ -981,6 +981,35 @@ async fn claude_native_fidelity_request() {
 }
 
 #[tokio::test]
+async fn claude_native_fidelity_tool_empty_properties() {
+    for (caller, schema, preserve) in [
+        (true, r#"{"type":"object"}"#, true),
+        (false, r#"{"type":"object"}"#, false),
+        (true, r#"{}"#, false),
+    ] {
+        let mut ctx = raw_request("native-tool-schema");
+        let original = Bytes::from(format!(
+            r#"{{ "model":"claude-sonnet-4-6", "stream":true, "max_tokens":512,
+            "tools":[{{"name":"inspect","input_schema":{schema}}},{{"name":"other","input_schema":{{"type":"object","properties":{{}}}}}}],
+            "messages":[{{"role":"user","content":"inspect"}}], "future":123 }}"#
+        ));
+        ctx.raw_body = original.clone();
+        let policy = caller.then(|| serde_json::json!("caller"));
+        let (_, sent) = capture_native_request(ctx, policy, false).await;
+        if preserve {
+            assert_eq!(sent, original);
+        } else {
+            let body: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(
+                body["tools"][0]["input_schema"],
+                serde_json::json!({"type":"object","properties":{}})
+            );
+            assert!(body.get("future").is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_native_fidelity_signed_tool_history() {
     let original = Bytes::from_static(
         br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":4096,

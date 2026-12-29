@@ -88,6 +88,34 @@ fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
     }
 }
 
+// The direct builder adds an empty properties map to a bare object schema.
+// Only that addition is neutral. Keep every other tool field and position exact.
+fn caller_tools_match(source: &[Value], built: &[Value]) -> bool {
+    source.len() == built.len()
+        && source.iter().zip(built).all(|(src, dst)| {
+            if src == dst {
+                return true;
+            }
+            let (Some(a), Some(b)) = (src.as_object(), dst.as_object()) else {
+                return false;
+            };
+            a.len() == b.len()
+                && src["input_schema"]
+                    .as_object()
+                    .is_some_and(|s| s.len() == 1)
+                && src["input_schema"]["type"] == "object"
+                && dst["input_schema"]
+                    .as_object()
+                    .is_some_and(|s| s.len() == 2)
+                && dst["input_schema"]["type"] == "object"
+                && dst["input_schema"]["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.is_empty())
+                && a.iter()
+                    .all(|(k, v)| k == "input_schema" || b.get(k) == Some(v))
+        })
+}
+
 // A typed rebuild loses extension fields and JSON spelling. Reuse the original only
 // when the selected attempt still agrees with the caller on policy-controlled fields.
 fn can_send_caller_json(
@@ -125,11 +153,13 @@ fn can_send_caller_json(
         || body.get("context_management") != built.context_management.as_ref()
         || body.get("output_config") != built.output_config.as_ref()
         || body.get("cache_control") != built.cache_control.as_ref()
-        || body["tools"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            != built.tools.as_deref().unwrap_or_default()
+        || !caller_tools_match(
+            body["tools"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            built.tools.as_deref().unwrap_or_default(),
+        )
     {
         return false;
     }
