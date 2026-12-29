@@ -3985,6 +3985,58 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
     assert_eq!(deltas[0].tokens_in, 1_000);
     assert_eq!(deltas[0].cache_read, 400);
 
+    // An observed Responses snapshot must settle once even if the downstream disappears.
+    {
+        let mut g = ClientCancelDropGuard::new(
+            Arc::clone(&engine),
+            Arc::clone(&log_sink_dyn),
+            None,
+            &ctx,
+            Instant::now(),
+        )
+        .with_billing(
+            Arc::clone(&auth_store_dyn),
+            Arc::clone(&price_catalog),
+            None,
+        );
+        let st = g.state_mut();
+        st.dispatched = true;
+        st.requested_model = "gpt-6.3-astra".into();
+        st.upstream_model = Some(st.requested_model.clone());
+        st.target_channel = Some(TargetChannel::CodexOAuth);
+        let mut tel = RawAttemptTelemetry::default();
+        let mut diag = AttemptDiagnostics::default();
+        let event = json!({"type":"response.incomplete","response":{"usage":{"input_tokens":90,"output_tokens":12,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":15}}}}});
+        tel.observe(format!("data: {event}\n\n").as_bytes(), &mut diag);
+        tel.finish(&mut diag);
+        st.observe_usage(&tel.observed_usage);
+        st.observe_usage(&tel.observed_usage);
+    }
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, Some(499));
+    assert_eq!(rows[0].actual_cost, Some(0.000934));
+    assert!(
+        rows[0]
+            .intercept
+            .as_deref()
+            .unwrap()
+            .contains("ttl_12h_tokens")
+    );
+    let debits = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let d = auth_store.take_deltas();
+            if !d.is_empty() {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(debits.len(), 1);
+    assert_eq!(Some(debits[0].cost_usd), rows[0].actual_cost);
+
     // 2. reset_attempt_observed_billing clears stale usage after retry/failover -> 0 billed.
     {
         let mut g = ClientCancelDropGuard::new(

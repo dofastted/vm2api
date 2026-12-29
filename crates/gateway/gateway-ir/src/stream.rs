@@ -9,6 +9,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// OpenAI reports a cumulative split independent of Anthropic ephemeral caches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenAiCacheWrite {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_30m_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_12h_tokens: Option<u64>,
+}
+
+impl OpenAiCacheWrite {
+    pub fn from_details(
+        d: Option<&serde_json::Map<String, Value>>,
+        total: Option<u64>,
+    ) -> Option<Self> {
+        let parts = d.and_then(|v| v.get("cache_write_tokens_details"));
+        if parts.is_none() && total.unwrap_or(0) == 0 {
+            return None;
+        }
+        Some(Self {
+            ttl_30m_tokens: parts.and_then(|p| p["ttl_30m_tokens"].as_u64()),
+            ttl_12h_tokens: parts.and_then(|p| p["ttl_12h_tokens"].as_u64()),
+        })
+    }
+
+    pub fn sum(self) -> Option<u64> {
+        self.ttl_30m_tokens
+            .unwrap_or(0)
+            .checked_add(self.ttl_12h_tokens.unwrap_or(0))
+    }
+
+    pub fn split(self, total: u64) -> (u64, u64, u64) {
+        match self.sum() {
+            Some(n) if n <= total => (
+                self.ttl_30m_tokens.unwrap_or(0),
+                self.ttl_12h_tokens.unwrap_or(0),
+                total - n,
+            ),
+            _ => (0, 0, total),
+        }
+    }
+}
+
 /// Protocol-neutral token usage telemetry.
 /// Uses `Option<u64>` so incremental `message_delta` updates do not overwrite `message_start`
 /// `input_tokens` / `cache_read_input_tokens` with zeros.
@@ -20,6 +62,8 @@ pub struct FlatUsage {
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_creation_5m_tokens: Option<u64>,
     pub cache_creation_1h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_write: Option<OpenAiCacheWrite>,
     pub reasoning_tokens: Option<u64>,
     /// Anthropic `usage.server_tool_use.web_search_requests` (cumulative server-side searches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +77,18 @@ pub struct FlatUsage {
 }
 
 impl FlatUsage {
+    pub fn write_openai_cache(&self, details: &mut serde_json::Map<String, Value>) {
+        if let Some(w) = self.openai_write {
+            details.insert(
+                "cache_write_tokens".into(),
+                self.cache_creation_input_tokens.unwrap_or_default().into(),
+            );
+            if w.ttl_30m_tokens.is_some() || w.ttl_12h_tokens.is_some() {
+                details.insert("cache_write_tokens_details".into(), serde_json::json!(w));
+            }
+        }
+    }
+
     pub fn merge_from(&mut self, newer: &Self) {
         #[inline]
         fn merge_count(dst: &mut Option<u64>, incoming: Option<u64>) {
@@ -60,6 +116,17 @@ impl FlatUsage {
             &mut self.cache_creation_1h_tokens,
             newer.cache_creation_1h_tokens,
         );
+        if let Some(writes) = newer.openai_write {
+            // These are snapshots, never deltas. A trailing total-only snapshot
+            // can reuse the previous split only if the total is unchanged.
+            if writes.sum() != Some(0)
+                || self
+                    .openai_write
+                    .is_none_or(|prev| prev.sum() != newer.cache_creation_input_tokens)
+            {
+                self.openai_write = Some(writes);
+            }
+        }
         merge_count(&mut self.reasoning_tokens, newer.reasoning_tokens);
         if let Some(v) = newer.web_search_requests {
             self.web_search_requests = Some(self.web_search_requests.map_or(v, |cur| cur.max(v)));
@@ -1066,6 +1133,7 @@ mod tests {
             cache_creation_input_tokens: Some(300),
             cache_creation_5m_tokens: Some(200),
             cache_creation_1h_tokens: Some(100),
+            openai_write: None,
             reasoning_tokens: Some(30),
             web_search_requests: Some(2),
             image_input_tokens: Some(50),
@@ -1080,6 +1148,7 @@ mod tests {
             cache_creation_input_tokens: Some(0),
             cache_creation_5m_tokens: Some(0),
             cache_creation_1h_tokens: Some(0),
+            openai_write: None,
             reasoning_tokens: Some(0),
             web_search_requests: Some(0),
             image_input_tokens: Some(0),
