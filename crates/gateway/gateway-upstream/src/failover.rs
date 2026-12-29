@@ -488,6 +488,7 @@ pub struct FailoverRunner {
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
     gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    session_home_paths: Arc<crate::unified::SessionHomePathStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
@@ -716,6 +717,7 @@ impl FailoverRunner {
                 crate::unified::GeminiSystemPrefixAffinityStore::new(),
             ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
@@ -1200,6 +1202,10 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<crate::unified::GeminiSystemPrefixAffinityStore> {
         &self.gemini_system_prefix_affinity
+    }
+
+    pub fn session_home_paths(&self) -> &Arc<crate::unified::SessionHomePathStore> {
+        &self.session_home_paths
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {

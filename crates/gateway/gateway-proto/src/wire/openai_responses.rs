@@ -2544,7 +2544,9 @@ pub fn is_responses_tool_search_item(item: &Value) -> bool {
 /// Native Responses callback items that reserve an output index on `.added` and emit their
 /// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
 pub fn is_responses_callback_item(item: &Value) -> bool {
-    is_responses_video_item(item) || is_responses_tool_search_item(item)
+    is_responses_video_item(item)
+        || is_responses_tool_search_item(item)
+        || gateway_ir::is_responses_local_tool_item(item)
 }
 
 #[derive(Debug)]

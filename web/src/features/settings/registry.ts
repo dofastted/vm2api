@@ -1075,6 +1075,11 @@ const ACCESS_ANTHROPIC: SettingPage = {
       ),
       S('识别中转来的 Claude Code', c('detect_proxied_official_cc')),
     ]),
+    G('请求', [
+      S('统一家目录路径', c('home_path_unify'), {
+        hint: '发给托管槽位前将客户端的 macOS、Linux、Windows 和 WSL 家目录路径映射为目标槽位主目录，回复时自动还原。对 Anthropic、Codex、CRAGGemini 托管槽位生效，付费 API 直连与官方转发不受影响。',
+      }),
+    ]),
     G('回复', [
       C('隐藏的思考过程', c('thinking_display'), [
         ['summarized', '返回摘要'],

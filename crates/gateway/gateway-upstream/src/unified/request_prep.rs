@@ -2444,6 +2444,18 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     "anthropic_brand_scrub_eligible".to_owned(),
                     Value::Bool(brand_scrub_eligible),
                 );
+                obj.insert(
+                    "home_path_unify".to_owned(),
+                    Value::Bool(slot_ctx.home_path_unify),
+                );
+                if slot_ctx.home_path_unify {
+                    let target =
+                        gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(slot_ctx);
+                    obj.insert(
+                        "home_path_slot_target".to_owned(),
+                        Value::String(target.native),
+                    );
+                }
             }
             let pol_digest = compute_policy_digest(&pol_val);
             Some((ch, "anthropic", scoped_key, pol_digest))
@@ -2487,14 +2499,27 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             // WAF output (host-tag deconfliction / custom agent), so they must key the policy digest.
             let pol_digest = serde_json::to_value(gemini_cfg)
                 .map(|mut v| {
-                    if let (Some(obj), Some(caps)) = (
-                        v.as_object_mut(),
-                        draft
+                    if let Some(obj) = v.as_object_mut() {
+                        if let Some(caps) = draft
                             .passthrough()
                             .extra_fields
-                            .get("target_protocol_capabilities"),
-                    ) {
-                        obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                            .get("target_protocol_capabilities")
+                        {
+                            obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                        }
+                        obj.insert(
+                            "__home_path_unify".to_owned(),
+                            Value::Bool(slot_ctx.home_path_unify),
+                        );
+                        if slot_ctx.home_path_unify {
+                            let target = gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(
+                                slot_ctx,
+                            );
+                            obj.insert(
+                                "__home_path_slot_target".to_owned(),
+                                Value::String(target.native),
+                            );
+                        }
                     }
                     compute_policy_digest(&v)
                 })
@@ -2539,6 +2564,9 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             {
                 return None;
             }
+            let home_path_target = slot_ctx.home_path_unify.then(|| {
+                gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(slot_ctx).native
+            });
             compute_policy_digest(&serde_json::json!([
                 gemini_cfg.waf_enabled,
                 gemini_cfg.prompt_normalization,
@@ -2551,6 +2579,8 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                 gemini_cfg.data_url_mode,
                 gemini_cfg.min_data_url_bytes,
                 gemini_cfg.waf_custom_rules,
+                slot_ctx.home_path_unify,
+                home_path_target,
             ]))
         } else {
             pdigest.clone()
@@ -2682,6 +2712,8 @@ pub(super) fn run_sanitizer_with_prefix_cache(
 
     let mut cache = cache_mutex.lock().unwrap();
 
+    let shareable_prefix = !slot_ctx.home_path_unify;
+
     // 1. System segment: lock confirmed prefix (`system_hit`) or stage newly sanitized directives.
     if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref()) {
         if let Some(ref hit) = prepared.system_hit {
@@ -2697,7 +2729,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
             let rec = cache
                 .build_segment_record_with_origins(input, &draft.gateway_injected_system_indices);
-            prepared.commit_builder.set_system(rec, true);
+            prepared.commit_builder.set_system(rec, shareable_prefix);
         }
     }
 
@@ -2713,7 +2745,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             input.raw_value = Some(raw_t);
             input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
             let rec = cache.build_segment_record(input);
-            prepared.commit_builder.set_tools(rec, true);
+            prepared.commit_builder.set_tools(rec, shareable_prefix);
         }
     }
 

@@ -125,7 +125,8 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     compatibility.preserve_thinking_signatures
     compatibility.preserve_thinking_signatures_on_switch
     compatibility.preserve_pruned_tool_results
-    compatibility.tool_result_prune_cache_mib compatibility.min_max_tokens
+    compatibility.tool_result_prune_cache_mib compatibility.home_path_unify
+    compatibility.min_max_tokens
     compatibility.min_max_tokens.value`),
   openai: words(`codex.quota.limit_5h codex.quota.limit_7d codex.quota.max_rpm
     codex.quota.max_sessions codex.quota.daily_session_limit
@@ -1771,6 +1772,70 @@ describe('Anthropic thinking signature pool parser and settings model', () => {
       ).routing
     ).toEqual({
       anthropic: { max_context_tokens: 0 },
+    })
+  })
+
+  it('reads, toggles, and checks save receipts for compatibility.home_path_unify under Anthropic', () => {
+    const path = 'compatibility.home_path_unify'
+    const row = findRow('anthropic', path)
+    expect(row?.t).toBe('switch')
+    expect(findRow('openai', path)).toBeUndefined()
+    expect(findRow('google', path)).toBeUndefined()
+
+    // Routing not yet loaded or older backend omitting the field: never guess defaults.
+    expect(
+      serverValue({ routing: undefined }, 'anthropic', path)
+    ).toBeUndefined()
+    expect(
+      serverValue(docsOf({ compatibility: {} }), 'anthropic', path)
+    ).toBeUndefined()
+
+    const enabled = docsOf({ compatibility: { home_path_unify: true } })
+    const disabled = docsOf({ compatibility: { home_path_unify: false } })
+    expect(serverValue(enabled, 'anthropic', path)).toBe(true)
+    expect(serverValue(disabled, 'anthropic', path)).toBe(false)
+
+    expect(
+      buildRequests(
+        enabled,
+        edit(enabled, 'anthropic', { [path]: false }),
+        'anthropic'
+      ).routing
+    ).toEqual({ compatibility: { home_path_unify: false } })
+    expect(
+      buildRequests(
+        disabled,
+        edit(disabled, 'anthropic', { [path]: true }),
+        'anthropic'
+      ).routing
+    ).toEqual({ compatibility: { home_path_unify: true } })
+
+    const applied = saveOutcome('anthropic', [
+      {
+        submitted: { [path]: false },
+        receipt: {
+          applied: true,
+          routing_version: 9,
+          compatibility: { home_path_unify: false },
+        },
+      },
+    ])
+    expect(applied).toEqual({ kind: 'applied', version: 9, notes: [] })
+
+    const stale = saveOutcome('anthropic', [
+      {
+        submitted: { [path]: false },
+        receipt: {
+          applied: false,
+          routing_version: 9,
+          compatibility: { home_path_unify: true },
+        },
+      },
+    ])
+    expect(stale).toEqual({
+      kind: 'stale',
+      mismatches: [{ path, live: true }],
+      notes: [],
     })
   })
 })

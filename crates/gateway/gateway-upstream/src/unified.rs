@@ -360,7 +360,7 @@ pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
     NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata,
-    ToolContinuationBlockReason,
+    SessionHomePathStore, ToolContinuationBlockReason,
 };
 pub(crate) use session_stores::{
     DraftToolHistoryValidation, GeminiLineageInflightGuard,
@@ -1734,6 +1734,9 @@ impl FailoverRunner {
                 ep_rec: &ep_rec,
                 global_persona_preset: &global_persona_preset,
                 redaction_enabled,
+                home_path_unify: gateway_sanitize::home_path_unify::home_path_unify_from_routing(
+                    &routing_snap.raw,
+                ),
                 codex_mapped_model: &codex_mapped_model,
                 ciphertext_scope: &ciphertext_scope,
             });
@@ -2179,6 +2182,7 @@ impl FailoverRunner {
                     attempt_continuation_binding,
                     session_acp,
                     mut pending_sanitizer_commit,
+                    mut pending_home_path_commit,
                     attempt_continuation_call_ids,
                     attempt_base_gemini_conv_id,
                     attempt_routed_gemini_conv_id,
@@ -2228,7 +2232,9 @@ impl FailoverRunner {
                             target_channel,
                             prompt_policy: &acquired.prompt_policy,
                             is_official_aux,
+                            is_auxiliary_or_side_call,
                             is_ephemeral_probe,
+                            has_stable_scheduler_session,
                             sticky_switched,
                             gemini_compact_trim_pass,
                             gemini_state_mismatch_retry_salt,
@@ -4370,6 +4376,12 @@ impl FailoverRunner {
                                             None,
                                         );
                                 }
+                                if let Some(hp) = pending_home_path_commit.take()
+                                    && let Some(ref sk) = hp.session_key
+                                {
+                                    self.session_home_paths()
+                                        .record_shared(sk.clone(), Arc::clone(&hp.state));
+                                }
                                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                     hb.stop();
                                 }
@@ -4620,6 +4632,13 @@ impl FailoverRunner {
                                         None,
                                     );
                             }
+                            let committed_home_path = pending_home_path_commit.take();
+                            if let Some(ref hp) = committed_home_path
+                                && let Some(ref sk) = hp.session_key
+                            {
+                                self.session_home_paths()
+                                    .record_shared(sk.clone(), Arc::clone(&hp.state));
+                            }
                             if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                 hb.stop();
                             }
@@ -4710,6 +4729,7 @@ impl FailoverRunner {
                                         log_cfg,
                                         attempt_outbound_capture,
                                         codex_degraded_cell: codex_degraded_cell.clone(),
+                                        committed_home_path: committed_home_path.as_ref(),
                                     },
                                 )
                                 .await?;
@@ -5569,6 +5589,12 @@ impl FailoverRunner {
                                 .unwrap()
                                 .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                         }
+                        if let Some(hp) = pending_home_path_commit.take()
+                            && let Some(ref sk) = hp.session_key
+                        {
+                            self.session_home_paths()
+                                .record_shared(sk.clone(), Arc::clone(&hp.state));
+                        }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         if let Some(ticket) = &session_confirmation {
                             ticket.commit(self.auth_store().as_ref()).await;
@@ -6144,6 +6170,13 @@ impl FailoverRunner {
                             .unwrap()
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                     }
+                    let committed_home_path = pending_home_path_commit.take();
+                    if let Some(ref hp) = committed_home_path
+                        && let Some(ref sk) = hp.session_key
+                    {
+                        self.session_home_paths()
+                            .record_shared(sk.clone(), Arc::clone(&hp.state));
+                    }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     if let Some(ticket) = &session_confirmation {
                         ticket.commit(self.auth_store().as_ref()).await;
@@ -6441,6 +6474,8 @@ impl FailoverRunner {
                             non_resumable_tool_continuations: Arc::clone(
                                 self.non_resumable_tool_continuations(),
                             ),
+                            session_home_paths: Arc::clone(self.session_home_paths()),
+                            committed_home_path,
                         },
                     );
 

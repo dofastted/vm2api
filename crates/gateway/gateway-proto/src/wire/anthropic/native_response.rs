@@ -188,6 +188,10 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
     };
     let mut changed = false;
     for blk in blocks {
+        if gateway_ir::is_anthropic_opaque_tool_block(blk) {
+            changed |= gateway_ir::restore_anthropic_opaque_tool_block(blk, id_map);
+            continue;
+        }
         let Some(obj) = blk.as_object_mut() else {
             continue;
         };

@@ -770,6 +770,15 @@ pub struct ModelStateRecord {
     pub reason: Option<CompactString>,
 }
 
+/// Runtime OS family and guest home/work paths reported by the Gemini host (`POST /list`)
+/// for a `gemini_env:*` node (which has no `vms/*.json` record on disk).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GeminiEnvHostProfile {
+    pub slot_os_family: Option<CompactString>,
+    pub slot_guest_home: Option<String>,
+    pub slot_work_root: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VmRuntimeRecord {
     pub vm_id: CompactString,

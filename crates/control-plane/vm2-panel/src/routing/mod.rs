@@ -815,6 +815,10 @@ impl RoutingRuntime {
                 let v = is_true(nc.get("preserve_pruned_tool_results"));
                 set(&mut nc, "preserve_pruned_tool_results", Value::Bool(v));
             }
+            if cpm.contains_key("home_path_unify") || is_nullish(nc.get("home_path_unify")) {
+                let v = not_false(nc.get("home_path_unify"));
+                set(&mut nc, "home_path_unify", Value::Bool(v));
+            }
             if cpm.contains_key("preserve_thinking_signatures") {
                 let v = is_true(nc.get("preserve_thinking_signatures"));
                 set(&mut nc, "preserve_thinking_signatures", Value::Bool(v));
@@ -1450,6 +1454,8 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "auto_compact_window", wv);
     let p = is_true(out.get("preserve_pruned_tool_results"));
     set(&mut out, "preserve_pruned_tool_results", Value::Bool(p));
+    let home_path_unify = not_false(out.get("home_path_unify"));
+    set(&mut out, "home_path_unify", Value::Bool(home_path_unify));
     let preserve_sigs = is_true(out.get("preserve_thinking_signatures"));
     set(
         &mut out,
@@ -1956,10 +1962,21 @@ mod tests {
             json!("coding-agent")
         );
         // Thinking signature defaults: inbound preserve = false, on-switch preserve = false.
+        // `home_path_unify` defaults to `true` when omitted or null (matching `cch_enabled` and
+        // `materialize_remote_images`).
         let default_compat = present_compatibility(Some(&json!({})));
         assert_eq!(default_compat["preserve_thinking_signatures"], json!(false));
         assert_eq!(
             default_compat["preserve_thinking_signatures_on_switch"],
+            json!(false)
+        );
+        assert_eq!(default_compat["home_path_unify"], json!(true));
+        assert_eq!(
+            present_compatibility(Some(&json!({ "home_path_unify": Value::Null })))["home_path_unify"],
+            json!(true)
+        );
+        assert_eq!(
+            present_compatibility(Some(&json!({ "home_path_unify": false })))["home_path_unify"],
             json!(false)
         );
         assert_eq!(
@@ -1977,7 +1994,7 @@ mod tests {
             json!(true)
         );
 
-        // GET view projects both effective booleans when omitted on disk.
+        // GET view projects effective booleans when omitted on disk.
         let initial_view = rt.view().await;
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures"],
@@ -1986,6 +2003,10 @@ mod tests {
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(false)
+        );
+        assert_eq!(
+            initial_view["data"]["compatibility"]["home_path_unify"],
+            json!(true)
         );
 
         // Partial PUT persists each toggle independently and rejects non-boolean values with 400.
@@ -2012,6 +2033,11 @@ mod tests {
         assert_eq!(
             rec1["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(false)
+        );
+        assert_eq!(rec1["compatibility"]["home_path_unify"], json!(true));
+        assert_eq!(
+            rt.current()["compatibility"]["home_path_unify"],
+            json!(true)
         );
         let rec2 = rt
             .put(json!({ "compatibility": { "preserve_thinking_signatures_on_switch": true } }))

@@ -4598,14 +4598,13 @@ fn codex_terminal_replay_neither_repeats_nor_replaces_finished_items() {
         "phase": "final_answer", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}),
     );
     // The gateway has no Responses output for this item, so client indexes run behind upstream ones.
-    let skipped = json!({"type": "local_shell_call", "id": "lsh_1", "call_id": "call_sh",
-        "status": "completed", "action": {"type": "exec", "command": ["ls"]}});
+    let skipped = json!({"type": "code_interpreter_call", "id": "ci_1", "status": "completed"});
     let mut upstream = items.clone();
     upstream.insert(2, skipped);
     let mut frames = vec![json!({"type": "response.created",
         "response": {"id": "resp_replay", "model": "gpt-6.3-astra"}})];
     for (index, item) in upstream.iter().enumerate() {
-        if item["type"] == "local_shell_call" {
+        if item["type"] == "code_interpreter_call" {
             frames.push(
                 json!({"type": "response.output_item.done", "output_index": index, "item": item}),
             );
@@ -5263,4 +5262,109 @@ fn codex_item_fidelity_leaves_other_client_protocols_unchanged() {
             ..
         }
     )));
+}
+
+#[test]
+fn responses_local_tool_callbacks_promote_stop_reason_to_tool_use_unless_answered() {
+    for (call_type, out_type, payload_field) in [
+        (
+            "shell_call",
+            "shell_call_output",
+            json!({"action": {"commands": ["ls"]}}),
+        ),
+        (
+            "local_shell_call",
+            "local_shell_call_output",
+            json!({"action": {"type": "exec", "command": ["ls"]}}),
+        ),
+        (
+            "apply_patch_call",
+            "apply_patch_call_output",
+            json!({"operation": {"type": "update_file", "path": "a.rs", "diff": "+x"}}),
+        ),
+    ] {
+        let mut call_item = json!({
+            "type": call_type,
+            "id": "item_1",
+            "call_id": "call_local_1",
+            "status": "completed",
+        });
+        for (k, v) in payload_field.as_object().unwrap() {
+            call_item[k] = v.clone();
+        }
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_local_cb",
+                "status": "completed",
+                "model": "gpt-5.4",
+                "output": [call_item]
+            }
+        });
+        let mut dec = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        dec.decode_json_events(&completed, &mut events).unwrap();
+        let mut col = FlatResultCollector::new();
+        col.extend_events(events);
+        let collected = col.finish().unwrap();
+        assert_eq!(
+            collected.stop_reason,
+            FlatStopReason::ToolUse,
+            "unanswered {call_type} must promote stop_reason to ToolUse"
+        );
+
+        // When paired with its matching `*_output` in the same response, stop_reason stays EndTurn.
+        let mut paired = completed.clone();
+        paired["response"]["output"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type": out_type,
+                "id": "out_1",
+                "call_id": "call_local_1",
+                "status": "completed",
+                "output": "ok"
+            }));
+        let mut dec2 = ResponsesUpstreamEventDecoder::new();
+        let mut events2 = Vec::new();
+        dec2.decode_json_events(&paired, &mut events2).unwrap();
+        let mut col2 = FlatResultCollector::new();
+        col2.extend_events(events2);
+        let collected2 = col2.finish().unwrap();
+        assert_eq!(
+            collected2.stop_reason,
+            FlatStopReason::EndTurn,
+            "answered {call_type} + {out_type} must remain EndTurn"
+        );
+    }
+
+    // Terminal `response.completed` replay must neither repeat nor replace an already-finished
+    // local_shell_call callback item.
+    let orig = json!({
+        "type": "local_shell_call",
+        "id": "lsh_orig",
+        "call_id": "call_sh_orig",
+        "status": "completed",
+        "action": {"type": "exec", "command": ["ls"]},
+        "encrypted_content": "gAAAAA-original"
+    });
+    let mut mutated = orig.clone();
+    mutated["encrypted_content"] = json!("gAAAAA-terminal-differs");
+    let frames = vec![
+        json!({"type": "response.created", "response": {"id": "resp_lsh", "model": "gpt-5.4"}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": orig}),
+        json!({"type": "response.completed", "response": {
+            "id": "resp_lsh",
+            "status": "completed",
+            "output": [mutated]
+        }}),
+    ];
+    let client = codex_responses_client_frames("acct-lsh-replay", &frames);
+    let done_items: Vec<Value> = client
+        .into_iter()
+        .flatten()
+        .filter(|f| f["type"] == "response.output_item.done")
+        .map(|f| f["item"].clone())
+        .collect();
+    assert_eq!(done_items, vec![orig]);
 }

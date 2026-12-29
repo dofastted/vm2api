@@ -1403,7 +1403,10 @@ mod health_probe_update_tests {
         struct ProbeFleet(gateway_store::VmRuntimeRecord);
         impl FleetSnapshotStore for ProbeFleet {
             fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-                Arc::new(gateway_store::RoutingSnapshot::default())
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: json!({ "compatibility": { "home_path_unify": false } }),
+                    ..Default::default()
+                })
             }
             fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
                 (self.0.vm_id.as_str() == id).then(|| Arc::new(self.0.clone()))
@@ -1784,5 +1787,402 @@ mod health_probe_update_tests {
             u.get("kernel_ready_slots").is_none(),
             "unanswered carries no capacity fact"
         );
+    }
+
+    #[tokio::test]
+    async fn panel_routing_put_toggles_home_path_unify_hot_without_restart() {
+        use bytes::Bytes;
+        use compact_str::CompactString;
+        use gateway_store::{
+            ApiEndpointRecord, ApiKeyAuthRecord, FleetSnapshotStore, RuntimeViewConfig,
+            RuntimeViewStore,
+        };
+        use gateway_upstream::{
+            ApiDirectClient, CragUdsClient, FailoverRunner, InboundEndpointKind,
+            UnifiedExecutionOutcome, UnifiedRequestContext,
+        };
+        use http::{HeaderMap, StatusCode};
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use vm2_panel::routing::{RoutingHooks, RoutingRuntime};
+
+        struct HotAuth;
+        #[async_trait::async_trait]
+        impl gateway_store::AuthStore for HotAuth {
+            async fn authenticate_api_key(
+                &self,
+                _: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, gateway_store::StoreError> {
+                Ok(None)
+            }
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                _: u32,
+            ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+                Ok(gateway_store::ConcurrencyPermit::new(
+                    key_id, "slot-1", None,
+                ))
+            }
+            async fn record_billing_delta(
+                &self,
+                _: gateway_store::BillingDelta,
+            ) -> Result<(), gateway_store::StoreError> {
+                Ok(())
+            }
+        }
+        struct HotLog;
+        #[async_trait::async_trait]
+        impl gateway_store::LogSink for HotLog {
+            fn enqueue_usage(&self, _: gateway_store::UsageLogRow) {}
+            fn enqueue_attempt(&self, _: gateway_store::RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &gateway_store::InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(
+                &self,
+                _: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+        struct HotGate;
+        #[async_trait::async_trait]
+        impl gateway_risk::PreDispatchGate for HotGate {
+            async fn evaluate(
+                &self,
+                _: &gateway_risk::PreDispatchInput<'_>,
+            ) -> Result<gateway_risk::PreDispatchDecision, gateway_risk::RiskError> {
+                Ok(gateway_risk::PreDispatchDecision::Allow)
+            }
+            async fn record_upstream_400_refusal_or_session_ban(
+                &self,
+                _: &gateway_store::RiskPrincipal,
+                _: &str,
+                _: u16,
+                _: Option<&str>,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+                Ok(None)
+            }
+        }
+        struct HotLicense;
+        impl gateway_risk::CragLicenseVerifier for HotLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct LiveRoutingHooks(Arc<RuntimeViewStore>);
+        #[async_trait::async_trait]
+        impl RoutingHooks for LiveRoutingHooks {
+            fn scheduler_reload(&self, _: &Value, _: &Value) {
+                self.0.reload_routing_now();
+            }
+            fn routing_version(&self) -> Option<u64> {
+                Some(self.0.routing().version)
+            }
+            async fn loaded_routing(&self, _: bool) -> Option<Arc<gateway_store::RoutingSnapshot>> {
+                Some(self.0.routing())
+            }
+        }
+
+        struct LiveFleet {
+            runtime_view: Arc<RuntimeViewStore>,
+            vm: gateway_store::VmRuntimeRecord,
+        }
+        impl FleetSnapshotStore for LiveFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                self.runtime_view.routing()
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                (self.vm.vm_id.as_str() == id).then(|| Arc::new(self.vm.clone()))
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                vec![Arc::new(self.vm.clone())]
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-hot-tok"))
+            }
+        }
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hpu-hot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let routing_path = dir.join("config/routing.json");
+        std::fs::write(&routing_path, "{}").unwrap();
+
+        let runtime_view = Arc::new(
+            RuntimeViewStore::new(
+                RuntimeViewConfig {
+                    project_root: dir.clone(),
+                    routing_file: routing_path.clone(),
+                    mtime_fallback_interval: Duration::ZERO,
+                    enable_watcher: false,
+                },
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let rt = RoutingRuntime::load(
+            routing_path.clone(),
+            Arc::new(LiveRoutingHooks(Arc::clone(&runtime_view))),
+        )
+        .unwrap();
+        runtime_view.reload_routing_now();
+
+        let uds_path = dir.join("crag-hot.sock");
+        let listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cap = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            let content = &v["body"]["messages"][0]["content"];
+                            let user_txt = content
+                                .as_str()
+                                .or_else(|| content[0]["text"].as_str())
+                                .unwrap_or("")
+                                .to_owned();
+                            cap.lock().unwrap().push(v);
+                            let reply = json!({
+                                "id": "msg_hot",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "claude-sonnet-4-6",
+                                "content": [{ "type": "text", "text": format!("Echo {user_txt}") }],
+                                "stop_reason": "end_turn",
+                                "usage": { "input_tokens": 10, "output_tokens": 8 }
+                            });
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(reply.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[scheduler_proto::NodeType::ClaudeVm]);
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-hot-hpu"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version": 1,
+                "nodes": [{
+                    "node_key": "claude_vm:vm-hot",
+                    "node_type": "claude_vm",
+                    "node_id": "vm-hot",
+                    "provider": "anthropic",
+                    "protocol": "anthropic",
+                    "capacity": { "max_concurrency": 8 }
+                }],
+                "pools": [{
+                    "id": "__virtual_claude__",
+                    "members": [{
+                        "node_key": "claude_vm:vm-hot",
+                        "node_type": "claude_vm",
+                        "node_id": "vm-hot",
+                        "enabled": true,
+                        "member_role": "active",
+                        "member_order": 1
+                    }]
+                }]
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+        let probe_upd = health_probe_update(
+            "claude_vm:vm-hot",
+            DataPath::Direct,
+            &json!({ "ok": true, "healthy": true, "ready": true, "ready_slots": 4, "capabilities": ["caller_paths_verbatim_v1"] }),
+        );
+        apply_probe_answer(&engine, probe_upd);
+
+        let vm = gateway_store::VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-hot"),
+            node_key: CompactString::const_new("claude_vm:vm-hot"),
+            account_id: Some(CompactString::const_new("acct-hot")),
+            dataplane: CompactString::const_new("crag"),
+            is_kvm: true,
+            slot_os_family: Some(CompactString::const_new("linux")),
+            slot_guest_home: Some("/home/kvmdev".to_owned()),
+            persona_preset: Some("official_full".to_owned()),
+            kernel_socket: Some(uds_path),
+            worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+            ..Default::default()
+        };
+        let fleet = Arc::new(LiveFleet {
+            runtime_view: Arc::clone(&runtime_view),
+            vm,
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(HotAuth),
+            fleet.clone(),
+            Arc::new(HotLog),
+            Arc::new(HotGate),
+            Arc::new(CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(HotLicense),
+            )),
+            Arc::new(ApiDirectClient::new(Duration::from_secs(5))),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-hot"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        let send_once = |rid: &'static str| {
+            let runner = &runner;
+            let api_key = api_key.clone();
+            async move {
+                let body = Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 64000,
+                        "messages": [{ "role": "user", "content": "Inspect /Users/alice/app/main.rs" }]
+                    }))
+                    .unwrap(),
+                );
+                let out = runner
+                    .execute_unified(UnifiedRequestContext {
+                        request_id: CompactString::const_new(rid),
+                        method: "POST".to_owned(),
+                        path: "/v1/messages".to_owned(),
+                        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                        headers: HeaderMap::new(),
+                        raw_body: body,
+                        api_key,
+                        client_ip: None,
+                        device_id: None,
+                    })
+                    .await
+                    .unwrap();
+                let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                    panic!("{rid}: expected Immediate");
+                };
+                assert_eq!(resp.status, StatusCode::OK, "{rid}");
+                serde_json::from_slice::<Value>(&resp.body).unwrap()
+            }
+        };
+
+        let captured_msg = |idx: usize| -> String {
+            let guard = captured.lock().unwrap();
+            let c = &guard[idx]["body"]["messages"][0]["content"];
+            c.as_str()
+                .or_else(|| c[0]["text"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        // 1. Default ON
+        assert_eq!(
+            rt.view().await["data"]["compatibility"]["home_path_unify"],
+            json!(true)
+        );
+        let r1 = send_once("req-hot-1").await;
+        assert_eq!(captured_msg(0), "Inspect /home/kvmdev/app/main.rs");
+        assert_eq!(
+            r1["content"][0]["text"],
+            json!("Echo Inspect /Users/alice/app/main.rs")
+        );
+
+        // 2. Toggle OFF via PUT /api/panel/routing -> hot-reloads without restarting FailoverRunner
+        let off_receipt = rt
+            .put(json!({ "compatibility": { "home_path_unify": false } }))
+            .await
+            .unwrap();
+        assert_eq!(off_receipt["applied"], json!(true));
+        assert_eq!(
+            off_receipt["compatibility"]["home_path_unify"],
+            json!(false)
+        );
+        let disk_off: Value =
+            serde_json::from_slice(&std::fs::read(&routing_path).unwrap()).unwrap();
+        assert_eq!(disk_off["compatibility"]["home_path_unify"], json!(false));
+        assert_eq!(
+            rt.view().await["data"]["compatibility"]["home_path_unify"],
+            json!(false)
+        );
+        let r2 = send_once("req-hot-2").await;
+        assert_eq!(
+            captured_msg(1),
+            "Inspect /Users/alice/app/main.rs",
+            "hot-reloaded false must immediately skip unification without restart"
+        );
+        assert_eq!(
+            r2["content"][0]["text"],
+            json!("Echo Inspect /Users/alice/app/main.rs")
+        );
+
+        // 3. Toggle ON via PUT /api/panel/routing -> resumes unification without restart
+        let on_receipt = rt
+            .put(json!({ "compatibility": { "home_path_unify": true } }))
+            .await
+            .unwrap();
+        assert_eq!(on_receipt["applied"], json!(true));
+        assert_eq!(on_receipt["compatibility"]["home_path_unify"], json!(true));
+        let disk_on: Value =
+            serde_json::from_slice(&std::fs::read(&routing_path).unwrap()).unwrap();
+        assert_eq!(disk_on["compatibility"]["home_path_unify"], json!(true));
+        let r3 = send_once("req-hot-3").await;
+        assert_eq!(
+            captured_msg(2),
+            "Inspect /home/kvmdev/app/main.rs",
+            "hot-reloaded true must resume unification without restart"
+        );
+        assert_eq!(
+            r3["content"][0]["text"],
+            json!("Echo Inspect /Users/alice/app/main.rs")
+        );
+
+        srv_handle.abort();
     }
 }

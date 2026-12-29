@@ -322,6 +322,36 @@ fn is_internal_event_name(name: &str) -> bool {
     )
 }
 
+fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
+    match val {
+        Value::String(s) => {
+            let restored = id_map.restore_virtual_paths_in_text(s);
+            let restored = id_map.restore_git_shas_in_text(&restored);
+            if restored != *s {
+                *s = restored;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr {
+                changed |= restore_json_value_paths_and_shas(item, id_map);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                changed |= restore_json_value_paths_and_shas(v, id_map);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 fn is_business_commit_event_name(name: &str) -> bool {
     matches!(
         name,
@@ -1470,19 +1500,19 @@ impl SseStreamProcessor {
                 let Some(idx) = idx else {
                     return (false, false, Vec::new());
                 };
-                let Some(cb) = event
-                    .get_mut("content_block")
-                    .and_then(Value::as_object_mut)
-                else {
+                let Some(cb_val) = event.get_mut("content_block") else {
                     return (false, false, Vec::new());
                 };
-                let btype = cb
+                let btype = cb_val
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
                 match btype.as_str() {
                     "text" | "thinking" => {
+                        let Some(cb) = cb_val.as_object_mut() else {
+                            return (false, false, Vec::new());
+                        };
                         let kind = if btype == "text" {
                             PathRestoreBlockKind::Text
                         } else {
@@ -1505,6 +1535,26 @@ impl SseStreamProcessor {
                     "tool_use" => {
                         self.path_block_kinds
                             .insert(idx, PathRestoreBlockKind::ToolUse);
+                        if let Some(input) = cb_val.as_object_mut().and_then(|o| o.get_mut("input"))
+                            && restore_json_value_paths_and_shas(input, &id_map)
+                        {
+                            return (true, false, Vec::new());
+                        }
+                    }
+                    "server_tool_use" | "mcp_tool_use" => {
+                        self.path_block_kinds
+                            .insert(idx, PathRestoreBlockKind::ToolUse);
+                        if gateway_ir::restore_anthropic_opaque_tool_block(cb_val, &id_map) {
+                            return (true, false, Vec::new());
+                        }
+                    }
+                    "code_execution_tool_result"
+                    | "bash_code_execution_tool_result"
+                    | "text_editor_code_execution_tool_result"
+                    | "mcp_tool_result" => {
+                        if gateway_ir::restore_anthropic_opaque_tool_block(cb_val, &id_map) {
+                            return (true, false, Vec::new());
+                        }
                     }
                     _ => {}
                 }
