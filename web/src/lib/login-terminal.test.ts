@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
   formatTerminalCloseNote,
+  loginTerminalInput,
   loginAuthCode,
   loginAuthUrl,
   parseTerminalFrame,
@@ -13,6 +14,10 @@ const shortUrl =
   'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
+  it('submits a pasted login code and Enter as one terminal input frame', () => {
+    expect(loginTerminalInput('code\r\n')).toBe('code\r')
+  })
+
   it('extracts the authorize URL from terminal text', () => {
     expect(loginAuthUrl(`Browser didn't open? ${url}\nPaste code`)).toBe(url)
     expect(loginAuthUrl('https://example.com/nope')).toBe('')

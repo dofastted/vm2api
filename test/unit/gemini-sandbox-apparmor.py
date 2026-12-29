@@ -366,6 +366,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.use_terminal_exec = True
         terminal.login_committed = False
         terminal._token_seen_at = None
+        terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
         terminal._eof = False
@@ -529,6 +530,35 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal._maybe_select_oauth_menu(b"> 1. Google OAuth\r\n")
         self.assertEqual(bytes(terminal.input), b"\r")
 
+    def test_login_auto_selects_agy_160_google_menu(self):
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+
+        terminal._maybe_select_oauth_menu(
+            b"Select login method:\r\n> 1. Continue with Google\r\n"
+        )
+
+        self.assertEqual(bytes(terminal.input), b"\r")
+
+    def test_login_auto_selection_stops_after_user_input_and_unknown_page(self):
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal.alive = lambda: True
+        terminal.live_profile = lambda: True
+
+        terminal.relay(b"\x1b[A", None)
+        terminal._maybe_select_oauth_menu(
+            b"Select login method:\r\n> 1. Continue with Google\r\n"
+        )
+        self.assertEqual(bytes(terminal.input), b"\x1b[A")
+
+        terminal.input.clear()
+        terminal._oauth_auto_enabled = True
+        terminal._oauth_menu_selected = False
+        terminal._plain_tail = ""
+        terminal._maybe_select_oauth_menu(b"> 1. Continue with Google\r\n")
+        self.assertEqual(bytes(terminal.input), b"")
+
     def test_login_terminal_relay_drains_final_pty_output_after_process_exit_before_409(self):
         master, slave = pty.openpty()
         tty.setraw(slave)
@@ -543,6 +573,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.use_terminal_exec = True
         terminal.login_committed = False
         terminal._token_seen_at = None
+        terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
         terminal._eof = False

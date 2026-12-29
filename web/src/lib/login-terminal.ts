@@ -173,6 +173,12 @@ export function loginAuthCode(
     : ''
 }
 
+/** Build one terminal frame for a pasted authorization code and its submit key. */
+export function loginTerminalInput(raw = ''): string {
+  const value = raw.replace(/[\r\n]+$/, '')
+  return value ? `${value}\r` : ''
+}
+
 /** Bound the amount of output held while waiting for a partial authorize URL. */
 export function captureLoginAuthUrl(
   previous = '',

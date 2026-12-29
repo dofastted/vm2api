@@ -193,6 +193,12 @@ CLI_MARKER = b"\x02agy-start\x03"
 DISPLAY_CSI = re.compile(r"\x1b\[[?=>]?[0-9;:]*[A-HJKSTXcdfhlmnrsu]")
 TERMINAL_OAUTH = "gemini_terminal_requires_oauth"
 OAUTH_MENU = "> 1. Google OAuth"
+OAUTH_MENU_OPTION = re.compile(
+    r"(?im)^\s*>\s*1\.\s+(?:Google\s+OAuth|Continue\s+with\s+Google(?:\s+account)?|Sign\s+in\s+with\s+Google)\s*$"
+)
+OAUTH_MENU_CONTEXT = re.compile(
+    r"(?i)(?:select\s+login\s+method|not\s+signed\s+in|welcome\s+to\s+the\s+antigravity\s+cli)"
+)
 OAUTH_OUTPUT = (
     "https://accounts.google.com/",
     "https://antigravity.google/oauth-callback",
@@ -7467,6 +7473,7 @@ class Terminal(Agy):
         self.use_terminal_exec = True
         self.login_committed = False
         self._token_seen_at = None
+        self._oauth_auto_enabled = True
         self._oauth_menu_selected = False
         self._plain_tail = ""
         self._eof = False
@@ -7514,13 +7521,23 @@ class Terminal(Agy):
         return Failure(503, stage="cli_early_exit", reason=reason)
 
     def _maybe_select_oauth_menu(self, rendered_bytes):
-        if not self.login or self._oauth_menu_selected or not rendered_bytes:
+        if (
+            not self.login
+            or not self._oauth_auto_enabled
+            or self._oauth_menu_selected
+            or not rendered_bytes
+        ):
             return
         plain = DISPLAY_CONTROL.sub("", rendered_bytes.decode("utf-8", errors="ignore"))
         self._plain_tail = (self._plain_tail + plain)[-2048:]
-        if OAUTH_MENU in self._plain_tail:
+        menu_text = self._plain_tail.replace("\r", "")
+        known_google_menu = OAUTH_MENU in menu_text or (
+            OAUTH_MENU_OPTION.search(menu_text) and OAUTH_MENU_CONTEXT.search(menu_text)
+        )
+        if known_google_menu:
             self.input += b"\r"
             self._oauth_menu_selected = True
+            self._oauth_auto_enabled = False
             self.flush_input()
 
     def _project_cache_ready(self):
@@ -7632,6 +7649,10 @@ class Terminal(Agy):
         return True
 
     def relay(self, new_input, size):
+        if new_input:
+            # A browser key is an explicit user choice. Once it arrives, leave every
+            # unrecognized or later login page to the user instead of racing it.
+            self._oauth_auto_enabled = False
         if not self.login and (not self.alive() or not self.live_profile()):
             raise Failure(409)
         if self.login and not self.live_profile():

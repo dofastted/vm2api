@@ -14,6 +14,7 @@ import {
   captureLoginAuthUrl,
   formatTerminalCloseNote,
   loginAuthUrl,
+  loginTerminalInput,
   parseTerminalFrame,
   reconnectTerminalSocket,
   type LoginAuthProvider,
@@ -211,6 +212,7 @@ export const WsTerminal = forwardRef<
       if (!url || url === seenUrl || loginConfirmed || framedError) return
       seenUrl = url
       onAuthUrlRef.current?.(url)
+      if (officialLogin) termRef.current?.focus()
     }
     const term = new Terminal({
       cursorBlink: true,
@@ -501,9 +503,15 @@ export const WsTerminal = forwardRef<
         ) {
           return false
         }
-        termRef.current.paste(value.replace(/[\r\n]+$/, ''))
-        sendRef.current('\r')
-        if (!officialLogin) termRef.current.focus()
+        if (officialLogin) {
+          const input = loginTerminalInput(value)
+          if (!input) return false
+          sendRef.current(input)
+        } else {
+          termRef.current.paste(value)
+          sendRef.current('\r')
+        }
+        termRef.current.focus()
         return true
       },
       focus() {
