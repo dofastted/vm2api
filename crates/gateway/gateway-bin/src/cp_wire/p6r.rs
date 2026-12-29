@@ -2370,19 +2370,6 @@ pub struct P6Inputs {
 }
 
 impl P6Runtime {
-    async fn name_auto_opened_after_credential_change(&self, before: &Value) {
-        let after = before
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|id| self.codex_cred.vm_store.read(id).ok().flatten())
-            .map(|vm| to_serde(&JsValue::Object(vm)));
-        crate::cp_wire::owner_change::name_auto_opened(
-            &self.store,
-            after.as_ref().unwrap_or(before),
-        )
-        .await;
-    }
-
     /// Announce a quota window write of `account` (bound to `vm_id`) to the panel feed.
     pub fn notify_quota_window(&self, vm_id: &str, account: &str) {
         if let Some(feed) = self.quota_feed.get() {
@@ -5391,7 +5378,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_exchange_auth_code(vm, session_id, code, proxy_url, body, actor)
             .await?;
-        self.name_auto_opened_after_credential_change(vm).await;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }
@@ -5409,7 +5396,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_import_credential(vm, body, proxy_url, actor)
             .await?;
-        self.name_auto_opened_after_credential_change(vm).await;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }
@@ -5426,7 +5413,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_edit_credential(vm, body, actor)
             .await?;
-        self.name_auto_opened_after_credential_change(vm).await;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }

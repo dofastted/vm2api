@@ -1128,17 +1128,45 @@ impl CredentialLifecyclesRepo {
         let c = self.store.db().write().await?;
         let updated = c
             .execute(
-            "UPDATE credential_lifecycles AS t SET credential_key = $2, email = $3 \
-             WHERE t.lifecycle_id = (SELECT lifecycle_id FROM credential_lifecycles \
-               WHERE slot_id = $1 AND load_source = 'traffic_auto_open' AND email IS NULL \
-                 AND status IN ('active', 'swapped') ORDER BY loaded_at DESC, created_at DESC LIMIT 1) \
-             AND t.credential_key IN ($2, 'openai:slot:' || t.slot_id) \
-             AND NOT EXISTS (SELECT 1 FROM usage_logs u WHERE u.vm_id = t.slot_id AND u.created_at >= t.loaded_at \
-               AND COALESCE(NULLIF(u.usage_account_id, ''), 'openai:' || NULLIF(COALESCE(NULLIF(u.final_account_id, ''), \
-                 u.account_id), u.vm_id)) <> $2)",
-            &[&slot_id, &key, &email],
-        )
-        .await?;
+                "WITH current AS (
+                   SELECT lifecycle_id, loaded_at, load_source, email
+                   FROM credential_lifecycles
+                   WHERE slot_id = $1 AND status = 'active'
+                   ORDER BY loaded_at DESC, created_at DESC LIMIT 1
+                 ), candidate AS (
+                   SELECT t.lifecycle_id
+                   FROM credential_lifecycles t CROSS JOIN current cur
+                   WHERE t.slot_id = $1 AND t.load_source = 'traffic_auto_open' AND t.email IS NULL
+                     AND t.status IN ('active', 'swapped')
+                     AND (
+                       t.lifecycle_id = cur.lifecycle_id
+                       OR (
+                         t.loaded_at < cur.loaded_at
+                         AND NOT (cur.load_source = 'traffic_auto_open' AND cur.email IS NULL)
+                       )
+                     )
+                     AND t.credential_key IN ($2, 'openai:slot:' || t.slot_id)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM credential_lifecycles mid
+                       WHERE mid.slot_id = t.slot_id
+                         AND mid.lifecycle_id NOT IN (t.lifecycle_id, cur.lifecycle_id)
+                         AND mid.loaded_at > t.loaded_at
+                         AND (t.lifecycle_id = cur.lifecycle_id OR mid.loaded_at < cur.loaded_at)
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM usage_logs u
+                       WHERE u.vm_id = t.slot_id AND u.created_at >= t.loaded_at
+                         AND (t.lifecycle_id = cur.lifecycle_id OR u.created_at < cur.loaded_at)
+                         AND COALESCE(NULLIF(u.usage_account_id, ''), 'openai:' || NULLIF(
+                           COALESCE(NULLIF(u.final_account_id, ''), u.account_id), u.vm_id)) <> $2
+                     )
+                   ORDER BY t.loaded_at DESC, t.created_at DESC LIMIT 1
+                 )
+                 UPDATE credential_lifecycles AS t SET credential_key = $2, email = $3
+                 WHERE t.lifecycle_id = (SELECT lifecycle_id FROM candidate)",
+                &[&slot_id, &key, &email],
+            )
+            .await?;
         if updated > 0
             && let Some(row) = c
                 .query_opt(
@@ -1335,7 +1363,7 @@ impl CredentialLifecyclesRepo {
              FROM credential_lifecycles cur
              JOIN credential_lifecycles old ON old.slot_id = cur.slot_id AND old.provider = cur.provider
                 AND old.lifecycle_id <> cur.lifecycle_id AND old.loaded_at <= cur.loaded_at
-                AND (old.status = 'active' OR old.ended_at > cur.loaded_at)
+                AND (old.status = 'active' OR old.ended_at >= cur.loaded_at)
                 AND old.credential_key = cur.credential_key
                 AND (
                     lower(old.email) = lower(cur.email)
@@ -1346,8 +1374,9 @@ impl CredentialLifecyclesRepo {
                 AND NOT EXISTS (SELECT 1 FROM credential_lifecycles mid WHERE mid.slot_id = cur.slot_id
                     AND mid.lifecycle_id NOT IN (cur.lifecycle_id, old.lifecycle_id)
                     AND mid.loaded_at BETWEEN old.loaded_at AND cur.loaded_at
-                    AND (mid.credential_key <> cur.credential_key
-                        OR lower(mid.email) IS DISTINCT FROM lower(cur.email)))
+                    AND (mid.credential_key IS DISTINCT FROM cur.credential_key
+                        OR lower(mid.email) IS DISTINCT FROM lower(cur.email)
+                        OR mid.owner_user_id IS DISTINCT FROM cur.owner_user_id))
              GROUP BY cur.lifecycle_id",
                 &[&ids],
             )
@@ -1952,6 +1981,219 @@ impl CredentialLifecyclesRepo {
 mod overlapping_usage_tests {
     use super::*;
     use std::sync::Arc;
+
+    async fn identity_transition_fixture() -> Option<(gateway_store::PgPool, Store)> {
+        let url = gateway_store::test_pg_url()?;
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = Store::new(
+            crate::pool::Db::from_pool(pool.clone()),
+            Arc::new(crate::time::SystemClock),
+            crate::config::CacheConfig::from_env(),
+            crate::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.unwrap();
+        c.batch_execute(
+            "CREATE TEMP TABLE lifecycle_test_anchor(id int); SET search_path=pg_temp;",
+        )
+        .await
+        .unwrap();
+        for (name, sql) in crate::migrations::EMBEDDED_MIGRATIONS {
+            if name.contains("credential_lifecycle") {
+                c.batch_execute(sql).await.unwrap();
+            }
+        }
+        c.batch_execute(
+            "CREATE TEMP TABLE usage_logs (
+                vm_id text, account_id text, final_account_id text, usage_account_id text,
+                vm_owner_user_id text, created_at text, status int, error_code text,
+                input_tokens bigint, output_tokens bigint, cache_read_tokens bigint,
+                cache_creation_tokens bigint, total_cost float8, actual_cost float8,
+                duration_ms bigint, first_token_ms bigint);",
+        )
+        .await
+        .unwrap();
+        Some((pool, store))
+    }
+
+    #[tokio::test]
+    async fn auto_opened_naming_does_not_skip_an_intermediate_lifecycle() {
+        let Some((pool, store)) = identity_transition_fixture().await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,status,load_source,loaded_at,
+                     ended_at,created_at,updated_at,total_cost,actual_cost)
+                 VALUES
+                    ('auto','openai:slot:gap','openai','gap',NULL,'swapped','traffic_auto_open',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',100,100),
+                    ('middle','openai:member-b','openai','gap','b@example.invalid','swapped','json',
+                     '2026-12-24T00:05:00.000Z','2026-12-24T00:09:00.000Z',
+                     '2026-12-24T00:05:00.000Z','2026-12-24T00:09:00.000Z',50,50),
+                    ('current','openai:member-a','openai','gap','a@example.invalid','active','json',
+                     '2026-12-24T00:10:00.000Z',NULL,
+                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',1,1),
+                    ('reused-auto','openai:slot:reused','openai','reused',NULL,'active','traffic_auto_open',
+                     '2026-12-24T00:00:00.000Z',NULL,
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:00:00.000Z',100,100),
+                    ('reused-middle','openai:member-b','openai','reused','b@example.invalid','swapped','json',
+                     '2026-12-24T00:05:00.000Z','2026-12-24T00:09:00.000Z',
+                     '2026-12-24T00:05:00.000Z','2026-12-24T00:09:00.000Z',50,50);",
+            )
+            .await
+            .unwrap();
+        let renamed = store
+            .credential_lifecycles()
+            .name_auto_opened_codex("gap", "openai:member-a", Some("a@example.invalid"))
+            .await
+            .unwrap();
+        assert_eq!(renamed, 0);
+        assert_eq!(
+            store
+                .credential_lifecycles()
+                .name_auto_opened_codex("reused", "openai:member-a", Some("a@example.invalid"))
+                .await
+                .unwrap(),
+            0
+        );
+        let current = store
+            .credential_lifecycles()
+            .get_active_by_slot("gap")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.total_cost, 1.0);
+    }
+
+    #[tokio::test]
+    async fn member_and_tenant_transitions_stay_isolated_while_same_member_survives_log_cleanup() {
+        let Some((pool, store)) = identity_transition_fixture().await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,owner_user_id,status,load_source,
+                     loaded_at,ended_at,created_at,updated_at,requests,input_tokens,total_cost,actual_cost)
+                 VALUES
+                    ('same-auto','openai:slot:same','openai','same',NULL,'tenant-a','swapped','traffic_auto_open',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',10,1000,100,100),
+                    ('same-current','openai:member','openai','same','member@example.invalid','tenant-a','active','json',
+                     '2026-12-24T00:10:00.000Z',NULL,
+                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',1,50,5,5),
+                    ('org-auto','openai:slot:org','openai','org',NULL,'tenant-a','swapped','traffic_auto_open',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',10,1000,100,100),
+                    ('org-current','openai:new-org','openai','org','member@example.invalid','tenant-a','active','json',
+                     '2026-12-24T00:10:00.000Z',NULL,
+                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',1,50,5,5),
+                    ('member-auto','openai:slot:member','openai','member',NULL,'tenant-a','swapped','traffic_auto_open',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',10,1000,100,100),
+                    ('member-current','openai:shared-org','openai','member','member-b@example.invalid','tenant-a','active','json',
+                     '2026-12-24T00:10:00.000Z',NULL,
+                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',1,50,5,5),
+                    ('tenant-old','openai:shared-org','openai','tenant','member@example.invalid','tenant-a','swapped','json',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:20:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:20:00.000Z',10,1000,100,100),
+                    ('tenant-current','openai:shared-org','openai','tenant','member@example.invalid','tenant-b','active','json',
+                     '2026-12-24T00:10:00.000Z',NULL,
+                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',1,50,5,5),
+                    ('middle-old','openai:shared-org','openai','middle','member@example.invalid','tenant-a','swapped','json',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:20:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:20:00.000Z',10,1000,100,100),
+                    ('middle-change','openai:shared-org','openai','middle','member@example.invalid','tenant-b','swapped','json',
+                     '2026-12-24T00:05:00.000Z','2026-12-24T00:09:00.000Z',
+                     '2026-12-24T00:05:00.000Z','2026-12-24T00:09:00.000Z',1,1,1,1),
+                    ('middle-current','openai:shared-org','openai','middle','member@example.invalid','tenant-a','active','json',
+                     '2026-12-24T00:10:00.000Z',NULL,
+                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',1,50,5,5);
+                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
+                 VALUES ('same','openai:member','2026-12-24T00:20:00.000Z',200,50,5,5),
+                        ('org','openai:new-org','2026-12-24T00:20:00.000Z',200,50,5,5),
+                        ('member','openai:shared-org','2026-12-24T00:20:00.000Z',200,50,5,5);",
+            )
+            .await
+            .unwrap();
+        let repo = store.credential_lifecycles();
+        assert_eq!(
+            repo.name_auto_opened_codex("same", "openai:member", Some("member@example.invalid"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.name_auto_opened_codex("org", "openai:old-org", Some("member@example.invalid"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.name_auto_opened_codex(
+                "member",
+                "openai:shared-org",
+                Some("member-a@example.invalid"),
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        let before_cleanup = repo
+            .list_active_by_slots(&[
+                "same".to_owned(),
+                "org".to_owned(),
+                "member".to_owned(),
+                "tenant".to_owned(),
+                "middle".to_owned(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(before_cleanup["same"].total_cost, 105.0);
+        assert_eq!(before_cleanup["org"].total_cost, 5.0);
+        assert_eq!(before_cleanup["member"].total_cost, 5.0);
+        assert_eq!(before_cleanup["tenant"].total_cost, 5.0);
+        assert_eq!(before_cleanup["middle"].total_cost, 5.0);
+
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("DELETE FROM usage_logs")
+            .await
+            .unwrap();
+        for slot in ["same", "org", "member", "tenant", "middle"] {
+            store
+                .caches()
+                .lifecycle_recovery
+                .remove(&format!("{slot}-current"));
+        }
+        let after_cleanup = repo
+            .list_active_by_slots(&[
+                "same".to_owned(),
+                "org".to_owned(),
+                "member".to_owned(),
+                "tenant".to_owned(),
+                "middle".to_owned(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(after_cleanup["same"].total_cost, 105.0);
+        assert_eq!(after_cleanup["same"].input_tokens, 1050);
+        assert_eq!(after_cleanup["same"].requests, 11);
+        assert_eq!(after_cleanup["org"].total_cost, 5.0);
+        assert_eq!(after_cleanup["member"].total_cost, 5.0);
+        assert_eq!(after_cleanup["tenant"].total_cost, 5.0);
+        assert_eq!(after_cleanup["middle"].total_cost, 5.0);
+    }
 
     #[tokio::test]
     async fn named_auto_opened_segment_survives_log_cleanup() {

@@ -627,29 +627,19 @@ mod tests {
                 input_tokens bigint,output_tokens bigint,cache_read_tokens bigint,cache_creation_tokens bigint,
                 total_cost float8,actual_cost float8,duration_ms bigint,first_token_ms bigint);
                 INSERT INTO credential_lifecycles
-                    (lifecycle_id,credential_key,provider,slot_id,email,status,loaded_at,created_at,updated_at,
-                     load_source,last_used_at,requests,input_tokens,total_cost,actual_cost)
-                VALUES ('auto','openai:slot:slot-a','openai','slot-a',NULL,'active',
+                    (lifecycle_id,credential_key,provider,slot_id,status,loaded_at,created_at,updated_at,
+                     load_source,last_used_at,total_cost)
+                VALUES ('auto','openai:slot:slot-a','openai','slot-a','active',
                     '2026-12-24T00:00:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',
-                    'traffic_auto_open','2026-12-24T00:30:00.000Z',1,350,999,999),
-                    ('json','openai:shared-org','openai','slot-a','member@example.invalid','active',
+                    'traffic_auto_open','2026-12-24T00:30:00.000Z',999),
+                    ('json','openai:shared-org','openai','slot-a','active',
                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z','2026-12-24T00:30:00.000Z',
-                    'json',null,0,0,0,0);
+                    'json',null,0);
                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
                 VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,26,13),
                     ('slot-b','openai:shared-org','2026-12-24T00:20:00.000Z',200,999,777,777),
                     ('slot-a','openai:shared-org','2026-12-24T00:05:00.000Z',200,999,999,999);").await.unwrap();
         }
-        let lc = store
-            .credential_lifecycles()
-            .name_auto_opened_codex(
-                "slot-a",
-                "openai:shared-org",
-                Some("member@example.invalid"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(lc, 1);
         let lc = store
             .credential_lifecycles()
             .get_active_by_slot("slot-a")
@@ -687,15 +677,106 @@ mod tests {
         let vm = &detail["data"]["vm"];
         assert_eq!(
             vm["lifetime_usage"],
-            json!({"cost":999,"tokens":350,"requests":1})
+            json!({"cost":13,"tokens":350,"requests":1})
         );
-        assert_eq!(vm["credential_lifecycle"]["usage_source"], Value::Null);
+        assert_eq!(vm["credential_lifecycle"]["usage_source"], "retained_logs");
         let mut list = [vm.clone()];
         let mut dashboard = [vm.clone()];
         stamp_vm_billing(&mut list, Some(&billing), 0.0);
         stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
         assert_eq!(list[0]["lifetime_usage"], vm["lifetime_usage"]);
         assert_eq!(dashboard[0]["lifetime_usage"], vm["lifetime_usage"]);
+    }
+
+    #[tokio::test]
+    async fn recovered_codex_usage_stays_after_log_cleanup_in_list_detail_and_dashboard() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            std::sync::Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE lifecycle_test_anchor(id int); SET search_path=pg_temp;",
+            )
+            .await
+            .unwrap();
+            for (name, sql) in vm2_store::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            c.batch_execute(
+                "CREATE TEMP TABLE usage_logs (
+                    vm_id text,account_id text,final_account_id text,usage_account_id text,
+                    vm_owner_user_id text,created_at text,status int,error_code text,
+                    input_tokens bigint,output_tokens bigint,cache_read_tokens bigint,cache_creation_tokens bigint,
+                    total_cost float8,actual_cost float8,duration_ms bigint,first_token_ms bigint);
+                 INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,status,loaded_at,ended_at,created_at,updated_at,
+                     load_source,last_used_at,requests,input_tokens,total_cost,actual_cost)
+                 VALUES ('auto','openai:slot:slot-a','openai','slot-a',NULL,'swapped',
+                    '2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:11:00.000Z',
+                    'traffic_auto_open','2026-12-24T00:10:00.000Z',1,350,999,999),
+                    ('json','openai:shared-org','openai','slot-a','member@example.invalid','active',
+                    '2026-12-24T00:10:00.000Z',NULL,'2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',
+                    'json',NULL,0,0,0,0);
+                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
+                 VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,26,13);",
+            )
+            .await
+            .unwrap();
+        }
+        let repo = store.credential_lifecycles();
+        assert_eq!(
+            repo.name_auto_opened_codex(
+                "slot-a",
+                "openai:shared-org",
+                Some("member@example.invalid")
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let billing = json!({
+            "lifetime_accounts": [{"account_id":"openai:shared-org","total_cost":9000,"total_tokens":900000}],
+            "accounts": []
+        });
+        let raw = json!({"id":"slot-a","platform":"openai","codex":{"has_access":true,"chatgpt_account_id":"shared-org"}});
+        let public = super::super::lifecycle_view::format_lifecycle_summary(
+            &serde_json::to_value(repo.get_active_by_slot("slot-a").await.unwrap().unwrap())
+                .unwrap(),
+            0.0,
+        )
+        .unwrap();
+        let build = |public: Value| {
+            build_vm_detail(
+                "slot-a",
+                Some(&raw),
+                &[],
+                &ListInputs {
+                    billing: Some(billing.clone()),
+                    ..Default::default()
+                },
+                &DetailFacts {
+                    lifecycle_detail: Some(json!({"credential_lifecycle": public})),
+                    ..Default::default()
+                },
+                "admin",
+                None,
+                true,
+                0.0,
+            )
+        };
+        let detail = build(public).unwrap();
+        let before = detail["data"]["vm"]["lifetime_usage"].clone();
+        assert_eq!(before, json!({"cost":999,"tokens":350,"requests":1}));
 
         pool.get()
             .await
@@ -704,51 +785,24 @@ mod tests {
             .await
             .unwrap();
         store.caches().lifecycle_recovery.remove("json");
-        let lc_after_cleanup = store
-            .credential_lifecycles()
-            .get_active_by_slot("slot-a")
-            .await
-            .unwrap()
-            .unwrap();
-        let public_after_cleanup = super::super::lifecycle_view::format_lifecycle_summary(
-            &serde_json::to_value(lc_after_cleanup).unwrap(),
+        let after_public = super::super::lifecycle_view::format_lifecycle_summary(
+            &serde_json::to_value(repo.get_active_by_slot("slot-a").await.unwrap().unwrap())
+                .unwrap(),
             0.0,
         )
         .unwrap();
-        let detail_after_cleanup = build_vm_detail(
-            "slot-a",
-            Some(&raw),
-            &[],
-            &ListInputs {
-                billing: Some(billing.clone()),
-                ..Default::default()
-            },
-            &DetailFacts {
-                lifecycle_detail: Some(json!({"credential_lifecycle": public_after_cleanup})),
-                ..Default::default()
-            },
-            "admin",
-            None,
-            true,
-            0.0,
-        )
-        .unwrap();
-        let mut list_after_cleanup = [detail_after_cleanup["data"]["vm"].clone()];
-        let mut dashboard_after_cleanup = list_after_cleanup.clone();
-        stamp_vm_billing(&mut list_after_cleanup, Some(&billing), 0.0);
-        stamp_vm_billing_pub(&mut dashboard_after_cleanup, Some(&billing), &[], 0);
-        assert_eq!(
-            detail_after_cleanup["data"]["vm"]["lifetime_usage"],
-            vm["lifetime_usage"]
-        );
-        assert_eq!(
-            list_after_cleanup[0]["lifetime_usage"],
-            vm["lifetime_usage"]
-        );
-        assert_eq!(
-            dashboard_after_cleanup[0]["lifetime_usage"],
-            vm["lifetime_usage"]
-        );
+        let after_detail = build(after_public).unwrap();
+        let mut list = [after_detail["data"]["vm"].clone()];
+        let mut dashboard = list.clone();
+        let billing = json!({
+            "lifetime_accounts": [{"account_id":"openai:shared-org","total_cost":9000,"total_tokens":900000}],
+            "accounts": []
+        });
+        stamp_vm_billing(&mut list, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+        assert_eq!(after_detail["data"]["vm"]["lifetime_usage"], before);
+        assert_eq!(list[0]["lifetime_usage"], before);
+        assert_eq!(dashboard[0]["lifetime_usage"], before);
     }
 
     #[test]
