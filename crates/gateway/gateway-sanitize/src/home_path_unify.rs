@@ -2410,6 +2410,7 @@ pub fn apply_home_path_unification(
     //   and unsigned `readonly_protected` `FlatBlock::Thinking.text`), which Codex itself
     //   generated against the slot home on earlier turns
     enum PendingEdit {
+        GeminiVisibleText(String),
         GeminiToolArgs(String),
         AttachedToolText(String),
         Opaque(Value),
@@ -2422,8 +2423,17 @@ pub fn apply_home_path_unification(
     let mut pending_edits: Vec<(usize, PendingEdit)> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         match &item.block {
-            // The visitor skips the entire Gemini part when a thought signature is
-            // present. Only the sibling function arguments contain caller-local paths.
+            // Gemini attaches thought signatures to ordinary visible text and calls
+            // too. Keep the signature and actual signed Thinking blocks untouched.
+            FlatBlock::Text {
+                text,
+                signature: Some(sig),
+                ..
+            } if ctx.channel == TargetChannel::GeminiCrag && sig.proto == VendorProto::Gemini => {
+                if let Some(updated) = state.rewrite_slice(text, false, false) {
+                    pending_edits.push((idx, PendingEdit::GeminiVisibleText(updated)));
+                }
+            }
             FlatBlock::ToolCall {
                 args_json,
                 signature: Some(sig),
@@ -2529,6 +2539,10 @@ pub fn apply_home_path_unification(
         let items_mut = draft.items_mut();
         for (idx, edit) in pending_edits {
             match (&mut items_mut[idx].block, edit) {
+                (FlatBlock::Text { text, .. }, PendingEdit::GeminiVisibleText(updated)) => {
+                    *text = updated;
+                    modified_slices += 1;
+                }
                 (FlatBlock::ToolCall { args_json, .. }, PendingEdit::GeminiToolArgs(updated)) => {
                     *args_json = updated;
                     modified_slices += 1;

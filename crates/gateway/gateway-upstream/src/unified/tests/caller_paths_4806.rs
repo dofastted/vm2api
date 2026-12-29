@@ -2365,13 +2365,21 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
 
     // --- 2. Gemini CRAG (`GeminiCrag`) path unification & restoration ---
     let signature = "opaque-sig-keep-1234567890==";
+    let text_signature = "opaque-text-sig-keep-1234567890==";
+    let thought = json!({
+        "thought": true, "text": "Signed /Users/example/protected",
+        "thoughtSignature": "opaque-thought-sig-keep-1234567890=="
+    });
     let gem_body = json!({
         "contents": [{
             "role": "user",
             "parts": [{ "text": r"Inspect C:\Users\admin\gemapp\index.ts" }]
         }, {
             "role": "model",
-            "parts": [{
+            "parts": [thought, {
+                "text": "See `/Users/example/app/notes.md`",
+                "thoughtSignature": text_signature
+            }, {
                 "functionCall": {"name": "read_file", "args": {"path": r"C:\Users\admin\gemapp\history.ts"}},
                 "thoughtSignature": signature
             }]
@@ -2408,11 +2416,22 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
     };
     assert_eq!(resp_g.status, StatusCode::OK);
     let g_cap = gem_captured.lock().unwrap()[0].clone();
-    let signed = g_cap["body"]["contents"]
+    let mut captured_parts = g_cap["body"]["contents"]
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|msg| msg["parts"].as_array().unwrap())
+        .flat_map(|msg| msg["parts"].as_array().unwrap());
+    assert!(captured_parts.clone().any(|part| *part == thought));
+    let visible = captured_parts
+        .clone()
+        .find(|part| part["thoughtSignature"] == text_signature)
+        .unwrap();
+    assert_eq!(
+        visible["thoughtSignature"].as_str().unwrap().as_bytes(),
+        text_signature.as_bytes()
+    );
+    assert_eq!(visible["text"], "See `/home/techacc-u2/app/notes.md`");
+    let signed = captured_parts
         .find(|part| part.get("functionCall").is_some())
         .unwrap();
     assert_eq!(
