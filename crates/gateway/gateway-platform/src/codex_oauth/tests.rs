@@ -1834,6 +1834,38 @@ fn codex_oauth_preserves_parallel_tool_calls_false_for_responses_lite_without_to
 }
 
 #[test]
+fn responses_failed_usage_precedes_error_and_does_not_mark_output_started() {
+    for kind in [
+        "response.failed",
+        "response.error",
+        "response.completed",
+        "response.incomplete",
+        "response.done",
+        "error",
+    ] {
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        let frame = json!({"type":kind,"response":{
+            "status":"failed","error":{"code":"server_error","message":"synthetic error"},
+            "usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":60},
+                     "output_tokens":12,"output_tokens_details":{"reasoning_tokens":5}}
+        }});
+        decoder
+            .decode_chunk(None, &frame.to_string(), &mut events)
+            .unwrap();
+        decoder.finish(&mut events).unwrap();
+        let [FlatStreamEvent::Usage(usage), FlatStreamEvent::Error(_)] = events.as_slice() else {
+            panic!("{kind} must retain reported usage before the terminal error");
+        };
+        assert_eq!(usage.input_tokens, Some(30));
+        assert_eq!(usage.cache_read_input_tokens, Some(60));
+        assert_eq!(usage.output_tokens, Some(12));
+        assert_eq!(usage.reasoning_tokens, Some(5));
+        assert!(!decoder.has_started_output());
+    }
+}
+
+#[test]
 fn codex_response_failed_classifies_input_codes_without_message_matching() {
     let decode = |code: Option<&str>| {
         let mut events = Vec::new();
