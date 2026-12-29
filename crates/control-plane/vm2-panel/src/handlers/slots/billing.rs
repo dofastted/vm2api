@@ -523,24 +523,36 @@ pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<
     let lifecycle_requests = number_or0(lifecycle.and_then(|lc| lc.get("requests")));
     let allow_window_fallback = !is_codex
         || codex_window_is_current_member(vm, lifecycle, key.as_deref().unwrap_or_default());
-    let window_cost = allow_window_fallback
-        .then(|| number_or0(vm.get("window_7d_cost")))
-        .unwrap_or(0.0);
-    let today_cost = allow_window_fallback
-        .then(|| number_or0(vm.get("today_cost")))
-        .unwrap_or(0.0);
-    let window_tokens = allow_window_fallback
-        .then(|| number_or0(vm.get("window_7d_tokens")))
-        .unwrap_or(0.0);
-    let today_tokens = allow_window_fallback
-        .then(|| number_or0(vm.get("today_tokens")))
-        .unwrap_or(0.0);
-    let window_requests = allow_window_fallback
-        .then(|| number_or0(vm.get("window_7d_requests")))
-        .unwrap_or(0.0);
-    let today_requests = allow_window_fallback
-        .then(|| number_or0(vm.get("today_requests")))
-        .unwrap_or(0.0);
+    let window_cost = if allow_window_fallback {
+        number_or0(vm.get("window_7d_cost"))
+    } else {
+        0.0
+    };
+    let today_cost = if allow_window_fallback {
+        number_or0(vm.get("today_cost"))
+    } else {
+        0.0
+    };
+    let window_tokens = if allow_window_fallback {
+        number_or0(vm.get("window_7d_tokens"))
+    } else {
+        0.0
+    };
+    let today_tokens = if allow_window_fallback {
+        number_or0(vm.get("today_tokens"))
+    } else {
+        0.0
+    };
+    let window_requests = if allow_window_fallback {
+        number_or0(vm.get("window_7d_requests"))
+    } else {
+        0.0
+    };
+    let today_requests = if allow_window_fallback {
+        number_or0(vm.get("today_requests"))
+    } else {
+        0.0
+    };
     let cost = [archive_cost, lifecycle_cost, window_cost, today_cost]
         .into_iter()
         .fold(0.0, f64::max);
