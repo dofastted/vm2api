@@ -352,16 +352,40 @@ fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::Attem
     }
 }
 
+const BUSINESS_EVENTS: &[&str] = &[
+    "message_start",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "message_delta",
+    "message_stop",
+];
+
 fn is_business_commit_event_name(name: &str) -> bool {
-    matches!(
-        name,
-        "message_start"
-            | "content_block_start"
-            | "content_block_delta"
-            | "content_block_stop"
-            | "message_delta"
-            | "message_stop"
-    )
+    BUSINESS_EVENTS.contains(&name)
+}
+
+// A single line ending inside the first type string, with the entire
+// public event family present and no payload bytes.
+fn is_public_type_prefix(raw: &[u8]) -> bool {
+    let Ok(mut rest) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    for token in ["data:", "{", "\"type\"", ":"] {
+        let Some(after) = rest.strip_prefix(token) else {
+            return false;
+        };
+        rest = after.trim_start_matches([' ', '\t']);
+    }
+    let Some(prefix) = rest.strip_prefix('"') else {
+        return false;
+    };
+    BUSINESS_EVENTS.iter().any(|name| {
+        name.starts_with(prefix)
+            && name
+                .rfind('_')
+                .is_some_and(|separator| prefix.len() > separator)
+    })
 }
 
 // Check every event line on malformed frames. A later unknown name must not
@@ -840,6 +864,28 @@ impl SseStreamProcessor {
         Ok(())
     }
 
+    fn can_forward_public_fragment(&self) -> bool {
+        self.preserve_public_fields
+            && self.mode == SseMode::Realtime
+            && self.outcome.committed
+            && !self.saw_error
+            && !self.config.native_handoff
+            && self.cc_identity.is_none()
+            && !self.has_delta_transforms()
+    }
+
+    /// Last write after transport failure. Never finalize, recover, or infer usage.
+    pub async fn flush_truncated_public_prefix(&mut self) -> Result<(), ProtoError> {
+        if self.can_forward_public_fragment()
+            && !self.saw_message_stop
+            && let Some(tail) = self.decoder.finish()
+            && is_public_type_prefix(&tail)
+        {
+            self.send_downstream(tail).await?;
+        }
+        Ok(())
+    }
+
     /// Finalize the stream, flush any trailing frame, verify `native_handoff_v1` / `provider_result_v2`,
     /// run `recoverThinkingOnlyMaxTokens` or `stream-truncation` recovery if needed, and return `StreamOutcome`.
     pub async fn finish(mut self) -> Result<StreamOutcome, ProtoError> {
@@ -1127,13 +1173,7 @@ impl SseStreamProcessor {
         let mut event: Value = match serde_json::from_str(trimmed_data) {
             Ok(event) => event,
             Err(_)
-                if self.preserve_public_fields
-                && self.mode == SseMode::Realtime
-                && self.outcome.committed
-                && !self.saw_error
-                && !self.config.native_handoff
-                && self.cc_identity.is_none()
-                && !self.has_delta_transforms()
+                if self.can_forward_public_fragment()
                 && only_unknown_public_events(frame_str)
                 // Malformed typed envelopes cannot be classified safely. Escaped
                 // JSON keys may conceal a reserved type or an error.
@@ -2130,6 +2170,40 @@ mod tests {
         assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
         assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
         assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_transport_cut_filters_fragments() {
+        let start = b"data: {\"type\":\"message_start\",\"message\":{}}\n\n";
+        for (tail, public) in [
+            ("data: {\"type\":\"content_block_", true),
+            ("data:{ \"type\" : \"message_del", true),
+            ("data: {\"type\":\"content_block_st", true),
+            ("data: {\"type\":\"mess", false),
+            ("data: {\"type\":\"kin_outbound_", false),
+            ("data: {\"type\":\"response_head", false),
+            ("data: {\"type\":\"error", false),
+            ("data: {\"type\":\"message_error", false),
+            ("data: {\"type\":\"message_delta\",\"error\":", false),
+            ("data: {\"t\\u0079pe\":\"message_", false),
+            ("event: error\ndata: {\"type\":\"message_", false),
+            ("data: {\"type\":\"content_block_\rdata: private", false),
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut processor =
+                SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                    .with_public_sse_fields(true);
+            processor.push_chunk(start).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().as_ref(), start);
+            for chunk in tail.as_bytes().chunks(3) {
+                processor.push_chunk(chunk).await.unwrap();
+            }
+            processor.flush_truncated_public_prefix().await.unwrap();
+            assert_eq!(
+                rx.try_recv().ok().as_deref(),
+                public.then_some(tail.as_bytes())
+            );
+        }
     }
 
     #[tokio::test]

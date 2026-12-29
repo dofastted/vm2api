@@ -1112,6 +1112,37 @@ async fn claude_native_boundary_recorded_unknown_events() {
 }
 
 #[tokio::test]
+async fn claude_native_boundary_transport_cut_keeps_public_prefix_incomplete() {
+    let fragment = b"data: {\"type\":\"content_block_";
+    // Keep the chunked response open until the client sees the committed frame.
+    let (url, _chunks, server) =
+        gated_endpoint(Bytes::from([MESSAGE_START, fragment].concat())).await;
+    let (runner, engine, auth, logs) = endpoint_runner(
+        url,
+        SseMode::Realtime,
+        false,
+        Arc::new(NoopPreDispatchGate),
+        Some(serde_json::json!("caller")),
+        false,
+    );
+    let mut response = raw_response(&runner, "native-transport-cut").await;
+    assert_raw_first_frame(&mut response).await;
+    server.abort();
+    let tail = tokio::time::timeout(Duration::from_secs(3), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+    assert_eq!(tail.as_slice(), fragment);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(
+        logs.usage.lock().unwrap()[0].final_state.as_deref(),
+        Some("incomplete")
+    );
+    let deltas = auth.deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (100, 0));
+}
+
+#[tokio::test]
 async fn claude_native_boundary_incomplete_remains_incomplete() {
     let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
     let (runner, engine, auth, logs) = endpoint_runner(
