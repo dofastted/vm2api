@@ -322,6 +322,45 @@ fn is_internal_event_name(name: &str) -> bool {
     )
 }
 
+// SSE and serde_json both use the last matching field. Raw forwarding also
+// exposes the earlier bytes, so ambiguous control envelopes must not pass.
+fn check_caller_frame(frame: &str, meta: &ParsedFrameMeta<'_>) -> Result<(), ProtoError> {
+    if frame
+        .split('\r')
+        .skip(1)
+        .any(|s| !s.is_empty() && !s.starts_with('\n'))
+    {
+        return Err(ProtoError::MalformedSse(
+            "ambiguous SSE line delimiter".into(),
+        ));
+    }
+    if !meta.event_name.is_some_and(is_internal_event_name)
+        && frame
+            .lines()
+            .filter_map(|s| s.strip_prefix("event:"))
+            .any(|name| is_internal_event_name(name.trim()))
+    {
+        return Err(ProtoError::MalformedSse(
+            "conflicting SSE control event names".into(),
+        ));
+    }
+    if let Some(data) = meta.data_payload.as_deref()
+        && data.trim_start().starts_with('{')
+        && (data.contains(r"\u") || data.match_indices(r#""type""#).nth(1).is_some())
+    {
+        // Inspect just the discriminator. Nested content blocks commonly
+        // have a type of their own and remain valid.
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(rename = "type")]
+            _kind: Option<serde::de::IgnoredAny>,
+        }
+        serde_json::from_str::<Envelope>(data)
+            .map_err(|_| ProtoError::MalformedSse("ambiguous SSE event type".into()))?;
+    }
+    Ok(())
+}
+
 fn restore_json_value_paths_and_shas(val: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
     match val {
         Value::String(s) => {
@@ -1121,7 +1160,15 @@ impl SseStreamProcessor {
     async fn process_frame(&mut self, raw_frame: Bytes) -> Result<(), ProtoError> {
         let frame_str = std::str::from_utf8(&raw_frame)
             .map_err(|e| ProtoError::MalformedSse(format!("invalid UTF-8 in SSE frame: {e}")))?;
+        let frame_str = if self.preserve_public_fields {
+            frame_str.strip_prefix('\u{feff}').unwrap_or(frame_str)
+        } else {
+            frame_str
+        };
         let meta = inspect_frame_text(frame_str);
+        if self.preserve_public_fields {
+            check_caller_frame(frame_str, &meta)?;
+        }
 
         if self.preserve_public_fields
             && meta.data_payload.as_deref().is_none_or(|data| {
@@ -2170,6 +2217,35 @@ mod tests {
         assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
         assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
         assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_overwritten_control_fields_stay_private() {
+        let start = b"data: {\"type\":\"message_start\",\"message\":{}}\n\n";
+        for frame in [
+            "event: kin_outbound_headers\nevent: ping\ndata: {\"type\":\"ping\",\"private\":true}\n\n",
+            "event: response_headers\nevent: future\nid: private\n\n",
+            "\u{feff}event: kin_provider_result\ndata: {\"private\":true}\n\n",
+            "event: response_headers\rdata: {\"private\":true}\r\r",
+            "data: {\"type\":\"kin_provider_result\",\"type\":\"ping\",\"private\":true}\n\n",
+            "data: {\"t\\u0079pe\":\"response_headers\",\"type\":\"ping\",\"private\":true}\n\n",
+        ] {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut processor =
+                SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                    .with_public_sse_fields(true);
+            processor.push_chunk(start).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().as_ref(), start);
+            if processor.push_chunk(frame.as_bytes()).await.is_ok() {
+                let _ = processor.finish().await;
+            }
+            while let Ok(chunk) = rx.try_recv() {
+                assert!(
+                    !String::from_utf8_lossy(&chunk).contains("private"),
+                    "{frame:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
