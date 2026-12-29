@@ -1126,18 +1126,34 @@ impl CredentialLifecyclesRepo {
         email: Option<&str>,
     ) -> Result<u64> {
         let c = self.store.db().write().await?;
-        Ok(c.execute(
+        let updated = c
+            .execute(
             "UPDATE credential_lifecycles AS t SET credential_key = $2, email = $3 \
              WHERE t.lifecycle_id = (SELECT lifecycle_id FROM credential_lifecycles \
-               WHERE slot_id = $1 AND status = 'active' ORDER BY loaded_at DESC, created_at DESC LIMIT 1) \
-             AND t.load_source = 'traffic_auto_open' AND t.email IS NULL \
+               WHERE slot_id = $1 AND load_source = 'traffic_auto_open' AND email IS NULL \
+                 AND status IN ('active', 'swapped') ORDER BY loaded_at DESC, created_at DESC LIMIT 1) \
              AND t.credential_key IN ($2, 'openai:slot:' || t.slot_id) \
              AND NOT EXISTS (SELECT 1 FROM usage_logs u WHERE u.vm_id = t.slot_id AND u.created_at >= t.loaded_at \
                AND COALESCE(NULLIF(u.usage_account_id, ''), 'openai:' || NULLIF(COALESCE(NULLIF(u.final_account_id, ''), \
                  u.account_id), u.vm_id)) <> $2)",
             &[&slot_id, &key, &email],
         )
-        .await?)
+        .await?;
+        if updated > 0
+            && let Some(row) = c
+                .query_opt(
+                    "SELECT lifecycle_id FROM credential_lifecycles WHERE slot_id = $1 AND status = 'active' \
+                     ORDER BY loaded_at DESC, created_at DESC LIMIT 1",
+                    &[&slot_id],
+                )
+                .await?
+        {
+            self.store
+                .caches()
+                .lifecycle_recovery
+                .remove(&row.get::<_, String>("lifecycle_id"));
+        }
+        Ok(updated)
     }
 
     /// Inside the flush: a lifecycle written for the first time closes whatever is still active on
@@ -1936,6 +1952,89 @@ impl CredentialLifecyclesRepo {
 mod overlapping_usage_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn named_auto_opened_segment_survives_log_cleanup() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = Store::new(
+            crate::pool::Db::from_pool(pool.clone()),
+            Arc::new(crate::time::SystemClock),
+            crate::config::CacheConfig::from_env(),
+            crate::secure::SecretBox::new(None),
+        );
+        {
+            let c = pool.get().await.unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE lifecycle_test_anchor(id int); SET search_path=pg_temp;",
+            )
+            .await
+            .unwrap();
+            for (name, sql) in crate::migrations::EMBEDDED_MIGRATIONS {
+                if name.contains("credential_lifecycle") {
+                    c.batch_execute(sql).await.unwrap();
+                }
+            }
+            c.batch_execute(
+                "CREATE TEMP TABLE usage_logs (
+                    vm_id text, account_id text, final_account_id text, usage_account_id text,
+                    vm_owner_user_id text, created_at text, status int, error_code text,
+                    input_tokens bigint, output_tokens bigint, cache_read_tokens bigint,
+                    cache_creation_tokens bigint, total_cost float8, actual_cost float8,
+                    duration_ms bigint, first_token_ms bigint);
+                 INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,status,load_source,loaded_at,
+                     ended_at,created_at,updated_at,requests,input_tokens,total_cost,actual_cost)
+                 VALUES
+                    ('auto','openai:slot:slot-a','openai','slot-a',NULL,'swapped','traffic_auto_open',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',
+                     '2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',10,10000,100,100),
+                    ('current','openai:member','openai','slot-a','member@example.invalid','active','json',
+                     '2026-12-24T00:10:00.000Z',
+                     NULL,'2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z',2,500,5,5);
+                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost)
+                 VALUES ('slot-a','openai:member','2026-12-24T00:20:00.000Z',200,500,5);",
+            )
+            .await
+            .unwrap();
+        }
+        let repo = store.credential_lifecycles();
+        let renamed = repo
+            .name_auto_opened_codex("slot-a", "openai:member", Some("member@example.invalid"))
+            .await
+            .unwrap();
+        assert_eq!(renamed, 1);
+        let renamed_row = repo.get("auto").await.unwrap().unwrap();
+        assert_eq!(renamed_row.credential_key, "openai:member");
+        assert_eq!(renamed_row.email.as_deref(), Some("member@example.invalid"));
+        let carried = repo
+            .sum_same_member_rows(&["current".to_owned()])
+            .await
+            .unwrap();
+        assert!(carried.contains_key("current"), "carried={carried:?}");
+
+        let first = repo.get_active_by_slot("slot-a").await.unwrap().unwrap();
+        assert_eq!(first.total_cost, 105.0);
+        assert_eq!(first.actual_cost, 105.0);
+        assert_eq!(first.input_tokens, 10500);
+        assert_eq!(first.requests, 12);
+
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("DELETE FROM usage_logs")
+            .await
+            .unwrap();
+        store.caches().lifecycle_recovery.remove("current");
+        let after_cleanup = repo.get_active_by_slot("slot-a").await.unwrap().unwrap();
+        assert_eq!(after_cleanup.total_cost, 105.0);
+        assert_eq!(after_cleanup.actual_cost, 105.0);
+        assert_eq!(after_cleanup.input_tokens, 10500);
+        assert_eq!(after_cleanup.requests, 12);
+    }
 
     #[tokio::test]
     async fn overlapping_import_recovers_only_its_own_retained_usage() {

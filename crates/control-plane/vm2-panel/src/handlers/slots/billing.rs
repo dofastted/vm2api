@@ -627,19 +627,29 @@ mod tests {
                 input_tokens bigint,output_tokens bigint,cache_read_tokens bigint,cache_creation_tokens bigint,
                 total_cost float8,actual_cost float8,duration_ms bigint,first_token_ms bigint);
                 INSERT INTO credential_lifecycles
-                    (lifecycle_id,credential_key,provider,slot_id,status,loaded_at,created_at,updated_at,
-                     load_source,last_used_at,total_cost)
-                VALUES ('auto','openai:slot:slot-a','openai','slot-a','active',
+                    (lifecycle_id,credential_key,provider,slot_id,email,status,loaded_at,created_at,updated_at,
+                     load_source,last_used_at,requests,input_tokens,total_cost,actual_cost)
+                VALUES ('auto','openai:slot:slot-a','openai','slot-a',NULL,'active',
                     '2026-12-24T00:00:00.000Z','2026-12-24T00:00:00.000Z','2026-12-24T00:30:00.000Z',
-                    'traffic_auto_open','2026-12-24T00:30:00.000Z',999),
-                    ('json','openai:shared-org','openai','slot-a','active',
+                    'traffic_auto_open','2026-12-24T00:30:00.000Z',1,350,999,999),
+                    ('json','openai:shared-org','openai','slot-a','member@example.invalid','active',
                     '2026-12-24T00:10:00.000Z','2026-12-24T00:10:00.000Z','2026-12-24T00:30:00.000Z',
-                    'json',null,0);
+                    'json',null,0,0,0,0);
                 INSERT INTO usage_logs(vm_id,usage_account_id,created_at,status,input_tokens,total_cost,actual_cost)
                 VALUES ('slot-a','openai:shared-org','2026-12-24T00:20:00.000Z',200,350,26,13),
                     ('slot-b','openai:shared-org','2026-12-24T00:20:00.000Z',200,999,777,777),
                     ('slot-a','openai:shared-org','2026-12-24T00:05:00.000Z',200,999,999,999);").await.unwrap();
         }
+        let lc = store
+            .credential_lifecycles()
+            .name_auto_opened_codex(
+                "slot-a",
+                "openai:shared-org",
+                Some("member@example.invalid"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lc, 1);
         let lc = store
             .credential_lifecycles()
             .get_active_by_slot("slot-a")
@@ -677,15 +687,68 @@ mod tests {
         let vm = &detail["data"]["vm"];
         assert_eq!(
             vm["lifetime_usage"],
-            json!({"cost":13,"tokens":350,"requests":1})
+            json!({"cost":999,"tokens":350,"requests":1})
         );
-        assert_eq!(vm["credential_lifecycle"]["usage_source"], "retained_logs");
+        assert_eq!(vm["credential_lifecycle"]["usage_source"], Value::Null);
         let mut list = [vm.clone()];
         let mut dashboard = [vm.clone()];
         stamp_vm_billing(&mut list, Some(&billing), 0.0);
         stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
         assert_eq!(list[0]["lifetime_usage"], vm["lifetime_usage"]);
         assert_eq!(dashboard[0]["lifetime_usage"], vm["lifetime_usage"]);
+
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute("DELETE FROM usage_logs")
+            .await
+            .unwrap();
+        store.caches().lifecycle_recovery.remove("json");
+        let lc_after_cleanup = store
+            .credential_lifecycles()
+            .get_active_by_slot("slot-a")
+            .await
+            .unwrap()
+            .unwrap();
+        let public_after_cleanup = super::super::lifecycle_view::format_lifecycle_summary(
+            &serde_json::to_value(lc_after_cleanup).unwrap(),
+            0.0,
+        )
+        .unwrap();
+        let detail_after_cleanup = build_vm_detail(
+            "slot-a",
+            Some(&raw),
+            &[],
+            &ListInputs {
+                billing: Some(billing.clone()),
+                ..Default::default()
+            },
+            &DetailFacts {
+                lifecycle_detail: Some(json!({"credential_lifecycle": public_after_cleanup})),
+                ..Default::default()
+            },
+            "admin",
+            None,
+            true,
+            0.0,
+        )
+        .unwrap();
+        let mut list_after_cleanup = [detail_after_cleanup["data"]["vm"].clone()];
+        let mut dashboard_after_cleanup = list_after_cleanup.clone();
+        stamp_vm_billing(&mut list_after_cleanup, Some(&billing), 0.0);
+        stamp_vm_billing_pub(&mut dashboard_after_cleanup, Some(&billing), &[], 0);
+        assert_eq!(
+            detail_after_cleanup["data"]["vm"]["lifetime_usage"],
+            vm["lifetime_usage"]
+        );
+        assert_eq!(
+            list_after_cleanup[0]["lifetime_usage"],
+            vm["lifetime_usage"]
+        );
+        assert_eq!(
+            dashboard_after_cleanup[0]["lifetime_usage"],
+            vm["lifetime_usage"]
+        );
     }
 
     #[test]
