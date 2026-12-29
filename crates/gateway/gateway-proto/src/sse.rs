@@ -364,6 +364,22 @@ fn is_business_commit_event_name(name: &str) -> bool {
     )
 }
 
+// Check every event line on malformed frames. A later unknown name must not
+// hide a control, lifecycle or error event. Unnamed data remains eligible.
+fn only_unknown_public_events(frame: &str) -> bool {
+    frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("event:"))
+        .all(|name| {
+            let name = name.trim();
+            !is_internal_event_name(name)
+                && !is_business_commit_event_name(name)
+                && !matches!(name, "ping" | "error")
+                && !name.ends_with("_error")
+                && !name.ends_with(".error")
+        })
+}
+
 /// An explicit frame status wins over the generic Anthropic type (including 403/422).
 /// Only a typed bad request can imply 400 in the absence of a status.
 pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
@@ -579,6 +595,8 @@ type BadRequestMapper = Box<
 
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
+    preserve_public_fields: bool,
+    warned_invalid_data: bool,
     bad_request_mapper: Option<BadRequestMapper>,
     cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     text_path_id_map: Option<std::sync::Arc<gateway_ir::AttemptIdMap>>,
@@ -630,6 +648,8 @@ impl SseStreamProcessor {
         let max_buf = config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
         let handoff = NativeHandoffState::new(config.native_handoff, config.strict_passthrough);
         Self {
+            preserve_public_fields: false,
+            warned_invalid_data: false,
             bad_request_mapper: None,
             mode,
             plan,
@@ -666,6 +686,13 @@ impl SseStreamProcessor {
             captured_response_total_bytes: 0,
             captured_response_truncated: false,
         }
+    }
+
+    /// Native API endpoints can send comments, id/retry fields and empty events.
+    /// Keep them behind the same commit and verification barriers as public data.
+    pub fn with_public_sse_fields(mut self, enabled: bool) -> Self {
+        self.preserve_public_fields = enabled;
+        self
     }
 
     pub fn with_cc_identity(
@@ -818,6 +845,13 @@ impl SseStreamProcessor {
     pub async fn finish(mut self) -> Result<StreamOutcome, ProtoError> {
         if let Some(trailing) = self.decoder.finish() {
             self.process_frame(trailing).await?;
+        }
+        // Forwarding an untyped fragment is not evidence of completion. Preserve
+        // incomplete-stream accounting instead of synthesizing success at EOF.
+        if self.warned_invalid_data && !self.saw_message_stop && !self.saw_error {
+            return Err(ProtoError::MalformedSse(
+                "stream ended after invalid data without a terminal event".to_owned(),
+            ));
         }
 
         // Flush any buffered virtual-path / persona-mask tails if stream didn't emit message_stop/error.
@@ -1043,6 +1077,18 @@ impl SseStreamProcessor {
             .map_err(|e| ProtoError::MalformedSse(format!("invalid UTF-8 in SSE frame: {e}")))?;
         let meta = inspect_frame_text(frame_str);
 
+        if self.preserve_public_fields
+            && meta.data_payload.as_deref().is_none_or(|data| {
+                let data = data.trim();
+                data.is_empty() || data == "[DONE]"
+            })
+        {
+            if meta.event_name.is_some_and(is_internal_event_name) {
+                return Ok(());
+            }
+            return self.emit_public_frame(raw_frame, false, false).await;
+        }
+
         if meta.is_comment_only {
             // Comment / keepalive line: pass through in Realtime if already committed, never commit.
             if self.mode == SseMode::Realtime && self.outcome.committed {
@@ -1060,7 +1106,9 @@ impl SseStreamProcessor {
         }
 
         // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
-        if !self.has_delta_transforms() {
+        // A public-looking event name alone cannot rule out an internal or error
+        // payload on a caller endpoint. Inspect its JSON before releasing it.
+        if !self.preserve_public_fields && !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
                 return self.emit_public_frame(raw_frame, false, true).await;
             }
@@ -1076,8 +1124,36 @@ impl SseStreamProcessor {
 
         // --- SINGLE-PASS JSON PARSE (at most 1 parse per frame!) ---
         self.json_parse_count += 1;
-        let mut event: Value = serde_json::from_str(trimmed_data)
-            .map_err(|e| ProtoError::MalformedSse(format!("malformed SSE JSON: {e}")))?;
+        let mut event: Value = match serde_json::from_str(trimmed_data) {
+            Ok(event) => event,
+            Err(_)
+                if self.preserve_public_fields
+                && self.mode == SseMode::Realtime
+                && self.outcome.committed
+                && !self.saw_error
+                && !self.config.native_handoff
+                && self.cc_identity.is_none()
+                && !self.has_delta_transforms()
+                && only_unknown_public_events(frame_str)
+                // Malformed typed envelopes cannot be classified safely. Escaped
+                // JSON keys may conceal a reserved type or an error.
+                && !trimmed_data.contains(r#""type""#)
+                && !trimmed_data.contains(r#""error""#)
+                && !trimmed_data.contains(r"\u") =>
+            {
+                if !self.warned_invalid_data {
+                    self.warned_invalid_data = true;
+                    tracing::warn!(
+                        bytes = raw_frame.len(),
+                        "unparseable public SSE data after commit"
+                    );
+                }
+                // No lifecycle or accounting transition. Later frames still go
+                // through the normal usage, refusal and terminal checks.
+                return self.send_downstream(raw_frame).await;
+            }
+            Err(e) => return Err(ProtoError::MalformedSse(format!("malformed SSE JSON: {e}"))),
+        };
 
         let event_type = event
             .get("type")
@@ -1867,6 +1943,7 @@ impl SseStreamProcessor {
                     if !commit_eligible {
                         const MAX_PRE_COMMIT_STAGING_PINGS: usize = 4;
                         let max_buf = self.config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
+                        let evictable = evictable && !self.preserve_public_fields;
                         if evictable {
                             while self
                                 .pre_commit_staging
@@ -2053,6 +2130,59 @@ mod tests {
         assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
         assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
         assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn claude_native_boundary_fail_closed_frames() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n";
+        for invalid in [
+            "event: error\ndata: {bad\n\n",
+            "event: rate_limit_error\ndata: {invalid]\n\n",
+            "event: message_delta\ndata: {invalid]\n\n",
+            "event: content_block_delta\ndata: {invalid]\n\n",
+            "event: message_stop\ndata: {invalid]\n\n",
+            "event: ping\ndata: {invalid]\n\n",
+            "event: response_headers\nevent: broken\ndata: {invalid]\n\n",
+            "event: broken\ndata: {\"type\":\"kin_provider_result\",\n\n",
+            "event: broken\ndata: {\"error\":\n\n",
+            "event: broken\ndata: {\"t\\u0079pe\":\n\n",
+            "event: kin_outbound_headers\ndata: {bad\n\n",
+            "data: {\"type\":\"response_headers\",\"private\":\n\n",
+            "data: {\"t\\u0079pe\":\"error\",\"private\":\n\n",
+            "data: {\"error\":\n\n",
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut processor =
+                SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                    .with_public_sse_fields(true);
+            processor.push_chunk(start).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().as_ref(), start);
+            processor
+                .push_chunk(b"event: ping\ndata: {\"type\":\"kin_outbound_headers\"}\n\n")
+                .await
+                .unwrap();
+            assert!(matches!(
+                processor.push_chunk(invalid.as_bytes()).await,
+                Err(ProtoError::MalformedSse(_))
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+        for (mode, caller, committed) in [
+            (SseMode::Realtime, true, false),
+            (SseMode::Realtime, false, true),
+            (SseMode::Verified, true, true),
+        ] {
+            let (tx, _rx) = mpsc::channel(4);
+            let mut processor = SseStreamProcessor::new(mode, SseTransformPlan::RawFastPath, tx)
+                .with_public_sse_fields(caller);
+            if committed {
+                processor.push_chunk(start).await.unwrap();
+            }
+            assert!(matches!(
+                processor.push_chunk(b"data: {invalid]\n\n").await,
+                Err(ProtoError::MalformedSse(_))
+            ));
+        }
     }
 
     #[tokio::test]

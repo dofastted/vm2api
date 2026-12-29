@@ -11,6 +11,7 @@ use reqwest::redirect::Policy;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{NodeKey, NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use std::collections::HashSet;
+use std::io::{self, BufRead, Read};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,9 +79,44 @@ fn credential_partition_key(endpoint: &ApiEndpointRecord, selected: &SelectedSub
 type BoxedReqwestStream =
     Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
+// flate2 retains its header, deflate and trailer state across WouldBlock. Only
+// transport EOF ends a member sequence and permits a successful final read.
+#[derive(Default)]
+struct GzipInput {
+    chunk: Bytes,
+    eof: bool,
+}
+
+impl BufRead for GzipInput {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.chunk.is_empty() && !self.eof {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(&self.chunk)
+    }
+
+    fn consume(&mut self, n: usize) {
+        bytes::Buf::advance(&mut self.chunk, n);
+    }
+}
+
+impl Read for GzipInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+struct GzipStream {
+    decoder: flate2::bufread::MultiGzDecoder<GzipInput>,
+    output: Box<[u8]>,
+}
+
 /// Streaming HTTP body returned by `ApiDirectClient` with per-chunk idle timeout.
 pub struct ApiDirectBodyStream {
     inner: BoxedReqwestStream,
+    gzip: Option<Box<GzipStream>>,
     idle_timeout: Duration,
     finished: bool,
 }
@@ -89,6 +125,7 @@ impl ApiDirectBodyStream {
     pub(crate) fn from_reqwest_response(resp: reqwest::Response, idle_timeout: Duration) -> Self {
         Self {
             inner: Box::pin(resp.bytes_stream()),
+            gzip: None,
             idle_timeout,
             finished: false,
         }
@@ -99,6 +136,7 @@ impl ApiDirectBodyStream {
             Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
         Self {
             inner: stream,
+            gzip: None,
             idle_timeout: Duration::ZERO,
             finished: false,
         }
@@ -109,6 +147,23 @@ impl ApiDirectBodyStream {
             return None;
         }
         loop {
+            if let Some(gzip) = &mut self.gzip {
+                match gzip.decoder.read(&mut gzip.output) {
+                    Ok(0) => {
+                        self.finished = true;
+                        return None;
+                    }
+                    Ok(n) => return Some(Ok(Bytes::copy_from_slice(&gzip.output[..n]))),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        self.finished = true;
+                        return Some(Err(UpstreamStreamError::new(
+                            UpstreamTransportKind::InvalidResponse,
+                            format!("invalid upstream gzip stream ({:?})", e.kind()),
+                        )));
+                    }
+                }
+            }
             let fut = self.inner.next();
             let item = if self.idle_timeout.is_zero() {
                 fut.await
@@ -129,7 +184,9 @@ impl ApiDirectBodyStream {
             };
             match item {
                 Some(Ok(bytes)) => {
-                    if !bytes.is_empty() {
+                    if let Some(gzip) = &mut self.gzip {
+                        gzip.decoder.get_mut().chunk = bytes;
+                    } else if !bytes.is_empty() {
                         return Some(Ok(bytes));
                     }
                 }
@@ -137,10 +194,13 @@ impl ApiDirectBodyStream {
                     self.finished = true;
                     return Some(Err(classify_reqwest_error(&err)));
                 }
-                None => {
-                    self.finished = true;
-                    return None;
-                }
+                None => match &mut self.gzip {
+                    Some(gzip) => gzip.decoder.get_mut().eof = true,
+                    None => {
+                        self.finished = true;
+                        return None;
+                    }
+                },
             }
         }
     }
@@ -173,6 +233,24 @@ pub struct ApiDirectResponse {
     pub upstream_url: String,
     pub upstream_model: String,
     pub selected_key_id: Option<String>,
+}
+
+impl ApiDirectResponse {
+    pub(crate) fn decode_caller_gzip(&mut self) {
+        if !self
+            .headers
+            .get(http::header::CONTENT_ENCODING)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
+        {
+            return;
+        }
+        self.headers.remove(http::header::CONTENT_ENCODING);
+        self.headers.remove(http::header::CONTENT_LENGTH);
+        self.body.gzip = Some(Box::new(GzipStream {
+            decoder: flate2::bufread::MultiGzDecoder::new(GzipInput::default()),
+            output: vec![0; 32 * 1024].into_boxed_slice(),
+        }));
+    }
 }
 
 /// Selected sub-key credentials and per-key proxy override for an API-Direct attempt.
@@ -673,16 +751,10 @@ impl ApiDirectClient {
         for (k, v) in resp.headers() {
             resp_headers.insert(k.clone(), v.clone());
         }
-        let stream = Box::pin(resp.bytes_stream());
-
         Ok(ApiDirectResponse {
             status,
             headers: resp_headers,
-            body: ApiDirectBodyStream {
-                inner: stream,
-                idle_timeout: stream_idle_timeout,
-                finished: false,
-            },
+            body: ApiDirectBodyStream::from_reqwest_response(resp, stream_idle_timeout),
             upstream_url: url,
             upstream_model,
             selected_key_id: selected.key_id.clone(),
@@ -1017,6 +1089,64 @@ mod tests {
     use std::collections::BTreeMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn claude_native_boundary_gzip_members_and_integrity() {
+        use std::io::Write;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let plain = vec![b'x'; 80 * 1024];
+        encoder.write_all(&plain).unwrap();
+        let member = encoder.finish().unwrap();
+        let mut corrupt = member.clone();
+        let crc = corrupt.len() - 8;
+        corrupt[crc] ^= 1;
+        for (wire, valid) in [
+            ([member.as_slice(), member.as_slice()].concat(), true),
+            (member[..member.len() - 1].to_vec(), false),
+            (corrupt, false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-encoding", HeaderValue::from_static("gzip"));
+            headers.insert("content-length", wire.len().into());
+            let mut response = ApiDirectResponse {
+                status: StatusCode::OK,
+                headers,
+                body: ApiDirectBodyStream {
+                    inner: Box::pin(futures_util::stream::iter(
+                        wire.into_iter().map(|b| Ok(Bytes::from(vec![b]))),
+                    )),
+                    idle_timeout: Duration::ZERO,
+                    finished: false,
+                    gzip: None,
+                },
+                upstream_url: String::new(),
+                upstream_model: String::new(),
+                selected_key_id: None,
+            };
+            response.decode_caller_gzip();
+            assert!(response.headers.is_empty());
+            let mut received = Vec::new();
+            let mut failed = false;
+            while let Some(next) = response.body.next_chunk().await {
+                match next {
+                    Ok(chunk) => {
+                        assert!(chunk.len() <= 32 * 1024);
+                        received.extend_from_slice(&chunk);
+                    }
+                    Err(err) => {
+                        assert_eq!(err.kind, UpstreamTransportKind::InvalidResponse);
+                        failed = true;
+                    }
+                }
+            }
+            assert_eq!(failed, !valid);
+            if valid {
+                assert_eq!(received.len(), plain.len() * 2);
+                assert!(received.iter().all(|b| *b == b'x'));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn only_direct_refused_connect_is_eligible() {

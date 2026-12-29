@@ -221,7 +221,17 @@ curl -sS http://127.0.0.1:8787/v1/messages \
 
 非官方入站会被改写成配置选定的 persona system 再发给上游；**回包不带改写后的 system**。`persona_preset=official` 保留 billing、identity、调用方 agent prompt（若有）和调用方 system；`persona_preset=official_full` 才固定追加完整 Claude Code agent prompt。非官方 `usage` 按「没有 persona system、没有注入 tools」估算。官方 Claude Code 四闸全过则体不改、usage 不藏。
 
-上面这套改写对每个 Anthropic API 地址可单独关掉：地址的 `body_policy` 为 `persona`（缺省）时照上述执行；设为 `caller` 则原样转发调用方自带的 `system`、计费标记与工具身份，不注入人设、persona 隐藏用量记 0。只有运维能在面板「API 渠道」里改它，请求头和请求体都无法开启。它**只影响人设注入** —— 风控审查、Key 配额、模型映射、预算下限、代理与认证照旧，上游的拒绝也照旧透出。适用于上游自己读取这些块的地址（例如上游按调用方计费标记判断额度）。
+运维可在「API 渠道」为 Anthropic API 地址选择 `body_policy=caller`，恢复 `persona`（默认）即可关闭。请求头和请求体都不能开启它。该设置只适用于直连 API 地址。Claude VM、CRAG 和跨协议转换仍使用各自的协议处理流程。
+
+同协议 Messages 请求在完成鉴权、风控、调度和清洗后，只有首次尝试、池提示词透传且不需要策略改写时，才复用原始 JSON 字节，包括未知字段、转义、空白和调用方已有的计费标记。模型映射、预算下限、缓存纠正、工具修复、脱敏、换号、签名清理等优先，发生冲突时按构建器结果发送，可能丢失未建模字段。保留同账号合法签名还需要 `compatibility.preserve_thinking_signatures=true`，签名替换策略也必须允许原值。不能从缺失的签名或密文推导原值。
+
+该地址仅接收白名单中的客户端头，包括 User-Agent、x-app、部分 Stainless SDK 头、Claude Code 会话、代理标识和请求类别。Beta 仍按端点协商。凭据由网关配置，Cookie、客户端 IP、Host 和逐跳头不从客户端复制。中继已删除的头不会根据 `OfficialProxied`、提示词或调度会话补写。原有 `claude_code_only` 和可信中继校验照常执行。客户端特征分类不能证明中继身份。
+
+原生 SSE 路径保留公开注释、id、retry、空帧、ping 和行尾。Realtime 在首次业务事件前暂存，Verified 在完成校验后交付。内部控制事件仍被消费，错误映射、断流处理、帧大小限制和用量统计仍生效。该路径关闭选定端点后的合成心跳。队列心跳可能在调度完成前发出，隔离验收可设置 `routing.failover.stream_keepalive_ms=0`，这会影响该实例其他流，恢复原值即可回退。长静默仍受网关截止时间、上游空闲超时和外部代理超时约束。比对解压后的实体字节，HTTP 分块边界不参与比对。`count_tokens` 仍由网关本地估算。
+
+同协议直连 `caller` 收到 `Content-Encoding: gzip` 时增量解压，移除压缩编码和压缩长度，校验失败或压缩数据截断按上游读错误处理。
+
+Realtime 已提交后，若无需身份、工具、人设等改写且未启用内部交接，无法解析的无名 data 和未知公开事件（如 `broken`、`tail`）保留原始字节，包括 CRLF 和 EOF 残片。网关继续读取后续用量和结束事件，每条流至多记录一次解析告警，不记录正文。损坏帧中任一事件名属于内部控制、消息生命周期、ping 或错误事件，或数据含类型、错误标记或 Unicode 转义时，仍按协议错误处理。缺少终止事件时，容错转发过的残片不能作为完成凭据。首帧和 Verified 校验不放宽。
 
 注意本页的「API 渠道测试」不走上述人设链路，它自建一个最简 Messages 请求。所以**面板测试通过不能推断托管 Key 正式入口的请求形状**；要比对两者，先确认该地址的 `body_policy`。
 
