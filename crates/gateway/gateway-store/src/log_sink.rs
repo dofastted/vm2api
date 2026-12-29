@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -383,15 +384,21 @@ fn debug_unnest_sql() -> &'static str {
 
 /// Strip NUL bytes (PostgreSQL TEXT rejects `0x00`).
 pub fn strip_nul(s: &str) -> String {
+    pg_text(s).into_owned()
+}
+
+// The source rows outlive the UNNEST parameters. Only sanitized values need
+// their own storage while the driver encodes the batch.
+fn pg_text(s: &str) -> Cow<'_, str> {
     if s.contains('\0') {
-        s.replace('\0', "")
+        Cow::Owned(s.replace('\0', ""))
     } else {
-        s.to_string()
+        Cow::Borrowed(s)
     }
 }
 
-fn strip_nul_opt(opt: &Option<String>) -> Option<String> {
-    opt.as_deref().map(strip_nul)
+fn strip_nul_opt(opt: &Option<String>) -> Option<Cow<'_, str>> {
+    opt.as_deref().map(pg_text)
 }
 
 const MAX_TRUNCATED_DEBUG_HEADERS_BYTES: usize = 8 * 1024;
