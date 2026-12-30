@@ -35,6 +35,14 @@ pub struct ProxyRefusal {
     pub reason: Option<String>,
 }
 
+/// Resolved exit proxy for pre-slot account import auth flows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedImportProxy {
+    pub proxy_id: Option<String>,
+    pub proxy_url: String,
+    pub proxy_hint: Option<String>,
+}
+
 /// A grant produced by an OAuth helper (exchange / sessionKey / setup-token completion).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Grant {
@@ -385,6 +393,52 @@ pub trait SlotCredRuntime: Send + Sync {
             400,
             "credential_mode_unsupported",
             "GPT 槽没有 refresh_token，请重新导入 OAuth",
+        ))
+    }
+
+    // ------------------------------------------------------------------ Pre-slot Account Import Drafts
+    /// Resolves an exit proxy (by explicit `proxy_id`, or local egress when `None` / `"px-local*"`)
+    /// for pre-slot OAuth auth URL generation and code exchange.
+    fn resolve_import_proxy_by_id(
+        &self,
+        _proxy_id: Option<&str>,
+    ) -> Result<ResolvedImportProxy, ProxyRefusal> {
+        Err(ProxyRefusal {
+            status: 503,
+            message: "account import proxy resolution not configured".into(),
+            reason: Some("proxy_unavailable".into()),
+        })
+    }
+
+    /// Exchanges a Claude OAuth authorization code or setup-token on the controller through
+    /// `proxy_url` without committing to any VM yet (for server-side draft auto-fill).
+    async fn draft_exchange_claude(
+        &self,
+        _draft_scope_id: &str,
+        _session_id: &str,
+        _code: &str,
+        _proxy_url: &str,
+        _flavor: &str,
+    ) -> Result<Grant, HelperError> {
+        Err(HelperError::new(
+            "account_import_unavailable",
+            "Claude draft OAuth exchange not configured",
+        ))
+    }
+
+    /// Exchanges a Codex OAuth callback code through `proxy_url` without committing to any VM yet.
+    /// Returns `{ "tokens_json": <server-only auth_json Value>, "profile": <non-secret metadata> }`.
+    async fn draft_exchange_codex(
+        &self,
+        _draft_scope_id: &str,
+        _session_id: &str,
+        _code: &str,
+        _proxy_url: &str,
+    ) -> Result<Value, CodexCredError> {
+        Err(CodexCredError::new(
+            503,
+            "codex_oauth_unavailable",
+            "Codex draft OAuth exchange not configured",
         ))
     }
 }

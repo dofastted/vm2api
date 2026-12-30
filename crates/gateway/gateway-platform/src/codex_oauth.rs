@@ -4119,7 +4119,13 @@ fn sealed_thinking_to_responses_item_for_slot(
                     return None;
                 }
             } else if switched_or_purified {
-                return None;
+                // Codex sends this control item to request a checkpoint. Only the bare
+                // trigger is independent of the previous session's replay state.
+                let bare_trigger = payload["type"] == "compaction_trigger"
+                    && payload.as_object().is_some_and(|item| item.len() == 1);
+                if !bare_trigger {
+                    return None;
+                }
             }
             Some(payload.clone())
         }

@@ -292,6 +292,38 @@ impl Drop for Claim {
     }
 }
 
+fn host_seat_blocker(code: &str) -> Option<(&'static str, &'static str)> {
+    let canonical = match code {
+        "gemini_crag_host_dir_permission_denied" => "gemini_crag_host_dir_permission_denied",
+        "gemini_crag_host_dir_missing" => "gemini_crag_host_dir_missing",
+        "gemini_sandbox_apparmor_restricted" => "gemini_sandbox_apparmor_restricted",
+        "gemini_sandbox_unavailable" => "gemini_sandbox_unavailable",
+        "gemini_host_resource_exhausted" => "gemini_host_resource_exhausted",
+        "gemini_oauth_tools_missing" => "gemini_oauth_tools_missing",
+        "gemini_egress_unavailable" => "gemini_egress_unavailable",
+        "gemini_ipv4_forwarding_unavailable" => "gemini_ipv4_forwarding_unavailable",
+        "gemini_host_unavailable" => "gemini_host_unavailable",
+        _ => return None,
+    };
+    let msg = crate::gemini_host::host_tables::host_error(canonical).map_or("", |(_, m)| m);
+    Some((canonical, msg))
+}
+
+fn non_seat_bind_error(code: &str) -> Option<(&'static str, &'static str)> {
+    if let Some(hit) = host_seat_blocker(code) {
+        return Some(hit);
+    }
+    let canonical = match code {
+        "gemini_subscription_authority_unavailable" => "gemini_subscription_authority_unavailable",
+        "gemini_subscription_package_unready" => "gemini_subscription_package_unready",
+        "gemini_subscription_sync_pending" => "gemini_subscription_sync_pending",
+        "gemini_subscription_not_active" => "gemini_subscription_not_active",
+        _ => return None,
+    };
+    let msg = crate::gemini_host::license_messages::license_message(canonical).unwrap_or("");
+    Some((canonical, msg))
+}
+
 impl GeminiPanel {
     /// The bound proxy of an environment with the digest the host verifies (fail-closed: no
     /// proxy -> `gemini_proxy_unavailable`, never a direct connection).
@@ -312,7 +344,8 @@ impl GeminiPanel {
 
     /// The `onboarding-step` seat precondition of `init` in `crag_subscription` mode: an
     /// already-valid license needs nothing; otherwise a seat is bound or `init` fails with
-    /// `gemini_onboarding_seat_unavailable` (the credential stays).
+    /// the real host/sandbox/bind cause (or `gemini_onboarding_seat_unavailable` when seats
+    /// are genuinely unavailable; the credential stays).
     async fn init_seat(&self, id: &str, env: &Value) -> Option<Value> {
         let crag = env.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription")
             || env.get("crag_license").and_then(|l| l.get("seat_required"))
@@ -321,13 +354,40 @@ impl GeminiPanel {
             return None;
         }
         let reused = env["crag_license"]["valid"] == true;
-        if let Some(sub) = &self.deps.subscription
-            && (reused || sub.ensure_environment_seat(id, env).await)
+        if !reused
+            && let Some((code, msg)) = env
+                .get("crag_license")
+                .and_then(|l| l.get("code"))
+                .and_then(Value::as_str)
+                .and_then(host_seat_blocker)
         {
             return Some(obj([
-                ("bound", Value::Bool(true)),
-                ("reused", Value::Bool(reused)),
+                ("bound", Value::Bool(false)),
+                ("error_code", Value::from(code)),
+                ("error_message", Value::from(msg)),
             ]));
+        }
+        if let Some(sub) = &self.deps.subscription {
+            if reused {
+                return Some(obj([
+                    ("bound", Value::Bool(true)),
+                    ("reused", Value::Bool(true)),
+                ]));
+            }
+            let (bound, detail_code) = sub.ensure_environment_seat_detail(id, env).await;
+            if bound {
+                return Some(obj([
+                    ("bound", Value::Bool(true)),
+                    ("reused", Value::Bool(false)),
+                ]));
+            }
+            if let Some((code, msg)) = detail_code.as_deref().and_then(non_seat_bind_error) {
+                return Some(obj([
+                    ("bound", Value::Bool(false)),
+                    ("error_code", Value::from(code)),
+                    ("error_message", Value::from(msg)),
+                ]));
+            }
         }
         Some(obj([
             ("bound", Value::Bool(false)),
@@ -392,7 +452,23 @@ impl GeminiPanel {
             }
             payload.insert("step".into(), Value::from(step));
             if step == "init" {
-                let seat = if raw.is_err() || env["payload_mode"].as_str().is_none() {
+                let seat = if let Err(ref err) = raw {
+                    if let Some((code, msg)) = host_seat_blocker(err.code()) {
+                        Some(obj([
+                            ("bound", Value::Bool(false)),
+                            ("error_code", Value::from(code)),
+                            ("error_message", Value::from(msg)),
+                        ]))
+                    } else {
+                        Some(obj([
+                            ("bound", Value::Bool(false)),
+                            (
+                                "error_code",
+                                Value::from("gemini_onboarding_seat_unavailable"),
+                            ),
+                        ]))
+                    }
+                } else if env["payload_mode"].as_str().is_none() {
                     Some(obj([
                         ("bound", Value::Bool(false)),
                         (

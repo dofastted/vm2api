@@ -686,7 +686,7 @@ pub async fn run_openai_fallback(
                 usage_rec.http_status = (status != 0).then_some(f64::from(status));
                 usage_rec.outcome = "invalid_response";
             }
-            JudgeReply::Ok { status, body } => {
+            JudgeReply::Ok { status, body, .. } => {
                 usage_rec.http_status = Some(f64::from(status));
                 if let Some(parsed) = parse_openai_fallback_verdict(&body, cfg.threshold) {
                     usage_rec.outcome = "success";

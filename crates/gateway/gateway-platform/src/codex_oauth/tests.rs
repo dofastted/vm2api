@@ -4720,6 +4720,35 @@ fn codex_slots(account: &str, rebuilt: bool) -> [(&'static str, SlotContext); 3]
     })
 }
 
+#[test]
+fn codex_compaction_trigger_survives_session_rebuild() {
+    let trigger = json!({"type": "compaction_trigger"});
+    let history = [
+        json!({"type": "custom_tool_call", "name": "sample", "call_id": "call_1", "input": "go"}),
+        json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "done"}),
+        trigger.clone(),
+    ];
+    for (session, ctx) in codex_slots("acct-compact", true) {
+        let sent = codex_next_turn_input(&history, &ctx);
+        assert_eq!(sent.last(), Some(&trigger), "{session}");
+        assert_eq!(sent.iter().filter(|item| **item == trigger).count(), 1);
+    }
+}
+
+#[test]
+fn codex_compaction_trigger_does_not_carry_replay_state_across_sessions() {
+    let mut ctx = codex_slot("acct-compact");
+    ctx.session_purified = true;
+    ctx.redaction_enabled = true;
+    let history = [
+        json!({"type": "item_reference", "id": "item_prior"}),
+        json!({"type": "compaction_trigger", "id": "item_prior"}),
+    ];
+    let sent = codex_next_turn_input(&history, &ctx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["role"], "user");
+}
+
 /// `None` when `history` went out unchanged, else what happened to it.
 fn codex_replay_fault(history: &[Value], sent: Result<Value, BuildError>) -> Option<String> {
     let sent = match sent {
@@ -5408,4 +5437,68 @@ fn responses_local_tool_callbacks_promote_stop_reason_to_tool_use_unless_answere
         .map(|f| f["item"].clone())
         .collect();
     assert_eq!(done_items, vec![orig]);
+}
+
+#[test]
+fn codex_decoder_records_nested_encrypted_content_parts_owner() {
+    use gateway_proto::wire::openai_responses::codex_encrypted_content_owner;
+
+    let agent_blob = "gAAAAA-decoder-nested-agent-msg-a";
+    let output_blob = "gAAAAA-decoder-nested-tool-output-a";
+    let agent_item = json!({
+        "type": "agent_message",
+        "id": "am_nested_1",
+        "author": "/root",
+        "recipient": "/root/w",
+        "content": [
+            {"type": "input_text", "text": "Payload:\n"},
+            {"type": "encrypted_content", "encrypted_content": agent_blob}
+        ]
+    });
+    let output_item = json!({
+        "type": "function_call_output",
+        "id": "fco_nested_1",
+        "call_id": "call_nested_1",
+        "output": [
+            {"type": "input_text", "text": "visible"},
+            {"type": "encrypted_content", "encrypted_content": output_blob}
+        ]
+    });
+    let mut dec = ResponsesUpstreamEventDecoder::for_codex("acct-nested-a");
+    let mut events = Vec::new();
+    for (idx, item) in [&agent_item, &output_item].into_iter().enumerate() {
+        let frame = json!({
+            "type": "response.output_item.done",
+            "output_index": idx,
+            "item": item,
+        });
+        dec.decode_chunk(
+            Some("response.output_item.done"),
+            &frame.to_string(),
+            &mut events,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        codex_encrypted_content_owner(agent_blob).as_deref(),
+        Some("acct-nested-a")
+    );
+    assert_eq!(
+        codex_encrypted_content_owner(output_blob).as_deref(),
+        Some("acct-nested-a")
+    );
+
+    let history = [agent_item, output_item];
+    let mut own_switched = codex_slot("acct-nested-a");
+    own_switched.slot_switched = true;
+    own_switched.session_purified = true;
+    assert!(
+        codex_next_turn(&history, &own_switched).is_ok(),
+        "issuing account must still accept its own nested encrypted_content parts"
+    );
+
+    let other = codex_slot("acct-nested-b");
+    let err = codex_next_turn(&history, &other).unwrap_err().to_string();
+    assert!(err.contains("start a new conversation"), "{err}");
 }

@@ -611,7 +611,12 @@ pub(crate) mod admin_refresh_tests {
             Box::pin(async { Reloaded::default() })
         }
         fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
-            Box::pin(async { Destroy::default() })
+            Box::pin(async {
+                Destroy {
+                    ok: true,
+                    ..Destroy::default()
+                }
+            })
         }
         fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
             Box::pin(async {

@@ -375,12 +375,21 @@ impl FailoverRunner {
         }
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
         // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
-        let _ = (
-            inbound_body_json,
-            &risk_platform,
-            &deadline,
-            &inflight_token,
+        // Structured upstream policy stops (`refusal` / `content_filter`) do feed Safe-JEV's
+        // opt-in async telemetry when Safe-JEV previously passed the request.
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            self.pre_dispatch().as_ref(),
+            ctx,
+            WireProtocol::Anthropic,
+            risk_platform,
+            target_channel,
+            parsed_inbound.raw_json_arc().as_ref(),
+            Some(&native.stop_reason),
+            native_stop_str.as_deref(),
+            None,
+            None,
         );
+        let _ = (inbound_body_json, &deadline, &inflight_token);
         let mut extra_billing = ExtraBillingUsage::default();
         if native.web_search_requests > 0 {
             extra_billing.web_search_requests = native.web_search_requests;
@@ -656,12 +665,22 @@ impl FailoverRunner {
 
         // HTTP 200 responses with `stop_reason == Refusal` must NOT ban sessions/devices or
         // poison `refusal_guards`; only genuine upstream HTTP 400 responses may trigger bans.
-        let _ = (
-            inbound_body_json,
-            &risk_platform,
-            &deadline,
-            &inflight_token,
+        // Structured upstream policy stops do feed Safe-JEV's opt-in async telemetry (Gemini
+        // `RECITATION` / `LANGUAGE` are filtered out via `decoder.gemini_raw_finish_reason()`).
+        let collected_stop_str = flat_stop_reason_to_log(&collected.stop_reason);
+        super::refusal::maybe_report_safe_jev_200_policy_stop(
+            self.pre_dispatch().as_ref(),
+            ctx,
+            inbound_proto,
+            risk_platform,
+            target_channel,
+            parsed_inbound.raw_json_arc().as_ref(),
+            Some(&collected.stop_reason),
+            collected_stop_str.as_deref(),
+            decoder.gemini_raw_finish_reason(),
+            decoder.stop_details_category().as_deref(),
         );
+        let _ = (inbound_body_json, &deadline, &inflight_token);
 
         let req_service_tier = parsed_inbound.raw_json_arc().and_then(|v| {
             v.get("service_tier")
