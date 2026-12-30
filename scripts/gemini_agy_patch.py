@@ -43,8 +43,20 @@ AGY_PATCHED_SHA256 = (
     "bca88dab4d2b921d95e1228326631837ff468efef505088d9ab5dbb057f26157"
 )
 
-AGY_DEFAULT_VERSION = "1.6.0"
+AGY_DEFAULT_VERSION = "1.6.1"
+AGY_DEFAULT_CL = "1048171266"
+AGY_DEFAULT_BUILD = (AGY_DEFAULT_VERSION, AGY_DEFAULT_CL)
 AGY_SUPPORTED = MappingProxyType({
+    "1.6.1": MappingProxyType({
+        "version": "1.6.1",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 130971707,
+        "archive_sha512": "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0",
+        "binary_size": 369959912,
+        "unpatched_sha256": "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57",
+        "patched_sha256": "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57",
+        "patch_required": False,
+    }),
     "1.6.0": MappingProxyType({
         "version": "1.6.0",
         "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/linux-x64/cli_linux_x64.tar.gz",
@@ -88,6 +100,7 @@ AGY_SUPPORTED = MappingProxyType({
 })
 
 _AGY_SEMVER_RE = re.compile(r"\A(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?\Z")
+_AGY_CANONICAL_GATE_RE = re.compile(r"\Aagy_(\d+)_(\d+)_(\d+)_canonical_gate_v\d+\Z")
 
 
 def pin_requires_patch(pin) -> bool:
@@ -139,17 +152,52 @@ def signed_agy_member(manifest):
     return {"name": "agy", "sha256": member["sha256"], "size": member["size"]}
 
 
-def resolve_payload_agy_requirement(
+def _semver_sort_key(version: str):
+    return parse_agy_semver(version) or (0, 0, 0, False, "")
+
+
+def _extract_manifest_gate_versions(manifest: dict, proto_caps: dict) -> set[str]:
+    versions: set[str] = set()
+    caps = manifest.get("capabilities")
+    if isinstance(caps, list):
+        for cap in caps:
+            if isinstance(cap, str):
+                match = _AGY_CANONICAL_GATE_RE.fullmatch(cap.strip())
+                if match:
+                    versions.add(".".join(match.groups()))
+    for key, val in proto_caps.items():
+        if val is True and isinstance(key, str):
+            match = _AGY_CANONICAL_GATE_RE.fullmatch(key.strip())
+            if match:
+                versions.add(".".join(match.groups()))
+    return versions
+
+
+def resolve_payload_agy_policy(
     manifest,
     *,
     supported=None,
     default_version: str | None = None,
-) -> tuple[str | None, str]:
-    """Derive `(min_agy_version, target_agy_version)` from a CRAGGemini manifest dict."""
+) -> dict:
+    """Derive kernel-compatible agy version policy from a CRAGGemini manifest dict.
+
+    Selection follows the kernel's declared capability/support metadata (canonical gates,
+    explicit supported/max/min/calibrated/feature versions, and packaged agy digest),
+    never by comparing `software_version` numbers.
+    """
     table = AGY_SUPPORTED if supported is None else supported
     fallback = AGY_DEFAULT_VERSION if default_version is None else default_version
+    if not table:
+        raise ValueError("no supported agy pins configured")
+
     min_version = None
-    candidates: list[str] = []
+    explicit_max = None
+    explicit_supported: list[str] = []
+    gate_versions: set[str] = set()
+    feature_versions: list[str] = []
+    digest_version = None
+    cli_version = None
+
     if isinstance(manifest, dict):
         proto_caps = manifest.get("protocol_capabilities")
         if not isinstance(proto_caps, dict):
@@ -158,51 +206,182 @@ def resolve_payload_agy_requirement(
             if isinstance(raw_min, str) and parse_agy_semver(raw_min) is not None:
                 min_version = raw_min.strip()
                 break
-        if signed_agy_member(manifest) is not None:
+        signed_member = signed_agy_member(manifest)
+        if signed_member is not None:
             if min_version and not agy_version_ge(SIGNED_AGY_VERSION, min_version):
-                raise ValueError(f"signed agy {SIGNED_AGY_VERSION} is below payload min_agy_version {min_version}")
-            return min_version, SIGNED_AGY_VERSION
+                raise ValueError(
+                    f"signed agy {SIGNED_AGY_VERSION} is below payload min_agy_version {min_version}"
+                )
+            return {
+                "min_version": min_version,
+                "max_version": SIGNED_AGY_VERSION,
+                "target_version": SIGNED_AGY_VERSION,
+                "require_target": True,
+                "allowed_versions": (SIGNED_AGY_VERSION,),
+                "signed_member": signed_member,
+            }
+        for raw_max in (manifest.get("max_agy_version"), proto_caps.get("max_agy_version")):
+            if isinstance(raw_max, str) and parse_agy_semver(raw_max) is not None:
+                explicit_max = raw_max.strip()
+                break
+        for raw_sup in (
+            manifest.get("supported_agy_versions"),
+            proto_caps.get("supported_agy_versions"),
+        ):
+            if isinstance(raw_sup, list):
+                parsed_list = [
+                    item.strip()
+                    for item in raw_sup
+                    if isinstance(item, str) and parse_agy_semver(item) is not None
+                ]
+                if parsed_list:
+                    explicit_supported = parsed_list
+                    break
+        gate_versions = _extract_manifest_gate_versions(manifest, proto_caps)
         for raw_pref in (
             manifest.get("calibrated_agy_version"),
             proto_caps.get("calibrated_agy_version"),
+            manifest.get("native_office_documents_min_agy_version"),
+            proto_caps.get("native_office_documents_min_agy_version"),
+            manifest.get("native_media_options_min_agy_version"),
+            proto_caps.get("native_media_options_min_agy_version"),
         ):
             if isinstance(raw_pref, str) and parse_agy_semver(raw_pref) is not None:
-                candidates.append(raw_pref.strip())
+                cleaned = raw_pref.strip()
+                if cleaned not in feature_versions:
+                    feature_versions.append(cleaned)
         sha_map = manifest.get("sha256")
         if isinstance(sha_map, dict):
             agy_sha = sha_map.get("agy")
             if isinstance(agy_sha, str) and re.fullmatch(r"[0-9a-f]{64}", agy_sha):
                 for ver, pin in table.items():
                     if agy_sha in (pin["unpatched_sha256"], pin["patched_sha256"]):
-                        candidates.append(ver)
+                        digest_version = ver
                         break
         raw_cli = manifest.get("cli_version")
         if isinstance(raw_cli, str) and parse_agy_semver(raw_cli) is not None:
-            candidates.append(raw_cli.strip())
-        if min_version is not None:
-            candidates.append(min_version)
+            cli_version = raw_cli.strip()
 
-    for cand in candidates:
-        if cand in table and (min_version is None or agy_version_ge(cand, min_version) is True):
-            return min_version, cand
+    def _within_bounds(ver: str) -> bool:
+        if min_version is not None and agy_version_ge(ver, min_version) is not True:
+            return False
+        if explicit_max is not None and agy_version_ge(explicit_max, ver) is not True:
+            return False
+        return True
 
-    if min_version is None:
-        if fallback in table:
-            return None, fallback
-        if table:
-            return None, max(table, key=lambda v: parse_agy_semver(v) or (0, 0, 0, False, ""))
-        raise ValueError("no supported agy pins configured")
+    if explicit_supported or gate_versions:
+        declared_pool = set(explicit_supported) if explicit_supported else set(gate_versions)
+        if not explicit_supported:
+            declared_pool.update(feature_versions)
+        compatible = sorted(
+            (v for v in table if v in declared_pool and _within_bounds(v)),
+            key=_semver_sort_key,
+            reverse=True,
+        )
+        if not compatible:
+            supported_list = ", ".join(table) or "none"
+            declared_list = ", ".join(sorted(declared_pool, key=_semver_sort_key, reverse=True))
+            raise ValueError(
+                f"no supported agy pin satisfies payload supported agy versions ({declared_list}) "
+                f"(supported: {supported_list})"
+            )
+        max_version = explicit_max if explicit_max is not None else compatible[0]
+        target_version = compatible[0]
+        return {
+            "min_version": min_version,
+            "max_version": max_version,
+            "target_version": target_version,
+            "require_target": True,
+            "allowed_versions": tuple(compatible),
+            "signed_member": None,
+        }
 
-    compatible = [v for v in table if agy_version_ge(v, min_version) is True]
+    # Pre-canonical-gate / minimal manifest path.
+    compatible = sorted(
+        (v for v in table if _within_bounds(v)),
+        key=_semver_sort_key,
+        reverse=True,
+    )
     if not compatible:
         supported_list = ", ".join(table) or "none"
         raise ValueError(
             f"no supported agy pin satisfies payload min_agy_version {min_version} "
             f"(supported: {supported_list})"
         )
-    if fallback in compatible:
-        return min_version, fallback
-    return min_version, max(compatible, key=lambda v: parse_agy_semver(v) or (0, 0, 0, False, ""))
+
+    candidates: list[str] = []
+    for cand in (*feature_versions, digest_version, cli_version, min_version):
+        if cand is not None and cand not in candidates:
+            candidates.append(cand)
+
+    target_version = None
+    for cand in candidates:
+        if cand in compatible:
+            target_version = cand
+            break
+    if target_version is None:
+        target_version = fallback if fallback in compatible else compatible[0]
+
+    require_target = bool(
+        feature_versions
+        and any(
+            v in compatible
+            and (min_version is None or agy_version_ge(v, min_version) is True)
+            and v == target_version
+            and (min_version is None or v != min_version)
+            for v in feature_versions
+        )
+    )
+    return {
+        "min_version": min_version,
+        "max_version": explicit_max,
+        "target_version": target_version,
+        "require_target": require_target,
+        "allowed_versions": tuple(compatible),
+        "signed_member": None,
+    }
+
+
+def agy_version_satisfies_policy(
+    version: str | None,
+    policy: dict | None,
+    *,
+    strict_target: bool = False,
+) -> bool:
+    """Check whether an installed supported agy version satisfies `policy`."""
+    if not isinstance(version, str) or parse_agy_semver(version) is None:
+        return False
+    if not isinstance(policy, dict):
+        return True
+    allowed = policy.get("allowed_versions")
+    if allowed and version not in allowed:
+        return False
+    min_ver = policy.get("min_version")
+    if min_ver is not None and agy_version_ge(version, min_ver) is not True:
+        return False
+    max_ver = policy.get("max_version")
+    if max_ver is not None and agy_version_ge(max_ver, version) is not True:
+        return False
+    if strict_target and policy.get("require_target"):
+        target = policy.get("target_version")
+        if target is not None and version != target:
+            return False
+    return True
+
+
+def resolve_payload_agy_requirement(
+    manifest,
+    *,
+    supported=None,
+    default_version: str | None = None,
+) -> tuple[str | None, str]:
+    """Derive `(min_agy_version, target_agy_version)` from a CRAGGemini manifest dict."""
+    policy = resolve_payload_agy_policy(
+        manifest,
+        supported=supported,
+        default_version=default_version,
+    )
+    return policy["min_version"], policy["target_version"]
 
 
 class SignatureNotFound(LookupError):
