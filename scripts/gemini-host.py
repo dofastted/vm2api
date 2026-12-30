@@ -5958,7 +5958,7 @@ class NativeAgy(Agy):
             str(license_dir),
             "/run/kin/crag-license",
         ]
-        crag_mount_dir = self.host._resolve_sandbox_crag_host_dir()
+        crag_mount_dir = self.host._resolve_sandbox_crag_host_dir(uid=self.uid)
         if crag_mount_dir is not None:
             crag_mounts.extend(
                 [
@@ -6942,7 +6942,7 @@ class CragDaemonShard:
             str(license_dir),
             "/run/kin/crag-license",
         ]
-        crag_mount_dir = self.host._resolve_sandbox_crag_host_dir()
+        crag_mount_dir = self.host._resolve_sandbox_crag_host_dir(uid=self.uid)
         if crag_mount_dir is not None:
             crag_mounts.extend(
                 [
@@ -9165,7 +9165,10 @@ class Host:
         self.payload_state = "installed"
         return {"kernel_version": self.payload_version}
 
-    def _crag_host_bind_mount_target(self):
+    def _crag_host_bind_mount_target(self, uid=None):
+        target_uid = uid if uid is not None else getattr(self, "uid_base", None)
+        if target_uid is None:
+            return None
         candidates = []
         sock = getattr(self, "socket_path", None)
         if isinstance(sock, Path):
@@ -9181,15 +9184,15 @@ class Host:
                     continue
                 if require_root_owner and (info.st_uid != 0 or (info.st_mode & 0o022)):
                     continue
-                ancestors_ok, _ = _path_access_for_uid(base, self.uid_base)
-                if not ancestors_ok or not _uid_can_mode(info, self.uid_base, need_exec=True):
+                ancestors_ok, _ = _path_access_for_uid(base, target_uid)
+                if not ancestors_ok or not _uid_can_mode(info, target_uid, need_exec=True):
                     continue
             except OSError:
                 continue
             return base / "crag-host-mount" / "public"
         return None
 
-    def _ensure_crag_host_bind_mount(self, src):
+    def _ensure_crag_host_bind_mount(self, src, *, uid=None):
         if not isinstance(src, Path) or not src.is_absolute():
             raise Failure(503, "gemini_crag_host_dir_missing")
         try:
@@ -9202,7 +9205,7 @@ class Host:
             raise Failure(503, "gemini_crag_host_dir_missing")
         if os.geteuid() == 0 and (src_info.st_uid != 0 or (src_info.st_mode & 0o022)):
             raise Failure(503, "gemini_crag_host_dir_permission_denied")
-        dst = self._crag_host_bind_mount_target()
+        dst = self._crag_host_bind_mount_target(uid=uid)
         if dst is None:
             raise Failure(503, "gemini_crag_host_dir_permission_denied")
         mount_parent = dst.parent
@@ -9305,17 +9308,20 @@ class Host:
                 except (OSError, subprocess.SubprocessError):
                     pass
 
-    def _resolve_sandbox_crag_host_dir(self, *, strict=False):
+    def _resolve_sandbox_crag_host_dir(self, *, strict=False, uid=None):
         src = getattr(self, "crag_host_dir", None)
         if src is None:
             return None
+        target_uid = uid if uid is not None else getattr(self, "uid_base", None)
+        if target_uid is None:
+            return src if src.is_dir() else None
         lock = getattr(self, "_crag_host_mount_lock", None)
         if lock is None:
             lock = threading.Lock()
             self._crag_host_mount_lock = lock
         with lock:
             try:
-                ancestors_ok, target_ok = _path_access_for_uid(src, self.uid_base)
+                ancestors_ok, target_ok = _path_access_for_uid(src, target_uid)
             except FileNotFoundError:
                 if strict:
                     try:
@@ -9340,7 +9346,7 @@ class Host:
                 return src
             if not ancestors_ok and os.geteuid() == 0 and sys.platform == "linux":
                 try:
-                    return self._ensure_crag_host_bind_mount(src)
+                    return self._ensure_crag_host_bind_mount(src, uid=target_uid)
                 except (Failure, OSError, subprocess.SubprocessError):
                     if strict:
                         raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
@@ -12853,7 +12859,7 @@ class Host:
                 "--tmpfs",
                 "/tmp",
             ]
-            crag_mount_dir = self._resolve_sandbox_crag_host_dir()
+            crag_mount_dir = self._resolve_sandbox_crag_host_dir(uid=uid)
             if crag_mount_dir is not None:
                 bwrap_args.extend(
                     [

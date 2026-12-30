@@ -396,7 +396,7 @@ class SandboxProbeTests(unittest.TestCase):
             mount_target = run_dir / "crag-host-mount" / "public"
             mount_cmds = []
 
-            def fake_ensure_bind(src):
+            def fake_ensure_bind(src, *, uid=None):
                 mount_cmds.append(src)
                 mount_target.parent.mkdir(parents=True, mode=0o711, exist_ok=True)
                 mount_target.parent.chmod(0o711)
