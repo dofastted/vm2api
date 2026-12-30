@@ -2,6 +2,7 @@
 
 use crate::auth::{AuthContext, AuthKind};
 use crate::body::read_json_body;
+use crate::jscompat_local::iso_from_ms;
 use crate::response::{fail_body, json};
 use crate::routes::spec::Method;
 use crate::state::PanelState;
@@ -144,20 +145,20 @@ pub(crate) fn terms_document() -> Value {
         "lawyer_reviewed": false,
         "sections": [
             {
-                "title": "这是什么",
-                "text": "Sign in with ChatGPT 会授权本系统使用你的 ChatGPT 账号套餐额度。此功能不是 OpenAI 官方产品，也不代表 OpenAI 背书。"
+                "title": "这是什么与当前状态",
+                "text": "Sign in with ChatGPT 用于把你的 ChatGPT 账号连接到本系统。vm2api 当前的 SIWC 只支持登录和凭据续期，不能处理推理请求，也不提供通过 SIWC 调用 ChatGPT 套餐额度的能力。同意本条款不代表功能已经可用。本系统不是 OpenAI 官方产品，也不代表 OpenAI 背书。官方条款第 1 节要求 Authentication Token 只能持久保存在你本人控制的本地环境，不得保存在远程或托管环境。当前 vm2api 的登录和续期实现会把 SIWC 凭据保存在服务端槽位文件中，因此这一现状与官方本地保存要求存在冲突。"
             },
             {
-                "title": "你需要知道的风险",
-                "text": "账号池化、多账号轮换或替他人使用账号，可能违反 OpenAI 条款。你的账号可能被限制、暂停或封禁，套餐费用也可能无法退款。"
+                "title": "第 3.1 节的明确禁止",
+                "text": "官方条款第 3.1 节明确禁止本系统启用或鼓励以下行为：创建多个账号、拆分套餐用量、轮换账号或绕过用量限制；把套餐用量或 Authentication Token 放入号池、转让、转售、赠送或共享；用一个用户的订阅处理另一个用户的请求；向其他工具或无关请求提供通用 API；为使用该套餐额度向用户收费，或要求用户升级到付费版应用。"
             },
             {
-                "title": "你的责任",
-                "text": "请只使用你自己的账号或已获授权的账号。替他人操作前，请先向对方说明上述风险。"
+                "title": "只能服务本人和已连接应用",
+                "text": "请求只能来自认证用户本人控制的本地运行环境，或来自认证用户本人控制的远程运行环境。请求只能用于认证用户本人的活动，或用于认证用户明确授权的自动化。后台运行前必须取得该用户的明确同意，其他用户的活动不得触发请求。SIWC 只能服务已连接的本系统，不能作为供其他工具或无关请求调用的通用接口。"
             },
             {
-                "title": "保存、撤回与删除",
-                "text": "系统会保存 SIWC 授权凭据和必要的授权元数据。授权凭据保存在服务端对应槽位的受保护凭据文件中，面板记录只保存必要的非令牌元数据，用于识别账号和刷新凭据。你可以在面板清除凭据，或在 ChatGPT 侧撤销授权来删除或使凭据失效。撤回本条款同意会停止新的 SIWC 上号、回调提交和调度准入，但不会删除已有凭据，已有凭据的续期和现有保活任务会继续运行。"
+                "title": "保存、撤回与官方执行",
+                "text": "当前系统会保存 SIWC 授权凭据和必要的授权元数据。授权凭据保存在服务端对应槽位的受保护凭据文件中，面板记录只保存必要的非令牌元数据，用于识别账号和刷新凭据。你可以在面板清除凭据，或在 ChatGPT 侧撤销授权来删除或使凭据失效。撤回本条款同意会停止新的 SIWC 上号、回调提交和调度准入，但不会删除已有凭据，已有凭据的续期和现有保活任务会继续运行。按照官方条款第 7 节，OpenAI 可能因违反条款，或出于安全、保障或滥用风险，暂停或停用本应用的 SIWC 访问。账号或应用访问也可能受到限制，是否退款取决于适用条款，系统不承诺退款。"
             }
         ],
         "confirmation": CONFIRMATION,
@@ -180,11 +181,8 @@ fn response_data(record: &ConsentRecord) -> Value {
 }
 
 async fn load_record(state: &PanelState, auth: &AuthContext) -> Result<ConsentRecord, Response> {
-    let Some(data) = state.data.as_ref() else {
-        return Err(storage_unavailable());
-    };
-    data.store
-        .settings()
+    state
+        .settings
         .get(&settings_key(auth))
         .await
         .map(record_from_value)
@@ -241,21 +239,17 @@ async fn accept_terms(
             ),
         );
     }
-    let Some(data) = state.data.as_ref() else {
-        return storage_unavailable();
-    };
-    let now = data.store.now_iso();
+    let now = iso_from_ms(state.now());
     let record = ConsentRecord {
         accepted_version: Some(CURRENT_VERSION.to_owned()),
-        accepted_at: Some(now),
+        accepted_at: Some(now.clone()),
         accepted_by: Some(actor_name(&auth)),
         withdrawn_at: None,
         withdrawn_by: None,
     };
-    if data
-        .store
-        .settings()
-        .set(&settings_key(&auth), &record_value(&record))
+    if state
+        .settings
+        .set(&settings_key(&auth), &record_value(&record), &now)
         .await
         .is_err()
     {
@@ -271,24 +265,21 @@ async fn withdraw_terms(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Response {
-    let Some(data) = state.data.as_ref() else {
-        return storage_unavailable();
-    };
-    let previous = match data.store.settings().get(&settings_key(&auth)).await {
+    let previous = match state.settings.get(&settings_key(&auth)).await {
         Ok(value) => record_from_value(value),
         Err(_) => return storage_unavailable(),
     };
+    let now = iso_from_ms(state.now());
     let record = ConsentRecord {
         accepted_version: previous.accepted_version,
         accepted_at: previous.accepted_at,
         accepted_by: previous.accepted_by,
-        withdrawn_at: Some(data.store.now_iso()),
+        withdrawn_at: Some(now.clone()),
         withdrawn_by: Some(actor_name(&auth)),
     };
-    if data
-        .store
-        .settings()
-        .set(&settings_key(&auth), &record_value(&record))
+    if state
+        .settings
+        .set(&settings_key(&auth), &record_value(&record), &now)
         .await
         .is_err()
     {
@@ -304,10 +295,226 @@ async fn withdraw_terms(
 mod tests {
     use super::{
         CONFIRMATION, CURRENT_VERSION, ConsentRecord, actor_name, is_siwc_request, is_usable,
-        terms_document,
+        record_value, settings_key, terms_document,
     };
     use crate::auth::AuthContext;
-    use serde_json::json;
+    use crate::config::{Env, PanelConfig};
+    use crate::handlers::RequestMeta;
+    use crate::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+    use crate::node_headers::NodeHeaders;
+    use crate::state::{PanelState, PanelStateBuilder};
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers, SettingsStore, StoreError};
+    use async_trait::async_trait;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::routing::{get, post};
+    use http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+    use vm2_slot::jscompat_local::json::JsValue;
+    use vm2_slot::json_bridge::from_serde;
+
+    struct EmptySlotData;
+
+    #[async_trait]
+    impl SlotDataSource for EmptySlotData {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+
+        async fn inputs(&self, _: &[Value], _: bool) -> ListInputs {
+            ListInputs::default()
+        }
+    }
+
+    struct FailingSettings;
+
+    #[async_trait]
+    impl SettingsStore for FailingSettings {
+        async fn get(&self, _: &str) -> Result<Option<Value>, StoreError> {
+            Err(StoreError::Unavailable("terms test outage".to_owned()))
+        }
+
+        async fn set(&self, _: &str, _: &Value, _: &str) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("terms test outage".to_owned()))
+        }
+
+        async fn remove(&self, _: &str) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable("terms test outage".to_owned()))
+        }
+    }
+
+    fn state_with(
+        settings: Arc<dyn SettingsStore>,
+        slots: Option<Arc<SlotsService>>,
+    ) -> PanelState {
+        let builder = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([("VM2API_ADMIN_USER", "admin")])),
+            settings,
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        );
+        match slots {
+            Some(slots) => builder.slots(slots).build(),
+            None => builder.build(),
+        }
+    }
+
+    fn test_router(state: PanelState) -> Router {
+        Router::new()
+            .route("/api/panel/siwc/terms", get(super::get_terms))
+            .route("/api/panel/siwc/terms/accept", post(super::accept_terms))
+            .route(
+                "/api/panel/siwc/terms/withdraw",
+                post(super::withdraw_terms),
+            )
+            .route(
+                "/api/panel/vms/:id/oauth/generate-auth-url",
+                post(crate::handlers::slots::credw::authlink::generate_auth_url),
+            )
+            .route(
+                "/api/panel/vms/:id/oauth/exchange-code",
+                post(crate::handlers::slots::credw::authlink::exchange_code),
+            )
+            .route(
+                "/api/panel/vms/:id/schedulable",
+                post(crate::handlers::slots::sched::schedulable),
+            )
+            .route(
+                "/api/panel/vms/:id",
+                axum::routing::patch(crate::handlers::slots::patch::patch_vm),
+            )
+            .with_state(state)
+    }
+
+    fn lifecycle_root(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "siwc-terms-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("vms")).expect("create test vms directory");
+        root
+    }
+
+    fn write_vm(lifecycle: &vm2_slot::lifecycle::SlotLifecycle, id: &str, vm: Value) {
+        let vm = match from_serde(&vm) {
+            JsValue::Object(vm) => vm,
+            _ => panic!("test vm must be an object"),
+        };
+        lifecycle.deps.store.write(id, &vm).expect("write test vm");
+    }
+
+    fn route_cases() -> [(Method, &'static str, Value); 4] {
+        [
+            (
+                Method::POST,
+                "/api/panel/vms/vm-siwc/oauth/generate-auth-url",
+                json!({"flavor":"siwc"}),
+            ),
+            (
+                Method::POST,
+                "/api/panel/vms/vm-siwc/oauth/exchange-code",
+                json!({"flavor":"siwc","code":"callback-code","callback":"http://127.0.0.1:1455/auth/callback?code=x&state=y"}),
+            ),
+            (
+                Method::POST,
+                "/api/panel/vms/vm-siwc/schedulable",
+                json!({"schedulable":true}),
+            ),
+            (
+                Method::PATCH,
+                "/api/panel/vms/vm-siwc",
+                json!({"schedulable":true}),
+            ),
+        ]
+    }
+
+    async fn call(
+        router: &Router,
+        method: Method,
+        path: &str,
+        body: Value,
+        auth: &AuthContext,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build test request");
+        request.extensions_mut().insert(auth.clone());
+        request.extensions_mut().insert(RequestMeta {
+            method: method.to_string(),
+            raw_url: path.to_owned(),
+            path: path.to_owned(),
+            search: String::new(),
+            headers: NodeHeaders::default(),
+            remote_addr: None,
+            encrypted: false,
+        });
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("route response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("read route response")
+            .to_bytes();
+        let body = serde_json::from_slice(&bytes).expect("JSON route response");
+        (status, body)
+    }
+
+    fn assert_terms_required(status: StatusCode, body: &Value) {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "siwc_terms_required");
+    }
+
+    fn assert_not_terms_required(status: StatusCode, body: &Value) {
+        assert!(
+            !(status == StatusCode::FORBIDDEN && body["error"]["code"] == "siwc_terms_required")
+        );
+    }
+
+    fn siwc_slots(root: &std::path::Path) -> Arc<SlotsService> {
+        let lifecycle =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::test_lifecycle(root);
+        write_vm(
+            &lifecycle,
+            "vm-siwc",
+            json!({
+                "id":"vm-siwc",
+                "platform":"openai",
+                "status":"running",
+                "schedulable":false,
+                "codex":{"siwc":{"subject":"test-subject"}}
+            }),
+        );
+        write_vm(
+            &lifecycle,
+            "vm-codex",
+            json!({
+                "id":"vm-codex",
+                "platform":"openai",
+                "status":"running",
+                "schedulable":false,
+                "codex":{"account_id":"ordinary-codex"}
+            }),
+        );
+        Arc::new(
+            SlotsService::new(Arc::new(EmptySlotData), Arc::new(|| 0)).with_lifecycle(lifecycle),
+        )
+    }
 
     #[test]
     fn current_version_and_confirmation_are_fixed() {
@@ -319,6 +526,20 @@ mod tests {
             terms_document()["sections"].as_array().map(Vec::len),
             Some(4)
         );
+        let sections = terms_document()["sections"].clone();
+        let text = serde_json::to_string(&sections).expect("serialize terms sections");
+        for phrase in [
+            "轮换账号或绕过用量限制",
+            "把套餐用量或 Authentication Token 放入号池、转让、转售、赠送或共享",
+            "用一个用户的订阅处理另一个用户的请求",
+            "向其他工具或无关请求提供通用 API",
+            "为使用该套餐额度向用户收费",
+            "只能持久保存在你本人控制的本地环境",
+            "不能处理推理请求",
+            "第 7 节",
+        ] {
+            assert!(text.contains(phrase), "terms must contain {phrase}");
+        }
     }
 
     #[test]
@@ -358,5 +579,112 @@ mod tests {
     fn master_and_integration_acceptors_are_recorded_separately() {
         assert_eq!(actor_name(&AuthContext::master()), "master");
         assert_eq!(actor_name(&AuthContext::integration()), "integration");
+    }
+
+    #[tokio::test]
+    async fn siwc_routes_require_current_terms_until_acceptance() {
+        let root = lifecycle_root("gate");
+        let settings = Arc::new(MemorySettings::new());
+        let state = state_with(settings.clone(), Some(siwc_slots(&root)));
+        let router = test_router(state);
+        let auth = AuthContext::master();
+
+        let records = [
+            ("unconsented", None),
+            (
+                "withdrawn",
+                Some(ConsentRecord {
+                    accepted_version: Some(CURRENT_VERSION.to_owned()),
+                    accepted_at: Some("2026-12-30T00:00:00.000Z".to_owned()),
+                    accepted_by: Some("master".to_owned()),
+                    withdrawn_at: Some("2026-12-30T00:01:00.000Z".to_owned()),
+                    withdrawn_by: Some("master".to_owned()),
+                }),
+            ),
+            (
+                "old-version",
+                Some(ConsentRecord {
+                    accepted_version: Some("2026-12-29".to_owned()),
+                    accepted_at: Some("2026-12-29T00:00:00.000Z".to_owned()),
+                    accepted_by: Some("master".to_owned()),
+                    ..ConsentRecord::default()
+                }),
+            ),
+        ];
+        for (label, record) in records {
+            let mut rows = BTreeMap::new();
+            if let Some(record) = record {
+                rows.insert(
+                    settings_key(&auth),
+                    serde_json::to_string(&record_value(&record)).expect("serialize record"),
+                );
+            }
+            settings.replace_all(rows);
+            for (method, path, body) in route_cases() {
+                let (status, body) = call(&router, method, path, body, &auth).await;
+                assert_terms_required(status, &body);
+                assert_eq!(
+                    body["error"]["code"], "siwc_terms_required",
+                    "{label} {path}"
+                );
+            }
+        }
+
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/panel/siwc/terms/accept",
+            json!({"version":CURRENT_VERSION,"confirmation":CONFIRMATION}),
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["usable"], true);
+        for (method, path, body) in route_cases() {
+            let (status, body) = call(&router, method, path, body, &auth).await;
+            assert_not_terms_required(status, &body);
+        }
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn ordinary_codex_routes_do_not_use_siwc_gate() {
+        let root = lifecycle_root("codex");
+        let state = state_with(Arc::new(MemorySettings::new()), Some(siwc_slots(&root)));
+        let router = test_router(state);
+        let auth = AuthContext::master();
+        for (path, body) in [
+            (
+                "/api/panel/vms/vm-codex/oauth/generate-auth-url",
+                json!({"flavor":"codex"}),
+            ),
+            (
+                "/api/panel/vms/vm-codex/oauth/exchange-code",
+                json!({"flavor":"codex","code":"callback-code"}),
+            ),
+        ] {
+            let (status, body) = call(&router, Method::POST, path, body, &auth).await;
+            assert_not_terms_required(status, &body);
+        }
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn terms_routes_return_storage_unavailable() {
+        let state = state_with(Arc::new(FailingSettings), None);
+        let router = test_router(state);
+        let auth = AuthContext::master();
+        for (method, path, body) in [
+            (Method::GET, "/api/panel/siwc/terms", json!({})),
+            (
+                Method::POST,
+                "/api/panel/vms/vm-siwc/oauth/generate-auth-url",
+                json!({"flavor":"siwc"}),
+            ),
+        ] {
+            let (status, body) = call(&router, method, path, body, &auth).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], "siwc_terms_storage_unavailable");
+        }
     }
 }
