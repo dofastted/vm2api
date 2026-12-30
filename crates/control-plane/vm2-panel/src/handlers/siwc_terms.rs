@@ -372,19 +372,19 @@ mod tests {
                 post(super::withdraw_terms),
             )
             .route(
-                "/api/panel/vms/:id/oauth/generate-auth-url",
+                "/api/panel/vms/{id}/oauth/generate-auth-url",
                 post(crate::handlers::slots::credw::authlink::generate_auth_url),
             )
             .route(
-                "/api/panel/vms/:id/oauth/exchange-code",
+                "/api/panel/vms/{id}/oauth/exchange-code",
                 post(crate::handlers::slots::credw::authlink::exchange_code),
             )
             .route(
-                "/api/panel/vms/:id/schedulable",
+                "/api/panel/vms/{id}/schedulable",
                 post(crate::handlers::slots::sched::schedulable),
             )
             .route(
-                "/api/panel/vms/:id",
+                "/api/panel/vms/{id}",
                 axum::routing::patch(crate::handlers::slots::patch::patch_vm),
             )
             .with_state(state)
