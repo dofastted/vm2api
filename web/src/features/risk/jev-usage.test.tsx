@@ -512,6 +512,8 @@ describe('JEV single enable switch, provider single-select, and prescreen remova
       expect(longCtxAndNotice).toContain(
         'data-testid="jev-legacy-mixed-notice"'
       )
+      expect(longCtxAndNotice).toContain('data-testid="jev-legacy-mixed-save"')
+      expect(longCtxAndNotice).toContain('保存新格式')
       expect(longCtxAndNotice).toContain('已自动隔离升级前的混用服务商配置')
       expect(longCtxAndNotice).toContain('https://jevtest.tersemind.cn')
     } finally {

@@ -120,6 +120,44 @@ type EndpointForm = {
 type ProviderDraft = {
   forms: EndpointForm[]
   model: string
+  typesafe_long_context?: boolean
+}
+
+function providerDraftDiffers(
+  pid: JevProviderId,
+  cached: ProviderDraft,
+  data: JevInterceptConfig | undefined
+) {
+  if (!data) return true
+  const isSavedActive = (data.provider || 'jev') === pid
+  const savedBaseList = savedBasesForProvider(data, pid)
+  const currentBases = cached.forms
+    .map((form) => form.base_url.trim())
+    .filter(Boolean)
+  if (
+    savedBaseList.filter((b) => b.trim()).join('\n') !== currentBases.join('\n')
+  ) {
+    return true
+  }
+  if (
+    cached.forms.some(
+      (form) => form.clearSaved || form.keys.some((key) => key.trim())
+    )
+  ) {
+    return true
+  }
+  const savedModel = isSavedActive
+    ? data.model || ''
+    : data.provider_profiles?.[pid]?.model || ''
+  if ((cached.model || '') !== savedModel) return true
+  if (
+    pid === 'jev' &&
+    isSavedActive &&
+    cached.typesafe_long_context !== (data.typesafe_long_context === true)
+  ) {
+    return true
+  }
+  return false
 }
 
 type ProbeRow = {
@@ -377,7 +415,13 @@ export function ModelSettings({
     if (!draft || !forms || nextProvider === activeProvider) return
     const nextDrafts: Partial<Record<JevProviderId, ProviderDraft>> = {
       ...providerDrafts,
-      [activeProvider]: { forms, model: draft.model || '' },
+      [activeProvider]: {
+        forms,
+        model: draft.model || '',
+        ...(activeProvider === 'jev'
+          ? { typesafe_long_context: draft.typesafe_long_context === true }
+          : {}),
+      },
     }
     setProviderDrafts(nextDrafts)
     const cached = nextDrafts[nextProvider]
@@ -391,13 +435,19 @@ export function ModelSettings({
     const nextModel =
       cached?.model ??
       (savedProfile?.model || defaultModelForProvider(nextProvider))
+    const nextLongContext =
+      nextProvider === 'jev'
+        ? (cached?.typesafe_long_context ??
+          ((q.data?.provider || 'jev') === 'jev'
+            ? q.data?.typesafe_long_context === true
+            : false))
+        : false
     setForms(nextForms)
     setDraft({
       ...draft,
       provider: nextProvider,
       model: nextModel,
-      typesafe_long_context:
-        nextProvider === 'jev' ? draft.typesafe_long_context : false,
+      typesafe_long_context: nextLongContext,
     })
   }
 
@@ -576,7 +626,7 @@ export function ModelSettings({
           provider: activeProvider,
           base_url: base,
           api_key: typed,
-          timeout_ms: Number(draft?.timeout_ms) || 4000,
+          timeout_ms: Number(timeoutMs) || 4000,
         }),
       })
     },
@@ -585,7 +635,13 @@ export function ModelSettings({
       setListed(ids)
       setDraft((prev) => {
         if (!prev || prev.model.trim()) return prev
-        const pick = (ids.includes('jev-latest') ? 'jev-latest' : ids[0]) || ''
+        const preferred = defaultModelForProvider(prev.provider || 'jev')
+        const pick =
+          (preferred && ids.includes(preferred)
+            ? preferred
+            : ids.includes('jev-latest')
+              ? 'jev-latest'
+              : ids[0]) || ''
         return pick ? { ...prev, model: pick } : prev
       })
       toast.success(
@@ -706,7 +762,7 @@ export function ModelSettings({
 
   const providerBadgeText = (pid: JevProviderId) => {
     const cached = providerDrafts[pid]
-    if (cached) {
+    if (cached && providerDraftDiffers(pid, cached, q.data)) {
       const count = cached.forms.filter((f) => f.base_url.trim()).length
       return count > 0 ? '已编辑草稿' : null
     }
@@ -771,16 +827,34 @@ export function ModelSettings({
         <div
           role='status'
           data-testid='jev-legacy-mixed-notice'
-          className='flex items-start gap-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs leading-5 text-foreground'
+          className='flex flex-col gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs leading-5 text-foreground sm:flex-row sm:items-start sm:justify-between'
         >
-          <AlertTriangle
-            className='mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400'
-            aria-hidden='true'
-          />
-          <div className='min-w-0 space-y-1'>
-            <p className='font-medium'>已自动隔离升级前的混用服务商配置</p>
-            <p className='text-muted-foreground'>{legacyMixedNotice.message}</p>
+          <div className='flex min-w-0 items-start gap-2.5'>
+            <AlertTriangle
+              className='mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400'
+              aria-hidden='true'
+            />
+            <div className='min-w-0 space-y-1'>
+              <p className='font-medium'>已自动隔离升级前的混用服务商配置</p>
+              <p className='text-muted-foreground'>
+                {legacyMixedNotice.message}
+              </p>
+            </div>
           </div>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            data-testid='jev-legacy-mixed-save'
+            className='shrink-0 cursor-pointer self-start'
+            loading={save.isPending}
+            disabled={save.isPending || !!saveBlockedReason}
+            onClick={() => {
+              if (!saveBlockedReason) save.mutate()
+            }}
+          >
+            保存新格式
+          </Button>
         </div>
       ) : null}
 
@@ -1044,7 +1118,11 @@ export function ModelSettings({
                         </Tooltip>
                         <DropdownMenuContent align='end'>
                           <DropdownMenuItem
-                            disabled={!savedKeys.length || resumeKeys.isPending}
+                            disabled={
+                              activeProvider !== (q.data?.provider || 'jev') ||
+                              !savedKeys.length ||
+                              resumeKeys.isPending
+                            }
                             onSelect={() => resumeKeys.mutate(undefined)}
                           >
                             恢复调用

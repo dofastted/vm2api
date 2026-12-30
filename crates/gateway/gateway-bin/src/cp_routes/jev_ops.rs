@@ -249,6 +249,8 @@ fn pick_probe_keys(
     let effective_provider = req_provider.unwrap_or_else(|| {
         if !decision.is_empty() && is_safe_jev_url(&decision) {
             SAFE_JEV_PROVIDER
+        } else if cfg.provider == SAFE_JEV_PROVIDER {
+            "jev"
         } else {
             cfg.provider
         }
@@ -1194,6 +1196,35 @@ mod tests {
             )
             .is_err()
         );
+
+        // When active stored provider is safe_jev and caller omits `provider` while targeting
+        // TypeSafe, effective_provider must NOT stay "safe_jev" (must resolve to "jev" + TypeSafe key).
+        let sj_active_stored = to_js(&json!({
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-safejev-9999"],
+            "provider_profiles": {
+                "jev": {
+                    "base_url": "https://api.typesafe.ai",
+                    "api_keys": ["sk-typesafe-1111"],
+                    "model": "jev-latest"
+                }
+            }
+        }));
+        let sj_norm = read_jev_config(&builtins, Some(&sj_active_stored));
+        let sj_cfg = JevConfig::from_normalized(&sj_norm);
+        let ts_from_sj = pick_probe_keys(
+            &sj_norm,
+            &sj_cfg,
+            None,
+            Some("https://api.typesafe.ai"),
+            None,
+            None,
+        )
+        .expect("probe typesafe with omitted provider when safe_jev active");
+        assert_eq!(ts_from_sj.provider, "jev");
+        assert_eq!(ts_from_sj.keys, vec!["sk-typesafe-1111"]);
     }
 
     #[tokio::test]

@@ -1750,6 +1750,90 @@ fn legacy_mixed_config_upgrade_keeps_active_provider_and_enabled_isolates_foreig
         Some(1),
         "separated Safe-JEV key must survive save"
     );
+
+    // Case 4: Legacy mixed config with `provider: "jev"` AND `safe_jev.feedback_enabled: true`
+    // must report `feedback_enabled: false` on read, allow partial PUTs (e.g. timeout/rules)
+    // without falsely failing feedback validation, and still reject explicitly re-enabling feedback.
+    let legacy_jev_with_feedback = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-1", "https://jevtest.tersemind.cn sk-sj-1"],
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}",
+                "feedback_enabled": true,
+                "feedback_api_key_ids": ["ak-1"]
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let pub4 = public_jev_config(&builtins, Some(&legacy_jev_with_feedback));
+    assert_eq!(
+        pub4.get("safe_jev").and_then(|s| s.get("feedback_enabled")),
+        Some(&Value::Bool(false)),
+        "inactive Safe-JEV feedback must read as disabled when active provider is jev"
+    );
+    let PatchOutcome::Applied {
+        public: pub4_saved, ..
+    } = apply_jev_patch(
+        &builtins,
+        Some(&legacy_jev_with_feedback),
+        &json::parse(r#"{"timeout_ms":4800}"#).unwrap(),
+    )
+    else {
+        panic!("partial PUT on legacy mixed jev config with stale feedback_enabled must succeed");
+    };
+    assert!(pub4_saved.get("legacy_mixed_notice").is_none());
+    assert!(
+        matches!(
+            apply_jev_patch(
+                &builtins,
+                Some(&legacy_jev_with_feedback),
+                &json::parse(r#"{"safe_jev":{"feedback_enabled":true}}"#).unwrap(),
+            ),
+            PatchOutcome::Invalid(_)
+        ),
+        "explicitly requesting feedback_enabled=true on non-Safe-JEV must still be rejected"
+    );
+
+    // Case 5: Legacy mixed config where `provider: "safe_jev"` had ONLY non-Safe-JEV endpoints:
+    // active_endpoints_empty=true, and switching back to `jev` recovers the separated TypeSafe key.
+    let legacy_sj_only_other = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-only"],
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let pub5 = public_jev_config(&builtins, Some(&legacy_sj_only_other));
+    assert_eq!(
+        pub5.get("legacy_mixed_notice")
+            .and_then(|n| n.get("active_endpoints_empty")),
+        Some(&Value::Bool(true))
+    );
+    let PatchOutcome::Applied { stored: s5, .. } = apply_jev_patch(
+        &builtins,
+        Some(&legacy_sj_only_other),
+        &json::parse(
+            r#"{"provider":"jev","endpoints":[{"base_url":"https://api.typesafe.ai","from_base_url":"https://api.typesafe.ai"}]}"#,
+        )
+        .unwrap(),
+    )
+    else {
+        panic!("switching back to jev from active_endpoints_empty legacy safe_jev must recover key");
+    };
+    let cfg5 = JevConfig::from_normalized(&s5);
+    assert_eq!(cfg5.provider, "jev");
+    assert!(cfg5.enabled);
+    assert_eq!(cfg5.api_keys, vec![w("sk-ts-only")]);
 }
 
 #[tokio::test]

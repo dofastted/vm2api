@@ -1116,7 +1116,10 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     if let Some(fb) = normalize_fallback_value(get(raw, "fallback")) {
         o.set("fallback", fb);
     }
-    let safe_jev = normalize_safe_jev_config(get(raw, "safe_jev"));
+    let mut safe_jev = normalize_safe_jev_config(get(raw, "safe_jev"));
+    if provider != SAFE_JEV_PROVIDER {
+        safe_jev.feedback_enabled = false;
+    }
     if !safe_jev.is_default() {
         o.set("safe_jev", safe_jev.to_stored_value());
     }
