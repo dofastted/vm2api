@@ -314,11 +314,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exhaustive disjoint partition of workspace tests (together with gateway-bin
-        # bins/integration tests + doc-tests in rust-gateway). Each shard runs on its
-        # own PostgreSQL 18; panel-cp groups vm2-panel with its 7 dependent crates so
-        # workspace-rest never compiles vm2-panel and panel-cp shares gateway-bin's
-        # exact Cargo feature set.
+        # Exhaustive disjoint 5-shard partition of workspace tests (paired with the
+        # remaining gateway-bin bin/integration tests and workspace doc-tests in
+        # rust-gateway). Each shard runs on its own PostgreSQL 18; panel-cp groups
+        # vm2-panel with its 7 dependent crates so workspace-rest never compiles
+        # vm2-panel, and pg-stores hosts proxy-daemon to keep socket2/all out of
+        # workspace-rest.
         include:
           - shard: gateway-bin-unit
             cmd: 'cargo nextest run --locked -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
