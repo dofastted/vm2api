@@ -3540,6 +3540,26 @@ mod siwc_target_channel_tests {
             TargetChannel::CodexOAuth
         );
     }
+
+    #[test]
+    fn unsupported_request_uses_the_ordinary_credential_on_a_dual_slot() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            codex_credential_present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+                true,
+            ),
+            TargetChannel::CodexOAuth
+        );
+    }
 }
 
 pub(super) fn resolve_gemini_target_channel_plan(
