@@ -140,6 +140,86 @@ fn now_ms(lc: &SlotLifecycle) -> i64 {
     lc.deps.clock.now_ms()
 }
 
+/// `POST /api/panel/vms/:id/siwc/enabled`.
+///
+/// This is deliberately separate from the ordinary schedule switch. The former chooses whether
+/// a signed-in ChatGPT credential may enter the SIWC pool, while the latter records a manual
+/// scheduling hold that also applies to ordinary Codex credentials.
+pub async fn siwc_enabled(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+    body: Body,
+) -> Response {
+    let (svc, lc) = match ctx(&state) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = seg4(&meta.path);
+    let body = read_json_body_or_empty(body, 8192).await;
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": { "code": "siwc_enabled_required", "message": "enabled required" } }),
+        );
+    };
+    let id2 = id.clone();
+    let lc2 = lc.clone();
+    let rt = svc.sched_runtime.clone();
+    let out = lc
+        .exec
+        .run(&id, move || async move {
+            let Some(current) = lc2.deps.store.read(&id2).ok().flatten() else {
+                return vm_not_found_make();
+            };
+            let cur = obj_value(&current);
+            if !cur
+                .pointer("/codex/siwc")
+                .is_some_and(Value::is_object)
+            {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "siwc_not_configured", "message": "槽位没有 SIWC 凭据" } }),
+                );
+            }
+            let _guard = lock_schedule(rt.as_deref(), &id2, true).await;
+            let saved = match lc2.deps.store.patch(&id2, |vm| {
+                let mut codex = match vm.get("codex") {
+                    Some(JsValue::Object(value)) => value.clone(),
+                    _ => return Patch::Skip,
+                };
+                let mut siwc = match codex.get("siwc") {
+                    Some(JsValue::Object(value)) => value.clone(),
+                    _ => return Patch::Skip,
+                };
+                siwc.set("enabled", enabled);
+                codex.set("siwc", siwc);
+                vm.set("codex", codex);
+                vm.set(
+                    "updated_at",
+                    vm2_store::jscompat_local::iso_from_ms(now_ms(&lc2)),
+                );
+                Patch::Mutated
+            }) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => return vm_not_found_make(),
+                Err(_) => return crate::response::internal_error(),
+            };
+            if let Some(r) = rt.as_ref() {
+                r.notify_capacity(&id2);
+            }
+            let stored = obj_value(&saved);
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "data": {
+                    "id": id2,
+                    "enabled": stored.pointer("/codex/siwc/enabled").and_then(Value::as_bool).unwrap_or(false),
+                }}),
+            )
+        })
+        .await;
+    out.unwrap_or_else(|e| busy(&e.to_string()))
+}
+
 static RECOVERABLE_DEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|credential_refresh_failed").expect("re")
 });

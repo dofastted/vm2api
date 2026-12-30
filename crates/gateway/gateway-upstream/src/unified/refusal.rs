@@ -57,6 +57,7 @@ pub(super) fn safe_jev_upstream_provider_name(
             | TargetChannel::CcNativeShm
             | TargetChannel::ApiDirect(WireProtocol::Anthropic) => "anthropic",
             TargetChannel::CodexOAuth
+            | TargetChannel::Siwc
             | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
             | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => "openai",
             TargetChannel::GeminiCrag

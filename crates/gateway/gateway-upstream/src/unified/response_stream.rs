@@ -1355,8 +1355,10 @@ pub(super) async fn collect_full_response_from_upstream(
             );
             // A non-streaming POST can still receive Codex SSE. Its terminal batch
             // already carries the final usage or error, even if the body stays open.
-            if cancel_state.target_channel == Some(TargetChannel::CodexOAuth)
-                && (decoder.responses_has_emitted_stop() || explicit_stream_err.is_some())
+            if matches!(
+                cancel_state.target_channel,
+                Some(TargetChannel::CodexOAuth | TargetChannel::Siwc)
+            ) && (decoder.responses_has_emitted_stop() || explicit_stream_err.is_some())
             {
                 break;
             }

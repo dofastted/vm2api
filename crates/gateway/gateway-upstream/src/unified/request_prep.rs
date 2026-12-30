@@ -2708,6 +2708,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             Some((ch, namespace, scoped_key, pol_digest))
         }
         TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::GoogleAiPlan
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => None,
@@ -3109,6 +3110,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
         }
         TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
             CodexPreSanitizer::default().sanitize(draft, slot_ctx)?;
@@ -3416,6 +3418,7 @@ pub(super) fn resolve_target_channel(
     inbound_proto: WireProtocol,
     vm: Option<&gateway_store::VmRuntimeRecord>,
     ep: Option<&ApiEndpointRecord>,
+    requires_ordinary_codex: bool,
 ) -> TargetChannel {
     match node_type {
         NodeType::ClaudeVm => {
@@ -3425,7 +3428,19 @@ pub(super) fn resolve_target_channel(
                 TargetChannel::CcNativeCrag
             }
         }
-        NodeType::CodexVm => TargetChannel::CodexOAuth,
+        NodeType::CodexVm => {
+            if vm.is_some_and(|v| {
+                v.siwc_present
+                    && v.siwc_enabled
+                    && v.siwc_global_enabled.unwrap_or(true)
+                    && v.siwc_available.unwrap_or(true)
+                    && !(requires_ordinary_codex && v.codex_credential_present)
+            }) {
+                TargetChannel::Siwc
+            } else {
+                TargetChannel::CodexOAuth
+            }
+        }
         NodeType::GeminiEnv => TargetChannel::GeminiCrag,
         NodeType::ApiEndpoint => {
             let p = ep
@@ -3445,6 +3460,105 @@ pub(super) fn resolve_target_channel(
                 TargetChannel::ApiDirect(WireProtocol::Anthropic)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod siwc_target_channel_tests {
+    use super::*;
+
+    #[test]
+    fn explicitly_enabled_siwc_vm_uses_the_siwc_channel() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+                false,
+            ),
+            TargetChannel::Siwc
+        );
+    }
+
+    #[test]
+    fn ordinary_codex_vm_keeps_the_codex_channel() {
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&Default::default()),
+                None,
+                false,
+            ),
+            TargetChannel::CodexOAuth
+        );
+    }
+
+    #[test]
+    fn global_siwc_switch_off_keeps_a_siwc_metadata_slot_on_codex_oauth() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            siwc_global_enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+                false,
+            ),
+            TargetChannel::CodexOAuth
+        );
+    }
+
+    #[test]
+    fn revoked_siwc_keeps_an_enabled_dual_slot_on_codex_oauth() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            siwc_available: Some(false),
+            codex_credential_present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+                false,
+            ),
+            TargetChannel::CodexOAuth
+        );
+    }
+
+    #[test]
+    fn unsupported_request_uses_the_ordinary_credential_on_a_dual_slot() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            codex_credential_present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+                true,
+            ),
+            TargetChannel::CodexOAuth
+        );
     }
 }
 
