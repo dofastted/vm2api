@@ -15,7 +15,13 @@ import {
   hasCoreRustChanges,
   receiptArtifactName,
 } from '../../tools/ci/rust-fingerprint.mjs'
-import { FIXED_EPOCH, pruneTargetDir, restoreMtimes, stampCache } from '../../tools/ci/rust-workspace-cache.mjs'
+import {
+  FINGERPRINT_EPOCH,
+  FIXED_EPOCH,
+  pruneTargetDir,
+  restoreMtimes,
+  stampCache,
+} from '../../tools/ci/rust-workspace-cache.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -37,7 +43,10 @@ test('the Rust build stages and CI workflow wire the pinned toolchain and condit
   assert.match(ciYml, /dtolnay\/rust-toolchain@1\.98\.0/)
   assert.match(ciYml, /RUSTUP_TOOLCHAIN:\s*'1\.98\.0'/)
   assert.match(ciYml, /cargo fmt --check/)
-  assert.match(ciYml, /cargo clippy --workspace --all-targets -- -D warnings/)
+  assert.match(
+    ciYml,
+    /cargo clippy --workspace --all-targets --locked --features scheduler-proto\/ci-feature-unify -- -D warnings/,
+  )
   assert.match(ciYml, /cargo test --workspace --locked/)
 })
 
@@ -174,6 +183,16 @@ test('computeFingerprints is deterministic and invalidates on any Rust-affecting
   assert.notEqual(afterUpstreamSrc.wsDeps, base.wsDeps)
   assert.equal(afterUpstreamSrc.lockEnv, base.lockEnv)
   writeRel('crates/demo/src/lib.rs', 'pub fn x() -> u32 { 1 }\n')
+  assert.deepEqual(computeFingerprints(dir), base)
+
+  // Editing VERSION invalidates core+gateway while keeping wsDeps and lockEnv stable.
+  writeRel('VERSION', '1.4.241\n')
+  const afterVersion = computeFingerprints(dir)
+  assert.notEqual(afterVersion.core, base.core)
+  assert.notEqual(afterVersion.gateway, base.gateway)
+  assert.equal(afterVersion.wsDeps, base.wsDeps)
+  assert.equal(afterVersion.lockEnv, base.lockEnv)
+  writeRel('VERSION', '1.4.240\n')
   assert.deepEqual(computeFingerprints(dir), base)
 
   // Editing Cargo.lock invalidates lockEnv as well as core/gateway/wsDeps.
@@ -386,15 +405,16 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
   const rustTest = extractJob('rust-test')
   const rustQuota = extractJob('rust-test-quota')
   const rustGateway = extractJob('rust-gateway')
+  const rustRelease = extractJob('rust-release')
   const warmTest = extractJob('rust-cache-warm-test')
   const warmLint = extractJob('rust-cache-warm-lint')
 
   const testCacheKey =
-    'rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
+    'rust-ws-d0-mold-v2-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
   const lintCacheKey =
-    'rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
+    'rust-ws-lint-v2-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
 
-  // Rolling key parity and workspace-cache mtime restore across consumers and dev warmers.
+  // Rolling key parity, feature unification, and workspace-cache mtime restore across consumers and dev warmers.
   for (const [label, block] of [
     ['rust-test', rustTest],
     ['rust-test-quota', rustQuota],
@@ -408,6 +428,11 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
       /CARGO_INCREMENTAL:\s*'0'|env:\s*\*rust-build-env/,
       `${label} must disable incremental compilation`,
     )
+    assert.match(
+      block,
+      /--features scheduler-proto\/ci-feature-unify/,
+      `${label} must enable scheduler-proto/ci-feature-unify for zero-divergence caching`,
+    )
   }
   for (const [label, block] of [
     ['rust-lint', rustLint],
@@ -416,13 +441,20 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
     assert.ok(block.includes(lintCacheKey), `${label} must use rolling lint cache key`)
     assert.match(block, /rust-workspace-cache\.mjs restore/, `${label} must restore unchanged workspace mtimes`)
     assert.match(block, /CARGO_INCREMENTAL:\s*'0'|env:\s*\*rust-env/, `${label} must disable incremental compilation`)
+    assert.match(
+      block,
+      /--features scheduler-proto\/ci-feature-unify/,
+      `${label} must enable scheduler-proto/ci-feature-unify for zero-divergence lint caching`,
+    )
   }
+  // Release builds must NEVER enable ci-feature-unify or dev codegen-units overrides.
+  assert.doesNotMatch(rustRelease, /ci-feature-unify|CODEGEN_UNITS/, 'rust-release must stay untouched')
 
   // rust-gateway reuses the kin-gateway binary built during gateway-bin bin/integration tests (no duplicate cargo build).
   assert.match(
     rustGateway,
-    /args=\(--locked -p gateway-bin --bins\)/,
-    'rust-gateway must run gateway-bin bin and remaining integration tests',
+    /args=\(--locked --features scheduler-proto\/ci-feature-unify -p gateway-bin --bins\)/,
+    'rust-gateway must run gateway-bin bin and remaining integration tests with unified features',
   )
   assert.match(
     rustGateway,
@@ -431,7 +463,7 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
   )
   assert.match(
     rustTest,
-    /shard: gateway-bin-e2e\n\s+cmd: 'cargo nextest run --locked -p gateway-bin --test e2e_gateway_integration/,
+    /shard: gateway-bin-e2e\n\s+cmd: 'cargo nextest run --locked --features scheduler-proto\/ci-feature-unify -p gateway-bin --test e2e_gateway_integration/,
     'rust-test must run e2e_gateway_integration shard',
   )
   assert.doesNotMatch(
@@ -439,7 +471,11 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
     /cargo build --locked --bin kin-gateway/,
     'rust-gateway must not duplicate cargo build --bin kin-gateway',
   )
-  assert.match(rustGateway, /cargo test --workspace --locked --doc/, 'rust-gateway must run workspace doc-tests')
+  assert.match(
+    rustGateway,
+    /cargo test --workspace --locked --features scheduler-proto\/ci-feature-unify --doc/,
+    'rust-gateway must run workspace doc-tests with unified features',
+  )
 
   // Dev-push scoping (only when rust_scheduler == true AND reuse skipped fresh job), lookup-only fast path,
   // upstream-only warming (never compiling gateway-bin), and zero receipt stamping.
@@ -448,13 +484,13 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
       'rust-cache-warm-test',
       warmTest,
       'rust_test_reuse_run',
-      /cargo test --locked -p gateway-translation -p gateway-upstream -p vm2-jobports -p vm2-notify -p vm2-proxyprobe --lib --no-run/,
+      /cargo build --workspace --exclude gateway-bin --lib --locked --features scheduler-proto\/ci-feature-unify/,
     ],
     [
       'rust-cache-warm-lint',
       warmLint,
       'rust_lint_reuse_run',
-      /cargo clippy --workspace --exclude gateway-bin --all-targets --locked/,
+      /cargo clippy --workspace --exclude gateway-bin --all-targets --locked --features scheduler-proto\/ci-feature-unify/,
     ],
   ]) {
     assert.match(
@@ -561,6 +597,14 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
     nowSec: 1_800_000_100,
   })
   assert.equal(stamped.dirtyExcluded, 0)
+  assert.ok(stamped.fingerprintsNormalized >= 1)
+  assert.equal(
+    Math.floor(
+      fs.statSync(path.join(dir, 'target/debug/.fingerprint/vm2-store-0123456789abcdef/invoked.timestamp')).mtimeMs /
+        1000,
+    ),
+    FINGERPRINT_EPOCH,
+  )
   assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libvm2_store-0123456789abcdef.rlib')))
   assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libvm2_store-0123456789abcdef.rmeta')))
   assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libproc_macro-0123456789abcdef.so')))
@@ -585,15 +629,22 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   git('add', '.')
   git('commit', '-q', '-m', 'update b and migrations')
 
-  const restored = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_105 })
+  // Simulate another runner whose clock is 60s behind stampSec: dirty files must still be
+  // strictly > FINGERPRINT_EPOCH (so Cargo recompiles them) AND strictly < nowSec (so a
+  // second Cargo invocation in the same job like `cargo test --doc` never recompiles again).
+  const restoreNow = 1_800_000_040
+  const restored = restoreMtimes({ root: dir, manifestPath, nowSec: restoreNow })
   assert.equal(restored.active, true)
   assert.equal(restored.watchedUnchanged, 1) // extensions unchanged, migrations changed
+  assert.ok(restored.dirtySec > FINGERPRINT_EPOCH, 'dirtySec must exceed FINGERPRINT_EPOCH')
+  assert.ok(restored.dirtySec < restoreNow, 'dirtySec must stay strictly below nowSec to avoid double-compile')
   assert.equal(Math.floor(fs.statSync(path.join(dir, 'crates/a/src/lib.rs')).mtimeMs / 1000), FIXED_EPOCH)
-  assert.ok(Math.floor(fs.statSync(path.join(dir, 'crates/b/src/lib.rs')).mtimeMs / 1000) >= 1_800_000_110)
-  assert.ok(Math.floor(fs.statSync(path.join(dir, 'migrations')).mtimeMs / 1000) >= 1_800_000_110)
-  assert.ok(Math.floor(fs.statSync(path.join(dir, 'migrations/compat')).mtimeMs / 1000) >= 1_800_000_110)
-  assert.ok(
-    Math.floor(fs.statSync(path.join(dir, 'crates/control-plane/vm2-store/build.rs')).mtimeMs / 1000) >= 1_800_000_110,
+  assert.equal(Math.floor(fs.statSync(path.join(dir, 'crates/b/src/lib.rs')).mtimeMs / 1000), restored.dirtySec)
+  assert.equal(Math.floor(fs.statSync(path.join(dir, 'migrations')).mtimeMs / 1000), restored.dirtySec)
+  assert.equal(Math.floor(fs.statSync(path.join(dir, 'migrations/compat')).mtimeMs / 1000), restored.dirtySec)
+  assert.equal(
+    Math.floor(fs.statSync(path.join(dir, 'crates/control-plane/vm2-store/build.rs')).mtimeMs / 1000),
+    restored.dirtySec,
   )
   assert.equal(
     Math.floor(fs.statSync(path.join(dir, 'crates/gateway/gateway-bin/assets/extensions')).mtimeMs / 1000),
@@ -601,7 +652,7 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   )
 
   // Corrupt/wrong-root manifest must fail safe.
-  fs.writeFileSync(manifestPath, JSON.stringify({ version: 1, workspaceRoot: '/other/root', stampSec: 1, files: {} }))
+  fs.writeFileSync(manifestPath, JSON.stringify({ version: 2, workspaceRoot: '/other/root', stampSec: 1, files: {} }))
   const wrongRoot = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_200 })
   assert.equal(wrongRoot.active, false)
   assert.equal(wrongRoot.reason, 'manifest-mismatch')

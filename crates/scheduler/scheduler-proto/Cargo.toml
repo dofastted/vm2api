@@ -13,3 +13,38 @@ workspace = true
 compact_str.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# Opt-in feature (OFF by default; never enabled in release or local builds) used
+# exclusively by sharded CI jobs so every shard and cache warmer resolves the
+# exact same Cargo feature set as `--workspace` / `gateway-bin`, preventing
+# per-shard external and workspace crate recompilation.
+axum = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+russh = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["test-util"], optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+zhconv = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[features]
+default = []
+ci-feature-unify = [
+    "dep:axum",
+    "dep:ed25519-dalek",
+    "dep:hmac",
+    "dep:rayon",
+    "dep:redis",
+    "dep:reqwest",
+    "dep:russh",
+    "dep:tokio",
+    "dep:tracing-subscriber",
+    "dep:x25519-dalek",
+    "dep:zhconv",
+    "dep:zstd",
+    "serde_json/float_roundtrip",
+]

@@ -101,6 +101,15 @@ export function isWsDepsInput(relPath) {
   if (!isCoreRustInput(p)) return false
   if (p.startsWith('crates/gateway/gateway-bin/')) return false
   if (p === WORKFLOW_PATH || p.startsWith('tools/ci/')) return false
+  // Runtime-only or gateway-bin-only inputs do not affect upstream crate `.rlib`s.
+  if (
+    p === 'VERSION' ||
+    p === 'scripts/docker-entrypoint.sh' ||
+    p === 'docker/kin-kvm/kin-kvm-entry' ||
+    p.startsWith('contracts/')
+  ) {
+    return false
+  }
   return true
 }
 

@@ -12,15 +12,20 @@
  *   1. After a cache-writing build, `stamp` records the exact git blob SHA-1 + mode
  *      of every clean tracked file, the watched `build.rs` directory trees, and
  *      `stampSec` into `/tmp/vm2api-ws-cache/manifest.json` (cached atomically with
- *      `target/`), and prunes linked executables + stale workspace crate hashes.
+ *      `target/`), normalizes cached `.fingerprint/` and `build/` mtimes to
+ *      `FINGERPRINT_EPOCH` (2020-01-02Z), and prunes linked executables + dropped
+ *      leaf crates.
  *   2. Before compiling on any job, `restore` compares the current checkout's
- *      `git ls-files -s` against the restored manifest:
+ *      `git ls-files -s` against the restored manifest and normalizes cached
+ *      `.fingerprint/` + `build/` mtimes to `FINGERPRINT_EPOCH`:
  *      - Byte-identical clean tracked files -> mtime = FIXED_EPOCH (2020-01-01Z,
- *        strictly older than every cached `invoked.timestamp`).
- *      - Changed, added, or dirty files -> mtime = max(now + 1, stampSec + 10)
- *        (strictly newer than every cached `invoked.timestamp`, even under clock skew).
+ *        strictly older than `FINGERPRINT_EPOCH`).
+ *      - Changed, added, or dirty files -> mtime = max(FINGERPRINT_EPOCH + 10,
+ *        nowSec - 2) (strictly newer than `FINGERPRINT_EPOCH` regardless of clock
+ *        skew, yet strictly older than `now` so a second Cargo invocation in the
+ *        same job, such as `cargo test --doc`, never recompiles modified crates).
  *      - Watched `build.rs` directories -> if any entry changed/added/removed, both
- *        the directory and its `build.rs` are marked dirty.
+ *        the directory tree and its `build.rs` are marked dirty.
  *      - Missing, corrupt, or wrong-workspace manifest -> fail-safe no-op (all
  *        files keep fresh checkout mtimes so Cargo performs a full workspace build).
  */
@@ -31,8 +36,9 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-export const CACHE_VERSION = 1
+export const CACHE_VERSION = 2
 export const FIXED_EPOCH = 1577836800 // 2020-01-01T00:00:00Z
+export const FINGERPRINT_EPOCH = 1577923200 // 2020-01-02T00:00:00Z
 export const DEFAULT_MANIFEST_PATH = '/tmp/vm2api-ws-cache/manifest.json'
 
 // Directories tracked via `cargo:rerun-if-changed=<dir>` in workspace build scripts.
@@ -140,10 +146,37 @@ function safeSetDirTreeMtime(absDir, epochSec) {
   safeSetMtime(absDir, epochSec)
 }
 
+export function normalizeTargetFingerprints(targetProfileDir, epochSec = FINGERPRINT_EPOCH) {
+  let updated = 0
+  const walk = (absDir) => {
+    let entries
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const full = path.join(absDir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile()) {
+        if (safeSetMtime(full, epochSec)) updated++
+      }
+    }
+  }
+  for (const sub of ['.fingerprint', 'build']) {
+    const subDir = path.join(targetProfileDir, sub)
+    if (fs.existsSync(subDir)) walk(subDir)
+  }
+  return updated
+}
+
 export function restoreMtimes({
   root = REPO_ROOT,
   manifestPath = DEFAULT_MANIFEST_PATH,
-  nowSec = Math.ceil(Date.now() / 1000),
+  targetProfileDir = 'target/debug',
+  nowSec = Math.floor(Date.now() / 1000),
 } = {}) {
   let manifest = null
   try {
@@ -162,8 +195,18 @@ export function restoreMtimes({
     return { active: false, reason: 'manifest-mismatch', unchanged: 0, changed: 0, watchedUnchanged: 0 }
   }
 
+  const absTarget = targetProfileDir
+    ? path.isAbsolute(targetProfileDir)
+      ? targetProfileDir
+      : path.join(root, targetProfileDir)
+    : ''
+  const fingerprintsNormalized = absTarget ? normalizeTargetFingerprints(absTarget, FINGERPRINT_EPOCH) : 0
+
   const { files, dirty, watchedDirs } = collectTrackedState(root)
-  const dirtySec = Math.max(nowSec + 1, Math.ceil(manifest.stampSec) + 10)
+  // Strictly newer than FINGERPRINT_EPOCH (immune to cross-runner clock skew) yet strictly
+  // older than `nowSec` so a second Cargo command in the same job (e.g. `cargo test --doc`)
+  // sees `dirtySec < invoked.timestamp` and never recompiles modified crates twice.
+  const dirtySec = Math.max(FINGERPRINT_EPOCH + 10, Math.floor(nowSec) - 2)
 
   let unchanged = 0
   let changed = 0
@@ -205,6 +248,7 @@ export function restoreMtimes({
     changed,
     watchedUnchanged,
     watchedTotal: WATCHED_BUILD_DIRS.length,
+    fingerprintsNormalized,
     dirtySec,
   }
 }
@@ -368,15 +412,18 @@ export function stampCache({
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest)}\n`, 'utf8')
 
   let pruned = { removedFiles: 0, removedBytes: 0 }
+  let fingerprintsNormalized = 0
   if (pruneTarget) {
     const absTarget = path.isAbsolute(pruneTarget) ? pruneTarget : path.join(root, pruneTarget)
     pruned = pruneTargetDir(absTarget, { root, dropCrates })
+    fingerprintsNormalized = normalizeTargetFingerprints(absTarget, FINGERPRINT_EPOCH)
   }
 
   return {
     fileCount: Object.keys(cleanFiles).length,
     dirtyExcluded: dirty.size,
     stampSec: nowSec,
+    fingerprintsNormalized,
     pruned,
   }
 }
@@ -392,12 +439,13 @@ function main() {
   const manifestPath = parseFlag(args, '--manifest', DEFAULT_MANIFEST_PATH)
 
   if (cmd === 'restore') {
-    const res = restoreMtimes({ root: REPO_ROOT, manifestPath })
+    const targetProfileDir = parseFlag(args, '--target-profile', 'target/debug')
+    const res = restoreMtimes({ root: REPO_ROOT, manifestPath, targetProfileDir })
     if (!res.active) {
       console.log(`[rust-ws-cache] restore skipped (${res.reason}); all workspace files keep checkout mtimes`)
     } else {
       console.log(
-        `[rust-ws-cache] restored mtimes: ${res.unchanged} unchanged (cached), ${res.changed} changed (dirty), watchedDirs=${res.watchedUnchanged}/${res.watchedTotal} unchanged`,
+        `[rust-ws-cache] restored mtimes: ${res.unchanged} unchanged (cached), ${res.changed} changed (dirty), watchedDirs=${res.watchedUnchanged}/${res.watchedTotal} unchanged, normalized=${res.fingerprintsNormalized}`,
       )
     }
     return
