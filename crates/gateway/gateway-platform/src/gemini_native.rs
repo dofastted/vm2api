@@ -466,9 +466,23 @@ const ALLOWED_PART_KEYS: &[&str] = &[
     "codeExecutionResult",
 ];
 
+const ALLOWED_PART_KEYS_CRAG_LEGACY: &[&str] = &[
+    "text",
+    "inlineData",
+    "fileData",
+    "functionCall",
+    "functionResponse",
+    "thought",
+    "thoughtSignature",
+    "executableCode",
+    "codeExecutionResult",
+    "videoMetadata",
+    "mediaResolution",
+];
+
 /// Native Gemini / Google AI Plan and agy 1.6.1-capable CRAGGemini accept these Part-level media
-/// hints. An older CRAGGemini worker still uses [`ALLOWED_PART_KEYS`] and receives the historical
-/// filtered payload.
+/// hints. An older CRAGGemini worker uses the published 0.6.64 subset in
+/// [`ALLOWED_PART_KEYS_CRAG_LEGACY`].
 const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
     "text",
     "inlineData",
@@ -726,11 +740,29 @@ impl PlatformBuilder for GeminiNativeBuilder {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let part_keys = if is_crag && !crag_supports_media_options {
-            ALLOWED_PART_KEYS
+            ALLOWED_PART_KEYS_CRAG_LEGACY
         } else {
             ALLOWED_PART_KEYS_MEDIA_OPTIONS
         };
         let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
+            if is_crag && !crag_supports_media_options {
+                let dropped_fields: Vec<_> = [
+                    "documentMetadata",
+                    "spreadsheetMetadata",
+                    "audioMetadata",
+                    "mediaProcessing",
+                ]
+                .into_iter()
+                .filter(|key| part.get(*key).is_some())
+                .collect();
+                if !dropped_fields.is_empty() {
+                    tracing::info!(
+                        target: "gateway_platform::gemini_media_options",
+                        dropped_fields = ?dropped_fields,
+                        "legacy CRAGGemini filtered unsupported part media options"
+                    );
+                }
+            }
             let clean_part = filter_allowed_keys(part, part_keys);
             let Some(obj) = clean_part.as_object() else {
                 return;

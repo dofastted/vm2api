@@ -64,6 +64,16 @@ fn google_builders_forward_explicit_media_options_only_when_crag_capability_is_p
     let old_part = &old_crag.payload.contents[0]["parts"][0];
     assert!(old_part.get("documentMetadata").is_none());
     assert!(old_part.get("spreadsheetMetadata").is_none());
+    assert_eq!(
+        old_part["videoMetadata"],
+        json!({"startOffset": "1s", "contentLayers": ["PAGE_TEXT"]})
+    );
+    assert_eq!(
+        old_part["mediaResolution"],
+        json!({"level": "MEDIA_RESOLUTION_HIGH"})
+    );
+    assert!(old_part.get("audioMetadata").is_none());
+    assert!(old_part.get("mediaProcessing").is_none());
 
     let direct = GeminiNativeBuilder::default()
         .fill(

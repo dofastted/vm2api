@@ -629,6 +629,8 @@ impl FailoverRunner {
             gateway_proto::wire::request_has_non_inline_office_documents(shared_flat);
         let has_native_media_options =
             gateway_proto::wire::request_has_native_media_options(shared_flat);
+        let has_native_document_options =
+            gateway_proto::wire::request_has_native_document_options(shared_flat);
         let compat = &routing_snap.raw["compatibility"];
         let passthrough = slot_ctx.official_passthrough
             || (facts.client_origin.is_verified_official_cc()
@@ -1126,7 +1128,7 @@ impl FailoverRunner {
                     },
                 ));
             }
-            if has_native_media_options
+            if has_native_document_options
                 && worker_caps.and_then(|caps| caps.native_media_options_runtime_ready)
                     != Some(true)
             {
@@ -1141,7 +1143,7 @@ impl FailoverRunner {
                     },
                 ));
             }
-            if has_native_media_options
+            if has_native_document_options
                 && worker_caps.and_then(|caps| caps.native_media_options_v1) != Some(true)
             {
                 return Err((

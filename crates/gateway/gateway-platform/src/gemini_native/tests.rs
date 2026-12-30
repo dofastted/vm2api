@@ -284,9 +284,19 @@ fn gemini_builder_carries_audio_video_parts_across_inbound_wires_and_channels() 
         );
         assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3", "{label}");
         assert_eq!(parts[2]["inlineData"]["data"], "SUQz", "{label}");
-        // CRAGGemini 400s on unknown part keys: Part-level hints never reach it.
-        assert!(parts[1].get("videoMetadata").is_none(), "{label}");
-        assert!(parts[1].get("mediaResolution").is_none(), "{label}");
+        // Published CRAGGemini 0.6.64 accepts these two historical Part-level hints.
+        if label != "responses" {
+            assert_eq!(
+                parts[1]["videoMetadata"],
+                json!({"startOffset": "1.5s", "endOffset": "9s", "fps": 2}),
+                "{label}"
+            );
+            assert_eq!(
+                parts[1]["mediaResolution"],
+                json!({"level": "MEDIA_RESOLUTION_LOW"}),
+                "{label}"
+            );
+        }
         assert!(
             parts[3].get("fileData").is_none(),
             "{label}: CRAG must not get fileData"
