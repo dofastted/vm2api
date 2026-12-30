@@ -949,6 +949,38 @@ async fn inference_auth_failure_stops_the_current_siwc_slot() {
 }
 
 #[tokio::test]
+async fn inference_auth_failure_keeps_a_dual_credential_slot_schedulable() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    write_codex_accounts(
+        &f.dir,
+        "vm-c-01",
+        &[json!({"access_token":"codex-at", "refresh_token":"codex-rt"})],
+    )
+    .unwrap();
+    f.set_test_proxy("vm-c-01");
+
+    f.siwc.report_inference_error(
+        "vm-c-01",
+        StatusCode::UNAUTHORIZED,
+        Some("subscription_sharing_invalid_user"),
+        None,
+    );
+    let vm = f.vm("vm-c-01");
+    assert_eq!(vm["codex"]["siwc"]["enabled"], true);
+    assert_eq!(vm["codex"]["siwc"]["refresh_error"], REAUTH_REQUIRED);
+    assert_eq!(vm["unschedulable"], Value::Null);
+    assert_eq!(vm["schedulable"], true);
+}
+
+#[tokio::test]
 async fn reauthorization_clears_oauth_revoked_but_preserves_siwc_enabled() {
     let f = fixture().await;
     f.sign_in("vm-c-01").await;
@@ -964,6 +996,38 @@ async fn reauthorization_clears_oauth_revoked_but_preserves_siwc_enabled() {
     let revoked = f.vm("vm-c-01");
     assert_eq!(revoked["codex"]["siwc"]["enabled"], true);
     assert_eq!(revoked["unschedulable"]["reason"], "oauth_revoked");
+
+    f.sign_in("vm-c-01").await;
+    let recovered = f.vm("vm-c-01");
+    assert_eq!(recovered["codex"]["siwc"]["enabled"], true);
+    assert_eq!(recovered["codex"]["siwc"]["refresh_error"], Value::Null);
+    assert_eq!(recovered["unschedulable"], Value::Null);
+    assert_eq!(recovered["schedulable"], true);
+}
+
+#[tokio::test]
+async fn reauthorization_clears_user_not_eligible_stop_marker() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.set_test_proxy("vm-c-01");
+    f.siwc.report_inference_error(
+        "vm-c-01",
+        StatusCode::FORBIDDEN,
+        Some("subscription_sharing_user_not_eligible"),
+        Some("fixture eligibility"),
+    );
+    let stopped = f.vm("vm-c-01");
+    assert_eq!(
+        stopped["unschedulable"]["reason"],
+        "subscription_sharing_user_not_eligible"
+    );
 
     f.sign_in("vm-c-01").await;
     let recovered = f.vm("vm-c-01");
