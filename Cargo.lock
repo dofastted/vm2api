@@ -1262,6 +1262,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "compact_str",
+ "flate2",
  "gateway-ir",
  "http",
  "memchr",

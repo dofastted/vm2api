@@ -466,9 +466,7 @@ const ALLOWED_PART_KEYS: &[&str] = &[
     "codeExecutionResult",
 ];
 
-/// Native Gemini / Google AI Plan additionally accept Part-level media hints. CRAGGemini rejects
-/// any part key outside [`ALLOWED_PART_KEYS`] with a 400, so these stay off the CRAG channel.
-const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
+const ALLOWED_PART_KEYS_CRAG_LEGACY: &[&str] = &[
     "text",
     "inlineData",
     "fileData",
@@ -481,6 +479,29 @@ const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
     "videoMetadata",
     "mediaResolution",
 ];
+
+/// Native Gemini / Google AI Plan and agy 1.6.1-capable CRAGGemini accept these Part-level media
+/// hints. An older CRAGGemini worker uses the published 0.6.64 subset in
+/// [`ALLOWED_PART_KEYS_CRAG_LEGACY`].
+const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
+    "text",
+    "inlineData",
+    "fileData",
+    "functionCall",
+    "functionResponse",
+    "thought",
+    "thoughtSignature",
+    "executableCode",
+    "codeExecutionResult",
+    "videoMetadata",
+    "mediaResolution",
+    "documentMetadata",
+    "spreadsheetMetadata",
+    "audioMetadata",
+    "mediaProcessing",
+];
+
+const ALLOWED_PART_KEYS_MEDIA_OPTIONS: &[&str] = ALLOWED_PART_KEYS_NATIVE;
 
 const ALLOWED_TOOL_KEYS: &[&str] = &[
     "functionDeclarations",
@@ -712,12 +733,52 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
         // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
-        let part_keys = if is_crag {
-            ALLOWED_PART_KEYS
+        let crag_supports_media_options_v1 = draft
+            .passthrough()
+            .extra_fields
+            .get("native_media_options_v1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let crag_media_options_runtime_ready = draft
+            .passthrough()
+            .extra_fields
+            .get("native_media_options_runtime_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let crag_supports_media_options =
+            crag_supports_media_options_v1 && crag_media_options_runtime_ready;
+        let crag_media_options_filter_reason = if !crag_supports_media_options_v1 {
+            "kernel_capability_legacy_or_missing"
+        } else if !crag_media_options_runtime_ready {
+            "runtime_not_ready"
         } else {
-            ALLOWED_PART_KEYS_NATIVE
+            "none"
+        };
+        let part_keys = if is_crag && !crag_supports_media_options {
+            ALLOWED_PART_KEYS_CRAG_LEGACY
+        } else {
+            ALLOWED_PART_KEYS_MEDIA_OPTIONS
         };
         let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
+            if is_crag && !crag_supports_media_options {
+                let dropped_fields: Vec<_> = [
+                    "documentMetadata",
+                    "spreadsheetMetadata",
+                    "audioMetadata",
+                    "mediaProcessing",
+                ]
+                .into_iter()
+                .filter(|key| part.get(*key).is_some())
+                .collect();
+                if !dropped_fields.is_empty() {
+                    tracing::info!(
+                        target: "gateway_platform::gemini_media_options",
+                        dropped_fields = ?dropped_fields,
+                        reason = crag_media_options_filter_reason,
+                        "CRAGGemini filtered unsupported part media options"
+                    );
+                }
+            }
             let clean_part = filter_allowed_keys(part, part_keys);
             let Some(obj) = clean_part.as_object() else {
                 return;
@@ -1013,13 +1074,13 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
                     }
                     if !is_compact {
-                        let pdf_parts = attachments
+                        let native_document_parts = attachments
                             .iter()
-                            .filter(|media| is_pdf_document(media))
+                            .filter(|media| is_native_document(media))
                             .filter_map(|media| media_to_gemini_part(media, is_crag))
                             .collect::<Vec<_>>();
-                        if !pdf_parts.is_empty() {
-                            fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                        if !native_document_parts.is_empty() {
+                            fr.insert("parts".to_owned(), Value::Array(native_document_parts));
                         }
                     }
                     push_part(
@@ -1032,8 +1093,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Compact history omits attachment payloads. PDF attachments use the native
-                    // functionResponse.parts shape, while legacy media keeps its sibling shape.
+                    // Compact history omits attachment payloads. Native document attachments use
+                    // the functionResponse.parts shape, while other media keeps its sibling shape.
                     if is_compact {
                         if !attachments.is_empty() {
                             push_part(
@@ -1044,7 +1105,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     } else {
                         for media in attachments {
-                            if !is_pdf_document(media) {
+                            if !is_native_document(media) {
                                 if let Some(mpart) = media_to_gemini_part(media, is_crag) {
                                     push_part(&mut raw_turns, "user", mpart);
                                 }
@@ -2002,22 +2063,48 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
             if let Some(fps) = &vm.fps {
                 out.insert("fps".to_owned(), Value::Number(fps.clone()));
             }
+            if let Some(layers) = &vm.content_layers {
+                out.insert(
+                    "contentLayers".to_owned(),
+                    Value::Array(
+                        layers
+                            .iter()
+                            .map(|layer| Value::String(layer.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
             obj.insert("videoMetadata".to_owned(), Value::Object(out));
         }
         if let Some(res) = &media.media_resolution {
             obj.insert("mediaResolution".to_owned(), res.clone());
         }
+        if let Some(options) = &media.media_options {
+            if let Some(value) = &options.document_metadata {
+                obj.insert("documentMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.spreadsheet_metadata {
+                obj.insert("spreadsheetMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.audio_metadata {
+                obj.insert("audioMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.media_processing {
+                obj.insert("mediaProcessing".to_owned(), value.clone());
+            }
+        }
     }
     Some(part)
 }
 
-fn is_pdf_document(media: &FlatMedia) -> bool {
+fn is_native_document(media: &FlatMedia) -> bool {
     media.kind == MediaKind::Document
-        && media
+        && (media
             .media_type
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+            || gateway_proto::wire::is_native_office_document_mime(media.media_type.as_str()))
 }
 
 fn ensure_thought_parts_first(parts: &mut Vec<Value>) {
@@ -4268,6 +4355,7 @@ impl GeminiUpstreamEventDecoder {
                             citations: None,
                             video_metadata: None,
                             media_resolution: None,
+                            media_options: None,
                         },
                     });
                 }

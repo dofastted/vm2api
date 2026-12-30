@@ -14,6 +14,7 @@ import type {
   KeyPlatform,
   KeyScope,
 } from '@/types/panel-keys'
+import type { Vm } from '@/types/panel-vm'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -62,6 +63,7 @@ import {
   scopeIsEmpty,
   scopeSentence,
 } from './key-scope'
+import { keyVmOptions } from './key-vm-selection'
 import { keyGroupsQueryOptions, keyScopePreviewQueryOptions } from './queries'
 
 const ImageKeyFields = lazy(() => import('./image-key-fields'))
@@ -113,6 +115,10 @@ export type KeyLimitsDialogProps = {
   pending: boolean
   saveError?: Error | null
   onSubmit: (draft: KeyDraft) => void
+  vms?: Vm[]
+  vmsReady?: boolean
+  vmsError?: boolean
+  onRetryVms?: () => void
   /** 更换用途并新建，沿用当前名称。 */
   onReissue?: (name: string) => void
 }
@@ -128,6 +134,10 @@ export function KeyLimitsDialog({
   pending,
   saveError,
   onSubmit,
+  vms = [],
+  vmsReady = false,
+  vmsError = false,
+  onRetryVms,
   onReissue,
 }: KeyLimitsDialogProps) {
   const uid = useId()
@@ -171,7 +181,23 @@ export function KeyLimitsDialog({
     !!initial &&
     (!!initial.scope_summary?.pool_ids.length ||
       !!initial.scope_summary?.platforms?.includes('google'))
-  const editable = !image && !locked && scope !== null
+  const pinning = draft.vmPins !== undefined
+  const pins = draft.vmPins ?? []
+  const editable = !image && !locked && !pinning && scope !== null
+  const [vmSearch, setVmSearch] = useState('')
+  const vmOptions = pinning
+    ? keyVmOptions(vms, isAdmin, scope?.owner_id ?? null)
+    : []
+  const selectedIds = new Set(pins.map((pin) => pin.id))
+  const selectedVms = vmOptions.filter(
+    ({ pin }) => selectedIds.has(pin.id) && pin.group === pins[0]?.group
+  )
+  const vmBlocked =
+    pinning &&
+    (vmsError ||
+      !vmsReady ||
+      !pins.length ||
+      selectedVms.length !== pins.length)
 
   const pools = useQuery({
     ...schedulerPoolsQueryOptions(),
@@ -259,7 +285,14 @@ export function KeyLimitsDialog({
   }
 
   function submit() {
-    if (pending || submitting.current || conflict || awaitingChange) return
+    if (
+      pending ||
+      submitting.current ||
+      conflict ||
+      awaitingChange ||
+      vmBlocked
+    )
+      return
     if (initial && !dirty) {
       onOpenChange(false)
       return
@@ -268,7 +301,7 @@ export function KeyLimitsDialog({
       fail('name', '请填写名称，方便以后辨认。')
       return
     }
-    if (!image && scope && !locked && scopeIsEmpty(scope)) {
+    if (editable && scopeIsEmpty(scope)) {
       fail(
         'scope',
         `请至少选一个平台${isAdmin ? '或分组池' : ''}，或改选「全部可用」。`
@@ -329,29 +362,44 @@ export function KeyLimitsDialog({
     </div>
   )
 
-  const sentence = locked
-    ? {
-        tone: 'ok' as const,
-        text: '范围由管理员设置，保存其他设置不会改变它。',
-      }
-    : image
-      ? typeof policy === 'string'
-        ? { tone: 'warn' as const, text: policy }
-        : {
-            tone: 'ok' as const,
-            text: `只能用 ${policy.allowed_models.length} 个生图模型，资源来自${policy.pool_binding_mode === 'all_resources' ? '全部可用账号' : `${policy.allowed_pool_ids.length} 个分组池`}。不能聊天。`,
-          }
-      : scope
-        ? scopeSentence(scope, {
-            isAdmin,
-            poolName,
-            ownerName: scope.owner_id ? userName(scope.owner_id) : undefined,
-            preview: fresh,
-          })
-        : {
-            tone: 'ok' as const,
-            text: '范围保持不变，只保存其他设置。',
-          }
+  const sentence = pinning
+    ? !vmBlocked
+      ? {
+          tone: 'ok' as const,
+          text:
+            selectedVms.length === 1
+              ? `仅可使用 ${selectedVms[0].label}。`
+              : `仅可使用已选的 ${selectedVms.length} 台 VM。`,
+        }
+      : {
+          tone: 'warn' as const,
+          text: pins.length
+            ? '无法确认已选 VM，请重新加载或选择。'
+            : '请先勾选可用 VM。',
+        }
+    : locked
+      ? {
+          tone: 'ok' as const,
+          text: '范围由管理员设置，保存其他设置不会改变它。',
+        }
+      : image
+        ? typeof policy === 'string'
+          ? { tone: 'warn' as const, text: policy }
+          : {
+              tone: 'ok' as const,
+              text: `只能用 ${policy.allowed_models.length} 个生图模型，资源来自${policy.pool_binding_mode === 'all_resources' ? '全部可用账号' : `${policy.allowed_pool_ids.length} 个分组池`}。不能聊天。`,
+            }
+        : scope
+          ? scopeSentence(scope, {
+              isAdmin,
+              poolName,
+              ownerName: scope.owner_id ? userName(scope.owner_id) : undefined,
+              preview: fresh,
+            })
+          : {
+              tone: 'ok' as const,
+              text: '范围保持不变，只保存其他设置。',
+            }
   const changeText =
     initial && editable && scopeChanged && !scopeIsEmpty(scope) && fresh
       ? fresh.change
@@ -506,15 +554,25 @@ export function KeyLimitsDialog({
                       原来是旧配置：{view.text}。{view.why}
                     </p>
                   ) : null}
-                  <ChoiceTiles
+                  <ChoiceTiles<KeyScope['access_mode'] | 'vm'>
                     label='能用什么'
-                    value={scope.access_mode}
-                    onChange={(access_mode) =>
-                      patchScope({
-                        access_mode,
-                        ...(access_mode === 'all' ? { platforms: [] } : {}),
+                    className={initial ? undefined : 'sm:grid-cols-3'}
+                    value={pinning ? 'vm' : scope.access_mode}
+                    onChange={(access_mode) => {
+                      if (access_mode === 'vm') {
+                        setVmSearch('')
+                        patch({ vmPins: [] })
+                        return
+                      }
+                      patch({
+                        vmPins: undefined,
+                        scope: {
+                          ...scope,
+                          access_mode,
+                          ...(access_mode === 'all' ? { platforms: [] } : {}),
+                        },
                       })
-                    }
+                    }}
                     choices={[
                       {
                         value: 'all',
@@ -530,11 +588,107 @@ export function KeyLimitsDialog({
                           ? '按平台选，也可以只选分组池'
                           : '按平台选',
                       },
+                      ...(initial
+                        ? []
+                        : [
+                            {
+                              value: 'vm' as const,
+                              title: '可用 VM',
+                              detail: '选择一台或多台同平台的 OAuth 槽位',
+                            },
+                          ]),
                     ]}
                   />
                 </div>
 
-                {scope.access_mode === 'scoped' ? (
+                {pinning ? (
+                  <fieldset className='space-y-2'>
+                    <legend className='mb-2 text-sm font-medium'>
+                      可用 VM（已选 {pins.length} / {vmOptions.length}）
+                    </legend>
+                    {pins.length > 0 ? (
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        onClick={() => patch({ vmPins: [] })}
+                      >
+                        清空选择
+                      </Button>
+                    ) : null}
+                    {vmsError ? (
+                      <div
+                        role='alert'
+                        className='flex items-center gap-2 text-sm'
+                      >
+                        可用 VM 加载失败
+                        <Button
+                          type='button'
+                          variant='outline'
+                          size='sm'
+                          onClick={onRetryVms}
+                        >
+                          重新加载
+                        </Button>
+                      </div>
+                    ) : !vmsReady ? (
+                      <p role='status' className='text-sm'>
+                        正在加载可用 VM 列表…
+                      </p>
+                    ) : !vmOptions.length ? (
+                      <p className='text-sm text-muted-foreground'>
+                        当前归属下没有可用 VM。
+                        {isAdmin ? '可在下方更多设置中更换资源归属。' : ''}
+                      </p>
+                    ) : (
+                      <>
+                        <Input
+                          type='search'
+                          aria-label='搜索可用 VM'
+                          placeholder='搜索编号、邮箱或名称'
+                          value={vmSearch}
+                          onChange={(e) => setVmSearch(e.target.value)}
+                        />
+                        <div className='max-h-52 overflow-y-auto overscroll-contain rounded-md border p-1'>
+                          {vmOptions
+                            .filter(({ label }) =>
+                              label
+                                .toLowerCase()
+                                .includes(vmSearch.trim().toLowerCase())
+                            )
+                            .map(({ pin, label }) => (
+                              <label
+                                key={pin.id}
+                                className='flex cursor-pointer items-center gap-2 rounded px-2 py-2 text-sm break-all hover:bg-muted has-checked:bg-select-surface'
+                              >
+                                <input
+                                  type='checkbox'
+                                  name={`${uid}-vm`}
+                                  value={pin.id}
+                                  checked={selectedIds.has(pin.id)}
+                                  disabled={
+                                    pins.length > 0 &&
+                                    pin.group !== pins[0].group
+                                  }
+                                  onChange={() =>
+                                    patch({
+                                      vmPins: selectedIds.has(pin.id)
+                                        ? pins.filter((p) => p.id !== pin.id)
+                                        : [...pins, pin],
+                                    })
+                                  }
+                                />
+                                {label}
+                              </label>
+                            ))}
+                          <p className='hidden p-2 text-sm text-muted-foreground only:block'>
+                            没有匹配的 VM
+                          </p>
+                        </div>
+                      </>
+                    )}
+                  </fieldset>
+                ) : scope.access_mode === 'scoped' ? (
                   <fieldset
                     id={`${uid}-scope`}
                     tabIndex={-1}
@@ -570,7 +724,7 @@ export function KeyLimitsDialog({
                   </fieldset>
                 ) : null}
 
-                {isAdmin ? (
+                {isAdmin && !pinning ? (
                   <KeyPoolPicker
                     pools={pools.data}
                     loading={pools.isPending}
@@ -744,7 +898,7 @@ export function KeyLimitsDialog({
                         400。
                       </p>
                     </div>
-                    {isAdmin && scope?.allowed_pool_ids.length ? (
+                    {isAdmin && !pinning && scope?.allowed_pool_ids.length ? (
                       <Pick
                         id={`${uid}-priority`}
                         label='先用哪个分组池'
@@ -802,9 +956,10 @@ export function KeyLimitsDialog({
                       }
                       disabled={!scope || !users.data}
                       value={ownerId || 'platform'}
-                      onChange={(v) =>
+                      onChange={(v) => {
+                        if (pinning) patch({ vmPins: [] })
                         patchScope({ owner_id: v === 'platform' ? null : v })
-                      }
+                      }}
                       options={[
                         ['platform', '平台资源'],
                         ...(ownerId && !owners.some((u) => u.id === ownerId)
@@ -904,6 +1059,7 @@ export function KeyLimitsDialog({
                   pending ||
                   conflict ||
                   awaitingChange ||
+                  vmBlocked ||
                   (image && typeof policy === 'string')
                 }
               >

@@ -861,6 +861,11 @@ async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health
 }
 
 #[tokio::test]
+async fn gemini_media_options_negotiate_for_new_and_legacy_workers() {
+    google_and_gemini_failover::gemini_media_options_negotiate_for_new_and_legacy_workers().await;
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes() {
     google_and_gemini_failover::unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes().await;
 }

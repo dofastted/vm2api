@@ -134,6 +134,153 @@ fn media_gateway(tag: &str, protocol: Value) -> MediaGateway {
     }
 }
 
+fn office_docx_fixture() -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    let entries = [
+        (
+            "[Content_Types].xml",
+            br#"<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.as_slice(),
+        ),
+        ("word/document.xml", "办公数据 日本語 😀".as_bytes()),
+    ];
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for (name, body) in entries {
+        let name = name.as_bytes();
+        let crc = crc32(body);
+        let offset = zip.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(body);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let central_offset = zip.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&central_offset.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
+#[tokio::test]
+async fn native_office_worker_gate_is_explicit_and_non_retryable() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = office_docx_fixture();
+    let encoded = STANDARD.encode(&bytes);
+    let resource = json!({"type":"resource","resource":{
+        "mimeType":"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "uri":"file:///资料/报告-日本語😀.docx","filename":"报告-日本語😀.docx","blob":encoded
+    }});
+    let post = |app: axum::Router, body: Value| async move {
+        let request = Request::post("/v1beta/models/gemini-3.8-flash:generateContent")
+            .header("authorization", "Bearer sk-user-all")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let no_retry = response
+            .headers()
+            .get("x-should-retry")
+            .is_some_and(|v| v == "false");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, no_retry, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let request_body = |part: Value| {
+        json!({"contents":[{"role":"user","parts":[
+            {"text":"read office"}, part
+        ]}]})
+    };
+
+    for (tag, caps) in [
+        ("oa", json!({"acp_admission_v1": true})),
+        ("od", json!({"native_office_documents_v1": false})),
+        ("oo", json!({"supports_office_documents": false})),
+        ("uv", json!({"native_office_documents_v1": true})),
+    ] {
+        let mock = media_gateway(tag, caps);
+        let (status, no_retry, body) = post(mock.app, request_body(resource.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tag} {body}");
+        assert!(
+            no_retry && body.contains("unsupported_media_type") && body.contains("native_office"),
+            "{tag} {body}"
+        );
+        assert!(mock.captured.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(mock.dir).unwrap();
+    }
+
+    let mock = media_gateway(
+        "or",
+        json!({
+            "native_office_documents_v1": true,
+            "native_office_documents_runtime_ready": true
+        }),
+    );
+    *mock.reply.lock().unwrap() = r#"[{"text":"Office reply"}]"#.to_owned();
+    let (status, no_retry, body) = post(mock.app.clone(), request_body(resource)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!no_retry);
+    assert!(body.contains("Office reply"));
+    let captured = mock.captured.lock().unwrap();
+    let part = captured[0]["body"]["contents"][0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|part| part.get("inlineData"))
+        .unwrap();
+    assert_eq!(
+        part["mimeType"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(
+        STANDARD.decode(part["data"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+    std::fs::remove_dir_all(mock.dir).unwrap();
+}
+
 #[tokio::test]
 async fn native_pdf_worker_gate_bytes_and_usage() {
     use base64::{Engine, engine::general_purpose::STANDARD};
