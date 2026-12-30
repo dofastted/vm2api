@@ -3249,12 +3249,13 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
         true,
     );
     let base = runner.engine().config_snapshot().raw.clone();
+    let current_pool_id = base.pools[0].id.clone();
     let node_a = base.nodes[0].clone();
     let node_b = base.nodes[1].clone();
     let member_a = base.pools[0].members[0].clone();
     let member_b = base.pools[0].members[1].clone();
-    let request = |pool_id: &str| AcquireRequest {
-        origin_pool_id: pool_id.into(),
+    let request = |pool_id: &scheduler_proto::PoolId| AcquireRequest {
+        origin_pool_id: pool_id.clone(),
         model: "gpt-5".into(),
         model_family: ModelFamily::Openai,
         protocol: "openai-responses".into(),
@@ -3304,13 +3305,13 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
     current_members.push(gemini_member);
     unrelated_provider_config.nodes.extend([claude, gemini]);
     unrelated_provider_config.pools = vec![PoolConfig {
-        id: "current-siwc".into(),
+        id: current_pool_id.clone(),
         members: current_members,
         ..Default::default()
     }];
     let unrelated_snapshot =
         scheduler_core::snapshot::IndexedSnapshot::from_config(unrelated_provider_config);
-    let unrelated_request = request("current-siwc");
+    let unrelated_request = request(&current_pool_id);
     let vms = vec![pure_siwc()];
     assert!(siwc_request_has_current_candidate(
         &unrelated_snapshot,
@@ -3332,7 +3333,7 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
     let mut other_pool_config = base.clone();
     other_pool_config.pools = vec![
         PoolConfig {
-            id: "current-siwc".into(),
+            id: current_pool_id.clone(),
             members: vec![member_a.clone()],
             ..Default::default()
         },
@@ -3344,7 +3345,7 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
     ];
     let other_pool_snapshot =
         scheduler_core::snapshot::IndexedSnapshot::from_config(other_pool_config);
-    let other_pool_request = request("current-siwc");
+    let other_pool_request = request(&current_pool_id);
     let other_pool_vms = vec![
         pure_siwc(),
         Arc::new(gateway_store::VmRuntimeRecord {
@@ -3365,12 +3366,12 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
 
     let mut dual_config = base;
     dual_config.pools = vec![PoolConfig {
-        id: "current-siwc".into(),
+        id: current_pool_id,
         members: vec![member_a, member_b],
         ..Default::default()
     }];
+    let dual_request = request(&dual_config.pools[0].id);
     let dual_snapshot = scheduler_core::snapshot::IndexedSnapshot::from_config(dual_config);
-    let dual_request = request("current-siwc");
     assert!(siwc_request_has_current_candidate(
         &dual_snapshot,
         &dual_request,
