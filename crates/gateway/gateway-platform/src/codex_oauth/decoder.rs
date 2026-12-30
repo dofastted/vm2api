@@ -586,6 +586,15 @@ impl ResponsesUpstreamEventDecoder {
             if let Some(sealed) = item["encrypted_content"].as_str() {
                 record_codex_encrypted_content_owner(sealed, account);
             }
+            for sealed in [&item["content"], &item["output"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter(|part| part["type"] == "encrypted_content")
+                .filter_map(|part| part["encrypted_content"].as_str())
+            {
+                record_codex_encrypted_content_owner(sealed, account);
+            }
             for sealed in codex_sealed_function_args(item) {
                 record_codex_encrypted_content_owner(&sealed, account);
             }

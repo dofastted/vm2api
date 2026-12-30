@@ -3295,3 +3295,88 @@ pub(super) async fn codex_sealed_argument_stays_known_to_its_session_without_the
     }
     faults.none();
 }
+
+/// Waiting for a busy home account in `wait_single_node_queue` (`SessionHitAfterWait`) must not
+/// flip the sticky binding to `stood_in = true`; otherwise subsequent turns carrying unrecorded
+/// `inseparable_ciphertext` on the exact same account are falsely refused with HTTP 400.
+pub(super) async fn codex_sealed_history_survives_single_node_queue_wait_on_home_account() {
+    use serde_json::json;
+    let mut faults = SealedFaults(Vec::new());
+    for policy in ["wait_then_spill", "strict"] {
+        for (kind, blob, history) in sealed_histories(&format!("qwait-{policy}")) {
+            let tag = format!("qwait-{policy}-{}", kind.replace(' ', "-"));
+            let rig = SealedRig::new(
+                &tag,
+                None,
+                |cfg| {
+                    cfg["nodes"][0]["capacity"] = json!({"max_concurrency": 1});
+                    cfg["pools"][0]["session_overflow_policy"] = json!(policy);
+                    cfg["pools"][0]["session_busy_wait_ms"] = json!(5_000);
+                },
+                vec![],
+            )
+            .await;
+            let key = rig.key();
+
+            // Turn 1: bind session `s` to home account `a` (include an assistant turn so it is
+            // not classified as an ephemeral side-call, which skips sticky binding).
+            let said = json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi"}]});
+            let got = rig.send(&key, "s", std::slice::from_ref(&said)).await;
+            let bound_after_t1 = rig
+                .engine
+                .query_sticky(&Default::default())
+                .bindings
+                .iter()
+                .any(|b| b.node_key == format!("codex_vm:{tag}-a") && !b.stood_in);
+            faults.check(
+                &rig,
+                "turn 1 bind",
+                got.0 == 200 && rig.a.got("") == (1, 1) && bound_after_t1,
+                &got,
+            );
+
+            // Turn 2: `blocker` fills `a`'s single concurrency slot while `s` waits on `a`
+            // and wakes via `SessionHitAfterWait`.
+            let key_a_only = ApiKeyAuthRecord {
+                allowed_vms: vec![format!("{tag}-a").into()],
+                ..key.clone()
+            };
+            rig.a.answers(0);
+            let blocker = rig.send(&key_a_only, "blocker", &[]);
+            let queued_turn = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while rig.a.got("").0 < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "{tag}: blocker never reached a (a={:?}, b={:?})",
+                        rig.a.got(""),
+                        rig.b.got("")
+                    );
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let t2 = rig.send(&key, "s", std::slice::from_ref(&said));
+                let wake = async {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    rig.a.answers(200);
+                };
+                let (got, ()) = tokio::join!(t2, wake);
+                got
+            };
+            let (blk_got, got2) = tokio::join!(blocker, queued_turn);
+            faults.check(&rig, "blocker", blk_got.0 == 200, &blk_got);
+            faults.check(
+                &rig,
+                "turn 2 after wait",
+                got2.0 == 200 && rig.a.got("").0 == 3 && rig.b.got("") == (0, 0),
+                &got2,
+            );
+
+            // Turn 3: `s` sends unrecorded `inseparable_ciphertext` on the same home account `a`.
+            let got3 = rig.send(&key, "s", &history).await;
+            let ok3 = got3.0 == 200 && rig.a.got(&blob) == (4, 1) && rig.b.got("") == (0, 0);
+            faults.check(&rig, "turn 3 sealed on home", ok3, &got3);
+        }
+    }
+    faults.none();
+}
