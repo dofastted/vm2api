@@ -236,14 +236,10 @@ jobs:
         # Exhaustive disjoint partition of all workspace tests; each shard builds
         # only its own targets in parallel on its own dedicated PostgreSQL 18.
         include:
-          - shard: gateway-bin-lib
-            cmd: 'cargo nextest run --locked -p gateway-bin --lib --bins --no-fail-fast --retries 0'
+          - shard: gateway-bin
+            cmd: 'cargo nextest run --locked -p gateway-bin --no-fail-fast --retries 0'
             run_doc: 'true'
             save_cache: 'true'
-          - shard: gateway-bin-e2e
-            cmd: 'cargo nextest run --locked -p gateway-bin --tests --no-fail-fast --retries 0'
-            run_doc: 'false'
-            save_cache: 'false'
           - shard: pg-stores
             cmd: 'cargo nextest run --locked -p vm2-panel -p gateway-store -p vm2-store --no-fail-fast --retries 0'
             run_doc: 'false'
