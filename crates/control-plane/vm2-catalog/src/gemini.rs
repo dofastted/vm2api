@@ -1800,4 +1800,50 @@ mod tests {
         .expect("gemini-4-helium-minimal should resolve directly when available");
         assert_eq!(resolved_exact_min.upstream_model, "gemini-helium-minimal");
     }
+
+    #[test]
+    fn gemini_policy_strip_and_base_checks_utf8_multibyte_does_not_panic() {
+        use crate::gemini_policy::model_ids::{
+            is_antigravity_claude_base, is_google_gemini_base, strip_antigravity_prefix,
+        };
+        assert_eq!(strip_antigravity_prefix("anti-中文模型"), "anti-中文模型");
+        assert_eq!(
+            strip_antigravity_prefix("anti-claude-opus-5-5"),
+            "claude-opus-5-5"
+        );
+        assert!(!is_google_gemini_base("中文模型"));
+        assert!(is_google_gemini_base("gemini-2.5-pro"));
+        assert!(!is_antigravity_claude_base("中文模型"));
+        assert!(!is_antigravity_claude_base("anti-中文模型"));
+        assert!(is_antigravity_claude_base("anti-claude-opus-5-5"));
+    }
+
+    #[test]
+    fn gemini_policy_canonicalize_claude_slug_utf8_multibyte_does_not_panic() {
+        use crate::gemini_policy::policy::canonicalize_antigravity_claude_slug;
+        assert_eq!(canonicalize_antigravity_claude_slug("中文模型"), "中文模型");
+        assert_eq!(canonicalize_antigravity_claude_slug("a中文"), "a中文");
+        assert_eq!(
+            canonicalize_antigravity_claude_slug("anti-中文模型"),
+            "anti-中文模型"
+        );
+        assert_eq!(
+            canonicalize_antigravity_claude_slug("anti-claude-opus-5.5"),
+            "anti-claude-opus-5-5"
+        );
+        assert_eq!(
+            canonicalize_antigravity_claude_slug("ag-claude-sonnet-4.6"),
+            "ag-claude-sonnet-4-6"
+        );
+    }
+
+    #[test]
+    fn gemini_model_switch_utf8_multibyte_does_not_panic() {
+        use crate::gemini_policy::catalog::gemini_model_switch;
+        let (policy_json, _) = load(None, "2026-12-30T00:00:00Z");
+        let policy = ModelPolicy::from_json(&policy_json);
+        let _ = gemini_model_switch(&policy, "中文模型", None);
+        let _ = gemini_model_switch(&policy, "anti-中文模型", None);
+        let _ = gemini_model_switch(&policy, "a中文", None);
+    }
 }

@@ -551,19 +551,26 @@ pub fn canonicalize_antigravity_claude_slug(raw_id: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let prefix_len = if s.len() >= ANTIGRAVITY_CLAUDE_PREFIX.len()
-        && s[..ANTIGRAVITY_CLAUDE_PREFIX.len()].eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_PREFIX)
+    let sb = s.as_bytes();
+    let prefix_len = if sb
+        .get(..ANTIGRAVITY_CLAUDE_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ANTIGRAVITY_CLAUDE_PREFIX.as_bytes()))
     {
         ANTIGRAVITY_CLAUDE_PREFIX.len()
-    } else if s.len() >= ANTIGRAVITY_PREFIX.len()
-        && s[..ANTIGRAVITY_PREFIX.len()].eq_ignore_ascii_case(ANTIGRAVITY_PREFIX)
+    } else if sb
+        .get(..ANTIGRAVITY_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(ANTIGRAVITY_PREFIX.as_bytes()))
     {
         ANTIGRAVITY_PREFIX.len()
     } else {
         0
     };
     let core = &s[prefix_len..];
-    if !(core.len() >= 7 && core[..7].eq_ignore_ascii_case("claude-")) {
+    if !core
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-"))
+    {
         return s.to_owned();
     }
     let norm = CLAUDE_DOT_RE.replace_all(core, "$1-$2");

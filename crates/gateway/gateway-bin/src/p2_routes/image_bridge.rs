@@ -22,7 +22,11 @@ fn is_non_inline_remote_image_uri(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+    {
         return false;
     }
     if gateway_ir::is_sediment_uri_str(trimmed) {
@@ -698,4 +702,14 @@ fn image_bridge_preserves_cache_evidence_without_inventing_hits() {
         assert_eq!(result["cached_tokens"], 20);
         assert_eq!(result["cached_tokens_details"], u["cached_tokens_details"]);
     }
+}
+
+#[test]
+fn image_bridge_uri_utf8_multibyte_does_not_panic() {
+    assert!(!is_non_inline_remote_image_uri("图片地址"));
+    assert!(!is_non_inline_remote_image_uri("data:image/png;base64,abc"));
+    assert!(!is_non_inline_remote_image_uri(
+        "DATA:image/jpeg;base64,abc"
+    ));
+    assert!(is_non_inline_remote_image_uri("https://example.com/a.png"));
 }

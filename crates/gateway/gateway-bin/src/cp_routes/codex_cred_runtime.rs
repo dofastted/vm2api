@@ -387,7 +387,10 @@ pub(super) struct OpenAiJwtClaims {
 
 pub(super) fn normalize_proxy_url(proxy_url: Option<&str>) -> Option<String> {
     proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
-        if s.len() >= 9 && s[..9].eq_ignore_ascii_case("socks5://") {
+        if s.as_bytes()
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"socks5://"))
+        {
             format!("socks5h://{}", &s[9..])
         } else {
             s.to_owned()
@@ -546,7 +549,9 @@ pub(super) fn decode_openai_jwt_full(token: &str) -> OpenAiJwtClaims {
 
 fn looks_like_claude_secret(text: &str) -> bool {
     let t = text.trim();
-    t.len() >= 7 && t[..7].eq_ignore_ascii_case("sk-ant-")
+    t.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"sk-ant-"))
 }
 
 fn looks_like_openai_api_key_line(text: &str) -> bool {
@@ -3767,6 +3772,16 @@ pub(crate) mod tests {
             Some("http://1.2.3.4:8080")
         );
         assert_eq!(normalize_proxy_url(Some("   ")), None);
+    }
+
+    #[test]
+    fn codex_cred_runtime_utf8_multibyte_does_not_panic() {
+        assert_eq!(
+            normalize_proxy_url(Some("a中文代理")).as_deref(),
+            Some("a中文代理")
+        );
+        assert!(!looks_like_claude_secret("中文密钥测试"));
+        assert!(looks_like_claude_secret("SK-ANT-api03-test"));
     }
 
     #[tokio::test]
