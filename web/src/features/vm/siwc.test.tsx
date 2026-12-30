@@ -19,6 +19,7 @@ import {
   poolStatus,
 } from '@/lib/vm-status'
 import { PROXY_RANDOM } from '@/features/import/batch-proxy'
+import { CodexBatch } from '@/features/import/codex-batch'
 import { SiwcBatch } from '@/features/import/siwc-batch'
 import {
   removeSiwcLeftovers,
@@ -32,18 +33,28 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CodexCredentialPanel } from './codex-credential-panel'
 import { vmSchedulableProps } from './schedulable-switch'
 import {
+  acceptSiwcTerms,
+  fetchSiwcTerms,
   generateSiwcLink,
   matchSiwcCallbacks,
   type SiwcLink,
   type SiwcRow,
+  type SiwcTermsState,
+  siwcTermsQueryOptions,
   submitSiwcCallbacks,
+  withdrawSiwcTerms,
 } from './siwc'
+import { SiwcPanel } from './siwc-panel'
 import { slotAction, slotQuota } from './vm-brief-model'
 import { needsAttention } from './vm-rack-model'
 
 vi.hoisted(() =>
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
 )
+vi.mock('@tanstack/react-router', () => ({
+  useBlocker: () => ({ status: 'idle' }),
+  Link: ({ children }: { children?: React.ReactNode }) => children ?? null,
+}))
 vi.mock('@/lib/api', async (original) => ({
   ...(await original<typeof import('@/lib/api')>()),
   api: vi.fn(),
@@ -88,11 +99,63 @@ const ended = {
   siwc: { ...signedIn.siwc, refresh_error: 'reauth_required' },
 } as Vm
 
+const SAMPLE_TERMS: SiwcTermsState['terms'] = {
+  product: 'siwc',
+  version: '2026-12-30',
+  title: '使用 Sign in with ChatGPT 前的风险提示',
+  official_terms_url: 'https://openai.com/policies/sign-in-with-chatgpt-terms/',
+  lawyer_reviewed: false,
+  sections: [
+    {
+      title: '这是什么与当前状态',
+      text: 'Sign in with ChatGPT 用于把你的 ChatGPT 账号连接到本系统。',
+    },
+    {
+      title: '第 3.1 节的明确禁止',
+      text: '官方条款第 3.1 节明确禁止轮换账号、放入号池或向其他工具提供通用 API。',
+    },
+  ],
+  confirmation: '我已了解上述风险，并自行决定使用。',
+}
+
+const ACCEPTED_TERMS: SiwcTermsState = {
+  enabled: true,
+  terms: SAMPLE_TERMS,
+  consent: {
+    accepted: true,
+    accepted_version: '2026-12-30',
+    accepted_at: '2026-12-30T03:00:00Z',
+    accepted_by: 'admin',
+    withdrawn_at: null,
+  },
+  usable: true,
+}
+
+const UNACCEPTED_TERMS: SiwcTermsState = {
+  enabled: true,
+  terms: SAMPLE_TERMS,
+  consent: {
+    accepted: false,
+    accepted_version: null,
+    accepted_at: null,
+    accepted_by: null,
+    withdrawn_at: null,
+  },
+  usable: false,
+}
+
 beforeEach(() => void vi.mocked(api).mockReset())
 
-function render(node: React.ReactNode, vms: Vm[] = []) {
+function render(
+  node: React.ReactNode,
+  vms: Vm[] = [],
+  terms: SiwcTermsState | null = ACCEPTED_TERMS
+) {
   const client = new QueryClient()
   client.setQueryData(dashboardQueryOptions().queryKey, { vms } as never)
+  if (terms) {
+    client.setQueryData(siwcTermsQueryOptions().queryKey, terms)
+  }
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>{node}</QueryClientProvider>
   )
@@ -394,5 +457,155 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
     expect(deleted).toContain(after[2].vmId)
     expect(deleted).toContain(retried.vmId)
     expect(deleted).not.toContain(after[1].vmId)
+  })
+})
+
+describe('SIWC 风险条款门禁与接口对接', () => {
+  it('按 terms-api.md 调用查询、同意、撤回接口', async () => {
+    vi.mocked(api)
+      .mockResolvedValueOnce(UNACCEPTED_TERMS)
+      .mockResolvedValueOnce(ACCEPTED_TERMS)
+      .mockResolvedValueOnce({
+        ...UNACCEPTED_TERMS,
+        consent: {
+          ...ACCEPTED_TERMS.consent,
+          accepted: false,
+          withdrawn_at: '2026-12-30T04:00:00Z',
+        },
+        usable: false,
+      })
+
+    const fetched = await fetchSiwcTerms()
+    expect(fetched.usable).toBe(false)
+    expect(vi.mocked(api).mock.calls[0]).toEqual(['/api/panel/siwc/terms'])
+
+    const accepted = await acceptSiwcTerms(
+      SAMPLE_TERMS.version,
+      SAMPLE_TERMS.confirmation
+    )
+    expect(accepted.usable).toBe(true)
+    expect(vi.mocked(api).mock.calls[1]).toEqual([
+      '/api/panel/siwc/terms/accept',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          version: '2026-12-30',
+          confirmation: '我已了解上述风险，并自行决定使用。',
+        }),
+      },
+    ])
+
+    const withdrawn = await withdrawSiwcTerms()
+    expect(withdrawn.usable).toBe(false)
+    expect(vi.mocked(api).mock.calls[2]).toEqual([
+      '/api/panel/siwc/terms/withdraw',
+      { method: 'POST' },
+    ])
+  })
+
+  it('未同意时：批量与单台 SIWC 上号均展示条款全文、复选框不预先勾选且阻断上号操作', () => {
+    for (const html of [
+      render(<SiwcBatch />, [empty], UNACCEPTED_TERMS),
+      render(<SiwcPanel vm={empty} />, [], UNACCEPTED_TERMS),
+    ]) {
+      expect(html).toContain(SAMPLE_TERMS.title)
+      expect(html).toContain(SAMPLE_TERMS.sections[0].title)
+      expect(html).toContain(SAMPLE_TERMS.sections[0].text)
+      expect(html).toContain(SAMPLE_TERMS.sections[1].text)
+      expect(html).toContain(SAMPLE_TERMS.official_terms_url)
+      expect(html).toContain(SAMPLE_TERMS.confirmation)
+      expect(html).toContain('未经律师审阅')
+      expect(html).toContain('data-state="unchecked"')
+      expect(html).not.toContain('data-state="checked"')
+      expect(html).toContain('同意并继续')
+      expect(html).not.toContain('建槽并生成链接')
+      expect(html).not.toContain('生成授权链接')
+    }
+  })
+
+  it('条款改版或已撤回时提示重新阅读并同意，且阻断上号', () => {
+    const outdated: SiwcTermsState = {
+      ...UNACCEPTED_TERMS,
+      consent: {
+        accepted: false,
+        accepted_version: '2026-12-01',
+        accepted_at: '2026-12-01T00:00:00Z',
+        accepted_by: 'admin',
+        withdrawn_at: null,
+      },
+      usable: false,
+    }
+    const outdatedHtml = render(<SiwcBatch />, [empty], outdated)
+    expect(outdatedHtml).toContain('2026-12-01')
+    expect(outdatedHtml).toContain('2026-12-30')
+    expect(outdatedHtml).not.toContain('建槽并生成链接')
+
+    const withdrawn: SiwcTermsState = {
+      ...UNACCEPTED_TERMS,
+      consent: {
+        accepted: false,
+        accepted_version: '2026-12-30',
+        accepted_at: '2026-12-30T03:00:00Z',
+        accepted_by: 'admin',
+        withdrawn_at: '2026-12-30T04:00:00Z',
+      },
+      usable: false,
+    }
+    const withdrawnHtml = render(<SiwcPanel vm={empty} />, [], withdrawn)
+    expect(withdrawnHtml).toContain('已撤回')
+    expect(withdrawnHtml).not.toContain('生成授权链接')
+  })
+
+  it('已同意时展示上号界面并提供随时重看条款入口', () => {
+    const batchHtml = render(<SiwcBatch />, [empty], ACCEPTED_TERMS)
+    expect(batchHtml).toContain('查看风险条款')
+    expect(batchHtml).toContain('2026-12-30')
+    expect(batchHtml).toContain('建槽并生成链接')
+
+    const singleHtml = render(<SiwcPanel vm={empty} />, [], ACCEPTED_TERMS)
+    expect(singleHtml).toContain('查看风险条款')
+    expect(singleHtml).toContain('生成授权链接')
+  })
+
+  it('未加载条款或被关闭时 fail-closed，不放行上号表单', () => {
+    const loadingHtml = render(<SiwcBatch />, [empty], null)
+    expect(loadingHtml).not.toContain('建槽并生成链接')
+
+    const disabledHtml = render(<SiwcPanel vm={empty} />, [], {
+      ...ACCEPTED_TERMS,
+      enabled: false,
+      usable: false,
+    })
+    expect(disabledHtml).toContain('已关闭')
+    expect(disabledHtml).not.toContain('生成授权链接')
+  })
+
+  it('提交回调若后端返回 siwc_terms_required 保留链接便于同意后重试', async () => {
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError(
+        '请先阅读并同意 SIWC 用户风险条款',
+        403,
+        'siwc_terms_required'
+      )
+    )
+    const rows: Record<string, SiwcRow> = {}
+    const results = await submitSiwcCallbacks(
+      [{ link: link(1), text: callback('state-1') }],
+      (id, row) => (rows[id] = row)
+    )
+    expect(rows['vm-c-01']).toEqual({
+      link: link(1),
+      error: '请先阅读并同意 SIWC 用户风险条款',
+      termsRequired: true,
+    })
+    expect(results[0].link).toEqual(link(1))
+  })
+
+  it('普通 Codex 批量导入不受影响，不弹 SIWC 条款也不请求条款接口', () => {
+    const html = render(<CodexBatch />, [empty], UNACCEPTED_TERMS)
+    expect(html).not.toContain(SAMPLE_TERMS.title)
+    expect(html).not.toContain('同意并继续')
+    expect(html).toContain('生成授权链接')
+    expect(api).not.toHaveBeenCalled()
   })
 })

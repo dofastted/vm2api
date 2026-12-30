@@ -21,6 +21,7 @@ import {
   type SiwcRow,
 } from '@/features/vm/siwc'
 import { SiwcLinkActions } from '@/features/vm/siwc-panel'
+import { SiwcTermsGate } from '@/features/vm/siwc-terms-gate'
 import { PROXY_RANDOM, type BatchProxyChoice } from './batch-proxy'
 import {
   BatchApplyAllProxyBar,
@@ -148,258 +149,264 @@ export function SiwcBatch() {
   }
 
   return (
-    <div className='max-w-4xl space-y-6'>
-      <div className='space-y-2'>
-        <p className='text-sm text-muted-foreground'>
-          用 ChatGPT 登录给多台 GPT
-          槽上号。可填数量从零新建槽并逐个选代理，也可直接给已有空槽生成链接。
-        </p>
-        <div className='max-w-xs space-y-1'>
-          <Label htmlFor='siwc-batch-agent'>应用名</Label>
-          <Input
-            id='siwc-batch-agent'
-            value={agentName}
-            maxLength={128}
-            onChange={(event) => setAgentName(event.target.value)}
-            placeholder={SIWC_AGENT_NAME}
-          />
-        </div>
-        <BatchProxyPoolBanner state={proxyState} />
-      </div>
-
-      {/* 1A: 从零新建槽并逐个选代理 */}
-      <section
-        aria-labelledby='siwc-batch-create'
-        className='space-y-3 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
-      >
-        <div className='flex flex-wrap items-center justify-between gap-2'>
-          <h2 id='siwc-batch-create' className='text-sm font-semibold'>
-            1. 从零新建槽并生成链接
-          </h2>
-          {links.length ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={() => void copyAllLinks()}
-            >
-              <Copy className='size-3.5' aria-hidden='true' />
-              复制全部 {links.length} 条链接
-            </Button>
-          ) : null}
-        </div>
-        <form
-          autoComplete='off'
-          className='space-y-3'
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (validCount) createBatch.mutate()
-          }}
-        >
-          <div className='space-y-1.5'>
-            <Label htmlFor='siwc-batch-count'>
-              新建槽位数（最多 {SIWC_BATCH_MAX}）
-            </Label>
-            <div className='flex flex-wrap items-center gap-2'>
-              <Input
-                id='siwc-batch-count'
-                type='number'
-                min={1}
-                max={SIWC_BATCH_MAX}
-                className='w-28'
-                value={createCount}
-                onChange={(event) => setCreateCount(event.target.value)}
-              />
-              <Button
-                type='submit'
-                size='sm'
-                disabled={!validCount || createBatch.isPending || submitting}
-                loading={createBatch.isPending}
-              >
-                建槽并生成链接
-              </Button>
-            </div>
+    <SiwcTermsGate>
+      <div className='max-w-4xl space-y-6'>
+        <div className='space-y-2'>
+          <p className='text-sm text-muted-foreground'>
+            用 ChatGPT 登录给多台 GPT
+            槽上号。可填数量从零新建槽并逐个选代理，也可直接给已有空槽生成链接。
+          </p>
+          <div className='max-w-xs space-y-1'>
+            <Label htmlFor='siwc-batch-agent'>应用名</Label>
+            <Input
+              id='siwc-batch-agent'
+              value={agentName}
+              maxLength={128}
+              onChange={(event) => setAgentName(event.target.value)}
+              placeholder={SIWC_AGENT_NAME}
+            />
           </div>
+          <BatchProxyPoolBanner state={proxyState} />
+        </div>
 
-          {draftChoices.length ? (
-            <div className='space-y-2'>
-              <BatchApplyAllProxyBar
-                state={proxyState}
-                count={draftChoices.length}
-                disabled={createBatch.isPending || submitting}
-                onApplyAll={applyAllDraft}
-              />
-              <ul className='max-h-64 divide-y overflow-y-auto rounded-md border'>
-                {draftChoices.map((choice, idx) => (
-                  <li
-                    key={idx}
-                    className='flex flex-col gap-2 px-3 py-2 sm:flex-row sm:items-center sm:justify-between'
-                  >
-                    <span className='text-sm font-medium tabular-nums'>
-                      新建槽位 {idx + 1}
-                    </span>
-                    <BatchProxySelect
-                      value={choice}
-                      onChange={(next) =>
-                        setOverrides((prev) => ({ ...prev, [idx]: next }))
-                      }
-                      state={proxyState}
-                      disabled={createBatch.isPending || submitting}
-                      ariaLabel={`新建槽位 ${idx + 1} 的代理`}
-                      className='w-full min-w-0 sm:w-64'
-                    />
-                  </li>
-                ))}
-              </ul>
+        {/* 1A: 从零新建槽并逐个选代理 */}
+        <section
+          aria-labelledby='siwc-batch-create'
+          className='space-y-3 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
+        >
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <h2 id='siwc-batch-create' className='text-sm font-semibold'>
+              1. 从零新建槽并生成链接
+            </h2>
+            {links.length ? (
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                onClick={() => void copyAllLinks()}
+              >
+                <Copy className='size-3.5' aria-hidden='true' />
+                复制全部 {links.length} 条链接
+              </Button>
+            ) : null}
+          </div>
+          <form
+            autoComplete='off'
+            className='space-y-3'
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (validCount) createBatch.mutate()
+            }}
+          >
+            <div className='space-y-1.5'>
+              <Label htmlFor='siwc-batch-count'>
+                新建槽位数（最多 {SIWC_BATCH_MAX}）
+              </Label>
+              <div className='flex flex-wrap items-center gap-2'>
+                <Input
+                  id='siwc-batch-count'
+                  type='number'
+                  min={1}
+                  max={SIWC_BATCH_MAX}
+                  className='w-28'
+                  value={createCount}
+                  onChange={(event) => setCreateCount(event.target.value)}
+                />
+                <Button
+                  type='submit'
+                  size='sm'
+                  disabled={!validCount || createBatch.isPending || submitting}
+                  loading={createBatch.isPending}
+                >
+                  建槽并生成链接
+                </Button>
+              </div>
             </div>
-          ) : null}
-          {createBatch.error ? (
-            <p role='alert' className='text-sm text-destructive'>
-              {createBatch.error.message}
-            </p>
-          ) : null}
-        </form>
 
-        {newRows.length ? (
-          <div className='space-y-2 pt-2'>
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <p className='text-xs text-muted-foreground tabular-nums'>
-                本批新建：{newRows.length} 台 · 已上号{' '}
-                {newRows.filter((r) => r.status === 'done').length} · 待登录{' '}
-                {newRows.filter((r) => r.status === 'waiting').length} · 失败{' '}
-                {newRows.filter((r) => r.status === 'failed').length}
+            {draftChoices.length ? (
+              <div className='space-y-2'>
+                <BatchApplyAllProxyBar
+                  state={proxyState}
+                  count={draftChoices.length}
+                  disabled={createBatch.isPending || submitting}
+                  onApplyAll={applyAllDraft}
+                />
+                <ul className='max-h-64 divide-y overflow-y-auto rounded-md border'>
+                  {draftChoices.map((choice, idx) => (
+                    <li
+                      key={idx}
+                      className='flex flex-col gap-2 px-3 py-2 sm:flex-row sm:items-center sm:justify-between'
+                    >
+                      <span className='text-sm font-medium tabular-nums'>
+                        新建槽位 {idx + 1}
+                      </span>
+                      <BatchProxySelect
+                        value={choice}
+                        onChange={(next) =>
+                          setOverrides((prev) => ({ ...prev, [idx]: next }))
+                        }
+                        state={proxyState}
+                        disabled={createBatch.isPending || submitting}
+                        ariaLabel={`新建槽位 ${idx + 1} 的代理`}
+                        className='w-full min-w-0 sm:w-64'
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {createBatch.error ? (
+              <p role='alert' className='text-sm text-destructive'>
+                {createBatch.error.message}
               </p>
-              <div className='flex flex-wrap gap-2'>
-                {leftovers ? (
+            ) : null}
+          </form>
+
+          {newRows.length ? (
+            <div className='space-y-2 pt-2'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <p className='text-xs text-muted-foreground tabular-nums'>
+                  本批新建：{newRows.length} 台 · 已上号{' '}
+                  {newRows.filter((r) => r.status === 'done').length} · 待登录{' '}
+                  {newRows.filter((r) => r.status === 'waiting').length} · 失败{' '}
+                  {newRows.filter((r) => r.status === 'failed').length}
+                </p>
+                <div className='flex flex-wrap gap-2'>
+                  {leftovers ? (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      onClick={() => setConfirming(true)}
+                    >
+                      清理空槽 {leftovers}
+                    </Button>
+                  ) : null}
                   <Button
                     type='button'
                     size='sm'
                     variant='outline'
-                    onClick={() => setConfirming(true)}
+                    disabled={
+                      leftovers > 0 ||
+                      newRows.some((r) => r.status === 'running')
+                    }
+                    onClick={() => useSiwcBatch.setState({ newRows: [] })}
                   >
-                    清理空槽 {leftovers}
+                    清空新建列表
                   </Button>
-                ) : null}
-                <Button
-                  type='button'
-                  size='sm'
-                  variant='outline'
-                  disabled={
-                    leftovers > 0 || newRows.some((r) => r.status === 'running')
-                  }
-                  onClick={() => useSiwcBatch.setState({ newRows: [] })}
-                >
-                  清空新建列表
-                </Button>
+                </div>
               </div>
+              <ul className='max-h-[28rem] divide-y overflow-y-auto rounded-lg border'>
+                {newRows.map((row) => (
+                  <NewSlotRow
+                    key={row.key}
+                    row={row}
+                    proxyState={proxyState}
+                    disabled={submitting}
+                    onRetry={() => void retrySiwcNewRow(qc, row, agentName)}
+                  />
+                ))}
+              </ul>
             </div>
-            <ul className='max-h-[28rem] divide-y overflow-y-auto rounded-lg border'>
-              {newRows.map((row) => (
-                <NewSlotRow
-                  key={row.key}
-                  row={row}
-                  proxyState={proxyState}
+          ) : null}
+        </section>
+
+        {/* 1B: 已有空 GPT 槽 */}
+        <section
+          aria-labelledby='siwc-batch-slots'
+          className='space-y-2 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
+        >
+          <h2 id='siwc-batch-slots' className='text-sm font-semibold'>
+            2. 已有空 GPT 槽（可选）
+          </h2>
+          <p className='text-xs text-muted-foreground'>
+            链接 10 分钟内有效，用到哪台再生成哪台。每台登录不同的 ChatGPT
+            账号。
+          </p>
+          {existingVms.length ? (
+            <ul className='max-h-[24rem] divide-y overflow-y-auto rounded-lg border'>
+              {existingVms.map((vm) => (
+                <ExistingSlotRow
+                  key={vm.id}
+                  vm={vm}
+                  row={existingRows[vm.id] ?? {}}
                   disabled={submitting}
-                  onRetry={() => void retrySiwcNewRow(qc, row, agentName)}
+                  onGenerate={() =>
+                    void generateForExistingSlot(qc, vm.id, agentName)
+                  }
                 />
               ))}
             </ul>
-          </div>
-        ) : null}
-      </section>
+          ) : (
+            <p className='rounded-lg border border-dashed px-4 py-5 text-center text-sm text-muted-foreground'>
+              {dash.isPending
+                ? '正在读取槽位…'
+                : dash.error
+                  ? `读取槽位失败：${dash.error.message}`
+                  : '当前没有已有空 GPT 槽，可直接在上方“从零新建槽”。'}
+            </p>
+          )}
+        </section>
 
-      {/* 1B: 已有空 GPT 槽 */}
-      <section
-        aria-labelledby='siwc-batch-slots'
-        className='space-y-2 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
-      >
-        <h2 id='siwc-batch-slots' className='text-sm font-semibold'>
-          2. 已有空 GPT 槽（可选）
-        </h2>
-        <p className='text-xs text-muted-foreground'>
-          链接 10 分钟内有效，用到哪台再生成哪台。每台登录不同的 ChatGPT 账号。
-        </p>
-        {existingVms.length ? (
-          <ul className='max-h-[24rem] divide-y overflow-y-auto rounded-lg border'>
-            {existingVms.map((vm) => (
-              <ExistingSlotRow
-                key={vm.id}
-                vm={vm}
-                row={existingRows[vm.id] ?? {}}
-                disabled={submitting}
-                onGenerate={() =>
-                  void generateForExistingSlot(vm.id, agentName)
-                }
-              />
-            ))}
-          </ul>
-        ) : (
-          <p className='rounded-lg border border-dashed px-4 py-5 text-center text-sm text-muted-foreground'>
-            {dash.isPending
-              ? '正在读取槽位…'
-              : dash.error
-                ? `读取槽位失败：${dash.error.message}`
-                : '当前没有已有空 GPT 槽，可直接在上方“从零新建槽”。'}
-          </p>
-        )}
-      </section>
-
-      {/* 2: 粘贴回调地址 */}
-      <section
-        aria-labelledby='siwc-batch-callbacks'
-        className='space-y-2 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
-      >
-        <h2 id='siwc-batch-callbacks' className='text-sm font-semibold'>
-          3. 粘贴回调地址
-        </h2>
-        <Label
-          htmlFor='siwc-batch-text'
-          className='text-xs font-normal text-muted-foreground'
+        {/* 2: 粘贴回调地址 */}
+        <section
+          aria-labelledby='siwc-batch-callbacks'
+          className='space-y-2 rounded-lg border border-border/80 bg-card/50 p-3 sm:p-4'
         >
-          授权后浏览器会打不开页面，把地址栏里的完整地址粘贴到这里。每行一个，顺序不限。
-        </Label>
-        <Textarea
-          id='siwc-batch-text'
-          rows={5}
-          value={text}
-          disabled={submitting}
-          className='font-mono text-xs'
-          onChange={(event) => setText(event.target.value)}
-          placeholder='http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...'
+          <h2 id='siwc-batch-callbacks' className='text-sm font-semibold'>
+            3. 粘贴回调地址
+          </h2>
+          <Label
+            htmlFor='siwc-batch-text'
+            className='text-xs font-normal text-muted-foreground'
+          >
+            授权后浏览器会打不开页面，把地址栏里的完整地址粘贴到这里。每行一个，顺序不限。
+          </Label>
+          <Textarea
+            id='siwc-batch-text'
+            rows={5}
+            value={text}
+            disabled={submitting}
+            className='font-mono text-xs'
+            onChange={(event) => setText(event.target.value)}
+            placeholder='http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...'
+          />
+          {lines.length ? (
+            <ul className='space-y-0.5 text-xs' aria-live='polite'>
+              {ready.length ? (
+                <li>
+                  已对应：{ready.map((line) => line.link.vmId).join('、')}
+                </li>
+              ) : null}
+              {issues.map((line, index) => (
+                <li key={index} className='text-[color:var(--status-bad)]'>
+                  第 {lines.indexOf(line) + 1} 个：{line.issue}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <Button
+            size='sm'
+            disabled={!ready.length || submitting}
+            loading={submitting}
+            onClick={() => void submit()}
+          >
+            {ready.length ? `完成 ${ready.length} 台授权` : '完成授权'}
+          </Button>
+        </section>
+
+        <ConfirmDialog
+          open={confirming}
+          onOpenChange={setConfirming}
+          destructive
+          title={`删除 ${leftovers} 个空槽`}
+          desc='只删本批新建、尚未完成 SIWC 上号的槽；未完成的授权链接会失效。'
+          confirmText='删除'
+          isLoading={cleanup.isPending}
+          handleConfirm={() => cleanup.mutate()}
         />
-        {lines.length ? (
-          <ul className='space-y-0.5 text-xs' aria-live='polite'>
-            {ready.length ? (
-              <li>已对应：{ready.map((line) => line.link.vmId).join('、')}</li>
-            ) : null}
-            {issues.map((line, index) => (
-              <li key={index} className='text-[color:var(--status-bad)]'>
-                第 {lines.indexOf(line) + 1} 个：{line.issue}
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <Button
-          size='sm'
-          disabled={!ready.length || submitting}
-          loading={submitting}
-          onClick={() => void submit()}
-        >
-          {ready.length ? `完成 ${ready.length} 台授权` : '完成授权'}
-        </Button>
-      </section>
-
-      <ConfirmDialog
-        open={confirming}
-        onOpenChange={setConfirming}
-        destructive
-        title={`删除 ${leftovers} 个空槽`}
-        desc='只删本批新建、尚未完成 SIWC 上号的槽；未完成的授权链接会失效。'
-        confirmText='删除'
-        isLoading={cleanup.isPending}
-        handleConfirm={() => cleanup.mutate()}
-      />
-    </div>
+      </div>
+    </SiwcTermsGate>
   )
 }
 

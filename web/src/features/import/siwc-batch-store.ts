@@ -15,7 +15,9 @@ import {
 import {
   errorText,
   generateSiwcLink,
+  isSiwcTermsRequiredError,
   matchSiwcCallbacks,
+  siwcTermsQueryOptions,
   submitSiwcCallbacks,
   type SiwcLink,
   type SiwcRow,
@@ -179,6 +181,11 @@ async function runCreateAndLink(
       patchNewRow(key, { status: 'waiting', message: '', link })
     })
   } catch (error: unknown) {
+    if (isSiwcTermsRequiredError(error)) {
+      void client.invalidateQueries({
+        queryKey: siwcTermsQueryOptions().queryKey,
+      })
+    }
     patchNewRow(key, {
       status: 'failed',
       message: importErrorMessage(error),
@@ -278,7 +285,11 @@ export async function retrySiwcNewRow(
 }
 
 /** 已有空槽单独生成或重新生成 SIWC 链接。 */
-export async function generateForExistingSlot(vmId: string, agentName: string) {
+export async function generateForExistingSlot(
+  client: QueryClient,
+  vmId: string,
+  agentName: string
+) {
   const cur = useSiwcBatch.getState().existingRows[vmId]
   patchExistingSiwcRow(vmId, { ...cur, busy: true })
   try {
@@ -286,6 +297,11 @@ export async function generateForExistingSlot(vmId: string, agentName: string) {
       link: await generateSiwcLink(vmId, agentName),
     })
   } catch (error) {
+    if (isSiwcTermsRequiredError(error)) {
+      void client.invalidateQueries({
+        queryKey: siwcTermsQueryOptions().queryKey,
+      })
+    }
     patchExistingSiwcRow(vmId, { error: errorText(error) })
   }
 }
@@ -321,7 +337,9 @@ export async function submitAllSiwcCallbacks(
     if (r.vmId) newRowByVmId.set(r.vmId, r.key)
   }
 
+  let sawTermsRequired = false
   const results = await submitSiwcCallbacks(ready, (vmId, row) => {
+    if (row.termsRequired) sawTermsRequired = true
     const newKey = newRowByVmId.get(vmId)
     if (newKey) {
       if (row.busy) {
@@ -343,6 +361,12 @@ export async function submitAllSiwcCallbacks(
       patchExistingSiwcRow(vmId, row)
     }
   })
+
+  if (sawTermsRequired) {
+    void client.invalidateQueries({
+      queryKey: siwcTermsQueryOptions().queryKey,
+    })
+  }
 
   const spent = new Set(results.filter((r) => !r.link).map((r) => r.text))
   const remainingText = text

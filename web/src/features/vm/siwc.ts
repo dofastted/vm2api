@@ -1,7 +1,70 @@
+import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from '@/lib/api'
 import type { CommitResult } from '@/features/vm/credential-panel'
 
 export const SIWC_AGENT_NAME = 'vm2api'
+
+export type SiwcTermsSection = {
+  title: string
+  text: string
+}
+
+export type SiwcTermsDocument = {
+  product: string
+  version: string
+  title: string
+  official_terms_url: string
+  lawyer_reviewed: boolean
+  sections: SiwcTermsSection[]
+  confirmation: string
+}
+
+export type SiwcTermsConsent = {
+  accepted: boolean
+  accepted_version: string | null
+  accepted_at: string | null
+  accepted_by: string | null
+  withdrawn_at: string | null
+}
+
+export type SiwcTermsState = {
+  enabled: boolean
+  terms: SiwcTermsDocument
+  consent: SiwcTermsConsent
+  usable: boolean
+}
+
+export const SIWC_TERMS_QUERY_KEY = ['siwc', 'terms'] as const
+
+export function fetchSiwcTerms() {
+  return api<SiwcTermsState>('/api/panel/siwc/terms')
+}
+
+export function acceptSiwcTerms(version: string, confirmation: string) {
+  return api<SiwcTermsState>('/api/panel/siwc/terms/accept', {
+    method: 'POST',
+    body: JSON.stringify({ version, confirmation }),
+  })
+}
+
+export function withdrawSiwcTerms() {
+  return api<SiwcTermsState>('/api/panel/siwc/terms/withdraw', {
+    method: 'POST',
+  })
+}
+
+export function siwcTermsQueryOptions() {
+  return queryOptions({
+    queryKey: SIWC_TERMS_QUERY_KEY,
+    queryFn: fetchSiwcTerms,
+    staleTime: 60_000,
+    retry: false,
+  })
+}
+
+export function isSiwcTermsRequiredError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'siwc_terms_required'
+}
 
 /** 一台槽的授权链接，10 分钟内有效。 */
 export type SiwcLink = {
@@ -94,6 +157,7 @@ export type SiwcRow = {
   done?: boolean
   link?: SiwcLink
   error?: string
+  termsRequired?: boolean
 }
 
 export const errorText = (error: unknown) =>
@@ -112,10 +176,16 @@ export function submitSiwcCallbacks(
         await exchangeSiwcCallback(link, text)
         row = { done: true }
       } catch (error) {
-        // 登录服务暂时不可用时授权码还没用掉；其他失败要重新生成链接。
+        // 登录服务暂时不可用或未同意风险条款时，授权码还没用掉；其他失败要重新生成链接。
+        const termsRequired = isSiwcTermsRequiredError(error)
         const reusable =
-          error instanceof ApiError && error.code === 'siwc_unavailable'
-        row = { link: reusable ? link : undefined, error: errorText(error) }
+          termsRequired ||
+          (error instanceof ApiError && error.code === 'siwc_unavailable')
+        row = {
+          link: reusable ? link : undefined,
+          error: errorText(error),
+          ...(termsRequired ? { termsRequired: true } : {}),
+        }
       }
       onRow(link.vmId, row)
       return { ...row, text }
