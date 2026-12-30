@@ -249,7 +249,7 @@ jobs:
             run_doc: 'false'
             save_cache: 'false'
           - shard: workspace-rest
-            cmd: 'cargo nextest run --workspace --exclude gateway-bin --exclude vm2-panel --exclude gateway-store --exclude vm2-store --locked --no-fail-fast --retries 0'
+            cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude gateway-store --exclude vm2-store --lib --bins --tests --locked --no-fail-fast'
             run_doc: 'false'
             save_cache: 'false'
     services:
