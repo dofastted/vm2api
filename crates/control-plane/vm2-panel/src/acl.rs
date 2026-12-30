@@ -240,6 +240,8 @@ static RE_REQUEST_LOG_ATTEMPTS: LazyLock<Regex> =
 static RE_VM_ONE: LazyLock<Regex> = LazyLock::new(|| re(r"^/api/panel/vms/[^/]+$"));
 static RE_VM_SCHEDULABLE: LazyLock<Regex> =
     LazyLock::new(|| re(r"^/api/panel/vms/[^/]+/schedulable$"));
+static RE_VM_SIWC_ENABLED: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^/api/panel/vms/[^/]+/siwc/enabled$"));
 static RE_VM_COOLDOWN: LazyLock<Regex> =
     LazyLock::new(|| re(r"^/api/panel/vms/[^/]+/cooldown/clear$"));
 static RE_VM_CIRCUIT: LazyLock<Regex> =
@@ -305,6 +307,10 @@ fn is_super_schedule(method: &str, path: &str) -> bool {
     RE_VM_SCHEDULABLE.is_match(path)
         || RE_VM_COOLDOWN.is_match(path)
         || RE_VM_CIRCUIT.is_match(path)
+}
+
+fn is_siwc_admin_route(method: &str, path: &str) -> bool {
+    method == "POST" && RE_VM_SIWC_ENABLED.is_match(path)
 }
 
 fn user_vm_path_allowed(method: &str, path: &str) -> bool {
@@ -479,6 +485,9 @@ pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> Ac
         return AclDecision::deny(r, MSG_EVIDENCE);
     }
     if p == "/api/panel/test-schedule/default" && m == "PUT" {
+        return AclDecision::deny(r, MSG_FORBIDDEN_DEFAULT);
+    }
+    if is_siwc_admin_route(m, p) {
         return AclDecision::deny(r, MSG_FORBIDDEN_DEFAULT);
     }
     // Gemini `/usage` probe status, batch trigger, and per-environment probe are admin-only.
@@ -660,6 +669,15 @@ mod tests {
             );
         }
         assert!(!allowed("DELETE", "/api/panel/siwc/terms", "user"));
+    }
+
+    #[test]
+    fn siwc_slot_enablement_is_admin_only() {
+        let path = "/api/panel/vms/vm-siwc/siwc/enabled";
+        assert!(allowed("POST", path, "admin"));
+        assert!(!allowed("POST", path, "super"));
+        assert!(!allowed("POST", path, "user"));
+        assert!(!allowed("GET", path, "admin"));
     }
 
     #[test]

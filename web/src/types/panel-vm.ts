@@ -129,6 +129,7 @@ export type OauthFlavor = 'cai' | 'claude_code' | 'setup_token'
 
 /** SIWC 账号的非敏感信息，后端不返回任何 token。 */
 export type VmSiwc = {
+  enabled?: boolean
   client_id?: string
   subject?: string
   email?: string | null
