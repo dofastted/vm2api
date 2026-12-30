@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Main } from '@/components/layout/main'
 import { meQueryOptions } from '@/features/auth/queries'
+import { clusterLocalQueryOptions } from '@/features/cluster/queries'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import {
   cragCredentialRecoveryFaults,
@@ -117,10 +118,12 @@ function Alert({
 function HostAlerts({
   host,
   geminiHost,
+  managedContainers = 0,
   onTool,
 }: {
   host?: CragHostStatus
   geminiHost?: GeminiHostStatus
+  managedContainers?: number
   onTool: (tool: ShopTool) => void
 }) {
   const fault = host?.credential_recovery ?? geminiHost?.credential_recovery
@@ -134,6 +137,13 @@ function HostAlerts({
     !hasQuota && (fault === 'host_id_collision' || fault === 'not_activated')
   return (
     <>
+      {managedContainers > 0 ? (
+        <Alert>
+          检测到本机 Docker 存在 {managedContainers}{' '}
+          个由其他主控托管的集群容器：本机当前作为集群节点运行。同一主控下的集群节点会自动共用主控的
+          CRAG 额度，请前往主控面板购买、续费或兑换，不要在节点上重复操作。
+        </Alert>
+      ) : null}
       {fault ? (
         <Alert
           action={
@@ -296,6 +306,11 @@ export function CragSubscriptionPage() {
   const isAdmin = me.data?.role === 'admin' && !me.isError
   const host = useHostStatus(isAdmin && !isGemini)
   const geminiHost = useGeminiHostStatus(isAdmin && isGemini)
+  const localCluster = useQuery({
+    ...clusterLocalQueryOptions(),
+    enabled: isAdmin && !isGemini,
+    refetchInterval: false,
+  })
 
   if (!me.data || me.isError) {
     if (me.isError && isApiError(me.error) && me.error.status === 401) {
@@ -397,6 +412,11 @@ export function CragSubscriptionPage() {
               <HostAlerts
                 host={isGemini ? undefined : cragHost}
                 geminiHost={isGemini ? activeGeminiHost : undefined}
+                managedContainers={
+                  isGemini || localCluster.isError
+                    ? 0
+                    : (localCluster.data?.docker?.managed_containers ?? 0)
+                }
                 onTool={ctx.onTool}
               />
             )

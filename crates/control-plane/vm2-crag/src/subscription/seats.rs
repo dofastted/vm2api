@@ -45,7 +45,7 @@ fn lacks_seat(license: &LicenseView) -> bool {
 }
 
 /// A kernel change or a migration is using the slot.
-fn in_transition(vm: &Value) -> bool {
+pub(crate) fn in_transition(vm: &Value) -> bool {
     vm.pointer("/kernel_operation/phase")
         .and_then(Value::as_str)
         == Some("pending")
@@ -225,7 +225,12 @@ impl HostSubscription {
         let Some(rights) = self.current(&host_id, None)? else {
             return Ok(false);
         };
-        let permit = self.license.release_candidate(&vm, Some(&host_id), true)?;
+        let permit = match self.license.release_candidate(&vm, Some(&host_id), true) {
+            Ok(p) => p,
+            // Foreign-controller permit does not hold a seat on this host.
+            Err(e) if e.code == "license_binding_mismatch" => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
         if rights.claims.version != 2
             || !permit.is_some_and(|p| rights.claims.roster().iter().any(|e| e.permit_sha256 == p))
         {
@@ -324,7 +329,105 @@ impl HostSubscription {
                 }
             }
         }
+        // Reclaim orphaned H2 roster entries whose slot no longer exists locally (for example,
+        // after a force-delete while its remote node was offline). Preserve C-01: any unreadable
+        // permit (other than a foreign-controller mismatch) aborts orphan cleanup.
+        loop {
+            if self.exclusive_active() || !self.lock().runtime_reservations.is_empty() {
+                break;
+            }
+            let _starts = self.admission_queue.lock().await;
+            if self.exclusive_active() || !self.lock().runtime_reservations.is_empty() {
+                break;
+            }
+            let rights = self.read_local_rights()?;
+            let Some(claims) = rights.claims.filter(|c| !rights.pending && c.version == 2) else {
+                break;
+            };
+            if claims.roster().is_empty() {
+                break;
+            }
+            let current_targets = self.host.list_targets().await?;
+            let (live, unreadable) = self.collect_live_permits(&current_targets, &rights.host_id);
+            if unreadable {
+                break;
+            }
+            let orphan = claims
+                .roster()
+                .iter()
+                .find(|entry| !live.contains(&entry.permit_sha256))
+                .map(|entry| entry.permit_sha256.clone());
+            let Some(permit) = orphan else {
+                break;
+            };
+            if released == RELEASES_PER_PASS {
+                return Ok(false);
+            }
+            let host_id = rights.host_id.clone();
+            let outcome = self
+                .exclusive(false, move || async move {
+                    if !self.lock().runtime_reservations.is_empty() {
+                        return Ok(false);
+                    }
+                    self.check_no_intent()?;
+                    let Some(previous) = self.current(&host_id, None)? else {
+                        return Ok(false);
+                    };
+                    if previous.claims.version != 2
+                        || !previous
+                            .claims
+                            .roster()
+                            .iter()
+                            .any(|e| e.permit_sha256 == permit)
+                    {
+                        return Ok(false);
+                    }
+                    let targets_now = self.host.list_targets().await?;
+                    let (live_now, unreadable_now) =
+                        self.collect_live_permits(&targets_now, &host_id);
+                    if unreadable_now || live_now.contains(&permit) {
+                        return Ok(false);
+                    }
+                    let intent = super::roster::release_intent(&host_id, "orphaned-slot", &permit);
+                    self.begin_roster_intent(&intent)?;
+                    self.sync_roster(&host_id, &intent, Some(&previous), None)
+                        .await?;
+                    Ok(true)
+                })
+                .await;
+            match outcome {
+                Ok(true) => released += 1,
+                Ok(false) => break,
+                Err(e) if e.code == "license_crag_kvm_sync_failed" => released += 1,
+                Err(e) => {
+                    tracing::warn!(target: "crag-subscription", code = %e.code, "orphaned seat not released");
+                    if self.exclusive_active() || self.check_no_intent().is_err() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
         Ok(true)
+    }
+
+    fn collect_live_permits(
+        &self,
+        targets: &[Value],
+        host_id: &str,
+    ) -> (std::collections::HashSet<String>, bool) {
+        let mut live = std::collections::HashSet::new();
+        for target in targets {
+            match self.license.release_candidate(target, Some(host_id), true) {
+                Ok(Some(p)) => {
+                    live.insert(p);
+                }
+                Ok(None) => {}
+                Err(e) if e.code == "license_binding_mismatch" => {}
+                Err(_) => return (live, true),
+            }
+        }
+        (live, false)
     }
 
     /// Give running CRAG slots without a license a seat of the current rights, longest running
@@ -417,29 +520,70 @@ impl HostSubscription {
         let targets = self.host.list_targets().await?;
         let mut slots = Vec::new();
         let (mut matched, mut missing, mut cli_node) = (0, 0, 0);
+        let mut hosts: std::collections::BTreeMap<String, (Option<String>, usize, usize, usize)> =
+            std::collections::BTreeMap::new();
         for vm in targets.iter().filter(|vm| vm_status(vm) == "running") {
+            let node_id = vm
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let runtime_type = if super::is_kvm_runtime(vm) {
+                "kvm"
+            } else {
+                "docker"
+            };
             let mut slot = serde_json::json!({
                 "vm_id": vm_id(vm),
                 "name": vm.get("name").and_then(Value::as_str),
+                "node_id": node_id,
+                "runtime_type": runtime_type,
             });
+            let host_key = node_id.clone().unwrap_or_else(|| "local".to_string());
             if self.host.is_subscription_slot(vm) {
                 let license = self.license.get_license(vm, true);
-                *if license.valid() {
-                    &mut matched
+                let valid = license.valid();
+                let entry = hosts.entry(host_key).or_insert((node_id, 0, 0, 0));
+                if valid {
+                    matched += 1;
+                    entry.1 += 1;
                 } else {
-                    &mut missing
-                } += 1;
+                    missing += 1;
+                    entry.2 += 1;
+                }
                 slot["dataplane"] = "crag".into();
-                slot["matched"] = license.valid().into();
-                slot["license_code"] = license.code().filter(|_| !license.valid()).into();
+                slot["matched"] = valid.into();
+                slot["license_code"] = license.code().filter(|_| !valid).into();
             } else if self.host.is_cli_node_slot(vm) {
                 cli_node += 1;
+                let entry = hosts.entry(host_key).or_insert((node_id, 0, 0, 0));
+                entry.3 += 1;
                 slot["dataplane"] = "cli-node".into();
                 slot["switchable"] = (!in_transition(vm)).into();
             } else {
                 continue;
             }
             slots.push(slot);
+        }
+        let mut by_host: Vec<Value> = Vec::with_capacity(hosts.len());
+        if let Some((node_id, crag_matched, crag_missing, cli)) = hosts.remove("local") {
+            by_host.push(serde_json::json!({
+                "host_key": "local",
+                "node_id": node_id,
+                "crag_matched": crag_matched,
+                "crag_missing": crag_missing,
+                "cli_node": cli,
+            }));
+        }
+        for (host_key, (node_id, crag_matched, crag_missing, cli)) in hosts {
+            by_host.push(serde_json::json!({
+                "host_key": host_key,
+                "node_id": node_id,
+                "crag_matched": crag_matched,
+                "crag_missing": crag_missing,
+                "cli_node": cli,
+            }));
         }
         let rights = self.read_local_rights()?;
         let active = !rights.pending && self.assert_active(rights.previous.as_ref()).is_ok();
@@ -448,6 +592,7 @@ impl HostSubscription {
             "crag_matched": matched,
             "crag_missing": missing,
             "cli_node": cli_node,
+            "by_host": by_host,
             "slots": slots,
         }))
     }
@@ -481,7 +626,7 @@ fn stops_matching(e: &CragError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testkit::{World, slot};
+    use super::super::testkit::{World, node_slot, slot};
     use serde_json::json;
 
     /// A credit counts only once the Authority confirmed it: unreachable, or not credited yet,
@@ -558,7 +703,14 @@ mod tests {
         assert_eq!(shown["cli_node"], 1);
         assert_eq!(
             shown["slots"][1],
-            json!({ "vm_id": "node", "name": null, "dataplane": "cli-node", "switchable": true })
+            json!({
+                "vm_id": "node",
+                "name": null,
+                "node_id": null,
+                "runtime_type": "docker",
+                "dataplane": "cli-node",
+                "switchable": true,
+            })
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -646,6 +798,298 @@ mod tests {
         assert_eq!(world.seated(), ["b"]);
         assert!(!sub.read_local_rights().unwrap().pending);
         assert!(sub.released_by_stop("a"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Controller local + remote Docker + remote KVM slots share one host subscription quota:
+    /// bind, push to each runtime transport, enforce full quota, release on stop/teardown, and
+    /// recover across a controller restart.
+    #[tokio::test]
+    async fn cluster_docker_and_kvm_slots_bind_release_recover_and_enforce_quota() {
+        let (world, sub, clock, dir) = World::new(
+            "cluster-lifecycle",
+            vec![
+                slot("local-1", "crag", "running", 10),
+                node_slot("n1-docker", "node-1", "docker", "crag", "running", 20),
+                node_slot("n1-kvm", "node-1", "kvm", "crag", "running", 30),
+                node_slot("n2-docker", "node-2", "docker", "crag", "stopped", 40),
+            ],
+        );
+        world.credit(3);
+        sub.sync_credit().await.unwrap();
+        sub.settle_seats().await.unwrap();
+        assert_eq!(world.seated(), ["local-1", "n1-docker", "n1-kvm"]);
+        assert!(
+            world
+                .published()
+                .iter()
+                .any(|(kind, vm, _)| kind == "cluster" && vm == "n1-docker"),
+            "remote docker slot must receive cluster subscription files"
+        );
+        assert!(
+            world
+                .published()
+                .iter()
+                .any(|(kind, vm, _)| kind == "kvm" && vm == "n1-kvm"),
+            "remote kvm slot must receive kvm license projection"
+        );
+
+        // Quota full: starting the 4th remote slot fails with clear over-quota refusal.
+        let denied = sub
+            .with_runtime_admission(&world.vm("n2-docker"), false, true, || async {
+                json!({ "ok": true })
+            })
+            .await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["code"], "license_crag_host_over_quota");
+        assert!(
+            denied["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("运行槽位已满")),
+            "got: {denied:?}"
+        );
+
+        // Stop remote KVM slot -> seat released immediately; 4th remote Docker slot can now bind.
+        world.set_status("n1-kvm", "stopped");
+        assert!(sub.release_stopped_seat("n1-kvm").await.unwrap());
+        assert_eq!(world.seated(), ["local-1", "n1-docker"]);
+        let started = sub
+            .with_runtime_admission(&world.vm("n2-docker"), false, true, || async {
+                world.set_status("n2-docker", "running");
+                json!({ "ok": true })
+            })
+            .await;
+        assert_eq!(started["ok"], true);
+        assert_eq!(world.seated(), ["local-1", "n1-docker", "n2-docker"]);
+
+        // Teardown remote Docker slot releases its H2 seat cleanly.
+        let n2 = world.vm("n2-docker");
+        let td = sub
+            .teardown(&n2, |_| {
+                let w = world.clone();
+                Box::pin(async move {
+                    w.remove_slot("n2-docker");
+                    Ok(super::super::roster::TeardownResult {
+                        ok: true,
+                        teardown_confirmed: true,
+                        reclaim_pending: false,
+                        extra: serde_json::Map::new(),
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        assert!(td.ok && td.teardown_confirmed);
+        assert_eq!(world.seated(), ["local-1", "n1-docker"]);
+
+        // Controller restart recovers seats and reconciles running remote slots.
+        world.clear_published();
+        drop(sub);
+        let sub = world.process(&dir, clock);
+        sub.retry_failed_remote_bindings().await.unwrap();
+        assert!(
+            world
+                .published()
+                .iter()
+                .any(|(kind, vm, _)| kind == "cluster" && vm == "n1-docker"),
+            "new controller process must reconcile running remote slot bindings"
+        );
+        // Stopped remote KVM slot can re-acquire the freed seat after restart.
+        let kvm_restart = sub
+            .with_runtime_admission(&world.vm("n1-kvm"), false, false, || async {
+                world.set_status("n1-kvm", "running");
+                json!({ "ok": true })
+            })
+            .await;
+        assert_eq!(kvm_restart["ok"], true);
+        assert_eq!(world.seated(), ["local-1", "n1-docker", "n1-kvm"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Node offline stays fail-closed (never over-allocates), queues missed remote entitlement
+    /// pushes until the node returns, and force-deleting a slot on an offline node reclaims its
+    /// orphaned H2 seat without violating C-01 when another slot has an unreadable permit.
+    #[tokio::test]
+    async fn node_offline_and_force_delete_never_over_allocates_or_leaks_seats() {
+        let (world, sub, _, dir) = World::new(
+            "cluster-offline",
+            vec![
+                node_slot("n1-docker", "node-1", "docker", "crag", "running", 10),
+                node_slot("n1-kvm", "node-1", "kvm", "crag", "running", 20),
+                slot("local-extra", "crag", "stopped", 30),
+            ],
+        );
+        world.credit(2);
+        sub.sync_credit().await.unwrap();
+        sub.settle_seats().await.unwrap();
+        assert_eq!(world.seated(), ["n1-docker", "n1-kvm"]);
+
+        // Node 1 goes offline: starting local-extra must fail-closed (usage_unverified, not over-alloc).
+        world.set_node_offline("node-1", true);
+        let denied = sub
+            .with_runtime_admission(&world.vm("local-extra"), false, true, || async {
+                json!({ "ok": true })
+            })
+            .await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["code"], "license_crag_host_usage_unverified");
+
+        // Quota increases while node-1 is offline -> remote push fails and is queued for retry.
+        world.clear_published();
+        world.credit(3);
+        sub.sync_credit().await.unwrap();
+        assert!(world.published().is_empty());
+
+        // Node 1 comes back online -> retry pass delivers updated entitlement to both Docker & KVM.
+        world.set_node_offline("node-1", false);
+        sub.retry_failed_remote_bindings().await.unwrap();
+        let pubs = world.published();
+        assert!(
+            pubs.iter()
+                .any(|(kind, vm, _)| kind == "cluster" && vm == "n1-docker"),
+            "expected retry push to n1-docker, got {pubs:?}"
+        );
+        assert!(
+            pubs.iter()
+                .any(|(kind, vm, _)| kind == "kvm" && vm == "n1-kvm"),
+            "expected retry push to n1-kvm, got {pubs:?}"
+        );
+
+        // Force-delete n1-kvm while node-1 is offline (removed from targets without teardown):
+        // if another live slot has an unreadable permit, C-01 prevents orphan reclaim; once readable,
+        // settle_seats reclaims the orphaned H2 seat automatically.
+        world.set_node_offline("node-1", true);
+        world.remove_slot("n1-kvm");
+        world.set_unreadable_permit("n1-docker", true);
+        sub.settle_seats().await.unwrap();
+        assert_eq!(
+            world.seated(),
+            ["n1-docker", "n1-kvm"],
+            "C-01: unreadable permit on a live slot must suppress orphan reclaim"
+        );
+        world.set_unreadable_permit("n1-docker", false);
+        sub.settle_seats().await.unwrap();
+        assert_eq!(
+            world.seated(),
+            ["n1-docker"],
+            "orphaned seat from force-deleted offline node slot must be reclaimed"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Migrating slots keep their seats, and slots carrying a stale permit from a previous
+    /// controller (`license_binding_mismatch`) never block stop/delete/orphan-reclaim and rebind
+    /// cleanly to the new controller.
+    #[tokio::test]
+    async fn slot_migration_and_controller_change_preserve_quota_integrity() {
+        let (world, sub, _, dir) = World::new(
+            "cluster-mig-ctrl",
+            vec![
+                slot("mig-kvm", "crag", "running", 10),
+                node_slot(
+                    "old-ctrl-stopped",
+                    "node-1",
+                    "docker",
+                    "crag",
+                    "stopped",
+                    20,
+                ),
+                node_slot("old-ctrl-running", "node-1", "kvm", "crag", "running", 30),
+                slot("new-slot", "crag", "stopped", 40),
+            ],
+        );
+        world.credit(2);
+        sub.sync_credit().await.unwrap();
+        sub.bind(&world.vm("mig-kvm")).await.unwrap();
+        world.set_foreign_permit("old-ctrl-stopped");
+        world.set_foreign_permit("old-ctrl-running");
+
+        // During migration (slot stopped + slot_migration=running), neither release_stopped_seat
+        // nor reclaim_stopped_seat may steal its seat.
+        world.set_status("mig-kvm", "stopped");
+        world.set_migrating("mig-kvm", true);
+        assert!(!sub.release_stopped_seat("mig-kvm").await.unwrap());
+        assert_eq!(world.seated(), ["mig-kvm"]);
+
+        // Foreign-controller stopped slot does not error on release_stopped_seat and can be deleted.
+        assert!(!sub.release_stopped_seat("old-ctrl-stopped").await.unwrap());
+        let old_stopped = world.vm("old-ctrl-stopped");
+        let td = sub
+            .teardown(&old_stopped, |_| {
+                let w = world.clone();
+                Box::pin(async move {
+                    w.remove_slot("old-ctrl-stopped");
+                    Ok(super::super::roster::TeardownResult {
+                        ok: true,
+                        teardown_confirmed: true,
+                        reclaim_pending: false,
+                        extra: serde_json::Map::new(),
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        assert!(td.ok);
+
+        // Running remote KVM slot from old controller automatically rebinds to new controller.
+        world.clear_published();
+        sub.settle_seats().await.unwrap();
+        assert_eq!(world.seated(), ["mig-kvm", "old-ctrl-running"]);
+        assert!(
+            world
+                .published()
+                .iter()
+                .any(|(kind, vm, _)| kind == "kvm" && vm == "old-ctrl-running")
+        );
+
+        // With both seats held (mig-kvm migrating + old-ctrl-running), starting new-slot must NOT
+        // steal mig-kvm's seat during migration.
+        let denied = sub
+            .with_runtime_admission(&world.vm("new-slot"), false, true, || async {
+                json!({ "ok": true })
+            })
+            .await;
+        assert_eq!(denied["ok"], false);
+        assert_eq!(world.seated(), ["mig-kvm", "old-ctrl-running"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `slots_summary` exposes per-slot `node_id` / `runtime_type` and aggregated `by_host` counts
+    /// for controller local vs each cluster node.
+    #[tokio::test]
+    async fn slots_summary_reports_per_host_usage_breakdown() {
+        let (world, sub, _, dir) = World::new(
+            "cluster-summary",
+            vec![
+                slot("local-crag", "crag", "running", 10),
+                node_slot("n1-docker", "node-1", "docker", "crag", "running", 20),
+                node_slot("n1-kvm", "node-1", "kvm", "crag", "running", 30),
+                node_slot("n2-cli", "node-2", "docker", "wrap", "running", 40),
+            ],
+        );
+        world.credit(2);
+        sub.sync_credit().await.unwrap();
+        sub.settle_seats().await.unwrap();
+
+        let shown = sub.slots_summary().await.unwrap();
+        assert_eq!(shown["available_seats"], 0);
+        assert_eq!(shown["crag_matched"], 2);
+        assert_eq!(shown["crag_missing"], 1);
+        assert_eq!(shown["cli_node"], 1);
+        assert_eq!(shown["slots"][0]["node_id"], json!(null));
+        assert_eq!(shown["slots"][0]["runtime_type"], json!("docker"));
+        assert_eq!(shown["slots"][1]["node_id"], json!("node-1"));
+        assert_eq!(shown["slots"][1]["runtime_type"], json!("docker"));
+        assert_eq!(shown["slots"][2]["node_id"], json!("node-1"));
+        assert_eq!(shown["slots"][2]["runtime_type"], json!("kvm"));
+        assert_eq!(
+            shown["by_host"],
+            json!([
+                { "host_key": "local", "node_id": null, "crag_matched": 1, "crag_missing": 0, "cli_node": 0 },
+                { "host_key": "node-1", "node_id": "node-1", "crag_matched": 1, "crag_missing": 1, "cli_node": 0 },
+                { "host_key": "node-2", "node_id": "node-2", "crag_matched": 0, "crag_missing": 0, "cli_node": 1 },
+            ])
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
+import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   cragHostStatusQueryOptions,
@@ -26,10 +27,12 @@ import { SubscriptionTime } from './crag-order-item'
 import { orderTone } from './crag-order-model'
 import type { ShopContext } from './crag-shop'
 import {
+  clusterHostUsage,
   cragShopSlotsQueryOptions,
   freeSeats,
   quotaGrants,
   quotaLevels,
+  resolveHostLabel,
   switchErrorText,
   switchJobResult,
   type QuotaGrant,
@@ -189,9 +192,23 @@ function ActivationLog({ orders }: Pick<ShopContext, 'orders'>) {
   )
 }
 
-type Row = { id: string; name: string | null; kernel: string; tone: StatusTone }
+type Row = {
+  id: string
+  name: string | null
+  location?: string
+  kernel: string
+  tone: StatusTone
+}
 
-function RunnerTable({ who, rows }: { who: string; rows: readonly Row[] }) {
+function RunnerTable({
+  who,
+  rows,
+  showLocation = false,
+}: {
+  who: string
+  rows: readonly Row[]
+  showLocation?: boolean
+}) {
   return (
     <div className='max-h-72 overflow-auto rounded-lg border'>
       <table className='w-full text-sm'>
@@ -200,6 +217,11 @@ function RunnerTable({ who, rows }: { who: string; rows: readonly Row[] }) {
             <th scope='col' className='px-3 py-2 text-start font-medium'>
               {who}
             </th>
+            {showLocation ? (
+              <th scope='col' className='px-3 py-2 text-start font-medium'>
+                所在机器
+              </th>
+            ) : null}
             <th scope='col' className='px-3 py-2 text-start font-medium'>
               内核
             </th>
@@ -219,6 +241,11 @@ function RunnerTable({ who, rows }: { who: string; rows: readonly Row[] }) {
                   </span>
                 ) : null}
               </th>
+              {showLocation ? (
+                <td className='px-3 py-2 whitespace-nowrap text-muted-foreground'>
+                  {row.location ?? '本机（主控）'}
+                </td>
+              ) : null}
               <td className='px-3 py-2 whitespace-nowrap text-muted-foreground'>
                 {row.kernel}
               </td>
@@ -525,11 +552,33 @@ function CragRunners({
   onBuyMore: () => void
 }) {
   const query = useQuery(cragShopSlotsQueryOptions())
+  const nodesQuery = useQuery({
+    ...clusterNodesQueryOptions(),
+    retry: false,
+  })
+  const nodes = Array.isArray(nodesQuery.data) ? nodesQuery.data : undefined
   const data = query.isError ? undefined : query.data
   const missing = data?.crag_missing ?? 0
+  const hostBreakdown = data ? clusterHostUsage(data, nodes) : []
+  const capacityText =
+    host?.state === 'unredeemed' || host?.state === 'expired'
+      ? '0 个'
+      : host?.slot_limit === 'unlimited'
+        ? '不限'
+        : typeof host?.slot_limit === 'number'
+          ? `${host.slot_limit} 个`
+          : '待核对'
+  const free = freeSeats(data, host)
+  const freeText =
+    free === 'unlimited'
+      ? '不限'
+      : typeof free === 'number'
+        ? `${free} 个`
+        : '待核对'
   const rows: Row[] = (data?.slots ?? []).map((slot) => ({
     id: slot.vm_id,
     name: slot.name,
+    location: `${resolveHostLabel(slot.node_id, nodes)}${slot.runtime_type === 'kvm' ? ' · KVM' : ''}`,
     kernel: slot.dataplane === 'crag' ? 'CRAG' : 'cli-node',
     tone:
       slot.dataplane === 'cli-node'
@@ -540,6 +589,48 @@ function CragRunners({
   }))
   return (
     <>
+      {data ? (
+        <section className='min-w-0 space-y-2 rounded-lg border bg-muted/30 p-3'>
+          <div className='flex flex-wrap items-baseline justify-between gap-2'>
+            <h3 className='text-sm font-semibold'>集群额度分布</h3>
+            <p className='text-xs text-muted-foreground tabular-nums'>
+              总额度 <b className='text-foreground'>{capacityText}</b> · 已占{' '}
+              <b className='text-foreground'>{data.crag_matched}</b> 个 · 空闲{' '}
+              <b className='text-foreground'>{freeText}</b>
+            </p>
+          </div>
+          <p className='text-xs text-muted-foreground'>
+            在主控购买一次，本机与旗下所有集群节点（Docker /
+            KVM）自动共用同一份额度；节点上无需重复购买或兑换。
+          </p>
+          <ul className='divide-y rounded-md border bg-card text-sm'>
+            {hostBreakdown.map((item) => (
+              <li
+                key={item.hostKey}
+                className='flex flex-wrap items-center justify-between gap-2 px-3 py-2 tabular-nums'
+              >
+                <span className='font-medium'>{item.label}</span>
+                <span className='text-xs text-muted-foreground'>
+                  {item.cragMatched > 0 || item.cragMissing > 0 ? (
+                    <>
+                      CRAG 在用{' '}
+                      <b className='text-foreground'>{item.cragMatched}</b> 个
+                      {item.cragMissing > 0 ? (
+                        <b className='ms-1.5 text-warn-3'>
+                          （缺槽位 {item.cragMissing} 个）
+                        </b>
+                      ) : null}
+                    </>
+                  ) : (
+                    'CRAG 在用 0 个'
+                  )}
+                  {item.cliNode > 0 ? ` · cli-node ${item.cliNode} 个` : ''}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
       <section className='min-w-0 space-y-2'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <h3 className='text-sm font-semibold'>每个槽的状态</h3>
@@ -570,7 +661,7 @@ function CragRunners({
             正在读取…
           </p>
         ) : rows.length ? (
-          <RunnerTable who='槽' rows={rows} />
+          <RunnerTable who='槽' rows={rows} showLocation />
         ) : (
           <p className='text-sm text-muted-foreground'>
             现在没有运行中的槽。停机的槽不占槽位。

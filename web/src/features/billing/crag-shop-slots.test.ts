@@ -1,12 +1,15 @@
+import type { ClusterApiNode } from '@/types/panel-cluster'
 import { describe, expect, it } from 'vitest'
 import { ApiError, type VmKernelSwitchJob } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
 import {
+  clusterHostUsage,
   cragShopSlotsQueryOptions,
   cragSlotsSummary,
   geminiSlotsSummary,
   quotaGrants,
   quotaLevels,
+  resolveHostLabel,
   switchErrorText,
   switchJobResult,
   type CragShopSlots,
@@ -129,5 +132,99 @@ describe('到期水位', () => {
       )
     ).toEqual([{ expires_at: NOW + 10, slots: Infinity }])
     expect(quotaGrants(undefined, NOW)).toEqual([])
+  })
+})
+
+describe('集群额度分布', () => {
+  const nodes = [
+    { id: 'node-b', label: '新加坡节点', host: '10.0.0.2' },
+    { id: 'node-a', label: '香港节点', host: '10.0.0.1' },
+  ] as unknown as ClusterApiNode[]
+
+  it('主控排首位，并按节点名汇总各节点在用和空闲', () => {
+    const clusterSlots: CragShopSlots = {
+      available_seats: 2,
+      crag_matched: 3,
+      crag_missing: 1,
+      cli_node: 1,
+      by_host: [
+        {
+          host_key: 'local',
+          node_id: null,
+          crag_matched: 1,
+          crag_missing: 0,
+          cli_node: 0,
+        },
+        {
+          host_key: 'node-a',
+          node_id: 'node-a',
+          crag_matched: 2,
+          crag_missing: 1,
+          cli_node: 1,
+        },
+      ],
+      slots: [],
+    }
+    const rows = clusterHostUsage(clusterSlots, nodes)
+    expect(rows[0]).toEqual({
+      hostKey: 'local',
+      nodeId: null,
+      label: '本机（主控）',
+      cragMatched: 1,
+      cragMissing: 0,
+      cliNode: 0,
+    })
+    expect(rows.slice(1)).toEqual([
+      {
+        hostKey: 'node-a',
+        nodeId: 'node-a',
+        label: '香港节点',
+        cragMatched: 2,
+        cragMissing: 1,
+        cliNode: 1,
+      },
+      {
+        hostKey: 'node-b',
+        nodeId: 'node-b',
+        label: '新加坡节点',
+        cragMatched: 0,
+        cragMissing: 0,
+        cliNode: 0,
+      },
+    ])
+    expect(resolveHostLabel('node-unknown', nodes)).toBe('节点 node-unknown')
+  })
+
+  it('旧后端未返回 by_host 时从 slots 自动按 node_id 聚合', () => {
+    const legacySlots: CragShopSlots = {
+      available_seats: 1,
+      crag_matched: 2,
+      crag_missing: 0,
+      cli_node: 0,
+      slots: [
+        {
+          vm_id: 'local-1',
+          name: null,
+          dataplane: 'crag',
+          matched: true,
+          license_code: null,
+          node_id: null,
+        },
+        {
+          vm_id: 'remote-1',
+          name: null,
+          dataplane: 'crag',
+          matched: true,
+          license_code: null,
+          node_id: 'node-a',
+          runtime_type: 'kvm',
+        },
+      ],
+    }
+    expect(clusterHostUsage(legacySlots, nodes)).toMatchObject([
+      { hostKey: 'local', cragMatched: 1 },
+      { hostKey: 'node-a', label: '香港节点', cragMatched: 1 },
+      { hostKey: 'node-b', label: '新加坡节点', cragMatched: 0 },
+    ])
   })
 })

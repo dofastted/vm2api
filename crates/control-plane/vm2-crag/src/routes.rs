@@ -165,6 +165,9 @@ fn message(code: &str, action: &str) -> &'static str {
         "redeem_unavailable" => {
             "This voucher code is invalid, expired, or already used. Check the code before retrying."
         }
+        "slot_limit_reached" => {
+            "All host subscription slots are currently in use. Stop an existing CRAG slot or purchase additional slots before retrying."
+        }
         "vm_not_found" => "VM not found.",
         _ => "The host subscription operation failed. Refresh its status before retrying.",
     }
