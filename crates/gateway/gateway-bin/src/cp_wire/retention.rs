@@ -526,6 +526,41 @@ async fn count_of(
         .unwrap_or(0))
 }
 
+/// Seals active per-credential 5H/7D statistical summaries into `credential_window_summaries`
+/// **before** running raw `usage_logs` retention cleanup, so slots whose detail page was never
+/// opened still retain exact sub-hour, credential-isolated cycle summaries after raw logs are
+/// pruned. Runs outside the retention DB connection borrow to avoid nested pool checkouts.
+pub async fn seal_and_run_retention_cleanup(
+    store: &vm2_store::Store,
+    cfg: &CleanupOptions,
+    now_ms: i64,
+) -> Result<Value, String> {
+    let seal_report = match vm2_panel::slot_usage::seal_all_active_window_summaries(store, now_ms)
+        .await
+    {
+        Ok(report) => Some(report),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "[request-log] pre-prune credential_window_summaries seal failed; continuing retention"
+            );
+            None
+        }
+    };
+    let c = store.db().heavy().await.map_err(|e| e.to_string())?;
+    let mut out = run_retention_cleanup(&c, cfg).await?;
+    if let (Some(obj), Some(report)) = (out.as_object_mut(), seal_report) {
+        obj.insert(
+            "window_summaries_sealed".into(),
+            json!(report.summaries_sealed),
+        );
+        if report.errors > 0 {
+            obj.insert("window_summary_seal_errors".into(), json!(report.errors));
+        }
+    }
+    Ok(out)
+}
+
 /// Executes one full PG retention cleanup + lifetime archive pass on a single connection `c`.
 pub async fn run_retention_cleanup(c: &Client, cfg: &CleanupOptions) -> Result<Value, String> {
     let empty = |reason: &str| {
@@ -1146,11 +1181,7 @@ impl Retention {
         let cfg = self.config();
         let now = vm2_jscompat::time::now_millis();
         let opts = CleanupOptions::resolve(&cfg, now);
-        let result = async {
-            let c = self.store.db().heavy().await.map_err(|e| e.to_string())?;
-            run_retention_cleanup(&c, &opts).await
-        }
-        .await;
+        let result = seal_and_run_retention_cleanup(&self.store, &opts, now as i64).await;
         let out = match result {
             Ok(v) => Some(v),
             Err(e) => {
@@ -1657,6 +1688,498 @@ mod tests {
             assert!(fx.has_row(id).await, "{id} row");
         }
         assert!(outside.exists() && elsewhere.join("secret").exists());
+        fx.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn pg_retention_seals_claude_and_codex_window_summaries_before_pruning_usage_logs() {
+        let Some(fx) = EvidenceFixture::new("seal_before_prune").await else {
+            return;
+        };
+        let now_ms = fx.now_ms.trunc() as i64;
+        let iso = |ms: i64| vm2_store::jscompat_local::iso_from_ms(ms);
+        let day = 86_400_000i64;
+        let hour = 3_600_000i64;
+        let min = 60_000i64;
+
+        // Place closed 5H and 7D cycles strictly older than the 7-day retention cutoff, with
+        // mid-hour boundaries (and ZERO hourly rollup rows) so accurate sealing MUST happen
+        // automatically from raw `usage_logs` before pruning deletes them.
+        let db_created_iso = iso(now_ms - 30 * day);
+        let w5_start = now_ms - 10 * day + 23 * min;
+        let w5_end = w5_start + 5 * hour;
+        let w7_start = now_ms - 17 * day + 17 * min;
+        let w7_end = w7_start + 7 * day;
+        let cur_5h_reset = now_ms + 3 * hour;
+        let cur_7d_reset = now_ms + 4 * day;
+        let loaded_at_iso = iso(now_ms - 25 * day);
+
+        let w = fx.store.db().write().await.unwrap();
+        // 1. Seed DB creation origin & aggregation watermarks so retention actually prunes usage_logs.
+        let wm_iso = iso(now_ms - hour);
+        w.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES
+             ('usage_logs_db_created_at', $1, $3),
+             ('dashboard_rollup_v2_watermark', $2, $3)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+            &[
+                &serde_json::to_string(&db_created_iso).unwrap(),
+                &serde_json::to_string(&wm_iso).unwrap(),
+                &iso(now_ms),
+            ],
+        )
+        .await
+        .unwrap();
+        w.execute(
+            "INSERT INTO usage_dashboard_aggregation_watermark (id, last_aggregated_at)
+             VALUES (1, $1)
+             ON CONFLICT (id) DO UPDATE SET last_aggregated_at = EXCLUDED.last_aggregated_at",
+            &[&wm_iso],
+        )
+        .await
+        .unwrap();
+
+        // 2. Seed active Claude slot + account row with window_history (never opened in UI!).
+        let claude_vm_json = json!({
+            "id": "vm-claude-seal",
+            "platform": "anthropic",
+            "claude": { "has_access": true, "account_uuid": "acct-seal-1", "email": "alice@example.com" }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO vms (id, name, status, schedulable, email, account_uuid, vm_json, encrypted, created_at, updated_at)
+             VALUES ('vm-claude-seal', 'claude-seal', 'running', 1, 'alice@example.com', 'acct-seal-1', $1, 0, $2, $2)",
+            &[&claude_vm_json, &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        let claude_extra = json!({
+            "unified": {
+                "headers": {
+                    "5h": { "utilization": 0.2, "reset": iso(cur_5h_reset), "status": "allowed" },
+                    "7d": { "utilization": 0.3, "reset": iso(cur_7d_reset), "status": "allowed" }
+                }
+            },
+            "window_history": {
+                "5h": {
+                    "prev": { "start": iso(w5_start), "end": iso(w5_end), "used_ratio": 0.8, "closed_at": iso(w5_end) },
+                    "current": { "reset": iso(cur_5h_reset), "used_ratio": 0.2 }
+                },
+                "7d": {
+                    "prev": { "start": iso(w7_start), "end": iso(w7_end), "used_ratio": 0.5, "closed_at": iso(w7_end) },
+                    "current": { "reset": iso(cur_7d_reset), "used_ratio": 0.3 }
+                }
+            }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO accounts (id, vm_id, email, platform, type, status, extra, created_at, updated_at)
+             VALUES ('acct-seal-1', 'vm-claude-seal', 'alice@example.com', 'claude', 'oauth', 'active', $1, $2, $2)",
+            &[&claude_extra, &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        w.execute(
+            "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, auth_method, slot_id, external_account_id, email, status, loaded_at, created_at, updated_at)
+             VALUES ('lc-claude-seal', 'anthropic:acct-seal-1', 'anthropic', 'oauth', 'vm-claude-seal', 'acct-seal-1', 'alice@example.com', 'active', $1, $1, $1)",
+            &[&loaded_at_iso],
+        )
+        .await
+        .unwrap();
+
+        // 3. Seed active Codex team slot + codex_slot_runtime with member-scoped credential_key.
+        let codex_vm_json = json!({
+            "id": "vm-codex-seal",
+            "platform": "openai",
+            "codex": { "has_access": true, "chatgpt_account_id": "org-team-1", "email": "bob@example.com" }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO vms (id, name, status, schedulable, email, org_uuid, vm_json, encrypted, created_at, updated_at)
+             VALUES ('vm-codex-seal', 'codex-seal', 'running', 1, 'bob@example.com', 'org-team-1', $1, 0, $2, $2)",
+            &[&codex_vm_json, &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        let codex_hist = json!({
+            "5h": {
+                "prev": { "start": iso(w5_start), "end": iso(w5_end), "used_ratio": 0.6, "closed_at": iso(w5_end) },
+                "current": { "reset": iso(cur_5h_reset), "used_ratio": 0.1 }
+            },
+            "7d": {
+                "prev": { "start": iso(w7_start), "end": iso(w7_end), "used_ratio": 0.4, "closed_at": iso(w7_end) },
+                "current": { "reset": iso(cur_7d_reset), "used_ratio": 0.2 }
+            }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO codex_slot_runtime (vm_id, chatgpt_account_id, email, extra_json, window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, updated_at)
+             VALUES ('vm-codex-seal', 'org-team-1', 'bob@example.com', '{}', $1, 10.0, 20.0, $2, $3, $4)",
+            &[&codex_hist, &iso(cur_5h_reset), &iso(cur_7d_reset), &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        w.execute(
+            "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, auth_method, slot_id, external_account_id, email, status, loaded_at, created_at, updated_at)
+             VALUES ('lc-codex-seal', 'openai:org-team-1:bob@example.com', 'openai', 'oauth', 'vm-codex-seal', 'org-team-1', 'bob@example.com', 'active', $1, $1, $1)",
+            &[&loaded_at_iso],
+        )
+        .await
+        .unwrap();
+
+        // 4. Seed raw usage_logs strictly inside the old closed 5H & 7D windows (older than 7d cutoff!).
+        w.execute(
+            "INSERT INTO usage_logs (
+                id, created_at, path, method, status, vm_id, account_id, final_account_id,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost, output_cost, cache_read_cost, cache_creation_cost, actual_cost
+             ) VALUES
+             ('cc-5h-1', $1, '/v1/messages', 'POST', 200, 'vm-claude-seal', 'acct-seal-1', 'acct-seal-1',
+              4000, 1000, 2000, 0, 4.0, 12.0, 0.0, 0.0, 16.0),
+             ('cc-7d-1', $2, '/v1/messages', 'POST', 200, 'vm-claude-seal', 'acct-seal-1', 'acct-seal-1',
+              40000, 10000, 0, 0, 30.0, 70.0, 0.0, 0.0, 100.0),
+             ('cx-5h-1', $1, '/v1/responses', 'POST', 200, 'vm-codex-seal', 'org-team-1', 'org-team-1',
+              3000, 1500, 0, 0, 4.0, 8.0, 0.0, 0.0, 12.0),
+             ('cx-7d-1', $2, '/v1/responses', 'POST', 200, 'vm-codex-seal', 'org-team-1', 'org-team-1',
+              20000, 8000, 0, 0, 20.0, 60.0, 0.0, 0.0, 80.0)",
+            &[&iso(w5_start + hour), &iso(w7_start + day)],
+        )
+        .await
+        .unwrap();
+        drop(w);
+
+        // Run retention cleanup WITHOUT ever opening /vm/:id or calling fill_detail_usage!
+        let routing_file = fx.dir.join("routing.json");
+        std::fs::write(&routing_file, "{}").unwrap();
+        let ret = Retention::new(
+            &vm2_core::EnvMap::default(),
+            fx.store.clone(),
+            &fx.dir,
+            routing_file,
+        );
+        let out = ret.cleanup().await.expect("retention cleanup ran");
+        assert_eq!(
+            out["usage_logs"],
+            json!(4),
+            "all 4 old usage_logs pruned: {out}"
+        );
+        assert!(
+            out["window_summaries_sealed"].as_u64().unwrap_or(0) >= 4,
+            "expected >=4 summaries sealed before prune: {out}"
+        );
+
+        // Verify raw usage_logs are genuinely GONE.
+        let remaining_logs: i64 = fx
+            .store
+            .db()
+            .heavy()
+            .await
+            .unwrap()
+            .query_one("SELECT COUNT(*)::bigint FROM usage_logs", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(remaining_logs, 0);
+
+        // Verify Claude closed 5H & 7D statistical summaries survived in credential_window_summaries!
+        let claude_rows = fx
+            .store
+            .credential_window_summaries()
+            .list_for_credential("vm-claude-seal", "anthropic:acct-seal-1", None, None)
+            .await
+            .unwrap();
+        let cc_5h = claude_rows
+            .iter()
+            .find(|r| r.window_kind == "5h" && r.status == "closed")
+            .expect("claude closed 5h summary sealed before prune");
+        assert_eq!(cc_5h.requests, 1);
+        assert_eq!(cc_5h.total_cost, 16.0);
+        assert_eq!(cc_5h.total_tokens, 7000);
+        assert!(cc_5h.coverage_complete);
+        assert_eq!(cc_5h.estimated_total_usd, Some(20.0)); // 16.0 / 0.8
+
+        let cc_7d = claude_rows
+            .iter()
+            .find(|r| r.window_kind == "7d" && r.status == "closed")
+            .expect("claude closed 7d summary sealed before prune");
+        assert_eq!(cc_7d.requests, 1);
+        assert_eq!(cc_7d.total_cost, 100.0);
+        assert!(cc_7d.coverage_complete);
+        assert_eq!(cc_7d.estimated_total_usd, Some(200.0)); // 100.0 / 0.5
+
+        // Verify Codex member-scoped closed 5H & 7D summaries survived in credential_window_summaries!
+        let codex_rows = fx
+            .store
+            .credential_window_summaries()
+            .list_for_credential(
+                "vm-codex-seal",
+                "openai:org-team-1:bob@example.com",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let cx_5h = codex_rows
+            .iter()
+            .find(|r| r.window_kind == "5h" && r.status == "closed")
+            .expect("codex closed 5h summary sealed before prune");
+        assert_eq!(cx_5h.requests, 1);
+        assert_eq!(cx_5h.total_cost, 12.0);
+        assert!(cx_5h.coverage_complete);
+        assert_eq!(cx_5h.estimated_total_usd, Some(20.0)); // 12.0 / 0.6
+
+        let cx_7d = codex_rows
+            .iter()
+            .find(|r| r.window_kind == "7d" && r.status == "closed")
+            .expect("codex closed 7d summary sealed before prune");
+        assert_eq!(cx_7d.requests, 1);
+        assert_eq!(cx_7d.total_cost, 80.0);
+        assert!(cx_7d.coverage_complete);
+        assert_eq!(cx_7d.estimated_total_usd, Some(200.0)); // 80.0 / 0.4
+
+        fx.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn pg_rollover_hooks_seal_scoped_claude_and_codex_and_block_swapped_member() {
+        let Some(fx) = EvidenceFixture::new("rollover_hooks").await else {
+            return;
+        };
+        let now_ms = fx.now_ms.trunc() as i64;
+        let iso = |ms: i64| vm2_store::jscompat_local::iso_from_ms(ms);
+        let day = 86_400_000i64;
+        let hour = 3_600_000i64;
+        let min = 60_000i64;
+
+        let db_created_iso = iso(now_ms - 30 * day);
+        let loaded_at_iso = iso(now_ms - 25 * day);
+        let base_uuid = "11111111-1111-4111-8111-222222222222";
+        let scoped_id = format!("claude:{base_uuid}:org-prod");
+
+        // Closing 5H cycle: [prev_5h_start, prev_5h_end), next 5H cycle resets at now + 4h.
+        let prev_5h_end = now_ms - hour + 15 * min;
+        let prev_5h_start = prev_5h_end - 5 * hour;
+        let next_5h_end = prev_5h_end + 5 * hour;
+
+        // Closing 7D cycle: [prev_7d_start, prev_7d_end), next 7D cycle resets at now + 6d.
+        let prev_7d_end = now_ms - 2 * hour;
+        let prev_7d_start = prev_7d_end - 7 * day;
+        let next_7d_end = prev_7d_end + 7 * day;
+
+        let w = fx.store.db().write().await.unwrap();
+        w.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('usage_logs_db_created_at', $1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+            &[&serde_json::to_string(&db_created_iso).unwrap(), &iso(now_ms)],
+        )
+        .await
+        .unwrap();
+
+        // 1. Seed scoped Claude slot (`uuid::org-prod`) + lifecycle + raw usage_logs keyed by base UUID!
+        let claude_vm_json = json!({
+            "id": "vm-hook-cc",
+            "platform": "anthropic",
+            "claude": {
+                "has_access": true,
+                "account_uuid": base_uuid,
+                "org_uuid": "org-prod",
+                "email": "scoped@example.com"
+            }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO vms (id, name, status, schedulable, email, account_uuid, org_uuid, vm_json, encrypted, created_at, updated_at)
+             VALUES ('vm-hook-cc', 'hook-cc', 'running', 1, 'scoped@example.com', $1, 'org-prod', $2, 0, $3, $3)",
+            &[&base_uuid, &claude_vm_json, &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        w.execute(
+            "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, auth_method, slot_id, external_account_id, email, status, loaded_at, created_at, updated_at)
+             VALUES ('lc-hook-cc', $1, 'anthropic', 'oauth', 'vm-hook-cc', $2, 'scoped@example.com', 'active', $3, $3, $3)",
+            &[&format!("claude:{base_uuid}"), &base_uuid, &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        w.execute(
+            "INSERT INTO usage_logs (
+                id, created_at, path, method, status, vm_id, account_id, final_account_id,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost, output_cost, cache_read_cost, cache_creation_cost, actual_cost
+             ) VALUES
+             ('hook-cc-5h', $1, '/v1/messages', 'POST', 200, 'vm-hook-cc', $3, $3,
+              2000, 1000, 0, 0, 5.0, 10.0, 0.0, 0.0, 15.0),
+             ('hook-cc-7d', $2, '/v1/messages', 'POST', 200, 'vm-hook-cc', $3, $3,
+              20000, 10000, 0, 0, 30.0, 60.0, 0.0, 0.0, 90.0)",
+            &[
+                &iso(prev_5h_start + hour),
+                &iso(prev_7d_start + day),
+                &base_uuid,
+            ],
+        )
+        .await
+        .unwrap();
+
+        // 2. Seed a swapped Codex Team slot where `codex_slot_runtime` still holds Alice,
+        //    while `vms` and `credential_lifecycles` ALREADY switched to Bob -> pre-prune sweep
+        //    MUST NOT seal Alice's runtime data into Bob's `credential_window_summaries`!
+        let codex_bob_vm = json!({
+            "id": "vm-swap-cx",
+            "platform": "openai",
+            "codex": { "has_access": true, "chatgpt_account_id": "org-team-swap", "email": "bob@team.com" }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO vms (id, name, status, schedulable, email, org_uuid, vm_json, encrypted, created_at, updated_at)
+             VALUES ('vm-swap-cx', 'swap-cx', 'running', 1, 'bob@team.com', 'org-team-swap', $1, 0, $2, $2)",
+            &[&codex_bob_vm, &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        let alice_stale_hist = json!({
+            "5h": {
+                "prev": { "start": iso(prev_5h_start), "end": iso(prev_5h_end), "used_ratio": 0.9, "closed_at": iso(prev_5h_end) },
+                "current": { "reset": iso(next_5h_end), "used_ratio": 0.85 }
+            }
+        })
+        .to_string();
+        w.execute(
+            "INSERT INTO codex_slot_runtime (vm_id, chatgpt_account_id, email, extra_json, window_history_json, used_5h_pct, reset_5h_at, updated_at)
+             VALUES ('vm-swap-cx', 'org-team-swap', 'alice@team.com', '{}', $1, 85.0, $2, $3)",
+            &[&alice_stale_hist, &iso(next_5h_end), &loaded_at_iso],
+        )
+        .await
+        .unwrap();
+        w.execute(
+            "INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, auth_method, slot_id, external_account_id, email, status, loaded_at, created_at, updated_at)
+             VALUES ('lc-swap-bob', 'openai:org-team-swap:bob@team.com', 'openai', 'oauth', 'vm-swap-cx', 'org-team-swap', 'bob@team.com', 'active', $1, $1, $1)",
+            &[&iso(now_ms - 5 * min)],
+        )
+        .await
+        .unwrap();
+        drop(w);
+
+        // 3. Exercise real `AccountQuotaBook::with_store` -> passive header 5H rollover AND
+        //    OAuth usage 7D rollover, confirming `tokio::spawn` seals BOTH into PG!
+        let book = crate::cp_wire::p6r::AccountQuotaBook::with_store(None, fx.store.clone());
+        let initial_acc = json!({
+            "account_id": scoped_id,
+            "vm_id": "vm-hook-cc",
+            "email": "scoped@example.com",
+            "org_uuid": "org-prod",
+            "unified": {
+                "headers": {
+                    "5h": { "utilization": 0.75, "reset": iso(prev_5h_end), "status": "allowed", "sampled_at": iso(prev_5h_end - 10 * min) },
+                    "7d": { "utilization": 0.60, "reset": iso(prev_7d_end), "status": "allowed", "sampled_at": iso(prev_7d_end - 10 * min) }
+                }
+            },
+            "window_history": {
+                "5h": { "current": { "reset": iso(prev_5h_end), "used_ratio": 0.75 } },
+                "7d": { "current": { "reset": iso(prev_7d_end), "used_ratio": 0.60 } }
+            }
+        });
+        book.load(initial_acc.as_object().unwrap().clone());
+
+        // Trigger 5H rollover via `ingest_passive_headers`.
+        let ev = gateway_upstream::AnthropicQuotaPersistEvent {
+            vm_id: "vm-hook-cc".into(),
+            account_id: scoped_id.as_str().into(),
+            sampled_at_ms: now_ms as u64,
+            request_started_at_ms: (now_ms - 1000) as u64,
+            http_status: 200,
+            five_hour: Some(gateway_upstream::AnthropicQuotaWindowHeader {
+                utilization: Some(0.10),
+                reset: Some(iso(next_5h_end)),
+                status: Some("allowed".into()),
+            }),
+            seven_day: None,
+            seven_day_oi: None,
+            representative_claim: None,
+            overage_status: None,
+        };
+        assert!(book.ingest_passive_headers(&ev, now_ms as f64).is_some());
+
+        // Trigger 7D rollover via `ingest_oauth_usage`.
+        let probe = json!({
+            "ok": true,
+            "usage_status": 200,
+            "probed_at": iso(now_ms + 5000),
+            "seven_day": { "utilization": 8, "resets_at": iso(next_7d_end) }
+        });
+        assert!(
+            book.ingest_oauth_usage(
+                &scoped_id,
+                &probe,
+                &crate::cp_wire::p6r::OauthIngestOpts {
+                    now: Some(json!(now_ms + 5000)),
+                    ..Default::default()
+                },
+                (now_ms + 5000) as f64,
+            )
+            .is_some()
+        );
+
+        // Wait up to 3s for spawned async sealing tasks to commit both closed 5H & 7D rows.
+        let cred_key = format!("claude:{base_uuid}");
+        let mut cc_rows = Vec::new();
+        for _ in 0..60 {
+            cc_rows = fx
+                .store
+                .credential_window_summaries()
+                .list_for_credential("vm-hook-cc", &cred_key, None, None)
+                .await
+                .unwrap();
+            let has_5 = cc_rows
+                .iter()
+                .any(|r| r.window_kind == "5h" && r.status == "closed");
+            let has_7 = cc_rows
+                .iter()
+                .any(|r| r.window_kind == "7d" && r.status == "closed");
+            if has_5 && has_7 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let closed_5 = cc_rows
+            .iter()
+            .find(|r| r.window_kind == "5h" && r.status == "closed")
+            .expect("ingest_passive_headers rollover hook must seal closed 5h summary");
+        assert_eq!(closed_5.requests, 1);
+        assert_eq!(closed_5.total_cost, 15.0);
+        assert!(closed_5.coverage_complete);
+        assert_eq!(closed_5.estimated_total_usd, Some(20.0)); // 15.0 / 0.75
+
+        // Both `hook-cc-5h` ($15, at now-5h+15m) and `hook-cc-7d` ($90, at now-6d-2h) fall
+        // inside `[prev_7d_start, prev_7d_end)` -> 2 requests, $105 total, $175 estimated at 60%.
+        let closed_7 = cc_rows
+            .iter()
+            .find(|r| r.window_kind == "7d" && r.status == "closed")
+            .expect("ingest_oauth_usage rollover hook must seal closed 7d summary");
+        assert_eq!(closed_7.requests, 2);
+        assert_eq!(closed_7.total_cost, 105.0);
+        assert!(closed_7.coverage_complete);
+        assert_eq!(closed_7.estimated_total_usd, Some(175.0)); // 105.0 / 0.60
+
+        // 4. Run pre-prune sweep and verify swapped Codex slot did NOT leak Alice into Bob.
+        let _ = vm2_panel::slot_usage::seal_all_active_window_summaries(&fx.store, now_ms)
+            .await
+            .expect("sweep ok");
+        let bob_rows = fx
+            .store
+            .credential_window_summaries()
+            .list_for_credential(
+                "vm-swap-cx",
+                "openai:org-team-swap:bob@team.com",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            bob_rows.is_empty(),
+            "stale Alice runtime must not contaminate Bob's credential_window_summaries: {bob_rows:?}"
+        );
+
         fx.drop_schema().await;
     }
 }

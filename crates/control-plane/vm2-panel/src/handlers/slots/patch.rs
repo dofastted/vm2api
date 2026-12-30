@@ -104,7 +104,7 @@ fn has(body: &Map<String, Value>, k: &str) -> bool {
 }
 
 /// `strictInteger(value, min, max, label)`.
-fn strict_integer(v: &Value, min: f64, max: f64, label: &str) -> Result<(), String> {
+pub(crate) fn strict_integer(v: &Value, min: f64, max: f64, label: &str) -> Result<(), String> {
     let n = match v {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
         _ => return Err(format!("{label} must be an integer")),
@@ -134,7 +134,7 @@ fn hhmm_ok(v: Option<&Value>) -> Option<u32> {
 }
 
 /// `parseActiveHoursInput(raw)`.
-fn parse_active_hours(raw: &Value) -> Result<Value, String> {
+pub(crate) fn parse_active_hours(raw: &Value) -> Result<Value, String> {
     if raw.is_null() {
         return Ok(Value::Null);
     }
@@ -213,7 +213,7 @@ fn single_slot_priorities_are_read_only_for_codex() {
 }
 
 /// `parseVmQuotaOverride(raw)`.
-fn parse_quota_override(raw: &Value) -> Result<Value, String> {
+pub(crate) fn parse_quota_override(raw: &Value) -> Result<Value, String> {
     if raw.is_null() {
         return Ok(Value::Null);
     }
@@ -268,7 +268,7 @@ fn parse_quota_override(raw: &Value) -> Result<Value, String> {
 }
 
 /// `parseSubscriptionExpiresAt(value)` → `Ok(normalized | null)`.
-fn parse_subscription_expires_at(v: &Value) -> Result<Value, &'static str> {
+pub(crate) fn parse_subscription_expires_at(v: &Value) -> Result<Value, &'static str> {
     const ERR: &str = "订阅到期时间必须是 YYYY-MM-DD 或有效的 ISO 时间戳";
     const MIN: f64 = 946_684_800_000.0; // 2000-01-01
     const MAX: f64 = 4_133_980_799_999.0; // 2100-12-31T23:59:59.999Z
@@ -333,7 +333,7 @@ fn parse_subscription_expires_at(v: &Value) -> Result<Value, &'static str> {
 }
 
 /// `normalizeAuthScheme(raw)` → canonical scheme or "".
-fn normalize_auth_scheme(raw: &str) -> &'static str {
+pub(crate) fn normalize_auth_scheme(raw: &str) -> &'static str {
     match trim(raw).to_lowercase().replace('-', "_").as_str() {
         "authorization_bearer" | "bearer" | "authorization" | "oauth" => "authorization_bearer",
         "x_goog_api_key" | "goog_api_key" | "gemini_api_key" => "x_goog_api_key",
@@ -436,7 +436,7 @@ impl Drop for PartialPatch<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_patch(
+pub(crate) async fn run_patch(
     state: &PanelState,
     svc: &Arc<super::list::SlotsService>,
     lc: &Arc<SlotLifecycle>,
