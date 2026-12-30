@@ -326,10 +326,10 @@ jobs:
             cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'true'
           - shard: gateway-bin-e2e
-            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --test e2e_gateway_integration --no-fail-fast --retries 0 --test-threads 8'
+            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-bin --test e2e_gateway_integration --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
           - shard: panel-cp
-            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p vm2-panel -p vm2-gemini-admin -p vm2-hostports -p vm2-jobports -p vm2-kernelops -p vm2-monitors -p vm2-notify -p vm2-proxyprobe --no-fail-fast --retries 0 --test-threads 8'
+            cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p vm2-panel -p vm2-gemini-admin -p vm2-hostports -p vm2-jobports -p vm2-kernelops -p vm2-monitors -p vm2-notify -p vm2-proxyprobe --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
           - shard: pg-stores
             cmd: 'cargo nextest run --locked --features scheduler-proto/ci-feature-unify -p gateway-store -p vm2-store -p proxy-daemon --no-fail-fast --retries 0 --test-threads 6'
