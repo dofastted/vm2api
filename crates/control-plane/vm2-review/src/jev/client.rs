@@ -26,7 +26,7 @@ use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictC
 pub use super::config::split_key_line;
 use super::config::{
     JevConfig, POLICY_NOUL_BAND, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
-    is_safe_jev_url, questions_for, questions_value,
+    is_safe_jev_url, is_safe_jev_verdict_url, questions_for, questions_value,
 };
 use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
@@ -529,11 +529,13 @@ impl JevClient {
             &config.questions,
             Some(&Value::String(config.safety_instruction.clone())),
         );
-        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only for Safe-JEV while
-        // preserving `tool_evidence` when required; other providers remain untouched.
-        let is_safe_jev =
-            config.provider == SAFE_JEV_PROVIDER || is_safe_jev_url(&lossy(&config.base_url));
-        if is_safe_jev && asked.len() > SAFE_JEV_MAX_QUESTIONS {
+        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only when any configured target
+        // points at Safe-JEV while preserving `tool_evidence` when required; other providers stay untouched.
+        let targets_include_safe_jev = is_safe_jev_url(&lossy(&config.base_url))
+            || jev_targets(&config.api_keys, &config.base_url)
+                .iter()
+                .any(|t| is_safe_jev_url(&lossy(&t.url)));
+        if targets_include_safe_jev && asked.len() > SAFE_JEV_MAX_QUESTIONS {
             let tool_ev = asked
                 .iter()
                 .position(|(id, _)| vm2_jscompat::string::eq_str(id, "tool_evidence"))
@@ -1040,15 +1042,14 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                             hits_of(&scores, plan.threshold, plan.block_if_below);
                                         let mut v = Verdict::decided(&hits, scores);
                                         v.judge_request_id = request_id;
-                                        v.judge_provider = Some(
-                                            if plan.provider == SAFE_JEV_PROVIDER
-                                                || is_safe_jev_url(&lossy(&target.url))
-                                            {
+                                        v.judge_provider =
+                                            Some(if is_safe_jev_verdict_url(&lossy(&target.url)) {
                                                 SAFE_JEV_PROVIDER
+                                            } else if plan.provider == SAFE_JEV_PROVIDER {
+                                                "jev"
                                             } else {
                                                 plan.provider
-                                            },
-                                        );
+                                            });
                                         Shared::Decided(v)
                                     }
                                 });

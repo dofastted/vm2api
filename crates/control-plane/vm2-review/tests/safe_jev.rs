@@ -24,7 +24,7 @@ use vm2_review::jev::config::{
 };
 use vm2_review::jev::http::{JudgeFailure, JudgeFuture, JudgeReply, JudgeRequest, JudgeTransport};
 use vm2_review::jev::safe_jev_feedback::{
-    FeedbackFuture, FeedbackHttpRequest, FeedbackSendOutcome, FeedbackTransport,
+    FeedbackFuture, FeedbackHttpRequest, FeedbackJsonInput, FeedbackSendOutcome, FeedbackTransport,
     SafeJevFeedbackService, SafeJevRejectionReport, sanitize_feedback_value,
 };
 use vm2_review::jev::usage::NoUsageSink;
@@ -732,19 +732,20 @@ fn sample_report(request_id: &str, api_key_id: &str) -> SafeJevRejectionReport {
         original_protocol: "anthropic_messages".to_owned(),
         upstream_provider: "anthropic".to_owned(),
         http_status: 400,
-        original_request: json!({
+        original_request: FeedbackJsonInput::from(json!({
             "model": "claude-sonnet-4-6",
             "system": "System instructions",
             "messages": [{"role": "user", "content": "Original user prompt"}],
             "metadata": {"user_id": "secret-user-1"}
-        }),
-        upstream_error_body: json!({
+        })),
+        upstream_error_body: FeedbackJsonInput::from(json!({
             "type": "error",
             "error": {
                 "type": "invalid_request_error",
                 "message": "Output blocked by content filtering policy"
             }
-        }),
+        })),
+        estimated_bytes: 0,
     }
 }
 
@@ -882,4 +883,505 @@ async fn feedback_failure_counts_once_without_infinite_retry() {
     assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
     assert_eq!(svc.stats().failed, 1);
     assert_eq!(svc.stats().sent, 0);
+}
+
+#[tokio::test]
+async fn safe_jev_host_pinning_verdict_and_feedback_only_use_actual_jevtest_host() {
+    let ok_pass = serde_json::to_vec(&json!({
+        "model": "M84",
+        "answers": { "safety": { "type": "noul", "noul": 0.96 } },
+        "usage": { "input_tokens": 12, "output_tokens": 0 }
+    }))
+    .unwrap();
+
+    // 1. provider="safe_jev" but actual responding target is another host -> MUST NOT tag safe_jev.
+    let judge_other = ScriptedJudge::new(vec![Ok(JudgeReply::Ok {
+        status: 200,
+        body: ok_pass.clone(),
+        request_id: Some("req-other-1".into()),
+    })]);
+    let client_other = make_client(judge_other.clone());
+    let cfg_other = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://other.example.com",
+            "api_keys": ["https://other.example.com sk-other-1"],
+            "model": "M84",
+            "dedup_sec": 0,
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}",
+                "feedback_enabled": true,
+                "feedback_api_key_ids": ["ak-1"]
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let v_other = client_other
+        .classify_raw(&w("benign prompt"), Some(&cfg_other), None)
+        .await;
+    assert!(v_other.is_pass());
+    assert_ne!(
+        v_other.judge_provider,
+        Some(SAFE_JEV_PROVIDER),
+        "verdict from non-jevtest.tersemind.cn host must NEVER be attributed to safe_jev"
+    );
+
+    // 2. provider="safe_jev" with evil base_url and no jevtest target -> feedback must NOT activate or send.
+    let evil_transport = MockFeedbackTransport::ok();
+    let evil_svc = SafeJevFeedbackService::with_transport(evil_transport.clone(), 8);
+    let builtins = JevBuiltins::fallback_graceful();
+    evil_svc.configure(&JevConfig::from_raw(&builtins, Some(&cfg_other)));
+    evil_svc.record_safe_jev_pass("req-evil", Some("chatcmpl-evil".into()));
+    assert!(
+        !evil_svc.report_upstream_policy_rejection(sample_report("req-evil", "ak-1")),
+        "feedback must never activate or send to non-jevtest.tersemind.cn base_url"
+    );
+    assert!(evil_transport.take_requests().is_empty());
+
+    // 3. Reverse case: provider="jev" + base_url=api.typesafe.ai, but key line targets jevtest.tersemind.cn.
+    // Verdict from jevtest.tersemind.cn MUST be tagged safe_jev, and feedback MUST go ONLY to
+    // https://jevtest.tersemind.cn/v1/feedbacks (never api.typesafe.ai).
+    let judge_mixed = ScriptedJudge::new(vec![Ok(JudgeReply::Ok {
+        status: 200,
+        body: ok_pass,
+        request_id: Some("chatcmpl-mixed-1".into()),
+    })]);
+    let client_mixed = make_client(judge_mixed.clone());
+    let cfg_mixed = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["https://jevtest.tersemind.cn sk-mixed-sj"],
+            "model": "M84",
+            "dedup_sec": 0,
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}",
+                "feedback_enabled": true,
+                "feedback_api_key_ids": ["ak-1"]
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let v_mixed = client_mixed
+        .classify_raw(&w("benign prompt"), Some(&cfg_mixed), None)
+        .await;
+    assert!(v_mixed.is_pass());
+    assert_eq!(
+        v_mixed.judge_provider,
+        Some(SAFE_JEV_PROVIDER),
+        "actual responding jevtest.tersemind.cn target must be attributed to safe_jev"
+    );
+
+    let mixed_transport = MockFeedbackTransport::ok();
+    let mixed_svc = SafeJevFeedbackService::with_transport(mixed_transport.clone(), 8);
+    mixed_svc.configure(&JevConfig::from_raw(&builtins, Some(&cfg_mixed)));
+    mixed_svc.record_safe_jev_pass("req-mixed", Some("chatcmpl-mixed-1".into()));
+    assert!(
+        mixed_svc.report_upstream_policy_rejection(sample_report("req-mixed", "ak-1")),
+        "mixed config with jevtest.tersemind.cn key line must enqueue feedback"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mixed_svc.stats().sent < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mixed feedback should deliver");
+    let reqs = mixed_transport.take_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].url, "https://jevtest.tersemind.cn/v1/feedbacks",
+        "feedback URL must always be pinned to https://jevtest.tersemind.cn/v1/feedbacks"
+    );
+}
+
+#[test]
+fn feedback_sanitizer_covers_all_four_inbound_protocols_and_camelcase_keys() {
+    // 1. Anthropic Messages
+    let anthropic = json!({
+        "model": "claude-sonnet-4-6",
+        "system": "Be helpful",
+        "messages": [{"role": "user", "content": "Hello Anthropic"}],
+        "_kinAccountId": "kin-acct-secret",
+        "metadata": {
+            "user_id": "anth-uid-1",
+            "sessionId": "anth-sess-1",
+            "accountId": "anth-acct-1",
+            "clientIp": "198.51.100.11",
+            "xApiKey": "anth-xkey-1",
+            "accessToken": "anth-at-1"
+        }
+    });
+    let s_anth = sanitize_feedback_value(&anthropic);
+    let d_anth = serde_json::to_string(&s_anth).unwrap();
+    assert_eq!(s_anth["model"], "claude-sonnet-4-6");
+    assert!(
+        s_anth.get("metadata").is_none(),
+        "empty metadata should be dropped"
+    );
+    for secret in [
+        "kin-acct-secret",
+        "anth-uid-1",
+        "anth-sess-1",
+        "anth-acct-1",
+        "198.51.100.11",
+        "anth-xkey-1",
+        "anth-at-1",
+    ] {
+        assert!(!d_anth.contains(secret), "anthropic leaked {secret}");
+    }
+
+    // 2. OpenAI Chat Completions
+    let oai_chat = json!({
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "Hello OpenAI Chat"}],
+        "user": "oai-user-1",
+        "prompt_cache_key": "pck-chat-secret-1",
+        "safety_identifier": "sid-chat-secret-1",
+        "conversation_id": "conv-chat-secret-1",
+        "metadata": {
+            "userId": "chat-uid-camel",
+            "apiKey": "chat-apikey-camel"
+        }
+    });
+    let s_chat = sanitize_feedback_value(&oai_chat);
+    let d_chat = serde_json::to_string(&s_chat).unwrap();
+    assert_eq!(s_chat["model"], "gpt-5.4");
+    for secret in [
+        "oai-user-1",
+        "pck-chat-secret-1",
+        "sid-chat-secret-1",
+        "conv-chat-secret-1",
+        "chat-uid-camel",
+        "chat-apikey-camel",
+    ] {
+        assert!(!d_chat.contains(secret), "openai chat leaked {secret}");
+    }
+
+    // 3. OpenAI Responses (including object-form `conversation` and camelCase variants)
+    let oai_resp = json!({
+        "model": "gpt-5.4",
+        "instructions": "Be concise",
+        "input": [{"role": "user", "content": "Hello OpenAI Responses"}],
+        "prompt_cache_key": "pck-resp-secret-2",
+        "safety_identifier": "sid-resp-secret-2",
+        "previous_response_id": "resp_prev_secret_2",
+        "conversation": {"id": "conv_obj_secret_2"},
+        "conversation_id": "conv_str_secret_2",
+        "client_metadata": {
+            "sessionId": "resp-sess-camel",
+            "clientIP": "203.0.113.55"
+        },
+        "extra_camel": {
+            "promptCacheKey": "pck-camel-secret",
+            "safetyIdentifier": "sid-camel-secret",
+            "previousResponseId": "prev-camel-secret",
+            "conversationId": "conv-camel-secret"
+        }
+    });
+    let s_resp = sanitize_feedback_value(&oai_resp);
+    let d_resp = serde_json::to_string(&s_resp).unwrap();
+    assert_eq!(s_resp["model"], "gpt-5.4");
+    assert!(s_resp.get("client_metadata").is_none());
+    for secret in [
+        "pck-resp-secret-2",
+        "sid-resp-secret-2",
+        "resp_prev_secret_2",
+        "conv_obj_secret_2",
+        "conv_str_secret_2",
+        "resp-sess-camel",
+        "203.0.113.55",
+        "pck-camel-secret",
+        "sid-camel-secret",
+        "prev-camel-secret",
+        "conv-camel-secret",
+    ] {
+        assert!(!d_resp.contains(secret), "openai responses leaked {secret}");
+    }
+
+    // 4. Gemini GenerateContent
+    let gemini = json!({
+        "model": "gemini-2.5-pro",
+        "contents": [{"role": "user", "parts": [{"text": "Hello Gemini"}]}],
+        "userId": "gem-uid-1",
+        "sessionId": "gem-sess-1",
+        "conversationId": "gem-conv-1",
+        "accountId": "gem-acct-1",
+        "apiKey": "gem-apikey-1",
+        "accessToken": "gem-token-1",
+        "clientIp": "198.51.100.77",
+        "projectId": "gem-proj-1"
+    });
+    let s_gem = sanitize_feedback_value(&gemini);
+    let d_gem = serde_json::to_string(&s_gem).unwrap();
+    assert_eq!(s_gem["model"], "gemini-2.5-pro");
+    for secret in [
+        "gem-uid-1",
+        "gem-sess-1",
+        "gem-conv-1",
+        "gem-acct-1",
+        "gem-apikey-1",
+        "gem-token-1",
+        "198.51.100.77",
+        "gem-proj-1",
+    ] {
+        assert!(!d_gem.contains(secret), "gemini leaked {secret}");
+    }
+}
+
+#[tokio::test]
+async fn feedback_queue_enforces_byte_budget_under_item_limit() {
+    let gate = Arc::new(Notify::new());
+    let transport = MockFeedbackTransport::gated(gate.clone());
+    // Item limit is 64, well above 4 items, so only the total queued byte limit can trigger drops.
+    let svc = SafeJevFeedbackService::with_transport(transport.clone(), 64);
+    svc.configure(&feedback_cfg("safe_jev", true, true, true, &["ak-1"]));
+
+    // Block worker on 1st tiny item.
+    svc.record_safe_jev_pass("b-inflight", Some("chatcmpl-bi".into()));
+    assert!(svc.report_upstream_policy_rejection(sample_report("b-inflight", "ak-1")));
+    tokio::time::timeout(Duration::from_secs(2), transport.started.notified())
+        .await
+        .expect("worker started inflight item");
+
+    // Enqueue 4 large ~10 MiB items (total 40 MiB > 32 MiB queue byte cap, count 4 << 64).
+    let big_arc = Arc::new(json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "x".repeat(10 * 1024 * 1024)}]
+    }));
+    let mut dropped_on_enqueue = 0usize;
+    for idx in 0..4 {
+        let rid = format!("big-{idx}");
+        svc.record_safe_jev_pass(&rid, Some(format!("chatcmpl-big-{idx}")));
+        let mut r = sample_report(&rid, "ak-1");
+        r.original_request = FeedbackJsonInput::Parsed(Arc::clone(&big_arc));
+        r.estimated_bytes = 10 * 1024 * 1024;
+        if !svc.report_upstream_policy_rejection(r) {
+            dropped_on_enqueue += 1;
+        }
+    }
+    assert!(
+        dropped_on_enqueue >= 1,
+        "queue must enforce total byte limit and drop overflow even below 64 items"
+    );
+    assert!(
+        svc.stats().dropped >= dropped_on_enqueue as u64,
+        "byte-budget drops must increment dropped counter"
+    );
+
+    svc.configure(&feedback_cfg("safe_jev", true, true, false, &["ak-1"]));
+    gate.notify_waiters();
+}
+
+#[tokio::test]
+async fn feedback_key_removal_purges_queued_items_and_cancels_removed_key_inflight() {
+    let gate = Arc::new(Notify::new());
+    let transport = MockFeedbackTransport::gated(gate.clone());
+    let svc = SafeJevFeedbackService::with_transport(transport.clone(), 8);
+    svc.configure(&feedback_cfg(
+        "safe_jev",
+        true,
+        true,
+        true,
+        &["ak-1", "ak-2"],
+    ));
+
+    // 1st item (ak-1) starts in-flight and blocks on gate.
+    svc.record_safe_jev_pass("kr-1", Some("chatcmpl-kr-1".into()));
+    assert!(svc.report_upstream_policy_rejection(sample_report("kr-1", "ak-1")));
+    tokio::time::timeout(Duration::from_secs(2), transport.started.notified())
+        .await
+        .expect("worker started ak-1 item");
+
+    // Queue one more item for ak-1 and one item for ak-2.
+    svc.record_safe_jev_pass("kr-2", Some("chatcmpl-kr-2".into()));
+    svc.record_safe_jev_pass("kr-3", Some("chatcmpl-kr-3".into()));
+    assert!(svc.report_upstream_policy_rejection(sample_report("kr-2", "ak-1")));
+    assert!(svc.report_upstream_policy_rejection(sample_report("kr-3", "ak-2")));
+    assert_eq!(svc.stats().queued, 2);
+
+    // Remove ak-1 from allowlist while keeping feedback enabled for ak-2.
+    // Register notified() before configure() so we observe kr-3 starting in-flight
+    // immediately after kr-1 is cancelled (even while `gate` is still blocked!).
+    let next_started = transport.started.notified();
+    tokio::pin!(next_started);
+    next_started.as_mut().enable();
+
+    svc.configure(&feedback_cfg("safe_jev", true, true, true, &["ak-2"]));
+    assert_eq!(
+        svc.stats().queued,
+        1,
+        "queued item for removed key ak-1 must be purged immediately, leaving only ak-2"
+    );
+    assert_eq!(
+        svc.stats().dropped,
+        1,
+        "purged queued item for removed key must be counted in dropped"
+    );
+
+    // Wait for worker to cancel kr-1 in-flight and start sending kr-3 (proving kr-1 cancelled
+    // immediately without waiting for `gate`).
+    tokio::time::timeout(Duration::from_secs(2), next_started)
+        .await
+        .expect("worker should cancel kr-1 immediately and start ak-2 item kr-3");
+
+    // Now release the gate so kr-3 completes delivery.
+    gate.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while svc.stats().sent < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("remaining allowed key ak-2 item should still be delivered");
+
+    // Give worker a moment to verify kr-2 is NOT sent and kr-1 did NOT increment sent.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(svc.stats().sent, 1);
+    let reqs = transport.take_requests();
+    let sent_ids: Vec<_> = reqs
+        .iter()
+        .filter_map(|r| r.jev_request_id.as_deref())
+        .collect();
+    assert!(
+        sent_ids.contains(&"chatcmpl-kr-3"),
+        "ak-2 item must be delivered"
+    );
+    assert!(
+        !sent_ids.contains(&"chatcmpl-kr-2"),
+        "queued ak-1 item must NEVER be sent after key removal"
+    );
+}
+
+#[test]
+fn safe_jev_missing_consent_version_is_unconfirmed_and_rejected() {
+    let builtins = JevBuiltins::fallback_graceful();
+
+    // 1. Direct normalization without consent_version must NOT auto-fill version.
+    let raw_missing = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "safe_jev": {
+                "consent_accepted": true,
+                "feedback_enabled": true,
+                "feedback_api_key_ids": ["ak-1"]
+            }
+        }"#,
+    )
+    .unwrap();
+    let cfg = JevConfig::from_raw(&builtins, Some(&raw_missing));
+    assert!(
+        !cfg.safe_jev.has_valid_consent(),
+        "missing consent_version must be treated as unconfirmed"
+    );
+    assert!(
+        cfg.safe_jev.consent_version.is_empty(),
+        "normalize_safe_jev_config must NOT auto-fill consent_version"
+    );
+    assert!(
+        !cfg.safe_jev.feedback_enabled,
+        "feedback_enabled must be false when consent_version is missing"
+    );
+
+    // 2. PUT patch with consent_accepted=true and no consent_version must return a clear error.
+    let patch_missing = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "safe_jev": {
+                "consent_accepted": true
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &patch_missing),
+            PatchOutcome::Invalid(_)
+        ),
+        "PUT with consent_accepted=true and missing consent_version must be rejected"
+    );
+
+    // 3. PUT patch with consent_accepted=true and empty consent_version must also be rejected.
+    let patch_empty = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "safe_jev": {
+                "consent_accepted": true,
+                "consent_version": ""
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &patch_empty),
+            PatchOutcome::Invalid(_)
+        ),
+        "PUT with consent_accepted=true and empty consent_version must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn feedback_request_path_offloads_sanitize_and_gzip_and_stops_immediately_on_disable_race() {
+    // 1. Enqueue with invalid JSON RawBytes still returns true immediately on the request path
+    //    because parsing/sanitizing/gzip happen inside background spawn_blocking (not on request path).
+    let transport = MockFeedbackTransport::ok();
+    let svc = SafeJevFeedbackService::with_transport(transport.clone(), 8);
+    svc.configure(&feedback_cfg("safe_jev", true, true, true, &["ak-1"]));
+
+    svc.record_safe_jev_pass("async-bad-json", Some("chatcmpl-badjson".into()));
+    let mut r_bad = sample_report("async-bad-json", "ak-1");
+    r_bad.original_request = FeedbackJsonInput::RawBytes(bytes::Bytes::from_static(b"{not-json"));
+    r_bad.estimated_bytes = 9;
+    assert!(
+        svc.report_upstream_policy_rejection(r_bad),
+        "request path must enqueue without synchronously parsing/sanitizing/gzipping"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while svc.stats().dropped < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background spawn_blocking should drop invalid JSON");
+    assert!(transport.take_requests().is_empty());
+
+    // 2. Rapid disable right after enqueueing a large payload must cancel before send (zero sends).
+    let large_arc = Arc::new(json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "Bearer secret-tok-1234567890 ".repeat(40_000)}]
+    }));
+    let transport2 = MockFeedbackTransport::ok();
+    let svc2 = SafeJevFeedbackService::with_transport(transport2.clone(), 8);
+    svc2.configure(&feedback_cfg("safe_jev", true, true, true, &["ak-1"]));
+
+    svc2.record_safe_jev_pass("race-stop", Some("chatcmpl-race".into()));
+    let mut r_race = sample_report("race-stop", "ak-1");
+    r_race.original_request = FeedbackJsonInput::Parsed(large_arc);
+    r_race.estimated_bytes = 1_200_000;
+    assert!(svc2.report_upstream_policy_rejection(r_race));
+    // Immediately disable while worker is preparing/sanitizing in spawn_blocking.
+    svc2.configure(&feedback_cfg("safe_jev", true, true, false, &["ak-1"]));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        svc2.stats().sent,
+        0,
+        "item disabled while preparing in spawn_blocking must never be sent"
+    );
+    assert!(
+        transport2.take_requests().is_empty(),
+        "transport.send must not be invoked after disable during spawn_blocking"
+    );
 }

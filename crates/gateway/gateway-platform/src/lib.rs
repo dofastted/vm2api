@@ -741,6 +741,13 @@ impl AnyUpstreamDecoder {
             _ => None,
         }
     }
+
+    pub fn gemini_raw_finish_reason(&self) -> Option<&str> {
+        match self {
+            Self::Gemini(d) => d.last_raw_finish_reason(),
+            _ => None,
+        }
+    }
 }
 
 /// Distinguishes retryable unknown-field / strict-schema capabilities (eligible for TTL caching)

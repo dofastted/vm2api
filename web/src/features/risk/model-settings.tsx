@@ -54,7 +54,12 @@ import {
   ToggleList,
   TrashButton,
 } from './blocks'
-import { jevKeyStatusTone, jevProviderLabel } from './model'
+import {
+  buildSafeJevSavePayload,
+  hasValidSafeJevConsent,
+  jevKeyStatusTone,
+  jevProviderLabel,
+} from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 import { formatDurationMinutes } from './upstream-400'
@@ -403,14 +408,16 @@ export function ModelSettings({
       const nextProvider = !filled.length
         ? 'jev'
         : providerFor(filled[0].base_url, draft.model, draft.provider || 'jev')
-      const usesSafeJev =
-        nextProvider === 'safe_jev' ||
-        filled.some((form) => isSafeJevHost(form.base_url))
+      const targetsSafeJev = filled.some(
+        (form) =>
+          isSafeJevHost(form.base_url) ||
+          form.keys.some((line) =>
+            isSafeJevHost(line.trim().split(/\s+/, 1)[0] || '')
+          )
+      )
+      const usesSafeJev = nextProvider === 'safe_jev' || targetsSafeJev
       const sj = safeJevOf(draft)
-      const consentValid =
-        sj.consent_accepted &&
-        (!sj.consent_version ||
-          sj.consent_version === sj.consent_required_version)
+      const consentValid = hasValidSafeJevConsent(sj)
       if (
         usesSafeJev &&
         (draft.enabled || sj.feedback_enabled) &&
@@ -418,13 +425,7 @@ export function ModelSettings({
       ) {
         throw new Error('启用 Safe-JEV 或开启回传前，请先阅读并勾选确认说明')
       }
-      body.safe_jev = {
-        consent_accepted: sj.consent_accepted,
-        consent_version: sj.consent_accepted ? sj.consent_required_version : '',
-        feedback_enabled:
-          usesSafeJev && sj.consent_accepted && sj.feedback_enabled,
-        feedback_api_key_ids: sj.feedback_api_key_ids,
-      }
+      body.safe_jev = buildSafeJevSavePayload(sj, targetsSafeJev)
       const prescreen = prescreenOf(draft)
       const prescreenPayload: Record<string, unknown> = {
         enabled: Boolean(prescreen.enabled),
@@ -684,7 +685,13 @@ export function ModelSettings({
     : providerFor(filled[0].base_url, draft.model, draft.provider || 'jev')
   const usesSafeJev =
     effectiveProvider === 'safe_jev' ||
-    filled.some((form) => isSafeJevHost(form.base_url))
+    filled.some(
+      (form) =>
+        isSafeJevHost(form.base_url) ||
+        form.keys.some((line) =>
+          isSafeJevHost(line.trim().split(/\s+/, 1)[0] || '')
+        )
+    )
   const savedSafeJev = q.data ? safeJevOf(q.data) : safeJev
   const savedStats = savedSafeJev.stats ?? {
     sent: 0,
@@ -1290,7 +1297,7 @@ export function ModelSettings({
             <label className='flex cursor-pointer items-start gap-2.5 text-xs leading-5'>
               <Checkbox
                 id='safe-jev-consent'
-                checked={safeJev.consent_accepted}
+                checked={hasValidSafeJevConsent(safeJev)}
                 onCheckedChange={(checked) => {
                   const accepted = checked === true
                   setSafeJev({
@@ -1308,7 +1315,7 @@ export function ModelSettings({
                 我已阅读上述说明，确认允许按上述规则使用 Safe-JEV（测试用）
               </span>
             </label>
-            {draft.enabled && !safeJev.consent_accepted ? (
+            {draft.enabled && !hasValidSafeJevConsent(safeJev) ? (
               <p className='text-xs text-destructive' role='alert'>
                 未勾选确认说明前，后端将拒绝启用 Safe-JEV。
               </p>
@@ -1328,7 +1335,7 @@ export function ModelSettings({
                   <Switch
                     aria-label='开启 Safe-JEV 漏判回传'
                     checked={safeJev.feedback_enabled}
-                    disabled={!safeJev.consent_accepted}
+                    disabled={!hasValidSafeJevConsent(safeJev)}
                     onCheckedChange={(checked) =>
                       setSafeJev({ feedback_enabled: checked })
                     }

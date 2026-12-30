@@ -10,6 +10,7 @@ import {
   AGGREGATED_STAGE_META,
   DYNAMIC_RULE_STATUS_META,
   PASS_REASONS,
+  buildSafeJevSavePayload,
   countActiveBans,
   defaultScopeCopy,
   evidenceOf,
@@ -17,6 +18,7 @@ import {
   formatBanStatusBadge,
   formatDynamicRuleCategory,
   formatDynamicRuleSource,
+  hasValidSafeJevConsent,
   jevKeyStatusTone,
   jevProviderLabel,
   matchesAggregatedSource,
@@ -710,12 +712,72 @@ describe('risk account scope', () => {
   })
 })
 
-describe('Safe-JEV provider label', () => {
+describe('Safe-JEV provider label and strict consent version', () => {
   it('labels safe_jev clearly as testing and preserves existing defaults', () => {
     expect(jevProviderLabel(undefined)).toBe('Jev (TypeSafe)')
     expect(jevProviderLabel('jev')).toBe('Jev (TypeSafe)')
     expect(jevProviderLabel('laya')).toBe('Laya')
     expect(jevProviderLabel('modernbert')).toBe('ModernBERT')
     expect(jevProviderLabel('safe_jev')).toBe('Safe-JEV（测试用）')
+  })
+
+  it('treats missing or mismatched consent_version as unconfirmed and always sends explicit consent_version', () => {
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: '',
+        consent_required_version: 'safe-jev-test-v1',
+      })
+    ).toBe(false)
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: 'stale-v0',
+        consent_required_version: 'safe-jev-test-v1',
+      })
+    ).toBe(false)
+    expect(
+      hasValidSafeJevConsent({
+        consent_accepted: true,
+        consent_version: 'safe-jev-test-v1',
+        consent_required_version: 'safe-jev-test-v1',
+      })
+    ).toBe(true)
+
+    expect(
+      buildSafeJevSavePayload(
+        {
+          consent_accepted: true,
+          consent_version: '',
+          consent_required_version: 'safe-jev-test-v1',
+          feedback_enabled: true,
+          feedback_api_key_ids: ['ak-1'],
+        },
+        true
+      )
+    ).toEqual({
+      consent_accepted: false,
+      consent_version: '',
+      feedback_enabled: false,
+      feedback_api_key_ids: ['ak-1'],
+    })
+
+    expect(
+      buildSafeJevSavePayload(
+        {
+          consent_accepted: true,
+          consent_version: 'safe-jev-test-v1',
+          consent_required_version: 'safe-jev-test-v1',
+          feedback_enabled: true,
+          feedback_api_key_ids: ['ak-1'],
+        },
+        true
+      )
+    ).toEqual({
+      consent_accepted: true,
+      consent_version: 'safe-jev-test-v1',
+      feedback_enabled: true,
+      feedback_api_key_ids: ['ak-1'],
+    })
   })
 })

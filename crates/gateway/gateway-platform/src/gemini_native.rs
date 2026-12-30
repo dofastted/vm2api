@@ -3584,6 +3584,7 @@ pub struct GeminiUpstreamEventDecoder {
     saw_finish_reason: bool,
     saw_terminal_error: bool,
     pending_finish_reason: Option<String>,
+    last_raw_finish_reason: Option<String>,
     emitted_stop: bool,
     cum_prompt_tokens: u64,
     cum_candidates_tokens: u64,
@@ -3672,6 +3673,10 @@ impl GeminiUpstreamEventDecoder {
 
     pub fn last_error_json(&self) -> Option<&str> {
         self.last_error_json.as_deref()
+    }
+
+    pub fn last_raw_finish_reason(&self) -> Option<&str> {
+        self.last_raw_finish_reason.as_deref()
     }
 
     pub fn observed_tool_calls(&self) -> &[GeminiObservedToolCall] {
@@ -4076,6 +4081,7 @@ impl GeminiUpstreamEventDecoder {
         //    so any trailing usage-only `usageMetadata` frame precedes `Stop` for downstream encoders.
         if let Some(fr) = frame_finish_reason {
             self.saw_finish_reason = true;
+            self.last_raw_finish_reason = Some(fr.clone());
             if !self.emitted_stop {
                 self.pending_finish_reason = Some(fr);
             }
