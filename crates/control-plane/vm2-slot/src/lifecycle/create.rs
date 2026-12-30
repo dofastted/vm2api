@@ -41,8 +41,11 @@ pub struct BuiltRecord {
     pub machine_id: Option<String>,
     /// Derived from the body: start right away (`start !== false && …`).
     pub start_now: bool,
-    /// `body.auto_allocate_proxy === true || startNow || !!pickedProxyId`.
+    /// `body.auto_allocate_proxy === true || startNow || !!pickedProxyId || require_proxy`.
     pub want_proxy: bool,
+    /// `body.require_proxy === true`: fail and roll back instead of leaving an exit-less or
+    /// fail-status Codex slot behind.
+    pub require_proxy: bool,
     /// The operator picked this exit (`body.proxy_id`, already resolved).
     pub picked_proxy: Option<String>,
     /// CRAG selected: licence-type boot failures leave the slot stopped.
@@ -1122,9 +1125,11 @@ impl BodyFactory<'_> {
                 self.env.sync_slot_display_name(id, create_provider, &code);
             }
         }
+        let require_proxy = body.get("require_proxy") == Some(&JsValue::Bool(true));
         let want_proxy = body.get("auto_allocate_proxy") == Some(&JsValue::Bool(true))
             || start_now
-            || !picked.is_empty();
+            || !picked.is_empty()
+            || require_proxy;
         let machine_id = generated
             .as_ref()
             .and_then(|g| g.get("guest_machine_id"))
@@ -1151,6 +1156,7 @@ impl BodyFactory<'_> {
             machine_id,
             start_now,
             want_proxy,
+            require_proxy,
             picked_proxy: (!picked.is_empty()).then_some(picked),
             crag_selected,
             preinstall_both,
@@ -1468,6 +1474,7 @@ impl SlotLifecycle {
         let vm = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        let mut proxy_fail_code: Option<String> = None;
         if spec.want_proxy && !has_exit(&vm) {
             let r = match &spec.picked_proxy {
                 Some(p) => self.deps.exit.create_bind(id, p),
@@ -1483,15 +1490,68 @@ impl SlotLifecycle {
                 }
                 Ok(None) => {}
                 // Node: a failed auto-allocation is silent; a failed pick reports its error.
-                Err(crate::exit_control::ControlError::Pool(code))
-                    if spec.picked_proxy.is_some() =>
-                {
-                    extra.set("proxy_error", code);
+                Err(crate::exit_control::ControlError::Pool(code)) => {
+                    if spec.picked_proxy.is_some() {
+                        extra.set("proxy_error", code.as_str());
+                    }
+                    proxy_fail_code = Some(code);
                 }
-                Err(_) if spec.picked_proxy.is_some() => {
-                    extra.set("proxy_error", "proxy_bind_failed");
+                Err(_) => {
+                    if spec.picked_proxy.is_some() {
+                        extra.set("proxy_error", "proxy_bind_failed");
+                    }
+                    proxy_fail_code = Some("proxy_bind_failed".to_owned());
                 }
-                Err(_) => {}
+            }
+        }
+        if spec.require_proxy {
+            let cur_vm = self.read(id).unwrap_or_else(|| vm.clone());
+            let mut reject: Option<StepError> = None;
+            if !has_exit(&cur_vm) {
+                reject = Some(match proxy_fail_code.as_deref() {
+                    Some("proxy_bind_limit") => {
+                        StepError::new(409, "proxy_bind_limit", "所选代理已达绑定上限，请更换代理")
+                    }
+                    Some("proxy_disabled") => {
+                        StepError::new(409, "proxy_unavailable", "所选代理已禁用或失效，请更换代理")
+                    }
+                    Some("proxy_not_found") => {
+                        StepError::new(404, "proxy_not_found", "所选出口不存在或不能绑到此槽位")
+                    }
+                    Some(_) => {
+                        StepError::new(409, "proxy_unavailable", "所选出口不可用，请更换代理")
+                    }
+                    None => StepError::new(409, "proxy_required", "没有可用代理，未创建槽位"),
+                });
+            } else if crate::kind::is_codex_vm(&JsValue::Object(cur_vm.clone()))
+                && !is_local_egress_proxy(cur_vm.get("proxy"))
+            {
+                let row = crate::exit::bound_proxy_id(&JsValue::Object(cur_vm.clone()))
+                    .and_then(|pid| self.deps.exit.proxy_row(&pid));
+                let row_status = row
+                    .as_ref()
+                    .and_then(|r| r.get("status"))
+                    .and_then(JsValue::as_str);
+                let vm_status = cur_vm
+                    .get("proxy")
+                    .and_then(|p| p.get("status"))
+                    .and_then(JsValue::as_str);
+                if matches!(row_status.or(vm_status), Some("fail" | "dead")) {
+                    reject = Some(StepError::new(
+                        409,
+                        "proxy_unavailable",
+                        "所选代理探测失败，暂不可用于导入凭证，请更换代理或重新探测",
+                    ));
+                }
+            }
+            if let Some(err) = reject {
+                self.deps.exit.release_create(id);
+                let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                let _ = self.deps.mirror.delete(id).await;
+                self.deps
+                    .scheduler
+                    .mark_slot_inactive(id, Self::provider_of(&cur_vm));
+                return Err(err);
             }
         }
         self.deps.runtime.fill_timezone(id).await;
@@ -1784,6 +1844,7 @@ impl SlotLifecycle {
 struct AfterWrite {
     start_now: bool,
     want_proxy: bool,
+    require_proxy: bool,
     picked_proxy: Option<String>,
     owner_user_id: Option<String>,
     crag_selected: bool,
@@ -1804,6 +1865,7 @@ fn merge_spec(spec: &CreateSpec, built: &BuiltRecord) -> AfterWrite {
     AfterWrite {
         start_now: built.start_now || spec.start_now,
         want_proxy: built.want_proxy || spec.want_proxy,
+        require_proxy: built.require_proxy,
         picked_proxy: built.picked_proxy.clone(),
         owner_user_id: owner,
         crag_selected: built.crag_selected || spec.crag_selected,
@@ -3714,6 +3776,223 @@ pub(crate) mod codex_lifecycle_tests {
             .expect("create slot skipping historic gap");
         let vm = done.vm.expect("vm record");
         assert_eq!(vm.get("id").and_then(JsValue::as_str), Some("vm-03"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_require_proxy_rolls_back_when_exit_missing_or_full_or_failed() {
+        #[derive(Clone, Copy)]
+        enum ExitMode {
+            NoneAvailable,
+            BindLimit,
+            FailStatus,
+        }
+        struct ModeExit {
+            store: Arc<VmStore>,
+            mode: std::sync::Mutex<ExitMode>,
+            released: std::sync::Mutex<Vec<String>>,
+        }
+        impl ExitPort for ModeExit {
+            fn boot(
+                &self,
+                _vm_id: &str,
+                _kind: BootKind,
+                _owner: Option<&str>,
+            ) -> Result<Option<ExitAudit>, ControlError> {
+                Ok(None)
+            }
+            fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+                Ok(())
+            }
+            fn create_exit(
+                &self,
+                _vm_id: &str,
+                _owner: Option<&str>,
+            ) -> Result<Option<ExitAudit>, ControlError> {
+                Ok(None)
+            }
+            fn create_bind(
+                &self,
+                vm_id: &str,
+                proxy_id: &str,
+            ) -> Result<Option<ExitAudit>, ControlError> {
+                match *self.mode.lock().unwrap() {
+                    ExitMode::NoneAvailable => Ok(None),
+                    ExitMode::BindLimit => Err(ControlError::Pool("proxy_bind_limit".into())),
+                    ExitMode::FailStatus => {
+                        if let Ok(Some(mut r)) = self.store.read(vm_id) {
+                            let mut p = JsObject::new();
+                            p.set("id", proxy_id);
+                            p.set("url", "socks5://198.51.100.1:1080");
+                            p.set("status", "fail");
+                            r.set("proxy", p);
+                            let _ = self.store.write_exit(vm_id, &r);
+                        }
+                        Ok(Some(ExitAudit {
+                            vm_id: vm_id.into(),
+                            kind: "create",
+                            from: None,
+                            to: Some(proxy_id.into()),
+                            exit_changed: true,
+                            actor: "test".into(),
+                            at_ms: 0,
+                            detail: String::new(),
+                        }))
+                    }
+                }
+            }
+            fn slot_deleted(&self, _vm_id: &str) {}
+            fn release_create(&self, vm_id: &str) {
+                self.released.lock().unwrap().push(vm_id.to_owned());
+            }
+            fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+                let mut r = JsObject::new();
+                r.set("id", proxy_id);
+                r.set("host", "198.51.100.1");
+                r.set("enabled", true);
+                r.set(
+                    "status",
+                    match *self.mode.lock().unwrap() {
+                        ExitMode::FailStatus => "fail",
+                        _ => "ok",
+                    },
+                );
+                Some(r)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-require-proxy-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let clock = Arc::new(SystemClock);
+        let root_str = tmp.to_string_lossy().to_string();
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
+        let exit = Arc::new(ModeExit {
+            store: store.clone(),
+            mode: std::sync::Mutex::new(ExitMode::NoneAvailable),
+            released: std::sync::Mutex::new(Vec::new()),
+        });
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store: store.clone(),
+            trash,
+            runtime: Arc::new(StubRuntime::new()),
+            exit: exit.clone(),
+            mirror: Arc::new(NoopMirror),
+            events: Arc::new(NoopEvents),
+            scheduler: Arc::new(RecordingScheduler {
+                sticky_deleted: Mutex::new(Vec::new()),
+                inactive: Mutex::new(Vec::new()),
+            }),
+            watchdog: Arc::new(NoopWatchdog),
+            credentials: Arc::new(StubCreds),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(StubIdentity),
+            cluster: None,
+            clock,
+            env: SlotEnv::default(),
+            recover_settle_ms: 0,
+        });
+        let env = TestCreateEnv::new();
+
+        // 1. Auto-allocate with no proxies available -> 409 proxy_required and no orphan slot file.
+        let mut body_none = JsObject::new();
+        body_none.set("platform", "openai");
+        body_none.set("family", "codex");
+        body_none.set("runtime_type", "host");
+        body_none.set("start", false);
+        body_none.set("auto_allocate_proxy", true);
+        body_none.set("require_proxy", true);
+        let f_none = BodyFactory {
+            body: body_none,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err_none = lc
+            .create(CreateSpec::default(), &f_none)
+            .await
+            .expect_err("require_proxy must fail when no proxy is available");
+        assert_eq!(err_none.status, 409);
+        assert_eq!(err_none.code, "proxy_required");
+        assert!(
+            !lc.deps.store.exists("vm-01"),
+            "orphan slot must be rolled back"
+        );
+
+        // 2. Explicit proxy hits concurrent bind_limit race inside create_after_write -> 409 proxy_bind_limit and no orphan slot.
+        *exit.mode.lock().unwrap() = ExitMode::BindLimit;
+        let mut body_full = JsObject::new();
+        body_full.set("platform", "openai");
+        body_full.set("family", "codex");
+        body_full.set("runtime_type", "host");
+        body_full.set("start", false);
+        body_full.set("auto_allocate_proxy", false);
+        body_full.set("proxy_id", "px-ok");
+        body_full.set("require_proxy", true);
+        let f_full = BodyFactory {
+            body: body_full,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err_full = lc
+            .create(CreateSpec::default(), &f_full)
+            .await
+            .expect_err("require_proxy must fail on bind_limit race");
+        assert_eq!(err_full.status, 409);
+        assert_eq!(err_full.code, "proxy_bind_limit");
+        assert!(
+            !lc.deps.store.exists("vm-01"),
+            "orphan slot must be rolled back on bind_limit"
+        );
+
+        // 3. Explicit proxy with status='fail' on Codex require_proxy -> 409 proxy_unavailable and no orphan slot.
+        *exit.mode.lock().unwrap() = ExitMode::FailStatus;
+        let mut body_fail = JsObject::new();
+        body_fail.set("platform", "openai");
+        body_fail.set("family", "codex");
+        body_fail.set("runtime_type", "host");
+        body_fail.set("start", false);
+        body_fail.set("auto_allocate_proxy", false);
+        body_fail.set("proxy_id", "px-ok");
+        body_fail.set("require_proxy", true);
+        let f_fail = BodyFactory {
+            body: body_fail,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err_fail = lc
+            .create(CreateSpec::default(), &f_fail)
+            .await
+            .expect_err("require_proxy must refuse status=fail proxy for codex");
+        assert_eq!(err_fail.status, 409);
+        assert_eq!(err_fail.code, "proxy_unavailable");
+        assert!(
+            !lc.deps.store.exists("vm-01"),
+            "orphan slot must be rolled back on fail proxy"
+        );
+        assert!(exit.released.lock().unwrap().iter().any(|id| id == "vm-01"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
