@@ -4252,6 +4252,12 @@ impl FailoverRunner {
                             }
                             _ => {}
                         }
+                        if up_status == StatusCode::UNAUTHORIZED && siwc_refresh_rejected {
+                            class.error_class = ErrorClass::AuthError;
+                            class.retryable = false;
+                            class.retry_same_account = false;
+                            class.auth_dead = true;
+                        }
                     }
                     if target_channel == TargetChannel::Siwc
                         && up_status == StatusCode::SERVICE_UNAVAILABLE
@@ -4294,10 +4300,15 @@ impl FailoverRunner {
                                         .or_else(|| body.get("message").and_then(Value::as_str))
                                         .map(str::to_owned)
                                 });
+                        let report_code = if siwc_refresh_rejected {
+                            Some("subscription_sharing_invalid_user")
+                        } else {
+                            siwc_code.as_deref()
+                        };
                         provider.report_error(
                             slot_ctx.slot_id.as_str(),
                             up_status,
-                            siwc_code.as_deref(),
+                            report_code,
                             detail.as_deref(),
                         );
                     }

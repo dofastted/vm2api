@@ -1385,14 +1385,24 @@ impl FailoverRunner {
                     code: "siwc_unavailable".into(),
                     message: "SIWC credential provider is unavailable".to_owned(),
                 })?;
-                let credential = provider
-                    .credential(slot_ctx.slot_id.as_str())
-                    .await
-                    .map_err(|error| GatewayError::Blocked {
-                        http_status: error.status().as_u16(),
-                        code: error.code().into(),
-                        message: "SIWC slot is not ready for inference".to_owned(),
-                    })?;
+                let credential = match provider.credential(slot_ctx.slot_id.as_str()).await {
+                    Ok(credential) => credential,
+                    Err(error) => {
+                        if matches!(error, crate::siwc::SiwcCredentialError::ReauthRequired) {
+                            provider.report_error(
+                                slot_ctx.slot_id.as_str(),
+                                StatusCode::UNAUTHORIZED,
+                                Some("subscription_sharing_invalid_user"),
+                                None,
+                            );
+                        }
+                        return Err(GatewayError::Blocked {
+                            http_status: error.status().as_u16(),
+                            code: error.code().into(),
+                            message: "SIWC slot is not ready for inference".to_owned(),
+                        });
+                    }
+                };
                 let builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(
                         gateway_platform::codex_oauth::should_keep_responses_instructions(draft),
