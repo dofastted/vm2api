@@ -124,6 +124,54 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   },
 }
 
+export const JEV_PROVIDER_LABELS: Record<string, string> = {
+  jev: 'Jev (TypeSafe)',
+  laya: 'Laya',
+  modernbert: 'ModernBERT',
+  safe_jev: 'Safe-JEV（测试用）',
+}
+
+export function jevProviderLabel(provider: string | undefined): string {
+  if (!provider) return JEV_PROVIDER_LABELS.jev
+  return JEV_PROVIDER_LABELS[provider] || provider
+}
+
+export interface SafeJevConsentInput {
+  consent_accepted: boolean
+  consent_version: string
+  consent_required_version: string
+  feedback_enabled: boolean
+  feedback_api_key_ids: string[]
+}
+
+/** Strict Safe-JEV consent check: requires both opt-in and an explicit matching version. */
+export function hasValidSafeJevConsent(
+  sj: Pick<
+    SafeJevConsentInput,
+    'consent_accepted' | 'consent_version' | 'consent_required_version'
+  >
+): boolean {
+  const version = (sj.consent_version || '').trim()
+  const required = (sj.consent_required_version || '').trim()
+  return Boolean(
+    sj.consent_accepted && version && required && version === required
+  )
+}
+
+/** Build the PUT `safe_jev` payload, always sending an explicit `consent_version`. */
+export function buildSafeJevSavePayload(
+  sj: SafeJevConsentInput,
+  usesSafeJev: boolean
+) {
+  const accepted = hasValidSafeJevConsent(sj)
+  return {
+    consent_accepted: accepted,
+    consent_version: accepted ? sj.consent_required_version : '',
+    feedback_enabled: usesSafeJev && accepted && sj.feedback_enabled,
+    feedback_api_key_ids: sj.feedback_api_key_ids,
+  }
+}
+
 export const JEV_KEY_STATUS: Record<string, StatusTone> = {
   normal: { key: 'ok', cls: 'ok', text: '正常' },
   unrequested: { key: 'none', cls: 'none', text: '未请求' },

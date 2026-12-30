@@ -1844,7 +1844,30 @@ impl Vm2RiskEngine {
             body_ctx,
         );
         req.jev_only_exempt = jev_only_exempt;
-        self.gate.run(&cfg, &Arc::new(req)).await
+        let outcome = self.gate.run(&cfg, &Arc::new(req)).await;
+        if !request_id.is_empty() {
+            if outcome.decision.is_pass()
+                && let Some(sj) = &outcome.decision.safe_jev_pass
+            {
+                self.client
+                    .feedback()
+                    .record_safe_jev_pass(request_id, sj.judge_request_id.clone());
+            } else {
+                self.client.feedback().clear_safe_jev_pass(request_id);
+            }
+        }
+        outcome
+    }
+
+    /// Submit a sanitized upstream content-policy rejection to Safe-JEV feedback when eligible.
+    pub fn report_safe_jev_upstream_rejection(
+        &self,
+        report: vm2_review::jev::safe_jev_feedback::SafeJevRejectionReport,
+    ) -> bool {
+        let _ = self.current_gate_config();
+        self.client
+            .feedback()
+            .report_upstream_policy_rejection(report)
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.

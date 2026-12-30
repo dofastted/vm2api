@@ -1026,6 +1026,15 @@ pub trait PreDispatchGate: Send + Sync {
         Ok(None)
     }
 
+    /// Attempt to enqueue a sanitized Safe-JEV upstream content-policy rejection feedback payload.
+    /// Returns `true` if queued, `false` if skipped, deduplicated, disabled, or dropped.
+    fn report_safe_jev_upstream_rejection(
+        &self,
+        _report: vm2_review::jev::safe_jev_feedback::SafeJevRejectionReport,
+    ) -> bool {
+        false
+    }
+
     /// Whether Google/Gemini upstream 429 stop-loss & 10-minute session ban is active.
     /// Defaults to `false` so Google traffic is not intercepted unless explicitly opted in.
     fn gemini_429_block_enabled(&self) -> bool {
@@ -1111,6 +1120,8 @@ pub struct JevClassification {
     pub margin: Option<f64>,
     pub unavailable: bool,
     pub detail: Option<String>,
+    pub judge_provider: Option<CompactString>,
+    pub judge_request_id: Option<String>,
 }
 
 impl JevClassification {
@@ -1122,6 +1133,8 @@ impl JevClassification {
             margin,
             unavailable: false,
             detail: None,
+            judge_provider: None,
+            judge_request_id: None,
         }
     }
 
@@ -1133,6 +1146,8 @@ impl JevClassification {
             margin: None,
             unavailable: false,
             detail: None,
+            judge_provider: None,
+            judge_request_id: None,
         }
     }
 
@@ -1144,6 +1159,8 @@ impl JevClassification {
             margin: None,
             unavailable: true,
             detail: Some(detail.into()),
+            judge_provider: None,
+            judge_request_id: None,
         }
     }
 }
@@ -4970,6 +4987,16 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                     }
                 }
             }
+        }
+    }
+
+    fn report_safe_jev_upstream_rejection(
+        &self,
+        report: vm2_review::jev::safe_jev_feedback::SafeJevRejectionReport,
+    ) -> bool {
+        match self.vm2_engine.as_ref() {
+            Some(vm2) => vm2.report_safe_jev_upstream_rejection(report),
+            None => false,
         }
     }
 

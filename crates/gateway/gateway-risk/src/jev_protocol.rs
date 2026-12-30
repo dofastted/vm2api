@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use vm2_review::jev::config::{is_typesafe_base, is_typesafe_key_line, timeout_limit};
+use vm2_review::jev::config::{
+    SAFE_JEV_DEFAULT_MODEL, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, is_safe_jev_url,
+    is_safe_jev_verdict_url, is_typesafe_base, is_typesafe_key_line, timeout_limit,
+};
 use vm2_review::jev::http::{
     LONG_CONTEXT_HEADER, MAX_TOKENS_EXCEEDED, http_error_outcome, is_typesafe_systemone,
 };
@@ -144,6 +147,7 @@ pub struct JevHttpRequest {
 pub struct JevHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub request_id: Option<String>,
 }
 
 impl JevHttpResponse {
@@ -343,6 +347,7 @@ struct JevTarget {
 
 #[derive(Clone, Debug)]
 struct NormalizedJevRuntimeConfig {
+    provider: String,
     base_url: String,
     model: Option<String>,
     api_keys: Vec<String>,
@@ -671,13 +676,22 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
                             continue;
                         }
                     };
-                    let Some(verdict) = evaluate_systemone_decision(&parsed, &cfg) else {
+                    let Some(mut verdict) = evaluate_systemone_decision(&parsed, &cfg) else {
                         skipped_urls.insert(target.url.clone());
                         if first_http_err.is_none() {
                             first_http_err = Some("审核评分无效".to_owned());
                         }
                         continue;
                     };
+                    let effective_provider = if is_safe_jev_verdict_url(&target.url) {
+                        SAFE_JEV_PROVIDER
+                    } else if cfg.provider == SAFE_JEV_PROVIDER {
+                        "jev"
+                    } else {
+                        cfg.provider.as_str()
+                    };
+                    verdict.judge_provider = Some(CompactString::new(effective_provider));
+                    verdict.judge_request_id = resp.request_id.clone();
 
                     if !target.api_key.is_empty() {
                         self.clear_key_pause(&target.id);
@@ -747,6 +761,7 @@ fn default_model_for_provider(provider: &str) -> Option<String> {
     match provider.trim().to_ascii_lowercase().as_str() {
         "laya" => None,
         "modernbert" => Some("english".to_owned()),
+        SAFE_JEV_PROVIDER => Some(SAFE_JEV_DEFAULT_MODEL.to_owned()),
         _ => Some("jev-latest".to_owned()),
     }
 }
@@ -897,6 +912,17 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         questions.insert("custom".to_owned(), JevNoulQuestion::noul(custom_inst));
     }
 
+    let targets_include_safe_jev = is_safe_jev_url(&base_url)
+        || api_keys.iter().any(|line| {
+            let (bound, _) = split_key_line(line);
+            !bound.is_empty() && is_safe_jev_url(bound)
+        });
+    if targets_include_safe_jev && asked_order.len() > SAFE_JEV_MAX_QUESTIONS {
+        asked_order.truncate(SAFE_JEV_MAX_QUESTIONS);
+        let keep: HashSet<&str> = asked_order.iter().map(String::as_str).collect();
+        questions.retain(|k, _| keep.contains(k.as_str()));
+    }
+
     let prescreen = cfg
         .get("prescreen")
         .and_then(Value::as_object)
@@ -941,6 +967,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         });
 
     NormalizedJevRuntimeConfig {
+        provider,
         base_url,
         model,
         api_keys,
@@ -1245,6 +1272,7 @@ mod tests {
         let transport = Arc::new(MockTransport::new(vec![Ok(JevHttpResponse {
             status: 400,
             body: br#"{"detail":{"code":"max_tokens_exceeded","message":"private text"}}"#.to_vec(),
+            request_id: None,
         })]));
         let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
         let cfg = json!({
@@ -1292,6 +1320,7 @@ mod tests {
             Ok(JevHttpResponse {
                 status: 429,
                 body: b"{}".to_vec(),
+                request_id: None,
             }),
             // Key 2 returns lone near-miss on `abuse` (0.45 >= 0.5 - 0.08 = 0.42) -> exempted Pass!
             Ok(JevHttpResponse {
@@ -1305,6 +1334,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
         ]));
 
@@ -1360,6 +1390,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
             Err(JevTransportError::Timeout),
         ]));
@@ -1400,6 +1431,7 @@ mod tests {
                     }]
                 }))
                 .unwrap(),
+                request_id: None,
             }),
             Err(JevTransportError::Network("conn refused".to_owned())),
         ]));
@@ -1478,6 +1510,7 @@ mod tests {
             Ok(JevHttpResponse {
                 status: 200,
                 body: b"<html><body>502 gateway html on 200</body></html>".to_vec(),
+                request_id: None,
             }),
             // Backup JEV host returns valid scores
             Ok(JevHttpResponse {
@@ -1491,6 +1524,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
         ]));
         let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
@@ -1574,6 +1608,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
             Ok(JevHttpResponse {
                 status: 200,
@@ -1585,6 +1620,7 @@ mod tests {
                     }]
                 }))
                 .unwrap(),
+                request_id: None,
             }),
         ]));
         let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
@@ -1658,5 +1694,70 @@ mod tests {
         }
         assert!(DEFAULT_PRESCREEN_SYSTEM_PROMPT.contains("first 8000 tokens, NO system prompt"));
         assert!(DEFAULT_PRESCREEN_SYSTEM_PROMPT.len() < 2_500);
+    }
+
+    #[tokio::test]
+    async fn safe_jev_provider_pins_verdict_attribution_to_actual_responding_host() {
+        let ok_body = serde_json::to_vec(&json!({
+            "answers": {
+                "usage_policy": { "noul": 0.96 },
+                "nsfw": { "noul": 0.99 },
+                "abuse": { "noul": 0.95 },
+                "distill": { "noul": 0.98 }
+            }
+        }))
+        .unwrap();
+
+        let transport = Arc::new(MockTransport::new(vec![
+            Ok(JevHttpResponse {
+                status: 200,
+                body: ok_body.clone(),
+                request_id: Some("req-other-host".into()),
+            }),
+            Ok(JevHttpResponse {
+                status: 200,
+                body: ok_body,
+                request_id: Some("req-safe-jev-host".into()),
+            }),
+        ]));
+        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
+
+        // 1. provider="safe_jev" but key line / base_url hits another host -> must NOT tag safe_jev.
+        let non_sj_cfg = json!({
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://other.example.com",
+            "api_keys": ["https://other.example.com sk-other"],
+            "dedup_sec": 0
+        });
+        let res_other = classifier
+            .classify("hello", &non_sj_cfg, "r-host-1")
+            .await
+            .unwrap();
+        assert_eq!(res_other.action, JevAction::Pass);
+        assert_ne!(
+            res_other.judge_provider.as_deref(),
+            Some(SAFE_JEV_PROVIDER),
+            "must not tag safe_jev when actual target host is not jevtest.tersemind.cn"
+        );
+
+        // 2. provider="jev" + base_url=api.typesafe.ai, but key line hits jevtest.tersemind.cn -> MUST tag safe_jev.
+        let mixed_cfg = json!({
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["https://jevtest.tersemind.cn sk-sj"],
+            "dedup_sec": 0
+        });
+        let res_sj = classifier
+            .classify("hello", &mixed_cfg, "r-host-2")
+            .await
+            .unwrap();
+        assert_eq!(res_sj.action, JevAction::Pass);
+        assert_eq!(
+            res_sj.judge_provider.as_deref(),
+            Some(SAFE_JEV_PROVIDER),
+            "must tag safe_jev when actual responding target host is jevtest.tersemind.cn"
+        );
     }
 }
