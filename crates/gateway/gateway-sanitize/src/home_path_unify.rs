@@ -926,12 +926,7 @@ fn token_contains_remote_scheme(token: &str) -> bool {
 
 #[inline]
 fn starts_with_unicode_delimiter_escape(s: &str) -> bool {
-    if s.len() >= 6 && gateway_ir::ends_with_unicode_delimiter_escape(&s[..6]) {
-        return true;
-    }
-    s.len() >= 7
-        && s.as_bytes()[0] == b'\\'
-        && gateway_ir::ends_with_unicode_delimiter_escape(&s[1..7])
+    gateway_ir::starts_with_unicode_delimiter_escape(s)
 }
 
 #[inline]
@@ -4199,6 +4194,97 @@ mod tests {
             "SseRedactionRestorer and StreamingPathAndShaRestorer must agree"
         );
         out_sse
+    }
+
+    #[test]
+    fn unicode_after_backslash_does_not_panic_in_delimiter_probe() {
+        assert!(!starts_with_unicode_delimiter_escape(r"\中文"));
+    }
+
+    #[test]
+    fn unicode_path_tails_and_json_escapes_round_trip_without_panics() {
+        let probe_inputs = [
+            r"\中文",
+            r"\日本語",
+            r"\🙂",
+            "\\e\u{301}",
+            r"\全角！",
+            r"\\中文",
+            r"\\\日本語",
+            r"\u0020中文",
+            r"\\u0020\\中文",
+        ];
+        for input in probe_inputs {
+            for length in 0..=input.len() {
+                let truncated = String::from_utf8_lossy(&input.as_bytes()[..length]);
+                let _ = starts_with_unicode_delimiter_escape(&truncated);
+                let _ = gateway_ir::ends_with_unicode_delimiter_escape(&truncated);
+                let _ = before_starts_remote_url(&truncated, true);
+                let mut normalized = String::new();
+                let _ = append_normalized_tail(
+                    &truncated,
+                    OutboundTailSep::ToPosixSlash,
+                    "\\",
+                    &mut normalized,
+                );
+            }
+        }
+
+        let ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+        let path = r"C:\Users\alice\中文_日本語_🙂_é_全角！\file.txt";
+        let tool_path = r"C:\Users\alice\.cursor\中文_日本語_🙂_é_全角！\file.txt";
+        let user_text = format!("Read {path} and then {tool_path}");
+        let args =
+            json!({"file_path": path, "tool_path": tool_path, "escaped": r"\u0020"}).to_string();
+        let original_text = user_text.clone();
+        let original_args = args.clone();
+        let mut draft = make_draft(&[], &user_text, Some(&args));
+
+        let outcome = apply_home_path_unification(&mut draft, &ctx);
+        assert!(outcome.rewrote_any);
+        assert_eq!(outcome.target_slot_home, "/home/techacc");
+
+        let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+            panic!("missing rewritten user text")
+        };
+        assert!(
+            text.contains("/home/techacc/中文_日本語_🙂_é_全角！\\file.txt"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/home/techacc/.claude/ext/d1/中文_日本語_🙂_é_全角！\\file.txt"),
+            "{text}"
+        );
+
+        let FlatBlock::ToolCall { args_json, .. } = &draft.items()[1].block else {
+            panic!("missing rewritten tool call")
+        };
+        let sent: Value = serde_json::from_str(args_json).expect("valid rewritten JSON");
+        assert_eq!(
+            sent["file_path"],
+            "/home/techacc/中文_日本語_🙂_é_全角！\\file.txt"
+        );
+        assert_eq!(
+            sent["tool_path"],
+            "/home/techacc/.claude/ext/d1/中文_日本語_🙂_é_全角！\\file.txt"
+        );
+        assert_eq!(sent["escaped"], r"\u0020");
+
+        assert_eq!(
+            stream_restore_1byte(text, &draft.id_map, false),
+            original_text,
+            "ordinary response path restoration"
+        );
+        assert_eq!(
+            stream_restore_1byte(args_json, &draft.id_map, true),
+            original_args,
+            "SSE one-byte ASCII/UTF-8 chunk path restoration"
+        );
     }
 
     #[test]
