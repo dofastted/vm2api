@@ -1099,19 +1099,36 @@ align_agy() {{
     python3 -I "$GEMINI_FETCHER" "${{args[@]}}" || return 1
     return 0
   fi
-  min="$(python3 - "$stage/manifest.json" << 'PY'
-import json, sys
+  local bounds min="" max=""
+  bounds="$(python3 - "$stage/manifest.json" << 'PY'
+import json, re, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
 caps = m.get("protocol_capabilities") if isinstance(m.get("protocol_capabilities"), dict) else {{}}
-v = m.get("min_agy_version") or caps.get("min_agy_version") or ""
-print(v if isinstance(v, str) else "")
+min_v = m.get("min_agy_version") or caps.get("min_agy_version") or ""
+max_v = m.get("max_agy_version") or caps.get("max_agy_version") or ""
+if not max_v:
+    gates = set()
+    for item in (m.get("capabilities") or []):
+        if isinstance(item, str):
+            hit = re.fullmatch(r"agy_(\d+)_(\d+)_(\d+)_canonical_gate_v\d+", item.strip())
+            if hit:
+                gates.add(".".join(hit.groups()))
+    for k, val in caps.items():
+        if val is True and isinstance(k, str):
+            hit = re.fullmatch(r"agy_(\d+)_(\d+)_(\d+)_canonical_gate_v\d+", k.strip())
+            if hit:
+                gates.add(".".join(hit.groups()))
+    if gates:
+        max_v = max(gates, key=lambda s: tuple(int(p) for p in s.split(".")))
+print(f"{{min_v if isinstance(min_v, str) else ''}}\t{{max_v if isinstance(max_v, str) else ''}}")
 PY
 )" || return 1
-  if [[ -n "$min" ]]; then
+  IFS=$'\t' read -r min max <<< "$bounds"
+  if [[ -n "$min" || -n "$max" ]]; then
     if [[ -x "$current_agy" ]]; then
       have="$(AGY_CLI_DISABLE_AUTO_UPDATE=true "$current_agy" --version 2>/dev/null | head -n 1)" || have=""
     fi
-    python3 - "$have" "$min" << 'PY' || return 1
+    python3 - "$have" "$min" "$max" << 'PY' || return 1
 import re, sys
 # 与宿主 gemini_agy_patch.parse_agy_semver 一致：同号预发布版低于正式版。
 def parse(v):
@@ -1120,11 +1137,19 @@ def parse(v):
         return None
     major, minor, patch, pre = m.groups()
     return (int(major), int(minor), int(patch), pre is None, pre or "")
-have, need = parse(sys.argv[1]), parse(sys.argv[2])
-if need is None:
-    raise SystemExit(f"manifest.json 的 min_agy_version 无效: {{sys.argv[2]}}")
-if have is None or have < need:
-    raise SystemExit(f"现有 Antigravity CLI {{sys.argv[1] or '缺失'}} 低于载荷要求 {{sys.argv[2]}}")
+have = parse(sys.argv[1])
+if sys.argv[2]:
+    need = parse(sys.argv[2])
+    if need is None:
+        raise SystemExit(f"manifest.json 的 min_agy_version 无效: {{sys.argv[2]}}")
+    if have is None or have < need:
+        raise SystemExit(f"现有 Antigravity CLI {{sys.argv[1] or '缺失'}} 低于载荷要求 {{sys.argv[2]}}")
+if sys.argv[3]:
+    ceiling = parse(sys.argv[3])
+    if ceiling is None:
+        raise SystemExit(f"manifest.json 的 max_agy_version 无效: {{sys.argv[3]}}")
+    if have is None or have > ceiling:
+        raise SystemExit(f"现有 Antigravity CLI {{sys.argv[1] or '缺失'}} 高于载荷支持上限 {{sys.argv[3]}}")
 PY
   fi
   if [[ -f "$current_agy" ]]; then
@@ -1456,7 +1481,12 @@ mod tests {
         std::fs::write(pkg.join("crag-license-public.pem"), "pem").unwrap();
         std::fs::write(
             pkg.join("manifest.json"),
-            json!({"min_agy_version": "1.6.0", "sha256": sha}).to_string(),
+            json!({
+                "min_agy_version": "1.6.0",
+                "capabilities": ["agy_1_6_0_canonical_gate_v1"],
+                "sha256": sha,
+            })
+            .to_string(),
         )
         .unwrap();
         std::fs::write(current.join("craggemini"), "old kernel").unwrap();
@@ -1487,10 +1517,10 @@ mod tests {
                 .unwrap()
                 .success()
         };
-        for stale in ["1.5.27", "1.6.0-rc.1"] {
+        for stale in ["1.5.27", "1.6.0-rc.1", "1.6.1"] {
             assert!(
                 !run(stale),
-                "agy {stale} must not be paired with min_agy_version 1.6.0"
+                "agy {stale} must not be paired with 1.6.0-only canonical gate payload"
             );
             assert_eq!(entries(), ["current"], "agy {stale}: no swap, no leftovers");
             assert_eq!(

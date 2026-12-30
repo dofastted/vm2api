@@ -101,7 +101,24 @@ AGY_CLI_UA_TEMPLATE = (
     "cl={cl}; auth_method=consumer)"
 )
 # The AGY build used when the host cannot read the installed one (version and cl as a pair).
-AGY_CLI_DEFAULT_BUILD = ("1.6.0", "1046865824")
+def _load_agy_default_build():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        from gemini_agy_patch import AGY_DEFAULT_BUILD
+        if (
+            isinstance(AGY_DEFAULT_BUILD, tuple)
+            and len(AGY_DEFAULT_BUILD) == 2
+            and all(isinstance(part, str) and part for part in AGY_DEFAULT_BUILD)
+        ):
+            return AGY_DEFAULT_BUILD
+    except ImportError:
+        pass
+    return ("1.6.1", "1048171266")
+
+
+AGY_CLI_DEFAULT_BUILD = _load_agy_default_build()
 AGY_CONSUMER_USER_AGENT = AGY_CLI_UA_TEMPLATE.replace("{version}", AGY_CLI_DEFAULT_BUILD[0]).replace(
     "{cl}", AGY_CLI_DEFAULT_BUILD[1]
 )
@@ -2927,13 +2944,11 @@ def probe_oauth_token(
     summary_status = None
     summary_data = {}
     if cli_identity:
-        # Model and quota reads keep their identity: the fixed CLI one for the unified file,
-        # the hub one for every other token.
+        # Model and quota reads keep the installed AGY CLI identity for the unified file
+        # (falling back to AGY_CLI_DEFAULT_BUILD via primary_ua), and hub for other tokens.
         code_assist_headers = _code_assist_headers(
             auth_header,
-            AGY_CONSUMER_USER_AGENT.format(os_type=os_type)
-            if unified_file
-            else build_hub_user_agent(os_type),
+            primary_ua if unified_file else build_hub_user_agent(os_type),
             consumer_track=unified_file,
         )
     if assist_status == 200 and onboard_rate_limited is None:
