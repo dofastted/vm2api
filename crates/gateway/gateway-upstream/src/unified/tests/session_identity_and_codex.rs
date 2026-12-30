@@ -2561,6 +2561,7 @@ fn codex_mixed_slot_runner_with_stores(
 struct FakeSiwcProvider {
     proxy_url: String,
     reports: Arc<Mutex<Vec<(String, StatusCode)>>>,
+    refreshes: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -2570,6 +2571,14 @@ impl SiwcCredentialProvider for FakeSiwcProvider {
             access_token: "fixture-siwc-access".to_owned(),
             proxy_url: self.proxy_url.clone(),
         })
+    }
+
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.refreshes.lock().unwrap().push(vm_id.to_owned());
+        self.credential(vm_id).await
     }
 
     fn report_status(&self, vm_id: &str, status: StatusCode) {
@@ -2722,6 +2731,7 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
     let provider = Arc::new(FakeSiwcProvider {
         proxy_url: proxy_url.clone(),
         reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
     });
     let runner = runner.with_siwc_provider(provider);
     prefer_codex_slot_a(runner.engine());
@@ -2875,6 +2885,7 @@ async fn sticky_siwc_session_excludes_bound_slot_for_unsupported_fields() {
     let provider = Arc::new(FakeSiwcProvider {
         proxy_url: siwc_url,
         reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
     });
     let runner = runner.with_siwc_provider(provider);
     runner
@@ -2947,11 +2958,18 @@ async fn siwc_only_pool_returns_capability_error_without_attempting_a_slot() {
 
 #[tokio::test]
 async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rotation() {
-    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
-        StatusCode::UNAUTHORIZED,
-        "application/json",
-        "{\"error\":{\"code\":\"invalid_user\",\"message\":\"fixture auth expired\"}}",
-    )])
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_invalid_user\",\"message\":\"fixture auth expired\"}}",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-after-refresh\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ),
+    ])
     .await;
     let reports = Arc::new(Mutex::new(Vec::new()));
     let logs = Arc::new(super::support::CaptureLogSink::new());
@@ -2967,9 +2985,11 @@ async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rot
     runner
         .api_direct_client()
         .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(FakeSiwcProvider {
         proxy_url,
         reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
     });
     let runner = runner.with_siwc_provider(provider);
     prefer_codex_slot_a(runner.engine());
@@ -2985,18 +3005,14 @@ async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rot
         .unwrap();
     match outcome {
         UnifiedExecutionOutcome::Immediate(response) => {
-            // Account-side auth failures use the existing pool-safe client wording after
-            // retiring the failed SIWC slot. The request itself must still make one upstream
-            // attempt and must not rotate to another SIWC identity.
-            assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-after-refresh"));
         }
-        other => panic!("expected SIWC auth failure, got {other:?}"),
+        other => panic!("expected SIWC auth refresh replay, got {other:?}"),
     }
-    assert_eq!(captured.lock().unwrap().len(), 1);
-    assert_eq!(
-        reports.lock().unwrap().as_slice(),
-        [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
-    );
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    assert!(reports.lock().unwrap().is_empty());
+    assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
     server.abort();
 }
 

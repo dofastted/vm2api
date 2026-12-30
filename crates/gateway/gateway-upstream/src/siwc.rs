@@ -43,7 +43,20 @@ impl SiwcCredentialError {
 pub trait SiwcCredentialProvider: Send + Sync {
     async fn credential(&self, vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError>;
 
+    /// Force one refresh after an upstream 401. The provider owns the per-slot lock and token
+    /// rotation, so callers never refresh or retry through another SIWC identity.
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.credential(vm_id).await
+    }
+
     fn report_status(&self, vm_id: &str, status: StatusCode);
+
+    fn report_error(&self, vm_id: &str, status: StatusCode, _code: Option<&str>, _detail: Option<&str>) {
+        self.report_status(vm_id, status);
+    }
 }
 
 #[cfg(test)]

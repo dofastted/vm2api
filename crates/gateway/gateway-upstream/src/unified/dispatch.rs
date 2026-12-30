@@ -1446,9 +1446,6 @@ impl FailoverRunner {
                         idle_timeout,
                     )
                     .await?;
-                if resp.status == StatusCode::UNAUTHORIZED {
-                    provider.report_status(slot_ctx.slot_id.as_str(), resp.status);
-                }
                 Ok((
                     resp.status,
                     resp.headers,

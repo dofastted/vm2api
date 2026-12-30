@@ -665,10 +665,73 @@ impl SiwcRuntime {
         })
     }
 
-    pub(crate) fn report_inference_status(&self, vm_id: &str, status: StatusCode) {
-        if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            return;
+    pub(crate) async fn force_refresh_inference_credential(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        if !self.global_enabled() {
+            return Err(SiwcCredentialError::Disabled);
         }
+        let vm = self
+            .read_vm(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?;
+        if !vm2_slot::siwc::is_enabled(&vm) {
+            return Err(SiwcCredentialError::Disabled);
+        }
+        let proxy = credential_proxy(&to_serde(&JsValue::Object(vm)))
+            .map_err(|_| SiwcCredentialError::ProxyRequired)?
+            .and_then(|url| normalize_proxy_url(Some(&url)))
+            .ok_or(SiwcCredentialError::ProxyRequired)?;
+        self.load(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?
+            .ok_or(SiwcCredentialError::Missing)?;
+        self.force_refresh(vm_id)
+            .await
+            .map_err(|error| match error.code.as_str() {
+                "siwc_reauth_required" => SiwcCredentialError::ReauthRequired,
+                _ => SiwcCredentialError::Unavailable,
+            })?;
+        let cred = self
+            .load(vm_id)
+            .map_err(|_| SiwcCredentialError::Unavailable)?
+            .ok_or(SiwcCredentialError::Missing)?;
+        Ok(SiwcRequestCredential {
+            access_token: cred.access_token,
+            proxy_url: proxy,
+        })
+    }
+
+    pub(crate) fn report_inference_status(&self, vm_id: &str, status: StatusCode) {
+        if status == StatusCode::UNAUTHORIZED {
+            self.report_inference_error(
+                vm_id,
+                status,
+                Some("subscription_sharing_invalid_user"),
+                None,
+            );
+        }
+    }
+
+    pub(crate) fn report_inference_error(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        code: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let reason = match (status, code) {
+            (StatusCode::UNAUTHORIZED, Some("subscription_sharing_invalid_user")) => {
+                Some((REAUTH_REQUIRED, "oauth_revoked"))
+            }
+            (StatusCode::FORBIDDEN, Some("subscription_sharing_user_not_eligible")) => Some((
+                "subscription_sharing_user_not_eligible",
+                "subscription_sharing_user_not_eligible",
+            )),
+            _ => None,
+        };
+        let Some((refresh_error, stop_reason)) = reason else {
+            return;
+        };
         let now = CpRoutesState::now_ms();
         let patched = self.vm_store.patch(vm_id, |record| {
             let mut codex = match record.get("codex") {
@@ -679,11 +742,14 @@ impl SiwcRuntime {
                 Some(JsValue::Object(value)) => value.clone(),
                 _ => JsObject::new(),
             };
-            siwc.set("refresh_error", REAUTH_REQUIRED);
+            siwc.set("refresh_error", refresh_error);
+            if let Some(detail) = detail.filter(|detail| !detail.trim().is_empty()) {
+                siwc.set("eligibility_reason", detail);
+            }
             codex.set("siwc", siwc);
             record.set("codex", codex);
             let _ =
-                vm2_slot::schedule_state::apply_unschedulable(record, "oauth_revoked", None, now);
+                vm2_slot::schedule_state::apply_unschedulable(record, stop_reason, None, now);
             record.set("updated_at", vm2_store::jscompat_local::iso_from_ms(now));
             Patch::Mutated
         });
@@ -691,10 +757,10 @@ impl SiwcRuntime {
             topology_resync(
                 self.resync_wake.as_ref(),
                 &self.gateway_store,
-                "siwc_authorization_invalid",
+                stop_reason,
             );
         } else {
-            tracing::warn!(vm_id, "SIWC authorization failure could not be persisted");
+            tracing::warn!(vm_id, code = ?code, "SIWC inference failure could not be persisted");
         }
     }
 
@@ -955,16 +1021,33 @@ impl SiwcRuntime {
     }
 
     pub(super) async fn refresh(&self, vm_id: &str) -> Result<Value, CodexCredError> {
+        self.refresh_with_mode(vm_id, false).await
+    }
+
+    async fn force_refresh(&self, vm_id: &str) -> Result<Value, CodexCredError> {
+        self.refresh_with_mode(vm_id, true).await
+    }
+
+    async fn refresh_with_mode(
+        &self,
+        vm_id: &str,
+        force: bool,
+    ) -> Result<Value, CodexCredError> {
         let seen = self.load(vm_id)?.ok_or_else(|| {
             CodexCredError::new(409, "siwc_reauth_required", "SIWC 凭证不存在，请重新授权")
         })?;
         let (rt, vm_id) = (self.clone(), vm_id.to_owned());
-        detached(async move { rt.refresh_locked(&vm_id, &seen.refresh_token).await }).await
+        detached(async move { rt.refresh_locked(&vm_id, &seen.refresh_token, force).await }).await
     }
 
     /// `seen` is the refresh token the caller decided on: a refresh that waited for another one of
     /// the same slot reports that result instead of rotating again.
-    async fn refresh_locked(&self, vm_id: &str, seen: &str) -> Result<Value, CodexCredError> {
+    async fn refresh_locked(
+        &self,
+        vm_id: &str,
+        seen: &str,
+        force: bool,
+    ) -> Result<Value, CodexCredError> {
         let _guard = self.lock(vm_id).await;
         let vm = self.read_vm(vm_id)?;
         let Some(cred) = self.load(vm_id)? else {
@@ -977,7 +1060,7 @@ impl SiwcRuntime {
         if cred.refresh_token != seen {
             return Ok(self.answer(&to_serde(&JsValue::Object(vm)), true));
         }
-        if !cred.refresh_allowed(CpRoutesState::now_ms()) {
+        if !force && !cred.refresh_allowed(CpRoutesState::now_ms()) {
             return Err(CodexCredError::new(
                 409,
                 "siwc_refresh_too_early",
@@ -1195,8 +1278,25 @@ impl SiwcCredentialProvider for SiwcRuntime {
         self.inference_credential(vm_id).await
     }
 
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.force_refresh_inference_credential(vm_id).await
+    }
+
     fn report_status(&self, vm_id: &str, status: StatusCode) {
         self.report_inference_status(vm_id, status);
+    }
+
+    fn report_error(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        code: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        self.report_inference_error(vm_id, status, code, detail);
     }
 }
 

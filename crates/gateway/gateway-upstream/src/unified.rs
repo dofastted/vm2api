@@ -378,6 +378,17 @@ use session_stores::{
     resolve_stable_outbound_epoch_generation, response_history_directives, short_hash_12,
 };
 
+fn siwc_error_code(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    value
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("code").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_owned)
+}
+
 fn classify_craggemini_stateful_tool_mismatch_400(
     status: u16,
     code: Option<&str>,
@@ -1976,6 +1987,9 @@ impl FailoverRunner {
             let mut codex_schema_retried = false;
             let mut codex_enc_retried = false;
             let mut codex_401_refreshed = false;
+            let mut siwc_401_refreshed = false;
+            let mut siwc_refresh_rejected = false;
+            let mut siwc_transient_retries = 0u8;
             let mut gemini_compact_trim_pass = 0u8;
             let mut gemini_state_mismatch_retry_salt: Option<u8> = None;
             let mut hop1_account_hash: Option<String> = None;
@@ -3363,6 +3377,42 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+                    let siwc_code = (target_channel == TargetChannel::Siwc)
+                        .then(|| siwc_error_code(&err_text))
+                        .flatten();
+                    if target_channel == TargetChannel::Siwc
+                        && up_status == StatusCode::UNAUTHORIZED
+                        && !siwc_401_refreshed
+                    {
+                        siwc_401_refreshed = true;
+                        if let Some(provider) = self.siwc_provider() {
+                            match tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(deadline),
+                                provider.force_refresh(slot_ctx.slot_id.as_str()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {
+                                    tracing::info!(
+                                        request_id = %ctx.request_id,
+                                        vm_id = %slot_ctx.slot_id,
+                                        "SIWC 401 refresh succeeded; replaying on the same slot"
+                                    );
+                                    continue;
+                                }
+                                Ok(Err(error)) => {
+                                    siwc_refresh_rejected = matches!(
+                                        error,
+                                        crate::siwc::SiwcCredentialError::ReauthRequired
+                                    );
+                                    if !siwc_refresh_rejected {
+                                        siwc_refresh_rejected = false;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
                     let failover_veto = anthropic_body_veto
                         || should_failover_header_or_body(&up_headers, Some(&err_text))
                             == Some(false);
@@ -3869,45 +3919,95 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         )
                     };
-                    if target_channel == TargetChannel::Siwc
-                        && let Ok(body) = serde_json::from_str::<Value>(&err_text)
-                        && let Some(code) = body
-                            .pointer("/error/code")
-                            .and_then(Value::as_str)
-                            .or_else(|| body.get("code").and_then(Value::as_str))
-                    {
-                        match code {
-                            "user_not_eligible"
-                            | "invalid_user"
-                            | "route_not_supported"
-                            | "unsupported_capability"
-                            | "subscription_sharing_user_not_eligible"
-                            | "subscription_sharing_invalid_user"
-                            | "subscription_sharing_route_not_supported"
-                            | "subscription_sharing_unsupported_capability" => {
+                    if target_channel == TargetChannel::Siwc {
+                        match siwc_code.as_deref() {
+                            Some("subscription_sharing_invalid_user") => {
                                 class.retryable = false;
                                 class.retry_same_account = false;
-                                class.auth_dead = matches!(
-                                    code,
-                                    "user_not_eligible"
-                                        | "invalid_user"
-                                        | "subscription_sharing_user_not_eligible"
-                                        | "subscription_sharing_invalid_user"
-                                );
+                                class.auth_dead = siwc_refresh_rejected || siwc_401_refreshed;
                             }
-                            "subscription_sharing_usage_limit_exceeded"
-                            | "usage_limit_exceeded" => {
+                            Some("subscription_sharing_user_not_eligible") => {
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = false;
+                            }
+                            Some(
+                                "subscription_sharing_route_not_supported"
+                                | "chatpass_v2_scope_not_authorized"
+                                | "chatpass_v2_invalid_authorization_context",
+                            ) => {
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = false;
+                            }
+                            Some("subscription_sharing_usage_limit_exceeded") => {
+                                class.error_class = ErrorClass::QuotaExhausted;
                                 class.retryable = true;
                                 class.retry_same_account = false;
                                 class.retry_after_sec = None;
                                 class.quota_exhausted_confirmed = None;
                             }
-                            "subscription_sharing_user_unavailable" | "user_unavailable" => {
+                            Some(
+                                "subscription_sharing_usage_unavailable"
+                                | "subscription_sharing_user_unavailable",
+                            ) => {
+                                class.error_class = ErrorClass::Server5xx;
                                 class.retryable = true;
+                                class.retry_same_account = true;
+                            }
+                            _ if matches!(up_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                                class.retryable = false;
                                 class.retry_same_account = false;
+                                class.auth_dead = false;
                             }
                             _ => {}
                         }
+                    }
+                    if target_channel == TargetChannel::Siwc
+                        && up_status == StatusCode::SERVICE_UNAVAILABLE
+                        && matches!(
+                            siwc_code.as_deref(),
+                            Some(
+                                "subscription_sharing_usage_unavailable"
+                                    | "subscription_sharing_user_unavailable"
+                            )
+                        )
+                    {
+                        if siwc_transient_retries < 2 && Instant::now() < deadline {
+                            let delay_ms = 100u64 << siwc_transient_retries;
+                            siwc_transient_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(
+                                delay_ms.min(
+                                    deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .as_millis() as u64,
+                                ),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        class.retryable = false;
+                        class.retry_same_account = false;
+                    }
+                    if target_channel == TargetChannel::Siwc
+                        && (class.auth_dead
+                            || siwc_code.as_deref() == Some("subscription_sharing_user_not_eligible"))
+                        && let Some(provider) = self.siwc_provider()
+                    {
+                        let detail = serde_json::from_str::<Value>(&err_text)
+                            .ok()
+                            .and_then(|body| {
+                                body.pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| body.get("message").and_then(Value::as_str))
+                                    .map(str::to_owned)
+                            });
+                        provider.report_error(
+                            slot_ctx.slot_id.as_str(),
+                            up_status,
+                            siwc_code.as_deref(),
+                            detail.as_deref(),
+                        );
                     }
                     if host_model_test {
                         let _ = GEMINI_MODEL_TEST.try_with(|result| {
