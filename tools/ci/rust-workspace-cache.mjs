@@ -36,7 +36,7 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-export const CACHE_VERSION = 2
+export const CACHE_VERSION = 3
 export const FIXED_EPOCH = 1577836800 // 2020-01-01T00:00:00Z
 export const FINGERPRINT_EPOCH = 1577923200 // 2020-01-02T00:00:00Z
 export const DEFAULT_MANIFEST_PATH = '/tmp/vm2api-ws-cache/manifest.json'
@@ -146,7 +146,35 @@ function safeSetDirTreeMtime(absDir, epochSec) {
   safeSetMtime(absDir, epochSec)
 }
 
-export function normalizeTargetFingerprints(targetProfileDir, epochSec = FINGERPRINT_EPOCH) {
+export function listWorkspaceCratePrefixes(root) {
+  const prefixes = new Set()
+  const cratesDir = path.join(root, 'crates')
+  if (!fs.existsSync(cratesDir)) return prefixes
+  const walk = (dir, depth) => {
+    if (depth > 3) return
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === 'target') continue
+      const full = path.join(dir, entry.name)
+      const manifest = path.join(full, 'Cargo.toml')
+      if (fs.existsSync(manifest)) {
+        const text = fs.readFileSync(manifest, 'utf8')
+        const pkgMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(text)
+        if (pkgMatch) {
+          const name = pkgMatch[1]
+          prefixes.add(name)
+          prefixes.add(name.replace(/-/g, '_'))
+        }
+      }
+      walk(full, depth + 1)
+    }
+  }
+  walk(cratesDir, 0)
+  return prefixes
+}
+
+export function normalizeTargetFingerprints(targetProfileDir, { root = REPO_ROOT, epochSec = FINGERPRINT_EPOCH } = {}) {
+  const wsPrefixes = listWorkspaceCratePrefixes(root)
+  if (wsPrefixes.size === 0) return 0
   let updated = 0
   const walk = (absDir) => {
     let entries
@@ -165,9 +193,18 @@ export function normalizeTargetFingerprints(targetProfileDir, epochSec = FINGERP
       }
     }
   }
+  // Only normalize workspace crates' `.fingerprint/` and `build/` entries. External
+  // registry crates live under `~/.cargo/registry/src/` with 2024+ tarball mtimes;
+  // lowering their fingerprints to 2020 would falsely mark every external `build.rs`
+  // crate (ring, zstd-sys, generic-array, num-traits, ...) dirty on every run.
   for (const sub of ['.fingerprint', 'build']) {
     const subDir = path.join(targetProfileDir, sub)
-    if (fs.existsSync(subDir)) walk(subDir)
+    if (!fs.existsSync(subDir)) continue
+    for (const entry of fs.readdirSync(subDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && matchesArtifactPrefix(entry.name, wsPrefixes)) {
+        walk(path.join(subDir, entry.name))
+      }
+    }
   }
   return updated
 }
@@ -200,7 +237,9 @@ export function restoreMtimes({
       ? targetProfileDir
       : path.join(root, targetProfileDir)
     : ''
-  const fingerprintsNormalized = absTarget ? normalizeTargetFingerprints(absTarget, FINGERPRINT_EPOCH) : 0
+  const fingerprintsNormalized = absTarget
+    ? normalizeTargetFingerprints(absTarget, { root, epochSec: FINGERPRINT_EPOCH })
+    : 0
 
   const { files, dirty, watchedDirs } = collectTrackedState(root)
   // Strictly newer than FINGERPRINT_EPOCH (immune to cross-runner clock skew) yet strictly
@@ -416,7 +455,7 @@ export function stampCache({
   if (pruneTarget) {
     const absTarget = path.isAbsolute(pruneTarget) ? pruneTarget : path.join(root, pruneTarget)
     pruned = pruneTargetDir(absTarget, { root, dropCrates })
-    fingerprintsNormalized = normalizeTargetFingerprints(absTarget, FINGERPRINT_EPOCH)
+    fingerprintsNormalized = normalizeTargetFingerprints(absTarget, { root, epochSec: FINGERPRINT_EPOCH })
   }
 
   return {

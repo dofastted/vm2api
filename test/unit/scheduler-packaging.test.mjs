@@ -410,9 +410,9 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
   const warmLint = extractJob('rust-cache-warm-lint')
 
   const testCacheKey =
-    'rust-ws-d0-mold-v2-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
+    'rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
   const lintCacheKey =
-    'rust-ws-lint-v2-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
+    'rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
 
   // Rolling key parity, feature unification, and workspace-cache mtime restore across consumers and dev warmers.
   for (const [label, block] of [
@@ -554,6 +554,7 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   writeRel('.gitignore', 'target/\ncache-meta/\n')
   writeRel('crates/a/src/lib.rs', 'pub fn a() -> u32 { 1 }\n')
   writeRel('crates/b/src/lib.rs', 'pub fn b() -> u32 { 2 }\n')
+  writeRel('crates/control-plane/vm2-store/Cargo.toml', '[package]\nname = "vm2-store"\nversion = "0.1.0"\n')
   writeRel('crates/control-plane/vm2-store/build.rs', 'fn main() {}\n')
   writeRel(
     'crates/gateway/gateway-bin/Cargo.toml',
@@ -588,6 +589,13 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   writeRel('target/debug/deps/e2e_gateway_integration-0123456789abcdef', 'gw-e2e', 0o755)
   writeRel('target/debug/.fingerprint/gateway-bin-0123456789abcdef/invoked.timestamp', '')
   writeRel('target/debug/.fingerprint/vm2-store-0123456789abcdef/invoked.timestamp', '')
+  writeRel('target/debug/.fingerprint/ring-0123456789abcdef/invoked.timestamp', '')
+  const extFpTime = 1_750_000_000
+  fs.utimesSync(
+    path.join(dir, 'target/debug/.fingerprint/ring-0123456789abcdef/invoked.timestamp'),
+    extFpTime,
+    extFpTime,
+  )
 
   const stamped = stampCache({
     root: dir,
@@ -597,13 +605,20 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
     nowSec: 1_800_000_100,
   })
   assert.equal(stamped.dirtyExcluded, 0)
-  assert.ok(stamped.fingerprintsNormalized >= 1)
+  assert.equal(stamped.fingerprintsNormalized, 1)
   assert.equal(
     Math.floor(
       fs.statSync(path.join(dir, 'target/debug/.fingerprint/vm2-store-0123456789abcdef/invoked.timestamp')).mtimeMs /
         1000,
     ),
     FINGERPRINT_EPOCH,
+  )
+  assert.equal(
+    Math.floor(
+      fs.statSync(path.join(dir, 'target/debug/.fingerprint/ring-0123456789abcdef/invoked.timestamp')).mtimeMs / 1000,
+    ),
+    extFpTime,
+    'external registry crate fingerprints must NOT be lowered to FINGERPRINT_EPOCH',
   )
   assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libvm2_store-0123456789abcdef.rlib')))
   assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libvm2_store-0123456789abcdef.rmeta')))
@@ -652,7 +667,7 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   )
 
   // Corrupt/wrong-root manifest must fail safe.
-  fs.writeFileSync(manifestPath, JSON.stringify({ version: 2, workspaceRoot: '/other/root', stampSec: 1, files: {} }))
+  fs.writeFileSync(manifestPath, JSON.stringify({ version: 3, workspaceRoot: '/other/root', stampSec: 1, files: {} }))
   const wrongRoot = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_200 })
   assert.equal(wrongRoot.active, false)
   assert.equal(wrongRoot.reason, 'manifest-mismatch')
