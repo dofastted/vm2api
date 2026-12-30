@@ -2257,7 +2257,11 @@ impl OpenAiDegradedMonitor {
                 }
             };
 
-            let preserved_audio_ok = if result_label == "error" {
+            // Preserve `last_audio_normal_at` on all non-`normal` probe outcomes (both transient
+            // errors and degraded probes, matching v2.0.287 and passive observations). Clearing it
+            // on an unconfirmed degraded probe (streak < threshold, status still `"normal"`) would
+            // suppress `normal_audio_recheck_sec` in `scheduled_eligible_with_config`.
+            let preserved_audio_ok = if result_label != "normal" {
                 last_audio_normal_at(&st_rec).map(str::to_owned)
             } else {
                 None
@@ -2292,6 +2296,9 @@ impl OpenAiDegradedMonitor {
                     }
                 }
             } else if result_label == "degraded" {
+                if let Some(prev_ts) = preserved_audio_ok {
+                    sig_obj.insert("last_audio_normal_at".into(), json!(prev_ts));
+                }
                 if let Some(rec_ms) = prev_recovered_at_ms {
                     sig_obj.insert("recovered_at_ms".into(), json!(rec_ms));
                 }
@@ -5067,5 +5074,63 @@ mod tests {
             .clone()
             .expect("signals after batch");
         assert!(sig_batch["next_probe_after_ms"].as_i64().is_some());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_degraded_probe_preserves_last_audio_normal_at_for_recheck() {
+        let mut st = FakeWorldState {
+            slots: vec![slot("vm-keep-ts", "running")],
+            ..Default::default()
+        };
+        st.probe_replies.insert(
+            "vm-keep-ts".to_owned(),
+            VecDeque::from([
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "742" }),
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "none" }),
+            ]),
+        );
+        let world = FakeWorld::new(st);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+        mon.update(&json!({
+            "enabled": true,
+            "degraded_threshold": 2,
+            "normal_audio_recheck_sec": 3600,
+        }))
+        .await
+        .unwrap();
+
+        // 1st probe normal -> stamps last_audio_normal_at.
+        mon.run_now(Some("vm-keep-ts")).await.unwrap();
+        let rec1 = world.st.lock().slot_states["vm-keep-ts"].clone();
+        let ts1 = last_audio_normal_at(&rec1)
+            .expect("normal probe must stamp last_audio_normal_at")
+            .to_owned();
+
+        // 2nd probe degraded (streak=1 < threshold=2 -> status stays "normal").
+        clock.fetch_add(60_000, Ordering::SeqCst);
+        mon.run_now(Some("vm-keep-ts")).await.unwrap();
+        let rec2 = world.st.lock().slot_states["vm-keep-ts"].clone();
+        assert_eq!(rec2.status, "normal");
+        assert!(!rec2.restricted);
+        assert_eq!(
+            last_audio_normal_at(&rec2),
+            Some(ts1.as_str()),
+            "unconfirmed degraded probe must preserve last_audio_normal_at"
+        );
+
+        // Once normal_audio_recheck_sec elapses, scheduled_eligible_with_config must still fire.
+        let cfg = OpenAiDegradedConfig {
+            degraded_threshold: 2,
+            normal_audio_recheck_sec: 3600,
+            ..Default::default()
+        };
+        let later_ms = 1_700_000_000_000 + 3_700_000;
+        assert!(scheduled_eligible_with_config(
+            "running",
+            Some(&rec2),
+            &cfg,
+            later_ms
+        ));
     }
 }

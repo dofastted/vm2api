@@ -721,6 +721,9 @@ pub fn project_trace_hop(row: &Value) -> Value {
 pub struct PoolViewerScope {
     pub keys: Vec<String>,
     pub vm_ids: HashSet<String>,
+    /// Canonical platform (`claude` | `openai` | `gemini`) per visible slot/env ID so live
+    /// `/api/panel/pool/stream` SSE filtering can enforce token `pl` restrictions synchronously.
+    pub vm_platforms: HashMap<String, String>,
 }
 
 type InvCacheEntry = (i64, Vec<Value>, Vec<Value>);
@@ -779,6 +782,8 @@ pub struct PoolShareState {
     /// Live visible VM IDs for active `pool_viewer` SSE subscribers (updated on scope load &
     /// `PUT /api/panel/pool-share/config` so open SSE streams reflect narrowed scope immediately).
     live_viewer_vm_ids: RwLock<Arc<HashSet<String>>>,
+    /// Canonical platform (`claude` | `openai` | `gemini`) per VM/env ID for SSE `pl` filtering.
+    live_viewer_vm_platforms: RwLock<Arc<HashMap<String, String>>>,
     /// Serializes concurrent `revoke-all` writes in-process (complementing PG `GREATEST` upsert).
     revoke_lock: AsyncMutex<()>,
 }
@@ -893,6 +898,7 @@ impl PoolShareState {
         self.scope_fail_streak.store(0, Ordering::Release);
         self.scope_next_retry_at_ms.store(0, Ordering::Release);
         *self.live_viewer_vm_ids.write() = Arc::new(HashSet::new());
+        *self.live_viewer_vm_platforms.write() = Arc::new(HashMap::new());
         *self.pool_cache.lock() = None;
         *self.scope_cache.lock() = None;
         self.scope_loaded_at_ms.store(0, Ordering::Release);
@@ -939,6 +945,7 @@ impl PoolShareState {
             return false;
         }
         *self.live_viewer_vm_ids.write() = Arc::new(scope.vm_ids.clone());
+        *self.live_viewer_vm_platforms.write() = Arc::new(scope.vm_platforms.clone());
         self.scope_loaded_at_ms.store(now_ms, Ordering::Release);
         self.scope_dirty.store(false, Ordering::Release);
         self.scope_fail_streak.store(0, Ordering::Release);
@@ -953,6 +960,14 @@ impl PoolShareState {
 
     pub fn set_live_viewer_vm_ids(&self, ids: HashSet<String>) {
         *self.live_viewer_vm_ids.write() = Arc::new(ids);
+    }
+
+    pub fn current_live_viewer_vm_platforms(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&*self.live_viewer_vm_platforms.read())
+    }
+
+    pub fn set_live_viewer_vm_platforms(&self, map: HashMap<String, String>) {
+        *self.live_viewer_vm_platforms.write() = Arc::new(map);
     }
 
     fn consume_nonce(&self, nonce: &str, exp_s: i64, now_ms: i64) -> bool {
@@ -1224,7 +1239,54 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
                 }
             }
         }
-        let scope = PoolViewerScope { keys, vm_ids };
+        let mut vm_platforms = HashMap::new();
+        if let Some(slots) = state.slots.as_ref() {
+            let (records, _) = slots.data.records_snapshot().await;
+            for vm in records {
+                let Some(id) = vm
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let plat = match vm
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "" | "anthropic" | "claude" => "claude".to_owned(),
+                    "openai" | "codex" | "gpt" => "openai".to_owned(),
+                    "gemini" | "google" => "gemini".to_owned(),
+                    other => other.to_owned(),
+                };
+                vm_platforms.insert(id.to_owned(), plat);
+            }
+        }
+        if let Some(loader) = state.plugin.gemini_panel_envs.as_ref() {
+            for env in loader.load_environments().await {
+                if let Some(raw_id) = env
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let gid = format!(
+                        "gemini:{}",
+                        raw_id.strip_prefix("gemini:").unwrap_or(raw_id)
+                    );
+                    vm_platforms.insert(gid, "gemini".to_owned());
+                    vm_platforms.insert(raw_id.to_owned(), "gemini".to_owned());
+                }
+            }
+        }
+        let scope = PoolViewerScope {
+            keys,
+            vm_ids,
+            vm_platforms,
+        };
         if !keys_ok || !usage_ok {
             // P1-J / P1-7: Do NOT commit a broken scope or clear `scope_dirty` on DB read failure,
             // and record bounded exponential backoff so connected viewers never spin!
@@ -1253,6 +1315,12 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
             .plugin
             .pool_share
             .current_live_viewer_vm_ids()
+            .as_ref()
+            .clone(),
+        vm_platforms: state
+            .plugin
+            .pool_share
+            .current_live_viewer_vm_platforms()
             .as_ref()
             .clone(),
     }
@@ -1790,7 +1858,8 @@ pub async fn handle_pool_share(
             Err(res) => return res,
         };
         let mut view = pool_view_cached(state).await;
-        if let Some(allowed) = normalize_platforms(payload.get("pl")) {
+        if payload.get("pl").is_some_and(Value::is_array) {
+            let allowed = normalize_platforms(payload.get("pl")).unwrap_or_default();
             let set: HashSet<&str> = allowed.iter().map(String::as_str).collect();
             if let Some(obj) = view.as_object_mut() {
                 for (field, plat_key) in [
@@ -1834,6 +1903,12 @@ pub async fn handle_pool_share(
             Ok(p) => p,
             Err(res) => return res,
         };
+        if payload.get("nl").and_then(Value::as_bool) == Some(true) {
+            return no_store_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "ok": false, "error": { "code": "forbidden", "message": "当前分享链接仅允许查看号池状态" } }),
+            );
+        }
         let q = Query::from_meta(meta);
         let ids = request_id_candidates(q.get("id"));
         if ids.is_empty() {
@@ -1907,8 +1982,24 @@ pub async fn handle_pool_share(
         }
         hops.sort_by_key(|h| h.get("hop").and_then(Value::as_i64).unwrap_or(1));
         let view = pool_view_cached(state).await;
+        let allowed_platforms: Option<HashSet<String>> =
+            payload.get("pl").filter(|v| v.is_array()).map(|v| {
+                normalize_platforms(Some(v))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            });
         let mut by_slot: HashMap<String, Value> = HashMap::new();
-        for key in ["claude", "codex", "gemini"] {
+        for (key, plat_key) in [
+            ("claude", "claude"),
+            ("codex", "openai"),
+            ("gemini", "gemini"),
+        ] {
+            if let Some(ref allowed) = allowed_platforms
+                && !allowed.contains(plat_key)
+            {
+                continue;
+            }
             if let Some(arr) = view.get(key).and_then(Value::as_array) {
                 for s in arr {
                     if let Some(code) = s.get("slot").and_then(Value::as_str) {
@@ -2043,8 +2134,12 @@ pub async fn handle_pool_share(
         claims_map.insert("iat".to_owned(), Value::from(iat));
         claims_map.insert("exp".to_owned(), Value::from(iat + ttl_s));
         claims_map.insert("n".to_owned(), Value::String(nonce.to_owned()));
-        if let Some(pl) = payload.get("pl").filter(|v| v.is_array()) {
-            claims_map.insert("pl".to_owned(), pl.clone());
+        if let Some(pl_raw) = payload.get("pl").filter(|v| v.is_array()) {
+            let normalized = normalize_platforms(Some(pl_raw)).unwrap_or_default();
+            claims_map.insert(
+                "pl".to_owned(),
+                Value::Array(normalized.into_iter().map(Value::String).collect()),
+            );
         }
         if payload.get("nl").and_then(Value::as_bool) == Some(true) {
             claims_map.insert("nl".to_owned(), Value::Bool(true));

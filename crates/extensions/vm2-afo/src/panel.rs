@@ -184,7 +184,26 @@ impl PanelExtension for Plugin {
         let mut scope = auth.scope.as_deref().cloned().unwrap_or_default();
         let mut pool_platforms: Option<HashSet<String>> = None;
         if role == POOL {
-            let (platforms, hide_logs) = pv::extract_pool_viewer_restrictions(&meta.headers);
+            let restrictions = if !auth.token.is_empty() {
+                pv::parse_pool_viewer_restrictions(&auth.token)
+            } else {
+                pv::extract_pool_viewer_restrictions(&meta.headers).map(|(platforms, hide_logs)| {
+                    pv::PoolViewerRestrictions {
+                        platforms,
+                        hide_logs,
+                    }
+                })
+            };
+            let Ok(pv::PoolViewerRestrictions {
+                platforms,
+                hide_logs,
+            }) = restrictions
+            else {
+                return Some(vm2_panel::response::json(
+                    http::StatusCode::FORBIDDEN,
+                    &vm2_panel::response::fail_body("forbidden", "无效的分享令牌"),
+                ));
+            };
             if hide_logs
                 && (path == "/api/panel/usage-logs"
                     || path.starts_with("/api/panel/usage-logs/")
@@ -309,6 +328,9 @@ impl PanelExtension for Plugin {
         if auth.identity().role != POOL {
             return true;
         }
+        if pv::parse_pool_viewer_restrictions(&auth.token).is_err() {
+            return false;
+        }
         stream_state(auth)
             .is_some_and(|state| !revoked(state, share::parse_stateless_pv_claims_ms(&auth.token)))
     }
@@ -320,6 +342,9 @@ impl PanelExtension for Plugin {
         if role != POOL {
             return true;
         }
+        let Ok(restrictions) = pv::parse_pool_viewer_restrictions(&auth.token) else {
+            return false;
+        };
         let Some(state) = stream_state(auth) else {
             return false;
         };
@@ -327,7 +352,17 @@ impl PanelExtension for Plugin {
         else {
             return false;
         };
-        filter_event(name, data, &allowed)
+        let vm_platforms = restrictions
+            .platforms
+            .as_ref()
+            .map(|_| state.plugin.pool_share.current_live_viewer_vm_platforms());
+        filter_event_with_platforms(
+            name,
+            data,
+            &allowed,
+            restrictions.platforms.as_ref(),
+            vm_platforms.as_deref(),
+        )
     }
     fn prepare_key(
         &self,
@@ -462,11 +497,34 @@ pub fn live_scope(state: &PanelState, claims: Option<(i64, i64)>) -> Option<Arc<
 }
 
 pub fn filter_event(name: &str, data: &mut Value, allowed: &HashSet<String>) -> bool {
+    filter_event_with_platforms(name, data, allowed, None, None)
+}
+
+pub fn filter_event_with_platforms(
+    name: &str,
+    data: &mut Value,
+    allowed: &HashSet<String>,
+    allowed_platforms: Option<&HashSet<String>>,
+    vm_platforms: Option<&std::collections::HashMap<String, String>>,
+) -> bool {
     let Some(map) = data.as_object_mut() else {
         return false;
     };
     match name {
-        "quota" => map.retain(|key, _| allowed.contains(key)),
+        "quota" => map.retain(|key, _| {
+            if !allowed.contains(key) {
+                return false;
+            }
+            if let Some(plat_set) = allowed_platforms {
+                // Fail closed when platform restriction is active: only emit quotas for VMs whose
+                // canonical platform is known and permitted.
+                vm_platforms
+                    .and_then(|m| m.get(key))
+                    .is_some_and(|p| plat_set.contains(p.as_str()))
+            } else {
+                true
+            }
+        }),
         "proxy" => {
             map.retain(|key, _| key == "ts");
             map.insert("proxies".into(), json!({}));
@@ -478,9 +536,15 @@ pub fn filter_event(name: &str, data: &mut Value, allowed: &HashSet<String>) -> 
                     "seats" | "codex_seats" | "ts" | "queue_max" | "global_queue_depth"
                 )
             });
-            for k in ["seats", "codex_seats"] {
+            for (k, plat_key) in [("seats", "claude"), ("codex_seats", "openai")] {
                 if let Some(rows) = map.get_mut(k).and_then(Value::as_object_mut) {
-                    rows.retain(|id, _| allowed.contains(id));
+                    if let Some(plat_set) = allowed_platforms
+                        && !plat_set.contains(plat_key)
+                    {
+                        rows.clear();
+                    } else {
+                        rows.retain(|id, _| allowed.contains(id));
+                    }
                 }
             }
         }

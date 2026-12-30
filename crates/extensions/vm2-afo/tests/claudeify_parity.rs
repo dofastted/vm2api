@@ -8,7 +8,7 @@
 
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vm2_afo::panel::{authorize, filter_event, live_scope, revoked};
+use vm2_afo::panel::{authorize, filter_event, filter_event_with_platforms, live_scope, revoked};
 use vm2_afo::state::PanelState;
 use vm2_panel::acl::{AclDecision, PanelRole};
 fn normalize_panel_role(role: Option<&str>) -> PanelRole {
@@ -755,7 +755,8 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
             now,
             vm2_afo::pool_share::PoolViewerScope {
                 keys: vec![],
-                vm_ids: ids.into_iter().collect()
+                vm_ids: ids.into_iter().collect(),
+                vm_platforms: Default::default(),
             }
         ));
     };
@@ -785,6 +786,7 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
         vm2_afo::pool_share::PoolViewerScope {
             keys: vec!["k-narrow".into()],
             vm_ids: HashSet::from(["vm-narrow".to_owned()]),
+            vm_platforms: Default::default(),
         },
     ));
     // Slow query from before narrowing finishes last -> MUST be rejected!
@@ -795,6 +797,7 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
             vm2_afo::pool_share::PoolViewerScope {
                 keys: vec!["k-wide".into()],
                 vm_ids: HashSet::from(["vm-narrow".to_owned(), "vm-leaked".to_owned()]),
+                vm_platforms: Default::default(),
             },
         ),
         "stale scope load from older epoch must NOT overwrite narrowed scope"
@@ -889,6 +892,7 @@ async fn p1_j_peer_invalidation_suspends_sse_and_cutoff_read_failure_fails_close
         PoolViewerScope {
             keys: vec!["k-1".into()],
             vm_ids: HashSet::from(["vm-old".to_owned()]),
+            vm_platforms: Default::default(),
         },
     ));
     assert!(!state.plugin.pool_share.is_scope_dirty());
@@ -935,6 +939,7 @@ async fn p1_j_peer_invalidation_suspends_sse_and_cutoff_read_failure_fails_close
         PoolViewerScope {
             keys: vec!["k-1".into()],
             vm_ids: HashSet::from(["vm-old".to_owned()]),
+            vm_platforms: Default::default(),
         },
     ));
     assert!(live_scope(&state, claims).is_none());
@@ -1116,4 +1121,235 @@ async fn p1_5_and_p1_7_versioned_cutoff_interleaving_and_real_sse_scope_backoff(
         state.plugin.pool_share.scope_next_retry_at_ms() > now_ms,
         "P1-7/N3: backoff deadline must advance past now_ms"
     );
+}
+
+#[test]
+fn pool_stream_filter_enforces_pl_restrictions_on_seats_and_quota() {
+    use std::collections::{HashMap, HashSet};
+
+    let allowed = HashSet::from([
+        "vm-claude-1".to_owned(),
+        "vm-openai-1".to_owned(),
+        "vm-unknown-1".to_owned(),
+    ]);
+    let vm_platforms = HashMap::from([
+        ("vm-claude-1".to_owned(), "claude".to_owned()),
+        ("vm-openai-1".to_owned(), "openai".to_owned()),
+    ]);
+
+    // 1. Restricted to claude only: strips codex_seats and non-claude/unknown quota entries.
+    let claude_only = HashSet::from(["claude".to_owned()]);
+    let mut seats = json!({
+        "seats": { "vm-claude-1": { "seats_used": 1 } },
+        "codex_seats": { "vm-openai-1": { "seats_used": 2 } },
+        "ts": 100
+    });
+    assert!(filter_event_with_platforms(
+        "seats",
+        &mut seats,
+        &allowed,
+        Some(&claude_only),
+        Some(&vm_platforms),
+    ));
+    assert!(seats["seats"].get("vm-claude-1").is_some());
+    assert_eq!(seats["codex_seats"], json!({}));
+
+    let mut quota = json!({
+        "vm-claude-1": { "utilization_5h": 0.2 },
+        "vm-openai-1": { "utilization_5h": 0.8 },
+        "vm-unknown-1": { "utilization_5h": 0.5 },
+    });
+    assert!(filter_event_with_platforms(
+        "quota",
+        &mut quota,
+        &allowed,
+        Some(&claude_only),
+        Some(&vm_platforms),
+    ));
+    assert!(quota.get("vm-claude-1").is_some());
+    assert!(quota.get("vm-openai-1").is_none());
+    assert!(
+        quota.get("vm-unknown-1").is_none(),
+        "unknown-platform VM must fail closed when pl is active"
+    );
+
+    // 2. Restricted to openai only: strips claude seats and claude quota.
+    let openai_only = HashSet::from(["openai".to_owned()]);
+    let mut seats_oai = json!({
+        "seats": { "vm-claude-1": { "seats_used": 1 } },
+        "codex_seats": { "vm-openai-1": { "seats_used": 2 } },
+    });
+    assert!(filter_event_with_platforms(
+        "seats",
+        &mut seats_oai,
+        &allowed,
+        Some(&openai_only),
+        Some(&vm_platforms),
+    ));
+    assert_eq!(seats_oai["seats"], json!({}));
+    assert!(seats_oai["codex_seats"].get("vm-openai-1").is_some());
+
+    // 3. Restricted to gemini only: strips both seats and codex_seats.
+    let gemini_only = HashSet::from(["gemini".to_owned()]);
+    let mut seats_gem = json!({
+        "seats": { "vm-claude-1": { "seats_used": 1 } },
+        "codex_seats": { "vm-openai-1": { "seats_used": 2 } },
+    });
+    assert!(filter_event_with_platforms(
+        "seats",
+        &mut seats_gem,
+        &allowed,
+        Some(&gemini_only),
+        Some(&vm_platforms),
+    ));
+    assert_eq!(seats_gem["seats"], json!({}));
+    assert_eq!(seats_gem["codex_seats"], json!({}));
+}
+
+#[tokio::test]
+async fn pool_share_session_normalizes_pl_aliases_and_data_request_enforce_pl_nl() {
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    use vm2_afo::pool_share::{POOL_SHARE_SECRET_KEY, handle_pool_share, is_pool_share_path};
+    use vm2_afo::pool_viewer::{
+        POOL_VIEWER_DEFAULT_USER, POOL_VIEWER_ROLE, parse_pool_viewer_restrictions,
+    };
+    use vm2_panel::app::panel_app;
+    use vm2_panel::config::PanelConfig;
+    use vm2_panel::state::PanelStateBuilder;
+    use vm2_panel::store::{
+        MemorySessions, MemorySettings, MemoryUsers, PanelUserRecord, SettingsStore,
+    };
+
+    let secret = "pool-share-test-secret-at-least-32-bytes-long";
+    let settings = Arc::new(MemorySettings::default());
+    settings
+        .set(
+            POOL_SHARE_SECRET_KEY,
+            &json!(secret),
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+    let users = Arc::new(MemoryUsers::default());
+    users.upsert(PanelUserRecord {
+        id: "usr_pv_1".into(),
+        username: POOL_VIEWER_DEFAULT_USER.into(),
+        password_hash: "unused".into(),
+        role: POOL_VIEWER_ROLE.into(),
+        enabled: true,
+        vm_create_quota: 0.0,
+    });
+
+    let cfg = PanelConfig {
+        api_key: Some("master-key-test".into()),
+        ..PanelConfig::default()
+    };
+    struct ShareOnly(Arc<MemorySettings>);
+    #[async_trait]
+    impl vm2_panel::ext::PanelExtension for ShareOnly {
+        fn owns_path(&self, path: &str) -> bool {
+            is_pool_share_path(path)
+        }
+        async fn pre_admit(
+            &self,
+            core: &vm2_panel::PanelState,
+            meta: &vm2_panel::handlers::RequestMeta,
+            req: &mut axum::extract::Request,
+        ) -> Option<axum::response::Response> {
+            let state = PanelState::new(core.clone(), self.0.clone(), None);
+            Some(handle_pool_share(&state, meta, false, std::mem::take(req.body_mut())).await)
+        }
+    }
+    let state = PanelStateBuilder::new(
+        cfg,
+        settings.clone(),
+        users,
+        Arc::new(MemorySessions::default()),
+    )
+    .extension(Arc::new(ShareOnly(settings.clone())))
+    .build();
+    let app = panel_app(state);
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // Share token minted with alias `pl: ["codex"]` and `nl: true`.
+    let share_tok = sign_share_token(
+        &json!({
+            "v": 1,
+            "iat": now_s - 5,
+            "exp": now_s + 600,
+            "by": "admin",
+            "n": "nonce-alias-1",
+            "m": "panel",
+            "pl": ["codex"],
+            "nl": true,
+        }),
+        secret,
+    );
+
+    // 1. /api/panel/pool-share/session normalizes `pl: ["codex"]` -> `["openai"]` in signed claims.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/panel/pool-share/session")
+                .header("x-pool-share", &share_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pv_tok = body["data"]["token"].as_str().expect("pool_viewer token");
+    let restrictions = parse_pool_viewer_restrictions(pv_tok).unwrap();
+    assert!(restrictions.hide_logs);
+    let plats = restrictions.platforms.expect("normalized platform set");
+    assert!(plats.contains("openai"));
+    assert!(!plats.contains("codex"));
+    assert!(!plats.contains("claude"));
+
+    // 2. /api/panel/pool-share/data enforces `pl: ["codex"]` and zeroes restricted summaries.
+    let data_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/panel/pool-share/data")
+                .header("x-pool-share", &share_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(data_res.status(), StatusCode::OK);
+    let data_json: Value =
+        serde_json::from_slice(&data_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(data_json["data"]["claude"], json!([]));
+    assert_eq!(data_json["data"]["gemini"], json!([]));
+    assert_eq!(data_json["data"]["summary"]["claude"]["total"], json!(0));
+    assert_eq!(data_json["data"]["summary"]["gemini"]["total"], json!(0));
+
+    // 3. /api/panel/pool-share/request rejects nl=true with 403 Forbidden.
+    let req_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/panel/pool-share/request?id=req_demo_123456")
+                .header("x-pool-share", &share_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_res.status(), StatusCode::FORBIDDEN);
 }
