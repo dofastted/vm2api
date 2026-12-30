@@ -826,9 +826,7 @@ pub fn request_has_office_documents(req: &NormalizedFlatRequest) -> bool {
             FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
             _ => return false,
         };
-        attachments
-            .iter()
-            .any(|media| is_native_office_media(media))
+        attachments.iter().any(is_native_office_media)
     })
 }
 
