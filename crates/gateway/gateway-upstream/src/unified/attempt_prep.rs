@@ -1955,7 +1955,6 @@ impl FailoverRunner {
                 if vm.siwc_present
                     && vm.siwc_enabled
                     && vm.siwc_global_enabled.unwrap_or(true)
-                    && vm.siwc_available.unwrap_or(true)
                     && !vm.codex_credential_present
                     && !excluded.contains(&vm.node_key)
                 {
