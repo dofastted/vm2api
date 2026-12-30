@@ -7,6 +7,7 @@ use super::support::{
 };
 use crate::{SiwcCredentialError, SiwcCredentialProvider, SiwcRequestCredential};
 use gateway_proto::convert::parse_inbound_normalized;
+use scheduler_proto::{ConfigSnapshot, PoolConfig, Provider};
 
 #[test]
 fn claude_progress_labels_fork_only_the_current_verified_agent_instruction() {
