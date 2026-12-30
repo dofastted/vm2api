@@ -172,6 +172,8 @@ SANDBOX_ERROR_CODES = frozenset(
     {
         "gemini_sandbox_apparmor_restricted",
         "gemini_sandbox_unavailable",
+        "gemini_crag_host_dir_permission_denied",
+        "gemini_crag_host_dir_missing",
     }
 )
 SYSTEM_ENV = {

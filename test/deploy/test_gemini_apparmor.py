@@ -828,6 +828,17 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             )
             self.assertEqual(received[-1], ("/maintenance-sandbox", {"force": True}))
 
+            reply_payload = {"ok": False, "code": "gemini_crag_host_dir_permission_denied"}
+            self.assertEqual(
+                self.m.assess_sandbox(self.service_info, force_live=True),
+                ("fail", "gemini_crag_host_dir_permission_denied"),
+            )
+            reply_payload = {"ok": False, "code": "gemini_crag_host_dir_missing"}
+            self.assertEqual(
+                self.m.assess_sandbox(self.service_info, force_live=True),
+                ("fail", "gemini_crag_host_dir_missing"),
+            )
+
             reply_payload.update({"ok": True, "code": None})
             self.assertEqual(
                 self.m.assess_sandbox(self.service_info, force_live=True),

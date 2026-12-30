@@ -1394,6 +1394,88 @@ async fn crag_seat_unavailable_fails_init_without_touching_credential() {
 }
 
 #[tokio::test]
+async fn crag_host_mount_or_sandbox_error_reports_real_cause_not_seat_unavailable() {
+    struct BindFailsWithHostError(&'static str);
+    #[async_trait]
+    impl vm2_gemini_admin::collab::GeminiSubscriptionApi for BindFailsWithHostError {
+        async fn ensure_environment_seat(&self, _env_id: &str, _env: &Value) -> bool {
+            false
+        }
+        async fn ensure_environment_seat_detail(
+            &self,
+            _env_id: &str,
+            _env: &Value,
+        ) -> (bool, Option<String>) {
+            (false, Some(self.0.to_owned()))
+        }
+        async fn release_environment(
+            &self,
+            _env_id: &str,
+            _ignore_missing: bool,
+            _defer_on_failure: bool,
+        ) -> Result<Value, PanelError> {
+            Ok(json!({}))
+        }
+    }
+
+    // 1. crag_license already carries gemini_crag_host_dir_permission_denied (or gemini_sandbox_unavailable):
+    //    onboarding init must surface the real host cause rather than gemini_onboarding_seat_unavailable.
+    for code in [
+        "gemini_crag_host_dir_permission_denied",
+        "gemini_crag_host_dir_missing",
+        "gemini_sandbox_unavailable",
+    ] {
+        let mut env = base_env("authorized");
+        env["payload_mode"] = json!("crag_subscription");
+        env["crag_license"] = json!({
+            "valid": false,
+            "seat_required": true,
+            "status": "unconfigured",
+            "code": code,
+        });
+        let host = FakeHost::new(env);
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.subscription = Some(Arc::new(BindFailsWithHostError("slot_limit_reached")));
+        let p = Arc::new(GeminiPanel::new(deps));
+        login_completes(&p, &host).await;
+        wait_until(|| host.onboarding()["status"] == json!("failed")).await;
+        assert_eq!(
+            host.onboarding()["steps"]["init"]["error_code"],
+            json!(code)
+        );
+        let seat = &host.payload_of("onboarding-step")[0]["seat"];
+        assert_eq!(seat["bound"], json!(false));
+        assert_eq!(seat["error_code"], json!(code));
+        assert!(
+            seat["error_message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+    }
+
+    // 2. crag_license had no host error yet, but bind_environment failed on host mount/permission:
+    //    onboarding init surfaces the bind error instead of claiming no seats available.
+    let mut env = base_env("authorized");
+    env["payload_mode"] = json!("crag_subscription");
+    env["crag_license"] =
+        json!({"valid": false, "seat_required": true, "code": "license_required"});
+    let host = FakeHost::new(env);
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    deps.subscription = Some(Arc::new(BindFailsWithHostError(
+        "gemini_crag_host_dir_permission_denied",
+    )));
+    let p = Arc::new(GeminiPanel::new(deps));
+    login_completes(&p, &host).await;
+    wait_until(|| host.onboarding()["status"] == json!("failed")).await;
+    assert_eq!(
+        host.onboarding()["steps"]["init"]["error_code"],
+        json!("gemini_crag_host_dir_permission_denied")
+    );
+}
+
+#[tokio::test]
 async fn legacy_authorized_environment_waits_for_model_test() {
     let mut env = base_env("authorized");
     env["models"] = json!(["gemini-3-flash"]);
