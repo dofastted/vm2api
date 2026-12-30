@@ -233,6 +233,7 @@ pub(super) fn target_channel_via(ch: TargetChannel) -> &'static str {
         TargetChannel::CcNativeCrag => "crag-uds",
         TargetChannel::CcNativeShm => "shm",
         TargetChannel::CodexOAuth => "codex-uds",
+        TargetChannel::Siwc => "siwc",
         TargetChannel::GeminiCrag => "craggemini",
         TargetChannel::GoogleAiPlan => "google-ai-plan",
         TargetChannel::ApiDirect(_) => "api-direct",
@@ -244,6 +245,7 @@ pub(super) fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static s
         TargetChannel::GeminiCrag
         | TargetChannel::GoogleAiPlan
         | TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm => Some("oauth"),
         TargetChannel::ApiDirect(_) => Some("apikey"),
@@ -265,7 +267,7 @@ pub(super) fn canonical_logged_usage_account_id(
 ) -> String {
     if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
-    } else if matches!(ch, TargetChannel::CodexOAuth) {
+    } else if matches!(ch, TargetChannel::CodexOAuth | TargetChannel::Siwc) {
         gateway_store::canonical_openai_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
@@ -281,13 +283,15 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     up_model: &str,
     service_tier: Option<&'a str>,
 ) -> Option<&'a str> {
-    if matches!(target_channel, TargetChannel::CodexOAuth)
-        && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+    if matches!(
+        target_channel,
+        TargetChannel::CodexOAuth | TargetChannel::Siwc
+    ) && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+        .1
+        .is_some()
+        || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
             .1
-            .is_some()
-            || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
-                .1
-                .is_some())
+            .is_some())
     {
         return Some("priority");
     }

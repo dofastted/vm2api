@@ -1452,7 +1452,10 @@ impl FailoverRunner {
                 .as_ref()
                 .is_some_and(|b| b.account_id != *account_id);
         let mut prior_node = acquired.prior_node_key.as_ref();
-        if target_channel == TargetChannel::CodexOAuth {
+        if matches!(
+            target_channel,
+            TargetChannel::CodexOAuth | TargetChannel::Siwc
+        ) {
             prior_node = prior_node.or(acquired.parent_node_key.as_ref());
         }
         // A borrowed slot can resume its own response, including a metadata-only
@@ -1606,9 +1609,12 @@ impl FailoverRunner {
                 && target_channel != TargetChannel::GoogleAiPlan,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
-                (target_channel == TargetChannel::CodexOAuth)
-                    .then(|| codex_mapped_model.clone())
-                    .flatten()
+                matches!(
+                    target_channel,
+                    TargetChannel::CodexOAuth | TargetChannel::Siwc
+                )
+                .then(|| codex_mapped_model.clone())
+                .flatten()
             }),
             previous_message_id: if !is_official_aux
                 && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens

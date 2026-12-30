@@ -1905,8 +1905,10 @@ impl FailoverRunner {
                 .is_some_and(|current| {
                     current.codex_owner.is_none() || Some(&current) != previous_metadata.as_ref()
                 });
-            let unsafe_raw = target_channel == TargetChannel::CodexOAuth
-                && has_raw_previous_id
+            let unsafe_raw = matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && has_raw_previous_id
                 && !shared_flat.passthrough.responses_prev_expanded
                 && (session_purified
                     || (codex_response_owner.is_none() && !single_slot)
@@ -1919,6 +1921,7 @@ impl FailoverRunner {
                 && matches!(
                     target_channel,
                     TargetChannel::CodexOAuth
+                        | TargetChannel::Siwc
                         | TargetChannel::ApiDirect(
                             WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
                         )
@@ -3827,6 +3830,48 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         )
                     };
+                    if target_channel == TargetChannel::Siwc
+                        && let Ok(body) = serde_json::from_str::<Value>(&err_text)
+                        && let Some(code) = body
+                            .pointer("/error/code")
+                            .and_then(Value::as_str)
+                            .or_else(|| body.get("code").and_then(Value::as_str))
+                    {
+                        match code {
+                            "subscription_sharing_user_not_eligible"
+                            | "subscription_sharing_invalid_user"
+                            | "subscription_sharing_route_not_supported"
+                            | "subscription_sharing_unsupported_capability" => {
+                                class.retryable = false;
+                                class.retry_same_account = false;
+                                class.auth_dead = matches!(
+                                    code,
+                                    "subscription_sharing_user_not_eligible"
+                                        | "subscription_sharing_invalid_user"
+                                );
+                            }
+                            "subscription_sharing_usage_limit_exceeded" => {
+                                class.retryable = true;
+                                class.retry_same_account = false;
+                                class.retry_after_sec = None;
+                                class.quota_exhausted_confirmed = None;
+                            }
+                            "subscription_sharing_user_unavailable" => {
+                                class.retryable = true;
+                                class.retry_same_account = false;
+                            }
+                            _ => {}
+                        }
+                        if matches!(
+                            code,
+                            "subscription_sharing_user_not_eligible"
+                                | "subscription_sharing_invalid_user"
+                        ) {
+                            if let Some(provider) = self.siwc_provider() {
+                                provider.report_status(slot_ctx.slot_id.as_str(), up_status);
+                            }
+                        }
+                    }
                     if host_model_test {
                         let _ = GEMINI_MODEL_TEST.try_with(|result| {
                             result.replace(Some(gemini_test_error(

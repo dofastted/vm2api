@@ -1532,8 +1532,10 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         loop {
             // A Codex turn can end in the initial batch or a later chunk. Waiting for
             // transport EOF after its terminal event delays logging and lease release.
-            if target_channel == TargetChannel::CodexOAuth
-                && (decoder.responses_has_emitted_stop() || saw_error_event)
+            if matches!(
+                target_channel,
+                TargetChannel::CodexOAuth | TargetChannel::Siwc
+            ) && (decoder.responses_has_emitted_stop() || saw_error_event)
             {
                 break;
             }
@@ -2556,7 +2558,7 @@ fn is_codex_responses_stream(
     headers: &HeaderMap,
 ) -> bool {
     use super::InboundEndpointKind::{OpenAiResponsesHttp, OpenAiResponsesWs};
-    channel == TargetChannel::CodexOAuth
+    matches!(channel, TargetChannel::CodexOAuth | TargetChannel::Siwc)
         && matches!(endpoint, OpenAiResponsesHttp | OpenAiResponsesWs)
         && headers
             .get(http::header::USER_AGENT)
