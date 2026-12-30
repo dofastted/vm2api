@@ -3238,6 +3238,10 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
     let member_b = base.pools[0].members[1].clone();
     let request = |pool_id: &scheduler_proto::PoolId| AcquireRequest {
         origin_pool_id: pool_id.clone(),
+        api_key_scope: scheduler_proto::ApiKeyScope {
+            allowed_pool_ids: vec![pool_id.clone()],
+            ..Default::default()
+        },
         model: "gpt-5".into(),
         model_family: ModelFamily::Openai,
         protocol: "openai-responses".into(),
