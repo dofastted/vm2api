@@ -42,6 +42,7 @@ vm2-store.workspace = true
 vm2-core.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
