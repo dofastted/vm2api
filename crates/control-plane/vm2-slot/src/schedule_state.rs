@@ -392,19 +392,11 @@ pub fn keeps_exit_released_marker(vm: &JsObject) -> bool {
         })
 }
 
-/// Drop `unschedulable`. A SIWC slot has no Codex credential to serve with, so whatever marker is
-/// lifted (start failure, missing exit, operator switch) it falls back to `no_credential`.
+/// Drop `unschedulable`. SIWC admission is controlled by its explicit mode and the topology
+/// builder, so the schedule switch must be able to lift the old onboarding marker.
 fn remove_unschedulable(vm: &mut JsObject, now_ms: i64) {
-    let kept = str_or_empty(vm.get("unschedulable").and_then(|u| u.get("reason")));
-    if !crate::siwc::is_siwc_slot(vm) {
-        vm.remove("unschedulable");
-    } else if kept != "no_credential" {
-        let mut u = JsObject::new();
-        u.set("reason", "no_credential");
-        u.set("detail", JsValue::Null);
-        u.set("at", iso_from_ms(now_ms));
-        vm.set("unschedulable", u);
-    }
+    let _ = now_ms;
+    vm.remove("unschedulable");
 }
 
 fn clear_pending_auto_stop(vm: &mut JsObject) {

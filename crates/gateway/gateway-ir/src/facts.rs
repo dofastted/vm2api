@@ -173,6 +173,8 @@ pub enum TargetChannel {
     CcNativeShm,
     /// Managed Codex OAuth slot via `kin-codex-kernel` UDS.
     CodexOAuth,
+    /// Managed SIWC slot via the official OpenAI Responses API and the slot's own proxy.
+    Siwc,
     /// Managed Gemini Antigravity slot via `CRAGGemini` UDS/HTTP.
     GeminiCrag,
     /// Official Google AI Plan (`pi` protocol / Google Interactions `:createPerUserQuota` with ES256 DPoP OAuth).

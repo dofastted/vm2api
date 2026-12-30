@@ -2562,6 +2562,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             Some((ch, namespace, scoped_key, pol_digest))
         }
         TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::GoogleAiPlan
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => None,
@@ -2963,6 +2964,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
         }
         TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
             CodexPreSanitizer::default().sanitize(draft, slot_ctx)?;
@@ -3279,7 +3281,13 @@ pub(super) fn resolve_target_channel(
                 TargetChannel::CcNativeCrag
             }
         }
-        NodeType::CodexVm => TargetChannel::CodexOAuth,
+        NodeType::CodexVm => {
+            if vm.is_some_and(|v| v.siwc_present && v.siwc_enabled) {
+                TargetChannel::Siwc
+            } else {
+                TargetChannel::CodexOAuth
+            }
+        }
         NodeType::GeminiEnv => TargetChannel::GeminiCrag,
         NodeType::ApiEndpoint => {
             let p = ep
@@ -3299,6 +3307,42 @@ pub(super) fn resolve_target_channel(
                 TargetChannel::ApiDirect(WireProtocol::Anthropic)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod siwc_target_channel_tests {
+    use super::*;
+
+    #[test]
+    fn explicitly_enabled_siwc_vm_uses_the_siwc_channel() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+            ),
+            TargetChannel::Siwc
+        );
+    }
+
+    #[test]
+    fn ordinary_codex_vm_keeps_the_codex_channel() {
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&Default::default()),
+                None,
+            ),
+            TargetChannel::CodexOAuth
+        );
     }
 }
 

@@ -791,6 +791,12 @@ pub struct VmRuntimeRecord {
     pub credentials_file: Option<PathBuf>,
     pub account_id: Option<CompactString>,
     pub plan_tier: Option<CompactString>,
+    /// SIWC metadata exists on the slot record. Tokens remain in the slot-local credential file.
+    #[serde(default)]
+    pub siwc_present: bool,
+    /// Administrator-selected SIWC transport mode for this slot.
+    #[serde(default)]
+    pub siwc_enabled: bool,
     #[serde(default)]
     pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,

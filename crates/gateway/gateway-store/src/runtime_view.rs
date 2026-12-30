@@ -14,6 +14,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1426,6 +1427,12 @@ pub fn parse_vm_runtime_record(
     } else {
         None
     };
+    let siwc = obj.get("codex").and_then(|codex| codex.get("siwc"));
+    let siwc_present = siwc.is_some_and(Value::is_object);
+    let siwc_enabled = siwc
+        .and_then(|metadata| metadata.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(true);
     let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
     let format_home_for_os = |user: &str, os: &str| -> String {
         match os {
@@ -1563,6 +1570,8 @@ pub fn parse_vm_runtime_record(
         credentials_file,
         account_id,
         plan_tier,
+        siwc_present,
+        siwc_enabled,
         proxy_id,
         proxy_url,
         proxy_ready,
