@@ -948,7 +948,7 @@ async fn inference_auth_failure_stops_the_current_siwc_slot() {
     }
 }
 
-/// A Codex import that lands between the link and the callback wins; the code is not spent.
+/// A Codex import that lands between the link and the callback coexists without either file being overwritten.
 #[tokio::test]
 async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
     let f = fixture().await;
@@ -956,7 +956,9 @@ async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
     let account = json!({ "access_token": "at", "refresh_token": "rt" });
     write_codex_accounts(&f.dir, "vm-c-01", &[account]).unwrap();
     f.set_test_proxy("vm-c-01");
-    f.mock.push(200, &answer(1, None));
+    let nonce = query(session["auth_url"].as_str().unwrap())["nonce"].clone();
+    let claims = claims(Some(&nonce));
+    f.mock.push(200, &answer(1, Some(id_token(&claims))));
     let url = callback(session["state"].as_str().unwrap(), CLIENT);
     let refused = f.exchange("vm-c-01", &session, &url).await;
     assert!(
