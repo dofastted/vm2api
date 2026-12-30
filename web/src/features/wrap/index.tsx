@@ -1409,7 +1409,7 @@ export function WrapSamplePage() {
       >
         {licenseVm ? (
           <DialogContent
-            className='max-h-[88dvh] overflow-y-auto motion-reduce:animate-none sm:max-w-xl [&_button]:min-h-11 [&_svg]:motion-reduce:animate-none [&>section]:border-t-0 [&>section]:pt-0'
+            className='max-h-[88dvh] overflow-y-auto motion-reduce:animate-none sm:max-w-xl [&_[data-slot=dialog-body]>section]:border-t-0 [&_[data-slot=dialog-body]>section]:pt-0 [&_button]:min-h-11 [&_svg]:motion-reduce:animate-none'
             showCloseButton={false}
             onCloseAutoFocus={(event) => {
               event.preventDefault()
