@@ -179,6 +179,14 @@ fn load_disk_distill_rules(root: &std::path::Path) -> Option<Vec<serde_json::Val
     None
 }
 
+#[cfg(test)]
+struct RefreshPause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+const MAX_STALE_REFRESH_RETRIES: usize = 4;
+
 /// Async cached risk snapshot store implementing `RiskDataStore` with zero blocking sync DB
 /// calls on the request hot path.
 pub struct RiskSnapshotStore {
@@ -193,8 +201,20 @@ pub struct RiskSnapshotStore {
     device_aliases: Arc<DashMap<String, String>>,
     bans_warm: Arc<AtomicBool>,
     ban_journal: parking_lot::Mutex<refusal_lift::BanJournal>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    ban_cache_lock: parking_lot::Mutex<()>,
+    refresh_ticket: AtomicU64,
+    last_applied_ticket: AtomicU64,
+    ban_write_epoch: AtomicU64,
+    invalidation_epoch: AtomicU64,
     closed: Arc<AtomicBool>,
     last_snapshot_ms: AtomicU64,
+    #[cfg(test)]
+    load_count: AtomicU64,
+    #[cfg(test)]
+    after_load_pause: parking_lot::Mutex<Option<RefreshPause>>,
+    #[cfg(test)]
+    refresh_waiter_entered: parking_lot::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl RiskSnapshotStore {
@@ -221,8 +241,20 @@ impl RiskSnapshotStore {
             device_aliases: Arc::new(DashMap::new()),
             bans_warm: Arc::new(AtomicBool::new(false)),
             ban_journal: Default::default(),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            ban_cache_lock: parking_lot::Mutex::new(()),
+            refresh_ticket: AtomicU64::new(0),
+            last_applied_ticket: AtomicU64::new(0),
+            ban_write_epoch: AtomicU64::new(0),
+            invalidation_epoch: AtomicU64::new(0),
             closed: Arc::new(AtomicBool::new(false)),
             last_snapshot_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            load_count: AtomicU64::new(0),
+            #[cfg(test)]
+            after_load_pause: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            refresh_waiter_entered: parking_lot::Mutex::new(None),
         });
 
         // Wire cache invalidation listener (`risk:` / `entity:`).
@@ -272,6 +304,8 @@ impl RiskSnapshotStore {
     }
 
     pub fn invalidate_local_caches(&self) {
+        let _guard = self.ban_cache_lock.lock();
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         self.device_bans.clear();
         self.session_bans.clear();
         self.device_aliases.clear();
@@ -282,51 +316,113 @@ impl RiskSnapshotStore {
         self.closed.store(true, Ordering::Release);
     }
 
-    /// Asynchronously refresh both `RefusalPolicySnapshot` and active ban maps from DB.
     pub async fn refresh_all(&self) -> Result<Arc<RefusalPolicySnapshot>, StoreError> {
-        let now_ms = current_time_ms();
-        let now_iso_str = ms_to_iso(now_ms);
-        let mut loaded = match &self.db {
-            StoreDatabase::Postgres(pool) => load_risk_state_pg(pool, &now_iso_str, now_ms).await?,
-        };
-        if !loaded.distill_rules_row_present {
-            if let Some(disk_rules) = self
-                .distill_rules_root
-                .as_deref()
-                .and_then(load_disk_distill_rules)
-            {
-                loaded.snapshot.distill_rules = disk_rules;
+        self.refresh_all_inner(false).await
+    }
+
+    async fn refresh_all_inner(
+        &self,
+        skip_if_warm: bool,
+    ) -> Result<Arc<RefusalPolicySnapshot>, StoreError> {
+        let my_ticket = self.refresh_ticket.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(test)]
+        if self.refresh_lock.try_lock().is_err() {
+            let notify = self.refresh_waiter_entered.lock().clone();
+            if let Some(notify) = notify {
+                notify.notify_waiters();
             }
         }
-
-        // Ensure loaded_at_ms advances strictly monotonically even across same-ms refreshes so
-        // downstream snapshot watchers (e.g. ban_cache invalidation) never skip consecutive refreshes.
-        let monotonic_ms = self
-            .last_snapshot_ms
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
-                Some(now_ms.max(prev.saturating_add(1)))
-            })
-            .map(|prev| now_ms.max(prev.saturating_add(1)))
-            .unwrap_or_else(|_| now_ms.max(1));
-        loaded.snapshot.loaded_at_ms = monotonic_ms;
-        let snap = Arc::new(loaded.snapshot);
-
-        self.device_bans.clear();
-        for (k, v) in loaded.device_bans {
-            self.device_bans.insert(k, v);
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if skip_if_warm && self.bans_warm.load(Ordering::Acquire) {
+            return Ok(self.snapshot.load_full());
         }
-        self.session_bans.clear();
-        for (k, v) in loaded.session_bans {
-            self.session_bans.insert(k, v);
+        if !skip_if_warm
+            && self.last_applied_ticket.load(Ordering::Acquire) >= my_ticket
+            && self.bans_warm.load(Ordering::Acquire)
+        {
+            return Ok(self.snapshot.load_full());
         }
-        self.device_aliases.clear();
-        for (k, v) in loaded.device_aliases {
-            self.device_aliases.insert(k, v);
-        }
-        self.bans_warm.store(true, Ordering::Release);
-        self.snapshot.store(Arc::clone(&snap));
 
-        Ok(snap)
+        for attempt in 0..MAX_STALE_REFRESH_RETRIES {
+            let batch_ticket = self.refresh_ticket.load(Ordering::Acquire);
+            let ban_epoch_before = self.ban_write_epoch.load(Ordering::Acquire);
+            let inv_epoch_before = self.invalidation_epoch.load(Ordering::Acquire);
+
+            let now_ms = current_time_ms();
+            let now_iso_str = ms_to_iso(now_ms);
+            let mut loaded = match &self.db {
+                StoreDatabase::Postgres(pool) => {
+                    load_risk_state_pg(pool, &now_iso_str, now_ms).await?
+                }
+            };
+            #[cfg(test)]
+            self.load_count.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            {
+                let pause = self.after_load_pause.lock().take();
+                if let Some(pause) = pause {
+                    pause.entered.notify_one();
+                    pause.release.notified().await;
+                }
+            }
+            if !loaded.distill_rules_row_present {
+                if let Some(disk_rules) = self
+                    .distill_rules_root
+                    .as_deref()
+                    .and_then(load_disk_distill_rules)
+                {
+                    loaded.snapshot.distill_rules = disk_rules;
+                }
+            }
+
+            let monotonic_ms = self
+                .last_snapshot_ms
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+                    Some(now_ms.max(prev.saturating_add(1)))
+                })
+                .map(|prev| now_ms.max(prev.saturating_add(1)))
+                .unwrap_or_else(|_| now_ms.max(1));
+            loaded.snapshot.loaded_at_ms = monotonic_ms;
+            let snap = Arc::new(loaded.snapshot);
+
+            let (ban_changed, inv_changed) = {
+                let _ban_guard = self.ban_cache_lock.lock();
+                let ban_changed = self.ban_write_epoch.load(Ordering::Acquire) != ban_epoch_before;
+                let inv_changed =
+                    self.invalidation_epoch.load(Ordering::Acquire) != inv_epoch_before;
+                if !ban_changed && !inv_changed {
+                    self.device_bans.clear();
+                    for (k, v) in loaded.device_bans {
+                        self.device_bans.insert(k, v);
+                    }
+                    self.session_bans.clear();
+                    for (k, v) in loaded.session_bans {
+                        self.session_bans.insert(k, v);
+                    }
+                    self.device_aliases.clear();
+                    for (k, v) in loaded.device_aliases {
+                        self.device_aliases.insert(k, v);
+                    }
+                    self.bans_warm.store(true, Ordering::Release);
+                    self.snapshot.store(Arc::clone(&snap));
+                    self.last_applied_ticket
+                        .store(batch_ticket, Ordering::Release);
+                    return Ok(snap);
+                }
+                if attempt + 1 >= MAX_STALE_REFRESH_RETRIES {
+                    self.bans_warm.store(false, Ordering::Release);
+                    if !inv_changed {
+                        self.snapshot.store(Arc::clone(&snap));
+                        return Ok(snap);
+                    }
+                    return Ok(self.snapshot.load_full());
+                }
+                (ban_changed, inv_changed)
+            };
+            let _ = (ban_changed, inv_changed);
+        }
+
+        Ok(self.snapshot.load_full())
     }
 
     fn effective_ban_steps_min(&self) -> Vec<u64> {
@@ -505,7 +601,7 @@ impl RiskDataStore for RiskSnapshotStore {
     ) -> Result<Option<BanRecord>, StoreError> {
         if !self.bans_warm.load(Ordering::Acquire) {
             tracing::debug!(target: "gateway_risk::ban_reload", "refreshing cold ban index");
-            let _ = self.refresh_all().await;
+            let _ = self.refresh_all_inner(true).await;
         }
         let now_ms = current_time_ms();
         let found = self.lookup_ban_in_memory(principal, now_ms);
@@ -715,26 +811,29 @@ impl RiskDataStore for RiskSnapshotStore {
                 }
             };
 
-            if let Some((skey, _)) = opt_sess {
-                let sess_ban = BanRecord {
-                    scope: CompactString::const_new("session"),
-                    key: CompactString::from(skey.as_str()),
-                    reason: reason.clone(),
-                    http_status: 400,
-                    expires_at_ms: sess_expires_at_ms,
-                };
-                self.device_bans.insert(skey, sess_ban);
-            }
-
             let ban = BanRecord {
                 scope: CompactString::const_new("device"),
                 key: CompactString::from(device_key.as_str()),
-                reason,
+                reason: reason.clone(),
                 http_status: 400,
                 expires_at_ms,
             };
-            self.device_bans.insert(device_key, ban.clone());
-            self.bans_warm.store(true, Ordering::Release);
+            {
+                let _ban_guard = self.ban_cache_lock.lock();
+                self.ban_write_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Some((skey, _)) = opt_sess {
+                    let sess_ban = BanRecord {
+                        scope: CompactString::const_new("session"),
+                        key: CompactString::from(skey.as_str()),
+                        reason,
+                        http_status: 400,
+                        expires_at_ms: sess_expires_at_ms,
+                    };
+                    self.device_bans.insert(skey, sess_ban);
+                }
+                self.device_bans.insert(device_key, ban.clone());
+                self.bans_warm.store(true, Ordering::Release);
+            }
             let prefixes = vec![
                 "risk:bans:device:".to_string(),
                 "risk:bans:session:".to_string(),
@@ -831,8 +930,12 @@ impl RiskDataStore for RiskSnapshotStore {
                 http_status: 400,
                 expires_at_ms: sess_expires_at_ms,
             };
-            self.device_bans.insert(session_key, ban.clone());
-            self.bans_warm.store(true, Ordering::Release);
+            {
+                let _ban_guard = self.ban_cache_lock.lock();
+                self.ban_write_epoch.fetch_add(1, Ordering::AcqRel);
+                self.device_bans.insert(session_key, ban.clone());
+                self.bans_warm.store(true, Ordering::Release);
+            }
             let prefixes = vec![
                 "risk:bans:device:".to_string(),
                 "risk:bans:session:".to_string(),
@@ -955,8 +1058,12 @@ impl RiskDataStore for RiskSnapshotStore {
             http_status: 400,
             expires_at_ms: effective_exp_ms,
         };
-        self.device_bans.insert(subject_key, ban.clone());
-        self.bans_warm.store(true, Ordering::Release);
+        {
+            let _ban_guard = self.ban_cache_lock.lock();
+            self.ban_write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.device_bans.insert(subject_key, ban.clone());
+            self.bans_warm.store(true, Ordering::Release);
+        }
         let prefixes = vec!["risk:bans:device:".to_string()];
         let _ = self
             .cache
@@ -2775,5 +2882,332 @@ mod tests {
             "loaded scoped ban for tenant A must never match tenant B"
         );
         store.close();
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_all_cannot_overwrite_newer_settings_or_bans() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false, "policy_mode": "enforce"}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(false))
+        );
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *store.after_load_pause.lock() = Some(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        let future_iso = ms_to_iso(now_ms + 600_000);
+        let dev_key = risk_subject_key("user:u-race", "device", "dev-race-1").unwrap();
+        let sess_key = risk_subject_key("user:u-race", "session", "sess-race-1").unwrap();
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true, "policy_mode": "enforce"}).to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, reason, subject_kind, identity_value, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, 'req-race', 'race_ban', 'device', 'dev-race-1', 1, $3)",
+                &[&dev_key, &now_iso, &future_iso],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO refusal_session_blocks (
+                    session_id, first_seen_at, last_seen_at, hit_count, reason
+                 ) VALUES ($1, $2, $2, 0, 'race_sess_ban')",
+                &[&sess_key, &now_iso],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let waiter_entered = Arc::new(tokio::sync::Notify::new());
+        *store.refresh_waiter_entered.lock() = Some(Arc::clone(&waiter_entered));
+        let queued = waiter_entered.notified();
+        tokio::pin!(queued);
+        queued.as_mut().enable();
+        let s2 = Arc::clone(&store);
+        let mut t2 = tokio::spawn(async move { s2.refresh_all().await });
+
+        let t2_result = tokio::select! {
+            res = &mut t2 => Some(res),
+            () = &mut queued => None,
+        };
+        *store.refresh_waiter_entered.lock() = None;
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+        let snap2 = match t2_result {
+            Some(res) => res.unwrap().unwrap(),
+            None => t2.await.unwrap().unwrap(),
+        };
+        assert_eq!(
+            snap2.jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+
+        let final_snap = store.refusal_policy_snapshot();
+        assert_eq!(
+            final_snap.jev_config.get("enabled"),
+            Some(&serde_json::json!(true)),
+            "stale refresh overwrote newer jev_intercept setting"
+        );
+        let dev_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-race")),
+            device_id: Some(CompactString::const_new("dev-race-1")),
+            ..Default::default()
+        };
+        assert!(
+            store.lookup_ban_in_memory(&dev_principal, now_ms).is_some(),
+            "stale refresh overwrote newer device ban"
+        );
+        let sess_principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-race")),
+            session_id: Some(CompactString::const_new("sess-race-1")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .lookup_ban_in_memory(&sess_principal, now_ms)
+                .is_some(),
+            "stale refresh overwrote newer session ban"
+        );
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_interleaving_with_record_violation_preserves_new_ban() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *store.after_load_pause.lock() = Some(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let principal = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u-interleave")),
+            device_id: Some(CompactString::const_new("dev-interleave-1")),
+            session_id: Some(CompactString::const_new("sess-interleave-1")),
+            ..Default::default()
+        };
+        let now_ms = current_time_ms();
+        let recorded = store
+            .record_violation(ViolationEvent {
+                principal: principal.clone(),
+                request_id: CompactString::const_new("req-interleave-1"),
+                kind: CompactString::const_new("refusal_guard"),
+                detail: None,
+                rule_id: None,
+                occurred_at_ms: now_ms,
+            })
+            .await
+            .unwrap();
+        assert!(recorded.is_some());
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+
+        assert!(
+            store.lookup_ban_in_memory(&principal, now_ms).is_some(),
+            "in-flight refresh_all wiped out newly committed ban"
+        );
+        assert!(store.bans_warm.load(Ordering::Acquire));
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_all_interleaving_with_invalidate_local_caches_reloads_fresh_state() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": false}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+        store.refresh_all().await.unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *store.after_load_pause.lock() = Some(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered.notified().await;
+
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&serde_json::json!({"enabled": true}).to_string()],
+            )
+            .await
+            .unwrap();
+        drop(client);
+        store.invalidate_local_caches();
+
+        release.notify_one();
+        t1.await.unwrap().unwrap();
+
+        assert_eq!(
+            store.refusal_policy_snapshot().jev_config.get("enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(store.bans_warm.load(Ordering::Acquire));
+
+        store.close();
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_all_coalesces_under_slow_load_and_handles_cancellation() {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig {
+                refresh_interval: Duration::ZERO,
+                ..RiskStoreConfig::default()
+            },
+        );
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *store.after_load_pause.lock() = Some(RefreshPause {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let s_abort = Arc::clone(&store);
+        let t_abort = tokio::spawn(async move { s_abort.refresh_all().await });
+        entered.notified().await;
+        t_abort.abort();
+        let _ = t_abort.await;
+
+        let snap = store.refresh_all().await.unwrap();
+        assert!(snap.loaded_at_ms > 0);
+
+        store.load_count.store(0, Ordering::Release);
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        let release2 = Arc::new(tokio::sync::Notify::new());
+        *store.after_load_pause.lock() = Some(RefreshPause {
+            entered: Arc::clone(&entered2),
+            release: Arc::clone(&release2),
+        });
+
+        let s1 = Arc::clone(&store);
+        let t1 = tokio::spawn(async move { s1.refresh_all().await });
+        entered2.notified().await;
+
+        let waiter_entered = Arc::new(tokio::sync::Notify::new());
+        *store.refresh_waiter_entered.lock() = Some(Arc::clone(&waiter_entered));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let w = waiter_entered.notified();
+            tokio::pin!(w);
+            w.as_mut().enable();
+            let s = Arc::clone(&store);
+            handles.push(tokio::spawn(async move { s.refresh_all().await }));
+            w.await;
+        }
+        *store.refresh_waiter_entered.lock() = None;
+
+        release2.notify_one();
+        t1.await.unwrap().unwrap();
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            store.load_count.load(Ordering::Acquire),
+            2,
+            "8 concurrent waiters must coalesce into a single follow-up PG load"
+        );
+
+        store.close();
+        pg.cleanup().await;
     }
 }
