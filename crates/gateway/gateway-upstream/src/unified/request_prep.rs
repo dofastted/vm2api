@@ -3511,6 +3511,26 @@ mod siwc_target_channel_tests {
             TargetChannel::CodexOAuth
         );
     }
+
+    #[test]
+    fn revoked_siwc_keeps_an_enabled_dual_slot_on_codex_oauth() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            siwc_available: Some(false),
+            codex_credential_present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
+                None,
+            ),
+            TargetChannel::CodexOAuth
+        );
+    }
 }
 
 pub(super) fn resolve_gemini_target_channel_plan(
