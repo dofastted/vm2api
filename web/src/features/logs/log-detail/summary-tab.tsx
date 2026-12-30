@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
-import type { UsageLogRow } from '@/types/panel-usage-logs'
+import type { CooldownLogMeta, UsageLogRow } from '@/types/panel-usage-logs'
 import {
   AlertCircle,
   ArrowRight,
@@ -181,6 +181,102 @@ function isRiskAuditDetailKey(key: string) {
 
 function isCodexDegradedDetailKey(key: string) {
   return key.startsWith('codex_')
+}
+
+const COOLDOWN_DETAIL_KEYS = new Set([
+  'cooldown_source',
+  'cooldown_remaining_sec',
+  'cooldown_until',
+  'cooldown_until_ms',
+  'error_scope',
+])
+
+const COOLDOWN_SOURCE_LABELS: Record<string, string> = {
+  crag_local_gate: '槽位内核本地冷却门禁 (CRAG)',
+  principal_cooldown: '账号主冷却',
+}
+
+const COOLDOWN_SCOPE_LABELS: Record<string, string> = {
+  principal_cooldown: '账号主冷却（整号）',
+}
+
+function formatCooldownTimestamp(iso: string): string {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return iso
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function resolveCooldownMeta(
+  row: UsageLogRow,
+  success: boolean
+): CooldownLogMeta | null {
+  if (row.cooldown?.source) return row.cooldown
+  const rowDetails = row.errorDetails ?? null
+  const hasSignal = (d: UsageLogRow['errorDetails'] | null | undefined) =>
+    !!d &&
+    ((typeof d.cooldown_source === 'string' &&
+      d.cooldown_source.trim().length > 0) ||
+      d.error_scope === 'principal_cooldown')
+  const matchedAttempt = [...(row.providerChain ?? [])]
+    .reverse()
+    .find((item) => hasSignal(item.errorDetails))
+  const rowHas = hasSignal(rowDetails)
+  if (!rowHas && !matchedAttempt) return null
+
+  const aDetails = matchedAttempt?.errorDetails ?? null
+  const pickStr = (key: string): string | null => {
+    const rv = rowDetails?.[key]
+    if (typeof rv === 'string' && rv.trim()) return rv.trim()
+    const av = aDetails?.[key]
+    if (typeof av === 'string' && av.trim()) return av.trim()
+    return null
+  }
+  const pickPosNum = (key: string): number | null => {
+    for (const src of [rowDetails, aDetails]) {
+      const raw = src?.[key]
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return Math.round(raw)
+      }
+      if (typeof raw === 'string' && raw.trim()) {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed)
+      }
+    }
+    return null
+  }
+  const scope = pickStr('error_scope')
+  const source =
+    pickStr('cooldown_source') ??
+    (scope === 'principal_cooldown' ? 'principal_cooldown' : null)
+  if (!source) return null
+
+  const remainingSec =
+    pickPosNum('cooldown_remaining_sec') ?? pickPosNum('retry_after_sec')
+  const rawUntil = pickStr('cooldown_until')
+  let until: string | null = null
+  let untilEstimated = false
+  if (rawUntil && Number.isFinite(Date.parse(rawUntil))) {
+    until = new Date(Date.parse(rawUntil)).toISOString()
+  } else if (remainingSec != null) {
+    const baseIso =
+      matchedAttempt?.completedAt ?? matchedAttempt?.startedAt ?? row.createdAt
+    const baseMs = Date.parse(baseIso)
+    if (Number.isFinite(baseMs)) {
+      until = new Date(baseMs + remainingSec * 1000).toISOString()
+      untilEstimated = true
+    }
+  }
+  return {
+    source,
+    scope,
+    remainingSec,
+    until,
+    untilEstimated,
+    attemptNumber: matchedAttempt?.attemptNumber ?? null,
+    switched: success || matchedAttempt?.action === 'switch',
+  }
 }
 
 const RISK_BUCKET_LABELS: Record<string, string> = {
@@ -459,10 +555,12 @@ export function SummaryTab({
   )
   const cacheRate = actualCacheRate(row)
   const totalCost = row.actualCostUsd
+  const cooldown = resolveCooldownMeta(row, success)
   const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
+      !(cooldown && COOLDOWN_DETAIL_KEYS.has(key)) &&
       !(
         key === 'gemini_lineage_telemetry' &&
         success &&
@@ -1194,6 +1292,79 @@ export function SummaryTab({
                   <ArrowRight className='size-3' aria-hidden='true' />
                 </Link>
               </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {cooldown ? (
+        <div className='space-y-2' data-slot='cooldown-summary-card'>
+          <SectionTitle
+            icon={Clock}
+            color={cooldown.switched ? 'text-amber-600' : 'text-rose-600'}
+          >
+            {cooldown.switched
+              ? '本地冷却命中（已尝试改派）'
+              : '本地冷却拒绝（未发往上游）'}
+          </SectionTitle>
+          <div
+            className={cn(
+              'space-y-2 rounded-lg border p-3 text-xs',
+              cooldown.switched
+                ? 'border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/20'
+                : 'border-rose-300/80 bg-rose-50/70 dark:border-rose-800/70 dark:bg-rose-950/20'
+            )}
+          >
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <Badge
+                variant='outline'
+                className='text-[11px] font-medium'
+                data-slot='cooldown-source-badge'
+              >
+                来源：
+                {COOLDOWN_SOURCE_LABELS[cooldown.source] ?? cooldown.source}
+              </Badge>
+              <Badge variant='outline' className='font-mono text-[10px]'>
+                {cooldown.source}
+              </Badge>
+              {cooldown.scope ? (
+                <Badge variant='outline' className='text-[11px]'>
+                  作用域：
+                  {COOLDOWN_SCOPE_LABELS[cooldown.scope] ?? cooldown.scope}
+                </Badge>
+              ) : null}
+              {cooldown.attemptNumber != null ? (
+                <Badge variant='outline' className='font-mono text-[10px]'>
+                  尝试 #{cooldown.attemptNumber}
+                </Badge>
+              ) : null}
+            </div>
+            <div className='space-y-1.5 pt-0.5'>
+              {cooldown.until ? (
+                <BillingRow label='冷却截止时间'>
+                  <span data-slot='cooldown-until-value' title={cooldown.until}>
+                    {formatCooldownTimestamp(cooldown.until)}
+                  </span>
+                  <span className='ml-2 text-[11px] text-muted-foreground'>
+                    ({cooldown.until}
+                    {cooldown.untilEstimated ? ' · 按剩余时长推算' : ''})
+                  </span>
+                </BillingRow>
+              ) : null}
+              {cooldown.remainingSec != null ? (
+                <BillingRow label='触发时剩余冷却'>
+                  <span data-slot='cooldown-remaining-value'>
+                    {formatDuration(cooldown.remainingSec * 1000)} (
+                    {cooldown.remainingSec}s)
+                  </span>
+                </BillingRow>
+              ) : null}
+            </div>
+            {cooldown.source === 'crag_local_gate' ? (
+              <p className='text-[11px] text-muted-foreground'>
+                本次 429
+                由槽位内核本地冷却门禁直接返回，请求未发往上游；冷却窗口源自该账号此前触发的上游限流。
+              </p>
             ) : null}
           </div>
         </div>

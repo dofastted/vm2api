@@ -552,4 +552,125 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       /class="[^"]*text-amber-800[^"]*" data-codex-degraded="true"|data-codex-degraded="true"[^>]*text-amber-800/
     )
   })
+
+  it('renders local cooldown source, scope, remaining duration, and deadline on summary tab and deduplicates raw badges (#4988)', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 429,
+            upstreamStatus: 429,
+            finalState: 'rejected',
+            errorCode: 'rate_limit_error',
+            errorMessage:
+              'principal upstream rate limit active; retry after 577s',
+            upstreamType: 'rate_limit_error',
+            cooldown: {
+              source: 'crag_local_gate',
+              scope: 'principal_cooldown',
+              remainingSec: 577,
+              until: '2026-12-23T10:09:37.000Z',
+              untilEstimated: false,
+              attemptNumber: 1,
+              switched: false,
+            },
+            errorDetails: {
+              cooldown_source: 'crag_local_gate',
+              error_scope: 'principal_cooldown',
+              cooldown_remaining_sec: 577,
+              cooldown_until: '2026-12-23T10:09:37.000Z',
+            },
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('data-slot="cooldown-summary-card"')
+    expect(html).toContain('本地冷却拒绝（未发往上游）')
+    expect(html).toContain('槽位内核本地冷却门禁 (CRAG)')
+    expect(html).toContain('crag_local_gate')
+    expect(html).toContain('账号主冷却（整号）')
+    expect(html).toContain('2026-12-23T10:09:37.000Z')
+    expect(html).toContain('577s')
+    expect(html).not.toContain('cooldown_source=crag_local_gate')
+    expect(html).not.toContain('cooldown_remaining_sec=577')
+    expect(html).not.toContain('error_scope=principal_cooldown')
+  })
+
+  it('derives cooldown summary fallback from providerChain attempt details when row.cooldown is absent (#4988)', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorMessage: null,
+            upstreamType: null,
+            errorOwner: null,
+            errorDetails: null,
+            cooldown: null,
+            providerChain: [
+              {
+                attemptNumber: 1,
+                vmId: 'vm-1',
+                vmName: 'Slot 1',
+                accountId: 'acc-1',
+                providerName: 'a@example.com',
+                model: 'claude-fable-5-2',
+                selectionReason: 'sticky',
+                upstreamStatus: 429,
+                errorScope: 'upstream',
+                errorCode: 'rate_limit_error',
+                upstreamType: 'rate_limit_error',
+                errorDetails: {
+                  cooldown_source: 'crag_local_gate',
+                  error_scope: 'principal_cooldown',
+                  cooldown_remaining_sec: 439,
+                },
+                terminalState: 'switch',
+                action: 'switch',
+                downstreamCommitted: false,
+                waitMs: 0,
+                queueWaitMs: 0,
+                schedulingMs: 0,
+                ttftMs: null,
+                latencyMs: 120,
+                startedAt: '2026-12-23T10:02:18.000Z',
+                completedAt: '2026-12-23T10:02:18.000Z',
+              },
+            ],
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('data-slot="cooldown-summary-card"')
+    expect(html).toContain('本地冷却命中（已尝试改派）')
+    expect(html).toContain('2026-12-23T10:09:37.000Z')
+    expect(html).toContain('按剩余时长推算')
+    expect(html).toContain('439s')
+    expect(html).not.toContain('错误信息')
+  })
+
+  it('does not render cooldown card for plain upstream 429 without local cooldown markers', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 429,
+            upstreamStatus: 429,
+            errorCode: 'rate_limit_error',
+            errorMessage: 'rate limit exceeded',
+            upstreamType: 'rate_limit_error',
+            errorDetails: { upstream_status: 429 },
+            cooldown: null,
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(html).not.toContain('data-slot="cooldown-summary-card"')
+  })
 })
