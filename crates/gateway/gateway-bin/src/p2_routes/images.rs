@@ -401,10 +401,27 @@ async fn handle_images_inner(
             );
         }
     };
+    // Validate explicit models before SSE can commit a 200 or edits can fetch remote images.
+    // An omitted model still follows the key/pool's default provider.
     let model = body["model"].as_str().map(str::trim).unwrap_or_default();
+    let gemini = is_gemini_routed_image_model(model);
+    if body.get("model").is_some()
+        && !gemini
+        && gateway_ir::canonical_image_tool_model(model).is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "invalid_image_model",
+                "message": "The Images endpoint requires a supported image model."
+            }})),
+        )
+            .into_response();
+    }
     // A Gemini image is answered as JSON even for `stream: true`, so it cannot be kept alive.
-    let streams =
-        body["stream"] == true && !model.is_empty() && !is_gemini_routed_image_model(model);
+    let streams = body["stream"] == true && !model.is_empty() && !gemini;
     let keepalive = if streams {
         let routing = dp.fleet_store.routing_for_vendor(routing.clone(), "openai");
         gateway_upstream::plan_image_keepalive(None, &parts.headers, &routing.raw)

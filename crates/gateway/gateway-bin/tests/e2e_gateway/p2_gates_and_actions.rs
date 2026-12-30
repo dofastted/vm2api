@@ -1761,6 +1761,44 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let png_magic = &[0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
     let gif_magic = b"GIF89a\x01\x00\x01\x00";
 
+    // A text model must not reach either image kernel, even for streaming or multipart requests.
+    let codex_before = codex_captured.lock().unwrap().len();
+    let gemini_before = gem_captured.lock().unwrap().len();
+    let generate = |model: Value, stream: bool| {
+        Request::post("/v1/images/generations")
+            .header("x-api-key", raw_all)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model": model, "prompt": "draw", "stream": stream}).to_string(),
+            ))
+    };
+    for req in [
+        generate(json!("gpt-6.2-sol"), false),
+        generate(json!("unknown-model"), true),
+        generate(json!("gpt-image-unknown"), false),
+        generate(json!("   "), false),
+        generate(json!(false), false),
+        Request::post("/v1/images/edits")
+            .header("x-api-key", raw_all)
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=bndry1")
+            .body(Body::from(build_multipart(png_magic, "gpt-6.2-sol"))),
+        Request::post("/v1/images/edits")
+            .header("x-api-key", raw_all)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"model":"gemini-2.5-pro","prompt":"edit","image":"https://example.invalid/edit.png"}"#,
+            )),
+    ] {
+        let (status, _, reply) =
+            resp_json_and_status(app.clone().oneshot(req.unwrap()).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(reply["error"]["type"], "invalid_request_error");
+        assert_eq!(reply["error"]["code"], "invalid_image_model");
+        assert_eq!(reply["error"]["param"], "model");
+    }
+    assert_eq!(codex_captured.lock().unwrap().len(), codex_before);
+    assert_eq!(gem_captured.lock().unwrap().len(), gemini_before);
+
     let (st_codex_gif, _, v_codex_gif) = resp_json_and_status(
         app.clone()
             .oneshot(
