@@ -2644,7 +2644,7 @@ async fn collect_siwc_stream(mut response: GatewayStreamResponse) -> Bytes {
 
 #[tokio::test]
 async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_only_usage() {
-    let stream_body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-siwc\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-siwc\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n";
+    let stream_body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-siwc\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-siwc\",\"call_id\":\"call-siwc\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc-siwc\",\"delta\":\"{}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-siwc\",\"call_id\":\"call-siwc\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-siwc\",\"output_index\":1,\"content_index\":0,\"delta\":\"hello\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n";
     let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
         (StatusCode::OK, "text/event-stream", stream_body),
         (
@@ -2691,6 +2691,7 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
         other => panic!("expected SIWC stream, got {other:?}"),
     };
     assert!(String::from_utf8_lossy(&streamed).contains("hello"));
+    assert!(String::from_utf8_lossy(&streamed).contains("function_call"));
     assert_eq!(
         logs.take_usage_rows().len(),
         1,
