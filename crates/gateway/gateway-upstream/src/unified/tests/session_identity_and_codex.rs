@@ -3178,6 +3178,151 @@ async fn siwc_capability_preflight_keeps_dual_credential_slot_as_ordinary_codex(
     ordinary_server.abort();
 }
 
+#[test]
+fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
+    let (runner, _, _) = codex_two_slot_runner_with_stores_modes(
+        String::new(),
+        String::new(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({}),
+        Arc::new(QaTestAuthStore),
+        Arc::new(super::support::CaptureLogSink::new()),
+        true,
+        true,
+    );
+    let base = runner.engine().config_snapshot().raw.clone();
+    let node_a = base.nodes[0].clone();
+    let node_b = base.nodes[1].clone();
+    let member_a = base.pools[0].members[0].clone();
+    let member_b = base.pools[0].members[1].clone();
+    let request = |pool_id: &str| AcquireRequest {
+        origin_pool_id: pool_id.into(),
+        model: "gpt-5".into(),
+        model_family: ModelFamily::Openai,
+        protocol: "openai-responses".into(),
+        session_id: "siwc-capability-candidate-test".into(),
+        ..Default::default()
+    };
+    let pure_siwc = || {
+        Arc::new(gateway_store::VmRuntimeRecord {
+            node_key: node_a.node_key.clone(),
+            siwc_present: true,
+            siwc_enabled: true,
+            siwc_global_enabled: Some(true),
+            schedulable: true,
+            ..Default::default()
+        })
+    };
+    let dual_siwc_disabled = || {
+        Arc::new(gateway_store::VmRuntimeRecord {
+            node_key: node_b.node_key.clone(),
+            siwc_present: true,
+            siwc_enabled: false,
+            codex_credential_present: true,
+            schedulable: true,
+            ..Default::default()
+        })
+    };
+
+    let mut unrelated_provider_config = base.clone();
+    let mut claude = node_a.clone();
+    claude.node_key = "claude_vm:unrelated".into();
+    claude.node_type = NodeType::ClaudeVm;
+    claude.provider = Provider::Anthropic;
+    let mut gemini = node_b.clone();
+    gemini.node_key = "gemini_env:unrelated".into();
+    gemini.node_type = NodeType::GeminiEnv;
+    gemini.provider = Provider::Google;
+    let mut current_members = vec![member_a.clone()];
+    let mut claude_member = member_a.clone();
+    claude_member.node_key = claude.node_key.clone();
+    claude_member.node_type = NodeType::ClaudeVm;
+    claude_member.node_id = "unrelated".into();
+    current_members.push(claude_member);
+    let mut gemini_member = member_b.clone();
+    gemini_member.node_key = gemini.node_key.clone();
+    gemini_member.node_type = NodeType::GeminiEnv;
+    gemini_member.node_id = "unrelated".into();
+    current_members.push(gemini_member);
+    unrelated_provider_config.nodes.extend([claude, gemini]);
+    unrelated_provider_config.pools = vec![PoolConfig {
+        id: "current-siwc".into(),
+        members: current_members,
+        ..Default::default()
+    }];
+    let unrelated_snapshot =
+        scheduler_core::snapshot::IndexedSnapshot::from_config(unrelated_provider_config);
+    let unrelated_request = request("current-siwc");
+    let vms = vec![pure_siwc()];
+    assert!(siwc_request_has_current_candidate(
+        &unrelated_snapshot,
+        &unrelated_request,
+        &vms,
+        &[],
+        true,
+        0,
+    ));
+    assert!(!siwc_request_has_current_candidate(
+        &unrelated_snapshot,
+        &unrelated_request,
+        &vms,
+        &[],
+        false,
+        0,
+    ));
+
+    let mut other_pool_config = base.clone();
+    other_pool_config.pools = vec![
+        PoolConfig {
+            id: "current-siwc".into(),
+            members: vec![member_a.clone()],
+            ..Default::default()
+        },
+        PoolConfig {
+            id: "other-codex".into(),
+            members: vec![member_b.clone()],
+            ..Default::default()
+        },
+    ];
+    let other_pool_snapshot =
+        scheduler_core::snapshot::IndexedSnapshot::from_config(other_pool_config);
+    let other_pool_request = request("current-siwc");
+    let other_pool_vms = vec![
+        pure_siwc(),
+        Arc::new(gateway_store::VmRuntimeRecord {
+            node_key: node_b.node_key.clone(),
+            codex_credential_present: true,
+            schedulable: true,
+            ..Default::default()
+        }),
+    ];
+    assert!(!siwc_request_has_current_candidate(
+        &other_pool_snapshot,
+        &other_pool_request,
+        &other_pool_vms,
+        &[],
+        false,
+        0,
+    ));
+
+    let mut dual_config = base;
+    dual_config.pools = vec![PoolConfig {
+        id: "current-siwc".into(),
+        members: vec![member_a, member_b],
+        ..Default::default()
+    }];
+    let dual_snapshot = scheduler_core::snapshot::IndexedSnapshot::from_config(dual_config);
+    let dual_request = request("current-siwc");
+    assert!(siwc_request_has_current_candidate(
+        &dual_snapshot,
+        &dual_request,
+        &[pure_siwc(), dual_siwc_disabled()],
+        &[],
+        false,
+        0,
+    ));
+}
+
 #[tokio::test]
 async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rotation() {
     let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
