@@ -134,6 +134,9 @@ fn message(code: &str, action: &str) -> &'static str {
         "crag_subscription_storage_unavailable" => {
             "Check the host subscription data directory before retrying."
         }
+        "crag_subscription_busy" => {
+            "Another host subscription operation is in progress. Wait a moment and retry."
+        }
         "crag_subscription_host_package_unready" => {
             "Install or restore the trusted CRAG host package before retrying."
         }

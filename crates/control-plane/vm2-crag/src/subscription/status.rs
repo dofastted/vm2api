@@ -234,7 +234,7 @@ impl HostSubscription {
                     let attempt: CragResult<Option<Value>> = async {
                         let key = self.optional_credential(&host_id)?;
                         let remote = self
-                            .authority("status", &host_id, key.as_deref(), None, false)
+                            .authority("status", &host_id, key.as_deref(), None, true)
                             .await?;
                         if js::truthy(remote.get("entitlement")) {
                             let next = self.verify_rights(&host_id, &remote, None, None)?;
@@ -260,8 +260,16 @@ impl HostSubscription {
                         Ok(None)
                     }
                     .await;
-                    if let Ok(Some(v)) = attempt {
-                        return Ok(v);
+                    match attempt {
+                        Ok(Some(v)) => return Ok(v),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Some(r) = e.recovery.filter(|r| r != "unavailable") {
+                                credential_recovery = Some(r);
+                            } else if e.code == "auth_forbidden" {
+                                credential_recovery = Some("not_activated".into());
+                            }
+                        }
                     }
                 }
             }

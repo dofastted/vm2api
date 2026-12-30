@@ -24,6 +24,12 @@ use std::sync::{Arc, Mutex};
 pub(crate) const NOW_S: i64 = 1_760_000_000;
 const EXPIRES_S: i64 = NOW_S + 30 * 86_400;
 
+#[derive(Clone, Debug)]
+pub(crate) enum MockFault {
+    Network,
+    Http(u16, Option<&'static str>),
+}
+
 #[derive(Default)]
 struct State {
     slots: Vec<Value>,
@@ -40,9 +46,18 @@ struct State {
     offline: bool,
     slot_limit: u64,
     revision: u64,
+    expires_s: Option<i64>,
     roster: Vec<(String, RosterEntry)>,
     issued: u64,
     calls: Vec<String>,
+    /// `(action, host_id)` of every Authority call in order.
+    call_hosts: Vec<(String, String)>,
+    /// Host IDs owned by another machine: Authority rejects any request for them with 403 `auth_forbidden`.
+    forbidden_hosts: std::collections::HashSet<String>,
+    /// When true, every Authority call returns 403 `auth_forbidden` regardless of `host_id`.
+    reject_all_forbidden: bool,
+    /// Optional fault injected for all Authority calls (takes precedence over normal answer).
+    fault: Option<MockFault>,
 }
 
 pub(crate) struct World {
@@ -155,6 +170,32 @@ impl World {
         self.state().offline = offline;
     }
 
+    pub(crate) fn forbid_host(&self, host_id: &str) {
+        self.state().forbidden_hosts.insert(host_id.to_string());
+    }
+
+    pub(crate) fn reject_all_forbidden(&self, reject: bool) {
+        self.state().reject_all_forbidden = reject;
+    }
+
+    pub(crate) fn set_fault(&self, fault: Option<MockFault>) {
+        self.state().fault = fault;
+    }
+
+    pub(crate) fn set_expires_s(&self, expires_s: Option<i64>) {
+        self.state().expires_s = expires_s;
+    }
+
+    pub(crate) fn call_hosts(&self) -> Vec<(String, String)> {
+        self.state().call_hosts.clone()
+    }
+
+    pub(crate) fn clear_calls(&self) {
+        let mut s = self.state();
+        s.calls.clear();
+        s.call_hosts.clear();
+    }
+
     pub(crate) fn set_status(&self, vm: &str, status: &str) {
         for v in self.state().slots.iter_mut().filter(|v| v["id"] == vm) {
             v["status"] = status.into();
@@ -260,6 +301,7 @@ impl State {
         if self.slot_limit == 0 {
             return json!({});
         }
+        let expires = self.expires_s.unwrap_or(EXPIRES_S);
         let roster: Vec<Value> = self
             .roster
             .iter()
@@ -267,15 +309,19 @@ impl State {
             .collect();
         let code = json!({
             "revision": self.revision, "slot_limit": self.slot_limit,
-            "expires_at": EXPIRES_S, "roster": roster,
+            "expires_at": expires, "roster": roster,
         });
         json!({
             "entitlement": code.to_string(), "revision": self.revision,
-            "expires_at": EXPIRES_S, "slot_limit": self.slot_limit,
+            "expires_at": expires, "slot_limit": self.slot_limit,
         })
     }
 
     fn answer(&mut self, action: &str, body: &Value) -> Result<Value, (u16, &'static str)> {
+        let host_id = body["host_id"].as_str().unwrap_or("");
+        if self.reject_all_forbidden || self.forbidden_hosts.contains(host_id) {
+            return Err((403, "auth_forbidden"));
+        }
         match action {
             "bind" => {
                 if self.roster.len() as u64 >= self.slot_limit {
@@ -306,6 +352,14 @@ impl State {
                 self.revision += 1;
                 Ok(self.rights())
             }
+            "claim-by-order" | "redeem" => {
+                if self.slot_limit == 0 {
+                    self.slot_limit = 2;
+                }
+                self.revision += 1;
+                Ok(self.rights())
+            }
+            "recover" => Ok(json!({ "recovered": true })),
             _ => Ok(self.rights()),
         }
     }
@@ -324,6 +378,26 @@ impl Fetch for World {
                 Some(m) => format!("{action}:{m}"),
                 None => action.clone(),
             });
+            s.call_hosts.push((
+                action.clone(),
+                body["host_id"].as_str().unwrap_or("").to_string(),
+            ));
+            if let Some(fault) = s.fault.clone() {
+                return match fault {
+                    MockFault::Network => Err(FetchError::Connect("network unreachable".into())),
+                    MockFault::Http(status, code) => {
+                        let reply = match code {
+                            Some(c) => json!({ "ok": false, "error": { "code": c } }),
+                            None => json!({ "ok": false }),
+                        };
+                        Ok(FetchResponse {
+                            status,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: reply.to_string().into_bytes(),
+                        })
+                    }
+                };
+            }
             let (status, reply) = if s.offline {
                 (503, json!({}))
             } else {
@@ -535,7 +609,16 @@ impl LicenseBackend for World {
     fn host_package_digest(&self) -> CragResult<String> {
         Ok("c".repeat(64))
     }
-    fn standard_enrollment(&self, _: &TargetIds, _: bool) -> CragResult<Map<String, Value>> {
-        Ok(Map::new())
+    fn standard_enrollment(&self, ids: &TargetIds, _: bool) -> CragResult<Map<String, Value>> {
+        let mut m = Map::new();
+        m.insert(
+            "payload_key_id".into(),
+            Value::String(ids.payload_key_id.clone()),
+        );
+        m.insert(
+            "issuer_public_key_id".into(),
+            Value::String(ids.issuer_id.clone()),
+        );
+        Ok(m)
     }
 }

@@ -345,6 +345,10 @@ mod tests {
                 post(crate::handlers::slots::sched::schedulable),
             )
             .route(
+                "/api/panel/vms/{id}/siwc/enabled",
+                post(crate::handlers::slots::sched::siwc_enabled),
+            )
+            .route(
                 "/api/panel/vms/{id}",
                 axum::routing::patch(crate::handlers::slots::patch::patch_vm),
             )
@@ -657,5 +661,51 @@ mod tests {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body["error"]["code"], "siwc_terms_storage_unavailable");
         }
+    }
+
+    #[tokio::test]
+    async fn admin_can_toggle_one_siwc_slot_without_touching_the_batch_import_route() {
+        let root = lifecycle_root("toggle");
+        let state = state_with(Arc::new(MemorySettings::new()), Some(siwc_slots(&root)));
+        let router = test_router(state.clone());
+        let auth = AuthContext::master();
+
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/panel/vms/vm-siwc/siwc/enabled",
+            json!({"enabled": true}),
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["enabled"], true);
+
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/panel/vms/vm-siwc/siwc/enabled",
+            json!({"enabled": false}),
+            &auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["enabled"], false);
+
+        let records = state
+            .slots
+            .as_ref()
+            .expect("test slots")
+            .lifecycle
+            .as_ref()
+            .expect("test lifecycle")
+            .deps
+            .store
+            .read("vm-siwc")
+            .expect("read slot")
+            .expect("slot exists");
+        let stored = vm2_slot::json_bridge::to_serde(&JsValue::Object(records));
+        assert_eq!(stored.pointer("/codex/siwc/enabled"), Some(&json!(false)));
+        std::fs::remove_dir_all(root).expect("remove test directory");
     }
 }

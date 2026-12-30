@@ -10,6 +10,8 @@ import {
   cragHostMigrateErrors,
   cragOrderClaimErrors,
   cragSubscriptionErrors,
+  describeClaimOrRedeemAuthForbidden,
+  describeRebuildIdentityFailure,
 } from './crag-subscription-errors'
 import {
   cragHostOrdersQueryOptions,
@@ -98,18 +100,34 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         }
       }
     } catch (error) {
-      setNotice({
-        text:
-          (isApiError(error) &&
-            // 迁移路径下 not_found / redeem_unavailable 的含义与别处不同，
-            // 先查它独有的文案，再回落到按码索引的通用表。
-            ((action === 'claim-by-order' &&
-              cragOrderClaimErrors[error.code]) ||
-              (action === 'migrate' && cragHostMigrateErrors[error.code]) ||
-              cragSubscriptionErrors[error.code])) ||
-          '无法确认订阅操作，请检查连接后重试。',
-        error: true,
-      })
+      if (action === 'rebuild-identity') {
+        setNotice({
+          text: describeRebuildIdentityFailure(error, 'crag-v2'),
+          error: true,
+        })
+      } else if (
+        action === 'claim-by-order' &&
+        isApiError(error) &&
+        error.code === 'auth_forbidden'
+      ) {
+        setNotice({
+          text: describeClaimOrRedeemAuthForbidden(error, 'claim', 'crag-v2'),
+          error: true,
+        })
+      } else {
+        setNotice({
+          text:
+            (isApiError(error) &&
+              // 迁移路径下 not_found / redeem_unavailable 的含义与别处不同，
+              // 先查它独有的文案，再回落到按码索引的通用表。
+              ((action === 'claim-by-order' &&
+                cragOrderClaimErrors[error.code]) ||
+                (action === 'migrate' && cragHostMigrateErrors[error.code]) ||
+                cragSubscriptionErrors[error.code])) ||
+            '无法确认订阅操作，请检查连接后重试。',
+          error: true,
+        })
+      }
     } finally {
       await Promise.all([
         qc.invalidateQueries({ queryKey: options.queryKey }),

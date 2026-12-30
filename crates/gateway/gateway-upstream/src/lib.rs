@@ -23,6 +23,7 @@ pub mod prompt_translation;
 pub mod quota_headers;
 mod reply_injection;
 pub mod routing_gates;
+pub mod siwc;
 mod tool_history;
 pub mod unified;
 
@@ -46,6 +47,7 @@ pub use pricing::*;
 pub use prompt_translation::*;
 pub use quota_headers::*;
 pub use routing_gates::*;
+pub use siwc::*;
 pub use unified::*;
 
 #[cfg(test)]

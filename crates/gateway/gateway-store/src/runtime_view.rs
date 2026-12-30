@@ -14,6 +14,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1085,6 +1086,20 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .map(CompactString::from)
     };
+    let codex_credential_present = is_codex
+        && (obj.get("codex").is_some_and(|codex| {
+            codex.get("has_access").and_then(Value::as_bool) == Some(true)
+                || codex.get("has_refresh").and_then(Value::as_bool) == Some(true)
+                || codex
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+                || codex
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+        }) || obj.get("has_token").and_then(Value::as_bool) == Some(true)
+            || obj.get("has_refresh").and_then(Value::as_bool) == Some(true));
 
     let plan_tier = if is_codex {
         // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
@@ -1426,6 +1441,24 @@ pub fn parse_vm_runtime_record(
     } else {
         None
     };
+    let siwc = obj.get("codex").and_then(|codex| codex.get("siwc"));
+    let siwc_present = siwc.is_some_and(Value::is_object);
+    let siwc_enabled = siwc
+        .and_then(|metadata| metadata.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let siwc_global_enabled = Some(
+        routing
+            .pointer("/codex/siwc/enabled")
+            .and_then(Value::as_bool)
+            != Some(false),
+    );
+    let siwc_available = siwc.map(|metadata| {
+        !matches!(
+            metadata.get("refresh_error").and_then(Value::as_str),
+            Some("reauth_required" | "subscription_sharing_user_not_eligible")
+        )
+    });
     let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
     let format_home_for_os = |user: &str, os: &str| -> String {
         match os {
@@ -1563,6 +1596,11 @@ pub fn parse_vm_runtime_record(
         credentials_file,
         account_id,
         plan_tier,
+        siwc_present,
+        siwc_enabled,
+        siwc_global_enabled,
+        codex_credential_present,
+        siwc_available,
         proxy_id,
         proxy_url,
         proxy_ready,
@@ -2039,6 +2077,7 @@ fn synthesize_vm_record_from_overlay(
         dataplane: resolve_vm_dataplane(None, routing),
         kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
+        codex_credential_present: is_codex_platform && overlay.account_id.is_some(),
         proxy_ready: true,
         schedulable: overlay.schedulable.unwrap_or(true),
         ..Default::default()

@@ -72,25 +72,43 @@ function invalidateGeminiOrders(qc: ReturnType<typeof useQueryClient>) {
 function Alert({
   children,
   action,
+  secondaryAction,
 }: {
   children: ReactNode
   action?: { label: string; onClick: () => void }
+  secondaryAction?: { label: string; onClick: () => void }
 }) {
   return (
     <div
       role='alert'
-      className='flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2 text-sm text-destructive'
+      className='flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm text-destructive'
     >
-      <div className='min-w-0 flex-1 basis-72'>{children}</div>
-      {action ? (
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          onClick={action.onClick}
-        >
-          {action.label}
-        </Button>
+      <div className='min-w-0 flex-1 basis-64'>{children}</div>
+      {action || secondaryAction ? (
+        <div className='flex flex-wrap items-center gap-2'>
+          {action ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='min-h-9 pointer-coarse:min-h-11'
+              onClick={action.onClick}
+            >
+              {action.label}
+            </Button>
+          ) : null}
+          {secondaryAction ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              className='min-h-9 pointer-coarse:min-h-11'
+              onClick={secondaryAction.onClick}
+            >
+              {secondaryAction.label}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   )
@@ -110,6 +128,13 @@ function HostAlerts({
 }) {
   const fault = host?.credential_recovery ?? geminiHost?.credential_recovery
   const syncing = host?.state === 'sync_pending' || geminiHost?.sync_pending
+  const hasQuota = host
+    ? host.state === 'active' || host.state === 'expired'
+    : geminiHost
+      ? geminiHost.active || geminiHost.revision != null
+      : false
+  const canAutoRecover =
+    !hasQuota && (fault === 'host_id_collision' || fault === 'not_activated')
   return (
     <>
       {managedContainers > 0 ? (
@@ -120,9 +145,22 @@ function HostAlerts({
         </Alert>
       ) : null}
       {fault ? (
-        <Alert action={{ label: '去处理', onClick: () => onTool('identity') }}>
-          {cragCredentialRecoveryFaults[fault] ??
-            cragSubscriptionErrors.auth_forbidden}
+        <Alert
+          action={
+            canAutoRecover
+              ? { label: '去取回订阅', onClick: () => onTool('claim') }
+              : { label: '去处理', onClick: () => onTool('identity') }
+          }
+          secondaryAction={
+            canAutoRecover
+              ? { label: '手动重建标识', onClick: () => onTool('identity') }
+              : undefined
+          }
+        >
+          {canAutoRecover
+            ? '检测到本机设备标识与其他机器冲突（常见于克隆镜像未重置 /etc/machine-id）。直接点「去取回订阅」输入原订单号或兑换码，系统会自动更换本机标识并完成取回。'
+            : (cragCredentialRecoveryFaults[fault] ??
+              cragSubscriptionErrors.auth_forbidden)}
         </Alert>
       ) : null}
       {syncing ? (

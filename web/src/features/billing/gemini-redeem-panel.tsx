@@ -23,6 +23,7 @@ import { Label } from '@/components/ui/label'
 import { BlockLeave } from '@/components/block-leave'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import { describeRebuildIdentityFailure } from '@/features/vm/crag-subscription-errors'
 
 type SubscriptionRedeemResult = {
   active: boolean
@@ -114,11 +115,7 @@ export default function GeminiRedeemPanel({
       )
       onRedeemed()
     } catch (failure) {
-      setRebuildError(
-        isApiError(failure) && isDisplayableRedeemError(failure.code)
-          ? failure.message
-          : '重建设备标识失败，请稍后重试。'
-      )
+      setRebuildError(describeRebuildIdentityFailure(failure, 'craggemini'))
     } finally {
       rebuildingRef.current = false
       setRebuilding(false)
@@ -186,8 +183,8 @@ export default function GeminiRedeemPanel({
       setError({
         message:
           isApiError(failure) && isDisplayableRedeemError(failure.code)
-            ? recovery === 'host_id_collision'
-              ? '检测到本机 CRAGGemini 设备标识与其他主机冲突（常见于克隆镜像未重置 machine-id）。可点击下方「重建设备标识」后重新兑换。'
+            ? recovery === 'host_id_collision' || recovery === 'not_activated'
+              ? '检测到本机 CRAGGemini 设备标识与其他主机冲突（常见于克隆镜像未重置 machine-id）。请点击下方「重建设备标识」后重新兑换，或前往「凭订单号取回」恢复订阅。'
               : failure.message
             : '无法确认兑换结果，请重试。',
         code: isApiError(failure) ? failure.code : undefined,
@@ -295,7 +292,8 @@ export default function GeminiRedeemPanel({
                     {error.requestId ? `（请求 ID：${error.requestId}）` : ''}
                   </p>
                   {error.code === 'auth_forbidden' &&
-                  error.recovery === 'host_id_collision' ? (
+                  (error.recovery === 'host_id_collision' ||
+                    error.recovery === 'not_activated') ? (
                     <Button
                       type='button'
                       size='sm'

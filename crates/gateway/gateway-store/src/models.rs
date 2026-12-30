@@ -802,6 +802,24 @@ pub struct VmRuntimeRecord {
     pub credentials_file: Option<PathBuf>,
     pub account_id: Option<CompactString>,
     pub plan_tier: Option<CompactString>,
+    /// SIWC metadata exists on the slot record. Tokens remain in the slot-local credential file.
+    #[serde(default)]
+    pub siwc_present: bool,
+    /// Administrator-selected SIWC transport mode for this slot.
+    #[serde(default)]
+    pub siwc_enabled: bool,
+    /// Fleet-wide SIWC switch from routing.json. `None` keeps compatibility with synthetic records
+    /// that predate this field and follows the default-enabled routing behavior.
+    #[serde(default)]
+    pub siwc_global_enabled: Option<bool>,
+    /// A normal Codex OAuth credential is present alongside the optional SIWC credential.
+    /// This is kept separate from `account_id`, which is also populated for SIWC-only slots.
+    #[serde(default)]
+    pub codex_credential_present: bool,
+    /// Whether the SIWC credential can currently be used. `None` preserves legacy records whose
+    /// metadata did not carry an inference failure marker.
+    #[serde(default)]
+    pub siwc_available: Option<bool>,
     #[serde(default)]
     pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,
