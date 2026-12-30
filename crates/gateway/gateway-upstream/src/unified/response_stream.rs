@@ -114,9 +114,13 @@ impl UnifiedRawStream {
         ))
     }
 
-    pub(super) async fn abort_gemini_turn_for_failover(&mut self) {
+    pub(super) async fn abort_gemini_turn_for_failover(
+        &mut self,
+    ) -> Option<crate::gemini_turn::TurnAbortOutcome> {
         if let Self::Gemini(body) = self {
-            body.abort_for_failover().await;
+            body.abort_for_failover().await
+        } else {
+            None
         }
     }
 }

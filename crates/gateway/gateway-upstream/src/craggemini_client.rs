@@ -8,8 +8,12 @@ use crate::cluster_direct::{
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN, HEADER_MAX_REQUEST_BYTES};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
-use crate::gemini_turn::{CANCEL_LIMIT, GeminiBody, TurnPool, TurnTarget, blocked, digest};
+use crate::gemini_turn::{
+    CANCEL_LIMIT, GeminiBody, TurnAbortOutcome, TurnPool, TurnSessionBusyInfo, TurnTarget, blocked,
+    digest,
+};
 use bytes::Bytes;
+use compact_str::CompactString;
 use gateway_platform::OutboundRequest;
 use gateway_platform::gemini_native::GeminiNativePayload;
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
@@ -230,6 +234,155 @@ fn is_local_first_byte_timeout(err: &GatewayError) -> bool {
 fn is_kernel_first_byte_timeout_body(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     text.contains("\"first_byte_timeout\"") || text.contains("native first byte timed out")
+}
+
+/// Original upstream failure captured before `gemini_submission_uncertain` replaces the
+/// dispatch error, so callers that stop failover (because the session lock is retained after an
+/// unconfirmed cancel) can return the first real error instead of masking it with busy 503.
+#[derive(Clone, Debug)]
+pub(crate) struct GeminiUncertainOriginError {
+    pub http_status: u16,
+    pub code: CompactString,
+    pub message: String,
+    pub is_timeout: bool,
+}
+
+/// Turn-isolation telemetry returned alongside `dispatch_turn_with_maintenance` so retry
+/// classification distinguishes host admission busy, active session turn busy, and an
+/// unconfirmed cancellation whose session lock remains quarantined until TTL expiry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GeminiTurnDispatchMeta {
+    pub session_turn_busy: Option<TurnSessionBusyInfo>,
+    pub abort_outcome: Option<TurnAbortOutcome>,
+    pub original_error: Option<GeminiUncertainOriginError>,
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+async fn extract_uncertain_origin_error(
+    result: Result<CragGeminiResponse, GatewayError>,
+) -> GeminiUncertainOriginError {
+    match result {
+        Ok(mut resp) => {
+            let status = resp.status;
+            let status_u16 = status.as_u16();
+            let default_code = match status_u16 {
+                408 | 504 => "upstream_timeout",
+                502 => "upstream_bad_gateway",
+                _ => "upstream_error",
+            };
+            let default_msg = format!(
+                "CRAGGemini returned HTTP {status_u16}{}",
+                status
+                    .canonical_reason()
+                    .map(|r| format!(" {r}"))
+                    .unwrap_or_default()
+            );
+            let bytes = match tokio::time::timeout(
+                Duration::from_millis(250),
+                resp.body.collect_bounded(MAX_MAINTENANCE_BODY_SNIFF_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                _ => Bytes::new(),
+            };
+            let (code, message) = if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                let err_obj = val.get("error");
+                let extracted_code = err_obj
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                    .or_else(|| {
+                        err_obj
+                            .and_then(|e| e.get("type"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        val.get("code").and_then(Value::as_str).filter(|s| {
+                            !s.trim().is_empty() && !s.chars().all(|c| c.is_ascii_digit())
+                        })
+                    })
+                    .or_else(|| {
+                        err_obj
+                            .and_then(|e| e.get("status"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or(default_code);
+                let extracted_msg = err_obj
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        val.get("message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        err_obj
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .map(|s| truncate_utf8_prefix(s.trim(), 512))
+                    .unwrap_or(default_msg);
+                (CompactString::new(extracted_code.trim()), extracted_msg)
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                let trimmed = text.trim();
+                let msg = if trimmed.is_empty() {
+                    default_msg
+                } else {
+                    truncate_utf8_prefix(trimmed, 512)
+                };
+                (CompactString::const_new(default_code), msg)
+            };
+            GeminiUncertainOriginError {
+                http_status: status_u16,
+                code,
+                message,
+                is_timeout: matches!(status_u16, 408 | 504),
+            }
+        }
+        Err(GatewayError::UpstreamTimeout(msg)) => GeminiUncertainOriginError {
+            http_status: 504,
+            code: CompactString::const_new("upstream_timeout"),
+            message: truncate_utf8_prefix(&msg, 512),
+            is_timeout: true,
+        },
+        Err(GatewayError::Upstream(msg)) => GeminiUncertainOriginError {
+            http_status: 502,
+            code: CompactString::const_new("upstream_connect_error"),
+            message: truncate_utf8_prefix(&msg, 512),
+            is_timeout: false,
+        },
+        Err(GatewayError::Blocked {
+            http_status,
+            code,
+            message,
+        }) => GeminiUncertainOriginError {
+            http_status,
+            code,
+            message: truncate_utf8_prefix(&message, 512),
+            is_timeout: matches!(http_status, 408 | 504),
+        },
+        Err(err) => GeminiUncertainOriginError {
+            http_status: err.http_status(),
+            code: CompactString::const_new("upstream_error"),
+            message: truncate_utf8_prefix(&err.to_string(), 512),
+            is_timeout: err.is_timeout(),
+        },
+    }
 }
 
 pub struct CragGeminiResponse<Body = CodexBodyStream> {
@@ -542,6 +695,17 @@ impl CragGeminiClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_turn_ttl_for_test(self, ttl: Duration) -> Self {
+        self.turns.set_ttl_for_test(ttl);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_lease_loss_after_for_test(&self, after: Option<Duration>) {
+        self.turns.set_local_lease_loss_after_for_test(after);
+    }
+
     pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
         self.direct_dialer.as_ref()
     }
@@ -713,10 +877,10 @@ impl CragGeminiClient {
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         sessions: &[String],
         defer_maintenance: bool,
-        mut session_turn_busy: Option<&mut bool>,
+        mut turn_meta: Option<&mut GeminiTurnDispatchMeta>,
     ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
-        if let Some(flag) = session_turn_busy.as_deref_mut() {
-            *flag = false;
+        if let Some(meta) = turn_meta.as_deref_mut() {
+            *meta = GeminiTurnDispatchMeta::default();
         }
         let mut turn = if binding.is_some_and(|entry| entry.api_key) {
             None
@@ -724,13 +888,18 @@ impl CragGeminiClient {
             extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
                 .ok_or_else(|| blocked("gemini_environment_required"))?;
             let session_keys: Vec<String> = sessions.iter().map(|s| digest(s)).collect();
-            match self.turns.claim_session_keys(session_keys).await {
+            let mut busy_info = None;
+            match self
+                .turns
+                .claim_session_keys_with_info(session_keys, Some(&mut busy_info))
+                .await
+            {
                 Ok(guard) => Some(guard),
                 Err(err) => {
                     if matches!(&err, GatewayError::Blocked { code, .. } if code == "gemini_operation_busy")
-                        && let Some(flag) = session_turn_busy
+                        && let Some(meta) = turn_meta
                     {
-                        *flag = true;
+                        meta.session_turn_busy = Some(busy_info.unwrap_or_default());
                     }
                     return Err(err);
                 }
@@ -767,7 +936,10 @@ impl CragGeminiClient {
                 biased;
                 _ = &mut guard.lost => {
                     if let Some(guard) = turn.take() {
-                        guard.abort_for_failover().await;
+                        let outcome = guard.abort_for_failover().await;
+                        if let Some(meta) = turn_meta {
+                            meta.abort_outcome = Some(outcome);
+                        }
                     }
                     return Err(blocked("gemini_turn_state_unavailable"));
                 }
@@ -787,14 +959,29 @@ impl CragGeminiClient {
             let first_byte_timeout = match &mut result {
                 Err(err) if is_local_first_byte_timeout(err) => Some((err.to_string(), false)),
                 Ok(response) if response.status == StatusCode::GATEWAY_TIMEOUT => {
-                    let mut body =
-                        std::mem::replace(&mut response.body, CodexBodyStream::Buffered(None));
-                    let bytes = body.collect_bounded(64 * 1024).await.unwrap_or_default();
-                    if is_kernel_first_byte_timeout_body(&bytes) {
-                        Some((String::from_utf8_lossy(&bytes).into_owned(), true))
-                    } else {
-                        response.body = CodexBodyStream::Buffered(Some(bytes));
-                        None
+                    match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        response.body.collect_bounded(64 * 1024),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => {
+                            if is_kernel_first_byte_timeout_body(&bytes) {
+                                Some((String::from_utf8_lossy(&bytes).into_owned(), true))
+                            } else {
+                                response.body = CodexBodyStream::Buffered(Some(bytes));
+                                None
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            response.body = CodexBodyStream::Buffered(None);
+                            None
+                        }
+                        Err(_) => {
+                            // Stalled/slow 504 body: keep `response.body` alive until `/cancel`
+                            // finishes (#5444), then fall through to uncertain submission.
+                            None
+                        }
                     }
                 }
                 _ => None,
@@ -804,7 +991,10 @@ impl CragGeminiClient {
                     if kernel_ended_turn {
                         guard.complete().await;
                     } else {
-                        guard.abort_for_failover().await;
+                        let outcome = guard.abort_for_failover().await;
+                        if let Some(meta) = turn_meta {
+                            meta.abort_outcome = Some(outcome);
+                        }
                     }
                 }
                 return Err(gemini_first_byte_timeout(message));
@@ -836,8 +1026,16 @@ impl CragGeminiClient {
                         );
                     }
                 }
-                if let Some(guard) = turn.take() {
-                    guard.abort_for_failover().await;
+                // Keep `result` (including any open response stream) alive until `/cancel`
+                // finishes so EOF never races ahead of explicit cancellation (#5444).
+                let abort_outcome = if let Some(guard) = turn.take() {
+                    Some(guard.abort_for_failover().await)
+                } else {
+                    None
+                };
+                if let Some(meta) = turn_meta {
+                    meta.abort_outcome = abort_outcome;
+                    meta.original_error = Some(extract_uncertain_origin_error(result).await);
                 }
                 return Err(blocked("gemini_submission_uncertain"));
             }

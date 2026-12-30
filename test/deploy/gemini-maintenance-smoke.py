@@ -48,17 +48,27 @@ def verify_default_agy_pin():
     patcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(patcher)
 
-    assert patcher.AGY_DEFAULT_VERSION == "1.6.0"
-    pin = patcher.AGY_SUPPORTED["1.6.0"]
-    assert pin["version"] == "1.6.0"
-    assert pin["archive_size"] == 129748436
+    assert patcher.AGY_DEFAULT_VERSION == "1.6.1"
+    pin = patcher.AGY_SUPPORTED["1.6.1"]
+    assert pin["version"] == "1.6.1"
+    assert pin["archive_size"] == 130971707
     assert pin["archive_sha512"] == (
+        "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0"
+    )
+    assert pin["binary_size"] == 369959912
+    assert pin["unpatched_sha256"] == "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
+    assert pin["patched_sha256"] == "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57"
+    assert patcher.pin_requires_patch(pin) is False
+    pin_160 = patcher.AGY_SUPPORTED["1.6.0"]
+    assert pin_160["version"] == "1.6.0"
+    assert pin_160["archive_size"] == 129748436
+    assert pin_160["archive_sha512"] == (
         "213ec4765c6d34a570a65755ab67ffb3f64888be7481e2359873aaaa828a99bda23e8b982375a560d05026b52fa12a4750e791b129b78659a35a4fc0669ca843"
     )
-    assert pin["binary_size"] == 366908392
-    assert pin["unpatched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
-    assert pin["patched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
-    assert patcher.pin_requires_patch(pin) is False
+    assert pin_160["binary_size"] == 366908392
+    assert pin_160["unpatched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
+    assert pin_160["patched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
+    assert patcher.pin_requires_patch(pin_160) is False
 
 
 def write_json(target, value):

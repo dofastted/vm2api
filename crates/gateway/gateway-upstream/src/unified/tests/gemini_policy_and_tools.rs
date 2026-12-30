@@ -4487,7 +4487,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     }
 
     // 2) An unconfirmed cancellation keeps the same session leased, blocking cross-account
-    //    replay until the lease expires.
+    //    replay until the lease expires, stops on hop 1 without futile busy thrash on genv-b,
+    //    and preserves the first real 504 error with Retry-After (#5501).
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::GatewayTimeout504;
         hits.lock().unwrap().clear();
@@ -4503,7 +4504,11 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         let UnifiedExecutionOutcome::Immediate(resp) = out else {
             panic!("expected immediate rejection while the session cancellation is unconfirmed");
         };
-        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            resp.headers.contains_key(http::header::RETRY_AFTER),
+            "retained session lock must advertise Retry-After"
+        );
         let recorded_hits = hits.lock().unwrap().clone();
         assert_eq!(
             recorded_hits
@@ -4532,16 +4537,16 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 .is_none(),
             "local uncertainty cannot penalize the account"
         );
-        assert!(
-            attempts
-                .lock()
-                .unwrap()
-                .iter()
-                .any(
-                    |a| a.error_code.as_deref() == Some("gemini_submission_uncertain")
-                        && a.action.as_deref() == Some("switch")
-                ),
-            "expected switch attempt row for gemini_submission_uncertain"
+        let rows = attempts.lock().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "must stop on hop 1 without futile hop 2 busy thrash: {rows:?}"
+        );
+        assert_eq!(rows[0].action.as_deref(), Some("stop"));
+        assert_eq!(
+            rows[0].upstream_type.as_deref(),
+            Some("gemini_submission_uncertain")
         );
     }
 
@@ -5034,7 +5039,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     }
 
     // 4) Pre-commit HTTP 200 empty stream EOF ("Gemini turn closed without a response"):
-    //    Must abort turn session and switch to `genv-b` for both streaming and non-streaming!
+    //    When cancellation is unconfirmed on a shared session, must stop on hop 1 without
+    //    replaying on genv-b, preserving the real 502 error + Retry-After for both stream & non-stream!
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::Empty200Eof;
         for (idx, stream_flag) in [true, false].into_iter().enumerate() {
@@ -5042,7 +5048,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             let mut bindings = BTreeMap::new();
             bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
             bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, _engine, _gemini_client, _usage, _attempts) = build_runner(bindings, true);
+            let (runner, _engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
             let out = runner
                 .execute_unified(make_gem_req(
                     &format!("req-empty-eof-{idx}"),
@@ -5053,10 +5059,19 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 .unwrap();
             match (stream_flag, out) {
                 (_, UnifiedExecutionOutcome::Immediate(ir)) => {
-                    assert_eq!(ir.status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(ir.status, StatusCode::BAD_GATEWAY);
+                    assert!(
+                        ir.headers.contains_key(http::header::RETRY_AFTER),
+                        "retained session lock must advertise Retry-After (stream={stream_flag})"
+                    );
                 }
                 other => panic!("unexpected outcome for stream={stream_flag}: {:?}", other.0),
             }
+            assert_eq!(
+                attempts.lock().unwrap().len(),
+                1,
+                "unconfirmed cancel must stop on hop 1 (stream={stream_flag})"
+            );
             let recorded_hits = hits.lock().unwrap().clone();
             assert_eq!(
                 recorded_hits
@@ -7772,4 +7787,1544 @@ fn gemini_wire_neutralizes_explicit_identity_across_protocols_and_keeps_tools() 
         assert_eq!(on["tools"], off["tools"], "{ep:?}");
         assert!(on["tools"].to_string().contains(tool_text), "{ep:?}");
     }
+}
+
+#[tokio::test]
+async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
+    use crate::CragGeminiClient;
+    use gateway_risk::UnifiedPreDispatchGate;
+    use gateway_store::FleetSnapshotStore;
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    #[derive(Clone)]
+    struct TwoSlotFleet {
+        vms: Vec<gateway_store::VmRuntimeRecord>,
+        first_byte_timeout_ms: Option<u64>,
+    }
+    impl FleetSnapshotStore for TwoSlotFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            let mut raw = json!({
+                "claude_code_only": false,
+                "gemini": { "waf_sanitizer": { "enabled": true } }
+            });
+            if let Some(ms) = self.first_byte_timeout_ms {
+                raw["failover"] = json!({ "first_byte_timeout_ms": ms });
+                raw["google"] = json!({ "scheduler": { "first_byte_timeout_ms": ms } });
+                raw["gemini"]["pool"] = json!({ "first_byte_timeout_ms": ms });
+            }
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw,
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms
+                .iter()
+                .find(|v| v.vm_id == vm_id)
+                .cloned()
+                .map(Arc::new)
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.iter().cloned().map(Arc::new).collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+            Vec::new()
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("test-internal-token"))
+        }
+    }
+    struct CaptureSink {
+        usage: Arc<Mutex<Vec<UsageLogRow>>>,
+        attempts: Arc<Mutex<Vec<gateway_store::RequestAttemptRow>>>,
+    }
+    #[async_trait::async_trait]
+    impl gateway_store::LogSink for CaptureSink {
+        fn enqueue_usage(&self, row: UsageLogRow) {
+            self.usage.lock().unwrap().push(row);
+        }
+        fn enqueue_attempt(&self, row: gateway_store::RequestAttemptRow) {
+            self.attempts.lock().unwrap().push(row);
+        }
+        fn enqueue_debug(&self, _: gateway_store::RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &gateway_store::InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(
+            &self,
+            _: Duration,
+        ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+            Ok(gateway_store::DrainStats::default())
+        }
+    }
+    struct StubLicense;
+    impl gateway_risk::CragLicenseVerifier for StubLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+    struct AllowAllRiskStore;
+    #[async_trait::async_trait]
+    impl gateway_store::RiskDataStore for AllowAllRiskStore {
+        fn refusal_policy_snapshot(&self) -> Arc<gateway_store::RefusalPolicySnapshot> {
+            Arc::new(gateway_store::RefusalPolicySnapshot::default())
+        }
+        async fn find_device_or_session_ban(
+            &self,
+            _: &gateway_store::RiskPrincipal,
+        ) -> Result<Option<gateway_store::BanRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn record_violation(
+            &self,
+            _: gateway_store::ViolationEvent,
+        ) -> Result<Option<gateway_store::BanRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn record_session_ban(
+            &self,
+            _: &gateway_store::RiskPrincipal,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<gateway_store::BanRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockSlotAMode {
+        BadGateway502,
+        BadGateway502PoolCapacity,
+        Stalled504Body,
+        DisconnectBeforeHeaders,
+        Empty200Eof,
+        HostAdmissionBusy,
+        HoldUntilNotified,
+    }
+
+    #[derive(Clone, Copy)]
+    struct MockControl {
+        mode: MockSlotAMode,
+        cancel_confirmed: bool,
+    }
+
+    struct TempDirCleanup(std::path::PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Keep UDS path well under macOS `SUN_LEN` (104 bytes) even with `/var/folders/...` TMPDIR.
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp_dir = std::env::temp_dir().join(format!("g5501-{short_id}"));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_cleanup = TempDirCleanup(tmp_dir.clone());
+    let sock_path = tmp_dir.join("cg.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let control = Arc::new(Mutex::new(MockControl {
+        mode: MockSlotAMode::BadGateway502,
+        cancel_confirmed: false,
+    }));
+    let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hold_entered = Arc::new(tokio::sync::Notify::new());
+    let hold_release = Arc::new(tokio::sync::Notify::new());
+
+    let control_ref = Arc::clone(&control);
+    let hits_ref = Arc::clone(&hits);
+    let hold_entered_ref = Arc::clone(&hold_entered);
+    let hold_release_ref = Arc::clone(&hold_release);
+    let uds_server = tokio::spawn(async move {
+        let ok_sse = concat!(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello from backup\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":9,\"totalTokenCount\":16}}}\n\n"
+        );
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let control_ref = Arc::clone(&control_ref);
+            let hits_ref = Arc::clone(&hits_ref);
+            let hold_entered_ref = Arc::clone(&hold_entered_ref);
+            let hold_release_ref = Arc::clone(&hold_release_ref);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let head_end = header_end.unwrap();
+                let first_line = String::from_utf8_lossy(&buf[..head_end])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                let body_bytes = &buf[head_end..head_end + content_length];
+                let cfg = *control_ref.lock().unwrap();
+
+                if path == "/infer-admit" {
+                    let admit: Value = serde_json::from_slice(body_bytes).unwrap_or_default();
+                    if matches!(cfg.mode, MockSlotAMode::HostAdmissionBusy)
+                        && admit["id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("genv-a"))
+                    {
+                        hits_ref.lock().unwrap().push(path);
+                        let body = r#"{"code":"gemini_operation_busy"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+                    let body = r#"{"allowed":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    return;
+                }
+
+                hits_ref.lock().unwrap().push(path.clone());
+                if path.ends_with("/cancel") {
+                    let body = if cfg.cancel_confirmed {
+                        r#"{"cancelled":true}"#
+                    } else {
+                        r#"{"cancelled":false}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    return;
+                }
+
+                if path.contains("/genv-a") {
+                    match cfg.mode {
+                        MockSlotAMode::BadGateway502 => {
+                            let body = r#"{"error":{"type":"bad_gateway","message":"upstream socks5h handshake timed out"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        MockSlotAMode::BadGateway502PoolCapacity => {
+                            let body = r#"{"error":{"code":"pool_capacity_exhausted","message":"upstream edge pool busy"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        MockSlotAMode::Stalled504Body => {
+                            // Send 504 headers with an incomplete body and hold the socket open
+                            // to verify the 504 sniff does not hang before `/cancel`.
+                            let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            return;
+                        }
+                        MockSlotAMode::DisconnectBeforeHeaders => {
+                            drop(stream);
+                            return;
+                        }
+                        MockSlotAMode::Empty200Eof => {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                        MockSlotAMode::HoldUntilNotified => {
+                            hold_entered_ref.notify_one();
+                            hold_release_ref.notified().await;
+                        }
+                        MockSlotAMode::HostAdmissionBusy => {}
+                    }
+                }
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_sse.len(),
+                    ok_sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let make_gem_node = |id: &str, tier: u16| BackendNodeConfig {
+        node_key: NodeKey::from(format!("gemini_env:{id}")),
+        node_type: NodeType::GeminiEnv,
+        node_id: CompactString::from(id),
+        provider: Provider::Google,
+        protocol: Some(CompactString::const_new("google")),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: tier,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let make_vm = |id: &str, proxy: &str| gateway_store::VmRuntimeRecord {
+        vm_id: CompactString::from(id),
+        node_key: NodeKey::from(format!("gemini_env:{id}")),
+        account_id: Some(CompactString::from(format!("{id}@example.com"))),
+        proxy_id: Some(CompactString::from(proxy)),
+        ..Default::default()
+    };
+    let valid_binding = |proxy: &str| scheduler_proto::GeminiTurnBinding {
+        credential_generation: None,
+        api_key: false,
+        resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
+    };
+
+    let build_runner_with_fbt =
+        |turn_ttl_override: Option<Duration>, first_byte_timeout_ms: Option<u64>| {
+            let clock = Arc::new(ManualClock::new(200_000));
+            let engine = Arc::new(SchedulerEngine::with_clock(
+                EngineOptions::default(),
+                Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+            ));
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-gem-5501"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![make_gem_node("genv-a", 9), make_gem_node("genv-b", 1)],
+                    gemini_turn_bindings: bindings,
+                    pools: vec![PoolConfig {
+                        id: CompactString::const_new("__virtual_gemini__"),
+                        members: vec![
+                            PoolMemberConfig {
+                                node_key: NodeKey::from("gemini_env:genv-a"),
+                                node_type: NodeType::GeminiEnv,
+                                node_id: CompactString::const_new("genv-a"),
+                                enabled: true,
+                                member_role: MemberRole::Active,
+                                weight_tier_override: None,
+                                sub_weight_override: None,
+                                prompt_mask_override: None,
+                                member_order: 1,
+                            },
+                            PoolMemberConfig {
+                                node_key: NodeKey::from("gemini_env:genv-b"),
+                                node_type: NodeType::GeminiEnv,
+                                node_id: CompactString::const_new("genv-b"),
+                                enabled: true,
+                                member_role: MemberRole::Active,
+                                weight_tier_override: None,
+                                sub_weight_override: None,
+                                prompt_mask_override: None,
+                                member_order: 2,
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            for node in engine.live_snapshot().nodes {
+                engine.observe_health(scheduler_proto::HealthObserveRequest {
+                    node_key: node.node_key,
+                    source: "model_test".into(),
+                    http_status: Some(200),
+                    ..Default::default()
+                });
+            }
+            let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(TwoSlotFleet {
+                vms: vec![make_vm("genv-a", "proxy-a"), make_vm("genv-b", "proxy-b")],
+                first_byte_timeout_ms,
+            });
+            let api_direct = Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            ));
+            let mut client =
+                CragGeminiClient::new(tmp_dir.clone(), Arc::clone(&fleet), Arc::clone(&api_direct))
+                    .with_host_socket(sock_path.clone())
+                    .with_craggemini_socket(sock_path.clone());
+            if let Some(ttl) = turn_ttl_override {
+                client = client.with_turn_ttl_for_test(ttl);
+            }
+            let gemini_client = Arc::new(client);
+            let usage = Arc::new(Mutex::new(Vec::new()));
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let billing = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
+            let runner = Arc::new(
+                FailoverRunner::new(
+                    Arc::clone(&engine),
+                    billing.clone(),
+                    Arc::clone(&fleet),
+                    Arc::new(CaptureSink {
+                        usage: Arc::clone(&usage),
+                        attempts: Arc::clone(&attempts),
+                    }),
+                    Arc::new(UnifiedPreDispatchGate::new(Arc::new(AllowAllRiskStore))),
+                    Arc::new(crate::crag_uds::CragUdsClient::new(
+                        tmp_dir.clone(),
+                        fleet,
+                        Arc::new(StubLicense),
+                    )),
+                    api_direct,
+                )
+                .with_gemini_client(Arc::clone(&gemini_client)),
+            );
+            (runner, engine, gemini_client, billing, usage, attempts)
+        };
+    let build_runner =
+        |turn_ttl_override: Option<Duration>| build_runner_with_fbt(turn_ttl_override, None);
+
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak-gem-5501"),
+        status: CompactString::const_new("active"),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+        ..Default::default()
+    };
+    let make_req = |req_id: &str, sess_id: Option<&str>, stream: bool| {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        if let Some(sid) = sess_id {
+            hdrs.insert("x-session-id", HeaderValue::from_str(sid).unwrap());
+        }
+        let body = json!({
+            "model": "gemini-2.5-pro",
+            "stream": stream,
+            "input": "Explain how session locks prevent duplicate execution on ambiguous 502."
+        });
+        UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            headers: hdrs,
+            raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+        }
+    };
+
+    async fn drain_ok_outcome(
+        out: UnifiedExecutionOutcome,
+        usage: &Arc<Mutex<Vec<UsageLogRow>>>,
+        expected_usage_len: usize,
+    ) -> String {
+        match out {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(
+                    resp.status,
+                    StatusCode::OK,
+                    "expected 200 OK, got {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                );
+                String::from_utf8_lossy(&resp.body).into_owned()
+            }
+            UnifiedExecutionOutcome::Stream(mut stream) => {
+                assert_eq!(stream.status, StatusCode::OK);
+                let mut collected = Vec::new();
+                while let Some(chunk) = stream.body_rx.recv().await {
+                    collected.extend_from_slice(&chunk);
+                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while usage.lock().unwrap().len() < expected_usage_len {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("stream background task must finalize usage row");
+                String::from_utf8_lossy(&collected).into_owned()
+            }
+            UnifiedExecutionOutcome::FallbackToNode => {
+                panic!("unexpected FallbackToNode outcome")
+            }
+        }
+    }
+
+    // Case 1: 502 after submit + unconfirmed cancel on explicit session (both stream & non-stream).
+    // Must stop on hop 1 (never dispatch genv-b), preserve the real 502 error (not 503 gemini_operation_busy),
+    // advertise Retry-After matching the retained lease TTL, distinguish diagnostics, and settle zero billing.
+    for stream_flag in [true, false] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+        let sess = format!("sess-5501-unconf-{stream_flag}");
+        let out = runner
+            .execute_unified(make_req(
+                &format!("req-5501-unconf-{stream_flag}"),
+                Some(&sess),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate terminal 502 for unconfirmed cancel (stream={stream_flag})");
+        };
+        let body_text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_GATEWAY,
+            "must preserve first real 502 error instead of 503 busy (stream={stream_flag}): {body_text}"
+        );
+        assert!(
+            !body_text.contains("gemini_operation_busy")
+                && !body_text.contains("Gemini turn unavailable"),
+            "must not mask real 502 with gemini_operation_busy (stream={stream_flag}): {body_text}"
+        );
+        assert!(
+            body_text.contains("socks5h handshake timed out"),
+            "must surface original 502 message (stream={stream_flag}): {body_text}"
+        );
+        let retry_after: u64 = resp
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("must emit Retry-After matching retained lease TTL");
+        assert!(
+            retry_after >= 60,
+            "Retry-After should reflect the retained 90s quarantine lease, got {retry_after}"
+        );
+        let recorded_hits = hits.lock().unwrap().clone();
+        assert_eq!(
+            recorded_hits
+                .iter()
+                .filter(|p| p.contains("/genv-a") && p.ends_with("/messages"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded_hits
+                .iter()
+                .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                .count(),
+            0,
+            "must not switch to genv-b when session lock is retained: {recorded_hits:?}"
+        );
+        {
+            let rows = attempts.lock().unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "must stop on hop 1 without futile hop 2 busy thrash: {rows:?}"
+            );
+            assert_eq!(rows[0].action.as_deref(), Some("stop"));
+            assert_eq!(rows[0].upstream_status, Some(502));
+            assert_eq!(
+                rows[0].upstream_type.as_deref(),
+                Some("gemini_submission_uncertain")
+            );
+            let details = rows[0].error_details_json.as_deref().unwrap_or("");
+            assert!(
+                details.contains("unconfirmed_cancel_quarantine")
+                    && details.contains("\"gemini_cancel_confirmed\":false")
+                    && details.contains("\"gemini_session_lock_retained\":true"),
+                "diagnostics must record unconfirmed cancel quarantine: {details}"
+            );
+        }
+        assert!(
+            engine
+                .transient_ban_snapshot("gemini_env:genv-a")
+                .1
+                .is_none(),
+            "uncertain submission must not transient-ban genv-a"
+        );
+        assert!(
+            billing.take_deltas().is_empty(),
+            "failed request must not bill"
+        );
+        assert_eq!(usage.lock().unwrap().len(), 1);
+        assert_eq!(usage.lock().unwrap()[0].status, Some(502));
+
+        // Follow-up request R2 on the SAME session while quarantined must return 503 with
+        // Retry-After matching remaining quarantine TTL (>1s) and quarantine diagnostics,
+        // without dispatching to either account.
+        hits.lock().unwrap().clear();
+        attempts.lock().unwrap().clear();
+        let r2 = runner
+            .execute_unified(make_req(
+                &format!("req-5501-r2-quarantined-{stream_flag}"),
+                Some(&sess),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(r2_resp) = r2 else {
+            panic!("R2 on quarantined session must be rejected with 503 busy");
+        };
+        assert_eq!(r2_resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        let r2_retry_after: u64 = r2_resp
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("quarantined R2 must include Retry-After");
+        assert!(
+            r2_retry_after >= 60,
+            "quarantined R2 Retry-After must match remaining lease TTL, got {r2_retry_after}"
+        );
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .all(|p| !p.ends_with("/messages")),
+            "quarantined R2 must not send /messages to any account"
+        );
+        {
+            let rows = attempts.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action.as_deref(), Some("stop"));
+            let details = rows[0].error_details_json.as_deref().unwrap_or("");
+            assert!(
+                details.contains("unconfirmed_cancel_quarantine"),
+                "R2 diagnostics must identify quarantine reason: {details}"
+            );
+        }
+        assert!(billing.take_deltas().is_empty(), "blocked R2 must not bill");
+
+        // An independent session must succeed immediately on the same runner!
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502,
+            cancel_confirmed: true,
+        };
+        let usage_before = usage.lock().unwrap().len();
+        let other = runner
+            .execute_unified(make_req(
+                &format!("req-5501-other-sess-{stream_flag}"),
+                Some(&format!("sess-5501-independent-{stream_flag}")),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let other_body = drain_ok_outcome(other, &usage, usage_before + 1).await;
+        assert!(
+            other_body.contains("hello from backup"),
+            "got: {other_body}"
+        );
+        assert_eq!(
+            billing.take_deltas().len(),
+            1,
+            "independent session must settle exactly once"
+        );
+    }
+
+    // Case 2: Lock expiry recovery (both stream & non-stream).
+    // With a short test TTL, same session is blocked before expiry and succeeds after expiry,
+    // settling billing exactly once for the succeeded retry.
+    for stream_flag in [true, false] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let ttl = Duration::from_millis(220);
+        let (runner, _engine, _gemini_client, billing, usage, _attempts) = build_runner(Some(ttl));
+        let sess = format!("sess-5501-expiry-{stream_flag}");
+
+        let first = runner
+            .execute_unified(make_req(
+                &format!("req-5501-exp-1-{stream_flag}"),
+                Some(&sess),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(first_resp) = first else {
+            panic!("first request must return immediate 502");
+        };
+        assert_eq!(first_resp.status, StatusCode::BAD_GATEWAY);
+        assert!(billing.take_deltas().is_empty());
+
+        // Before TTL expires, same session is still locked.
+        let before = runner
+            .execute_unified(make_req(
+                &format!("req-5501-exp-2-{stream_flag}"),
+                Some(&sess),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(before_resp) = before else {
+            panic!("retry before TTL expiry must be rejected");
+        };
+        assert_eq!(before_resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(billing.take_deltas().is_empty());
+
+        // After TTL expires, retrying the same session succeeds and settles once!
+        tokio::time::sleep(ttl + Duration::from_millis(60)).await;
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502,
+            cancel_confirmed: true,
+        };
+        let usage_before = usage.lock().unwrap().len();
+        let after = runner
+            .execute_unified(make_req(
+                &format!("req-5501-exp-3-{stream_flag}"),
+                Some(&sess),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let after_body = drain_ok_outcome(after, &usage, usage_before + 1).await;
+        assert!(
+            after_body.contains("hello from backup"),
+            "got: {after_body}"
+        );
+        assert_eq!(
+            billing.take_deltas().len(),
+            1,
+            "post-expiry retry must settle exactly once (stream={stream_flag})"
+        );
+    }
+
+    // Case 3: Confirmed cancel (`{"cancelled": true}`) on 502 -> immediate failover to genv-b
+    // succeeds (both stream & non-stream) and settles billing exactly once!
+    for stream_flag in [true, false] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502,
+            cancel_confirmed: true,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+        let sess = format!("sess-5501-confirmed-{stream_flag}");
+        let out = runner
+            .execute_unified(make_req(
+                &format!("req-5501-conf-{stream_flag}"),
+                Some(&sess),
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let body_text = drain_ok_outcome(out, &usage, 1).await;
+        assert!(
+            body_text.contains("hello from backup"),
+            "confirmed cancel must fail over to genv-b (stream={stream_flag}): {body_text}"
+        );
+        let recorded_hits = hits.lock().unwrap().clone();
+        assert_eq!(
+            recorded_hits
+                .iter()
+                .filter(|p| p.contains("/genv-a") && p.ends_with("/messages"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded_hits
+                .iter()
+                .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                .count(),
+            1
+        );
+        assert!(
+            attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.action.as_deref() == Some("switch") && a.upstream_status == Some(502))
+        );
+        assert_eq!(usage.lock().unwrap().len(), 1);
+        assert_eq!(usage.lock().unwrap()[0].status, Some(200));
+        assert_eq!(
+            billing.take_deltas().len(),
+            1,
+            "confirmed cancel failover must settle exactly once (stream={stream_flag})"
+        );
+    }
+
+    // Case 4: Confirmed NOT submitted (host admission 409 gemini_operation_busy) -> immediate
+    // failover to genv-b with host_admission_busy diagnostic, zero /cancel, settles once!
+    {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HostAdmissionBusy,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+        let out = runner
+            .execute_unified(make_req(
+                "req-5501-host-busy",
+                Some("sess-5501-host-busy"),
+                false,
+            ))
+            .await
+            .unwrap();
+        let body_text = drain_ok_outcome(out, &usage, 1).await;
+        assert!(body_text.contains("hello from backup"));
+        assert!(
+            !hits.lock().unwrap().iter().any(|p| p.ends_with("/cancel")),
+            "pre-submission rejection must not issue /cancel"
+        );
+        let rows = attempts.lock().unwrap();
+        assert!(rows.iter().any(|a| {
+            a.action.as_deref() == Some("switch")
+                && a.error_details_json
+                    .as_deref()
+                    .is_some_and(|d| d.contains("host_admission_busy"))
+        }));
+        assert_eq!(billing.take_deltas().len(), 1);
+    }
+
+    // Case 5: Kernel disconnect (before headers AND empty 200 EOF) across unconfirmed & confirmed
+    // cancel, both streaming & non-streaming!
+    for mode in [
+        MockSlotAMode::DisconnectBeforeHeaders,
+        MockSlotAMode::Empty200Eof,
+    ] {
+        for stream_flag in [true, false] {
+            // 5a) Unconfirmed cancel -> stop on hop 1, preserve 502, Retry-After, zero billing.
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: false,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, _engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-disc-unconf-{stream_flag}"),
+                    Some(&format!("sess-5501-disc-unconf-{stream_flag}")),
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("unconfirmed disconnect must terminate immediately (stream={stream_flag})");
+            };
+            let body_text = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status,
+                StatusCode::BAD_GATEWAY,
+                "unconfirmed disconnect must return real 502 (stream={stream_flag}): {body_text}"
+            );
+            assert!(
+                !body_text.contains("gemini_operation_busy"),
+                "must not mask disconnect with busy: {body_text}"
+            );
+            assert!(resp.headers.contains_key(http::header::RETRY_AFTER));
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0
+            );
+            assert!(billing.take_deltas().is_empty());
+            {
+                let usage_rows = usage.lock().unwrap();
+                assert_eq!(usage_rows.len(), 1);
+                let u_details = usage_rows[0].error_details.as_deref().unwrap_or("");
+                assert!(
+                    u_details.contains("unconfirmed_cancel_quarantine")
+                        && u_details.contains("\"gemini_cancel_confirmed\":false")
+                        && u_details.contains("\"gemini_session_lock_retained\":true"),
+                    "usage_logs.error_details must preserve quarantine diagnostics (stream={stream_flag}): {u_details}"
+                );
+            }
+
+            // 5b) Confirmed cancel -> immediate failover to genv-b succeeds, settles once!
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: true,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, _engine, _gemini_client, billing, usage, _attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-disc-conf-{stream_flag}"),
+                    Some(&format!("sess-5501-disc-conf-{stream_flag}")),
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let body_text = drain_ok_outcome(out, &usage, 1).await;
+            assert!(body_text.contains("hello from backup"));
+            assert_eq!(billing.take_deltas().len(), 1);
+        }
+    }
+
+    // Case 6: Concurrent requests on the SAME session:
+    // 6a) When an active turn holds the TurnPool lock (e.g. peer gateway or concurrent branch),
+    //     a concurrent request on the same session immediately receives 503 with Retry-After: 1
+    //     and `session_turn_active` diagnostics (distinguishable from quarantine), zero billing;
+    //     once the active turn finishes, retrying succeeds 200 OK and settles once.
+    // 6b) When two in-process requests share the same explicit session, SessionGate serializes
+    //     them cleanly and each completes 200 OK with one settlement apiece (no leaked lock).
+    {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, gemini_client, billing, usage, attempts) = build_runner(None);
+        let sess = "sess-5501-conc-active";
+        let scoped_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-5501"),
+            "",
+            sess,
+        );
+        let client_bg = Arc::clone(&gemini_client);
+        let vm_a = make_vm("genv-a", "proxy-a");
+        let bind_a = valid_binding("proxy-a");
+        let mut held_outbound = gateway_platform::OutboundRequest {
+            endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
+            headers: HeaderMap::new(),
+            payload: gateway_platform::gemini_native::GeminiNativePayload {
+                model: Some("gemini-2.5-pro".to_owned()),
+                contents: vec![json!({"role":"user","parts":[{"text":"hold active turn"}]})],
+                ..Default::default()
+            },
+            transport_envelope: Some(json!({"model":"gemini-2.5-pro","body":{"contents":[]}})),
+        };
+        let held_task = tokio::spawn(async move {
+            let mut resp = client_bg
+                .dispatch_turn(
+                    Some(&vm_a),
+                    &mut held_outbound,
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    Some(&bind_a),
+                    Some(&scoped_lock),
+                )
+                .await
+                .unwrap();
+            let _ = resp.body.collect_bounded(4096).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), hold_entered.notified())
+            .await
+            .expect("held turn must enter mock server");
+
+        let out2 = runner
+            .execute_unified(make_req("req-5501-conc-2", Some(sess), false))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
+            panic!("concurrent request 2 on active session must receive 503 busy");
+        };
+        assert_eq!(resp2.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp2
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "active concurrent session lock must advertise Retry-After: 1"
+        );
+        {
+            let rows = attempts.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action.as_deref(), Some("stop"));
+            let details = rows[0].error_details_json.as_deref().unwrap_or("");
+            assert!(
+                details.contains("session_turn_active")
+                    && !details.contains("unconfirmed_cancel_quarantine"),
+                "active concurrent busy must be distinguishable from quarantine: {details}"
+            );
+        }
+        assert!(billing.take_deltas().is_empty());
+
+        // Release the active turn; retrying the same session now succeeds and settles once!
+        hold_release.notify_one();
+        held_task.await.unwrap();
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HostAdmissionBusy,
+            cancel_confirmed: false,
+        };
+        let out_after = runner
+            .execute_unified(make_req("req-5501-conc-after", Some(sess), false))
+            .await
+            .unwrap();
+        let body_after = drain_ok_outcome(out_after, &usage, 2).await;
+        assert!(body_after.contains("hello from backup"));
+        assert_eq!(
+            billing.take_deltas().len(),
+            1,
+            "post-active retry must settle exactly once"
+        );
+
+        // 6b) Two concurrent in-process requests on the same explicit session serialize cleanly.
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed: false,
+        };
+        let (runner2, _engine2, _gc2, billing2, usage2, _attempts2) = build_runner(None);
+        let r_a = Arc::clone(&runner2);
+        let r_b = Arc::clone(&runner2);
+        let req_a = make_req("req-5501-ser-1", Some("sess-5501-ser"), false);
+        let req_b = make_req("req-5501-ser-2", Some("sess-5501-ser"), false);
+        let t_a = tokio::spawn(async move { r_a.execute_unified(req_a).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(2), hold_entered.notified())
+            .await
+            .expect("serialized req 1 must enter mock server");
+        let t_b = tokio::spawn(async move { r_b.execute_unified(req_b).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        hold_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), hold_entered.notified())
+            .await
+            .expect("serialized req 2 must enter mock server after req 1 finishes");
+        hold_release.notify_one();
+        let b1 = drain_ok_outcome(t_a.await.unwrap(), &usage2, 1).await;
+        let b2 = drain_ok_outcome(t_b.await.unwrap(), &usage2, 2).await;
+        assert!(b1.contains("hello from backup") && b2.contains("hello from backup"));
+        assert_eq!(
+            billing2.take_deltas().len(),
+            2,
+            "each serialized request must settle exactly once"
+        );
+    }
+
+    // Case 7: Stateless request (no shared session lock key):
+    // 7a) 502 (normal AND `pool_capacity_exhausted`) + unconfirmed cancel -> MUST stop on hop 1
+    //     (never fail over to genv-b because upstream may still be executing), preserve first real
+    //     502 error, emit NO fabricated Retry-After header (since no lock was retained), zero billing.
+    // 7b) 502 + confirmed cancel -> immediately fails over to genv-b, succeeds 200 OK, settles once.
+    // 7c) Pre-commit disconnect / empty 200 EOF + unconfirmed cancel (stream & non-stream) -> stops
+    //     on hop 1 with 502, NO fabricated Retry-After, zero billing; confirmed -> fails over, settles once.
+    // 7d) Local first-byte timeout (`504 first_byte_timeout`) + unconfirmed cancel -> stops on hop 1
+    //     with 504, NO fabricated Retry-After, zero billing.
+    for mode in [
+        MockSlotAMode::BadGateway502,
+        MockSlotAMode::BadGateway502PoolCapacity,
+    ] {
+        for stream_flag in [true, false] {
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: false,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-stateless-unconf-{stream_flag}"),
+                    None,
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!(
+                    "stateless 502 + unconfirmed cancel must stop on hop 1 (stream={stream_flag})"
+                );
+            };
+            let body_text = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status,
+                StatusCode::BAD_GATEWAY,
+                "stateless unconfirmed cancel must preserve real 502 (stream={stream_flag}): {body_text}"
+            );
+            assert!(
+                resp.headers.get(http::header::RETRY_AFTER).is_none(),
+                "stateless unconfirmed cancel with no retained lock must NOT fabricate Retry-After: {:?}",
+                resp.headers.get(http::header::RETRY_AFTER)
+            );
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0,
+                "stateless unconfirmed cancel must not fail over to genv-b"
+            );
+            {
+                let rows = attempts.lock().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].action.as_deref(), Some("stop"));
+                let details = rows[0].error_details_json.as_deref().unwrap_or("");
+                assert!(
+                    details.contains("\"gemini_cancel_confirmed\":false")
+                        && details.contains("\"gemini_session_lock_retained\":false")
+                        && !details.contains("gemini_retry_after_sec"),
+                    "stateless unconfirmed diagnostics mismatch: {details}"
+                );
+            }
+            assert!(
+                engine
+                    .transient_ban_snapshot("gemini_env:genv-a")
+                    .1
+                    .is_none()
+            );
+            assert!(billing.take_deltas().is_empty());
+            assert_eq!(usage.lock().unwrap().len(), 1);
+        }
+    }
+
+    // 7b) Stateless 502 + confirmed cancel -> immediate failover to genv-b succeeds, settles once!
+    for stream_flag in [true, false] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502,
+            cancel_confirmed: true,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, usage, _attempts) = build_runner(None);
+        let out = runner
+            .execute_unified(make_req(
+                &format!("req-5501-stateless-conf-{stream_flag}"),
+                None,
+                stream_flag,
+            ))
+            .await
+            .unwrap();
+        let body_text = drain_ok_outcome(out, &usage, 1).await;
+        assert!(body_text.contains("hello from backup"));
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("/genv-a") && p.ends_with("/messages"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            billing.take_deltas().len(),
+            1,
+            "stateless confirmed cancel failover must settle exactly once (stream={stream_flag})"
+        );
+    }
+
+    // 7c) Stateless pre-commit disconnect / empty 200 EOF (stream & non-stream):
+    //     unconfirmed stops on hop 1 with 502, NO Retry-After, zero billing; confirmed fails over.
+    for mode in [
+        MockSlotAMode::DisconnectBeforeHeaders,
+        MockSlotAMode::Empty200Eof,
+    ] {
+        for stream_flag in [true, false] {
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: false,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, _engine, _gemini_client, billing, _usage, attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-stateless-eof-unconf-{stream_flag}"),
+                    None,
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("stateless unconfirmed disconnect/EOF must stop on hop 1");
+            };
+            assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+            assert!(
+                resp.headers.get(http::header::RETRY_AFTER).is_none(),
+                "stateless unconfirmed disconnect/EOF must not fabricate Retry-After"
+            );
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0
+            );
+            assert!(billing.take_deltas().is_empty());
+
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: true,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, _engine, _gemini_client, billing, usage, _attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-stateless-eof-conf-{stream_flag}"),
+                    None,
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let body_text = drain_ok_outcome(out, &usage, 1).await;
+            assert!(body_text.contains("hello from backup"));
+            assert_eq!(billing.take_deltas().len(), 1);
+        }
+    }
+
+    // 7d) Stateless local first-byte timeout + unconfirmed cancel -> stops on hop 1 with 504,
+    //     NO fabricated Retry-After, zero billing.
+    {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, _usage, attempts) =
+            build_runner_with_fbt(None, Some(120));
+        let out = runner
+            .execute_unified(make_req("req-5501-stateless-fbt-unconf", None, true))
+            .await
+            .unwrap();
+        hold_release.notify_one();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("stateless unconfirmed local first-byte timeout must stop on hop 1");
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            resp.headers.get(http::header::RETRY_AFTER).is_none(),
+            "stateless unconfirmed local FBT must not fabricate Retry-After"
+        );
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                .count(),
+            0
+        );
+        assert!(billing.take_deltas().is_empty());
+    }
+
+    // Case 8: 502 whose upstream JSON carries `code: "pool_capacity_exhausted"` + unconfirmed
+    // cancel must NOT be rewritten into `429 pool_overloaded` with `Retry-After: 5`; it must
+    // preserve the real 502 error and the retained quarantine `Retry-After` TTL.
+    {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::BadGateway502PoolCapacity,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+        let out = runner
+            .execute_unified(make_req(
+                "req-5501-502-cap",
+                Some("sess-5501-502-cap"),
+                true,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!(
+                "expected immediate 502 on unconfirmed cancel with pool_capacity_exhausted body"
+            );
+        };
+        let body_text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_GATEWAY,
+            "502 gemini_submission_uncertain must not be rewritten into 429 pool_overloaded: {body_text}"
+        );
+        assert!(
+            body_text.contains("upstream edge pool busy"),
+            "must preserve original 502 message: {body_text}"
+        );
+        let retry_after: u64 = resp
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("must emit Retry-After matching retained lease TTL");
+        assert!(
+            retry_after >= 60,
+            "Retry-After must reflect retained 90s quarantine TTL (not 5s default), got {retry_after}"
+        );
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+        assert_eq!(usage.lock().unwrap().len(), 1);
+        assert!(billing.take_deltas().is_empty());
+    }
+
+    // Case 9: Stalled 504 response body + unconfirmed cancel must not hang before `/cancel`,
+    // must complete promptly (< 2s), stop on hop 1, and preserve 504 + quarantine Retry-After.
+    {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::Stalled504Body,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, _usage, attempts) = build_runner(None);
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.execute_unified(make_req(
+                "req-5501-stalled-504",
+                Some("sess-5501-stalled-504"),
+                true,
+            )),
+        )
+        .await
+        .expect("stalled 504 body must not hang past bounded sniff timeout")
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled 504 must abort promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate 504 on stalled 504 + unconfirmed cancel");
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        let retry_after: u64 = resp
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("stalled 504 quarantine must emit Retry-After");
+        assert!(retry_after >= 60, "expected >=60s TTL, got {retry_after}");
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+        assert!(
+            hits.lock().unwrap().iter().any(|p| p.ends_with("/cancel")),
+            "must still issue /cancel on stalled 504"
+        );
+        assert!(
+            hits.lock().unwrap().iter().all(|p| !p.contains("/genv-b")),
+            "must not fail over to genv-b when 504 cancel is unconfirmed"
+        );
+        assert!(billing.take_deltas().is_empty());
+    }
+
+    // Case 10: Local first-byte timeout (`504 first_byte_timeout`) with unconfirmed vs confirmed
+    // cancel: unconfirmed stops on hop 1 with 504 + quarantine Retry-After (zero transient ban,
+    // zero billing, R2 sees quarantined 503); confirmed fails over to genv-b and settles once.
+    for cancel_confirmed in [false, true] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, engine, _gemini_client, billing, usage, attempts) =
+            build_runner_with_fbt(None, Some(120));
+        let sess = format!("sess-5501-local-fbt-{cancel_confirmed}");
+        let req_fut = runner.execute_unified(make_req(
+            &format!("req-5501-local-fbt-{cancel_confirmed}"),
+            Some(&sess),
+            true,
+        ));
+        let out = req_fut.await.unwrap();
+        // Release the held mock handler task cleanly.
+        hold_release.notify_one();
+
+        if !cancel_confirmed {
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("unconfirmed local first-byte timeout must terminate on hop 1");
+            };
+            let body_text = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status,
+                StatusCode::GATEWAY_TIMEOUT,
+                "must preserve 504 first_byte_timeout: {body_text}"
+            );
+            assert!(
+                !body_text.contains("gemini_operation_busy"),
+                "must not mask local first-byte timeout with busy: {body_text}"
+            );
+            let retry_after: u64 = resp
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("unconfirmed local first-byte timeout must emit Retry-After");
+            assert!(retry_after >= 60, "expected >=60s TTL, got {retry_after}");
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert!(
+                engine
+                    .transient_ban_snapshot("gemini_env:genv-a")
+                    .1
+                    .is_none(),
+                "local first-byte timeout must not transient-ban genv-a"
+            );
+            assert!(billing.take_deltas().is_empty());
+
+            // Follow-up R2 on same session sees quarantined 503 with matching Retry-After.
+            let r2 = runner
+                .execute_unified(make_req("req-5501-local-fbt-r2", Some(&sess), true))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(r2_resp) = r2 else {
+                panic!("R2 on quarantined local-fbt session must return 503");
+            };
+            assert_eq!(r2_resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            let r2_ra: u64 = r2_resp
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .unwrap();
+            assert!(r2_ra >= 60, "expected >=60s quarantine TTL, got {r2_ra}");
+        } else {
+            let body_text = drain_ok_outcome(out, &usage, 1).await;
+            assert!(
+                body_text.contains("hello from backup"),
+                "confirmed cancel on local first-byte timeout must fail over to genv-b: {body_text}"
+            );
+            assert_eq!(billing.take_deltas().len(), 1);
+        }
+    }
+
+    // Case 11: Stateful request whose session lease is lost/expired mid-flight (`guard.lost` fires
+    // and `begin_quarantine` finds no remaining lease -> `lease_retained = false`):
+    // - Unconfirmed cancel MUST still stop on hop 1 (never fail over to genv-b), return 503
+    //   `gemini_turn_state_unavailable`, emit NO fabricated Retry-After, zero billing.
+    // - Confirmed cancel fails over immediately to genv-b, succeeds 200 OK, and settles once.
+    for cancel_confirmed in [false, true] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, gemini_client, billing, usage, attempts) = build_runner(None);
+        gemini_client.set_local_lease_loss_after_for_test(Some(Duration::from_millis(80)));
+        let sess = format!("sess-5501-lease-lost-{cancel_confirmed}");
+        let req_fut = runner.execute_unified(make_req(
+            &format!("req-5501-lease-lost-{cancel_confirmed}"),
+            Some(&sess),
+            true,
+        ));
+        let out = req_fut.await.unwrap();
+        hold_release.notify_one();
+        // Clear lease-loss injection so any follow-up/backup hop runs normally.
+        gemini_client.set_local_lease_loss_after_for_test(None);
+
+        if !cancel_confirmed {
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("guard.lost with unconfirmed cancel must stop on hop 1");
+            };
+            let body_text = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "must surface gemini_turn_state_unavailable: {body_text}"
+            );
+            assert!(
+                body_text.contains("gemini_turn_state_unavailable"),
+                "expected gemini_turn_state_unavailable, got: {body_text}"
+            );
+            assert!(
+                resp.headers.get(http::header::RETRY_AFTER).is_none(),
+                "lost/expired lease with lease_retained=false must NOT fabricate Retry-After"
+            );
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0,
+                "must not fail over to genv-b when guard.lost cancel is unconfirmed"
+            );
+            {
+                let rows = attempts.lock().unwrap();
+                let details = rows[0].error_details_json.as_deref().unwrap_or("");
+                assert!(
+                    details.contains("\"gemini_cancel_confirmed\":false")
+                        && details.contains("\"gemini_session_lock_retained\":false")
+                        && !details.contains("gemini_retry_after_sec"),
+                    "guard.lost unconfirmed diagnostics mismatch: {details}"
+                );
+            }
+            assert!(billing.take_deltas().is_empty());
+        } else {
+            let body_text = drain_ok_outcome(out, &usage, 1).await;
+            assert!(
+                body_text.contains("hello from backup"),
+                "guard.lost with confirmed cancel must fail over to genv-b: {body_text}"
+            );
+            assert_eq!(billing.take_deltas().len(), 1);
+        }
+    }
+
+    uds_server.abort();
 }

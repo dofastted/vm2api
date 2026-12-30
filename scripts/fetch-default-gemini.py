@@ -29,6 +29,7 @@ from gemini_agy_patch import (
     AGY_SUPPORTED,
     PayloadError,
     agy_version_ge,
+    agy_version_satisfies_policy,
     b64url_decode_strict,
     classify_agy,
     ed25519_public_bytes,
@@ -37,6 +38,7 @@ from gemini_agy_patch import (
     matches_payload_member,
     patch_agy as apply_agy_eligibility_patch,
     pin_requires_patch,
+    resolve_payload_agy_policy,
     resolve_payload_agy_requirement,
     signed_agy_member,
     verify_gemini_payload,
@@ -831,16 +833,19 @@ def _read_payload_manifest(path, *, strict=True):
 
 
 def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
-    min_version, target_version = resolve_payload_agy_requirement(
+    policy = resolve_payload_agy_policy(
         payload_manifest,
         supported=AGY_SUPPORTED,
         default_version=AGY_DEFAULT_VERSION,
     )
-    member = signed_agy_member(payload_manifest)
+    min_version = policy["min_version"]
+    max_version = policy["max_version"]
+    target_version = policy["target_version"]
+    member = policy["signed_member"]
     if member is not None:
         if explicit_version is not None and explicit_version != target_version:
             raise ValueError(f"signed Gemini payload requires its bundled agy {target_version}")
-        return min_version, target_version, target_version, member
+        return policy, target_version, target_version, member
     if explicit_version is not None:
         if explicit_version not in AGY_SUPPORTED:
             raise ValueError(f"unsupported agy version: {explicit_version!r}")
@@ -848,8 +853,15 @@ def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
             raise ValueError(
                 f"requested agy version {explicit_version} is below payload min_agy_version {min_version}"
             )
-        return min_version, explicit_version, explicit_version, None
-    return min_version, None, target_version, None
+        if not agy_version_satisfies_policy(explicit_version, policy, strict_target=False):
+            ceiling = max_version or target_version
+            raise ValueError(
+                f"requested agy version {explicit_version} is not compatible with payload "
+                f"(supported up to {ceiling})"
+            )
+        return policy, explicit_version, explicit_version, None
+    expected_version = target_version if policy["require_target"] else None
+    return policy, expected_version, target_version, None
 
 
 def ensure_agy_patched(agy_path):
@@ -872,7 +884,15 @@ def ensure_agy_patched(agy_path):
     return result
 
 
-def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=None, signed_member=None):
+def reuse_verified_agy(
+    source_path,
+    dest,
+    *,
+    expected_version=None,
+    min_version=None,
+    policy=None,
+    signed_member=None,
+):
     if source_path is None:
         return False
     try:
@@ -906,6 +926,10 @@ def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=
             status["supported"]
             and (expected_version is None or status["version"] == expected_version)
             and (min_version is None or agy_version_ge(status["version"], min_version) is True)
+            and (
+                policy is None
+                or agy_version_satisfies_policy(status["version"], policy, strict_target=False)
+            )
         ):
             return True
         dest.unlink()
@@ -960,14 +984,15 @@ def install_pinned_agy(dest, version=None, *, archive=None, opener=None, patch_a
 
 
 def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy, *, payload_manifest=None):
-    min_version, expected_version, install_version, signed_member = _resolve_agy_plan(
+    policy, expected_version, install_version, signed_member = _resolve_agy_plan(
         payload_manifest, version
     )
     if reuse_verified_agy(
         reuse_agy,
         dest,
         expected_version=expected_version,
-        min_version=min_version,
+        min_version=policy["min_version"],
+        policy=policy,
         signed_member=signed_member,
     ):
         if signed_member is None:
@@ -1035,7 +1060,8 @@ def sync_payload_agy(
         if payload_manifest is not None
         else None
     )
-    min_version, expected_version, install_version, signed_member = _resolve_agy_plan(manifest, version)
+    policy, expected_version, install_version, signed_member = _resolve_agy_plan(manifest, version)
+    min_version = policy["min_version"]
     candidate = Path(reuse_agy) if reuse_agy is not None else dest
     status = _inspect_trusted_agy_candidate(candidate)
     if signed_member is not None:
@@ -1047,7 +1073,10 @@ def sync_payload_agy(
         status is not None
         and status["supported"]
         and (expected_version is None or status["version"] == expected_version)
-        and (min_version is None or agy_version_ge(status["version"], min_version) is True)
+        and (
+            signed_member is not None
+            or agy_version_satisfies_policy(status["version"], policy, strict_target=False)
+        )
     )
     if acceptable:
         needs_patch = (
@@ -1239,7 +1268,7 @@ def prepare(
             try:
                 check_cached(dest, assets)
                 cached_manifest = _read_payload_manifest(dest / "manifest.json", strict=False)
-                min_version, expected_version, install_version, signed_member = _resolve_agy_plan(
+                policy, expected_version, install_version, signed_member = _resolve_agy_plan(
                     cached_manifest, agy_version
                 )
                 cached_agy = dest / "agy"
@@ -1247,9 +1276,8 @@ def prepare(
                 cached_ok = (
                     cached_status["supported"]
                     and (expected_version is None or cached_status["version"] == expected_version)
-                    and (
-                        min_version is None
-                        or agy_version_ge(cached_status["version"], min_version) is True
+                    and agy_version_satisfies_policy(
+                        cached_status["version"], policy, strict_target=False
                     )
                 )
                 if signed_member is not None:

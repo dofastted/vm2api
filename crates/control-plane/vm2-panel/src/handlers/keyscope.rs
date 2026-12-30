@@ -1089,4 +1089,62 @@ mod tests {
         assert_eq!(binding.default_pool_id, None);
         assert!(binding.allowed_pool_ids.is_empty());
     }
+
+    #[test]
+    fn all_non_resource_scope_drops_vm_pins_but_single_vm_scopes_stay_valid() {
+        let all = normalize_key_scope(
+            &json!({
+                "category": "oauth",
+                "group_type": "all",
+                "allowed_vms": ["vm-foreign"]
+            }),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(all.allowed_vms.is_empty());
+
+        let openai = normalize_key_scope(
+            &json!({
+                "category": "oauth",
+                "group_type": "openai",
+                "allowed_vms": ["vm-own"]
+            }),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(openai.group_type, "openai");
+        assert_eq!(openai.allowed_vms, vec!["vm-own"]);
+
+        let edited = normalize_key_scope(
+            &json!({"allowed_vms":["vm-own"]}),
+            true,
+            Some(&json!({"category":"oauth","group_type":"openai","allowed_vms":["vm-old"]})),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(edited.group_type, "openai");
+        assert_eq!(edited.allowed_vms, vec!["vm-own"]);
+
+        let resource = normalize_key_scope(
+            &json!({
+                "category": "oauth",
+                "permission_tier": "resource",
+                "group_type": "all",
+                "allowed_vms": ["vm-resource"]
+            }),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resource.allowed_vms, vec!["vm-resource"]);
+    }
 }
