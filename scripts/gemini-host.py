@@ -193,6 +193,12 @@ CLI_MARKER = b"\x02agy-start\x03"
 DISPLAY_CSI = re.compile(r"\x1b\[[?=>]?[0-9;:]*[A-HJKSTXcdfhlmnrsu]")
 TERMINAL_OAUTH = "gemini_terminal_requires_oauth"
 OAUTH_MENU = "> 1. Google OAuth"
+OAUTH_MENU_OPTION = re.compile(
+    r"(?im)^\s*>\s*1\.\s+(?:Google\s+OAuth|Continue\s+with\s+Google(?:\s+account)?|Sign\s+in\s+with\s+Google)\s*$"
+)
+OAUTH_MENU_CONTEXT = re.compile(
+    r"(?i)(?:select\s+login\s+method|not\s+signed\s+in|welcome\s+to\s+the\s+antigravity\s+cli)"
+)
 OAUTH_OUTPUT = (
     "https://accounts.google.com/",
     "https://antigravity.google/oauth-callback",
@@ -322,8 +328,10 @@ AUTH_LINK = re.compile(
     rb"\x1b\]8;[^;\x1b]*;(https://accounts\.google\.com/o/oauth2/auth\?[^\x07\x1b]{1,4096})(?:\x07|\x1b\\)"
 )
 AUTH_FAILURE = re.compile(
-    rb"(invalid authorization code|failed to exchange|authentication failed)", re.I
+    rb"(invalid_grant|invalid authorization code|failed to exchange|authentication failed)",
+    re.I,
 )
+AUTH_EXPIRED = re.compile(rb"(?:authorization code|code)[^\r\n]{0,64}expired", re.I)
 SYSTEM_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C.UTF-8"}
 PAYLOAD_FILES = (
     "manifest.json",
@@ -7447,6 +7455,17 @@ def terminal_size(body, required=False):
     return cols, rows
 
 
+def oauth_terminal_error(rendered):
+    plain = DISPLAY_CONTROL.sub(
+        "", rendered.decode("utf-8", errors="ignore")
+    ).encode("utf-8")
+    if AUTH_EXPIRED.search(plain):
+        return "授权码已过期，请重新生成授权链接后再试"
+    if AUTH_FAILURE.search(plain):
+        return "授权码无效或已失效，请重新生成授权链接后再试"
+    return None
+
+
 class Terminal(Agy):
     def __init__(
         self,
@@ -7467,8 +7486,11 @@ class Terminal(Agy):
         self.use_terminal_exec = True
         self.login_committed = False
         self._token_seen_at = None
+        self._oauth_auto_enabled = True
         self._oauth_menu_selected = False
         self._plain_tail = ""
+        self._auth_error = None
+        self._auth_error_tail = b""
         self._eof = False
         self._dead_since = None
         self.display = Display()
@@ -7514,13 +7536,23 @@ class Terminal(Agy):
         return Failure(503, stage="cli_early_exit", reason=reason)
 
     def _maybe_select_oauth_menu(self, rendered_bytes):
-        if not self.login or self._oauth_menu_selected or not rendered_bytes:
+        if (
+            not self.login
+            or not self._oauth_auto_enabled
+            or self._oauth_menu_selected
+            or not rendered_bytes
+        ):
             return
         plain = DISPLAY_CONTROL.sub("", rendered_bytes.decode("utf-8", errors="ignore"))
         self._plain_tail = (self._plain_tail + plain)[-2048:]
-        if OAUTH_MENU in self._plain_tail:
+        menu_text = self._plain_tail.replace("\r", "")
+        known_google_menu = OAUTH_MENU in menu_text or (
+            OAUTH_MENU_OPTION.search(menu_text) and OAUTH_MENU_CONTEXT.search(menu_text)
+        )
+        if known_google_menu:
             self.input += b"\r"
             self._oauth_menu_selected = True
+            self._oauth_auto_enabled = False
             self.flush_input()
 
     def _project_cache_ready(self):
@@ -7631,7 +7663,11 @@ class Terminal(Agy):
         self.credentials = tuple(dict.fromkeys(current + self.credentials))[:12]
         return True
 
-    def relay(self, new_input, size):
+    def relay(self, new_input, size, user_input=False):
+        if new_input and user_input:
+            # A browser key is an explicit user choice. Once it arrives, leave every
+            # unrecognized or later login page to the user instead of racing it.
+            self._oauth_auto_enabled = False
         if not self.login and (not self.alive() or not self.live_profile()):
             raise Failure(409)
         if self.login and not self.live_profile():
@@ -7670,6 +7706,11 @@ class Terminal(Agy):
                     raw, self.credentials, allow_oauth=self.login
                 )
                 self._maybe_select_oauth_menu(rendered)
+                if self.login and getattr(self, "_auth_error", None) is None:
+                    self._auth_error_tail = (
+                        getattr(self, "_auth_error_tail", b"") + rendered
+                    )[-1024:]
+                    self._auth_error = oauth_terminal_error(self._auth_error_tail)
                 self.output += rendered
         if self._eof and not self.output and not (self.login and profile_secrets(self.directory, self.uid)):
             raise Failure(409)
@@ -11824,9 +11865,10 @@ class Host:
             data = text.encode("utf-8")
             if len(data) > TERMINAL_INPUT:
                 raise Failure(400)
+            user_input = body.get("user_input") is True
             if time.monotonic() < terminal.deadline:
                 try:
-                    output = terminal.relay(data, size)
+                    output = terminal.relay(data, size, user_input=user_input)
                     if terminal.login and terminal.login_ready():
                         updated_env = self.commit_login_terminal(identifier, terminal)
                         return {
@@ -11835,7 +11877,13 @@ class Host:
                             "login_complete": True,
                             "environment": self.view(updated_env),
                         }
-                    return {"data": output, "closed": False}
+                    auth_error = getattr(terminal, "_auth_error", None)
+                    if not isinstance(auth_error, str) or not auth_error:
+                        auth_error = None
+                    response = {"data": output, "closed": bool(auth_error)}
+                    if auth_error:
+                        response["auth_error"] = auth_error
+                    return response
                 except Failure as error:
                     if error.status != 409:
                         raise

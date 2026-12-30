@@ -38,6 +38,16 @@ pub(super) fn is_model_only_from_overlay(
         || gap_canonical_model.is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
 }
 
+pub(super) fn gemini_model_supports_native_pdf(model: &str) -> bool {
+    let bare = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model.trim())
+        .to_ascii_lowercase();
+    bare.starts_with("gemini-") && !bare.contains("image") && !bare.contains("nano-banana")
+}
+
 // Only inline text history can move without resolving response, tool or file ownership.
 fn self_contained_responses_history(body: &Value) -> bool {
     body.get("store") == Some(&Value::Bool(false))
@@ -605,6 +615,9 @@ impl FailoverRunner {
         // Step 3: Fresh Copy-on-Write `AttemptDraft` + Pool Prompt Policy +
         // `#3106` `SanitizerPrefixCache` + Platform Pre-Sanitizer + Fail-Closed Redactor.
         let mut draft = AttemptDraft::from_shared(Arc::clone(shared_flat));
+        let has_inline_pdf = gateway_proto::wire::request_has_inline_pdf(shared_flat);
+        let has_pdf_media = gateway_proto::wire::request_has_pdf_media(shared_flat);
+        let has_non_inline_pdf = gateway_proto::wire::request_has_non_inline_pdf(shared_flat);
         let compat = &routing_snap.raw["compatibility"];
         let passthrough = slot_ctx.official_passthrough
             || (facts.client_origin.is_verified_official_cc()
@@ -940,8 +953,26 @@ impl FailoverRunner {
         // CRAGGemini worker (`/infer-target` capabilities or TTL-cached worker
         // `/internal/health`) BEFORE the WAF classifies `custom_agent_profile` and the
         // builder emits the envelope. Explicit `routing.json` flags keep precedence.
+        if has_pdf_media
+            && matches!(
+                target_channel,
+                TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+            )
+            && !gemini_model_supports_native_pdf(facts.requested_model.as_str())
+        {
+            return Err((
+                "unsupported_media_type",
+                CanonicalStreamError {
+                    code: "unsupported_media_type".into(),
+                    message: "unsupported_media_type: native PDF is unavailable for the requested Gemini model family".to_owned(),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+            ));
+        }
         if target_channel == TargetChannel::GeminiCrag
-            && gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
+            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg) || has_pdf_media)
         {
             let caps_path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
@@ -984,6 +1015,44 @@ impl FailoverRunner {
                     }
                 }
             };
+            if has_non_inline_pdf {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: CRAGGemini requires inline PDF data and does not accept fileData or file_id PDF references".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_pdf
+                && worker_caps.and_then(|caps| caps.native_pdf_runtime_ready) == Some(false)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker reports native_pdf_runtime_ready=false".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_pdf && worker_caps.and_then(|caps| caps.native_pdf_v1) != Some(true) {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: native PDF requires a CRAGGemini worker advertising native_pdf_v1; target worker is too old or unavailable".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
             session_acp = Some(GeminiSessionAcp {
                 account_id: slot_ctx.account_id.clone(),
                 caps: worker_caps,
@@ -1583,6 +1652,7 @@ impl FailoverRunner {
     pub(super) async fn normalize_and_materialize_request(
         &self,
         parsed_inbound: &ParsedInbound,
+        target_channel: TargetChannel,
         headers: &HeaderMap,
         previous_metadata: Option<&super::session_stores::ResponseMetadata>,
         materialize_images_cfg: bool,
@@ -1604,6 +1674,15 @@ impl FailoverRunner {
             .expand_if(&mut parsed, |metadata| Some(metadata) == previous_metadata)
         {
             parsed.after_parse();
+        }
+        if matches!(
+            target_channel,
+            TargetChannel::GeminiCrag
+                | TargetChannel::GoogleAiPlan
+                | TargetChannel::ApiDirect(WireProtocol::Gemini)
+        ) {
+            gateway_proto::wire::validate_inline_pdf_request(&mut parsed)
+                .map_err(Step2NormalizeAbort::ParseError)?;
         }
         // Step 2b: the `claude-translation` plugin may rewrite the current user turn. It runs before
         // the image fetch so neither waits on the other, and inside the gateway's own deadline.

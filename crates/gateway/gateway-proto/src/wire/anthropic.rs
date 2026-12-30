@@ -46,7 +46,9 @@ use crate::inbound::{
     verify_official_claude_code_detailed,
 };
 use crate::spec::current_spec;
-use crate::wire::{InboundParser, RenderedClientResponse, WireError};
+use crate::wire::{
+    InboundParser, RenderedClientResponse, WireError, parse_inline_document_resource,
+};
 use bytes::Bytes;
 use compact_str::CompactString;
 use facts::{
@@ -2020,7 +2022,7 @@ fn parse_anthropic_messages(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let (output_text, attachments) =
-                extract_anthropic_tool_result_content(mobj.get("content"));
+                extract_anthropic_tool_result_content(mobj.get("content"))?;
             let msg_cc = parse_cache_control_mark(mobj.get("cache_control"));
             req.items.push(FlatItem {
                 turn_index: 0,
@@ -2458,13 +2460,15 @@ fn extract_origin_account_from_block_or_sig(
     lookup_anthropic_signature_owner(sig_str)
 }
 
-fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Vec<FlatMedia>) {
+fn extract_anthropic_tool_result_content(
+    content: Option<&Value>,
+) -> Result<(String, Vec<FlatMedia>), WireError> {
     let Some(val) = content else {
-        return (String::new(), Vec::new());
+        return Ok((String::new(), Vec::new()));
     };
     match val {
-        Value::Null => (String::new(), Vec::new()),
-        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Null => Ok((String::new(), Vec::new())),
+        Value::String(s) => Ok((s.clone(), Vec::new())),
         Value::Array(arr) => {
             let mut texts = Vec::new();
             let mut attachments = Vec::new();
@@ -2495,11 +2499,15 @@ fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Ve
                     if let Some(media) = parse_anthropic_media_block(kind, obj) {
                         attachments.push(media);
                     }
+                } else if matches!(btype, "resource" | "resource_link") {
+                    if let Some(media) = parse_inline_document_resource(obj)? {
+                        attachments.push(media);
+                    }
                 }
             }
-            (texts.join("\n"), attachments)
+            Ok((texts.join("\n"), attachments))
         }
-        other => (other.to_string(), Vec::new()),
+        other => Ok((other.to_string(), Vec::new())),
     }
 }
 
@@ -2806,6 +2814,20 @@ fn parse_anthropic_content_block(
                 });
             }
         }
+        "resource" | "resource_link" => {
+            if let Some(media) = parse_inline_document_resource(bobj)? {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role,
+                    block: FlatBlock::Media(media),
+                    block_boundary: true,
+                    cache_ttl,
+                    cache_scope,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+            }
+        }
         "tool_use" => {
             let call_id = bobj
                 .get("id")
@@ -2896,6 +2918,11 @@ fn parse_anthropic_content_block(
                                 if let Some(m) =
                                     parse_anthropic_media_block(MediaKind::Document, pobj)
                                 {
+                                    attachments.push(m);
+                                }
+                            }
+                            "resource" | "resource_link" => {
+                                if let Some(m) = parse_inline_document_resource(pobj)? {
                                     attachments.push(m);
                                 }
                             }

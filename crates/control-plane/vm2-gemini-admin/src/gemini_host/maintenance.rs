@@ -674,7 +674,7 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.284";
 /// Release that last changed any file of the host bundle. An older bundle that still meets the
 /// minimum keeps working and is synced on its own when it can be ([`super::host_sync`]).
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.284";
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.287";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
@@ -880,12 +880,12 @@ mod tests {
         let (status, ops) = submit("update_native", (Some("2.0.284"), Some("2.0.290"))).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
-        // The host compares with its own VERSION and still calls itself outdated.
+        // The host compares with its own VERSION, so the newer control plane exposes an update hint.
         let mut raw = snapshot(Some("2.0.284"), Some("2.0.290"));
         raw["checks"] = outdated.clone();
         assert_eq!(
             snapshot_view(&raw, Some("2.0.290")).unwrap()["checks"],
-            json!([{"id": "host_bundle", "state": "pass", "code": null}])
+            json!([{"id": "host_bundle", "state": "pass", "code": HOST_BUNDLE_UPDATE_AVAILABLE}])
         );
         // Between the two versions a bundle still works and only a hint is shown.
         let reported = Value::from("2.0.284");

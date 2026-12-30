@@ -29,7 +29,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::openai_chat::OpenAiChatWireParser;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_gemini_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -1990,6 +1990,22 @@ fn parse_gemini_contents(
                 ))
             })?;
 
+            validate_gemini_media_part(pobj)?;
+
+            if let Some(media) = parse_gemini_inline_document_resource(pobj)? {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: base_role,
+                    block: FlatBlock::Media(media),
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+                continue;
+            }
+
             if let Some(fc_val) = pobj
                 .get("functionCall")
                 .or_else(|| pobj.get("function_call"))
@@ -2056,7 +2072,10 @@ fn parse_gemini_contents(
                 if let Some(fr_parts) = fr.get("parts").and_then(Value::as_array) {
                     for fp in fr_parts {
                         if let Some(fp_obj) = fp.as_object() {
-                            if let Some(media) = parse_gemini_media_part(fp_obj) {
+                            validate_gemini_media_part(fp_obj)?;
+                            if let Some(media) = parse_gemini_inline_document_resource(fp_obj)? {
+                                attachments.push(media);
+                            } else if let Some(media) = parse_gemini_media_part(fp_obj) {
                                 attachments.push(media);
                             }
                         }
@@ -2175,6 +2194,49 @@ fn parse_gemini_contents(
         }
     }
 
+    Ok(())
+}
+
+fn validate_gemini_media_part(pobj: &Map<String, Value>) -> Result<(), WireError> {
+    let Some(file_data_value) = pobj.get("fileData").or_else(|| pobj.get("file_data")) else {
+        return Ok(());
+    };
+    if let Some(raw) = file_data_value.as_str().map(str::trim) {
+        let looks_like_pdf = raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase()
+            .ends_with(".pdf");
+        if looks_like_pdf && gateway_ir::is_local_file_reference(raw) {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: local Gemini PDF fileData references are not allowed"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    let Some(file_data) = file_data_value.as_object() else {
+        return Ok(());
+    };
+    let mime = file_data
+        .get("mimeType")
+        .or_else(|| file_data.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let uri = file_data
+        .get("fileUri")
+        .or_else(|| file_data.get("file_uri"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if mime.is_some_and(|value| value.eq_ignore_ascii_case("application/pdf"))
+        && uri.is_some_and(gateway_ir::is_local_file_reference)
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local Gemini PDF fileData references are not allowed"
+                .to_owned(),
+        ));
+    }
     Ok(())
 }
 

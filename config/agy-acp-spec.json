@@ -110,7 +110,11 @@
       "image/webp",
       "image/gif"
     ],
+    "allowed_inline_document_mimes": [
+      "application/pdf"
+    ],
     "native_av_min_agy_version": "1.5.27",
+    "native_pdf_min_agy_version": "1.5.27",
     "allowed_inline_audio_mimes": [
       "audio/wav",
       "audio/mp3",

@@ -1245,16 +1245,12 @@ fn apply_compiled_tool_dir_ac(
 /// True iff `before` ends with a JSON/HTML Unicode escape for a delimiter character
 /// (`\u003c` `<`, `\u003e` `>`, `\u0022` `"`, `\u0027` `'`, `\u0026` `&`, `\u0028` `(`,
 /// `\u0029` `)`, `\u0060` `` ` ``, `\u0020` ` `, `\u000a` `\n`, `\u000d` `\r`, `\u0009` `\t`).
-pub fn ends_with_unicode_delimiter_escape(before: &str) -> bool {
-    let b = before.as_bytes();
-    if b.len() < 6 {
+#[inline]
+fn is_unicode_delimiter_escape_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() != 6 || bytes[0] != b'\\' || !matches!(bytes[1], b'u' | b'U') {
         return false;
     }
-    let tail = &b[b.len() - 6..];
-    if tail[0] != b'\\' || !matches!(tail[1], b'u' | b'U') {
-        return false;
-    }
-    let hex = &tail[2..6];
+    let hex = &bytes[2..6];
     matches!(
         [
             hex[0].to_ascii_lowercase(),
@@ -1275,6 +1271,21 @@ pub fn ends_with_unicode_delimiter_escape(before: &str) -> bool {
             | [b'0', b'0', b'0', b'd']
             | [b'0', b'0', b'0', b'9']
     )
+}
+
+pub fn ends_with_unicode_delimiter_escape(before: &str) -> bool {
+    let b = before.as_bytes();
+    if b.len() < 6 {
+        return false;
+    }
+    is_unicode_delimiter_escape_bytes(&b[b.len() - 6..])
+}
+
+/// True iff `s` starts with a JSON/HTML Unicode escape for a delimiter character.
+pub fn starts_with_unicode_delimiter_escape(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.get(..6).is_some_and(is_unicode_delimiter_escape_bytes)
+        || (b.first() == Some(&b'\\') && b.get(1..7).is_some_and(is_unicode_delimiter_escape_bytes))
 }
 
 fn ends_with_json_whitespace_escape(before: &str) -> bool {

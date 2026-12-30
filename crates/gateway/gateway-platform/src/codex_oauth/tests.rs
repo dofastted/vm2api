@@ -3170,7 +3170,7 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
     .unwrap();
     dec.decode_chunk(
         Some("response.completed"),
-        r#"{"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","usage":{"input_tokens":100,"output_tokens":60,"input_tokens_details":{"image_tokens":40},"output_tokens_details":{"image_tokens":55}}}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","tool_usage":{"image_gen":{"input_tokens":80,"output_tokens":140,"cached_tokens":20,"cached_tokens_details":{"cached_text_tokens":5,"cached_image_tokens":15}}},"usage":{"input_tokens":100,"output_tokens":60,"input_tokens_details":{"image_tokens":40},"output_tokens_details":{"image_tokens":55}}}}"#,
         &mut events,
     )
     .unwrap();
@@ -3187,6 +3187,15 @@ fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
         })
         .expect("usage event");
     assert_eq!(usage_ev.image_input_tokens, Some(40));
+    assert_eq!(
+        usage_ev
+            .image_tool
+            .unwrap()
+            .cached_tokens_details
+            .unwrap()
+            .cached_image_tokens,
+        15
+    );
     assert_eq!(usage_ev.image_output_tokens, Some(55));
 }
 

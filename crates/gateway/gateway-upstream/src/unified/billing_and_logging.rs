@@ -78,6 +78,26 @@ pub(super) fn enrich_intercept_stop_category(
     }
 }
 
+pub(super) fn with_openai_cache(intercept: Option<String>, usage: &FlatUsage) -> Option<String> {
+    let Some(w) = usage.openai_write else {
+        return intercept;
+    };
+    let mut obj = match intercept.as_deref() {
+        None => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(o)) => o,
+            _ => return intercept,
+        },
+    };
+    let total = usage.cache_creation_input_tokens.unwrap_or(0);
+    usage.write_openai_cache(&mut obj);
+    let (_, _, unsplit) = w.split(total);
+    if unsplit > 0 {
+        obj.insert("cache_write_unsplit_tokens".into(), unsplit.into());
+    }
+    Some(Value::Object(obj).to_string())
+}
+
 impl ExtraBillingUsage {
     pub(super) fn has_billable(&self) -> bool {
         self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
@@ -150,8 +170,40 @@ impl ExtraBillingUsage {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            self.image_usage_json = serde_json::to_string(ig).ok();
-            self.image = Some(ImageUsageInput::from_usage_json(ig, ig_model, false));
+            let image = ImageUsageInput::from_usage_json(ig, ig_model, false);
+            let verified = image.checked_inputs().is_some();
+            self.image_usage_json = if !verified || ImageUsageInput::cache_count_omitted(ig) {
+                let mut evidence = ig.as_object().cloned().unwrap_or_default();
+                evidence.insert("image_usage_incomplete".into(), Value::Bool(true));
+                Some(Value::Object(evidence).to_string())
+            } else {
+                serde_json::to_string(ig).ok()
+            };
+            if verified {
+                self.image = Some(image);
+            } else {
+                // A missing tool split must not erase independently measured base-model
+                // charges. Preserve the evidence and only price verified image output.
+                self.image = None;
+                if let Some(out) = ig
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    && ig.get("output_tokens_details").is_none_or(|d| {
+                        d["image_tokens"].as_u64() == Some(out)
+                            && d.get("text_tokens").is_none_or(|v| v.as_u64() == Some(0))
+                    })
+                {
+                    self.image = Some(ImageUsageInput {
+                        model: image.model,
+                        output_tokens: out,
+                        text_input_tokens: Some(0),
+                        image_input_tokens: Some(0),
+                        cached_input_tokens: Some(0),
+                        ..Default::default()
+                    });
+                }
+            }
         }
     }
 }
@@ -524,6 +576,7 @@ pub(super) async fn record_usage_and_billing_impl(
             via: Some(via_str.to_owned()),
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
         },
+        openai_write: usage.openai_write,
     };
     let mut cost = price_catalog.calculate_cost(
         up_model,
@@ -758,7 +811,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
                 intercept: enrich_intercept_stop_category(
-                    meta.intercept,
+                    with_openai_cache(meta.intercept, usage),
                     extra_billing.stop_details_category.as_deref(),
                 ),
                 ..UsageLogRow::default()

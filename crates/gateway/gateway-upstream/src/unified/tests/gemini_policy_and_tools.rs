@@ -29,6 +29,27 @@ fn crag_audit(
 }
 
 #[test]
+fn native_pdf_model_gate_accepts_only_gemini_non_image_models() {
+    for model in ["gemini-4-neon", "publishers/google/models/gemini-2.5-pro"] {
+        assert!(
+            super::super::attempt_prep::gemini_model_supports_native_pdf(model),
+            "{model} should accept native PDF"
+        );
+    }
+    for model in [
+        "anti-claude-4-6",
+        "ag-gpt-oss-120b",
+        "gemini-3.1-flash-image",
+        "nano-banana-pro",
+    ] {
+        assert!(
+            !super::super::attempt_prep::gemini_model_supports_native_pdf(model),
+            "{model} should reject native PDF"
+        );
+    }
+}
+
+#[test]
 fn redaction_panel_switches_mask_and_restore_only_selected_values() {
     let samples = [
         ("ssn", "SSN: 123-45-6789", "123-45-6789"),
@@ -1864,6 +1885,8 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
     let negotiated = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: Some(true),
+        native_pdf_v1: None,
+        native_pdf_runtime_ready: None,
     });
     // `routing.json` WITHOUT any hand-written ACP flags (live `zero-routing.noflag.json` shape).
     let routing_noflag = json!({
@@ -1967,6 +1990,8 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: None,
+                native_pdf_v1: None,
+                native_pdf_runtime_ready: None,
             }),
         ] {
             let env = envelope_for(ep, &routing_noflag, caps, false);
@@ -6888,10 +6913,14 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
     let full = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: Some(true),
+        native_pdf_v1: None,
+        native_pdf_runtime_ready: None,
     });
     let admission_only = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: None,
+        native_pdf_v1: None,
+        native_pdf_runtime_ready: None,
     });
     let sk_c = Some("k1:pool1:0:sess-c");
     store.resolve_or_freeze(sk_c, None, Some("zero"));

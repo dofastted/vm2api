@@ -162,6 +162,9 @@ pub fn parse_inbound_normalized(
 ) -> Result<NormalizedFlatRequest, WireError> {
     let mut req = parse_inbound(endpoint_kind, raw, headers)?;
     req.after_parse();
+    if matches!(endpoint_kind, InboundEndpointKind::Gemini { .. }) {
+        crate::wire::validate_inline_pdf_request(&mut req)?;
+    }
     Ok(req)
 }
 
@@ -249,6 +252,9 @@ impl ParsedInbound {
         }
         let mut req = self.parse_owned(headers)?;
         req.after_parse();
+        if matches!(self.endpoint_kind, InboundEndpointKind::Gemini { .. }) {
+            crate::wire::validate_inline_pdf_request(&mut req)?;
+        }
         let arc = Arc::new(req);
         let _ = self.normalized.set(Arc::clone(&arc));
         Ok(arc)
@@ -267,6 +273,9 @@ impl ParsedInbound {
             None => {
                 let mut req = self.parse_owned(headers)?;
                 req.after_parse();
+                if matches!(self.endpoint_kind, InboundEndpointKind::Gemini { .. }) {
+                    crate::wire::validate_inline_pdf_request(&mut req)?;
+                }
                 Ok(req)
             }
         }

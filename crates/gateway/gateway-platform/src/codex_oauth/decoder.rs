@@ -1251,9 +1251,7 @@ impl ResponsesUpstreamEventDecoder {
             }
             // A failure can still report billable partial work. Do not synthesize
             // a successful Stop or let accounting mark the stream as started.
-            if let Some(usage) =
-                extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
-            {
+            if let Some(usage) = extract_responses_usage(resp, val) {
                 out.push(FlatStreamEvent::Usage(usage));
             }
             let err = extract_responses_stream_error(val, self.codex_oauth);
@@ -1499,9 +1497,7 @@ impl ResponsesUpstreamEventDecoder {
                 }
                 self.flush_waiting_tools(true, out);
 
-                if let Some(usage) =
-                    extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
-                {
+                if let Some(usage) = extract_responses_usage(resp, val) {
                     out.push(FlatStreamEvent::Usage(usage));
                 }
 
@@ -1565,6 +1561,19 @@ fn escape_json_string_inner(raw: &str) -> String {
     }
 }
 
+fn extract_responses_usage(resp: &Value, event: &Value) -> Option<FlatUsage> {
+    let mut usage = extract_responses_flat_usage(resp.get("usage").or_else(|| event.get("usage")));
+    if let Some(image) = resp
+        .get("tool_usage")
+        .or_else(|| event.get("tool_usage"))
+        .and_then(|v| v.get("image_gen"))
+        && let Ok(tool) = <gateway_ir::OpenAiImageTool as serde::Deserialize>::deserialize(image)
+    {
+        usage.get_or_insert_default().image_tool = Some(tool);
+    }
+    usage
+}
+
 fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
     let usage = usage_val?.as_object()?;
     let raw_input = usage
@@ -1601,6 +1610,8 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
                 .or_else(|| usage.get("cache_creation_tokens"))
                 .and_then(Value::as_u64)
         });
+    let openai_write = gateway_ir::OpenAiCacheWrite::from_details(in_details, cache_write);
+    let cache_write = cache_write.or_else(|| openai_write.and_then(|w| w.sum()));
     let reasoning_tokens = out_details
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
@@ -1635,6 +1646,7 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
         input_tokens: uncached_input,
         output_tokens,
         cache_read_input_tokens: cached_read,
+        openai_write,
         cache_creation_input_tokens: cache_write,
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,

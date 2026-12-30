@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
   formatTerminalCloseNote,
+  isGeminiOfficialLogin,
+  loginTerminalInput,
   loginAuthCode,
   loginAuthUrl,
   parseTerminalFrame,
   reconnectTerminalSocket,
+  terminalPastePlan,
 } from './login-terminal'
 
 const url = 'https://claude.com/cai/oauth/authorize?code=true&state=abc'
@@ -13,6 +16,34 @@ const shortUrl =
   'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
+  it('submits a pasted login code and Enter as one terminal input frame', () => {
+    expect(loginTerminalInput('code\r\n')).toBe('code\r')
+  })
+
+  it('keeps Claude official login on xterm bracketed paste and separate Enter', () => {
+    expect(isGeminiOfficialLogin(true, 'claude')).toBe(false)
+    expect(terminalPastePlan('code\r\n', true, 'claude')).toEqual({
+      kind: 'xterm-paste',
+      text: 'code',
+      submit: '\r',
+      focus: false,
+    })
+  })
+
+  it('uses the single-frame input only for Gemini official login', () => {
+    expect(isGeminiOfficialLogin(true, 'gemini')).toBe(true)
+    expect(terminalPastePlan('code\r\n', true, 'gemini')).toEqual({
+      kind: 'gemini-frame',
+      input: 'code\r',
+    })
+    expect(terminalPastePlan('code\r\n', false, 'claude')).toEqual({
+      kind: 'xterm-paste',
+      text: 'code',
+      submit: '\r',
+      focus: true,
+    })
+  })
+
   it('extracts the authorize URL from terminal text', () => {
     expect(loginAuthUrl(`Browser didn't open? ${url}\nPaste code`)).toBe(url)
     expect(loginAuthUrl('https://example.com/nope')).toBe('')

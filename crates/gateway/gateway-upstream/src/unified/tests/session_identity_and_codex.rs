@@ -2535,7 +2535,7 @@ async fn responses_failed_usage_is_charged_once_only_after_commit() {
                 };
                 let failure = json!({"type":"response.failed","response":{
                     "status":"failed","error":{"code":"rate_limit_exceeded","message":"busy"},
-                    "usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":60},"output_tokens":12}
+                    "usage":{"input_tokens":90,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":15}},"output_tokens":12}
                 }});
                 let frame = |v| {
                     let bytes = Bytes::from(format!("data: {v}\n\n"));
@@ -2596,6 +2596,7 @@ async fn responses_failed_usage_is_charged_once_only_after_commit() {
         .expect("wait for client output before sending the failure");
         server_a.abort();
         server_b.abort();
+        assert_eq!(wire.contains("ttl_12h_tokens"), committed, "{wire}");
         assert_eq!(wire.contains("response.failed"), committed, "{wire}");
         assert_eq!(wire.contains("response.completed"), !committed, "{wire}");
         let rows = logs.take_usage_rows();
@@ -2604,7 +2605,7 @@ async fn responses_failed_usage_is_charged_once_only_after_commit() {
         let (row, delta) = (&rows[0], &deltas[0]);
         // Astra input excludes cached tokens in both the usage row and the debit.
         let (tokens, usd, attempts, state) = if committed {
-            ((30, 12, 60), 0.000744, 1, "incomplete")
+            ((10, 12, 60), 0.000934, 1, "incomplete")
         } else {
             ((4, 2, 0), 0.000112, 2, "verified")
         };
@@ -2627,6 +2628,10 @@ async fn responses_failed_usage_is_charged_once_only_after_commit() {
             (delta.tokens_in, delta.tokens_out, delta.cache_read),
             (tokens.0 as u64, tokens.1 as u64, tokens.2 as u64)
         );
+        assert_eq!(delta.cache_write, if committed { 20 } else { 0 });
+        if committed {
+            assert!(row.intercept.as_deref().unwrap().contains("ttl_12h_tokens"));
+        }
         assert_eq!(row.actual_cost, Some(usd));
         assert!((delta.cost_usd - usd).abs() < 1e-10);
     }

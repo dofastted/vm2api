@@ -401,11 +401,19 @@ fn image_bridge_chat_usage(usage: Option<&Value>) -> Option<Value> {
         .and_then(Value::as_u64)
         .filter(|&v| v > 0)
         .unwrap_or(prompt.saturating_add(completion));
-    Some(json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": total,
-    }))
+    let mut result =
+        json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total});
+    for (src, dst) in [
+        ("input_tokens_details", "prompt_tokens_details"),
+        ("output_tokens_details", "completion_tokens_details"),
+        ("cached_tokens", "cached_tokens"),
+        ("cached_tokens_details", "cached_tokens_details"),
+    ] {
+        if let Some(value) = obj.get(src) {
+            result[dst] = value.clone();
+        }
+    }
+    Some(result)
 }
 
 fn image_bridge_responses_usage(usage: Option<&Value>) -> Option<Value> {
@@ -421,7 +429,6 @@ fn image_bridge_responses_usage(usage: Option<&Value>) -> Option<Value> {
         .filter(|&v| v > 0)
         .unwrap_or(input.saturating_add(output));
     let mut in_details = serde_json::Map::new();
-    in_details.insert("cached_tokens".to_owned(), json!(0));
     if let Some(extra) = obj.get("input_tokens_details").and_then(Value::as_object) {
         for (k, v) in extra {
             in_details.insert(k.clone(), v.clone());
@@ -434,13 +441,19 @@ fn image_bridge_responses_usage(usage: Option<&Value>) -> Option<Value> {
             out_details.insert(k.clone(), v.clone());
         }
     }
-    Some(json!({
+    let mut result = json!({
         "input_tokens": input,
         "input_tokens_details": Value::Object(in_details),
         "output_tokens": output,
         "output_tokens_details": Value::Object(out_details),
         "total_tokens": total,
-    }))
+    });
+    for field in ["cached_tokens", "cached_tokens_details"] {
+        if let Some(value) = obj.get(field) {
+            result[field] = value.clone();
+        }
+    }
+    Some(result)
 }
 
 fn image_bridge_chat_content(
@@ -668,4 +681,21 @@ pub(crate) fn render_image_model_answer(
     m.insert("response".to_owned(), response);
     emit("response.completed", m);
     Ok(ImageBridgeRendered::Sse(sse))
+}
+
+#[test]
+fn image_bridge_preserves_cache_evidence_without_inventing_hits() {
+    let mut u = json!({"input_tokens":80,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":40}});
+    let plain = image_bridge_responses_usage(Some(&u)).unwrap();
+    assert!(plain["input_tokens_details"].get("cached_tokens").is_none());
+    u["cached_tokens"] = json!(20);
+    u["cached_tokens_details"] = json!({"cached_text_tokens":5,"cached_image_tokens":15});
+    for result in [
+        image_bridge_responses_usage(Some(&u)),
+        image_bridge_chat_usage(Some(&u)),
+    ] {
+        let result = result.unwrap();
+        assert_eq!(result["cached_tokens"], 20);
+        assert_eq!(result["cached_tokens_details"], u["cached_tokens_details"]);
+    }
 }
