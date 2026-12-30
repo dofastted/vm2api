@@ -2583,13 +2583,16 @@ impl HomeUnifierState {
                     || b.canonical_key.starts_with("msys_dbl:")
                     || b.canonical_key.starts_with("cygdrive:");
                 let head_ok = if ci {
-                    client_slug[..c_slug.len()].eq_ignore_ascii_case(&c_slug)
+                    client_slug
+                        .as_bytes()
+                        .get(..c_slug.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(c_slug.as_bytes()))
                 } else {
                     client_slug.starts_with(&c_slug)
                 };
                 if head_ok
                     && (client_slug.len() == c_slug.len()
-                        || client_slug.as_bytes()[c_slug.len()] == b'-')
+                        || client_slug.as_bytes().get(c_slug.len()) == Some(&b'-'))
                     && matched_prefix
                         .as_ref()
                         .is_none_or(|(best, _)| c_slug.len() > *best)
@@ -4076,7 +4079,8 @@ mod tests {
     use compact_str::CompactString;
     use gateway_ir::{
         DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatRole,
-        FlatStreamEvent, FlatToolDef, NormalizedFlatRequest, OfficialHarnessKind, ReminderWrapper,
+        FlatStreamEvent, FlatToolDef, HomePathBindingKind, HomePathBindingRecord,
+        HomePathSessionState, NormalizedFlatRequest, OfficialHarnessKind, ReminderWrapper,
         RoutingFacts, StreamingPathAndShaRestorer, SystemDirective, WireProtocol,
     };
     use serde_json::{Value, json};
@@ -4199,6 +4203,168 @@ mod tests {
     #[test]
     fn unicode_after_backslash_does_not_panic_in_delimiter_probe() {
         assert!(!starts_with_unicode_delimiter_escape(r"\中文"));
+    }
+
+    #[test]
+    fn embedded_unicode_home_slug_after_bound_darwin_home_does_not_panic() {
+        let ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+        let mut first = make_draft(&[], r"Open /Users/alice/project/main.rs", None);
+        apply_home_path_unification(&mut first, &ctx);
+        let seed = first
+            .home_path_result
+            .clone()
+            .expect("the first request must bind the Darwin home");
+
+        let mut second = make_draft(&[], r"Open /tmp/claude-501/-Users-中文/file.txt", None);
+        second.home_path_seed = Some(Arc::new(seed));
+        apply_home_path_unification(&mut second, &ctx);
+    }
+
+    #[test]
+    fn embedded_unicode_home_slug_case_insensitive_binding_categories_do_not_panic() {
+        for canonical_key in [
+            "win:c:/users/alice",
+            "wsl_mnt:/mnt/c/users/alice",
+            "msys:c:/users/alice",
+            "cygdrive:c:/users/alice",
+        ] {
+            let ctx = make_ctx(
+                TargetChannel::CcNativeCrag,
+                "linux",
+                Some("/home/techacc"),
+                None,
+            );
+            let mut draft = make_draft(&[], r"Open /tmp/claude-501/-Users-中文/file.txt", None);
+            draft.home_path_seed = Some(Arc::new(HomePathSessionState {
+                target_slot_home: "/home/techacc".to_owned(),
+                bindings: vec![HomePathBindingRecord {
+                    kind: HomePathBindingKind::Home,
+                    canonical_key: canonical_key.to_owned(),
+                    client_native: "/Users/alice".to_owned(),
+                    client_uses_backslash: false,
+                    slot_native: "/home/techacc".to_owned(),
+                    file_uri_pair: None,
+                }],
+                ..HomePathSessionState::default()
+            }));
+
+            let outcome = apply_home_path_unification(&mut draft, &ctx);
+            assert!(outcome.rewrote_any, "{canonical_key}");
+        }
+    }
+
+    #[test]
+    fn unicode_home_paths_exhaustive_request_response_and_sse_roundtrip() {
+        let ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+        let mut seed_draft = make_draft(&[], r"Open /Users/alice/project/main.rs", None);
+        apply_home_path_unification(&mut seed_draft, &ctx);
+        let seed = seed_draft
+            .home_path_result
+            .clone()
+            .expect("the seed request must bind the Darwin home");
+
+        let tails = [
+            r"\中文",
+            r"\\中文",
+            r"\\\日本語",
+            r"\u0020中文",
+            "\\e\u{301}",
+            r"\🙂",
+            r"\全角！；，",
+        ];
+
+        for tail in tails {
+            let embedded = format!("/tmp/claude-501/-Users-中文-项目{tail}/file.txt");
+            for home in [r"C:\Users\alice", r"C:\Users\张三", r"/home/李四"] {
+                let (path, tool_path) = if home.starts_with('C') {
+                    (
+                        format!(r"{home}\.cursor{tail}\file.txt"),
+                        format!(r"{home}\.cursor{tail}\tool.txt"),
+                    )
+                } else {
+                    (
+                        format!("{home}/.cursor{tail}/file.txt"),
+                        format!("{home}/.cursor{tail}/tool.txt"),
+                    )
+                };
+                let original_text = format!("Inspect {path} and {embedded}");
+                let original_args = json!({
+                    "file_path": path,
+                    "tool_path": tool_path,
+                    "embedded": embedded,
+                    "escaped": r"\u0020",
+                })
+                .to_string();
+
+                for (kind, input) in [
+                    ("text", original_text.as_str()),
+                    ("args", original_args.as_str()),
+                ] {
+                    for length in 0..=input.len() {
+                        let truncated =
+                            String::from_utf8_lossy(&input.as_bytes()[..length]).into_owned();
+                        let (text, args) = if kind == "text" {
+                            (truncated.as_str(), original_args.as_str())
+                        } else {
+                            (original_text.as_str(), truncated.as_str())
+                        };
+                        let mut draft = make_draft(&[], text, Some(args));
+                        draft.home_path_seed = Some(Arc::new(seed.clone()));
+                        apply_home_path_unification(&mut draft, &ctx);
+                    }
+                }
+
+                let mut draft = make_draft(&[], &original_text, Some(&original_args));
+                draft.home_path_seed = Some(Arc::new(seed.clone()));
+                apply_home_path_unification(&mut draft, &ctx);
+
+                let FlatBlock::Text {
+                    text: rewritten_text,
+                    ..
+                } = &draft.items()[0].block
+                else {
+                    panic!("missing rewritten text for home {home:?}, tail {tail:?}");
+                };
+                let FlatBlock::ToolCall {
+                    args_json: rewritten_args,
+                    ..
+                } = &draft.items()[1].block
+                else {
+                    panic!("missing rewritten args for home {home:?}, tail {tail:?}");
+                };
+
+                assert_eq!(
+                    draft.id_map.restore_virtual_paths_in_text(rewritten_text),
+                    original_text,
+                    "ordinary response restoration for home {home:?}, tail {tail:?}"
+                );
+                assert_eq!(
+                    draft.id_map.restore_virtual_paths_in_json(rewritten_args),
+                    original_args,
+                    "ordinary JSON response restoration for home {home:?}, tail {tail:?}"
+                );
+                assert_eq!(
+                    stream_restore_1byte(rewritten_text, &draft.id_map, false),
+                    original_text,
+                    "SSE one-byte text restoration for home {home:?}, tail {tail:?}"
+                );
+                assert_eq!(
+                    stream_restore_1byte(rewritten_args, &draft.id_map, true),
+                    original_args,
+                    "SSE one-byte JSON restoration for home {home:?}, tail {tail:?}"
+                );
+            }
+        }
     }
 
     #[test]
