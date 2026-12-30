@@ -88,6 +88,15 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/vms/fleet-status").done(),
     post("/api/panel/vms/fleet-update").done(),
     post("/api/panel/vms/import").done(),
+    post("/api/panel/vms/account-import/auth-url")
+        .same_origin()
+        .done(),
+    post("/api/panel/vms/account-import/exchange")
+        .same_origin()
+        .done(),
+    post("/api/panel/vms/account-import/commit")
+        .same_origin()
+        .done(),
     post("/api/panel/vms/package").same_origin().done(),
     post("/api/panel/vms/pool-policy").done(),
     post("/api/panel/vms/reconcile-fingerprints").done(),

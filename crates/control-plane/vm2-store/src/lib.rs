@@ -262,6 +262,11 @@ impl Store {
     pub fn credential_lifecycles(&self) -> repos::credential_lifecycles::CredentialLifecyclesRepo {
         repos::credential_lifecycles::CredentialLifecyclesRepo::new(self.clone())
     }
+    pub fn credential_window_summaries(
+        &self,
+    ) -> repos::credential_window_summaries::CredentialWindowSummariesRepo {
+        repos::credential_window_summaries::CredentialWindowSummariesRepo::new(self.clone())
+    }
     pub fn notify_audit(&self) -> repos::notify_audit::NotifyAuditRepo {
         repos::notify_audit::NotifyAuditRepo::new(self.clone())
     }

@@ -324,6 +324,80 @@ pub fn roll_window_history(
     Value::Object(out)
 }
 
+/// Rolls Codex 5H / 7D `window_history` from merged quota readings (`used_*_pct` in 0–100 and
+/// `reset_*_at` ISO strings). Preserves `existing` untouched when no active future window reading
+/// is present, and transitions `current -> prev` when either cycle rolls over.
+pub fn roll_codex_window_history(
+    existing: Option<&Value>,
+    used_5h_pct: Option<f64>,
+    reset_5h_at: Option<&str>,
+    used_7d_pct: Option<f64>,
+    reset_7d_at: Option<&str>,
+    now_ms: f64,
+) -> Option<Value> {
+    // Convert Codex 0–100 percentages to [0.0, 1.0] ratios before handing to `roll_window_history`
+    // because `to_percent_used` treats any value `<= 1.0` as a ratio and multiplies by 100
+    // (which would otherwise turn 0.5% / 1% into 50% / 100% and trigger false rollovers).
+    let reading = |pct: Option<f64>, reset: Option<&str>| -> Option<Value> {
+        let u = pct.filter(|v| v.is_finite())?.clamp(0.0, 100.0) / 100.0;
+        let r = reset.map(str::trim).filter(|s| !s.is_empty())?;
+        Some(json!({ "utilization": num(u), "reset": r }))
+    };
+    let r5 = reading(used_5h_pct, reset_5h_at);
+    let r7 = reading(used_7d_pct, reset_7d_at);
+    if r5.is_none() && r7.is_none() {
+        return existing.filter(|v| truthy(Some(v))).cloned();
+    }
+    let readings = [("5h", r5), ("7d", r7)];
+    let rolled = roll_window_history(existing, &readings, now_ms);
+    if rolled.as_object().is_some_and(|m| !m.is_empty()) {
+        Some(rolled)
+    } else {
+        existing.filter(|v| truthy(Some(v))).cloned()
+    }
+}
+
+/// Detects `"5h"` / `"7d"` quota windows whose `prev` entry was newly created or advanced by
+/// [`roll_window_history`] / [`roll_codex_window_history`]. Used to trigger best-effort async
+/// sealing into `credential_window_summaries` only on real cycle rollovers (zero overhead on
+/// steady-state quota ticks).
+pub fn rolled_prev_windows(before: Option<&Value>, after: Option<&Value>) -> Vec<&'static str> {
+    let mut rolled = Vec::new();
+    for key in ["5h", "7d"] {
+        let Some(after_prev) = after
+            .and_then(|h| h.get(key))
+            .and_then(|s| s.get("prev"))
+            .filter(|v| v.is_object())
+        else {
+            continue;
+        };
+        let end_after = after_prev.get("end").and_then(Value::as_str).unwrap_or("");
+        if end_after.is_empty() {
+            continue;
+        }
+        let start_after = after_prev
+            .get("start")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let prev_before = before
+            .and_then(|h| h.get(key))
+            .and_then(|s| s.get("prev"))
+            .filter(|v| v.is_object());
+        let end_before = prev_before
+            .and_then(|v| v.get("end"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let start_before = prev_before
+            .and_then(|v| v.get("start"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if end_after != end_before || start_after != start_before {
+            rolled.push(key);
+        }
+    }
+    rolled
+}
+
 const LABELS: [&str; 2] = ["5h", "7d"];
 const SOURCES: [(&str, &str); 2] = [("headers", "sampled_at"), ("official", "updated_at")];
 
@@ -381,4 +455,172 @@ pub fn record_quota_observation(
     let times = obj_mut(unified, "quota_observed_at");
     let group = obj_mut(times, source);
     group.insert(label.into(), when.map(|s| json!(s)).unwrap_or(Value::Null));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roll_codex_window_history_tracks_and_rolls_5h_and_7d_cycles() {
+        let t0 = date_parse("2026-12-20T10:00:00.000Z").unwrap();
+        let h1 = roll_codex_window_history(
+            None,
+            Some(62.0),
+            Some("2026-12-20T14:00:00.000Z"),
+            Some(45.0),
+            Some("2026-12-25T00:00:00.000Z"),
+            t0,
+        )
+        .expect("initial history");
+        assert_eq!(h1["5h"]["current"]["used_ratio"], json!(0.62));
+        assert_eq!(h1["7d"]["current"]["used_ratio"], json!(0.45));
+        assert!(h1["5h"].get("prev").is_none());
+
+        // Same 5h window with 30s upstream jitter stays in `current` and updates ratio.
+        let t1 = date_parse("2026-12-20T12:00:00.000Z").unwrap();
+        let h2 = roll_codex_window_history(
+            Some(&h1),
+            Some(88.0),
+            Some("2026-12-20T14:00:30.000Z"),
+            Some(50.0),
+            Some("2026-12-25T00:01:00.000Z"),
+            t1,
+        )
+        .expect("updated history");
+        assert_eq!(h2["5h"]["current"]["used_ratio"], json!(0.88));
+        assert!(h2["5h"].get("prev").is_none());
+
+        // Next 5h cycle rolls previous into `prev`, while 7d stays current.
+        let t2 = date_parse("2026-12-20T15:00:00.000Z").unwrap();
+        let h3 = roll_codex_window_history(
+            Some(&h2),
+            Some(12.0),
+            Some("2026-12-20T19:00:00.000Z"),
+            Some(55.0),
+            Some("2026-12-25T00:01:00.000Z"),
+            t2,
+        )
+        .expect("rolled 5h");
+        assert_eq!(h3["5h"]["current"]["used_ratio"], json!(0.12));
+        assert_eq!(h3["5h"]["prev"]["used_ratio"], json!(0.88));
+        assert_eq!(h3["5h"]["prev"]["start"], json!("2026-12-20T09:00:30.000Z"));
+        assert_eq!(h3["5h"]["prev"]["end"], json!("2026-12-20T14:00:00.000Z"));
+        assert!(h3["7d"].get("prev").is_none());
+
+        // Next 7d cycle rolls 7d previous into `prev`.
+        let t3 = date_parse("2026-12-26T02:00:00.000Z").unwrap();
+        let h4 = roll_codex_window_history(
+            Some(&h3),
+            None,
+            None,
+            Some(15.0),
+            Some("2027-01-01T00:00:00.000Z"),
+            t3,
+        )
+        .expect("rolled 7d");
+        assert_eq!(h4["7d"]["current"]["used_ratio"], json!(0.15));
+        assert_eq!(h4["7d"]["prev"]["used_ratio"], json!(0.55));
+        assert_eq!(h4["7d"]["prev"]["start"], json!("2026-12-18T00:01:00.000Z"));
+    }
+
+    #[test]
+    fn roll_codex_window_history_preserves_low_percentages_without_false_rollover() {
+        let t0 = date_parse("2026-12-20T10:00:00.000Z").unwrap();
+        let h0 = roll_codex_window_history(
+            None,
+            Some(0.5),
+            Some("2026-12-20T15:00:00.000Z"),
+            Some(1.0),
+            Some("2026-12-27T00:00:00.000Z"),
+            t0,
+        )
+        .expect("low pct initial");
+        assert_eq!(h0["5h"]["current"]["used_ratio"], json!(0.005));
+        assert_eq!(h0["7d"]["current"]["used_ratio"], json!(0.01));
+        assert!(h0["5h"].get("prev").is_none());
+        assert!(h0["7d"].get("prev").is_none());
+
+        // Moving from 0.5% -> 2.0% and 1.0% -> 2.5% with slight reset jitter MUST NOT roll over.
+        let t1 = date_parse("2026-12-20T10:15:00.000Z").unwrap();
+        let h1 = roll_codex_window_history(
+            Some(&h0),
+            Some(2.0),
+            Some("2026-12-20T15:00:05.000Z"),
+            Some(2.5),
+            Some("2026-12-27T00:00:05.000Z"),
+            t1,
+        )
+        .expect("low pct progression");
+        assert_eq!(h1["5h"]["current"]["used_ratio"], json!(0.02));
+        assert_eq!(h1["7d"]["current"]["used_ratio"], json!(0.025));
+        assert!(h1["5h"].get("prev").is_none());
+        assert!(h1["7d"].get("prev").is_none());
+
+        // 100% still maps cleanly to 1.0.
+        let t2 = date_parse("2026-12-20T12:00:00.000Z").unwrap();
+        let h2 = roll_codex_window_history(
+            Some(&h1),
+            Some(100.0),
+            Some("2026-12-20T15:00:05.000Z"),
+            Some(0.0),
+            Some("2026-12-27T00:00:05.000Z"),
+            t2,
+        )
+        .expect("boundary 0 and 100");
+        assert_eq!(h2["5h"]["current"]["used_ratio"], json!(1));
+        assert_eq!(h2["7d"]["current"]["used_ratio"], json!(0));
+    }
+
+    #[test]
+    fn rolled_prev_windows_detects_only_actual_rollovers() {
+        let t0 = date_parse("2026-12-20T10:00:00.000Z").unwrap();
+        let h1 = roll_codex_window_history(
+            None,
+            Some(25.0),
+            Some("2026-12-20T14:00:00.000Z"),
+            Some(40.0),
+            Some("2026-12-25T00:00:00.000Z"),
+            t0,
+        )
+        .unwrap();
+        assert!(rolled_prev_windows(None, Some(&h1)).is_empty());
+
+        let t1 = date_parse("2026-12-20T12:00:00.000Z").unwrap();
+        let h2 = roll_codex_window_history(
+            Some(&h1),
+            Some(70.0),
+            Some("2026-12-20T14:00:15.000Z"),
+            Some(45.0),
+            Some("2026-12-25T00:00:00.000Z"),
+            t1,
+        )
+        .unwrap();
+        assert!(rolled_prev_windows(Some(&h1), Some(&h2)).is_empty());
+
+        let t2 = date_parse("2026-12-20T15:00:00.000Z").unwrap();
+        let h3 = roll_codex_window_history(
+            Some(&h2),
+            Some(10.0),
+            Some("2026-12-20T19:00:00.000Z"),
+            Some(48.0),
+            Some("2026-12-25T00:00:00.000Z"),
+            t2,
+        )
+        .unwrap();
+        assert_eq!(rolled_prev_windows(Some(&h2), Some(&h3)), vec!["5h"]);
+        assert!(rolled_prev_windows(Some(&h3), Some(&h3)).is_empty());
+
+        let t3 = date_parse("2026-12-26T01:00:00.000Z").unwrap();
+        let h4 = roll_codex_window_history(
+            Some(&h3),
+            Some(5.0),
+            Some("2026-12-26T06:00:00.000Z"),
+            Some(12.0),
+            Some("2027-01-01T00:00:00.000Z"),
+            t3,
+        )
+        .unwrap();
+        assert_eq!(rolled_prev_windows(Some(&h3), Some(&h4)), vec!["5h", "7d"]);
+    }
 }

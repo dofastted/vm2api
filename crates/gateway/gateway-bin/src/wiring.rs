@@ -3268,6 +3268,19 @@ fn apply_codex_runtime_event_to_record_applied(
     rec.used_7d_pct = u7;
     rec.reset_5h_at = r5.map(|ms| vm2_store::jscompat_local::iso_from_ms(ms as i64));
     rec.reset_7d_at = r7.map(|ms| vm2_store::jscompat_local::iso_from_ms(ms as i64));
+    if apply_window {
+        let roll_now =
+            scheduler_proto::codex_quota::clamp_sample_time(ev.observed_at_ms, writer_now_ms)
+                as f64;
+        rec.window_history = vm2_sched_helpers::dataplane::window::roll_codex_window_history(
+            rec.window_history.as_ref(),
+            rec.used_5h_pct,
+            rec.reset_5h_at.as_deref(),
+            rec.used_7d_pct,
+            rec.reset_7d_at.as_deref(),
+            roll_now,
+        );
+    }
     rec.credits = merged.credits;
     let credits_spendable_changed =
         apply_credits && prev_spendable != credits_value_is_spendable(rec.credits.as_ref());
@@ -3447,14 +3460,21 @@ async fn flush_codex_runtime_batch(
         // in between is neither lost nor overwritten.
         let mut credits_changed = false;
         let mut applied = [false; 5];
+        let mut rolled_window = false;
         let merged = repo
             .merge_passive(&vm_id, &ev.grant, |existing, owner| {
                 // A pre-lock clock would rank writes committed during our wait as future.
                 let writer_now_ms = vm2_store.now_ms() as u64;
+                let before_hist = existing.as_ref().and_then(|r| r.window_history.clone());
                 let (next, changed, landed) =
                     apply_queued_codex_event(engine, existing, &ev, owner, writer_now_ms)?;
                 credits_changed = changed;
                 applied = landed;
+                rolled_window = !vm2_sched_helpers::dataplane::window::rolled_prev_windows(
+                    before_hist.as_ref(),
+                    next.window_history.as_ref(),
+                )
+                .is_empty();
                 Some(next)
             })
             .await;
@@ -3465,6 +3485,13 @@ async fn flush_codex_runtime_batch(
                 let Some(saved) = committed.into_parts().0 else {
                     continue;
                 };
+                if rolled_window {
+                    vm2_panel::slot_usage::spawn_seal_codex_runtime(
+                        vm2_store.clone(),
+                        saved.clone(),
+                        vm2_store.now_ms(),
+                    );
+                }
                 ack_committed_codex_event(
                     engine,
                     &ev,
