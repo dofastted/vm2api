@@ -2638,6 +2638,39 @@ async fn spawn_siwc_responses_proxy(
                     )))
                     .unwrap();
             }
+            let invalid_top_level_tool = request_json
+                .as_ref()
+                .and_then(|body| body.get("tools"))
+                .and_then(Value::as_array)
+                .is_some_and(|tools| {
+                    tools.iter().any(|tool| {
+                        matches!(
+                            tool.get("type").and_then(Value::as_str),
+                            Some("function" | "custom")
+                        )
+                    })
+                });
+            let invalid_input_shape = request_json
+                .as_ref()
+                .and_then(|body| body.get("input"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("role").and_then(Value::as_str) == Some("system")
+                            || (item.get("type").and_then(Value::as_str)
+                                == Some("additional_tools")
+                                && item.get("tools").and_then(Value::as_array).is_none())
+                    })
+                });
+            if invalid_top_level_tool || invalid_input_shape {
+                return http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"error":{"code":"invalid_request"}}"#,
+                    )))
+                    .unwrap();
+            }
             let (status, content_type, response_body) = queue
                 .lock()
                 .unwrap()
@@ -2809,6 +2842,144 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
     assert_eq!(first_body.get("previous_response_id"), None);
     drop(captured);
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_route_keeps_tool_declarations_stable_and_restores_function_and_custom_names() {
+    let function_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-tool-stream\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-tool-stream\",\"call_id\":\"call-tool-stream\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc-tool-stream\",\"delta\":\"{}\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-tool-stream\",\"call_id\":\"call-tool-stream\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tool-stream\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n",
+    );
+    let custom_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-tool-custom\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ctc-tool-custom\",\"type\":\"custom_tool_call\",\"status\":\"in_progress\",\"call_id\":\"call-tool-custom\",\"name\":\"shell\",\"input\":\"\"}}\n\n",
+        "event: response.custom_tool_call_input.delta\n",
+        "data: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"ctc-tool-custom\",\"output_index\":0,\"delta\":\"echo ok\"}\n\n",
+        "event: response.custom_tool_call_input.done\n",
+        "data: {\"type\":\"response.custom_tool_call_input.done\",\"item_id\":\"ctc-tool-custom\",\"output_index\":0,\"input\":\"echo ok\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ctc-tool-custom\",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call-tool-custom\",\"name\":\"shell\",\"input\":\"echo ok\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-tool-custom\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n",
+    );
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (StatusCode::OK, "text/event-stream", function_stream),
+        (StatusCode::OK, "text/event-stream", custom_stream),
+    ])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let make_request = |request_id: &'static str, stream: bool| {
+        let mut request = siwc_unified_request(&api_key, request_id, stream, true);
+        let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+        body["input"] = json!([
+            {"role": "system", "content": "stable system instruction"},
+            {"role": "user", "content": "run the tool"},
+            {"type": "additional_tools", "tools": [
+                {"type": "custom", "name": "client_shell", "description": "client tool", "format": {"type": "text"}}
+            ]}
+        ]);
+        body["tools"].as_array_mut().unwrap().push(json!({
+            "type": "custom",
+            "name": "shell",
+            "description": "run a shell command",
+            "format": {"type": "text"}
+        }));
+        body["tool_choice"] = json!({"type": "custom", "name": "shell"});
+        request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+        request
+    };
+
+    let streamed = runner
+        .execute_unified(make_request("siwc-tools-stream", true))
+        .await
+        .unwrap();
+    let streamed = match streamed {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC function stream, got {other:?}"),
+    };
+    let streamed = String::from_utf8_lossy(&streamed);
+    assert!(streamed.contains("\"name\":\"lookup\""));
+    assert!(!streamed.contains("client_shell"));
+
+    let nonstream = runner
+        .execute_unified(make_request("siwc-tools-nonstream", false))
+        .await
+        .unwrap();
+    let nonstream = match nonstream {
+        UnifiedExecutionOutcome::Immediate(response) => response,
+        other => panic!("expected SIWC custom non-stream response, got {other:?}"),
+    };
+    assert_eq!(nonstream.status, StatusCode::OK);
+    let nonstream = String::from_utf8_lossy(&nonstream.body);
+    assert!(nonstream.contains("\"name\":\"shell\""));
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let sent_bodies: Vec<Value> = captured
+        .iter()
+        .map(|(_, _, body)| serde_json::from_slice(body).unwrap())
+        .collect();
+    let additional_indexes: Vec<usize> = sent_bodies
+        .iter()
+        .map(|body| {
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|item| item["type"] == "additional_tools")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(additional_indexes, vec![1, 1]);
+    for body in &sent_bodies {
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["tool_choice"], json!({"type": "custom", "name": "shell"}));
+        assert_eq!(body.get("previous_response_id"), None);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        let tool_names: Vec<&str> = input[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(tool_names.len(), 3);
+        assert!(tool_names.contains(&"client_shell"));
+        assert!(tool_names.contains(&"lookup"));
+        assert!(tool_names.contains(&"shell"));
+    }
+    drop(captured);
     server.abort();
 }
 
