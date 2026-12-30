@@ -224,9 +224,11 @@ fn native_pdf_rejects_invalid_or_local_references_and_enforces_limits() {
         bytes.extend_from_slice(b"\n%%EOF");
         base64::engine::general_purpose::STANDARD.encode(bytes)
     };
-    assert!(
-        parse(json!({"inlineData": {"mimeType": "application/pdf", "data": oversized}})).is_err()
-    );
+    let oversized_error = parse(json!({
+        "inlineData": {"mimeType": "application/pdf", "data": oversized}
+    }))
+    .expect_err("an oversized PDF must be rejected");
+    assert!(format!("{oversized_error:?}").contains("20 MiB"));
 
     let two_pdfs = {
         use base64::Engine;
@@ -349,6 +351,58 @@ fn media_validation_only_inspects_actual_content_blocks() {
         let normalized = parsed.normalized(&headers);
         assert!(normalized.is_ok(), "{normalized:?}");
     }
+}
+
+#[test]
+fn resource_links_are_ignored_outside_gemini_but_pdf_links_are_rejected_by_gemini() {
+    let headers = HeaderMap::new();
+    let ordinary_link = json!({
+        "type": "resource_link",
+        "uri": "https://example.com/a",
+        "name": "a"
+    });
+    let anthropic = wire::anthropic::AnthropicWireParser
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 16,
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "content": [ordinary_link]
+                    }]
+                }]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .expect("ordinary MCP resource links must remain ignored for Anthropic");
+    assert!(
+        anthropic
+            .items
+            .iter()
+            .all(|item| { !matches!(item.block, gateway_ir::FlatBlock::Media(_)) })
+    );
+
+    let gemini_error = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [{
+                        "type": "resource_link",
+                        "uri": "https://example.com/document.pdf",
+                        "name": "document.pdf"
+                    }]
+                }]
+            }))
+            .unwrap(),
+            &headers,
+        )
+        .expect_err("Gemini PDF resource links must be rejected");
+    assert!(format!("{gemini_error:?}").contains("unsupported_media_type"));
 }
 
 #[test]

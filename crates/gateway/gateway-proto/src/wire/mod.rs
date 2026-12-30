@@ -110,26 +110,17 @@ pub trait InboundParser: Send + Sync {
 const INLINE_PDF_ITEM_LIMIT: usize = 20 * 1024 * 1024;
 const INLINE_PDF_TURN_LIMIT: usize = 30 * 1024 * 1024;
 
-/// Converts an ACP/MCP resource block carrying an inline PDF into the canonical media form.
+/// Converts a complete ACP/MCP resource block carrying an inline PDF into the canonical media form.
+/// Unknown or incomplete resource blocks remain available to the caller's protocol parser.
 pub(crate) fn parse_inline_document_resource(
     obj: &Map<String, Value>,
 ) -> Result<Option<FlatMedia>, WireError> {
-    if obj.get("type").and_then(Value::as_str) == Some("resource_link") {
-        return Err(WireError::InvalidRequest(
-            "unsupported_media_type: resource_link cannot carry inline PDF data".to_owned(),
-        ));
-    }
     if obj.get("type").and_then(Value::as_str) != Some("resource") {
         return Ok(None);
     }
-    let resource = obj
-        .get("resource")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            WireError::InvalidRequest(
-                "unsupported_media_type: resource must include a resource object".to_owned(),
-            )
-        })?;
+    let Some(resource) = obj.get("resource").and_then(Value::as_object) else {
+        return Ok(None);
+    };
     let mime = resource
         .get("mimeType")
         .or_else(|| resource.get("mime_type"))
@@ -137,24 +128,14 @@ pub(crate) fn parse_inline_document_resource(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(mime) = mime else {
-        if resource.contains_key("blob") {
-            return Err(WireError::InvalidRequest(
-                "unsupported_media_type: inline PDF resource must declare mimeType".to_owned(),
-            ));
-        }
         return Ok(None);
     };
     if !mime.eq_ignore_ascii_case("application/pdf") {
         return Ok(None);
     }
-    let blob = resource
-        .get("blob")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            WireError::InvalidRequest(
-                "unsupported_media_type: inline PDF resource must include blob".to_owned(),
-            )
-        })?;
+    let Some(blob) = resource.get("blob").and_then(Value::as_str) else {
+        return Ok(None);
+    };
     let uri = resource
         .get("uri")
         .and_then(Value::as_str)
@@ -189,6 +170,69 @@ pub(crate) fn parse_inline_document_resource(
         video_metadata: None,
         media_resolution: None,
     }))
+}
+
+fn resource_link_points_to_pdf(obj: &Map<String, Value>) -> bool {
+    let mime = obj
+        .get("mimeType")
+        .or_else(|| obj.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if mime.is_some_and(|value| value.eq_ignore_ascii_case("application/pdf")) {
+        return true;
+    }
+    obj.get("uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|uri| uri.split(['?', '#']).next())
+        .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".pdf"))
+}
+
+/// Applies the strict inline-PDF rejection rules only to Gemini's native media path.
+pub(crate) fn parse_gemini_inline_document_resource(
+    obj: &Map<String, Value>,
+) -> Result<Option<FlatMedia>, WireError> {
+    match obj.get("type").and_then(Value::as_str) {
+        Some("resource_link") => {
+            if resource_link_points_to_pdf(obj) {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF resource_link references are not supported"
+                        .to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+        Some("resource") => {
+            let Some(resource) = obj.get("resource").and_then(Value::as_object) else {
+                return Ok(None);
+            };
+            let mime = resource
+                .get("mimeType")
+                .or_else(|| resource.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let Some(mime) = mime else {
+                if resource.contains_key("blob") {
+                    return Err(WireError::InvalidRequest(
+                        "unsupported_media_type: inline PDF resource must declare mimeType"
+                            .to_owned(),
+                    ));
+                }
+                return Ok(None);
+            };
+            if !mime.eq_ignore_ascii_case("application/pdf") {
+                return Ok(None);
+            }
+            if resource.get("blob").and_then(Value::as_str).is_none() {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: inline PDF resource must include blob".to_owned(),
+                ));
+            }
+            parse_inline_document_resource(obj)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn is_pdf_media(media: &FlatMedia) -> bool {
@@ -259,8 +303,12 @@ pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<()
                     .collect::<String>()
             });
             let encoded = compact.as_deref().unwrap_or(data.as_str());
+            if encoded.len() > MAX_ENCODED_ITEM_LEN {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF exceeds the 20 MiB per-item limit".to_owned(),
+                ));
+            }
             if encoded.is_empty()
-                || encoded.len() > MAX_ENCODED_ITEM_LEN
                 || encoded.len() % 4 != 0
                 || encoded.bytes().any(|byte| {
                     !matches!(

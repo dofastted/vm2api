@@ -29,7 +29,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::openai_chat::OpenAiChatWireParser;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError, parse_inline_document_resource,
+    ResponseIds, WireError, parse_gemini_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -1992,7 +1992,7 @@ fn parse_gemini_contents(
 
             validate_gemini_media_part(pobj)?;
 
-            if let Some(media) = parse_inline_document_resource(pobj)? {
+            if let Some(media) = parse_gemini_inline_document_resource(pobj)? {
                 req.items.push(FlatItem {
                     turn_index: 0,
                     role: base_role,
@@ -2073,7 +2073,7 @@ fn parse_gemini_contents(
                     for fp in fr_parts {
                         if let Some(fp_obj) = fp.as_object() {
                             validate_gemini_media_part(fp_obj)?;
-                            if let Some(media) = parse_inline_document_resource(fp_obj)? {
+                            if let Some(media) = parse_gemini_inline_document_resource(fp_obj)? {
                                 attachments.push(media);
                             } else if let Some(media) = parse_gemini_media_part(fp_obj) {
                                 attachments.push(media);
