@@ -29,6 +29,7 @@ impl SchedulerEngine {
         session_key: &ScopedSessionKey,
         continuing_node: Option<NodeKey>,
         own_continuing_node: Option<NodeKey>,
+        own_stick_stood_in: bool,
         preserve_machine_home: bool,
         wait_ms: u64,
         req_deadline: Option<tokio::time::Instant>,
@@ -56,6 +57,7 @@ impl SchedulerEngine {
                 session_key: session_key.clone(),
                 continuing_node,
                 own_continuing_node,
+                own_stick_stood_in,
                 only_node: Some(node_key.clone()),
                 machine_home_key: None,
                 preserve_machine_home,
@@ -146,6 +148,7 @@ impl SchedulerEngine {
                     session_key: plan.s_key.clone(),
                     continuing_node: plan.continuing_node.clone(),
                     own_continuing_node: plan.own_continuing_node.clone(),
+                    own_stick_stood_in: plan.own_stick_stood_in,
                     only_node: admission::bound_continuation_home(
                         req,
                         plan.continuing_node.as_ref(),
@@ -607,11 +610,22 @@ impl SchedulerEngine {
             let continuing_own_session = ledger_continuing
                 || ticket.own_continuing_node.as_ref() == Some(&node.node_key)
                 || ticket.req.continuing_node_keys.contains(&node.node_key);
-            let is_original_home = ticket
+            let is_own_home = ticket
+                .own_continuing_node
+                .as_ref()
+                .is_some_and(|hk| *hk == node.node_key);
+            let is_machine_home = ticket
                 .machine_home_key
                 .as_ref()
                 .is_some_and(|hk| *hk == node.node_key);
-            let preserve = if is_original_home {
+            let stood_in = if is_own_home {
+                ticket.own_stick_stood_in
+            } else if is_machine_home {
+                false
+            } else {
+                ticket.preserve_machine_home
+            };
+            let preserve = if is_machine_home {
                 false
             } else {
                 ticket.preserve_machine_home
@@ -625,7 +639,7 @@ impl SchedulerEngine {
                 rt,
                 &ticket.req,
                 &ticket.session_key,
-                preserve,
+                stood_in,
                 preserve,
                 continuing,
                 continuing_known_session,

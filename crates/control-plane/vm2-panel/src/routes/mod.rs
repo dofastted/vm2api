@@ -23,6 +23,7 @@ pub mod pools;
 pub mod proxies;
 pub mod risk;
 pub mod settings;
+pub mod siwc;
 pub mod users;
 pub mod vms;
 
@@ -47,6 +48,7 @@ pub const GROUPS: &[(&str, &[RouteSpec])] = &[
     ("pools", pools::ROUTES),
     ("keys", keys::ROUTES),
     ("settings", settings::ROUTES),
+    ("siwc", siwc::ROUTES),
     ("logs", logs::ROUTES),
     ("billing", billing::ROUTES),
     ("users", users::ROUTES),

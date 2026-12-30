@@ -195,13 +195,13 @@ fn build_gemini_direct_contents(
                     }
                     fr.insert("name".to_owned(), Value::String(resolved_name));
                     fr.insert("response".to_owned(), response_obj);
-                    let pdf_parts = attachments
+                    let native_document_parts = attachments
                         .iter()
-                        .filter(|media| is_pdf_document(media))
+                        .filter(|media| is_native_document(media))
                         .map(flat_media_to_gemini_part)
                         .collect::<Vec<_>>();
-                    if !pdf_parts.is_empty() {
-                        fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                    if !native_document_parts.is_empty() {
+                        fr.insert("parts".to_owned(), Value::Array(native_document_parts));
                     }
                     push_part(
                         &mut turns,
@@ -209,7 +209,7 @@ fn build_gemini_direct_contents(
                         json!({ "functionResponse": Value::Object(fr) }),
                     );
                     for att in attachments {
-                        if !is_pdf_document(att) {
+                        if !is_native_document(att) {
                             push_part(&mut turns, "user", flat_media_to_gemini_part(att));
                         }
                     }
@@ -475,14 +475,28 @@ fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
     };
     if let Some(obj) = part.as_object_mut() {
         if let Some(vm) = media.video_metadata.as_ref().filter(|v| !v.is_empty()) {
-            obj.insert(
-                "videoMetadata".to_owned(),
-                json!({
-                    "startOffset": vm.start_offset.as_deref(),
-                    "endOffset": vm.end_offset.as_deref(),
-                    "fps": vm.fps,
-                }),
-            );
+            let mut video = Map::new();
+            if let Some(value) = &vm.start_offset {
+                video.insert("startOffset".to_owned(), Value::String(value.to_string()));
+            }
+            if let Some(value) = &vm.end_offset {
+                video.insert("endOffset".to_owned(), Value::String(value.to_string()));
+            }
+            if let Some(value) = &vm.fps {
+                video.insert("fps".to_owned(), Value::Number(value.clone()));
+            }
+            if let Some(layers) = &vm.content_layers {
+                video.insert(
+                    "contentLayers".to_owned(),
+                    Value::Array(
+                        layers
+                            .iter()
+                            .map(|layer| Value::String(layer.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+            obj.insert("videoMetadata".to_owned(), Value::Object(video));
             if let Some(Value::Object(vmo)) = obj.get_mut("videoMetadata") {
                 vmo.retain(|_, v| !v.is_null());
             }
@@ -490,17 +504,32 @@ fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
         if let Some(res) = &media.media_resolution {
             obj.insert("mediaResolution".to_owned(), res.clone());
         }
+        if let Some(options) = &media.media_options {
+            if let Some(value) = &options.document_metadata {
+                obj.insert("documentMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.spreadsheet_metadata {
+                obj.insert("spreadsheetMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.audio_metadata {
+                obj.insert("audioMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.media_processing {
+                obj.insert("mediaProcessing".to_owned(), value.clone());
+            }
+        }
     }
     part
 }
 
-fn is_pdf_document(media: &FlatMedia) -> bool {
+fn is_native_document(media: &FlatMedia) -> bool {
     media.kind == MediaKind::Document
-        && media
+        && (media
             .media_type
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+            || gateway_proto::wire::is_native_office_document_mime(media.media_type.as_str()))
 }
 
 fn build_gemini_direct_tools_and_config(

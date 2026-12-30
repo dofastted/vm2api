@@ -312,6 +312,100 @@ def test_agy_cache_lifetime():
     assert daemon.agy_version_cache is cached, "diagnose cleared the classification cache"
 
 
+def test_agy_snapshot_and_sync_respect_kernel_max_and_target_version():
+    gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
+    pins = {
+        version: {
+            "version": version,
+            "unpatched_sha256": hashlib.sha256(f"{version} stock".encode()).hexdigest(),
+            "patched_sha256": hashlib.sha256(f"{version} stock".encode()).hexdigest(),
+            "patch_required": False,
+        }
+        for version in ("1.6.1", "1.6.0")
+    }
+    manifest_64 = {
+        "family": "crag",
+        "encrypted": True,
+        "software_version": "0.6.64",
+        "min_agy_version": "1.6.0",
+        "capabilities": ["agy_1_6_0_canonical_gate_v1"],
+        "protocol_capabilities": {"agy_1_6_0_canonical_gate_v1": True, "min_agy_version": "1.6.0"},
+        "sha256": {"agy": pins["1.6.0"]["unpatched_sha256"]},
+    }
+    manifest_65 = {
+        "family": "crag",
+        "encrypted": True,
+        "software_version": "0.6.65",
+        "min_agy_version": "1.6.0",
+        "capabilities": ["agy_1_6_0_canonical_gate_v1", "agy_1_6_1_canonical_gate_v1"],
+        "protocol_capabilities": {
+            "agy_1_6_0_canonical_gate_v1": True,
+            "agy_1_6_1_canonical_gate_v1": True,
+            "native_media_options_min_agy_version": "1.6.1",
+            "min_agy_version": "1.6.0",
+        },
+        "sha256": {"agy": pins["1.6.1"]["unpatched_sha256"]},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        daemon = gm.Maintenance.__new__(gm.Maintenance)
+        daemon.install, daemon.unit, daemon.current = root, root / "unit", root / "current"
+        daemon.pending, daemon.backup = root / "pending", root / "backup"
+        daemon.release, daemon.job, daemon.agy_patch_status = None, None, None
+        daemon.agy_version_cache = None
+        daemon.crag_bundle, daemon.egress_ok = True, True
+        daemon.guard = threading.Lock()
+        daemon.inspect_later = lambda: None
+        daemon.service = SimpleNamespace(info=lambda: {})
+        daemon.running_version = daemon.control_plane_version = lambda: None
+        daemon.sync_view = lambda info: None
+        daemon.assess_sandbox = lambda *args, **kwargs: ("pass", None)
+        daemon.payload_status = lambda pending: {
+            "state": "installed", "version": "0.6.65", "cli_version": None, "issue": None,
+            "activation_required": False,
+        }
+        daemon.current.mkdir()
+        agy = daemon.current / "agy"
+        manifest_file = daemon.current / "manifest.json"
+        semantic = gm.classify_agy.__globals__
+
+        def agy_check():
+            status = daemon.snapshot()
+            check = next(item for item in status["checks"] if item["id"] == "agy_version")
+            return check["state"], check["code"]
+
+        with (
+            patch.object(gm, "require_root", side_effect=lambda path, kind: path.lstat()),
+            patch.object(gm, "read_root", side_effect=lambda path, _limit: path.read_bytes()),
+            patch.dict(semantic, {"AGY_SUPPORTED": pins, "AGY_DEFAULT_VERSION": "1.6.1"}),
+        ):
+            # 0.6.64 + 1.6.0 -> pass, no sync needed
+            manifest_file.write_text(json.dumps(manifest_64), encoding="utf-8")
+            agy.write_bytes(b"1.6.0 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("pass", None)
+            assert daemon.agy_needs_payload_sync() is False
+
+            # 0.6.64 + 1.6.1 -> warning (incompatible with 1.6.0-only kernel), sync needed
+            agy.write_bytes(b"1.6.1 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("warning", "gemini_maintenance_agy_unsupported")
+            assert daemon.agy_needs_payload_sync() is True
+
+            # 0.6.65 + 1.6.0 -> pass (0.6.65 runs on 1.6.0), sync needed to upgrade to 1.6.1
+            manifest_file.write_text(json.dumps(manifest_65), encoding="utf-8")
+            agy.write_bytes(b"1.6.0 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("pass", None)
+            assert daemon.agy_needs_payload_sync() is True
+
+            # 0.6.65 + 1.6.1 -> pass, no sync needed (no downgrade)
+            agy.write_bytes(b"1.6.1 stock")
+            agy.chmod(0o755)
+            assert agy_check() == ("pass", None)
+            assert daemon.agy_needs_payload_sync() is False
+
+
 if __name__ == "__main__":
     test_maintenance_remote_release_resolution_and_version_ordering()
     test_host_maintenance_quiesce_stops_only_idle_resident_pools()
@@ -319,4 +413,5 @@ if __name__ == "__main__":
     test_quiesce_idle_pools_allows_slow_multi_shard_shutdown()
     test_agy_snapshot_checks_and_stat_cache()
     test_agy_cache_lifetime()
+    test_agy_snapshot_and_sync_respect_kernel_max_and_target_version()
     print("gemini-maintenance remote release, quiesce and agy maintenance verified")

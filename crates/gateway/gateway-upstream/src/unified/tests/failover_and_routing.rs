@@ -577,6 +577,14 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
     assert_eq!(details["error_scope"], "principal_cooldown");
     assert_eq!(details["cooldown_source"], "crag_local_gate");
     assert_eq!(details["cooldown_remaining_sec"], 2);
+    let usage_rows = log_sink.take_usage_rows();
+    assert_eq!(usage_rows.len(), 1);
+    let usage_details: Value =
+        serde_json::from_str(usage_rows[0].error_details.as_deref().unwrap()).unwrap();
+    assert_eq!(usage_details["error_scope"], "principal_cooldown");
+    assert_eq!(usage_details["cooldown_source"], "crag_local_gate");
+    assert_eq!(usage_details["cooldown_remaining_sec"], 2);
+    assert_eq!(usage_details["cooldown_until"], "1970-01-01T00:00:16.200Z");
     srv_handle.abort();
 }
 
@@ -1313,6 +1321,7 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
         },
         error_class: ErrorClass::KernelBusy,
         retry_after_sec: None,
+        client_retry_after_sec: None,
         quota_headers: None,
         cooldown_scope: None,
         retry_same_account: false,

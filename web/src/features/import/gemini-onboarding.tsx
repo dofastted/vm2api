@@ -95,6 +95,13 @@ const ERROR_TEXT: Record<string, string> = {
   gemini_client_unsupported: 'Google 拒绝当前客户端（UNSUPPORTED_CLIENT）',
   gemini_oauth_required: 'Google OAuth 凭据已失效，需要重新授权',
   gemini_onboarding_seat_unavailable: 'CRAG 订阅没有可用名额或名额绑定失败',
+  gemini_sandbox_apparmor_restricted:
+    '宿主机 AppArmor 限制了 Gemini 非特权沙箱',
+  gemini_sandbox_unavailable: '宿主机非特权沙箱（bwrap）不可用',
+  gemini_crag_host_dir_permission_denied:
+    '宿主机沙箱无权访问 CRAGGemini 公共授权目录',
+  gemini_crag_host_dir_missing: '宿主机 CRAGGemini 公共授权目录缺失或无效',
+  gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
   gemini_onboarding_project_missing:
     'Google 未返回 Code Assist 项目（onboardUser 未完成）',
   gemini_onboarding_interrupted: '流程被中断，请从该步骤重试',

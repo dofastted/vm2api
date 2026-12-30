@@ -24,6 +24,8 @@ const hostIssues: Record<string, true> = {
   gemini_ipv4_forwarding_unavailable: true,
   gemini_sandbox_apparmor_restricted: true,
   gemini_sandbox_unavailable: true,
+  gemini_crag_host_dir_permission_denied: true,
+  gemini_crag_host_dir_missing: true,
   gemini_host_resource_exhausted: true,
   gemini_authorization_unavailable: true,
   gemini_native_tty_unavailable: true,

@@ -190,13 +190,21 @@ const VM_COLLECTION: &[&str] = &[
     "create",
     "create-options",
     "import",
+    "account-import",
     "package",
     "fleet-status",
     "fleet-update",
     "reconcile-fingerprints",
 ];
 const PROXY_COLLECTION: &[&str] = &["import", "config", "probe", "refresh-helpers"];
-const RESERVED_VM_IDS: &[&str] = &["active", "create", "create-options", "import", "package"];
+const RESERVED_VM_IDS: &[&str] = &[
+    "active",
+    "create",
+    "create-options",
+    "import",
+    "account-import",
+    "package",
+];
 
 /// `isValidVmId(id)` (vm-file.mjs:26-34).
 pub fn is_valid_vm_id(id: &str) -> bool {

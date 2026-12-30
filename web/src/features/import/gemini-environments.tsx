@@ -440,6 +440,8 @@ export type GeminiInventory = {
 const CRAG_LICENSE_SANDBOX_CODES = new Set([
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
+  'gemini_crag_host_dir_permission_denied',
+  'gemini_crag_host_dir_missing',
 ])
 
 /** Host FD exhaustion (EMFILE/ENFILE) — not a seat/license binding problem. */
@@ -463,6 +465,10 @@ const OAUTH_ISSUES = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
+  gemini_crag_host_dir_permission_denied:
+    '宿主机沙箱无权访问 CRAGGemini 公共授权目录，请保持 data/private 私有权限并同步最新 Gemini 宿主脚本后重试。',
+  gemini_crag_host_dir_missing:
+    '宿主机 CRAGGemini 公共授权目录缺失或无效，请前往「设置 › Google › 宿主」诊断修复。',
 }
 
 export function GeminiStartupStatus({

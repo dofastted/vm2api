@@ -2118,6 +2118,7 @@ impl FailoverRunner {
                                 },
                                 error_class,
                                 retry_after_sec: None,
+                                client_retry_after_sec: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
                                 retry_same_account: false,
@@ -2368,13 +2369,14 @@ impl FailoverRunner {
                 }
                 // Keep the large dispatch future out of the timeout's inline storage and
                 // the debug poll frame shared by all unified request paths.
-                let mut gemini_session_turn_busy = false;
+                let mut gemini_turn_meta =
+                    crate::craggemini_client::GeminiTurnDispatchMeta::default();
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     Box::pin(self.dispatch_built_attempt_with_sub_key(
                         &mut diagnostics.hop_request_id,
                         &mut codex_http_fallback,
-                        &mut gemini_session_turn_busy,
+                        &mut gemini_turn_meta,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -2423,6 +2425,18 @@ impl FailoverRunner {
                                     guard.release_aborted(Some("client_invalid_request".into()));
                             }
                             let msg = proto_err.to_string();
+                            tracing::warn!(
+                                request_id = %ctx.request_id,
+                                node_key = %node.node_key,
+                                account_id = %slot_ctx.account_id,
+                                channel = ?target_channel,
+                                slot_switched = sticky_switched,
+                                session_purified,
+                                stood_in = acquired.stood_in,
+                                sticky_generation = acquired.sticky_generation,
+                                error = %msg,
+                                "pre-dispatch protocol/draft rejection (400)"
+                            );
                             let err = CanonicalStreamError {
                                 is_context_length_exceeded: is_context_length_exceeded_message(
                                     &msg,
@@ -2492,7 +2506,69 @@ impl FailoverRunner {
                                     attempt_continuation_call_ids.clone(),
                                 ));
                             }
-                            if let Some((error_class, hard_exclude_this_node)) =
+                            let gemini_session_busy_info = gemini_turn_meta.session_turn_busy;
+                            let gemini_session_turn_busy = gemini_session_busy_info.is_some();
+                            let gemini_abort_outcome = gemini_turn_meta.abort_outcome;
+                            let gemini_abort_stops_failover =
+                                gemini_abort_outcome.is_some_and(|o| o.must_stop_failover());
+                            if target_channel == TargetChannel::GeminiCrag {
+                                if let Some(busy) = gemini_session_busy_info {
+                                    diagnostics.error_details.insert(
+                                        "gemini_lock_reason".to_owned(),
+                                        Value::from(busy.lock_reason()),
+                                    );
+                                    diagnostics.error_details.insert(
+                                        "gemini_session_lock_quarantined".to_owned(),
+                                        Value::Bool(busy.quarantined),
+                                    );
+                                    diagnostics.error_details.insert(
+                                        "gemini_retry_after_sec".to_owned(),
+                                        Value::from(busy.retry_after_sec()),
+                                    );
+                                } else if code.as_str() == "gemini_operation_busy" {
+                                    diagnostics.error_details.insert(
+                                        "gemini_lock_reason".to_owned(),
+                                        Value::from("host_admission_busy"),
+                                    );
+                                }
+                                if let Some(outcome) = gemini_abort_outcome {
+                                    diagnostics.error_details.insert(
+                                        "gemini_cancel_confirmed".to_owned(),
+                                        Value::Bool(outcome.confirmed),
+                                    );
+                                    diagnostics.error_details.insert(
+                                        "gemini_cancel_timed_out".to_owned(),
+                                        Value::Bool(outcome.timed_out),
+                                    );
+                                    diagnostics.error_details.insert(
+                                        "gemini_session_lock_retained".to_owned(),
+                                        Value::Bool(outcome.lease_retained),
+                                    );
+                                    if outcome.lease_retained {
+                                        if let Some(reason) = outcome.lock_reason() {
+                                            diagnostics.error_details.insert(
+                                                "gemini_lock_reason".to_owned(),
+                                                Value::from(reason),
+                                            );
+                                        }
+                                        if let Some(sec) = outcome.retry_after_sec() {
+                                            diagnostics.error_details.insert(
+                                                "gemini_retry_after_sec".to_owned(),
+                                                Value::from(sec),
+                                            );
+                                        }
+                                    }
+                                }
+                                if code.as_str() == "gemini_submission_uncertain" {
+                                    diagnostics.error_details.insert(
+                                        "gemini_submission_uncertain".to_owned(),
+                                        Value::Bool(true),
+                                    );
+                                    diagnostics.upstream_type =
+                                        Some("gemini_submission_uncertain".to_owned());
+                                }
+                            }
+                            if let Some((base_error_class, hard_exclude_this_node)) =
                                 classify_retryable_gemini_turn_blocked(
                                     target_channel,
                                     http_status,
@@ -2501,17 +2577,69 @@ impl FailoverRunner {
                                     gemini_session_turn_busy,
                                 )
                             {
+                                let (canonical, error_class, scheduler_signature) = if code.as_str()
+                                    == "gemini_submission_uncertain"
+                                {
+                                    if let Some(orig) = gemini_turn_meta.original_error.as_ref() {
+                                        (
+                                            CanonicalStreamError {
+                                                code: orig.code.clone(),
+                                                message: orig.message.clone(),
+                                                status: orig.http_status,
+                                                retryable: !gemini_abort_stops_failover,
+                                                is_context_length_exceeded: false,
+                                            },
+                                            if orig.is_timeout {
+                                                ErrorClass::Timeout
+                                            } else {
+                                                base_error_class
+                                            },
+                                            Some(CompactString::const_new(
+                                                "gemini_submission_uncertain",
+                                            )),
+                                        )
+                                    } else {
+                                        (
+                                            CanonicalStreamError {
+                                                code: code.clone(),
+                                                message: message.clone(),
+                                                status: http_status,
+                                                retryable: !gemini_abort_stops_failover,
+                                                is_context_length_exceeded: false,
+                                            },
+                                            base_error_class,
+                                            Some(CompactString::const_new(
+                                                "gemini_submission_uncertain",
+                                            )),
+                                        )
+                                    }
+                                } else {
+                                    let sig = (code.as_str() == GEMINI_FIRST_BYTE_TIMEOUT_CODE)
+                                        .then(|| {
+                                            CompactString::const_new(
+                                                scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE,
+                                            )
+                                        });
+                                    (
+                                        CanonicalStreamError {
+                                            code: code.clone(),
+                                            message: message.clone(),
+                                            status: http_status,
+                                            retryable: !gemini_abort_stops_failover,
+                                            is_context_length_exceeded: false,
+                                        },
+                                        base_error_class,
+                                        sig,
+                                    )
+                                };
+                                let effective_http_status = canonical.status;
                                 let pending = PendingAttemptFailure {
-                                    scheduler_signature: None,
-                                    canonical: CanonicalStreamError {
-                                        code: code.clone(),
-                                        message: message.clone(),
-                                        status: http_status,
-                                        retryable: true,
-                                        is_context_length_exceeded: false,
-                                    },
+                                    scheduler_signature,
+                                    canonical,
                                     error_class,
                                     retry_after_sec: None,
+                                    client_retry_after_sec: gemini_abort_outcome
+                                        .and_then(|o| o.retry_after_sec()),
                                     quota_headers: None,
                                     cooldown_scope: None,
                                     retry_same_account: false,
@@ -2525,7 +2653,7 @@ impl FailoverRunner {
                                 };
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
-                                    Some(http_status as i32),
+                                    Some(effective_http_status as i32),
                                     None,
                                     "upstream",
                                     None,
@@ -2562,10 +2690,17 @@ impl FailoverRunner {
                                         {
                                             hard_exclude_nodes.push(node.node_key.clone());
                                         }
-                                        last_attempt_log_snap = Some(make_pre_dispatch_log_snap(
+                                        let mut snap = make_pre_dispatch_log_snap(
                                             &slot_ctx,
-                                            Some(http_status as i32),
-                                        ));
+                                            Some(effective_http_status as i32),
+                                        );
+                                        if !diagnostics.error_details.is_empty() {
+                                            snap.error_details = Some(
+                                                Value::Object(diagnostics.error_details.clone())
+                                                    .to_string(),
+                                            );
+                                        }
+                                        last_attempt_log_snap = Some(snap);
                                         last_attempt_failure = Some(pending);
                                         break;
                                     }
@@ -2592,6 +2727,16 @@ impl FailoverRunner {
                                                 );
                                             }
                                         }
+                                        let mut snap = make_pre_dispatch_log_snap(
+                                            &slot_ctx,
+                                            Some(effective_http_status as i32),
+                                        );
+                                        if !diagnostics.error_details.is_empty() {
+                                            snap.error_details = Some(
+                                                Value::Object(diagnostics.error_details.clone())
+                                                    .to_string(),
+                                            );
+                                        }
                                         self.record_terminal_attempt_failure(
                                             &ctx,
                                             &parsed_inbound,
@@ -2600,10 +2745,7 @@ impl FailoverRunner {
                                             started_at,
                                             &pending,
                                             &resp,
-                                            make_pre_dispatch_log_snap(
-                                                &slot_ctx,
-                                                Some(http_status as i32),
-                                            ),
+                                            snap,
                                         );
                                         return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                     }
@@ -2622,8 +2764,7 @@ impl FailoverRunner {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_aborted(Some("blocked".into()));
                             }
-                            let retryable_block = host_block
-                                || (gemini_session_turn_busy && last_attempt_failure.is_none());
+                            let retryable_block = host_block || gemini_session_turn_busy;
                             let err = CanonicalStreamError {
                                 code: code.clone(),
                                 message: message.clone(),
@@ -2633,10 +2774,13 @@ impl FailoverRunner {
                             };
                             let mut rendered_err = write_error_as(inbound_proto, &err);
                             if retryable_block {
-                                rendered_err.headers.insert(
-                                    http::header::RETRY_AFTER,
-                                    HeaderValue::from_static("1"),
-                                );
+                                let retry_after_sec = gemini_session_busy_info
+                                    .map(|b| b.retry_after_sec())
+                                    .unwrap_or(1);
+                                if let Ok(val) = HeaderValue::from_str(&retry_after_sec.to_string())
+                                {
+                                    rendered_err.headers.insert(http::header::RETRY_AFTER, val);
+                                }
                             }
                             if !log_cfg.is_off() {
                                 let now_ms = self.engine().now_ms();
@@ -2688,6 +2832,12 @@ impl FailoverRunner {
                                     final_state: Some("blocked".to_owned()),
                                     error_code: Some(code.to_string()),
                                     error_message: Some(message),
+                                    error_details: (!diagnostics.error_details.is_empty()).then(
+                                        || {
+                                            Value::Object(diagnostics.error_details.clone())
+                                                .to_string()
+                                        },
+                                    ),
                                     session_id: session_id_for_log(facts.session_key.as_deref()),
                                     scheduler_session_id: session_id_for_log(
                                         effective_pre_session_id.as_deref(),
@@ -2861,6 +3011,7 @@ impl FailoverRunner {
                                 },
                                 error_class,
                                 retry_after_sec: None,
+                                client_retry_after_sec: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
                                 retry_same_account: true,
@@ -4081,6 +4232,35 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                     }
 
+                    if !canonical.retryable
+                        && !image_blocked
+                        && !audio_unsupported
+                        && !crag_local_validation
+                        && refusal::is_safe_jev_non_2xx_policy_rejection(
+                            up_status.as_u16(),
+                            Some(canonical.code.as_str()),
+                            &err_text,
+                            class.refusal,
+                            canonical.is_context_length_exceeded,
+                        )
+                    {
+                        refusal::report_safe_jev_policy_rejection(
+                            self.pre_dispatch().as_ref(),
+                            &ctx,
+                            inbound_proto,
+                            risk_platform,
+                            target_channel,
+                            up_status.as_u16(),
+                            inbound_body_json_arc.as_ref(),
+                            &ctx.raw_body,
+                            gateway_risk::FeedbackJsonInput::RawErrorText {
+                                code: canonical.code.to_string(),
+                                text: err_text.clone(),
+                            },
+                            err_text.len(),
+                        );
+                    }
+
                     if up_status == StatusCode::BAD_REQUEST
                         && !image_blocked
                         && !audio_unsupported
@@ -4095,11 +4275,47 @@ impl FailoverRunner {
                     }
                     let replaced_with_400_copy = refusal_block_details.is_some();
 
+                    let crag_cooldown_details = diagnostics
+                        .error_details
+                        .get("cooldown_source")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|source| {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("cooldown_source".into(), Value::String(source.to_owned()));
+                            if let Some(scope) = diagnostics
+                                .error_details
+                                .get("error_scope")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                obj.insert("error_scope".into(), Value::String(scope.to_owned()));
+                            }
+                            if let Some(sec) = diagnostics
+                                .error_details
+                                .get("cooldown_remaining_sec")
+                                .and_then(Value::as_u64)
+                                .filter(|&s| s > 0)
+                            {
+                                obj.insert("cooldown_remaining_sec".into(), Value::from(sec));
+                                let until_ms = self
+                                    .engine()
+                                    .now_ms()
+                                    .saturating_add(sec.saturating_mul(1000));
+                                obj.insert(
+                                    "cooldown_until".into(),
+                                    Value::String(crate::error::format_utc_rfc3339_ms(until_ms)),
+                                );
+                            }
+                            Value::Object(obj).to_string()
+                        });
+
                     let failure_snapshot = || LastAttemptLogSnapshot {
                         upstream_error_message: Some(raw_upstream_error_message),
                         error_details: refusal_block_details
                             .clone()
-                            .or_else(|| gem_error_details.clone()),
+                            .or_else(|| gem_error_details.clone())
+                            .or_else(|| crag_cooldown_details.clone()),
                         ..make_post_dispatch_log_snap(
                             Some(up_status.as_u16() as i32),
                             extract_upstream_error_type(&err_text),
@@ -4144,6 +4360,7 @@ impl FailoverRunner {
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: local_cooldown_sec.or(class.retry_after_sec),
+                        client_retry_after_sec: None,
                         quota_headers: non_2xx_quota_headers,
                         cooldown_scope: gap_cooldown_scope
                             .or_else(|| fable_cooldown_scope(class.reason.as_str())),
@@ -5025,8 +5242,47 @@ impl FailoverRunner {
                                 }
                             }
                             let uncertain_gemini_turn = up_stream.submission_uncertain(&err);
-                            if uncertain_gemini_turn {
-                                up_stream.abort_gemini_turn_for_failover().await;
+                            let gemini_abort_outcome = if uncertain_gemini_turn {
+                                up_stream.abort_gemini_turn_for_failover().await
+                            } else {
+                                None
+                            };
+                            let gemini_abort_stops_failover =
+                                gemini_abort_outcome.is_some_and(|o| o.must_stop_failover());
+                            if let Some(outcome) = gemini_abort_outcome {
+                                diagnostics.error_details.insert(
+                                    "gemini_cancel_confirmed".to_owned(),
+                                    Value::Bool(outcome.confirmed),
+                                );
+                                diagnostics.error_details.insert(
+                                    "gemini_cancel_timed_out".to_owned(),
+                                    Value::Bool(outcome.timed_out),
+                                );
+                                diagnostics.error_details.insert(
+                                    "gemini_session_lock_retained".to_owned(),
+                                    Value::Bool(outcome.lease_retained),
+                                );
+                                if outcome.lease_retained {
+                                    if let Some(reason) = outcome.lock_reason() {
+                                        diagnostics.error_details.insert(
+                                            "gemini_lock_reason".to_owned(),
+                                            Value::from(reason),
+                                        );
+                                    }
+                                    if let Some(sec) = outcome.retry_after_sec() {
+                                        diagnostics.error_details.insert(
+                                            "gemini_retry_after_sec".to_owned(),
+                                            Value::from(sec),
+                                        );
+                                    }
+                                }
+                                if outcome.must_stop_failover() {
+                                    diagnostics.error_details.insert(
+                                        "gemini_submission_uncertain".to_owned(),
+                                        Value::Bool(true),
+                                    );
+                                    force_non_retryable = true;
+                                }
                             }
                             let gem_nonstream_details = if matches!(
                                 target_channel,
@@ -5083,6 +5339,12 @@ impl FailoverRunner {
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
+                            }
+                            if gemini_abort_stops_failover {
+                                pending.client_retry_after_sec =
+                                    gemini_abort_outcome.and_then(|o| o.retry_after_sec());
+                                pending.scheduler_signature =
+                                    Some(CompactString::const_new("gemini_submission_uncertain"));
                             }
                             pending = pending.with_retry_veto(
                                 force_non_retryable
@@ -5631,6 +5893,7 @@ impl FailoverRunner {
                                 canonical,
                                 error_class,
                                 retry_after_sec: None,
+                                client_retry_after_sec: None,
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,
                                 retry_same_account: diagnostics.anthropic_retry_veto != Some(true),
@@ -5903,6 +6166,9 @@ impl FailoverRunner {
                                 pending_read,
                                 raw_persona_hide,
                                 guard_400,
+                                pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
+                                inbound_proto,
+                                risk_platform,
                                 inbound_json,
                                 resume_session_key_clone,
                                 slot_id_str,
@@ -6168,8 +6434,47 @@ impl FailoverRunner {
                                 }
                             }
                             let uncertain_gemini_turn = up_stream.submission_uncertain(&err);
-                            if uncertain_gemini_turn {
-                                up_stream.abort_gemini_turn_for_failover().await;
+                            let gemini_abort_outcome = if uncertain_gemini_turn {
+                                up_stream.abort_gemini_turn_for_failover().await
+                            } else {
+                                None
+                            };
+                            let gemini_abort_stops_failover =
+                                gemini_abort_outcome.is_some_and(|o| o.must_stop_failover());
+                            if let Some(outcome) = gemini_abort_outcome {
+                                diagnostics.error_details.insert(
+                                    "gemini_cancel_confirmed".to_owned(),
+                                    Value::Bool(outcome.confirmed),
+                                );
+                                diagnostics.error_details.insert(
+                                    "gemini_cancel_timed_out".to_owned(),
+                                    Value::Bool(outcome.timed_out),
+                                );
+                                diagnostics.error_details.insert(
+                                    "gemini_session_lock_retained".to_owned(),
+                                    Value::Bool(outcome.lease_retained),
+                                );
+                                if outcome.lease_retained {
+                                    if let Some(reason) = outcome.lock_reason() {
+                                        diagnostics.error_details.insert(
+                                            "gemini_lock_reason".to_owned(),
+                                            Value::from(reason),
+                                        );
+                                    }
+                                    if let Some(sec) = outcome.retry_after_sec() {
+                                        diagnostics.error_details.insert(
+                                            "gemini_retry_after_sec".to_owned(),
+                                            Value::from(sec),
+                                        );
+                                    }
+                                }
+                                if outcome.must_stop_failover() {
+                                    diagnostics.error_details.insert(
+                                        "gemini_submission_uncertain".to_owned(),
+                                        Value::Bool(true),
+                                    );
+                                    force_non_retryable = true;
+                                }
                             }
                             let gem_stream_details = if matches!(
                                 target_channel,
@@ -6249,6 +6554,12 @@ impl FailoverRunner {
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
+                            }
+                            if gemini_abort_stops_failover {
+                                pending.client_retry_after_sec =
+                                    gemini_abort_outcome.and_then(|o| o.retry_after_sec());
+                                pending.scheduler_signature =
+                                    Some(CompactString::const_new("gemini_submission_uncertain"));
                             }
                             pending = pending.with_retry_veto(
                                 force_non_retryable
@@ -6630,6 +6941,9 @@ impl FailoverRunner {
                             base_dirs,
                             base_tools,
                             guard_400,
+                            pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
+                            inbound_proto,
+                            risk_platform,
                             inbound_json,
                             quota_hdrs,
                             resume_session_key_clone,

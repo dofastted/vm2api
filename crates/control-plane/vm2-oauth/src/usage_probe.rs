@@ -785,14 +785,18 @@ pub fn oauth_subscription_from_profile(profile: &Value, observed_at: i64) -> Val
     .trim()
     .to_lowercase();
     let s = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
-    json!({
+    let mut out = json!({
         "account_uuid": s(&id.account_uuid),
         "org_uuid": s(&id.org_uuid),
         "subscription_type": id.subscription_type.map(|t| json!(t)).unwrap_or(Value::Null),
         "rate_limit_tier": s(&id.rate_limit_tier),
         "seat_tier": if re(&SEAT, r"^[a-z0-9_]{1,96}$").is_match(&seat) { json!(seat) } else { Value::Null },
         "observed_at": observed_at,
-    })
+    });
+    if let Some(role) = id.organization_role.filter(|r| !r.trim().is_empty()) {
+        out["organization_role"] = json!(role);
+    }
+    out
 }
 
 fn obj_insert_all(out: &mut Map<String, Value>, from: &Value) {

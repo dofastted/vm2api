@@ -33,10 +33,13 @@ use vm2_panel::p5::{JevModelLister, from_js, to_js};
 use vm2_panel::response::{json as panel_json, ok as panel_ok};
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
-use vm2_review::jev::client::jev_targets;
+use vm2_review::jev::client::{jev_targets_for_provider, saved_keys_for_base_url};
 use vm2_review::jev::config::{
-    JEV_SETTING, JevConfig, decision_url, parse_policy_models, policy_models_url,
-    public_jev_config, questions_for, questions_value, read_jev_config, resolved_policy_model,
+    JEV_SETTING, JevConfig, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
+    default_model_for_provider, is_safe_jev_url, known_provider_id, parse_policy_models,
+    policy_models_url, provider_profiles_from_normalized, public_jev_config, questions_for,
+    questions_value, read_jev_config, resolved_policy_model, split_key_line,
+    validate_provider_target_url,
 };
 use vm2_review::jev::health::JudgeTarget;
 use vm2_review::jev::http::{LONG_CONTEXT_HEADER, is_typesafe_systemone, read_http_error};
@@ -122,7 +125,7 @@ fn mask_jev_key(key: &str) -> String {
 }
 
 fn jev_targets_from_config(cfg: &JevConfig) -> Vec<JudgeTarget> {
-    jev_targets(&cfg.api_keys, &cfg.base_url)
+    jev_targets_for_provider(cfg.provider, &cfg.api_keys, &cfg.base_url)
         .iter()
         .map(|target| target.health_target())
         .collect()
@@ -196,18 +199,62 @@ fn status_message(status: u16) -> String {
     }
 }
 
+struct ProbeTarget {
+    provider: &'static str,
+    base: String,
+    decision: String,
+    keys: Vec<String>,
+    omitted: usize,
+}
+
 fn pick_probe_keys(
+    normalized_js: &vm2_jscompat::json::Value,
     cfg: &JevConfig,
+    req_provider_opt: Option<&str>,
     base_url_opt: Option<&str>,
     api_keys_opt: Option<&Value>,
     api_key_opt: Option<&str>,
-) -> (String, String, Vec<String>, usize) {
+) -> Result<ProbeTarget, &'static str> {
+    let raw_provider = req_provider_opt.map(str::trim).unwrap_or("");
+    let req_provider = if raw_provider.is_empty() {
+        None
+    } else {
+        Some(
+            known_provider_id(raw_provider)
+                .ok_or("provider 只能是 jev、laya、modernbert、safe_jev")?,
+        )
+    };
+
     let base = base_url_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| js_str_to_string(&cfg.base_url));
+        .unwrap_or_else(|| {
+            if let Some(pid) = req_provider
+                && pid != cfg.provider
+            {
+                provider_profiles_from_normalized(normalized_js)
+                    .into_iter()
+                    .find(|(saved_pid, _)| *saved_pid == pid)
+                    .map(|(_, p)| js_str_to_string(&p.base_url))
+                    .unwrap_or_default()
+            } else {
+                js_str_to_string(&cfg.base_url)
+            }
+        });
+    if let Some(pid) = req_provider {
+        validate_provider_target_url(pid, &base)?;
+    }
     let decision = js_str_to_string(&decision_url(&to_js_u16(&base)));
+    let effective_provider = req_provider.unwrap_or_else(|| {
+        if !decision.is_empty() && is_safe_jev_url(&decision) {
+            SAFE_JEV_PROVIDER
+        } else if cfg.provider == SAFE_JEV_PROVIDER {
+            "jev"
+        } else {
+            cfg.provider
+        }
+    });
 
     let explicit_list: Option<Vec<String>> = api_keys_opt
         .and_then(Value::as_array)
@@ -228,23 +275,51 @@ fn pick_probe_keys(
         });
 
     if let Some(list) = explicit_list {
-        let omitted = list.len().saturating_sub(PROBE_KEY_MAX);
-        let keys = list.into_iter().take(PROBE_KEY_MAX).collect();
-        return (base, decision, keys, omitted);
+        let mut cleaned = Vec::with_capacity(list.len());
+        for line in list {
+            let units = to_js_u16(&line);
+            let (bound, key) = split_key_line(&units);
+            if !bound.is_empty() {
+                let bound_str = js_str_to_string(&bound);
+                if let Some(pid) = req_provider {
+                    validate_provider_target_url(pid, &bound_str)?;
+                } else if !base.is_empty() && is_safe_jev_url(&base) != is_safe_jev_url(&bound_str)
+                {
+                    return Err("同一组地址不能混用 Safe-JEV 与其他 JEV 服务商，请分开配置");
+                }
+                let k = js_str_to_string(&key);
+                if !k.is_empty() {
+                    cleaned.push(k);
+                }
+            } else {
+                cleaned.push(line);
+            }
+        }
+        let omitted = cleaned.len().saturating_sub(PROBE_KEY_MAX);
+        let keys = cleaned.into_iter().take(PROBE_KEY_MAX).collect();
+        return Ok(ProbeTarget {
+            provider: effective_provider,
+            base,
+            decision,
+            keys,
+            omitted,
+        });
     }
 
     let matched: Vec<String> = if decision.is_empty() {
         Vec::new()
     } else {
-        jev_targets_from_config(cfg)
-            .into_iter()
-            .filter(|t| t.url == decision && !t.api_key.is_empty())
-            .map(|t| t.api_key)
-            .collect()
+        saved_keys_for_base_url(normalized_js, req_provider, &base)
     };
     let omitted = matched.len().saturating_sub(PROBE_KEY_MAX);
     let keys = matched.into_iter().take(PROBE_KEY_MAX).collect();
-    (base, decision, keys, omitted)
+    Ok(ProbeTarget {
+        provider: effective_provider,
+        base,
+        decision,
+        keys,
+        omitted,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,12 +378,35 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
     let normalized_js = read_jev_config(&cp.jev_builtins, stored_raw.as_ref());
     let cfg = JevConfig::from_normalized(&normalized_js);
 
-    let (_base, decision, picked_keys, omitted) = pick_probe_keys(
+    let ProbeTarget {
+        provider: effective_provider,
+        base: _base,
+        decision,
+        keys: picked_keys,
+        omitted,
+    } = match pick_probe_keys(
+        &normalized_js,
         &cfg,
+        body.get("provider").and_then(Value::as_str),
         body.get("base_url").and_then(Value::as_str),
         body.get("api_keys"),
         body.get("api_key").and_then(Value::as_str),
-    );
+    ) {
+        Ok(target) => target,
+        Err(msg) => {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_jev_intercept",
+                        "message": msg,
+                    },
+                }),
+            );
+        }
+    };
     if decision.is_empty() {
         return panel_json(
             StatusCode::BAD_REQUEST,
@@ -325,6 +423,13 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
             .map(str::trim)
             .unwrap_or("")
             .to_owned()
+    } else if effective_provider != cfg.provider {
+        provider_profiles_from_normalized(&normalized_js)
+            .into_iter()
+            .find(|(pid, _)| *pid == effective_provider)
+            .map(|(_, p)| js_str_to_string(&p.model))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| default_model_for_provider(effective_provider).to_owned())
     } else {
         js_str_to_string(&resolved_policy_model(
             &cp.jev_builtins,
@@ -335,10 +440,11 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         body.get("timeout_ms").and_then(Value::as_f64),
         cfg.timeout_ms,
     );
-    let long_context = body
-        .get("typesafe_long_context")
-        .and_then(Value::as_bool)
-        .unwrap_or(cfg.typesafe_long_context)
+    let long_context = effective_provider == "jev"
+        && body
+            .get("typesafe_long_context")
+            .and_then(Value::as_bool)
+            .unwrap_or(cfg.typesafe_long_context)
         && is_typesafe_systemone(&decision);
     let wait = Duration::from_millis(wait_ms);
     let keys: Vec<String> = if picked_keys.is_empty() {
@@ -347,11 +453,14 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         picked_keys
     };
 
-    let asked = questions_for(
+    let mut asked = questions_for(
         &cp.jev_builtins,
         &cfg.questions,
         normalized_js.get("safety_instruction"),
     );
+    if effective_provider == SAFE_JEV_PROVIDER && asked.len() > SAFE_JEV_MAX_QUESTIONS {
+        asked.truncate(SAFE_JEV_MAX_QUESTIONS);
+    }
     let q_ids: Vec<Vec<u16>> = asked.iter().map(|(id, _)| id.clone()).collect();
     let q_json = from_js(&questions_value(&asked));
     let models_url = js_str_to_string(&policy_models_url(&to_js_u16(&decision)));
@@ -392,7 +501,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                         // Only the decision endpoint's own answer pauses the key for reviews.
                         note_probe_event(
                             &cp,
-                            cfg.provider,
+                            effective_provider,
                             &model,
                             &api_key,
                             CpRoutesState::now_ms(),
@@ -409,7 +518,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                     row["message"] = json!(status_message(0));
                     note_probe_event(
                         &cp,
-                        cfg.provider,
+                        effective_provider,
                         &model,
                         &api_key,
                         CpRoutesState::now_ms(),
@@ -432,7 +541,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
             let model_c = model.clone();
             let qv = q_json.clone();
             let tgt = target.clone();
-            let prov = cfg.provider;
+            let prov = effective_provider;
             async move {
                 let started = CpRoutesState::now_ms();
                 let mut payload = json!({ "state": state_text, "questions": qv });
@@ -686,12 +795,35 @@ async fn jev_quota(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
     let normalized_js = read_jev_config(&cp.jev_builtins, stored_raw.as_ref());
     let cfg = JevConfig::from_normalized(&normalized_js);
 
-    let (base, decision, picked_keys, omitted) = pick_probe_keys(
+    let ProbeTarget {
+        base,
+        decision,
+        keys: picked_keys,
+        omitted,
+        ..
+    } = match pick_probe_keys(
+        &normalized_js,
         &cfg,
+        body.get("provider").and_then(Value::as_str),
         body.get("base_url").and_then(Value::as_str),
         body.get("api_keys"),
         body.get("api_key").and_then(Value::as_str),
-    );
+    ) {
+        Ok(target) => target,
+        Err(msg) => {
+            return panel_json(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_jev_intercept",
+                        "message": msg,
+                    },
+                }),
+            );
+        }
+    };
     if decision.is_empty() {
         return panel_json(
             StatusCode::BAD_REQUEST,
@@ -938,6 +1070,162 @@ mod tests {
     use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
 
     use gateway_store::test_pg_url;
+
+    #[test]
+    fn pick_probe_keys_isolates_providers_and_rejects_mismatches() {
+        let builtins = vm2_review::jev::builtins::JevBuiltins::fallback_graceful();
+        let stored = to_js(&json!({
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-typesafe-1111"],
+            "provider_profiles": {
+                "safe_jev": {
+                    "base_url": "https://jevtest.tersemind.cn",
+                    "api_keys": ["sk-safejev-9999"],
+                    "model": "M84"
+                },
+                "laya": {
+                    "base_url": "http://127.0.0.1:8000",
+                    "api_keys": ["sk-laya-2222"],
+                    "model": ""
+                }
+            }
+        }));
+        let norm = read_jev_config(&builtins, Some(&stored));
+        let cfg = JevConfig::from_normalized(&norm);
+
+        // Active provider resolves its saved key.
+        let active = pick_probe_keys(
+            &norm,
+            &cfg,
+            Some("jev"),
+            Some("https://api.typesafe.ai"),
+            None,
+            None,
+        )
+        .expect("active provider");
+        assert_eq!(active.provider, "jev");
+        assert_eq!(active.keys, vec!["sk-typesafe-1111"]);
+
+        // Switched-but-unsaved Safe-JEV resolves its own saved key from provider_profiles, never TypeSafe's.
+        let sj = pick_probe_keys(
+            &norm,
+            &cfg,
+            Some("safe_jev"),
+            Some("https://jevtest.tersemind.cn"),
+            None,
+            None,
+        )
+        .expect("switched safe_jev");
+        assert_eq!(sj.provider, "safe_jev");
+        assert_eq!(sj.keys, vec!["sk-safejev-9999"]);
+
+        // Omitting base_url with provider="safe_jev" uses Safe-JEV's profile base_url, not active TypeSafe base_url.
+        let sj_default = pick_probe_keys(&norm, &cfg, Some("safe_jev"), None, None, None)
+            .expect("switched safe_jev omitted base");
+        assert_eq!(sj_default.base, "https://jevtest.tersemind.cn");
+        assert_eq!(sj_default.keys, vec!["sk-safejev-9999"]);
+
+        // Providers sharing the same localhost URL (`modernbert` vs `laya`) do not cross-read keys.
+        let mbert = pick_probe_keys(
+            &norm,
+            &cfg,
+            Some("modernbert"),
+            Some("http://127.0.0.1:8000"),
+            None,
+            None,
+        )
+        .expect("modernbert");
+        assert!(mbert.keys.is_empty());
+
+        // Provider/host mismatch and mixed bound key lines are rejected.
+        assert!(
+            pick_probe_keys(
+                &norm,
+                &cfg,
+                Some("jev"),
+                Some("https://jevtest.tersemind.cn"),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            pick_probe_keys(
+                &norm,
+                &cfg,
+                Some("safe_jev"),
+                Some("https://api.typesafe.ai"),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            pick_probe_keys(
+                &norm,
+                &cfg,
+                Some("bogus"),
+                Some("https://api.typesafe.ai"),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        let mixed_keys = json!(["https://jevtest.tersemind.cn sk-sj-leak"]);
+        assert!(
+            pick_probe_keys(
+                &norm,
+                &cfg,
+                Some("jev"),
+                Some("https://api.typesafe.ai"),
+                Some(&mixed_keys),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            pick_probe_keys(
+                &norm,
+                &cfg,
+                None,
+                Some("https://api.typesafe.ai"),
+                Some(&mixed_keys),
+                None,
+            )
+            .is_err()
+        );
+
+        // When active stored provider is safe_jev and caller omits `provider` while targeting
+        // TypeSafe, effective_provider must NOT stay "safe_jev" (must resolve to "jev" + TypeSafe key).
+        let sj_active_stored = to_js(&json!({
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-safejev-9999"],
+            "provider_profiles": {
+                "jev": {
+                    "base_url": "https://api.typesafe.ai",
+                    "api_keys": ["sk-typesafe-1111"],
+                    "model": "jev-latest"
+                }
+            }
+        }));
+        let sj_norm = read_jev_config(&builtins, Some(&sj_active_stored));
+        let sj_cfg = JevConfig::from_normalized(&sj_norm);
+        let ts_from_sj = pick_probe_keys(
+            &sj_norm,
+            &sj_cfg,
+            None,
+            Some("https://api.typesafe.ai"),
+            None,
+            None,
+        )
+        .expect("probe typesafe with omitted provider when safe_jev active");
+        assert_eq!(ts_from_sj.provider, "jev");
+        assert_eq!(ts_from_sj.keys, vec!["sk-typesafe-1111"]);
+    }
 
     #[tokio::test]
     async fn jev_usage_returns_keys_for_empty_and_configured_keys() {

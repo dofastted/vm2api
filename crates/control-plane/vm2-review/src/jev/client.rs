@@ -24,9 +24,14 @@ use super::alert::FailureWatch;
 use super::builtins::JevBuiltins;
 use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictCache};
 pub use super::config::split_key_line;
-use super::config::{JevConfig, POLICY_NOUL_BAND, decision_url, questions_for, questions_value};
+use super::config::{
+    JevConfig, POLICY_NOUL_BAND, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
+    is_safe_jev_url, is_safe_jev_verdict_url, provider_profiles_from_normalized, questions_for,
+    questions_value, target_matches_provider,
+};
 use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
+use super::safe_jev_feedback::SafeJevFeedbackService;
 use super::usage::{
     AttemptUsage, JevUsageSink, UsageRecorder, is_official_typesafe_url, jev_key_fingerprint,
 };
@@ -232,6 +237,81 @@ pub fn jev_targets(api_keys: &[JsString], base_url: &[u16]) -> Vec<Target> {
     out
 }
 
+/// Provider-scoped targets: when `provider == "safe_jev"`, only Safe-JEV (`jevtest.tersemind.cn`)
+/// targets are returned; for any other provider, Safe-JEV targets are excluded.
+pub fn jev_targets_for_provider(
+    provider: &str,
+    api_keys: &[JsString],
+    base_url: &[u16],
+) -> Vec<Target> {
+    jev_targets(api_keys, base_url)
+        .into_iter()
+        .filter(|t| target_matches_provider(provider, &lossy(&t.url)))
+        .collect()
+}
+
+/// Resolve saved API keys whose target `decision_url` exactly matches `base_url`.
+/// When `provider` is `Some(p)` (non-empty), only searches that provider's active config or saved
+/// `provider_profiles[p]` entry so providers sharing a default URL (e.g. `laya` and `modernbert`
+/// on `http://127.0.0.1:8000`) never cross-read each other's keys. Never returns keys belonging
+/// to another host.
+pub fn saved_keys_for_base_url(
+    normalized: &Value,
+    provider: Option<&str>,
+    base_url: &str,
+) -> Vec<String> {
+    let want_decision = decision_url(&w(base_url));
+    if want_decision.is_empty() {
+        return Vec::new();
+    }
+    let cfg = JevConfig::from_normalized(normalized);
+    let mut keys: Vec<String> = Vec::new();
+    let mut collect = |targets: Vec<Target>| {
+        for t in targets {
+            if t.url == want_decision && !t.api_key.is_empty() {
+                let k = lossy(&t.api_key);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+    };
+    let req_provider = provider.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(pid) = req_provider {
+        if cfg.provider == pid {
+            collect(jev_targets_for_provider(
+                cfg.provider,
+                &cfg.api_keys,
+                &cfg.base_url,
+            ));
+        } else {
+            for (saved_pid, prof) in provider_profiles_from_normalized(normalized) {
+                if saved_pid == pid {
+                    collect(jev_targets_for_provider(
+                        saved_pid,
+                        &prof.api_keys,
+                        &prof.base_url,
+                    ));
+                }
+            }
+        }
+        return keys;
+    }
+    collect(jev_targets_for_provider(
+        cfg.provider,
+        &cfg.api_keys,
+        &cfg.base_url,
+    ));
+    for (pid, prof) in provider_profiles_from_normalized(normalized) {
+        collect(jev_targets_for_provider(
+            pid,
+            &prof.api_keys,
+            &prof.base_url,
+        ));
+    }
+    keys
+}
+
 // ------------------------------------------------------------------------------------- clock
 
 /// Wall clock in ms (`Date.now()`); tests inject a manual one.
@@ -281,6 +361,7 @@ pub struct JevClient {
     builtins: Arc<JevBuiltins>,
     caches: LaneCaches<Shared>,
     state: Arc<State>,
+    feedback: Arc<SafeJevFeedbackService>,
     opts: ClientOptions,
 }
 
@@ -335,8 +416,13 @@ impl JevClient {
                 clock,
                 transport,
             }),
+            feedback: Arc::new(SafeJevFeedbackService::new()),
             opts,
         }
+    }
+
+    pub fn feedback(&self) -> &Arc<SafeJevFeedbackService> {
+        &self.feedback
     }
 
     pub fn builtins(&self) -> &Arc<JevBuiltins> {
@@ -357,11 +443,13 @@ impl JevClient {
 
     /// Install a normalized config. Explicit key edits re-arm only newly configured targets.
     pub fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
-        let health: Vec<JudgeTarget> = jev_targets(&config.api_keys, &config.base_url)
-            .iter()
-            .map(Target::health_target)
-            .collect();
+        let health: Vec<JudgeTarget> =
+            jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
+                .iter()
+                .map(Target::health_target)
+                .collect();
         self.state.health.configure(&health, api_keys_changed);
+        self.feedback.configure(config);
     }
 
     /// `resumeJevKeys(config, fingerprint)`: clear the pauses of `config`'s targets (all, or those
@@ -518,6 +606,28 @@ impl JevClient {
             &config.questions,
             Some(&Value::String(config.safety_instruction.clone())),
         );
+        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only when Safe-JEV is selected
+        // while preserving `tool_evidence` when required; other providers stay untouched.
+        let targets_include_safe_jev = config.provider == SAFE_JEV_PROVIDER
+            && (is_safe_jev_url(&lossy(&config.base_url))
+                || jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
+                    .iter()
+                    .any(|t| is_safe_jev_url(&lossy(&t.url))));
+        if targets_include_safe_jev && asked.len() > SAFE_JEV_MAX_QUESTIONS {
+            let tool_ev = asked
+                .iter()
+                .position(|(id, _)| vm2_jscompat::string::eq_str(id, "tool_evidence"))
+                .map(|idx| asked.remove(idx));
+            let limit = if tool_ev.is_some() {
+                SAFE_JEV_MAX_QUESTIONS - 1
+            } else {
+                SAFE_JEV_MAX_QUESTIONS
+            };
+            asked.truncate(limit);
+            if let Some(ev) = tool_ev {
+                asked.push(ev);
+            }
+        }
         let unprefixed = asked.clone();
         if source_doc.is_some() {
             for (_, text) in asked.iter_mut() {
@@ -729,7 +839,10 @@ impl JevClient {
                 ),
             };
         }
-        let all = jev_targets(&config.api_keys, &config.base_url);
+        let all = jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url);
+        if all.is_empty() {
+            return finish(Verdict::pass("skip"), &[], false, None, false);
+        }
         let now_ms = self.state.clock.now_ms();
         let targets: Vec<Target> = all
             .iter()
@@ -771,7 +884,16 @@ impl JevClient {
             require_tool_evidence: opts.require_tool_evidence,
             signal: opts.signal.clone(),
             document: document.clone(),
-            fallback: config.fallback.clone().filter(JevFallbackConfig::is_active),
+            // Safe-JEV never silently falls back to another provider: unavailability honors
+            // `fail_open`. Also never route a non-Safe-JEV provider's fallback to Safe-JEV.
+            fallback: (config.provider != SAFE_JEV_PROVIDER)
+                .then(|| {
+                    config
+                        .fallback
+                        .clone()
+                        .filter(|fb| fb.is_active() && !is_safe_jev_url(&lossy(&fb.url)))
+                })
+                .flatten(),
         };
         let state = Arc::clone(&self.state);
         let outcome = if opts.signal.is_some() {
@@ -976,7 +1098,9 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                 }
                             }
                         }
-                        super::http::JudgeReply::Ok { body, .. } => match parse_body(&body) {
+                        super::http::JudgeReply::Ok {
+                            body, request_id, ..
+                        } => match parse_body(&body) {
                             None => {
                                 // `response.json()` threw: host-level, like a network error.
                                 skip_url.push(target.url.clone());
@@ -1006,7 +1130,17 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                         health = Some(Ok(()));
                                         let hits =
                                             hits_of(&scores, plan.threshold, plan.block_if_below);
-                                        Shared::Decided(Verdict::decided(&hits, scores))
+                                        let mut v = Verdict::decided(&hits, scores);
+                                        v.judge_request_id = request_id;
+                                        v.judge_provider =
+                                            Some(if is_safe_jev_verdict_url(&lossy(&target.url)) {
+                                                SAFE_JEV_PROVIDER
+                                            } else if plan.provider == SAFE_JEV_PROVIDER {
+                                                "jev"
+                                            } else {
+                                                plan.provider
+                                            });
+                                        Shared::Decided(v)
                                     }
                                 });
                             }

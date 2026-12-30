@@ -353,7 +353,11 @@ pub fn clamp_effort_to_supported<S: AsRef<str>>(effort: &str, supported: &[S]) -
 pub fn strip_antigravity_prefix(model: &str) -> &str {
     let s = js::trim(model);
     if let Some(rest) = strip_prefix_ci(s, ANTIGRAVITY_CLAUDE_PREFIX) {
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("claude-") {
+        if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-"))
+        {
             return rest;
         }
     }
@@ -368,7 +372,7 @@ pub fn is_google_gemini_base(model: &str) -> bool {
         return false;
     }
     let b = stripped.as_bytes();
-    b.len() > 7 && stripped[..7].eq_ignore_ascii_case("gemini-") && b[7].is_ascii_alphanumeric()
+    b.len() > 7 && b[..7].eq_ignore_ascii_case(b"gemini-") && b[7].is_ascii_alphanumeric()
 }
 
 /// model-catalog.mjs:237 `isAntigravityClaudeBase` (`anti-claude-*` or bare `claude-*`; rejects legacy `ag-claude-*`).
@@ -377,7 +381,7 @@ pub fn is_antigravity_claude_base(model: &str) -> bool {
     let stripped = strip_prefix_ci(t, "models/").unwrap_or(t);
     let core = strip_prefix_ci(stripped, ANTIGRAVITY_CLAUDE_PREFIX).unwrap_or(stripped);
     let b = core.as_bytes();
-    b.len() > 7 && core[..7].eq_ignore_ascii_case("claude-") && b[7].is_ascii_alphanumeric()
+    b.len() > 7 && b[..7].eq_ignore_ascii_case(b"claude-") && b[7].is_ascii_alphanumeric()
 }
 
 /// Abstracted model id (model-catalog.mjs:283 `abstractGeminiModelId`, Google branch; other

@@ -159,6 +159,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动；请执行「修复安装」或在宿主机运行 prepare-gemini',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，请检查宿主机 bubblewrap、内核 userns 配置与服务日志',
+  gemini_crag_host_dir_permission_denied:
+    '宿主机非特权沙箱无法访问 CRAGGemini 公共授权目录（上级目录或目录权限拒绝）；请保持 data/private 为 0700，同步最新 Gemini 宿主脚本并检查宿主挂载日志',
+  gemini_crag_host_dir_missing:
+    '宿主机 CRAGGemini 公共授权目录缺失或路径无效，请检查 Gemini 宿主配置与订阅存储目录',
   gemini_maintenance_sandbox_unverified: '尚未完成非特权沙箱（bwrap）实测检查',
   gemini_maintenance_apparmor_unavailable:
     '宿主机启用了 AppArmor userns 限制，但缺少 apparmor_parser、ABI 4.0 或 apparmor.service 未加载',

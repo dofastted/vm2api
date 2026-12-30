@@ -44,9 +44,22 @@ const RULE_MAX: usize = 60;
 pub(crate) const SCOPE_LIST_MAX: usize = 200;
 const KEY_MAX: usize = 999;
 const QUESTION_MAX: usize = 24;
+const SAFE_JEV_FEEDBACK_KEY_MAX: usize = 200;
+
+pub const SAFE_JEV_PROVIDER: &str = "safe_jev";
+pub const SAFE_JEV_HOST: &str = "jevtest.tersemind.cn";
+pub const SAFE_JEV_DEFAULT_BASE_URL: &str = "https://jevtest.tersemind.cn";
+pub const SAFE_JEV_FEEDBACK_ENDPOINT: &str = "https://jevtest.tersemind.cn/v1/feedbacks";
+pub const SAFE_JEV_DEFAULT_MODEL: &str = "M84";
+pub const SAFE_JEV_MAX_QUESTIONS: usize = 16;
+pub const SAFE_JEV_CONSENT_VERSION: &str = "safe-jev-test-v1";
+pub const SAFE_JEV_CONSENT_TEXT: &str = "Safe-JEV 为第三方测试判定服务，启用前请确认：\n\
+1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n\
+2. 开启回传后，Safe-JEV 判定放行但被上游因内容策略拒绝的请求，会将脱敏后的完整对话、系统提示、工具内容与上游报错发送给对方，对方会保存并用于模型训练。\n\
+3. 已发送的数据无法撤回。";
 
 /// `POLICY_PROVIDERS` (id, label, default_model, default_base_url).
-pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 3] = [
+pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 4] = [
     ("jev", "Jev", "jev-latest", "https://api.typesafe.ai"),
     ("laya", "Laya", "", "http://127.0.0.1:8000"),
     (
@@ -55,7 +68,502 @@ pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 3] = [
         "english",
         "http://127.0.0.1:8000",
     ),
+    (
+        SAFE_JEV_PROVIDER,
+        "Safe-JEV（测试用）",
+        SAFE_JEV_DEFAULT_MODEL,
+        SAFE_JEV_DEFAULT_BASE_URL,
+    ),
 ];
+
+/// Safe-JEV consent & upstream-rejection feedback settings (stored inside `jev_intercept`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafeJevConfig {
+    pub consent_accepted: bool,
+    pub consent_version: JsString,
+    pub feedback_enabled: bool,
+    pub feedback_api_key_ids: Vec<JsString>,
+}
+
+impl SafeJevConfig {
+    pub fn is_default(&self) -> bool {
+        !self.consent_accepted
+            && self.consent_version.is_empty()
+            && !self.feedback_enabled
+            && self.feedback_api_key_ids.is_empty()
+    }
+
+    pub fn has_valid_consent(&self) -> bool {
+        self.consent_accepted && eq_str(&self.consent_version, SAFE_JEV_CONSENT_VERSION)
+    }
+
+    pub fn to_stored_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("consent_accepted", Value::Bool(self.consent_accepted));
+        o.set(
+            "consent_version",
+            Value::String(self.consent_version.clone()),
+        );
+        o.set("feedback_enabled", Value::Bool(self.feedback_enabled));
+        o.set("feedback_api_key_ids", str_arr(&self.feedback_api_key_ids));
+        Value::Object(o)
+    }
+
+    pub fn to_public_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("consent_accepted", Value::Bool(self.consent_accepted));
+        o.set(
+            "consent_version",
+            Value::String(self.consent_version.clone()),
+        );
+        o.set("consent_required_version", s(SAFE_JEV_CONSENT_VERSION));
+        o.set("consent_text", s(SAFE_JEV_CONSENT_TEXT));
+        o.set("feedback_enabled", Value::Bool(self.feedback_enabled));
+        o.set("feedback_api_key_ids", str_arr(&self.feedback_api_key_ids));
+        o.set(
+            "feedback_api_key_count",
+            Value::Number(self.feedback_api_key_ids.len() as f64),
+        );
+        Value::Object(o)
+    }
+}
+
+/// Returns `true` if `url` points at the Safe-JEV test host (`jevtest.tersemind.cn`).
+/// Used for consent and question-limit enforcement (catches both `http` and `https`).
+pub fn is_safe_jev_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(SAFE_JEV_HOST))
+}
+
+/// Strict host check for attributing a judge verdict as a Safe-JEV pass and enabling feedback:
+/// requires `https://jevtest.tersemind.cn` (default port, no userinfo).
+pub fn is_safe_jev_verdict_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(SAFE_JEV_HOST))
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+/// Returns the canonical static provider id if `provider` is one of [`POLICY_PROVIDERS`].
+pub fn known_provider_id(provider: &str) -> Option<&'static str> {
+    let trimmed = provider.trim();
+    POLICY_PROVIDERS
+        .iter()
+        .find(|(id, _, _, _)| *id == trimmed)
+        .map(|(id, _, _, _)| *id)
+}
+
+/// Default model name for `provider` from [`POLICY_PROVIDERS`].
+pub fn default_model_for_provider(provider: &str) -> &'static str {
+    POLICY_PROVIDERS
+        .iter()
+        .find(|(id, _, _, _)| *id == provider)
+        .map_or("", |(_, _, model, _)| *model)
+}
+
+/// Returns `true` when `url` is permitted for `provider`:
+/// - `safe_jev`: only Safe-JEV (`jevtest.tersemind.cn`) targets.
+/// - all other providers (`jev`, `laya`, `modernbert`): never Safe-JEV targets.
+pub fn target_matches_provider(provider: &str, url: &str) -> bool {
+    if provider == SAFE_JEV_PROVIDER {
+        is_safe_jev_url(url)
+    } else {
+        !is_safe_jev_url(url)
+    }
+}
+
+/// Validate that `url` matches `provider` when `provider` is non-empty.
+pub fn validate_provider_target_url(provider: &str, url: &str) -> Result<(), &'static str> {
+    let trimmed_provider = provider.trim();
+    if trimmed_provider.is_empty()
+        || url.trim().is_empty()
+        || target_matches_provider(trimmed_provider, url)
+    {
+        return Ok(());
+    }
+    if trimmed_provider == SAFE_JEV_PROVIDER {
+        Err(
+            "已选择 Safe-JEV（测试用），所有地址必须指向 jevtest.tersemind.cn，不能混用其他 JEV 服务商",
+        )
+    } else {
+        Err(
+            "当前未选择 Safe-JEV，地址中不能包含 jevtest.tersemind.cn；如需使用 Safe-JEV 请先切换判定服务商",
+        )
+    }
+}
+
+/// Per-provider saved address/key/model snapshot inside `settings.jev_intercept["provider_profiles"]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderProfile {
+    pub base_url: JsString,
+    pub api_keys: Vec<JsString>,
+    pub model: JsString,
+}
+
+impl ProviderProfile {
+    pub fn is_empty(&self) -> bool {
+        self.base_url.is_empty() && self.api_keys.is_empty() && self.model.is_empty()
+    }
+
+    pub fn to_stored_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("base_url", Value::String(self.base_url.clone()));
+        o.set("api_keys", str_arr(&self.api_keys));
+        o.set("model", Value::String(self.model.clone()));
+        Value::Object(o)
+    }
+
+    pub fn to_public_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("base_url", Value::String(self.base_url.clone()));
+        o.set("model", Value::String(self.model.clone()));
+        o.set("api_key_set", Value::Bool(!self.api_keys.is_empty()));
+        o.set("api_key_count", Value::Number(self.api_keys.len() as f64));
+        Value::Object(o)
+    }
+
+    fn to_endpoint_lookup_object(&self) -> Object {
+        let mut o = Object::new();
+        o.set("base_url", Value::String(self.base_url.clone()));
+        o.set("api_keys", str_arr(&self.api_keys));
+        o
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeparatedTargets {
+    active_base_url: JsString,
+    active_api_keys: Vec<JsString>,
+    foreign_base_url: JsString,
+    foreign_api_keys: Vec<JsString>,
+    foreign_provider: &'static str,
+    had_mixed: bool,
+    separated_endpoints: Vec<JsString>,
+}
+
+fn push_unique_endpoint(list: &mut Vec<JsString>, raw_url: &[u16]) {
+    let base = endpoint_base(Some(&Value::String(raw_url.to_vec())));
+    if base.is_empty() {
+        return;
+    }
+    let dec = decision_url(&base);
+    if !list.iter().any(|existing| decision_url(existing) == dec) {
+        list.push(base);
+    }
+}
+
+fn separate_targets_for_provider(
+    provider: &str,
+    raw_base_url: &[u16],
+    raw_api_keys: &[JsString],
+) -> SeparatedTargets {
+    let want_safe_jev = provider == SAFE_JEV_PROVIDER;
+    let foreign_provider = if want_safe_jev {
+        "jev"
+    } else {
+        SAFE_JEV_PROVIDER
+    };
+    let matches_want = |url: &[u16]| target_matches_provider(provider, &lossy(url));
+
+    let mut active_base_url: JsString = Vec::new();
+    let mut active_api_keys: Vec<JsString> = Vec::new();
+    let mut foreign_base_url: JsString = Vec::new();
+    let mut foreign_api_keys: Vec<JsString> = Vec::new();
+    let mut separated_endpoints: Vec<JsString> = Vec::new();
+    let mut had_mixed = false;
+
+    if !raw_base_url.is_empty() {
+        if matches_want(raw_base_url) {
+            active_base_url = raw_base_url.to_vec();
+        } else {
+            had_mixed = true;
+            foreign_base_url = raw_base_url.to_vec();
+            push_unique_endpoint(&mut separated_endpoints, raw_base_url);
+        }
+    }
+
+    for line in raw_api_keys {
+        let (bound, key) = split_key_line(line);
+        let effective_url = if bound.is_empty() {
+            raw_base_url
+        } else {
+            bound.as_slice()
+        };
+        if effective_url.is_empty() {
+            if !active_api_keys.contains(line) {
+                active_api_keys.push(line.clone());
+            }
+            continue;
+        }
+        if matches_want(effective_url) {
+            if active_base_url.is_empty() {
+                active_base_url = endpoint_base(Some(&Value::String(effective_url.to_vec())));
+            }
+            let normalized_line = if !bound.is_empty()
+                && !active_base_url.is_empty()
+                && decision_url(&bound) == decision_url(&active_base_url)
+            {
+                if key.is_empty() {
+                    continue;
+                }
+                key
+            } else {
+                line.clone()
+            };
+            if !normalized_line.is_empty() && !active_api_keys.contains(&normalized_line) {
+                active_api_keys.push(normalized_line);
+            }
+        } else {
+            had_mixed = true;
+            push_unique_endpoint(&mut separated_endpoints, effective_url);
+            if foreign_base_url.is_empty() {
+                foreign_base_url = endpoint_base(Some(&Value::String(effective_url.to_vec())));
+            }
+            let normalized_line = if bound.is_empty()
+                || (!foreign_base_url.is_empty()
+                    && decision_url(&bound) == decision_url(&foreign_base_url))
+            {
+                if key.is_empty() {
+                    continue;
+                }
+                key
+            } else {
+                line.clone()
+            };
+            if !normalized_line.is_empty() && !foreign_api_keys.contains(&normalized_line) {
+                foreign_api_keys.push(normalized_line);
+            }
+        }
+    }
+
+    SeparatedTargets {
+        active_base_url,
+        active_api_keys,
+        foreign_base_url,
+        foreign_api_keys,
+        foreign_provider,
+        had_mixed,
+        separated_endpoints,
+    }
+}
+
+fn normalize_provider_profiles(raw: Option<&Value>) -> Vec<(&'static str, ProviderProfile)> {
+    let Some(Value::Object(map)) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &(pid, _, _, _) in &POLICY_PROVIDERS {
+        let Some(Value::Object(entry)) = map.get(pid) else {
+            continue;
+        };
+        let raw_base = slice_head(trim(&string_or_empty(entry.get("base_url"))), 300).to_vec();
+        let raw_keys = normalize_keys(&Value::Object(entry.clone()));
+        let sep = separate_targets_for_provider(pid, &raw_base, &raw_keys);
+        let model = slice_head(trim(&string_or_empty(entry.get("model"))), 120).to_vec();
+        let profile = ProviderProfile {
+            base_url: sep.active_base_url,
+            api_keys: sep.active_api_keys,
+            model,
+        };
+        if !profile.is_empty() {
+            out.push((pid, profile));
+        }
+    }
+    out
+}
+
+/// Read typed per-provider saved profiles from a normalized `jev_intercept` value.
+pub fn provider_profiles_from_normalized(v: &Value) -> Vec<(&'static str, ProviderProfile)> {
+    normalize_provider_profiles(v.get("provider_profiles"))
+}
+
+fn upsert_provider_profile(
+    profiles: &mut Vec<(&'static str, ProviderProfile)>,
+    pid: &'static str,
+    profile: ProviderProfile,
+) {
+    if let Some((_, slot)) = profiles.iter_mut().find(|(id, _)| *id == pid) {
+        if profile.is_empty() {
+            profiles.retain(|(id, _)| *id != pid);
+        } else {
+            *slot = profile;
+        }
+    } else if !profile.is_empty() {
+        profiles.push((pid, profile));
+    }
+}
+
+fn provider_label_of(pid: &str) -> &'static str {
+    POLICY_PROVIDERS
+        .iter()
+        .find(|p| p.0 == pid)
+        .map_or("Jev", |p| p.1)
+}
+
+fn detect_legacy_mixed_provider(raw: Option<&Value>) -> Option<Value> {
+    let Value::Object(_) = raw? else {
+        return None;
+    };
+    let raw = raw?;
+    let active_provider = provider_of(get(raw, "provider")).0;
+    let raw_base = slice_head(trim(&string_or_empty(get(raw, "base_url"))), 300).to_vec();
+    let raw_keys = normalize_keys(raw);
+    let sep = separate_targets_for_provider(active_provider, &raw_base, &raw_keys);
+    if !sep.had_mixed {
+        return None;
+    }
+    let active_empty = sep.active_base_url.is_empty() && sep.active_api_keys.is_empty();
+    let active_label = provider_label_of(active_provider);
+    let foreign_label = provider_label_of(sep.foreign_provider);
+    let separated_text = sep
+        .separated_endpoints
+        .iter()
+        .map(|u| lossy(u))
+        .collect::<Vec<_>>()
+        .join("、");
+    let message = if active_empty {
+        format!(
+            "检测到升级前的混用配置：已保留当前选中的「{active_label}」且未改变拦截开关，已将非本服务商地址（{separated_text}）隔离并保留到「{foreign_label}」中。当前服务商暂无可用地址，请确认并保存。"
+        )
+    } else {
+        format!(
+            "检测到升级前的混用配置：已保留当前选中的「{active_label}」且未改变拦截开关，已自动隔离非本服务商地址（{separated_text}）不再混发请求，其地址与 Key 已保留到「{foreign_label}」中。点击保存后将写回新格式。"
+        )
+    };
+    let mut o = Object::new();
+    o.set("active_provider", s(active_provider));
+    o.set("separated_provider", s(sep.foreign_provider));
+    o.set("separated_endpoints", str_arr(&sep.separated_endpoints));
+    o.set("active_endpoints_empty", Value::Bool(active_empty));
+    o.set("message", s(&message));
+    Some(Value::Object(o))
+}
+
+fn classify_target_hosts(
+    base: Option<&Value>,
+    keys: Option<&Value>,
+    endpoints: Option<&Value>,
+) -> (bool, bool) {
+    let mut has_safe = false;
+    let mut has_other = false;
+    let observe_url = |has_safe: &mut bool, has_other: &mut bool, raw: &[u16]| {
+        let trimmed = trim(raw);
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_safe_jev_url(&lossy(trimmed)) {
+            *has_safe = true;
+        } else {
+            *has_other = true;
+        }
+    };
+    let observe_key_line = |has_safe: &mut bool, has_other: &mut bool, raw: &[u16]| {
+        let (bound, _) = split_key_line(raw);
+        if !bound.is_empty() {
+            observe_url(has_safe, has_other, &bound);
+        }
+    };
+    if let Some(Value::Array(rows)) = endpoints {
+        for row in rows {
+            if let Some(Value::String(u)) = row.get("base_url") {
+                observe_url(&mut has_safe, &mut has_other, u);
+            }
+            if let Some(Value::Array(list)) = row.get("api_keys") {
+                for item in list {
+                    if let Some(k) = item.as_str() {
+                        observe_key_line(&mut has_safe, &mut has_other, k);
+                    }
+                }
+            }
+        }
+        return (has_safe, has_other);
+    }
+    if let Some(Value::String(u)) = base {
+        observe_url(&mut has_safe, &mut has_other, u);
+    }
+    if let Some(row) = keys {
+        match row.get("api_keys") {
+            Some(Value::Array(list)) => {
+                for item in list {
+                    if let Some(k) = item.as_str() {
+                        observe_key_line(&mut has_safe, &mut has_other, k);
+                    }
+                }
+            }
+            _ => {
+                if let Some(k) = row.get("api_key").and_then(Value::as_str) {
+                    observe_key_line(&mut has_safe, &mut has_other, k);
+                }
+            }
+        }
+    }
+    (has_safe, has_other)
+}
+
+fn normalize_safe_jev_config(raw: Option<&Value>) -> SafeJevConfig {
+    let Some(Value::Object(o)) = raw else {
+        return SafeJevConfig::default();
+    };
+    let consent_accepted = is_true(o.get("consent_accepted"));
+    let raw_version = slice_head(trim(&string_or_empty(o.get("consent_version"))), 64).to_vec();
+    let consent_version = if !consent_accepted {
+        Vec::new()
+    } else {
+        raw_version
+    };
+    let mut feedback_api_key_ids: Vec<JsString> = Vec::new();
+    if let Some(list) = o.get("feedback_api_key_ids").and_then(Value::as_array) {
+        for item in list {
+            let id = slice_head(trim(&string_or_empty(Some(item))), 128).to_vec();
+            if id.is_empty()
+                || feedback_api_key_ids.contains(&id)
+                || feedback_api_key_ids.len() >= SAFE_JEV_FEEDBACK_KEY_MAX
+            {
+                continue;
+            }
+            feedback_api_key_ids.push(id);
+        }
+    }
+    let feedback_enabled = consent_accepted
+        && eq_str(&consent_version, SAFE_JEV_CONSENT_VERSION)
+        && is_true(o.get("feedback_enabled"));
+    SafeJevConfig {
+        consent_accepted,
+        consent_version,
+        feedback_enabled,
+        feedback_api_key_ids,
+    }
+}
+
+fn merge_safe_jev_patch(current: Option<&Value>, patch: Option<&Value>) -> Value {
+    let mut base = match current {
+        Some(Value::Object(o)) => o.clone(),
+        _ => Object::new(),
+    };
+    if let Some(Value::Object(p)) = patch {
+        for (k, v) in p.iter() {
+            base.set_units(k.clone(), v.clone());
+        }
+        if matches!(p.get("consent_accepted"), Some(Value::Bool(false))) {
+            base.set("consent_version", s(""));
+            if !p.has("feedback_enabled") {
+                base.set("feedback_enabled", Value::Bool(false));
+            }
+        }
+    }
+    Value::Object(base)
+}
 
 /// `JEV_ACCOUNT_TYPES`.
 const ACCOUNT_TYPES: [(&str, &str); 5] = [
@@ -412,9 +920,41 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
         Some(v @ Value::Object(_)) => v,
         _ => return normalize_jev_config(b, Some(&default_jev_config(b))),
     };
+    let provider = provider_of(get(raw, "provider")).0;
+    let raw_base_url = slice_head(trim(&string_or_empty(get(raw, "base_url"))), 300).to_vec();
+    let raw_api_keys = normalize_keys(raw);
+    let sep = separate_targets_for_provider(provider, &raw_base_url, &raw_api_keys);
+    let active_base_url = sep.active_base_url;
+    let api_keys = sep.active_api_keys;
+    let mut provider_profiles = normalize_provider_profiles(get(raw, "provider_profiles"));
+    if sep.had_mixed && (!sep.foreign_base_url.is_empty() || !sep.foreign_api_keys.is_empty()) {
+        let foreign_has_saved = provider_profiles
+            .iter()
+            .find(|(id, _)| *id == sep.foreign_provider)
+            .is_some_and(|(_, p)| !p.base_url.is_empty() || !p.api_keys.is_empty());
+        if !foreign_has_saved {
+            upsert_provider_profile(
+                &mut provider_profiles,
+                sep.foreign_provider,
+                ProviderProfile {
+                    base_url: sep.foreign_base_url,
+                    api_keys: sep.foreign_api_keys,
+                    model: Vec::new(),
+                },
+            );
+        }
+    }
+    let mut clean_target_holder = Object::new();
+    clean_target_holder.set("base_url", Value::String(active_base_url.clone()));
+    clean_target_holder.set("api_keys", str_arr(&api_keys));
+    let clean_target_val = Value::Object(clean_target_holder);
     let long_context = is_true(raw.get("typesafe_long_context"))
-        && provider_of(raw.get("provider")).0 == "jev"
-        && official_targets(raw.get("base_url"), raw, raw.get("endpoints"));
+        && provider == "jev"
+        && official_targets(
+            clean_target_val.get("base_url"),
+            &clean_target_val,
+            raw.get("endpoints"),
+        );
     let timeout = number(get(raw, "timeout_ms"));
     let account_types = scope_list(get(raw, "account_types"));
     let account_plan_types = scope_list(get(raw, "account_plan_types"));
@@ -439,7 +979,6 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
             patterns.push(source);
         }
     }
-    let api_keys = normalize_keys(raw);
     let threshold = number(get(raw, "safety_threshold"));
     let dedup = number(get(raw, "dedup_sec"));
     let max_state = number(get(raw, "max_state_chars"));
@@ -484,11 +1023,8 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     o.set("account_plan_types", str_arr(&account_plan_types));
     o.set("account_platform_plans", str_arr(&account_platform_plans));
     o.set("account_ids", str_arr(&account_ids));
-    o.set("provider", s(provider_of(get(raw, "provider")).0));
-    o.set(
-        "base_url",
-        Value::String(slice_head(trim(&string_or_empty(get(raw, "base_url"))), 300).to_vec()),
-    );
+    o.set("provider", s(provider));
+    o.set("base_url", Value::String(active_base_url));
     o.set(
         "api_key",
         Value::String(api_keys.first().cloned().unwrap_or_default()),
@@ -580,6 +1116,20 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     if let Some(fb) = normalize_fallback_value(get(raw, "fallback")) {
         o.set("fallback", fb);
     }
+    let mut safe_jev = normalize_safe_jev_config(get(raw, "safe_jev"));
+    if provider != SAFE_JEV_PROVIDER {
+        safe_jev.feedback_enabled = false;
+    }
+    if !safe_jev.is_default() {
+        o.set("safe_jev", safe_jev.to_stored_value());
+    }
+    if !provider_profiles.is_empty() {
+        let mut profiles_obj = Object::new();
+        for (pid, profile) in &provider_profiles {
+            profiles_obj.set(pid, profile.to_stored_value());
+        }
+        o.set("provider_profiles", Value::Object(profiles_obj));
+    }
     Value::Object(o)
 }
 
@@ -619,6 +1169,7 @@ pub struct JevConfig {
     pub patterns: Vec<JsString>,
     pub rules: Option<Vec<HardRule>>,
     pub fallback: Option<JevFallbackConfig>,
+    pub safe_jev: SafeJevConfig,
 }
 
 fn strs_of(v: Option<&Value>) -> Vec<JsString> {
@@ -700,6 +1251,7 @@ impl JevConfig {
             patterns: strs_of(v.get("patterns")),
             rules,
             fallback: parse_fallback_config(v),
+            safe_jev: normalize_safe_jev_config(v.get("safe_jev")),
         }
     }
 
@@ -828,6 +1380,16 @@ pub fn policy_models_url(base_url: &[u16]) -> JsString {
     base
 }
 
+/// Returns the fixed HTTPS Safe-JEV `/v1/feedbacks` endpoint only when `base_url` strictly
+/// targets `https://jevtest.tersemind.cn`; never derives a feedback URL for any other host.
+pub fn safe_jev_feedback_url(base_url: &[u16]) -> JsString {
+    if is_safe_jev_verdict_url(&lossy(base_url)) {
+        w(SAFE_JEV_FEEDBACK_ENDPOINT)
+    } else {
+        Vec::new()
+    }
+}
+
 /// `parsePolicyModels(payload)`.
 pub fn parse_policy_models(payload: &Value) -> Vec<JsString> {
     let rows: &[Value] = match payload {
@@ -879,6 +1441,7 @@ fn clone_field(c: &Value, key: &str) -> Value {
 
 /// `publicJevConfig(cfg)`: what the panel reads (keys never included, only a count).
 pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
+    let legacy_mixed_notice = detect_legacy_mixed_provider(cfg);
     let c = normalize_jev_config(b, cfg);
     let builtin_rules: Vec<Value> = b.hard_rules.iter().map(rule_value).collect();
     let key_count = c.get_array("api_keys").map_or(0, Vec::len);
@@ -958,6 +1521,21 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     }
     if let Some(fb) = public_fallback_value(&c) {
         o.set("fallback", fb);
+    }
+    o.set(
+        "safe_jev",
+        normalize_safe_jev_config(c.get("safe_jev")).to_public_value(),
+    );
+    let profiles = normalize_provider_profiles(c.get("provider_profiles"));
+    if !profiles.is_empty() {
+        let mut profiles_obj = Object::new();
+        for (pid, profile) in &profiles {
+            profiles_obj.set(pid, profile.to_public_value());
+        }
+        o.set("provider_profiles", Value::Object(profiles_obj));
+    }
+    if let Some(notice) = legacy_mixed_notice {
+        o.set("legacy_mixed_notice", notice);
     }
     let mut defaults = Object::new();
     defaults.set("safety_instruction", s(""));
@@ -1048,6 +1626,8 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     let Value::Object(o) = body else {
         return vec![w("body 必须是对象")];
     };
+    let current_norm = current.map(|c| normalize_jev_config(b, Some(c)));
+    let current = current_norm.as_ref();
     let mut problems: Vec<JsString> = Vec::new();
     let is_bool = |k: &str| matches!(o.get(k), Some(Value::Bool(_)));
     if has(o, "enabled") && !is_bool("enabled") {
@@ -1068,7 +1648,7 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
                 .is_some_and(|s| eq_str(s, p.0))
         })
     {
-        problems.push(w("provider 只能是 jev、laya、modernbert"));
+        problems.push(w("provider 只能是 jev、laya、modernbert、safe_jev"));
     }
     let base = o.get("base_url");
     if has(o, "base_url") && !matches!(base, Some(Value::Null | Value::String(_))) {
@@ -1084,17 +1664,31 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     if has(o, "api_key") && !matches!(o.get("api_key"), Some(Value::Null | Value::String(_))) {
         problems.push(w("api_key 必须是字符串"));
     }
-    // Validate the effective pool, including key replacements in partial updates.
+    // Validate the effective pool, including key replacements and provider switches in partial updates.
     let effective = |key: &str| o.get(key).or_else(|| current.and_then(|c| c.get(key)));
+    let effective_provider = provider_of(effective("provider")).0;
+    let provider_changed =
+        current.is_some_and(|c| provider_of(c.get("provider")).0 != effective_provider);
+    let saved_next_profile = current
+        .and_then(|c| c.get("provider_profiles"))
+        .and_then(|m| m.get(effective_provider));
     let long_context = is_true(effective("typesafe_long_context"));
     if long_context {
         let keys = if has(o, "api_keys") || has(o, "api_key") {
             body
+        } else if provider_changed {
+            saved_next_profile.unwrap_or(body)
         } else {
             current.unwrap_or(body)
         };
-        if provider_of(effective("provider")).0 != "jev"
-            || !official_targets(effective("base_url"), keys, effective("endpoints"))
+        let eff_base = if has(o, "base_url") {
+            o.get("base_url")
+        } else if provider_changed {
+            saved_next_profile.and_then(|p| p.get("base_url"))
+        } else {
+            current.and_then(|c| c.get("base_url"))
+        };
+        if effective_provider != "jev" || !official_targets(eff_base, keys, effective("endpoints"))
         {
             problems.push(w("长上下文只支持全部地址均为 TypeSafe 官方接口的 Jev 配置"));
         }
@@ -1248,7 +1842,174 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     if has(o, "fallback") {
         validate_fallback_patch(o.get("fallback"), &mut problems);
     }
+    if has(o, "safe_jev") {
+        validate_safe_jev_patch(
+            o.get("safe_jev"),
+            current.and_then(|c| c.get("safe_jev")),
+            &mut problems,
+        );
+    }
+    // Single-provider host exclusivity + Safe-JEV consent & 16-question limit validation.
+    let (has_safe_jev, has_other) = if has(o, "endpoints") {
+        classify_target_hosts(None, None, o.get("endpoints"))
+    } else if has(o, "base_url") || has(o, "api_keys") || has(o, "api_key") {
+        let eff_base = if has(o, "base_url") {
+            o.get("base_url")
+        } else if provider_changed {
+            saved_next_profile.and_then(|p| p.get("base_url"))
+        } else {
+            current.and_then(|c| c.get("base_url"))
+        };
+        let eff_keys = if has(o, "api_keys") || has(o, "api_key") {
+            Some(body)
+        } else if provider_changed {
+            saved_next_profile
+        } else {
+            current
+        };
+        classify_target_hosts(eff_base, eff_keys, None)
+    } else if provider_changed {
+        classify_target_hosts(
+            saved_next_profile.and_then(|p| p.get("base_url")),
+            saved_next_profile,
+            None,
+        )
+    } else {
+        classify_target_hosts(current.and_then(|c| c.get("base_url")), current, None)
+    };
+    if has_safe_jev && has_other {
+        problems.push(w(
+            "同一组地址不能混用 Safe-JEV 与其他 JEV 服务商，请分开配置",
+        ));
+    } else if effective_provider == SAFE_JEV_PROVIDER && has_other {
+        problems.push(w(
+            "已选择 Safe-JEV（测试用），所有地址必须指向 jevtest.tersemind.cn，不能混用其他 JEV 服务商",
+        ));
+    } else if effective_provider != SAFE_JEV_PROVIDER && has_safe_jev {
+        problems.push(w(
+            "当前未选择 Safe-JEV，地址中不能包含 jevtest.tersemind.cn；如需使用 Safe-JEV 请先切换判定服务商",
+        ));
+    }
+    let effective_targets_safe_jev = effective_provider == SAFE_JEV_PROVIDER && has_safe_jev;
+    let effective_uses_safe_jev = effective_provider == SAFE_JEV_PROVIDER || has_safe_jev;
+    let merged_safe_jev_val =
+        merge_safe_jev_patch(current.and_then(|c| c.get("safe_jev")), o.get("safe_jev"));
+    let effective_safe_jev = normalize_safe_jev_config(Some(&merged_safe_jev_val));
+    let requested_feedback =
+        if provider_changed && effective_provider != SAFE_JEV_PROVIDER && !has(o, "safe_jev") {
+            false
+        } else {
+            matches!(
+                merged_safe_jev_val.get("feedback_enabled"),
+                Some(Value::Bool(true))
+            )
+        };
+    if is_true(effective("enabled"))
+        && effective_uses_safe_jev
+        && !effective_safe_jev.has_valid_consent()
+    {
+        problems.push(w(
+            "启用 Safe-JEV 前必须阅读说明并确认同意数据外发与遥测条款",
+        ));
+    }
+    if requested_feedback
+        && (!effective_targets_safe_jev || !effective_safe_jev.has_valid_consent())
+    {
+        problems.push(w(
+            "开启 Safe-JEV 回传前必须配置 Safe-JEV 地址并确认同意说明",
+        ));
+    }
+    if effective_uses_safe_jev {
+        let mut q_holder = Object::new();
+        if let Some(qs) = effective("questions") {
+            q_holder.set("questions", qs.clone());
+        }
+        if let Some(qids) = effective("question_ids") {
+            q_holder.set("question_ids", qids.clone());
+        }
+        let eff_questions = normalize_questions(b, &Value::Object(q_holder));
+        let asked = questions_for(b, &eff_questions, effective("safety_instruction"));
+        if asked.len() > SAFE_JEV_MAX_QUESTIONS {
+            problems.push(fmt(format!(
+                "Safe-JEV 单次最多支持 {SAFE_JEV_MAX_QUESTIONS} 题，请减少启用题目数"
+            )));
+        }
+    }
     problems
+}
+
+fn validate_safe_jev_patch(
+    val: Option<&Value>,
+    current: Option<&Value>,
+    problems: &mut Vec<JsString>,
+) {
+    let Some(v) = val else {
+        return;
+    };
+    if matches!(v, Value::Null) {
+        return;
+    }
+    let Value::Object(o) = v else {
+        problems.push(w("safe_jev 必须是对象"));
+        return;
+    };
+    for key in ["consent_accepted", "feedback_enabled"] {
+        if has(o, key) && !matches!(o.get(key), Some(Value::Bool(_))) {
+            problems.push(fmt(format!("safe_jev.{key} 必须是布尔")));
+        }
+    }
+    let mut version_problem = false;
+    if has(o, "consent_version") {
+        match o.get("consent_version") {
+            Some(Value::String(ver)) => {
+                let trimmed = trim(ver);
+                if trimmed.len() > 64 {
+                    problems.push(w("safe_jev.consent_version 过长"));
+                    version_problem = true;
+                } else if !trimmed.is_empty() && !eq_str(trimmed, SAFE_JEV_CONSENT_VERSION) {
+                    problems.push(w(
+                        "safe_jev.consent_version 版本不匹配，请重新阅读并确认说明",
+                    ));
+                    version_problem = true;
+                }
+            }
+            Some(Value::Null) => {}
+            _ => {
+                problems.push(w("safe_jev.consent_version 必须是字符串"));
+                version_problem = true;
+            }
+        }
+    }
+    if matches!(o.get("consent_accepted"), Some(Value::Bool(true))) && !version_problem {
+        let effective_ver = if has(o, "consent_version") {
+            o.get("consent_version")
+        } else {
+            current.and_then(|c| c.get("consent_version"))
+        };
+        let valid_ver = matches!(
+            effective_ver,
+            Some(Value::String(ver)) if eq_str(trim(ver), SAFE_JEV_CONSENT_VERSION)
+        );
+        if !valid_ver {
+            problems.push(w(
+                "safe_jev.consent_version 缺失或版本不匹配，请重新阅读并确认说明",
+            ));
+        }
+    }
+    if has(o, "feedback_api_key_ids") {
+        match o.get("feedback_api_key_ids") {
+            Some(Value::Array(list)) if list.len() <= SAFE_JEV_FEEDBACK_KEY_MAX => {
+                if list.iter().any(|item| {
+                    !matches!(item, Value::String(id) if !trim(id).is_empty() && trim(id).len() <= 128)
+                }) {
+                    problems.push(w("safe_jev.feedback_api_key_ids 只能是非空 Key ID 字符串"));
+                }
+            }
+            _ => problems.push(fmt(format!(
+                "safe_jev.feedback_api_key_ids 最多 {SAFE_JEV_FEEDBACK_KEY_MAX} 项"
+            ))),
+        }
+    }
 }
 
 /// The `endpoints` part of `validateJevPatch`. An empty list is accepted: the policy page sends
@@ -1443,6 +2204,32 @@ pub fn apply_jev_patch(
     let Value::Object(cur) = &current else {
         return PatchOutcome::Invalid(vec![w("body 必须是对象")]);
     };
+    let prev_provider = provider_of(cur.get("provider")).0;
+    let next_provider = provider_of(patch.get("provider").or_else(|| cur.get("provider"))).0;
+    let provider_changed = next_provider != prev_provider;
+    let mut profiles = normalize_provider_profiles(cur.get("provider_profiles"));
+    // Snapshot the previous active provider's endpoints/keys/model before overwriting them.
+    let prev_profile = ProviderProfile {
+        base_url: slice_head(trim(&string_or_empty(cur.get("base_url"))), 300).to_vec(),
+        api_keys: normalize_keys(&current),
+        model: slice_head(trim(&string_or_empty(cur.get("model"))), 120).to_vec(),
+    };
+    if !prev_profile.is_empty() {
+        upsert_provider_profile(&mut profiles, prev_provider, prev_profile);
+    }
+    let saved_next_profile = profiles
+        .iter()
+        .find(|(id, _)| *id == next_provider)
+        .map(|(_, p)| p.clone());
+    let endpoint_lookup = if provider_changed {
+        saved_next_profile
+            .as_ref()
+            .map(ProviderProfile::to_endpoint_lookup_object)
+            .unwrap_or_default()
+    } else {
+        cur.clone()
+    };
+
     // `{ ...current, ...body, api_keys, patterns, rules }`
     let mut merged = cur.clone();
     for (k, v) in patch.iter() {
@@ -1451,30 +2238,61 @@ pub fn apply_jev_patch(
     let endpoints = patch.get("endpoints").and_then(Value::as_array);
     // The settings page always sends address rows. Omitted keys reuse the saved ones and
     // must not re-arm paused targets on an unrelated edit (e.g. a timeout change).
-    let api_keys_changed = match endpoints {
-        Some(rows) => rows.iter().any(|row| row.get("api_keys").is_some()),
-        None => patch.has("api_keys") || patch.has("api_key"),
-    };
+    let api_keys_changed = provider_changed
+        || match endpoints {
+            Some(rows) => rows.iter().any(|row| row.get("api_keys").is_some()),
+            None => patch.has("api_keys") || patch.has("api_key"),
+        };
     let api_keys = if let Some(rows) = endpoints {
-        let (base_url, lines) = flatten_endpoints(cur, rows);
+        let (base_url, lines) = flatten_endpoints(&endpoint_lookup, rows);
         merged.set("base_url", Value::String(base_url));
         arr(lines)
     } else if patch.has("api_keys") {
+        if provider_changed && !patch.has("base_url") {
+            let base = saved_next_profile
+                .as_ref()
+                .map(|p| p.base_url.clone())
+                .unwrap_or_default();
+            merged.set("base_url", Value::String(base));
+        }
         patch.get("api_keys").cloned().unwrap_or(Value::Null)
     } else if patch.has("api_key") {
+        if provider_changed && !patch.has("base_url") {
+            let base = saved_next_profile
+                .as_ref()
+                .map(|p| p.base_url.clone())
+                .unwrap_or_default();
+            merged.set("base_url", Value::String(base));
+        }
         let key = patch.get("api_key");
         if trim(&string_or_empty(key)).is_empty() {
             arr(vec![])
         } else {
             arr(vec![key.cloned().unwrap_or(Value::Null)])
         }
+    } else if provider_changed {
+        let restored = saved_next_profile.clone().unwrap_or_default();
+        if !patch.has("base_url") {
+            merged.set("base_url", Value::String(restored.base_url));
+        }
+        str_arr(&restored.api_keys)
     } else {
         cur.get("api_keys").cloned().unwrap_or(Value::Null)
     };
     merged.set("api_keys", api_keys);
+    // Switching provider without an explicit `model` restores that provider's saved model
+    // (or empty to use its default) instead of leaking the previous provider's model.
+    if provider_changed && !patch.has("model") {
+        let restored_model = saved_next_profile
+            .as_ref()
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
+        merged.set("model", Value::String(restored_model));
+    }
     // A switch-only opt-out clamps the existing values instead of resetting both to defaults.
     if is_true(cur.get("typesafe_long_context"))
-        && matches!(patch.get("typesafe_long_context"), Some(Value::Bool(false)))
+        && (matches!(patch.get("typesafe_long_context"), Some(Value::Bool(false)))
+            || next_provider != "jev")
     {
         for (key, ceiling) in [
             ("timeout_ms", TIMEOUT_MAX as f64),
@@ -1508,6 +2326,48 @@ pub fn apply_jev_patch(
         if let Some(fb) = normalize_fallback_value(Some(cur_fb)) {
             merged.set("fallback", fb);
         }
+    }
+    if patch.has("safe_jev") {
+        let merged_sj = merge_safe_jev_patch(cur.get("safe_jev"), patch.get("safe_jev"));
+        let mut norm_sj = normalize_safe_jev_config(Some(&merged_sj));
+        if next_provider != SAFE_JEV_PROVIDER {
+            norm_sj.feedback_enabled = false;
+        }
+        if norm_sj.is_default() {
+            merged.remove("safe_jev");
+        } else {
+            merged.set("safe_jev", norm_sj.to_stored_value());
+        }
+    } else if let Some(cur_sj) = cur.get("safe_jev") {
+        let mut norm_sj = normalize_safe_jev_config(Some(cur_sj));
+        if next_provider != SAFE_JEV_PROVIDER {
+            norm_sj.feedback_enabled = false;
+        }
+        if norm_sj.is_default() {
+            merged.remove("safe_jev");
+        } else {
+            merged.set("safe_jev", norm_sj.to_stored_value());
+        }
+    }
+    // Update the active provider's saved profile with the newly applied values.
+    let merged_val = Value::Object(merged);
+    let next_profile = ProviderProfile {
+        base_url: slice_head(trim(&string_or_empty(merged_val.get("base_url"))), 300).to_vec(),
+        api_keys: normalize_keys(&merged_val),
+        model: slice_head(trim(&string_or_empty(merged_val.get("model"))), 120).to_vec(),
+    };
+    upsert_provider_profile(&mut profiles, next_provider, next_profile);
+    let Value::Object(mut merged) = merged_val else {
+        unreachable!();
+    };
+    if profiles.is_empty() {
+        merged.remove("provider_profiles");
+    } else {
+        let mut profiles_obj = Object::new();
+        for (pid, profile) in &profiles {
+            profiles_obj.set(pid, profile.to_stored_value());
+        }
+        merged.set("provider_profiles", Value::Object(profiles_obj));
     }
     let next = normalize_jev_config(b, Some(&Value::Object(merged)));
     PatchOutcome::Applied {

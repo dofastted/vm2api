@@ -32,6 +32,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
+import { supplierOfSlot } from '@/features/afo/types'
 import { SlotTranslationNotice } from '@/features/plugins/slot-translation-notice'
 import { AllowedModelsCard } from '@/features/vm/allowed-models-card'
 import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
@@ -111,6 +112,22 @@ export function VmAccountTab(props: VmAccountTabProps) {
     acc.last_probe as ProbeCheck | undefined,
     vm.last_probe
   )
+  const verifiedSub = vm.plan_hidden ? null : vm.verified_subscription
+  const rateLimitTier = vm.plan_hidden
+    ? null
+    : verifiedSub?.rate_limit_tier || vm.rate_limit_tier || null
+  const seatTier = verifiedSub?.seat_tier || null
+  const orgRole = verifiedSub?.organization_role || null
+  const supplier = supplierOfSlot(vm)
+  const supplierLabel =
+    supplier?.supplier_name?.trim() || supplier?.supplier_id?.trim() || null
+  const ownerId =
+    perms.admin && typeof vm.owner_user_id === 'string'
+      ? vm.owner_user_id.trim()
+      : ''
+  const noteText = typeof vm.note === 'string' ? vm.note.trim() : ''
+  const refreshError =
+    typeof vm.refresh_error === 'string' ? vm.refresh_error.trim() : ''
 
   return (
     // forceMount：授权链接等面板状态跨 tab 保活——生成授权链接后可自由切到
@@ -182,6 +199,21 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   )}
                 </Field>
               ) : null}
+              {rateLimitTier ? (
+                <Field label='速率档位' compact>
+                  <span className='font-mono text-xs'>{rateLimitTier}</span>
+                </Field>
+              ) : null}
+              {seatTier ? (
+                <Field label='席位档位' compact>
+                  <span className='font-mono text-xs'>{seatTier}</span>
+                </Field>
+              ) : null}
+              {orgRole ? (
+                <Field label='组织角色' compact>
+                  <span className='font-mono text-xs'>{orgRole}</span>
+                </Field>
+              ) : null}
               <Field label='订阅到期' compact>
                 <div className='flex flex-wrap items-center gap-1.5'>
                   <span
@@ -231,6 +263,23 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   <Field label='过期' compact>
                     {fmtExpiresAt(vm.siwc ? vm.siwc.expires_at : vm.expires_at)}
                   </Field>
+                  {vm.refreshed_at ? (
+                    <Field label='最近刷新' compact>
+                      <span className='font-mono text-xs'>
+                        {fmtExpiresAt(vm.refreshed_at)}
+                      </span>
+                    </Field>
+                  ) : null}
+                  {refreshError ? (
+                    <Field label='刷新错误' compact>
+                      <span className='text-xs break-all text-[color:var(--status-bad)]'>
+                        {refreshError}
+                        {vm.refresh_error_at
+                          ? ` (${fmtExpiresAt(vm.refresh_error_at)})`
+                          : ''}
+                      </span>
+                    </Field>
+                  ) : null}
                 </>
               )}
               {gpt ? null : (
@@ -276,6 +325,34 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   {String(vm.oauth_source || '—')}
                 </Field>
               )}
+              {!gpt &&
+              credType !== 'none' &&
+              credType !== 'apikey' &&
+              vm.oauth_registration ? (
+                <Field label='注册方式' compact>
+                  {vm.oauth_registration === 'console' ? 'Console' : 'OAuth'}
+                </Field>
+              ) : null}
+              {supplierLabel ? (
+                <Field label='供应商' compact>
+                  <span className='text-xs'>
+                    {supplierLabel}
+                    {supplier?.supplier_tier
+                      ? ` · ${supplier.supplier_tier}`
+                      : ''}
+                  </span>
+                </Field>
+              ) : null}
+              {ownerId ? (
+                <Field label='归属用户' compact>
+                  <span className='font-mono text-xs break-all'>{ownerId}</span>
+                </Field>
+              ) : null}
+              {noteText ? (
+                <Field label='备注' compact>
+                  <span className='text-xs break-words'>{noteText}</span>
+                </Field>
+              ) : null}
               <div className='flex flex-wrap items-center gap-2 pt-2'>
                 {gpt ? null : (
                   <ConvertOauthToSetupButton

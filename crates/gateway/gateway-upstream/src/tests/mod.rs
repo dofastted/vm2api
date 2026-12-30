@@ -861,6 +861,11 @@ async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health
 }
 
 #[tokio::test]
+async fn gemini_media_options_negotiate_for_new_and_legacy_workers() {
+    google_and_gemini_failover::gemini_media_options_negotiate_for_new_and_legacy_workers().await;
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes() {
     google_and_gemini_failover::unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes().await;
 }
@@ -919,4 +924,10 @@ async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
 #[tokio::test]
 async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
     routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_survives_single_node_queue_wait_on_home_account() {
+    routing_and_policy::codex_sealed_history_survives_single_node_queue_wait_on_home_account()
+        .await;
 }

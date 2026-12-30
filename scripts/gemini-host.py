@@ -89,6 +89,14 @@ _ACP_STATUS_PASSTHROUGH_KEYS = (
     "min_agy_version",
     "agy_version_compatible",
     "acp_spec_sha256",
+    "native_office_documents_v1",
+    "supports_office_documents",
+    "native_office_documents_runtime_ready",
+    "native_office_documents_min_agy_version",
+    "native_media_options_v1",
+    "supports_media_options",
+    "native_media_options_runtime_ready",
+    "native_media_options_min_agy_version",
     "max_acp_prompt_text_bytes",
     "prompt_overflow_policy",
     "extra_allowed_body_keys",
@@ -412,7 +420,19 @@ def _bwrap_fatal_stderr(stderr):
     return "\n".join(fatal_lines)
 
 
-def _classify_bwrap_launch_stderr(stderr, *, host_root=Path("/")):
+def _stderr_mentions_crag_host_dir(fatal_text, crag_host_dirs):
+    if not crag_host_dirs:
+        return False
+    for candidate in crag_host_dirs:
+        if not candidate:
+            continue
+        text = str(candidate).rstrip("/")
+        if text and text in fatal_text:
+            return True
+    return False
+
+
+def _classify_bwrap_launch_stderr(stderr, *, host_root=Path("/"), crag_host_dirs=()):
     fatal = _bwrap_fatal_stderr(stderr)
     if fatal is None:
         return None
@@ -420,13 +440,26 @@ def _classify_bwrap_launch_stderr(stderr, *, host_root=Path("/")):
     if not BWRAP_FATAL_STDERR.search(raw):
         return None
     if BWRAP_BIND_MOUNT_STDERR.search(raw):
+        if _stderr_mentions_crag_host_dir(fatal, crag_host_dirs):
+            lower = fatal.lower()
+            if "permission denied" in lower or "operation not permitted" in lower:
+                return 503, "gemini_crag_host_dir_permission_denied"
+            if "no such file or directory" in lower:
+                return 503, "gemini_crag_host_dir_missing"
         return 503, "gemini_sandbox_unavailable"
     if _apparmor_sandbox_evidence(raw, host_root=host_root):
         return 503, "gemini_sandbox_apparmor_restricted"
     return 503, "gemini_sandbox_unavailable"
 
 
-def classify_craggemini_license_cli_error(stdout, stderr, *, sync_pending=False):
+def classify_craggemini_license_cli_error(
+    stdout,
+    stderr,
+    *,
+    sync_pending=False,
+    crag_host_dir=None,
+    crag_host_dirs=(),
+):
     if isinstance(stdout, str) and stdout.strip():
         try:
             parsed = json.loads(stdout)
@@ -462,7 +495,10 @@ def classify_craggemini_license_cli_error(stdout, stderr, *, sync_pending=False)
         or "permit or registration code is required" in text
     ):
         return 403, "license_required"
-    sandbox = _classify_bwrap_launch_stderr(stderr)
+    targets = tuple(
+        item for item in (crag_host_dir, *crag_host_dirs) if item is not None
+    )
+    sandbox = _classify_bwrap_launch_stderr(stderr, crag_host_dirs=targets)
     if sandbox is not None:
         return sandbox
     if sync_pending:
@@ -2682,6 +2718,15 @@ ONBOARDING_ERROR_CODES = frozenset(
         "gemini_proxy_unavailable",
         "gemini_sandbox_apparmor_restricted",
         "gemini_sandbox_unavailable",
+        "gemini_crag_host_dir_permission_denied",
+        "gemini_crag_host_dir_missing",
+        "gemini_host_resource_exhausted",
+        "gemini_subscription_authority_unavailable",
+        "gemini_subscription_not_active",
+        "gemini_subscription_package_unready",
+        "gemini_subscription_sync_pending",
+        "slot_limit_reached",
+        "host_subscription_inactive",
         "gemini_operation_busy",
         "gemini_host_unavailable",
     }
@@ -2795,6 +2840,8 @@ SANDBOX_ERROR_CODES = frozenset(
     {
         "gemini_sandbox_apparmor_restricted",
         "gemini_sandbox_unavailable",
+        "gemini_crag_host_dir_permission_denied",
+        "gemini_crag_host_dir_missing",
     }
 )
 HOST_RESOURCE_ERROR_CODES = frozenset({"gemini_host_resource_exhausted"})
@@ -2975,11 +3022,88 @@ def _sandbox_tmpfs_args(bwrap_bin, uid):
     return mount
 
 
-def _sandbox_probe_command(uid, *, true_bin=None):
+def _uid_can_mode(st_info, uid, *, need_read=False, need_exec=False):
+    mode = stat.S_IMODE(st_info.st_mode)
+    if st_info.st_uid == uid:
+        r_bit, x_bit = stat.S_IRUSR, stat.S_IXUSR
+    elif st_info.st_gid == uid:
+        r_bit, x_bit = stat.S_IRGRP, stat.S_IXGRP
+    else:
+        r_bit, x_bit = stat.S_IROTH, stat.S_IXOTH
+    if need_read and not (mode & r_bit):
+        return False
+    if need_exec and not (mode & x_bit):
+        return False
+    return True
+
+
+def _path_access_for_uid(target, uid):
+    """Check whether unprivileged `(uid, uid)` can traverse ancestors and read/search `target`.
+
+    Returns `(ancestors_ok, target_ok)` for a real (non-symlink) directory `target`.
+    """
+    info = target.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(str(target))
+    resolved_parent = target.parent.resolve(strict=True)
+    ancestors = [resolved_parent, *resolved_parent.parents]
+    ancestors_ok = True
+    for anc in reversed(ancestors):
+        anc_info = anc.stat()
+        if not stat.S_ISDIR(anc_info.st_mode) or not _uid_can_mode(
+            anc_info, uid, need_exec=True
+        ):
+            ancestors_ok = False
+            break
+    target_ok = _uid_can_mode(info, uid, need_read=True, need_exec=True)
+    return ancestors_ok, target_ok
+
+
+def _unescape_mountinfo_path(raw):
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _mountinfo_vfs_options(mountpoint):
+    try:
+        target = str(mountpoint.resolve(strict=False))
+    except OSError:
+        target = str(mountpoint)
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    found = None
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) < 6:
+            continue
+        if _unescape_mountinfo_path(parts[4]) == target:
+            found = frozenset(opt for opt in parts[5].split(",") if opt)
+    return found
+
+
+def _is_active_ro_bind_mount(src, dst):
+    try:
+        st_src = os.stat(src)
+        st_dst = os.stat(dst)
+    except OSError:
+        return False
+    if (st_src.st_dev, st_src.st_ino) != (st_dst.st_dev, st_dst.st_ino):
+        return False
+    opts = _mountinfo_vfs_options(dst)
+    return opts is not None and "ro" in opts
+
+
+def _sandbox_probe_command(uid, *, true_bin=None, crag_host_dir=None, check_entitlement=False):
     if true_bin is None:
         true_bin = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true"
     bwrap_bin = resolve_bwrap_argv0(host_root=active_host_root())
-    return [
+    argv = [
         *_sandbox_setpriv_args(uid),
         bwrap_bin,
         "--unshare-pid",
@@ -3005,9 +3129,32 @@ def _sandbox_probe_command(uid, *, true_bin=None):
         "--dev",
         "/dev",
         *_sandbox_tmpfs_args(bwrap_bin, uid),
-        "--",
-        true_bin,
     ]
+    if crag_host_dir is not None:
+        argv.extend(
+            [
+                "--dir",
+                "/run",
+                "--dir",
+                "/run/kin",
+                "--dir",
+                "/run/kin/crag-host",
+                "--ro-bind",
+                str(crag_host_dir),
+                "/run/kin/crag-host",
+            ]
+        )
+        test_bin = (
+            "/usr/bin/test"
+            if os.path.exists("/usr/bin/test")
+            else ("/bin/test" if os.path.exists("/bin/test") else None)
+        )
+        if test_bin is not None:
+            cmd = [test_bin, "-r", "/run/kin/crag-host", "-a", "-x", "/run/kin/crag-host"]
+            if check_entitlement:
+                cmd.extend(["-a", "-r", "/run/kin/crag-host/entitlement.code"])
+            return [*argv, "--", *cmd]
+    return [*argv, "--", true_bin]
 
 
 def _run_bounded_probe(
@@ -5819,13 +5966,14 @@ class NativeAgy(Agy):
             str(license_dir),
             "/run/kin/crag-license",
         ]
-        if self.host.crag_host_dir is not None and self.host.crag_host_dir.is_dir():
+        crag_mount_dir = self.host._resolve_sandbox_crag_host_dir(uid=self.uid)
+        if crag_mount_dir is not None:
             crag_mounts.extend(
                 [
                     "--dir",
                     "/run/kin/crag-host",
                     "--ro-bind",
-                    str(self.host.crag_host_dir),
+                    str(crag_mount_dir),
                     "/run/kin/crag-host",
                 ]
             )
@@ -6802,13 +6950,14 @@ class CragDaemonShard:
             str(license_dir),
             "/run/kin/crag-license",
         ]
-        if self.host.crag_host_dir is not None and self.host.crag_host_dir.is_dir():
+        crag_mount_dir = self.host._resolve_sandbox_crag_host_dir(uid=self.uid)
+        if crag_mount_dir is not None:
             crag_mounts.extend(
                 [
                     "--dir",
                     "/run/kin/crag-host",
                     "--ro-bind",
-                    str(self.host.crag_host_dir),
+                    str(crag_mount_dir),
                     "/run/kin/crag-host",
                 ]
             )
@@ -7778,6 +7927,8 @@ class Host:
         self._network_lease_lock = threading.Lock()
         self._sandbox_probe_lock = threading.Lock()
         self._sandbox_probe_cache = None
+        self._crag_host_mount_lock = threading.Lock()
+        self._crag_host_bind_mount = None
         self._runtime_proxies = {}
         self._egress_ip_observations = {}
         self._warm_backoff = {}
@@ -7796,6 +7947,10 @@ class Host:
             json.loads(self.state_file.read_bytes()) if self.state_file.exists() else {}
         )
         _ensure_traversable_dir(self.directory)
+        try:
+            self._resolve_sandbox_crag_host_dir()
+        except (Failure, OSError):
+            pass
         if (
             not isinstance(self.environments, dict)
             or len(self.environments) > MAX_ENVIRONMENTS
@@ -9018,6 +9173,194 @@ class Host:
         self.payload_state = "installed"
         return {"kernel_version": self.payload_version}
 
+    def _crag_host_bind_mount_target(self, uid=None):
+        target_uid = uid if uid is not None else getattr(self, "uid_base", None)
+        if target_uid is None:
+            return None
+        candidates = []
+        sock = getattr(self, "socket_path", None)
+        if isinstance(sock, Path):
+            candidates.append(sock.parent)
+        directory = getattr(self, "directory", None)
+        if isinstance(directory, Path):
+            candidates.append(directory)
+        require_root_owner = os.geteuid() == 0
+        for base in candidates:
+            try:
+                info = base.lstat()
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    continue
+                if require_root_owner and (info.st_uid != 0 or (info.st_mode & 0o022)):
+                    continue
+                ancestors_ok, _ = _path_access_for_uid(base, target_uid)
+                if not ancestors_ok or not _uid_can_mode(info, target_uid, need_exec=True):
+                    continue
+            except OSError:
+                continue
+            return base / "crag-host-mount" / "public"
+        return None
+
+    def _ensure_crag_host_bind_mount(self, src, *, uid=None):
+        if not isinstance(src, Path) or not src.is_absolute():
+            raise Failure(503, "gemini_crag_host_dir_missing")
+        try:
+            src_info = src.lstat()
+        except FileNotFoundError:
+            raise Failure(503, "gemini_crag_host_dir_missing") from None
+        except OSError:
+            raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
+        if stat.S_ISLNK(src_info.st_mode) or not stat.S_ISDIR(src_info.st_mode):
+            raise Failure(503, "gemini_crag_host_dir_missing")
+        if os.geteuid() == 0 and (src_info.st_uid != 0 or (src_info.st_mode & 0o022)):
+            raise Failure(503, "gemini_crag_host_dir_permission_denied")
+        dst = self._crag_host_bind_mount_target(uid=uid)
+        if dst is None:
+            raise Failure(503, "gemini_crag_host_dir_permission_denied")
+        mount_parent = dst.parent
+        try:
+            mount_parent.mkdir(mode=0o711, exist_ok=True)
+            p_info = mount_parent.lstat()
+            if stat.S_ISLNK(p_info.st_mode) or not stat.S_ISDIR(p_info.st_mode):
+                raise Failure(503, "gemini_crag_host_dir_permission_denied")
+            if os.geteuid() == 0 and p_info.st_uid != 0:
+                raise Failure(503, "gemini_crag_host_dir_permission_denied")
+            os.chmod(mount_parent, 0o711)
+            if not dst.exists() and not dst.is_symlink():
+                dst.mkdir(mode=0o755)
+            d_info = dst.lstat()
+            if stat.S_ISLNK(d_info.st_mode) or not stat.S_ISDIR(d_info.st_mode):
+                raise Failure(503, "gemini_crag_host_dir_permission_denied")
+            if os.geteuid() == 0 and d_info.st_uid != 0:
+                raise Failure(503, "gemini_crag_host_dir_permission_denied")
+        except Failure:
+            raise
+        except OSError:
+            raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
+        if _is_active_ro_bind_mount(src, dst):
+            self._crag_host_bind_mount = dst
+            return dst
+        try:
+            if _mountinfo_vfs_options(dst) is not None:
+                subprocess.run(
+                    ["umount", "-l", str(dst)],
+                    check=True,
+                    timeout=5,
+                    capture_output=True,
+                    env=SYSTEM_ENV,
+                )
+            os.chmod(dst, 0o755)
+            subprocess.run(
+                ["mount", "--bind", str(src), str(dst)],
+                check=True,
+                timeout=5,
+                capture_output=True,
+                env=SYSTEM_ENV,
+            )
+            try:
+                subprocess.run(
+                    ["mount", "-o", "remount,bind,ro", str(dst)],
+                    check=True,
+                    timeout=5,
+                    capture_output=True,
+                    env=SYSTEM_ENV,
+                )
+                subprocess.run(
+                    ["mount", "--make-private", str(dst)],
+                    check=True,
+                    timeout=5,
+                    capture_output=True,
+                    env=SYSTEM_ENV,
+                )
+            except BaseException:
+                subprocess.run(
+                    ["umount", "-l", str(dst)],
+                    check=False,
+                    timeout=5,
+                    capture_output=True,
+                    env=SYSTEM_ENV,
+                )
+                raise
+        except (OSError, subprocess.SubprocessError):
+            raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
+        if not _is_active_ro_bind_mount(src, dst):
+            subprocess.run(
+                ["umount", "-l", str(dst)],
+                check=False,
+                timeout=5,
+                capture_output=True,
+                env=SYSTEM_ENV,
+            )
+            raise Failure(503, "gemini_crag_host_dir_permission_denied")
+        self._crag_host_bind_mount = dst
+        return dst
+
+    def _release_crag_host_bind_mount(self):
+        lock = getattr(self, "_crag_host_mount_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._crag_host_mount_lock = lock
+        with lock:
+            dst = getattr(self, "_crag_host_bind_mount", None)
+            if dst is None:
+                return
+            self._crag_host_bind_mount = None
+            if _mountinfo_vfs_options(dst) is not None:
+                try:
+                    subprocess.run(
+                        ["umount", "-l", str(dst)],
+                        check=False,
+                        timeout=5,
+                        capture_output=True,
+                        env=SYSTEM_ENV,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+    def _resolve_sandbox_crag_host_dir(self, *, strict=False, uid=None):
+        src = getattr(self, "crag_host_dir", None)
+        if src is None:
+            return None
+        target_uid = uid if uid is not None else getattr(self, "uid_base", None)
+        if target_uid is None:
+            return src if src.is_dir() else None
+        lock = getattr(self, "_crag_host_mount_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._crag_host_mount_lock = lock
+        with lock:
+            try:
+                ancestors_ok, target_ok = _path_access_for_uid(src, target_uid)
+            except FileNotFoundError:
+                if strict:
+                    try:
+                        if src.parent.is_dir():
+                            raise Failure(503, "gemini_crag_host_dir_missing")
+                    except OSError:
+                        pass
+                return None
+            except NotADirectoryError:
+                if strict:
+                    raise Failure(503, "gemini_crag_host_dir_missing") from None
+                return None
+            except PermissionError:
+                if strict:
+                    raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
+                return src
+            except OSError:
+                if strict:
+                    raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
+                return src
+            if ancestors_ok and target_ok:
+                return src
+            if not ancestors_ok and os.geteuid() == 0 and sys.platform == "linux":
+                try:
+                    return self._ensure_crag_host_bind_mount(src, uid=target_uid)
+                except (Failure, OSError, subprocess.SubprocessError):
+                    if strict:
+                        raise Failure(503, "gemini_crag_host_dir_permission_denied") from None
+                    return src
+            return src
+
     def _run_sandbox_probe(self):
         if not shutil.which("setpriv", path=SYSTEM_ENV["PATH"]) or not _bwrap_tool_available():
             return "gemini_sandbox_unavailable"
@@ -9033,9 +9376,48 @@ class Host:
             return err.code
         except OSError:
             return "gemini_sandbox_unavailable"
-        if rc == 0:
+        if rc != 0:
+            if rc is not None and _apparmor_sandbox_evidence(stderr_bytes):
+                return "gemini_sandbox_apparmor_restricted"
+            return "gemini_sandbox_unavailable"
+        crag_dir = getattr(self, "crag_host_dir", None)
+        if crag_dir is None:
             return None
-        if rc is not None and _apparmor_sandbox_evidence(stderr_bytes):
+        try:
+            mount_dir = self._resolve_sandbox_crag_host_dir(strict=True)
+        except Failure as err:
+            return err.code
+        if mount_dir is None:
+            return None
+        check_entitlement = False
+        try:
+            check_entitlement = (mount_dir / "entitlement.code").is_file()
+        except OSError:
+            check_entitlement = False
+        try:
+            mount_argv = _sandbox_probe_command(
+                self.uid_base,
+                crag_host_dir=mount_dir,
+                check_entitlement=check_entitlement,
+            )
+            mount_rc, mount_stderr = _run_bounded_probe(mount_argv)
+        except Failure as err:
+            return err.code
+        except OSError:
+            return "gemini_sandbox_unavailable"
+        if mount_rc == 0:
+            return None
+        stderr_text = mount_stderr.decode("utf-8", errors="replace")
+        classified = _classify_bwrap_launch_stderr(
+            stderr_text,
+            host_root=host_root,
+            crag_host_dirs=(mount_dir, crag_dir),
+        )
+        if classified is not None:
+            return classified[1]
+        if mount_rc is not None and not mount_stderr.strip():
+            return "gemini_crag_host_dir_permission_denied"
+        if mount_rc is not None and _apparmor_sandbox_evidence(mount_stderr):
             return "gemini_sandbox_apparmor_restricted"
         return "gemini_sandbox_unavailable"
 
@@ -11494,17 +11876,26 @@ class Host:
         seat = body.get("seat")
         try:
             try:
-                if step == "init" and self.payload_mode == "crag_subscription" and (
+                if step == "init" and isinstance(seat, dict) and seat.get("error_code"):
+                    # Preserve the real failure code reported by control plane (e.g. host
+                    # sandbox/mount permission error) instead of clobbering it as seat exhaustion.
+                    seat_code = seat.get("error_code")
+                    seat_msg = seat.get("error_message")
+                    outcome = {
+                        "ok": False,
+                        "error_code": (
+                            seat_code
+                            if isinstance(seat_code, str) and seat_code in ONBOARDING_ERROR_CODES
+                            else "gemini_onboarding_seat_unavailable"
+                        ),
+                        "error_message": (
+                            seat_msg if isinstance(seat_msg, str) and seat_msg.strip() else None
+                        ),
+                    }
+                elif step == "init" and self.payload_mode == "crag_subscription" and (
                     not isinstance(seat, dict) or seat.get("bound") is not True
                 ):
                     outcome = {"ok": False, "error_code": "gemini_onboarding_seat_unavailable"}
-                elif step == "init" and isinstance(seat, dict) and seat.get("error_code"):
-                    # The control plane could not bind a CRAG seat: init fails, credential kept.
-                    outcome = {
-                        "ok": False,
-                        "error_code": seat.get("error_code"),
-                        "error_message": seat.get("error_message"),
-                    }
                 elif step == "init":
                     outcome = self._onboarding_init(snapshot, proxy_url, egress_opts)
                 elif step == "probe_models":
@@ -12010,12 +12401,15 @@ class Host:
         try:
             self._close_children()
         finally:
-            with self.lock:
-                if self._has_deferred_state():
-                    try:
-                        self.save()
-                    except OSError as error:
-                        print(f"Gemini host lost its last readings: {error}", file=sys.stderr)
+            try:
+                self._release_crag_host_bind_mount()
+            finally:
+                with self.lock:
+                    if self._has_deferred_state():
+                        try:
+                            self.save()
+                        except OSError as error:
+                            print(f"Gemini host lost its last readings: {error}", file=sys.stderr)
 
     def _close_children(self):
         failed = False
@@ -12473,13 +12867,14 @@ class Host:
                 "--tmpfs",
                 "/tmp",
             ]
-            if self.crag_host_dir is not None and self.crag_host_dir.is_dir():
+            crag_mount_dir = self._resolve_sandbox_crag_host_dir(uid=uid)
+            if crag_mount_dir is not None:
                 bwrap_args.extend(
                     [
                         "--dir",
                         "/run/kin/crag-host",
                         "--ro-bind",
-                        str(self.crag_host_dir),
+                        str(crag_mount_dir),
                         "/run/kin/crag-host",
                     ]
                 )
@@ -12536,6 +12931,7 @@ class Host:
                     result.stdout,
                     result.stderr,
                     sync_pending=self._crag_host_sync_pending(),
+                    crag_host_dirs=(crag_mount_dir, self.crag_host_dir),
                 )
                 raise Failure(status_code, error_code)
             data = json.loads(result.stdout)

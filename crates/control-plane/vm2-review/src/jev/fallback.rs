@@ -11,6 +11,7 @@ use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, lossy, slice_head, trim, w};
 
 use super::client::{AbortSignal, MsClock};
+use super::config::is_safe_jev_url;
 use super::http::{JudgeReply, JudgeRequest, JudgeTransport};
 use super::usage::{AttemptUsage, UsageRecorder, jev_key_fingerprint};
 use super::verdict::{Hit, Verdict};
@@ -362,8 +363,12 @@ pub fn validate_fallback_patch(raw: Option<&Value>, problems: &mut Vec<JsString>
         match obj.get("url") {
             Some(Value::String(u)) => {
                 let t = trim(u);
-                if !t.is_empty() && !url_ok(t) {
-                    problems.push(w("fallback.url 必须是 http(s) 地址"));
+                if !t.is_empty() {
+                    if is_safe_jev_url(&lossy(t)) {
+                        problems.push(w("fallback.url 不能指向 Safe-JEV（jevtest.tersemind.cn）"));
+                    } else if !url_ok(t) {
+                        problems.push(w("fallback.url 必须是 http(s) 地址"));
+                    }
                 }
             }
             _ => problems.push(w("fallback.url 必须是字符串")),
@@ -686,7 +691,7 @@ pub async fn run_openai_fallback(
                 usage_rec.http_status = (status != 0).then_some(f64::from(status));
                 usage_rec.outcome = "invalid_response";
             }
-            JudgeReply::Ok { status, body } => {
+            JudgeReply::Ok { status, body, .. } => {
                 usage_rec.http_status = Some(f64::from(status));
                 if let Some(parsed) = parse_openai_fallback_verdict(&body, cfg.threshold) {
                     usage_rec.outcome = "success";
