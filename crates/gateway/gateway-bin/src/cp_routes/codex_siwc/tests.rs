@@ -1034,6 +1034,7 @@ async fn reauthorization_clears_user_not_eligible_stop_marker() {
             Some(next)
         })
         .unwrap();
+    f.clear_no_credential_marker("vm-c-01");
     f.set_test_proxy("vm-c-01");
     f.siwc.report_inference_error(
         "vm-c-01",
