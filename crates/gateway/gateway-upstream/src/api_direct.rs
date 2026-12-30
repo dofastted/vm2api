@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+const SIWC_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 // A credential partition can go quiet while its host is busy. Evict
 // sockets before a short (5s) peer keep-alive closes them during a POST.
 // This does not change the deadline or idle limit of an active stream.
@@ -587,6 +588,87 @@ impl ApiDirectClient {
             &HashSet::new(),
         )
         .await
+    }
+
+    /// Send an official SIWC Responses request through the selected slot exit.
+    ///
+    /// This path does not use API-endpoint credentials or caller authorization headers. The
+    /// provider hands it one in-memory access token and the slot's required proxy for this request.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_siwc_http(
+        &self,
+        proxy_url: &str,
+        access_token: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let proxy_url = proxy_url.trim();
+        if proxy_url.is_empty() || access_token.trim().is_empty() {
+            return Err(UpstreamStreamError::new(
+                UpstreamTransportKind::Proxy,
+                "SIWC requires a slot proxy and access credential",
+            ));
+        }
+        let client = self
+            .client_for_proxy_with_tls_and_partition(
+                Some(proxy_url),
+                UpstreamTlsMode::Default,
+                Some("siwc"),
+            )
+            .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
+        let bearer =
+            HeaderValue::from_str(&format!("Bearer {}", access_token.trim())).map_err(|_| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Protocol,
+                    "SIWC access credential is not a valid header value",
+                )
+            })?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(AUTHORIZATION, bearer);
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream, application/json"),
+        );
+        let send_fut = send_direct(
+            client
+                .post(SIWC_RESPONSES_URL)
+                .headers(headers)
+                .body(body_bytes),
+            false,
+        );
+        let resp = if first_byte_timeout.is_zero() {
+            send_fut.await.map_err(|e| classify_reqwest_error(&e))?
+        } else {
+            match tokio::time::timeout(first_byte_timeout, send_fut).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(err)) => return Err(classify_reqwest_error(&err)),
+                Err(_) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!(
+                            "SIWC first-byte timeout after {}ms",
+                            first_byte_timeout.as_millis()
+                        ),
+                    ));
+                }
+            }
+        };
+        let status = resp.status();
+        let mut resp_headers = HeaderMap::new();
+        for (key, value) in resp.headers() {
+            resp_headers.insert(key.clone(), value.clone());
+        }
+        Ok(ApiDirectResponse {
+            status,
+            headers: resp_headers,
+            body: ApiDirectBodyStream::from_reqwest_response(resp, stream_idle_timeout),
+            upstream_url: SIWC_RESPONSES_URL.to_owned(),
+            upstream_model,
+            selected_key_id: None,
+        })
     }
 
     /// Same as `dispatch_typed_http`, additionally excluding sub-key IDs already tried in this request.

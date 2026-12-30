@@ -38,6 +38,118 @@ pub(super) fn uses_caller_body(ep: &ApiEndpointRecord) -> bool {
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"))
 }
 
+#[cfg(test)]
+mod siwc_capability_tests {
+    use super::siwc_unsupported_body_field;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_officially_unsupported_siwc_fields_and_hosted_tools() {
+        for field in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "max_tokens",
+            "max_completion_tokens",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({ field: true })),
+                Some(field.to_owned()),
+                "field {field}"
+            );
+        }
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "file_search" }]
+            })),
+            Some("tools.hosted".to_owned())
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "function", "name": "ok" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "custom", "name": "shell" }]
+            })),
+            Some("tools.hosted".to_owned())
+        );
+    }
+}
+
+const SIWC_UNSUPPORTED_FIELDS: [&str; 21] = [
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+    "audio",
+    "video",
+    "computer_use_preview",
+    "file_search",
+    // OpenAI Chat-compatible aliases are converted before Responses serialization. Reject them
+    // here so a translation cannot silently change the caller's requested behavior.
+    "max_tokens",
+    "max_completion_tokens",
+];
+
+fn siwc_unsupported_capability(inbound: Option<&Value>, draft: &AttemptDraft) -> Option<String> {
+    if draft.facts().has_media || draft.facts().has_remote_images {
+        return Some("input.media".to_owned());
+    }
+    if draft.tools().iter().any(|tool| tool.custom_tool) {
+        return Some("tools.custom".to_owned());
+    }
+    if !draft.passthrough().responses_prev_expanded
+        && inbound.is_some_and(|body| body.get("previous_response_id").is_some())
+    {
+        return Some("previous_response_id".to_owned());
+    }
+    siwc_unsupported_body_field(inbound?)
+}
+
+fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
+    let body = body.as_object()?;
+    SIWC_UNSUPPORTED_FIELDS
+        .iter()
+        .find(|field| body.contains_key(**field))
+        .map(|field| (*field).to_owned())
+        .or_else(|| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .and_then(|tools| {
+                    tools.iter().find_map(|tool| {
+                        let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
+                        (tool_type != "function").then(|| "tools.hosted".to_owned())
+                    })
+                })
+        })
+}
+
 // Only relay fields actually present on this request. The admission verdict, scheduler
 // session and the selected account are never sources of client identity.
 fn copy_anthropic_client_headers(src: &HeaderMap, dst: &mut HeaderMap) {
@@ -1131,6 +1243,124 @@ impl FailoverRunner {
                     resp.status,
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
+                    attempt_meta,
+                ))
+            }
+            TargetChannel::Siwc => {
+                if let Some(field) = siwc_unsupported_capability(inbound_val, draft) {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(format!(
+                            "siwc_unsupported_capability:{field}"
+                        )),
+                    ));
+                }
+                let provider = self.siwc_provider().ok_or_else(|| GatewayError::Blocked {
+                    http_status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    code: "siwc_unavailable".into(),
+                    message: "SIWC credential provider is unavailable".to_owned(),
+                })?;
+                let credential = provider
+                    .credential(slot_ctx.slot_id.as_str())
+                    .await
+                    .map_err(|error| GatewayError::Blocked {
+                        http_status: error.status().as_u16(),
+                        code: error.code().into(),
+                        message: "SIWC slot is not ready for inference".to_owned(),
+                    })?;
+                let builder = CodexOAuthBuilder::new()
+                    .with_instructions_kept(
+                        gateway_platform::codex_oauth::should_keep_responses_instructions(draft),
+                    )
+                    .with_unfit_cache(Arc::clone(self.unfit_cache()));
+                let payload = builder.fill_payload(draft, slot_ctx).map_err(|error| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                        error.to_string(),
+                    ))
+                })?;
+                let mut body = serde_json::to_value(&payload).map_err(|error| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                        "SIWC request serialization failed: {error}"
+                    )))
+                })?;
+                if let Some(field) = siwc_unsupported_body_field(&body) {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(format!(
+                            "siwc_unsupported_capability:{field}"
+                        )),
+                    ));
+                }
+                let Some(body_object) = body.as_object_mut() else {
+                    return Err(GatewayError::Proto(
+                        gateway_proto::ProtoError::InvalidRequest(
+                            "SIWC request must be a JSON object".to_owned(),
+                        ),
+                    ));
+                };
+                body_object.remove("previous_response_id");
+                body_object.remove("conversation_id");
+                body_object.remove("session_id");
+                body_object.insert("store".to_owned(), Value::Bool(false));
+                body_object.insert("stream".to_owned(), Value::Bool(draft.facts().stream));
+                let upstream_model = body_object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                *hop_request_id = Some(ctx.request_id.to_string());
+                let outbound_session_id = draft
+                    .passthrough()
+                    .prompt_cache_key
+                    .as_deref()
+                    .or(draft.facts().session_key.as_deref())
+                    .and_then(|value| session_id_for_log(Some(value)));
+                if let Some(session_id) = outbound_session_id.as_deref() {
+                    publish_session(Some(session_id));
+                }
+                let reasoning_effort =
+                    resolve_codex_logged_reasoning_effort(body.get("reasoning"), None);
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools: !draft.tools().is_empty(),
+                    outbound_capture: capture_outbound.then(|| DebugOutboundCapture {
+                        body: Some(body.clone()),
+                        body_source: Some("gateway"),
+                        headers: None,
+                        cli_final_headers: None,
+                    }),
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
+                    codex_kernel_account: None,
+                    codex_interrupt_transport: None,
+                };
+                let resp = self
+                    .api_direct_client()
+                    .dispatch_siwc_http(
+                        &credential.proxy_url,
+                        &credential.access_token,
+                        upstream_model,
+                        Bytes::from(serde_json::to_vec(&body).map_err(|error| {
+                            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+                                "SIWC request serialization failed: {error}"
+                            )))
+                        })?),
+                        fb_timeout,
+                        idle_timeout,
+                    )
+                    .await?;
+                if resp.status == StatusCode::UNAUTHORIZED {
+                    provider.report_status(slot_ctx.slot_id.as_str(), resp.status);
+                }
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::ApiDirect(resp.body),
                     AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
                         slot_ctx.account_id.clone(),
                     )),
