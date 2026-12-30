@@ -2844,6 +2844,41 @@ async fn mixed_pool_routes_siwc_unsupported_fields_to_ordinary_codex_without_coo
 }
 
 #[tokio::test]
+async fn siwc_only_pool_returns_capability_error_without_attempting_a_slot() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(Vec::new()).await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    prefer_codex_slot_a(runner.engine());
+
+    let mut request = siwc_unified_request(&api_key, "siwc-capability-only", true, false);
+    let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["temperature"] = json!(0.2);
+    request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+
+    let outcome = runner.execute_unified(request).await.unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::BAD_REQUEST);
+            assert!(String::from_utf8_lossy(&response.body).contains("temperature"));
+        }
+        other => panic!("expected SIWC capability error, got {other:?}"),
+    }
+    assert!(captured.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rotation() {
     let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
         StatusCode::UNAUTHORIZED,

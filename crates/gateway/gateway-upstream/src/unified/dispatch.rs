@@ -166,6 +166,13 @@ pub(super) fn siwc_request_requires_ordinary_codex(body: &Value, input_audio: bo
     input_audio || siwc_unsupported_body_field(body).is_some()
 }
 
+pub(super) fn siwc_request_capability_error(body: &Value, input_audio: bool) -> Option<String> {
+    if input_audio {
+        return Some("input.audio".to_owned());
+    }
+    siwc_unsupported_body_field(body)
+}
+
 fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
     if !body.is_object() {
         return Err("SIWC request must be a JSON object".to_owned());

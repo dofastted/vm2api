@@ -999,6 +999,33 @@ impl FailoverRunner {
             has_trailing_tool_results,
             deadline,
         };
+        if model_family == ModelFamily::Openai
+            && let Some(field) = dispatch::siwc_request_capability_error(input_body, input_audio)
+        {
+            let vms = self.fleet_store().list_vms();
+            let has_active_siwc = vms.iter().any(|vm| {
+                vm.siwc_present && vm.siwc_enabled && vm.siwc_global_enabled.unwrap_or(true)
+            });
+            let has_ordinary_codex = vms.iter().any(|vm| !vm.siwc_present && vm.schedulable)
+                || self
+                    .fleet_store()
+                    .list_api_endpoints()
+                    .iter()
+                    .any(|ep| ep.protocol.to_ascii_lowercase().contains("openai"));
+            if has_active_siwc && !has_ordinary_codex {
+                let err = CanonicalStreamError {
+                    code: CompactString::from(format!("siwc_unsupported_capability:{field}")),
+                    message: format!("SIWC does not support {field} and no ordinary Codex slot is available"),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+        }
         let no_pool_queue_header = header_disables_pool_queue(&ctx.headers);
         let build_acq_req = |acq_req_ctx: &attempt_prep::AcquireRequestBuildCtx<'_>,
                              attempt_no: u32,
