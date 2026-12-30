@@ -1614,6 +1614,23 @@ async fn create_key(
     }
 }
 
+fn legacy_scope_allowed_vms(body: &Value, strict: bool) -> Option<Value> {
+    if strict {
+        Some(json!([]))
+    } else {
+        get(body, "allowed_vms").cloned()
+    }
+}
+
+fn restore_member_pool_binding(scope: &mut Scope, current: &Value) {
+    if truthy(get(current, "vm_pool_id")) {
+        scope.vm_pool_id = get(current, "vm_pool_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        scope.allowed_vms.clear();
+    }
+}
+
 async fn create_inner(
     state: &PanelState,
     data: &PanelData,
@@ -1671,9 +1688,7 @@ async fn create_inner(
             get(body, "group_type").cloned().unwrap_or(Value::Null)
         },
     );
-    if strict {
-        scope_in.insert("allowed_vms".into(), json!([]));
-    } else if let Some(v) = get(body, "allowed_vms") {
+    if let Some(v) = legacy_scope_allowed_vms(body, strict) {
         scope_in.insert("allowed_vms".into(), v.clone());
     }
     scope_in.insert("category".into(), json!(tier.category));
@@ -2325,9 +2340,7 @@ async fn update_inner(
             get(body, "group_type").cloned().unwrap_or(Value::Null)
         },
     );
-    if strict {
-        scope_in.insert("allowed_vms".into(), json!([]));
-    } else if let Some(v) = get(body, "allowed_vms") {
+    if let Some(v) = legacy_scope_allowed_vms(body, strict) {
         scope_in.insert("allowed_vms".into(), v.clone());
     }
     scope_in.insert(
@@ -2361,10 +2374,8 @@ async fn update_inner(
     let vms = data.slots.list_views().await;
     let mut scope = scope;
     if let Some(sc) = scope.as_mut() {
-        if !admin && truthy(get(current, "vm_pool_id")) {
-            sc.vm_pool_id = get(current, "vm_pool_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        if !admin {
+            restore_member_pool_binding(sc, current);
         }
         if !is_api {
             if let Some(p) = &sc.vm_pool_id {
@@ -2512,6 +2523,46 @@ async fn update_inner(
 #[cfg(test)]
 mod scope_equivalence_tests {
     use super::*;
+
+    #[test]
+    fn strict_pool_scope_drops_legacy_vm_pins() {
+        let body = json!({"allowed_vms":["vm-foreign"]});
+        assert_eq!(legacy_scope_allowed_vms(&body, true), Some(json!([])));
+        assert_eq!(
+            legacy_scope_allowed_vms(&body, false),
+            Some(json!(["vm-foreign"]))
+        );
+    }
+
+    #[test]
+    fn member_pool_restore_drops_unvalidated_vm_pins() {
+        let mut scope = Scope {
+            group_type: "all".into(),
+            allowed_vms: vec!["vm-foreign".into()],
+            vm_pool_id: None,
+        };
+        restore_member_pool_binding(&mut scope, &json!({"vm_pool_id":"pool_a1b2c3d4"}));
+        assert_eq!(scope.vm_pool_id.as_deref(), Some("pool_a1b2c3d4"));
+        assert!(scope.allowed_vms.is_empty());
+    }
+
+    #[test]
+    fn resource_scope_replaces_legacy_vm_pins() {
+        let current = json!({"group_type":"openai","allowed_vms":["vm-openai-1"]});
+        for mut body in [
+            json!({"access_mode":"all"}),
+            json!({"access_mode":"scoped","platforms":["openai"]}),
+        ] {
+            resources::normalize(&mut body, true, &current, &[], &[], false).unwrap();
+            assert_eq!(body["allowed_vms"], json!([]));
+            assert_eq!(body["group_type"], "all");
+        }
+        for preview in [false, true] {
+            let mut mixed = json!({"access_mode":"all","allowed_vms":["vm-openai-1"]});
+            let result = resources::normalize(&mut mixed, true, &current, &[], &[], preview);
+            assert_eq!(result.unwrap_err().status, Some(400));
+        }
+    }
 
     #[test]
     fn legacy_scope_is_equivalent_only_when_proven() {
@@ -3612,6 +3663,7 @@ mod p0_keys_cache_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{converted}");
+        assert_eq!(converted["item"]["allowed_vms"], json!([]));
         assert_eq!(converted["item"]["scope_summary"]["channel_count"], 0);
         assert_eq!(converted["item"]["scope_summary"]["account_count"], 1);
         // Scope preview: same numbers as the saved summary, owner-checked, no side effects.

@@ -80,6 +80,20 @@ export function keyScopeView(k: ApiKeyItem, isAdmin = true): KeyScopeView {
   if (!s) return { kind: 'unknown' }
   if (s.kind === 'legacy' && !s.conversion?.equivalent) {
     const reason = s.conversion?.reason
+    if (
+      (!reason || reason === 'pinned_resources') &&
+      k.category === 'oauth' &&
+      (k.group_type === 'anthropic' || k.group_type === 'openai') &&
+      k.allowed_vms?.length &&
+      !s.pool_ids.length &&
+      !k.vm_pool_id
+    ) {
+      return {
+        kind: 'legacy',
+        text: `${KEY_PLATFORM_LABELS[k.group_type]} · ${k.allowed_vms.length} 台 · ${k.allowed_vms.join('、')}`,
+        why: '改用平台或分组池后会解除指定 VM 限制。',
+      }
+    }
     const [text, why] = reason
       ? LEGACY_TEXT[reason]
       : ['沿用旧规则', '暂时算不出和新规则的差别。']
