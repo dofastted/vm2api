@@ -68,7 +68,6 @@ jobs:
             backend:
               - 'config/**'
               - 'migrations/**'
-              - 'deploy/payload.json'
               # bg-deploy.sh is tested against the handover events this file emits.
               - 'crates/gateway/gateway-bin/src/events.rs'
               # gemini-host-bundle-compat.test.mjs reads the host bundle versions here.
@@ -80,10 +79,7 @@ jobs:
               - 'deploy/**'
               - 'docker/**'
               - 'Dockerfile'
-              - 'scripts/**/*.mjs'
-              - 'tools/**/*.mjs'
               - 'contracts/**'
-              - 'tools/ci/**'
               - 'package.json'
               - 'package-lock.json'
               - 'pnpm-lock.yaml'
