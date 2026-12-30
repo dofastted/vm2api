@@ -20,6 +20,9 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Below the 90 s that `bg-deploy.sh` waits for `standby-warm`.
+const GEMINI_INVENTORY_WARM_WAIT: Duration = Duration::from_secs(75);
+
 fn active_vm_id(project_root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(project_root.join("vms").join("active.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -292,14 +295,25 @@ async fn run_gateway(
     }));
     if cfg.standby_start {
         let cp_warm = control_plane.clone();
+        let engine_warm = Arc::clone(&engine);
         tokio::spawn(async move {
             let t0 = Instant::now();
-            let links = match cp_warm {
-                Some(cp) => cp.wait_cluster_ready(Duration::from_secs(30)).await,
-                None => serde_json::json!({ "ready": 0, "total": 0 }),
+            let links = async {
+                match cp_warm {
+                    Some(cp) => cp.wait_cluster_ready(Duration::from_secs(30)).await,
+                    None => serde_json::json!({ "ready": 0, "total": 0 }),
+                }
             };
+            // Activating before the first host inventory leaves Gemini requests without accounts.
+            let (links, gemini_inventory) = tokio::join!(
+                links,
+                gateway_bin::wiring::wait_gemini_inventory(
+                    &engine_warm,
+                    GEMINI_INVENTORY_WARM_WAIT
+                ),
+            );
             let elapsed = t0.elapsed().as_millis() as u64;
-            events::emit(&events::standby_warm(elapsed, links));
+            events::emit(&events::standby_warm(elapsed, links, gemini_inventory));
         });
     }
 

@@ -168,6 +168,8 @@ pub(crate) async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_and_logs()
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -932,6 +934,8 @@ pub(super) fn bootstrap_capacity(engine: &SchedulerEngine, per_node: Option<u32>
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1111,6 +1115,8 @@ pub(crate) async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1532,6 +1538,8 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm1"),
@@ -1560,6 +1568,8 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv1"),
@@ -1588,6 +1598,8 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![

@@ -544,6 +544,30 @@ pub(super) async fn record_usage_and_billing_impl(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    if target_channel == TargetChannel::CodexOAuth
+        && !slot_id.is_empty()
+        && let Some(eng) = engine
+        && (in_tok > 0 || cache_read > 0 || out_tok > 0)
+    {
+        let prefix_hash = inbound_json
+            .map(|b| scheduler_core::codex_prefill::extract_codex_text_bytes_and_prefix_hash(b).1)
+            .unwrap_or(0);
+        let total_input_tokens = in_tok.saturating_add(cache_read);
+        let node_key = format!("codex_vm:{slot_id}");
+        let sid = meta
+            .scheduler_session_id
+            .as_deref()
+            .or(meta.client_session_id.as_deref());
+        eng.record_codex_completed_usage(
+            &node_key,
+            sid,
+            prefix_hash,
+            total_input_tokens,
+            cache_read,
+            out_tok,
+            now_ms,
+        );
+    }
     let via_str = target_channel_via(target_channel);
     let resolved_image_model = extra_billing.image.as_ref().and_then(|img| {
         img.model

@@ -274,6 +274,8 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep_u"),
@@ -302,6 +304,8 @@ pub(crate) async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![PoolConfig {
@@ -811,6 +815,8 @@ async fn public_usage_gateway(
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1464,6 +1470,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm_ok"),
@@ -1492,6 +1500,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm_free"),
@@ -1520,6 +1530,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv1"),
@@ -1548,6 +1560,8 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![
@@ -2372,6 +2386,8 @@ pub(crate) async fn p2_codex_slow_env_generation_enforces_action_deadline_withou
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -2737,6 +2753,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm-2"),
@@ -2765,6 +2783,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-1"),
@@ -2793,6 +2813,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-2"),
@@ -2821,6 +2843,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_respect_max_account_switches_zer
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![
@@ -3309,6 +3333,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_drippi
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-1"),
@@ -3337,6 +3363,8 @@ pub(crate) async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_drippi
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![
@@ -3938,6 +3966,8 @@ pub(crate) async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),

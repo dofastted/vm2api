@@ -2439,7 +2439,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         .clone()
         .or(req_service_tier_conv);
     let total_ms = started_at.elapsed().as_millis() as i64;
-    if target_channel == TargetChannel::CodexOAuth {
+    if let Some(ttft_label) = ttft_breakdown_label(target_channel) {
         tracing::info!(
             target: "gateway_ttft",
             request_id = %ctx_clone.request_id,
@@ -2457,7 +2457,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             t5_first_token_ms = first_token_ms.unwrap_or(-1),
             total_ms,
             tap_turn_timing = tap_turn_timing.as_deref().unwrap_or(""),
-            "codex ttft breakdown"
+            "{ttft_label} ttft breakdown"
         );
     }
     let (final_state, error_code) = if ended_as_refusal {
@@ -2623,6 +2623,15 @@ fn is_codex_responses_stream(
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(gateway_proto::should_use_codex_responses_keepalive)
+}
+
+/// Channels whose streams log a `gateway_ttft` stage breakdown, with the label that opens the line.
+fn ttft_breakdown_label(channel: TargetChannel) -> Option<&'static str> {
+    match channel {
+        TargetChannel::CodexOAuth => Some("codex"),
+        TargetChannel::GeminiCrag => Some("gemini"),
+        _ => None,
+    }
 }
 
 fn is_committed_gemini_stream_channel(channel: TargetChannel) -> bool {
@@ -2843,6 +2852,16 @@ mod decoded_failure_tests {
         for endpoint in [AnthropicMessages, gemini] {
             assert_eq!(truncated_stream_error(&endpoint, Some(IdleTimeout)), None);
             assert_eq!(truncated_stream_error(&endpoint, None), None);
+        }
+    }
+
+    #[test]
+    fn codex_and_gemini_streams_log_a_ttft_breakdown() {
+        use TargetChannel::*;
+        assert_eq!(ttft_breakdown_label(CodexOAuth), Some("codex"));
+        assert_eq!(ttft_breakdown_label(GeminiCrag), Some("gemini"));
+        for channel in [CcNativeCrag, CcNativeShm, GoogleAiPlan] {
+            assert_eq!(ttft_breakdown_label(channel), None);
         }
     }
 

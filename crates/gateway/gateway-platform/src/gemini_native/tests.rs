@@ -3784,3 +3784,18 @@ fn legacy_acp_policy_reject_without_acp_overrides_is_unchanged() {
     let compact = both(1_048_576, 190_000, true).unwrap();
     assert!(measure_acp_prompt_text_bytes(&compact.payload) >= 260_000);
 }
+
+#[test]
+fn provider_result_diag_logs_flags_and_codes_but_no_free_text() {
+    let frame = json!({
+        "finish_reason": "MALFORMED_FUNCTION_CALL",
+        "provider_complete": true,
+        "visible_output": false,
+        "session_mode": "customer said something",
+        "usage": {"input_tokens": 1},
+    });
+    assert_eq!(
+        provider_result_diag(frame.as_object().unwrap()),
+        "finish_reason=MALFORMED_FUNCTION_CALL,provider_complete=true,visible_output=false,session_mode=other"
+    );
+}

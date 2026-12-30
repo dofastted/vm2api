@@ -28,6 +28,8 @@ const MAX_DEFERRED_RELEASES: usize = 10_000;
 const MAX_DEFERRED_RELEASE_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_BIND_BACKOFF_MS: i64 = 30_000;
 const AUTHORITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Waits before each rights check after an unanswered bind.
+const BIND_CONFIRM_DELAYS_MS: [u64; 2] = [200, 1000];
 
 const AUTHORITY_ERRORS: &[(&str, u16)] = &[
     ("redeem_unavailable", 404),
@@ -1481,7 +1483,35 @@ impl GeminiCragSubscription {
     }
 
     /// `bindEnvironment(envId)` (under the lock).
+    /// An unanswered bind leaves `sync-pending`, which blocks every seat of this host until the
+    /// Authority confirms the current rights. Confirm them here instead of on the next
+    /// maintenance pass, then bind once more.
     async fn bind_locked(&self, env_id: &str) -> GResult<Value> {
+        let failed = match self.bind_once_locked(env_id).await {
+            Err(e)
+                if e.code() == "gemini_subscription_authority_unavailable"
+                    && self.has_sync_marker() =>
+            {
+                e
+            }
+            settled => return settled,
+        };
+        tracing::warn!(
+            target: "crag-gemini-subscription",
+            env = env_id,
+            "seat bind unanswered; confirming rights with the authority"
+        );
+        let authority = self.ensure_package_authority().await?;
+        for delay_ms in BIND_CONFIRM_DELAYS_MS {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if self.sync_locked(&authority).await.is_ok() && !self.has_sync_marker() {
+                return self.bind_once_locked(env_id).await;
+            }
+        }
+        Err(failed)
+    }
+
+    async fn bind_once_locked(&self, env_id: &str) -> GResult<Value> {
         let env = self
             .host
             .call("get", crate::answer::obj([("id", Value::from(env_id))]))

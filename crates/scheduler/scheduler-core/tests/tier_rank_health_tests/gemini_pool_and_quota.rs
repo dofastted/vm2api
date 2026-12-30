@@ -683,6 +683,103 @@ pub(super) async fn gemini_health_explicit_403_survives_drain_and_hydration() {
     assert!(!restored.live_snapshot().nodes[0].schedulable);
 }
 
+/// A blue/green switch can load the health rows before the host inventory arrives.
+pub(super) async fn gemini_health_rows_survive_a_late_inventory() {
+    let full = gemini_health_pool(&["a"]).config_snapshot().raw.clone();
+    let with_binding = |version: u64, generation: Option<&str>| {
+        let mut config = full.clone();
+        config.config_version = version;
+        config.gemini_turn_bindings.insert(
+            "gemini_env:a".into(),
+            GeminiTurnBinding {
+                credential_generation: generation.map(str::to_owned),
+                ..Default::default()
+            },
+        );
+        config
+    };
+    let boot = |config: ConfigSnapshot| {
+        let eng = SchedulerEngine::new(EngineOptions::default());
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: "late-inventory".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: config,
+            ..Default::default()
+        });
+        eng
+    };
+    let observe = |eng: &SchedulerEngine, status: u16, reason: &str| {
+        eng.observe_health(HealthObserveRequest {
+            node_key: "gemini_env:a".into(),
+            source: "model_test".into(),
+            http_status: Some(status),
+            upstream_reason: Some(reason.into()),
+            raw_json: Some(serde_json::json!({
+                "model": "gemini-2.5-pro",
+                "credential_generation": "gen-1"
+            })),
+            ..Default::default()
+        });
+    };
+    let sync = |eng: &SchedulerEngine, version: u64, generation: Option<&str>| {
+        eng.sync_config(ConfigSyncRequest {
+            config_version: version,
+            config_snapshot: with_binding(version, generation),
+        });
+        let node = eng.live_snapshot().nodes[0].clone();
+        (node.schedulable, node.unschedulable_reason)
+    };
+    let rows = |status: u16, reason: &str| {
+        let eng = boot(with_binding(1, Some("gen-1")));
+        observe(&eng, status, reason);
+        let rows = eng
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .credential_health_upserts;
+        assert!(!rows.is_empty());
+        rows
+    };
+    let before_inventory = |rows: &[_]| {
+        let mut config = full.clone();
+        config.nodes.clear();
+        config.pools[0].members.clear();
+        let eng = boot(config);
+        eng.hydrate_credential_health_states(rows);
+        eng
+    };
+    let tested = rows(200, "");
+
+    // The tested account is usable as soon as it appears, also after an incomplete binding.
+    let eng = before_inventory(&tested);
+    assert!(!sync(&eng, 2, None).0);
+    assert_eq!(sync(&eng, 3, Some("gen-1")), (true, None));
+    let lease = eng.acquire(gemini_health_req("late")).await.unwrap();
+    release_ok(&eng, &lease.lease_id);
+
+    // A stopped account stays stopped.
+    let eng = before_inventory(&rows(401, "invalid_grant"));
+    let (schedulable, reason) = sync(&eng, 2, Some("gen-1"));
+    assert!(!schedulable);
+    assert_eq!(reason.as_deref(), Some("reauth_required"));
+
+    // Rows of another credential, replaced credentials and superseded rows need a new test.
+    let eng = before_inventory(&tested);
+    assert!(!sync(&eng, 2, Some("gen-2")).0);
+    assert!(!sync(&eng, 3, Some("gen-1")).0);
+
+    let eng = before_inventory(&tested);
+    eng.credential_replaced(HealthCredentialReplacedRequest {
+        node_key: "gemini_env:a".into(),
+        ..Default::default()
+    });
+    assert!(!sync(&eng, 2, Some("gen-1")).0);
+
+    let eng = before_inventory(&tested);
+    eng.hydrate_credential_health_states(&[]);
+    assert!(!sync(&eng, 2, Some("gen-1")).0);
+}
+
 pub(super) async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {
     let eng = gemini_host();
     let set_enabled = |enabled: bool| {

@@ -3301,6 +3301,8 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let make_vm = |id: &str, url: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),
@@ -3598,6 +3600,8 @@ pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let eng = SchedulerEngine::new(scheduler_core::EngineOptions::default());
     eng.bootstrap(scheduler_proto::BootstrapRequest {
@@ -4113,6 +4117,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let make_vm = |id: &str, proxy: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),
@@ -5648,6 +5654,8 @@ pub(super) async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -6002,6 +6010,8 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -6561,6 +6571,8 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
@@ -7064,6 +7076,8 @@ pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ba
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let nodes = vec![node("g-terms"), node("g-other")];
     let clock = Arc::new(ManualClock::new(10_000));

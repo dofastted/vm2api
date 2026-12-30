@@ -50,6 +50,9 @@ pub struct CredentialHealthTracker {
     inherited: dashmap::DashSet<NodeKey>,
     states: DashMap<NodeKey, HealthState>,
     persisted_keys: DashMap<NodeKey, HashSet<PersistedSlotKey>>,
+    // Rows of Gemini environments absent from the topology at hydration. The host inventory can
+    // arrive after the database rows; without them every account would need a new model test.
+    unbound_gemini: DashMap<NodeKey, Vec<PersistedCredentialHealthDto>>,
     breaker: Mutex<FleetBreaker>,
     recent_diffs: Mutex<VecDeque<HealthShadowDiffEntry>>,
     obs_claude: AtomicU64,
@@ -203,42 +206,66 @@ impl CredentialHealthTracker {
         for binding in &self.gemini_generations {
             grouped.entry(binding.key().clone()).or_default();
         }
+        for held in &self.unbound_gemini {
+            grouped.entry(held.key().clone()).or_default();
+        }
         for dto in rows {
             grouped.entry(dto.node_key.clone()).or_default().push(dto);
         }
         let mut loaded = 0usize;
         for (node_key, rows) in grouped {
             let _guard = self.lock_codex(&node_key);
-            let generation = self
-                .gemini_generations
-                .get(&node_key)
-                .and_then(|g| g.clone());
-            let host = self.uses_gemini_model_test(&node_key);
-            let slots: Vec<_> = rows
-                .into_iter()
-                .filter(|dto| self.accepts(&node_key, &dto.codex_grant))
-                .filter_map(|dto| dto_to_slot(dto, generation.as_deref()))
-                .filter(|slot| {
-                    slot.channel.platform() != Platform::Gemini
-                        || (slot.channel == Channel::GeminiHost) == host
-                })
-                .collect();
-            let state = match slots.first() {
-                Some(first) => hydrate_from_persisted(first.channel, &slots, now_ms),
-                None if host => HealthState::new(Channel::GeminiHost),
-                None => continue,
-            };
-            let exported = export_long_lived_slots(&state, now_ms);
-            let keys: HashSet<PersistedSlotKey> = exported.iter().map(slot_key).collect();
-            loaded += exported.len();
-            self.states.insert(node_key.clone(), state);
-            if host && keys.is_empty() {
-                self.persisted_keys.remove(&node_key);
-            } else if !keys.is_empty() {
-                self.persisted_keys.insert(node_key, keys);
+            if node_key.starts_with("gemini_env:")
+                && !rows.is_empty()
+                && !self.uses_gemini_model_test(&node_key)
+            {
+                self.unbound_gemini.insert(
+                    node_key.clone(),
+                    rows.iter().map(|&dto| dto.clone()).collect(),
+                );
+            } else {
+                self.unbound_gemini.remove(&node_key);
             }
+            loaded += self.hydrate_node(&node_key, &rows, now_ms);
         }
         loaded
+    }
+
+    /// The caller holds `lock_codex(node_key)`.
+    fn hydrate_node(
+        &self,
+        node_key: &NodeKey,
+        rows: &[&PersistedCredentialHealthDto],
+        now_ms: u64,
+    ) -> usize {
+        let generation = self
+            .gemini_generations
+            .get(node_key)
+            .and_then(|g| g.clone());
+        let host = self.uses_gemini_model_test(node_key);
+        let slots: Vec<_> = rows
+            .iter()
+            .filter(|dto| self.accepts(node_key, &dto.codex_grant))
+            .filter_map(|dto| dto_to_slot(dto, generation.as_deref()))
+            .filter(|slot| {
+                slot.channel.platform() != Platform::Gemini
+                    || (slot.channel == Channel::GeminiHost) == host
+            })
+            .collect();
+        let state = match slots.first() {
+            Some(first) => hydrate_from_persisted(first.channel, &slots, now_ms),
+            None if host => HealthState::new(Channel::GeminiHost),
+            None => return 0,
+        };
+        let exported = export_long_lived_slots(&state, now_ms);
+        let keys: HashSet<PersistedSlotKey> = exported.iter().map(slot_key).collect();
+        self.states.insert(node_key.clone(), state);
+        if host && keys.is_empty() {
+            self.persisted_keys.remove(node_key);
+        } else if !keys.is_empty() {
+            self.persisted_keys.insert(node_key.clone(), keys);
+        }
+        exported.len()
     }
 
     // The presence of the turn binding, including a host without a generation,
@@ -263,6 +290,12 @@ impl CredentialHealthTracker {
             != Some(generation);
         if generation_changed {
             self.states.remove(key);
+            // A binding without a generation is incomplete: keep the rows for the full one.
+            if binding.credential_generation.is_some()
+                && let Some((_, rows)) = self.unbound_gemini.remove(key)
+            {
+                self.hydrate_node(key, &rows.iter().collect::<Vec<_>>(), now_ms);
+            }
         }
         let state = self
             .states
@@ -873,6 +906,7 @@ impl CredentialHealthTracker {
             .unwrap_or(Source::Refresh);
         let observed_at_ms = req.observed_at_ms.unwrap_or(now_ms).min(now_ms);
         let tr = reset_for_new_credential(channel, source, observed_at_ms, now_ms);
+        self.unbound_gemini.remove(&req.node_key);
         let cleared = channel == Channel::GeminiHost || !tr.events.is_empty();
         let v = verdict(&tr.state, now_ms);
         self.states.insert(req.node_key.clone(), tr.state);
@@ -903,6 +937,7 @@ impl CredentialHealthTracker {
             .map(|e| e.value().clone())
             .unwrap_or_else(|| HealthState::new(channel));
         let tr = clear_recoverable(prev.clone(), clear_ban, now_ms, now_ms);
+        self.unbound_gemini.remove(node_key);
         let changed = !tr.events.is_empty() || tr.state != prev;
         if changed {
             self.sync_persisted_slots(
@@ -1356,6 +1391,8 @@ mod tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     }
 

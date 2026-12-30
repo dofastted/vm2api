@@ -182,7 +182,21 @@ impl PanelExtension for Plugin {
         }
         let state = self.state(core);
         let mut scope = auth.scope.as_deref().cloned().unwrap_or_default();
+        let mut pool_platforms: Option<HashSet<String>> = None;
         if role == POOL {
+            let (platforms, hide_logs) = pv::extract_pool_viewer_restrictions(&meta.headers);
+            if hide_logs
+                && (path == "/api/panel/usage-logs"
+                    || path.starts_with("/api/panel/usage-logs/")
+                    || path == "/api/panel/request-logs"
+                    || path.starts_with("/api/panel/request-logs/"))
+            {
+                return Some(vm2_panel::response::json(
+                    http::StatusCode::FORBIDDEN,
+                    &vm2_panel::response::fail_body("forbidden", "当前分享链接仅允许查看号池状态"),
+                ));
+            }
+            pool_platforms = platforms;
             let view = share::pool_viewer_scope(&state).await;
             scope.log_keys = Some(view.keys);
             if path == "/api/panel/pool/stream" {
@@ -207,13 +221,29 @@ impl PanelExtension for Plugin {
                 let Some(slots) = &state.slots else {
                     return Some(crate::list::unavailable());
                 };
-                let items = crate::load_admin_vms_snapshot(slots).await;
+                let mut items = crate::load_admin_vms_snapshot(slots).await;
+                if let Some(ref allowed) = pool_platforms {
+                    items.retain(|vm| {
+                        let plat = vm.get("platform").and_then(Value::as_str).unwrap_or("");
+                        match plat {
+                            "" | "anthropic" => allowed.contains("claude"),
+                            "openai" => allowed.contains("openai"),
+                            other => allowed.contains(other),
+                        }
+                    });
+                }
                 json!({"ok":true,"data":{"items":items,"total":items.len()}})
             } else {
-                let Some(loader) = &state.plugin.gemini_panel_envs else {
-                    return Some(crate::list::unavailable());
-                };
-                json!({"ok":true,"data":{"environments":loader.load_environments().await}})
+                if let Some(ref allowed) = pool_platforms
+                    && !allowed.contains("gemini")
+                {
+                    json!({"ok":true,"data":{"environments":[]}})
+                } else {
+                    let Some(loader) = &state.plugin.gemini_panel_envs else {
+                        return Some(crate::list::unavailable());
+                    };
+                    json!({"ok":true,"data":{"environments":loader.load_environments().await}})
+                }
             };
             if path == "/api/panel/gemini" {
                 let proxies = gemini_proxies(&state).await;

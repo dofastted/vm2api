@@ -37,6 +37,8 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
 
     let pool = PoolConfig {
@@ -855,6 +857,8 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let pool = PoolConfig {
         id: CompactString::const_new("pool_1"),
@@ -1091,6 +1095,8 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
 
     let pool = PoolConfig {
@@ -2485,6 +2491,8 @@ fn build_single_seat_engine() -> Arc<SchedulerEngine> {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let member = |id: &str, order: i32| PoolMemberConfig {
         node_key: CompactString::from(format!("claude_vm:{id}")),

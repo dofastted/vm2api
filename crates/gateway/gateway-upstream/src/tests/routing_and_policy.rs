@@ -55,6 +55,8 @@ pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             },
             BackendNodeConfig {
                 node_key: CompactString::const_new("api_endpoint:ep-own"),
@@ -83,6 +85,8 @@ pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             },
         ],
         pools: vec![PoolConfig {
@@ -735,6 +739,8 @@ pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_an
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let mk_member = |key: &str, nt: NodeType, id: &str| PoolMemberConfig {
         node_key: CompactString::from(key),
@@ -1296,6 +1302,8 @@ pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poiso
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let mk_member = |id: &'static str, weight: u16, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("gemini_env:{id}")),
@@ -1567,6 +1575,8 @@ pub(super) async fn failover_runner_wires_model_gated_and_continuing_node_keys()
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-mg"),
@@ -1829,6 +1839,8 @@ pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let make_member =
         |node_key: &str, node_type: NodeType, node_id: &str, enabled: bool| PoolMemberConfig {

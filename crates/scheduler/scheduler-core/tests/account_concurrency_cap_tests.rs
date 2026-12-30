@@ -41,6 +41,8 @@ fn codex_node(id: &str, account_key: Option<&str>, max_conc: u32) -> BackendNode
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     }
 }
 

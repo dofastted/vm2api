@@ -1502,6 +1502,92 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
+    #[test]
+    fn codex_preamble_commit_grace_ms_is_validated_and_persisted() {
+        let base = config::normalize_codex_routing(None);
+        assert!(base.get("preamble_commit_grace_ms").is_none());
+
+        assert!(
+            validate::websocket(&json!({ "codex": { "preamble_commit_grace_ms": 150 } })).is_ok()
+        );
+        assert!(
+            validate::websocket(&json!({ "codex": { "preamble_commit_grace_ms": 0 } })).is_ok()
+        );
+        assert!(
+            validate::websocket(&json!({ "codex": { "preamble_commit_grace_ms": -1 } })).is_err()
+        );
+        assert!(
+            validate::websocket(&json!({ "codex": { "preamble_commit_grace_ms": 20_000 } }))
+                .is_err()
+        );
+
+        let merged =
+            config::merge_codex_routing(None, Some(&json!({ "preamble_commit_grace_ms": 150 })));
+        assert_eq!(merged["preamble_commit_grace_ms"], json!(150));
+
+        assert!(base.get("transport_header_timeout_ms").is_none());
+        assert!(
+            validate::websocket(&json!({ "codex": { "transport_header_timeout_ms": 10_000 } }))
+                .is_ok()
+        );
+        assert!(
+            validate::websocket(&json!({ "codex": { "transport_header_timeout_ms": 0 } })).is_ok()
+        );
+        assert!(
+            validate::websocket(&json!({ "codex": { "transport_header_timeout_ms": 500 } }))
+                .is_err()
+        );
+        assert!(
+            validate::websocket(&json!({ "codex": { "transport_header_timeout_ms": 200_000 } }))
+                .is_err()
+        );
+        let merged_th = config::merge_codex_routing(
+            None,
+            Some(&json!({ "transport_header_timeout_ms": 10_000 })),
+        );
+        assert_eq!(merged_th["transport_header_timeout_ms"], json!(10_000));
+
+        // codex.quota.prefill_guard: validate recovered production keys and persist through merge.
+        let pg_cfg = json!({
+            "codex": {
+                "quota": {
+                    "prefill_guard": {
+                        "mode": "observe",
+                        "ramp_tau_sec": 5400,
+                        "ramp_min_u_tokens": 15000,
+                        "headroom_gamma": 2.5
+                    }
+                }
+            }
+        });
+        assert!(validate::websocket(&pg_cfg).is_ok());
+        assert!(
+            validate::websocket(&json!({
+                "codex": { "quota": { "prefill_guard": { "mode": "bogus" } } }
+            }))
+            .is_err()
+        );
+        assert!(
+            validate::websocket(&json!({
+                "codex": { "quota": { "prefill_guard": { "ramp_tau_sec": -1 } } }
+            }))
+            .is_err()
+        );
+        let merged_pg = config::merge_codex_routing(None, Some(&pg_cfg["codex"]));
+        assert_eq!(
+            merged_pg["quota"]["prefill_guard"]["mode"],
+            json!("observe")
+        );
+        assert_eq!(
+            merged_pg["quota"]["prefill_guard"]["ramp_tau_sec"],
+            json!(5400)
+        );
+        assert_eq!(
+            merged_pg["quota"]["prefill_guard"]["headroom_gamma"],
+            json!(2.5)
+        );
+    }
+
     #[tokio::test]
     async fn capacity_defaults_survive_reload_and_reject_stale_apply() {
         let path = std::env::temp_dir().join(format!("vm2-capacity-{}.json", std::process::id()));

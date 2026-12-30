@@ -422,6 +422,187 @@ fn push_passive_window(
     (encoded, degraded_cnt, total)
 }
 
+/// Relapse window after recovery (2 hours in ms): re-degrading within this window triggers
+/// escalating relapse hold.
+pub const RELAPSE_WINDOW_MS: i64 = 2 * 3_600 * 1000;
+
+/// Three-mode mixture survival POMDP adaptive probe scheduling decision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveProbeDecision {
+    /// Bayesian posterior probabilities `[pi_1 (short), pi_2 (24h cycle), pi_3 (long/chronic)]`.
+    pub mode_posterior: [f64; 3],
+    /// Recommended interval (seconds) until the next active probe.
+    pub next_probe_interval_sec: u64,
+    /// Dominant survival mode (`1` = short transient, `2` = 24h cycle, `3` = long/chronic).
+    pub dominant_mode: u8,
+}
+
+/// Escalating hold duration (seconds) after a relapse within 2h of recovery:
+/// `min(24 * 3600, 9000 * 2^(relapse_count - 1))` for `relapse_count >= 1`, `0` for `0`.
+pub fn relapse_hold_duration_sec(relapse_count: u32) -> u64 {
+    if relapse_count == 0 {
+        return 0;
+    }
+    let shift = relapse_count.saturating_sub(1).min(10);
+    9_000u64.saturating_mul(1u64 << shift).min(24 * 3_600)
+}
+
+/// Compute three-mode mixture survival Bayesian posterior and optimal active probe interval.
+///
+/// - Mode 1 (`g=1`, short transient): candidates `[15m, 30m, 60m, 2h, 4h]`.
+/// - Mode 2 (`g=2`, 24h reset cycle): low-frequency quiet window in `4h..22h`, dense `30m`
+///   probing in `23h..36h`.
+/// - Mode 3 (`g=3`, long/chronic): exponential backoff up to `6h..12h`.
+pub fn compute_adaptive_probe_schedule(
+    elapsed_degraded_sec: u64,
+    is_gcp: bool,
+    is_batch_custom: bool,
+    relapse_count: u32,
+) -> AdaptiveProbeDecision {
+    let t = elapsed_degraded_sec as f64;
+
+    // Prior weights [w1, w2, w3] shaped by slot attributes and relapse history.
+    let (mut w1, w2, mut w3) = match (is_gcp, is_batch_custom) {
+        (true, true) => (0.12_f64, 0.43_f64, 0.45_f64),
+        (true, false) | (false, true) => (0.22_f64, 0.46_f64, 0.32_f64),
+        (false, false) => (0.48_f64, 0.42_f64, 0.10_f64),
+    };
+    if relapse_count > 0 {
+        let rc = relapse_count.min(6) as i32;
+        w1 *= 0.5_f64.powi(rc);
+        w3 *= 1.0 + 0.6 * (rc as f64);
+    }
+
+    // Mode survival functions S_g(t) = P(T > t | g):
+    // g=1: Weibull short-term survival (median ~1h, decays steeply past 4h).
+    let s1 = (-(t / 3_600.0).powf(1.2)).exp();
+    // g=2: 24h-cycle survival (high through 22h, drops steeply across 23h..36h).
+    let s2 = 1.0 / (1.0 + ((t - 26.0 * 3_600.0) / (3.5 * 3_600.0)).exp());
+    // g=3: Long/chronic survival (7-day characteristic decay).
+    let s3 = (-t / (7.0 * 86_400.0)).exp();
+
+    let u1 = w1 * s1;
+    let u2 = w2 * s2;
+    let u3 = w3 * s3;
+    let sum = (u1 + u2 + u3).max(1e-12);
+    let pi = [u1 / sum, u2 / sum, u3 / sum];
+
+    let dominant_mode: u8 = if pi[0] >= pi[1] && pi[0] >= pi[2] {
+        1
+    } else if pi[1] >= pi[2] {
+        2
+    } else {
+        3
+    };
+
+    const G1_CANDIDATES: [u64; 5] = [900, 1_800, 3_600, 7_200, 14_400];
+    let g1_interval = if elapsed_degraded_sec < 1_800 {
+        G1_CANDIDATES[0] // 15m
+    } else if elapsed_degraded_sec < 5_400 {
+        G1_CANDIDATES[1] // 30m
+    } else if elapsed_degraded_sec < 10_800 {
+        G1_CANDIDATES[2] // 60m
+    } else if elapsed_degraded_sec < 21_600 {
+        G1_CANDIDATES[3] // 2h
+    } else {
+        G1_CANDIDATES[4] // 4h
+    };
+
+    let g2_interval = if (23 * 3_600..=36 * 3_600).contains(&elapsed_degraded_sec) {
+        1_800 // 30m dense probing around 24h recovery wave
+    } else if (4 * 3_600..22 * 3_600).contains(&elapsed_degraded_sec) {
+        // Low-frequency quiet band; avoid overshooting the 23h wake-up edge.
+        let until_23h = (23u64 * 3_600).saturating_sub(elapsed_degraded_sec);
+        14_400u64.min(until_23h.max(3_600))
+    } else if (22 * 3_600..23 * 3_600).contains(&elapsed_degraded_sec)
+        || elapsed_degraded_sec < 4 * 3_600
+    {
+        3_600
+    } else {
+        7_200
+    };
+
+    let g3_interval = if elapsed_degraded_sec < 24 * 3_600 {
+        21_600 // 6h
+    } else if elapsed_degraded_sec < 48 * 3_600 {
+        28_800 // 8h
+    } else {
+        43_200 // 12h
+    };
+
+    // If inside the 23h..36h 24h-reset wave and Mode 2 still holds meaningful mass,
+    // probe every 30m to capture recovery promptly.
+    let next_probe_interval_sec =
+        if (23 * 3_600..=36 * 3_600).contains(&elapsed_degraded_sec) && pi[1] >= 0.25 {
+            1_800
+        } else {
+            match dominant_mode {
+                1 => g1_interval,
+                2 => g2_interval,
+                _ => g3_interval,
+            }
+        };
+
+    AdaptiveProbeDecision {
+        mode_posterior: pi,
+        next_probe_interval_sec,
+        dominant_mode,
+    }
+}
+
+fn signal_i64(signals: Option<&Value>, key: &str) -> Option<i64> {
+    signals?.get(key)?.as_i64()
+}
+
+fn signal_u32(signals: Option<&Value>, key: &str) -> Option<u32> {
+    signals?
+        .get(key)?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn slot_looks_gcp(slot: &OpenAiSlotInfo) -> bool {
+    slot.proxy_label
+        .as_deref()
+        .map(|s| {
+            let l = s.to_ascii_lowercase();
+            l.contains("google") || l.contains("gcp")
+        })
+        .unwrap_or(false)
+}
+
+fn slot_looks_custom_email(slot: &OpenAiSlotInfo) -> bool {
+    let Some(email) = slot.email.as_deref().map(str::trim) else {
+        return false;
+    };
+    let Some((_, domain)) = email.rsplit_once('@') else {
+        return false;
+    };
+    let d = domain.trim().to_ascii_lowercase();
+    if d.is_empty() {
+        return false;
+    }
+    !matches!(
+        d.as_str(),
+        "gmail.com"
+            | "googlemail.com"
+            | "outlook.com"
+            | "hotmail.com"
+            | "live.com"
+            | "msn.com"
+            | "icloud.com"
+            | "me.com"
+            | "mac.com"
+            | "yahoo.com"
+            | "proton.me"
+            | "protonmail.com"
+            | "qq.com"
+            | "163.com"
+            | "126.com"
+            | "foxmail.com"
+    )
+}
+
 /// Whether a slot belongs in a batch audio-probe round (scheduled or manual "run all"): running,
 /// and either restricted, degraded, never conclusively probed (`unknown` / no state row),
 /// marked `normal` solely by passive traffic without an audio probe yet, or overdue for
@@ -442,6 +623,18 @@ pub fn scheduled_eligible_with_config(
         return false;
     }
     if rec.restricted || rec.status != "normal" {
+        if now_ms > 0 {
+            if let Some(hold_until) = signal_i64(rec.last_signals.as_ref(), "hold_until_ms")
+                && now_ms < hold_until
+            {
+                return false;
+            }
+            if let Some(next_probe) = signal_i64(rec.last_signals.as_ref(), "next_probe_after_ms")
+                && now_ms < next_probe
+            {
+                return false;
+            }
+        }
         return true;
     }
     let audio_ok_at = last_audio_normal_at(rec);
@@ -1368,6 +1561,15 @@ impl OpenAiDegradedMonitor {
         }
     }
 
+    /// Run a single-slot E2 paired audio probe tagged with `trigger_kind = "e2_passive_pair"`.
+    pub async fn run_e2_paired_probe(
+        &self,
+        vm_id: &str,
+    ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
+        let _run_guard = self.run_lock.lock().await;
+        self.run_internal("e2_passive_pair", Some(vm_id)).await
+    }
+
     /// Manual trigger (`POST /api/panel/plugins/openai-degraded/run`).
     pub async fn run_now(
         &self,
@@ -1918,6 +2120,16 @@ impl OpenAiDegradedMonitor {
             }
 
             let was_restricted = st_rec.restricted;
+            let was_degraded = st_rec.status == "degraded";
+            let prev_signals_ref = current.as_ref().and_then(|c| c.last_signals.as_ref());
+            let prev_relapse_count = signal_u32(prev_signals_ref, "relapse_count").unwrap_or(0);
+            let prev_recovered_at_ms = signal_i64(prev_signals_ref, "recovered_at_ms");
+            let prev_hold_until_ms = signal_i64(prev_signals_ref, "hold_until_ms");
+            let prev_next_probe_after_ms = signal_i64(prev_signals_ref, "next_probe_after_ms");
+            let prev_mode_posterior = prev_signals_ref
+                .and_then(|s| s.get("mode_posterior"))
+                .cloned();
+            let now_ms = self.now_ms();
             let mut refresh_quota = false;
             let (result_label, detail_str, action_str) = match outcome {
                 ProbeOutcome::Normal { detail } => {
@@ -2066,8 +2278,87 @@ impl OpenAiDegradedMonitor {
             sig_obj.insert("detail".into(), json!(detail_str));
             if result_label == "normal" {
                 sig_obj.insert("last_audio_normal_at".into(), json!(ts));
-            } else if let Some(prev_ts) = preserved_audio_ok {
-                sig_obj.insert("last_audio_normal_at".into(), json!(prev_ts));
+                if was_restricted || was_degraded {
+                    sig_obj.insert("recovered_at_ms".into(), json!(now_ms));
+                    if prev_relapse_count > 0 {
+                        sig_obj.insert("relapse_count".into(), json!(prev_relapse_count));
+                    }
+                } else {
+                    if let Some(rec_ms) = prev_recovered_at_ms {
+                        sig_obj.insert("recovered_at_ms".into(), json!(rec_ms));
+                    }
+                    if prev_relapse_count > 0 {
+                        sig_obj.insert("relapse_count".into(), json!(prev_relapse_count));
+                    }
+                }
+            } else if result_label == "degraded" {
+                if let Some(rec_ms) = prev_recovered_at_ms {
+                    sig_obj.insert("recovered_at_ms".into(), json!(rec_ms));
+                }
+                let is_confirmed_degraded = st_rec.status == "degraded" || st_rec.restricted;
+                let mut relapse_count = prev_relapse_count;
+                let mut hold_until_ms = prev_hold_until_ms.filter(|&h| h > now_ms);
+                if is_confirmed_degraded {
+                    let is_relapse = !was_degraded
+                        && !was_restricted
+                        && prev_recovered_at_ms.is_some_and(|rec_ms| {
+                            now_ms >= rec_ms && now_ms.saturating_sub(rec_ms) <= RELAPSE_WINDOW_MS
+                        });
+                    if is_relapse {
+                        relapse_count = relapse_count.saturating_add(1);
+                        let hold_sec = relapse_hold_duration_sec(relapse_count);
+                        hold_until_ms =
+                            Some(now_ms.saturating_add((hold_sec as i64).saturating_mul(1000)));
+                    }
+                    let degraded_since_ms = st_rec
+                        .restricted_at
+                        .as_deref()
+                        .and_then(crate::js::date_parse)
+                        .filter(|v| v.is_finite())
+                        .map(|v| v as i64)
+                        .unwrap_or(now_ms);
+                    let elapsed_sec = now_ms.saturating_sub(degraded_since_ms).max(0) as u64 / 1000;
+                    let decision = compute_adaptive_probe_schedule(
+                        elapsed_sec,
+                        slot_looks_gcp(slot),
+                        slot_looks_custom_email(slot),
+                        relapse_count,
+                    );
+                    let next_probe_after_ms = now_ms.saturating_add(
+                        (decision.next_probe_interval_sec as i64).saturating_mul(1000),
+                    );
+                    sig_obj.insert("relapse_count".into(), json!(relapse_count));
+                    sig_obj.insert("mode_posterior".into(), json!(decision.mode_posterior));
+                    if single_vm_id.is_none() {
+                        sig_obj.insert("next_probe_after_ms".into(), json!(next_probe_after_ms));
+                    } else if let Some(prev_next) = prev_next_probe_after_ms {
+                        sig_obj.insert("next_probe_after_ms".into(), json!(prev_next));
+                    }
+                    if let Some(h) = hold_until_ms {
+                        sig_obj.insert("hold_until_ms".into(), json!(h));
+                    }
+                } else if prev_relapse_count > 0 {
+                    sig_obj.insert("relapse_count".into(), json!(prev_relapse_count));
+                }
+            } else {
+                if let Some(prev_ts) = preserved_audio_ok {
+                    sig_obj.insert("last_audio_normal_at".into(), json!(prev_ts));
+                }
+                if prev_relapse_count > 0 {
+                    sig_obj.insert("relapse_count".into(), json!(prev_relapse_count));
+                }
+                if let Some(rec_ms) = prev_recovered_at_ms {
+                    sig_obj.insert("recovered_at_ms".into(), json!(rec_ms));
+                }
+                if let Some(h) = prev_hold_until_ms {
+                    sig_obj.insert("hold_until_ms".into(), json!(h));
+                }
+                if let Some(n) = prev_next_probe_after_ms {
+                    sig_obj.insert("next_probe_after_ms".into(), json!(n));
+                }
+                if let Some(mp) = prev_mode_posterior {
+                    sig_obj.insert("mode_posterior".into(), mp);
+                }
             }
             st_rec.last_signals = Some(Value::Object(sig_obj));
             st_rec.last_probe_at = Some(ts.clone());
@@ -4617,5 +4908,164 @@ mod tests {
         let scheduled = mon.maybe_run_scheduled().await;
         assert!(scheduled.is_some());
         assert_eq!(scheduled.unwrap().run.trigger_kind, "scheduled");
+    }
+
+    #[test]
+    fn adaptive_probe_schedule_three_mode_pomdp_and_relapse_hold() {
+        // Relapse hold schedule: 2.5h, 5h, 10h, 20h, 24h cap.
+        assert_eq!(relapse_hold_duration_sec(0), 0);
+        assert_eq!(relapse_hold_duration_sec(1), 9_000);
+        assert_eq!(relapse_hold_duration_sec(2), 18_000);
+        assert_eq!(relapse_hold_duration_sec(3), 36_000);
+        assert_eq!(relapse_hold_duration_sec(4), 72_000);
+        assert_eq!(relapse_hold_duration_sec(5), 86_400);
+        assert_eq!(relapse_hold_duration_sec(10), 86_400);
+
+        // Freshly degraded clean slot -> Mode 1 dominant, 15m probe interval.
+        let d_short = compute_adaptive_probe_schedule(600, false, false, 0);
+        assert_eq!(d_short.dominant_mode, 1);
+        assert_eq!(d_short.next_probe_interval_sec, 900);
+        let sum_short: f64 = d_short.mode_posterior.iter().sum();
+        assert!((sum_short - 1.0).abs() < 1e-6);
+
+        // 10h degraded clean slot -> Mode 2 dominant, quiet band (4h).
+        let d_quiet = compute_adaptive_probe_schedule(10 * 3_600, false, false, 0);
+        assert_eq!(d_quiet.dominant_mode, 2);
+        assert!(d_quiet.next_probe_interval_sec >= 3_600);
+
+        // 24h recovery wave (23h..36h) -> dense 30m probing.
+        let d_wave = compute_adaptive_probe_schedule(24 * 3_600, false, false, 0);
+        assert_eq!(d_wave.next_probe_interval_sec, 1_800);
+
+        // 72h degraded GCP + batch custom slot with relapses -> Mode 3 dominant, 12h backoff.
+        let d_chronic = compute_adaptive_probe_schedule(72 * 3_600, true, true, 2);
+        assert_eq!(d_chronic.dominant_mode, 3);
+        assert_eq!(d_chronic.next_probe_interval_sec, 43_200);
+    }
+
+    #[test]
+    fn scheduled_eligible_respects_next_probe_after_and_hold_until_with_legacy_fallback() {
+        let cfg = OpenAiDegradedConfig::default();
+        let now_ms = 1_700_000_000_000i64;
+
+        // Legacy degraded state without adaptive fields -> eligible immediately.
+        let legacy = state("vm-1", "degraded", true, 3);
+        assert!(scheduled_eligible_with_config(
+            "running",
+            Some(&legacy),
+            &cfg,
+            now_ms
+        ));
+
+        // Future next_probe_after_ms -> skipped until due.
+        let mut waiting_probe = legacy.clone();
+        waiting_probe.last_signals = Some(json!({
+            "next_probe_after_ms": now_ms + 600_000
+        }));
+        assert!(!scheduled_eligible_with_config(
+            "running",
+            Some(&waiting_probe),
+            &cfg,
+            now_ms
+        ));
+        assert!(scheduled_eligible_with_config(
+            "running",
+            Some(&waiting_probe),
+            &cfg,
+            now_ms + 600_000
+        ));
+
+        // Future hold_until_ms -> skipped even if next_probe_after_ms is past.
+        let mut held = legacy.clone();
+        held.last_signals = Some(json!({
+            "hold_until_ms": now_ms + 9_000_000,
+            "next_probe_after_ms": now_ms - 1_000
+        }));
+        assert!(!scheduled_eligible_with_config(
+            "running",
+            Some(&held),
+            &cfg,
+            now_ms
+        ));
+        assert!(scheduled_eligible_with_config(
+            "running",
+            Some(&held),
+            &cfg,
+            now_ms + 9_000_000
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_run_tracks_recovered_at_and_escalates_relapse_hold_within_2h() {
+        let mut st = FakeWorldState {
+            plugin: Some(enabled_plugin()),
+            slots: vec![slot("vm-relapse", "running")],
+            slot_states: HashMap::from([(
+                "vm-relapse".to_owned(),
+                state("vm-relapse", "degraded", true, 3),
+            )]),
+            ..Default::default()
+        };
+        // 1st probe: recovers to normal; 2nd..4th probes: relapses to degraded (threshold=3).
+        st.probe_replies.insert(
+            "vm-relapse".to_owned(),
+            VecDeque::from([
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "742" }),
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "none" }),
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "none" }),
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "none" }),
+            ]),
+        );
+        let world = FakeWorld::new(st);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+
+        // Step 1: recover -> recovered_at_ms stamped.
+        mon.run_now(Some("vm-relapse")).await.unwrap();
+        let rec_after_recover = world.st.lock().slot_states["vm-relapse"].clone();
+        assert_eq!(rec_after_recover.status, "normal");
+        assert!(!rec_after_recover.restricted);
+        let recovered_at = rec_after_recover
+            .last_signals
+            .as_ref()
+            .and_then(|s| s.get("recovered_at_ms"))
+            .and_then(Value::as_i64)
+            .expect("recovered_at_ms must be written on recovery");
+        assert_eq!(recovered_at, 1_700_000_000_000);
+
+        // Step 2: advance 30m (< 2h relapse window) and fail 3 times to confirm degradation.
+        clock.fetch_add(1_800_000, Ordering::SeqCst);
+        for _ in 0..3 {
+            mon.run_now(Some("vm-relapse")).await.unwrap();
+        }
+        let rec_after_relapse = world.st.lock().slot_states["vm-relapse"].clone();
+        assert_eq!(rec_after_relapse.status, "degraded");
+        let sig = rec_after_relapse.last_signals.as_ref().expect("signals");
+        assert_eq!(sig["relapse_count"].as_u64(), Some(1));
+        assert_eq!(
+            sig["hold_until_ms"].as_i64(),
+            Some(1_700_000_000_000 + 1_800_000 + 9_000_000)
+        );
+        assert!(
+            sig["mode_posterior"]
+                .as_array()
+                .is_some_and(|a| a.len() == 3)
+        );
+
+        // Step 3: once hold expires, a scheduled batch probe writes `next_probe_after_ms`.
+        clock.fetch_add(9_000_000, Ordering::SeqCst);
+        world.st.lock().probe_replies.insert(
+            "vm-relapse".to_owned(),
+            VecDeque::from([
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "none" }),
+            ]),
+        );
+        let batch = mon.maybe_run_scheduled().await.unwrap();
+        assert_eq!(batch.run.degraded_count, 1);
+        let sig_batch = world.st.lock().slot_states["vm-relapse"]
+            .last_signals
+            .clone()
+            .expect("signals after batch");
+        assert!(sig_batch["next_probe_after_ms"].as_i64().is_some());
     }
 }

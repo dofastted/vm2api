@@ -542,9 +542,19 @@ pub struct AcquireRequest {
     /// atomically against their per-account daily image ledger without affecting text requests.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub requested_image_count: u32,
+    /// Estimated inbound text payload bytes for Codex prefill pressure tracking (`0` = unset).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub codex_text_bytes: u64,
+    /// Rolling 64-bit FNV-1a hash of the leading 4 KiB inbound text prefix (`0` = unset).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub codex_prefix_hash: u64,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -592,6 +602,8 @@ impl Default for AcquireRequest {
             bypass_model_group_quota: false,
             max_wait_ms: None,
             requested_image_count: 0,
+            codex_text_bytes: 0,
+            codex_prefix_hash: 0,
         }
     }
 }

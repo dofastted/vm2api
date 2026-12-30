@@ -198,6 +198,8 @@ fn build_runner_with_log_sink(
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-1"),
@@ -226,6 +228,8 @@ fn build_runner_with_log_sink(
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![
@@ -1155,6 +1159,8 @@ mod pre_first_frame_failure_exits {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     }
 
@@ -1484,6 +1490,8 @@ mod pre_first_frame_failure_exits {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     }
     fn make_claude_member(id: &str, order: i32) -> PoolMemberConfig {
@@ -2759,6 +2767,8 @@ mod pre_first_frame_failure_exits {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let make_claude_member = |id: &str, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("claude_vm:{id}")),
@@ -3054,6 +3064,8 @@ mod pre_first_frame_failure_exits {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -3302,6 +3314,8 @@ mod pre_first_frame_failure_exits {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let mk_member = |id: &str, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("claude_vm:{id}")),
@@ -3583,6 +3597,8 @@ mod pre_first_frame_failure_exits {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -3926,6 +3942,8 @@ mod pre_first_frame_failure_exits {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -4232,6 +4250,8 @@ mod pre_first_frame_failure_exits {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),

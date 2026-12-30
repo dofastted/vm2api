@@ -2086,6 +2086,31 @@ mod tests {
         assert_eq!(cache_key_at(&[], now), "rolling");
     }
 
+    #[test]
+    fn a_drifting_reset_keeps_the_cached_copy_and_a_finished_window_does_not() {
+        let w =
+            |acc: &str, vm: &str, r7: &str| json!({"account_id": acc, "vm_id": vm, "reset_7d": r7});
+        let now = parse_iso("2027-01-15T10:00:30.000Z").unwrap();
+        let key = |rows: &[Value]| shared_cache_key_at(rows, now);
+        let a = w("acct-1", "vm-1", "2027-01-18T12:00:00.000Z");
+        let b = w("acct-2", "vm-2", "2027-01-18T13:30:00.000Z");
+        let base = key(&[a.clone(), b.clone()]);
+        assert_eq!(base, key(&[b.clone(), a.clone()]));
+        assert_eq!(
+            base,
+            key(&[w("acct-1", "vm-1", "2027-01-18T12:00:01.000Z"), b.clone()])
+        );
+        // The window ended, an account joined, or another row now decides the account's window.
+        assert_ne!(
+            base,
+            key(&[w("acct-1", "vm-1", "2027-01-15T10:00:10.000Z"), b.clone()])
+        );
+        assert_ne!(base, key(std::slice::from_ref(&a)));
+        let twin = w("acct-1", "vm-3", "2027-01-19T12:00:00.000Z");
+        assert_ne!(key(&[a.clone(), twin.clone()]), key(&[twin, a]));
+        assert_eq!(key(&[]), "rolling");
+    }
+
     #[tokio::test]
     async fn slot_accounts_cache_respects_bypass_and_generation_after_invalidate() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2993,6 +3018,46 @@ pub fn cache_key(windows: &[Value]) -> String {
         .unwrap_or_default()
 }
 
+/// Key of the cached copy: the accounts asked for and, per window, whether it is unknown, running
+/// or over. Upstreams restate the same reset a second or so apart on every reading, and with
+/// hundreds of accounts one drifting start would otherwise discard the whole aggregate.
+fn shared_cache_key_at(windows: &[Value], now: i64) -> String {
+    if windows.is_empty() {
+        return "rolling".into();
+    }
+    let phase = |w: &Value, k: &str| {
+        let r = crate::handlers::slots::quota::parse_reset_ms(w.get(k));
+        match r.is_finite() {
+            false => '-',
+            true if r as i64 > now => 'r',
+            true => 'o',
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let (mut accs, mut vms) = (
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    );
+    let mut rows: Vec<String> = Vec::with_capacity(windows.len());
+    for w in windows {
+        let (acc, vm) = (win_str(w, "account_id"), win_str(w, "vm_id"));
+        if !seen.insert((acc.clone(), vm.clone())) {
+            continue;
+        }
+        // The first row of an account or slot also decides that id's own window.
+        rows.push(format!(
+            "{acc}\0{vm}\0{}{}{}{}{}",
+            phase(w, "reset_5h"),
+            phase(w, "reset_7d"),
+            phase(w, "reset_7d_oi"),
+            u8::from(accs.insert(acc.clone())),
+            u8::from(vms.insert(vm.clone())),
+        ));
+    }
+    rows.sort_unstable();
+    rows.join("\n")
+}
+
 /// Exact cache key matching SQL [`aligned_window_joins`]: applies first-seen-wins deduplication
 /// per `(account, vm)`, `account`, and `vm`, and keys on the exact resolved window starts from
 /// [`extra_window_since`] (no minute rounding, distinguishing past `r <= now` from future `r > now`).
@@ -3233,11 +3298,11 @@ impl BillingStats {
     ) -> Result<Arc<Value>, String> {
         let now = self.usage.store.now_ms();
         let wins: Arc<Vec<Value>> = Arc::new(windows.to_vec());
-        let base_key = cache_key_at(windows, now);
-        let key = match fold {
-            SlotFold::Slots => base_key,
-            SlotFold::None => format!("{base_key}|unfolded"),
+        let folded = |base: String| match fold {
+            SlotFold::Slots => base,
+            SlotFold::None => format!("{base}|unfolded"),
         };
+        let key = folded(cache_key_at(windows, now));
         let me = self.clone();
         let flight_key = key.clone();
         let loader: crate::swr::Loader = Arc::new(move || {
@@ -3249,7 +3314,10 @@ impl BillingStats {
             }
             .boxed()
         });
-        let params = json!({ "ep": SWR_NAMESPACE, "scope": "pg", "winKey": key });
+        // The cached copy may already be FRESH_TTL_MS old, so it is shared across window starts
+        // that merely drifted; the flight above still computes the exact windows it was given.
+        let shared_key = folded(shared_cache_key_at(windows, now));
+        let params = json!({ "ep": SWR_NAMESPACE, "scope": "pg", "winKey": shared_key });
         let entry = self
             .usage
             .cache

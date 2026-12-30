@@ -394,6 +394,8 @@ pub struct SchedulerEngine {
     subnet_cascade_tracker: Mutex<crate::risk_guards::SubnetCascadeTracker>,
     daily_ledger: DailySessionLedger,
     daily_image_ledger: DailyImageLedger,
+    /// Three-scale continuous-time prefill pressure tracker for Codex slots.
+    pub codex_prefill: crate::codex_prefill::CodexPrefillPressureTracker,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
@@ -459,6 +461,7 @@ impl SchedulerEngine {
             subnet_cascade_tracker: Mutex::new(crate::risk_guards::SubnetCascadeTracker::default()),
             daily_ledger: DailySessionLedger::new(),
             daily_image_ledger: DailyImageLedger::new(),
+            codex_prefill: crate::codex_prefill::CodexPrefillPressureTracker::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -475,6 +478,36 @@ impl SchedulerEngine {
     /// (`codex.quota.account_max_concurrency`). Read-only; `0` when nothing is reserved.
     pub fn account_concurrency_in_flight(&self, key: &str) -> u32 {
         self.account_caps.in_flight(key)
+    }
+
+    /// Closed-loop post-response calibration for Codex prefill pressure buckets and
+    /// session prefix snapshots. No-op when `codex.quota.prefill_guard.mode == Off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_codex_completed_usage(
+        &self,
+        node_key: &str,
+        session_id: Option<&str>,
+        prefix_hash: u64,
+        total_input_tokens: u64,
+        cache_read_tokens: u64,
+        output_tokens: u64,
+        now_ms: u64,
+    ) {
+        let snap = self.config.load();
+        let cfg = &snap.raw.codex_quota.prefill_guard;
+        if cfg.mode == scheduler_proto::CodexPrefillGuardMode::Off {
+            return;
+        }
+        self.codex_prefill.record_completed_usage(
+            node_key,
+            session_id,
+            prefix_hash,
+            total_input_tokens,
+            cache_read_tokens,
+            output_tokens,
+            cfg,
+            now_ms,
+        );
     }
 
     #[inline]

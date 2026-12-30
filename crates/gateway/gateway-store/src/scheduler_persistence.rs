@@ -1828,6 +1828,8 @@ impl SchedulerPersistenceStore {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             });
             let member = PoolMemberConfig {
                 node_key,
@@ -1903,6 +1905,8 @@ impl SchedulerPersistenceStore {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             });
             api_members.push(PoolMemberConfig {
                 node_key,

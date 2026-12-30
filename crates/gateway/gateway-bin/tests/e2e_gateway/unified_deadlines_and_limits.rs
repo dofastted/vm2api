@@ -284,6 +284,8 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -972,6 +974,8 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -2267,6 +2271,8 @@ pub(crate) async fn unified_conc_timeout_mid_user_slot_does_not_leak_key_concurr
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),

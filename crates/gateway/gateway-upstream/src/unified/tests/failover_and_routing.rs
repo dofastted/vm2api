@@ -349,6 +349,8 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -708,6 +710,8 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 })
                 .collect(),
             pools: vec![PoolConfig {
@@ -1100,6 +1104,8 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 })
                 .collect(),
             pools: vec![PoolConfig {
@@ -2225,6 +2231,8 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let member = |id: &str, order: i32| PoolMemberConfig {
         node_key: NodeKey::from(format!("codex_vm:{id}")),
@@ -2525,6 +2533,8 @@ pub(super) async fn anthropic_advisor_result_unprocessable_400_self_heals_on_sam
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -2956,6 +2966,8 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -3244,6 +3256,8 @@ pub(super) async fn upstream_refusal_stalled_risk_store_retains_inflight_token_a
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -3545,6 +3559,8 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -3873,6 +3889,8 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -4326,6 +4344,8 @@ fn claude_slot_pair(
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 })
                 .collect(),
             pools: vec![PoolConfig {

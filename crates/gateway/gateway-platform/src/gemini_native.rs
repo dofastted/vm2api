@@ -3602,6 +3602,7 @@ pub struct GeminiUpstreamEventDecoder {
     diag_empty_candidates_frames: u32,
     diag_saw_unspecified_finish_reason: bool,
     diag_last_chunk_keys: String,
+    diag_provider_result: String,
 }
 
 impl GeminiUpstreamEventDecoder {
@@ -3839,6 +3840,7 @@ impl GeminiUpstreamEventDecoder {
                 }
                 self.diag_last_chunk_keys.push_str(k);
             }
+            self.diag_provider_result = provider_result_diag(obj);
         }
         if let Some(meta_obj) = outer_meta.as_ref() {
             self.merge_provider_result_object(meta_obj);
@@ -4851,6 +4853,7 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
                 saw_tool_call = self.saw_tool_call,
                 saw_terminal_error = self.saw_terminal_error,
                 last_chunk_keys = %self.diag_last_chunk_keys,
+                provider_result = %self.diag_provider_result,
                 leftover_buf_len = self.json_stream_buf.len(),
                 "truncated Gemini stream: missing terminal finishReason"
             );
@@ -4924,6 +4927,42 @@ fn infer_media_kind(mime: &str) -> MediaKind {
     } else {
         MediaKind::Document
     }
+}
+
+/// The kernel's own verdict on the turn, for the truncated-stream log. Flags and short machine
+/// codes only, never free text.
+fn provider_result_diag(obj: &Map<String, Value>) -> String {
+    let mut out = String::new();
+    for key in [
+        "finish_reason",
+        "provider_complete",
+        "visible_output",
+        "awaiting_tool_results",
+        "local_tool_drain",
+        "session_mode",
+    ] {
+        let value = match obj.get(key) {
+            Some(Value::Bool(flag)) => flag.to_string(),
+            Some(Value::Null) => "null".to_owned(),
+            Some(Value::String(code))
+                if code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) =>
+            {
+                code.clone()
+            }
+            Some(_) => "other".to_owned(),
+            None => continue,
+        };
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(&value);
+    }
+    out
 }
 
 fn map_gemini_finish_reason(raw: &str, saw_tool_call: bool) -> FlatStopReason {

@@ -91,6 +91,8 @@ fn claude_vm_engine(id: &str, initial_telemetry: Vec<NodeTelemetryUpdate>) -> Ar
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_claude__"),
@@ -158,6 +160,8 @@ fn engine_with_api_endpoints(ids: &[&str]) -> Arc<SchedulerEngine> {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         });
         members.push(PoolMemberConfig {
             node_key,

@@ -1007,6 +1007,8 @@ async fn handle_native_interactions_inner(
             self_contained_responses: false,
             max_wait_ms,
             requested_image_count: 0,
+            codex_text_bytes: 0,
+            codex_prefix_hash: 0,
         };
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {
@@ -3012,6 +3014,8 @@ mod first_byte_window_tests {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 ..Default::default()
             },

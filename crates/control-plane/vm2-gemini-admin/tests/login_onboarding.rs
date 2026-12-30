@@ -2035,3 +2035,323 @@ async fn check_models_holds_off_ban_suspected_until_next_probe_then_probes() {
     );
     assert!(*sched.passed.lock());
 }
+
+#[tokio::test]
+async fn busy_proxy_pool_never_records_gemini_proxy_unavailable() {
+    use vm2_gemini_admin::collab::ProxyLookup;
+
+    struct BusyPool;
+    impl ProxyPoolView for BusyPool {
+        fn proxies(&self, _owner: Option<&str>) -> Vec<Value> {
+            vec![]
+        }
+        fn with_auth(&self, _id: &str) -> Option<Value> {
+            None
+        }
+        fn try_proxy_row(&self, _owner: Option<&str>, _id: &str) -> ProxyLookup {
+            ProxyLookup::Busy
+        }
+        fn try_with_auth(&self, _id: &str) -> ProxyLookup {
+            ProxyLookup::Busy
+        }
+    }
+
+    let mut env = base_env("authorized");
+    env["credential_generation"] = json!("generation-1");
+    env["models_discovered"] = json!(true);
+    env["models"] = json!(["gemini-3-flash"]);
+    let host = FakeHost::new(env);
+    let sched = Arc::new(Sched::default());
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.loopback_post = Some(host.clone());
+    deps.loopback = Some(LoopbackTarget {
+        base_url: "http://localhost".into(),
+        api_key: "test".into(),
+    });
+    deps.test_chat_models = Some(Arc::new(Models));
+    deps.proxy_pool = Some(Arc::new(BusyPool));
+    deps.scheduler = sched.clone();
+    let bg = vm2_gemini_admin::background::Background {
+        panel: Arc::new(GeminiPanel::new(deps)),
+    };
+
+    bg.check_models().await.unwrap();
+    assert!(
+        sched.results.lock().is_empty(),
+        "lock timeout must not publish gemini_proxy_unavailable to the scheduler"
+    );
+    assert!(sched.health.lock()["runtime_fault"].is_null());
+
+    // Direct onboarding retry while the proxy pool is busy returns 503 busy, not 409 unavailable.
+    let err = vm2_gemini_admin::envview::proxy_for(
+        Some(&BusyPool),
+        "px-1",
+        vm2_gemini_admin::envview::ProxyForOpts::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "gemini_proxy_pool_busy");
+    assert_eq!(err.status(), Some(503));
+}
+
+#[tokio::test]
+async fn transient_onboarding_failures_resume_with_backoff_while_terminal_stays_failed() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use vm2_gemini_admin::background::Background;
+
+    // 2026-12-28T08:00:00Z
+    let base_ms: i64 = 1_798_444_800_000;
+    let base_ts = "2026-12-28T08:00:00+00:00";
+
+    for (step, err_code) in [
+        ("smoke_chat", "gemini_upstream_unavailable"),
+        ("init", "gemini_proxy_error"),
+        ("smoke_chat", "gemini_host_unavailable"),
+        ("init", "gemini_onboarding_seat_unavailable"),
+        // No reason from Google: the request never got an answer.
+        ("smoke_chat", "gemini_inference_failed"),
+    ] {
+        let now_ms = Arc::new(AtomicI64::new(base_ms));
+        let mut env = base_env("authorized");
+        env["models_discovered"] = json!(true);
+        env["models"] = json!(["gemini-3-flash"]);
+        let mut steps = json!({
+            "token_exchange": {"status": "completed"},
+            "init": {"status": if step == "init" { "failed" } else { "completed" }},
+            "probe_models": {"status": if step == "init" { "pending" } else { "completed" }},
+            "smoke_chat": {"status": if step == "smoke_chat" { "failed" } else { "pending" }}
+        });
+        steps[step]["error_code"] = json!(err_code);
+        steps[step]["finished_at"] = json!(base_ts);
+        env["onboarding"] = json!({
+            "run_id": "11111111111111111111111111111111",
+            "status": "failed",
+            "current_step": step,
+            "updated_at": base_ts,
+            "steps": steps
+        });
+        let host = FakeHost::new(env);
+        let sched = Arc::new(Sched::default());
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched.clone();
+        let clock = now_ms.clone();
+        deps.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+        let bg = Background {
+            panel: Arc::new(GeminiPanel::new(deps)),
+        };
+
+        // Immediately and at +29s: must hold off (no Job::Resume and no split-brain Job::Test).
+        bg.check_models().await.unwrap();
+        assert_eq!(host.ops(), ["list"], "{step}/{err_code} waited at +0s");
+        host.calls.lock().clear();
+        now_ms.store(base_ms + 29_000, Ordering::SeqCst);
+        bg.check_models().await.unwrap();
+        assert_eq!(host.ops(), ["list"], "{step}/{err_code} waited at +29s");
+
+        // At +30s: must automatically reset and resume from the failed step to completion.
+        now_ms.store(base_ms + 30_000, Ordering::SeqCst);
+        bg.check_models().await.unwrap();
+        assert_eq!(
+            host.onboarding()["status"],
+            "completed",
+            "{step}/{err_code} should auto-resume at +30s"
+        );
+        assert!(
+            host.payload_of("onboarding-reset").len() == 1,
+            "{step}/{err_code} resets once"
+        );
+    }
+
+    // Retry still failing backs off to 60s on the second attempt (does not hammer every 10s).
+    {
+        let now_ms = Arc::new(AtomicI64::new(base_ms + 30_000));
+        let mut env = base_env("authorized");
+        env["models_discovered"] = json!(true);
+        env["models"] = json!(["gemini-3-flash"]);
+        env["onboarding"] = json!({
+            "run_id": "22222222222222222222222222222222",
+            "status": "failed",
+            "current_step": "smoke_chat",
+            "updated_at": base_ts,
+            "steps": {
+                "token_exchange": {"status": "completed"},
+                "init": {"status": "completed"},
+                "probe_models": {"status": "completed"},
+                "smoke_chat": {"status": "failed", "error_code": "gemini_upstream_unavailable", "finished_at": base_ts}
+            }
+        });
+        let host = FakeHost::new(env);
+        host.outcomes.lock().push_back((
+            "smoke_chat".to_owned(),
+            Err(("gemini_upstream_unavailable".to_owned(), json!({}))),
+        ));
+        let sched = Arc::new(Sched::default());
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched;
+        let clock = now_ms.clone();
+        deps.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+        let bg = Background {
+            panel: Arc::new(GeminiPanel::new(deps)),
+        };
+        bg.check_models().await.unwrap();
+        assert_eq!(host.payload_of("onboarding-reset").len(), 1);
+        host.calls.lock().clear();
+        // Wait only 20s after the failed retry: still inside the 30s/60s backoff window.
+        now_ms.store(base_ms + 50_000, Ordering::SeqCst);
+        bg.check_models().await.unwrap();
+        assert_eq!(host.ops(), ["list"]);
+    }
+
+    // Terminal failures must never be auto-resumed.
+    for (step, err_code) in [
+        ("probe_models", "gemini_location_unsupported"),
+        ("smoke_chat", "gemini_inference_failed"),
+        ("init", "invalid_grant"),
+        ("init", "gemini_account_suspended"),
+    ] {
+        let now_ms = Arc::new(AtomicI64::new(base_ms + 3_600_000));
+        let mut env = base_env("authorized");
+        env["models_discovered"] = json!(false);
+        let mut steps = json!({
+            "token_exchange": {"status": "completed"},
+            "init": {"status": "completed"},
+            "probe_models": {"status": "completed"},
+            "smoke_chat": {"status": "pending"}
+        });
+        steps[step]["status"] = json!("failed");
+        steps[step]["error_code"] = json!(err_code);
+        if err_code == "gemini_inference_failed" {
+            steps[step]["upstream_reason"] = json!("PERMISSION_DENIED");
+        }
+        steps[step]["finished_at"] = json!(base_ts);
+        env["onboarding"] = json!({
+            "run_id": "33333333333333333333333333333333",
+            "status": "failed",
+            "current_step": step,
+            "updated_at": base_ts,
+            "steps": steps
+        });
+        let host = FakeHost::new(env);
+        let sched = Arc::new(Sched::default());
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        deps.proxy_pool = Some(Arc::new(Pool));
+        deps.scheduler = sched;
+        let clock = now_ms.clone();
+        deps.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+        let bg = Background {
+            panel: Arc::new(GeminiPanel::new(deps)),
+        };
+        bg.check_models().await.unwrap();
+        assert_eq!(
+            host.ops(),
+            ["list"],
+            "terminal error {step}/{err_code} must not auto-resume"
+        );
+    }
+}
+
+#[tokio::test]
+async fn onboarding_stopped_by_a_spent_quota_finishes_with_the_planned_probe() {
+    use vm2_gemini_admin::background::Background;
+
+    let mut env = base_env("authorized");
+    env["models_discovered"] = json!(true);
+    env["models"] = json!(["gemini-3-flash"]);
+    env["onboarding"] = json!({
+        "run_id": "44444444444444444444444444444444",
+        "status": "failed",
+        "current_step": "smoke_chat",
+        "updated_at": "2026-12-28T08:00:00+00:00",
+        "steps": {
+            "token_exchange": {"status": "completed"},
+            "init": {"status": "completed"},
+            "probe_models": {"status": "completed"},
+            "smoke_chat": {"status": "failed", "error_code": "gemini_quota_exhausted", "upstream_reason": "QUOTA_EXHAUSTED"}
+        }
+    });
+    let host = FakeHost::new(env);
+    let sched = Arc::new(Sched::default());
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.loopback_post = Some(host.clone());
+    deps.loopback = Some(LoopbackTarget {
+        base_url: "http://localhost".into(),
+        api_key: "test".into(),
+    });
+    deps.test_chat_models = Some(Arc::new(Models));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    deps.scheduler = sched.clone();
+    let bg = Background {
+        panel: Arc::new(GeminiPanel::new(deps)),
+    };
+    let limited_until = |at: i64| {
+        json!({
+            "status": "available",
+            "next_probe_at_ms": at,
+            "groups": [{"scope": {"id": "gemini"}, "recovery": {"next_probe_at_ms": at}}]
+        })
+    };
+
+    // The quota is still spent: no upstream request, however long ago the step failed.
+    *sched.health.lock() = limited_until(bg.panel.now() + 60_000);
+    bg.check_models().await.unwrap();
+    assert_eq!(host.ops(), ["list"]);
+    assert!(sched.results.lock().is_empty());
+
+    // The planned probe is due: one request both checks the quota and finishes the onboarding.
+    *sched.health.lock() = limited_until(bg.panel.now());
+    bg.check_models().await.unwrap();
+    assert_eq!(host.onboarding()["status"], "completed");
+    assert_eq!(host.payload_of("onboarding-reset").len(), 1);
+    assert_eq!(sched.results.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn proxy_restored_clears_fault_early_even_without_quota_groups() {
+    use vm2_gemini_admin::background::Background;
+
+    let mut env = base_env("authorized");
+    env["credential_generation"] = json!("generation-1");
+    env["proxy_id"] = json!("px-1");
+    env["models_discovered"] = json!(false);
+    let host = FakeHost::new(env);
+    host.begin_onboarding();
+    let sched = Arc::new(Sched::default());
+    let bg = Background {
+        panel: panel(host.clone(), sched.clone()),
+    };
+    *sched.health.lock() = json!({
+        "status": "initializing",
+        "runtime_fault": "gemini_proxy_unavailable",
+        "next_probe_at_ms": bg.panel.now() + 600_000
+    });
+
+    bg.check_models().await.unwrap();
+    assert!(
+        sched
+            .results
+            .lock()
+            .iter()
+            .any(|v| v["error_code"] == "gemini_proxy_restored"),
+        "usable proxy should clear gemini_proxy_unavailable even before 10m deadline and without quota groups"
+    );
+    assert_eq!(host.onboarding()["status"], "completed");
+}

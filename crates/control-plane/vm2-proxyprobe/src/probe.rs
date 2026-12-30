@@ -44,6 +44,7 @@ use crate::nodeio::{Clock, Dialer};
 use crate::tls::Trust;
 
 pub const LATENCY_SAMPLES: usize = 3;
+pub const LATENCY_PROBE_CONCURRENCY: usize = 16;
 pub const PROBE_REMOTE_STAGGER_MS: u64 = 400;
 /// Maximum age of cached informational Anthropic TLS probe results (6 hours; auto-tick gated by env).
 pub const ANTHROPIC_AUTO_MAX_AGE_MS: i64 = 6 * 3_600_000;
@@ -257,8 +258,8 @@ pub struct ProbeLoop {
     pub svc: Arc<ProxyService>,
     pub deps: ProbeDeps,
     pub state: parking_lot::Mutex<ProbeState>,
-    /// `_latencyQueue`: one latency measurement at a time across the pool.
-    latency_lane: tokio::sync::Mutex<()>,
+    /// Bounded concurrency lane for latency measurements across the proxy pool.
+    latency_lane: tokio::sync::Semaphore,
     /// `_activeProbes`: one probe per row object at a time (keyed by row identity).
     active: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<Value>>>>>,
     anthropic_active: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<Value>>>>>,
@@ -339,7 +340,7 @@ impl ProbeLoop {
             svc,
             deps,
             state: parking_lot::Mutex::new(ProbeState::default()),
-            latency_lane: tokio::sync::Mutex::new(()),
+            latency_lane: tokio::sync::Semaphore::new(LATENCY_PROBE_CONCURRENCY),
             active: tokio::sync::Mutex::new(HashMap::new()),
             anthropic_active: tokio::sync::Mutex::new(HashMap::new()),
         })
@@ -606,9 +607,13 @@ impl ProbeLoop {
         json!({ "ok": false, "checked": true, "reason": eg.reason.unwrap_or_else(|| "egress_down".into()) })
     }
 
-    /// `_measureLatency(proxy)`: serialised across the pool, min of up to 3 samples.
+    /// `_measureLatency(proxy)`: bounded-concurrency across the pool, min of up to 3 samples.
     pub async fn measure_latency(&self, s: &RowSnap) -> Value {
-        let _turn = self.latency_lane.lock().await;
+        let _turn = self
+            .latency_lane
+            .acquire()
+            .await
+            .expect("latency semaphore closed");
         let url =
             socks_proxy_url(Some(&JsValue::Object(s.row.clone())), "socks5h").unwrap_or_default();
         let timeout = s.latency_timeout();

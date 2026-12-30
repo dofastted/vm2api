@@ -105,6 +105,19 @@ impl ServiceProxyView {
             last_copy: parking_lot::Mutex::new(None),
         }
     }
+
+    /// Lock-free fallback over `ProxyService::cached_copy()` when `svc.ctl` exceeds
+    /// `PROXY_LOOKUP_WAIT`, preventing busy pool locks from masquerading as empty pools.
+    fn cached_proxy_copy(&self) -> Arc<PoolCopy> {
+        let src = self.svc.cached_copy();
+        let mut last = self.last_copy.lock();
+        if let Some(cur) = last.as_ref().filter(|c| Arc::ptr_eq(&c.src, &src)) {
+            return cur.clone();
+        }
+        let copy = Arc::new(PoolCopy::new(src));
+        *last = Some(copy.clone());
+        copy
+    }
 }
 
 /// One inventory request's copy of the proxy pool (`createInventoryProxyLookup`): the raw rows and
@@ -238,6 +251,9 @@ fn owner_of_row(p: &Value) -> Option<String> {
 }
 
 const PROXY_VIEW_WAIT: Duration = Duration::from_secs(5);
+/// A lookup blocks its thread and one onboarding step makes several, so it gives up early on a
+/// pool that is being saved and reads the copy taken when that save began.
+const PROXY_LOOKUP_WAIT: Duration = Duration::from_millis(250);
 
 type ExitCtlGuard<'a> = tokio::sync::MutexGuard<
     'a,
@@ -250,16 +266,16 @@ pub(crate) fn exit_ctl(
     if let Ok(g) = svc.ctl.try_lock() {
         return Some(g);
     }
-    wait_for_controller(svc.ctl.lock())
+    wait_for_controller(svc.ctl.lock(), PROXY_LOOKUP_WAIT)
 }
 
-fn wait_for_controller<T>(lock: impl std::future::Future<Output = T>) -> Option<T> {
+fn wait_for_controller<T>(lock: impl std::future::Future<Output = T>, wait: Duration) -> Option<T> {
     let h = tokio::runtime::Handle::try_current().ok()?;
     if h.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
         return None;
     }
     tokio::task::block_in_place(|| {
-        h.block_on(async { tokio::time::timeout(PROXY_VIEW_WAIT, lock).await.ok() })
+        h.block_on(async { tokio::time::timeout(wait, lock).await.ok() })
     })
 }
 
@@ -271,7 +287,7 @@ impl ServiceProxyView {
     fn write(&self) -> Option<vm2_panel::handlers::proxies::PoolWrite<'_>> {
         self.svc
             .try_write_pool()
-            .or_else(|| wait_for_controller(self.svc.write_pool()))
+            .or_else(|| wait_for_controller(self.svc.write_pool(), PROXY_VIEW_WAIT))
     }
 
     fn persist_if_changed(&self, ctl: &vm2_panel::handlers::proxies::PoolWrite<'_>) {
@@ -288,7 +304,7 @@ impl ServiceProxyView {
 impl ProxyPoolView for ServiceProxyView {
     fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
         let Some(ctl) = self.ctl() else {
-            return Vec::new();
+            return self.cached_proxy_copy().proxies(owner);
         };
         let config = ctl.pool.config.clone();
         let facts = vm2_panel::handlers::proxy_view::SlotFacts {
@@ -305,15 +321,66 @@ impl ProxyPoolView for ServiceProxyView {
     }
 
     fn with_auth(&self, id: &str) -> Option<Value> {
-        let ctl = self.ctl()?;
+        let Some(ctl) = self.ctl() else {
+            return self.cached_proxy_copy().with_auth(id);
+        };
         let row = ctl.pool.pool.row(id)?;
         Some(to_serde_obj(&vm2_slot::exit_control::with_auth(row)))
     }
 
+    fn try_proxy_row(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+    ) -> vm2_gemini_admin::collab::ProxyLookup {
+        use vm2_gemini_admin::collab::ProxyLookup;
+        if let Some(ctl) = self.ctl() {
+            let config = ctl.pool.config.clone();
+            let facts = vm2_panel::handlers::proxy_view::SlotFacts {
+                vms: &[],
+                nodes: &[],
+            };
+            let target = owner.map(str::to_owned);
+            let found = ctl
+                .pool
+                .rows()
+                .iter()
+                .map(|r| vm2_panel::handlers::proxy_view::public_proxy(r, &config, &facts, None))
+                .find(|p| {
+                    owner_of_row(p) == target && p.get("id").and_then(Value::as_str) == Some(id)
+                });
+            return match found {
+                Some(row) => ProxyLookup::Found(row),
+                None => ProxyLookup::Missing,
+            };
+        }
+        match self.cached_proxy_copy().proxy_row(owner, id) {
+            Some(row) => ProxyLookup::Found(row),
+            None => ProxyLookup::Busy,
+        }
+    }
+
+    fn try_with_auth(&self, id: &str) -> vm2_gemini_admin::collab::ProxyLookup {
+        use vm2_gemini_admin::collab::ProxyLookup;
+        if let Some(ctl) = self.ctl() {
+            return match ctl.pool.pool.row(id) {
+                Some(row) => {
+                    ProxyLookup::Found(to_serde_obj(&vm2_slot::exit_control::with_auth(row)))
+                }
+                None => ProxyLookup::Missing,
+            };
+        }
+        match self.cached_proxy_copy().with_auth(id) {
+            Some(row) => ProxyLookup::Found(row),
+            None => ProxyLookup::Busy,
+        }
+    }
+
     fn bind_limit_gemini(&self) -> Option<f64> {
-        Some(vm2_slot::proxy_pool::bind_limit_of(
-            &self.ctl()?.pool.config,
-        ))
+        let Some(ctl) = self.ctl() else {
+            return self.cached_proxy_copy().bind_limit_gemini();
+        };
+        Some(vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config))
     }
 
     fn degraded_pool_ids(&self) -> Option<Vec<String>> {
@@ -340,7 +407,9 @@ impl ProxyPoolView for ServiceProxyView {
     }
 
     fn label_of(&self, id: &str) -> Option<Option<String>> {
-        let ctl = self.ctl()?;
+        let Some(ctl) = self.ctl() else {
+            return self.cached_proxy_copy().label_of(id);
+        };
         let label = ctl.pool.pool.row(id).and_then(|r| {
             r.get("label")
                 .filter(|v| v.truthy())
@@ -2751,6 +2820,50 @@ mod tests {
             "BENCH gemini pool snapshot proxies=1085: first copy={first_ms}ms, lock held -> \
              previous copy in {busy_ms}ms (bound 100ms)"
         );
+    }
+
+    /// One onboarding step makes several of these lookups; each used to block for 5 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_during_a_save_answers_from_the_copy_the_save_began_with() {
+        use vm2_gemini_admin::collab::ProxyLookup;
+        let row = |id: &str| {
+            make_proxy_row(
+                id,
+                "socks5",
+                "198.51.100.7",
+                1080.0,
+                Some("u"),
+                Some("p"),
+                None,
+                false,
+                false,
+                None,
+                &[],
+            )
+        };
+        let (svc, _) = make_proxy_service(vec![row("old")]);
+        svc.ctl.lock().await.pool.remove("old").unwrap();
+        let view = ServiceProxyView::new(svc.clone());
+        let saving = svc.write_pool().await;
+        let started = std::time::Instant::now();
+        // Removed before this save began, so the startup copy must not bring it back.
+        assert!(matches!(view.try_proxy_row(None, "old"), ProxyLookup::Busy));
+        assert!(matches!(view.try_with_auth("old"), ProxyLookup::Busy));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(saving);
+        assert!(matches!(
+            view.try_proxy_row(None, "old"),
+            ProxyLookup::Missing
+        ));
+
+        // A standby taking over sees what the previous leader added since it booted, even
+        // through the lock-free copy.
+        svc.replace_pool(&[row("new")], None, 0).await;
+        let _busy = svc.ctl.lock().await;
+        assert!(matches!(
+            view.try_proxy_row(None, "new"),
+            ProxyLookup::Found(_)
+        ));
     }
 
     #[tokio::test]

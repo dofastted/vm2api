@@ -358,7 +358,11 @@ impl HostClient {
                 .map_err(|code| self.socket_error(code))?;
             let mut resp = http1::exchange(stream, head, body, EARLY_RESPONSE_GRACE)
                 .await
-                .map_err(|e| self.socket_error(e.code()))?;
+                .map_err(|e| {
+                    // The mapped code hides which socket failure this was.
+                    tracing::warn!(op = name, socket = e.code(), "Gemini host exchange failed");
+                    self.socket_error(e.code())
+                })?;
             let mut data = Vec::new();
             loop {
                 match resp.body.next_chunk().await {

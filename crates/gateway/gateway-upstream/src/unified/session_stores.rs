@@ -1924,6 +1924,19 @@ impl DraftToolHistoryValidation {
         )
     }
 
+    /// Native Gemini `/v1beta` tool calls routinely omit `functionCall.id` /
+    /// `functionResponse.id` (or carry synthetic `call_auto_*` IDs). When both
+    /// raw Gemini `contents` and flattened `AttemptDraft` items pass strict
+    /// per-turn name-multiset pairing (`ContainsIdlessOrSyntheticToolIds` rather
+    /// than `BrokenToolPairing`), stateful CRAGGemini branch isolation and
+    /// single-shot mismatch retry are safe to run.
+    #[inline]
+    pub(crate) fn allows_stateful_branch_recovery(self, inbound_proto: WireProtocol) -> bool {
+        self.is_self_consistent()
+            || (inbound_proto == WireProtocol::Gemini
+                && self == Self::ContainsIdlessOrSyntheticToolIds)
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::CleanNoTools => "clean_no_tools",
@@ -2162,7 +2175,9 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
         return DraftToolHistoryValidation::CleanNoTools;
     };
     let mut saw_tool = false;
+    let mut saw_idless_or_synthetic = false;
     let mut pending_calls: HashMap<String, String> = HashMap::new();
+    let mut pending_idless_calls: Vec<String> = Vec::new();
     let mut cursor = 0usize;
     while cursor < contents.len() {
         let is_model = contents[cursor]
@@ -2180,7 +2195,7 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
             cursor += 1;
         }
         if is_model {
-            if !pending_calls.is_empty() {
+            if !pending_calls.is_empty() || !pending_idless_calls.is_empty() {
                 return DraftToolHistoryValidation::BrokenToolPairing;
             }
             for turn in &contents[seg_start..cursor] {
@@ -2191,17 +2206,6 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
                             .or_else(|| part.get("function_call"))
                         {
                             saw_tool = true;
-                            let Some(id) = fc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            else {
-                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
-                            };
-                            if is_idless_or_synthetic_gemini_call_id(id) {
-                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
-                            }
                             let Some(name) = fc
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -2210,11 +2214,23 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
                             else {
                                 return DraftToolHistoryValidation::BrokenToolPairing;
                             };
-                            if pending_calls
-                                .insert(id.to_owned(), name.to_owned())
-                                .is_some()
-                            {
-                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            let explicit_id = fc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty() && !is_idless_or_synthetic_gemini_call_id(s)
+                                });
+                            if let Some(id) = explicit_id {
+                                if pending_calls
+                                    .insert(id.to_owned(), name.to_owned())
+                                    .is_some()
+                                {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                }
+                            } else {
+                                saw_idless_or_synthetic = true;
+                                pending_idless_calls.push(name.to_owned());
                             }
                         }
                         if part
@@ -2237,32 +2253,46 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
                             .or_else(|| part.get("function_response"))
                         {
                             saw_tool = true;
-                            let Some(id) = fr
+                            let explicit_id = fr
                                 .get("id")
                                 .and_then(Value::as_str)
                                 .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            else {
-                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
-                            };
-                            if is_idless_or_synthetic_gemini_call_id(id) {
-                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
-                            }
-                            if !seen_results.insert(id.to_owned()) {
-                                return DraftToolHistoryValidation::BrokenToolPairing;
-                            }
-                            let Some(expected_name) = pending_calls.remove(id) else {
-                                return DraftToolHistoryValidation::BrokenToolPairing;
-                            };
-                            if let Some(resp_name) = fr
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if !gemini_tool_names_match(resp_name, &expected_name) {
+                                .filter(|s| {
+                                    !s.is_empty() && !is_idless_or_synthetic_gemini_call_id(s)
+                                });
+                            if let Some(id) = explicit_id {
+                                if !seen_results.insert(id.to_owned()) {
                                     return DraftToolHistoryValidation::BrokenToolPairing;
                                 }
+                                let Some(expected_name) = pending_calls.remove(id) else {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                };
+                                if let Some(resp_name) = fr
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !gemini_tool_names_match(resp_name, &expected_name) {
+                                        return DraftToolHistoryValidation::BrokenToolPairing;
+                                    }
+                                }
+                            } else {
+                                saw_idless_or_synthetic = true;
+                                let Some(resp_name) = fr
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                };
+                                let Some(pos) = pending_idless_calls.iter().position(|expected| {
+                                    gemini_tool_names_match(resp_name, expected)
+                                }) else {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                };
+                                pending_idless_calls.remove(pos);
                             }
                         }
                         if part
@@ -2275,15 +2305,17 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
                     }
                 }
             }
-            if !pending_calls.is_empty() {
+            if !pending_calls.is_empty() || !pending_idless_calls.is_empty() {
                 return DraftToolHistoryValidation::BrokenToolPairing;
             }
         }
     }
-    if !pending_calls.is_empty() {
+    if !pending_calls.is_empty() || !pending_idless_calls.is_empty() {
         return DraftToolHistoryValidation::BrokenToolPairing;
     }
-    if saw_tool {
+    if saw_idless_or_synthetic {
+        DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
+    } else if saw_tool {
         DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
     } else {
         DraftToolHistoryValidation::CleanNoTools
@@ -2437,7 +2469,9 @@ fn validate_raw_openai_responses_tool_history(
 
 fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValidation {
     let mut saw_tool = false;
+    let mut saw_idless_or_synthetic = false;
     let mut pending_calls: HashMap<&str, &str> = HashMap::new();
+    let mut pending_idless_calls: Vec<&str> = Vec::new();
     let mut cursor = 0usize;
     while cursor < items.len() {
         let seg_role = items[cursor].role;
@@ -2447,20 +2481,22 @@ fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValid
         }
         match seg_role {
             FlatRole::Assistant => {
-                if !pending_calls.is_empty() {
+                if !pending_calls.is_empty() || !pending_idless_calls.is_empty() {
                     return DraftToolHistoryValidation::BrokenToolPairing;
                 }
                 for item in &items[seg_start..cursor] {
                     match &item.block {
                         FlatBlock::ToolCall { call_id, name, .. } => {
                             saw_tool = true;
+                            let tname = name.trim();
+                            if tname.is_empty() {
+                                return DraftToolHistoryValidation::BrokenToolPairing;
+                            }
                             let cid = call_id.trim();
                             if is_idless_or_synthetic_gemini_call_id(cid) {
-                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
-                            }
-                            if name.trim().is_empty()
-                                || pending_calls.insert(cid, name.trim()).is_some()
-                            {
+                                saw_idless_or_synthetic = true;
+                                pending_idless_calls.push(tname);
+                            } else if pending_calls.insert(cid, tname).is_some() {
                                 return DraftToolHistoryValidation::BrokenToolPairing;
                             }
                         }
@@ -2487,21 +2523,36 @@ fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValid
                             }
                             let cid = call_id.trim();
                             if is_idless_or_synthetic_gemini_call_id(cid) {
-                                return DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds;
-                            }
-                            if !seen_results.insert(cid) {
-                                return DraftToolHistoryValidation::BrokenToolPairing;
-                            }
-                            let Some(expected_name) = pending_calls.remove(cid) else {
-                                return DraftToolHistoryValidation::BrokenToolPairing;
-                            };
-                            if let Some(tname) = tool_name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if !gemini_tool_names_match(tname, expected_name) {
+                                saw_idless_or_synthetic = true;
+                                let Some(tname) = tool_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
                                     return DraftToolHistoryValidation::BrokenToolPairing;
+                                };
+                                let Some(pos) = pending_idless_calls
+                                    .iter()
+                                    .position(|expected| gemini_tool_names_match(tname, expected))
+                                else {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                };
+                                pending_idless_calls.remove(pos);
+                            } else {
+                                if !seen_results.insert(cid) {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                }
+                                let Some(expected_name) = pending_calls.remove(cid) else {
+                                    return DraftToolHistoryValidation::BrokenToolPairing;
+                                };
+                                if let Some(tname) = tool_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !gemini_tool_names_match(tname, expected_name) {
+                                        return DraftToolHistoryValidation::BrokenToolPairing;
+                                    }
                                 }
                             }
                         }
@@ -2511,16 +2562,18 @@ fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValid
                         _ => {}
                     }
                 }
-                if !pending_calls.is_empty() {
+                if !pending_calls.is_empty() || !pending_idless_calls.is_empty() {
                     return DraftToolHistoryValidation::BrokenToolPairing;
                 }
             }
         }
     }
-    if !pending_calls.is_empty() {
+    if !pending_calls.is_empty() || !pending_idless_calls.is_empty() {
         return DraftToolHistoryValidation::BrokenToolPairing;
     }
-    if saw_tool {
+    if saw_idless_or_synthetic {
+        DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
+    } else if saw_tool {
         DraftToolHistoryValidation::StrictlyPairedWithExplicitIds
     } else {
         DraftToolHistoryValidation::CleanNoTools
@@ -2558,14 +2611,33 @@ pub(crate) fn validate_gemini_tool_history_strictly_paired(
     } else {
         DraftToolHistoryValidation::CleanNoTools
     };
-    if !raw_verdict.is_self_consistent() {
+    if matches!(
+        raw_verdict,
+        DraftToolHistoryValidation::BrokenToolPairing
+            | DraftToolHistoryValidation::UnresolvedPreviousResponseId
+    ) {
         return raw_verdict;
     }
     let flat_verdict = validate_flat_items_tool_history(draft.items());
-    if !flat_verdict.is_self_consistent() {
+    if matches!(
+        flat_verdict,
+        DraftToolHistoryValidation::BrokenToolPairing
+            | DraftToolHistoryValidation::UnresolvedPreviousResponseId
+    ) {
         return flat_verdict;
     }
     if matches!(
+        (raw_verdict, flat_verdict),
+        (
+            DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds,
+            _
+        ) | (
+            _,
+            DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
+        )
+    ) {
+        DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
+    } else if matches!(
         (raw_verdict, flat_verdict),
         (DraftToolHistoryValidation::StrictlyPairedWithExplicitIds, _)
             | (_, DraftToolHistoryValidation::StrictlyPairedWithExplicitIds)

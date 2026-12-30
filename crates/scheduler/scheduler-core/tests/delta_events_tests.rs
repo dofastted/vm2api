@@ -311,6 +311,8 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
 
     eng.bootstrap(BootstrapRequest {

@@ -111,6 +111,68 @@ pub fn verify_pool_viewer_token(
     })
 }
 
+/// Extract optional scope restrictions `(platforms, hide_logs)` from an already-authenticated
+/// stateless `kin-panel-pv.<b64u>.<sig>` token found in request headers.
+pub fn extract_pool_viewer_restrictions(
+    headers: &vm2_panel::node_headers::NodeHeaders,
+) -> (Option<HashSet<String>>, bool) {
+    let token = headers
+        .get("x-panel-token")
+        .map(str::trim)
+        .filter(|s| s.starts_with(POOL_VIEWER_TOKEN_PREFIX))
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|s| {
+                    s.strip_prefix("Bearer ")
+                        .or_else(|| s.strip_prefix("bearer "))
+                })
+                .map(str::trim)
+                .filter(|s| s.starts_with(POOL_VIEWER_TOKEN_PREFIX))
+        })
+        .or_else(|| {
+            headers.get("cookie").and_then(|raw| {
+                raw.split(';').find_map(|pair| {
+                    let (k, v) = pair.trim().split_once('=')?;
+                    let val = v.trim();
+                    if !k.is_empty() && val.starts_with(POOL_VIEWER_TOKEN_PREFIX) {
+                        Some(val)
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+    let Some(token) = token else {
+        return (None, false);
+    };
+    let Some(rest) = token.strip_prefix(POOL_VIEWER_TOKEN_PREFIX) else {
+        return (None, false);
+    };
+    let Some(dot) = rest.find('.') else {
+        return (None, false);
+    };
+    let Ok(decoded) = URL_SAFE_NO_PAD.decode(&rest[..dot]) else {
+        return (None, false);
+    };
+    let Ok(claims) = serde_json::from_slice::<Value>(&decoded) else {
+        return (None, false);
+    };
+    let hide_logs = claims.get("nl").and_then(Value::as_bool) == Some(true);
+    let platforms = claims
+        .get("pl")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<String>>()
+        })
+        .filter(|s| !s.is_empty());
+    (platforms, hide_logs)
+}
+
 /// `poolViewerRouteAllowed(method, path)`.
 pub fn pool_viewer_route_allowed(method: &str, path: &str) -> bool {
     viewer_panel_route_allowed(method, path)
@@ -127,12 +189,25 @@ static SECRET_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 const INFRA_KEYS: &[&str] = &[
     "proxy",
+    "proxy_id",
     "ip",
     "container",
     "machine",
     "ssh",
     "host_ip",
     "public_ip",
+    "computer_profile",
+    "codex_kernel",
+    "physical_features",
+    "fingerprint",
+    "account_uuid",
+    "org_uuid",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "owner_user_id",
+    "node_id",
+    "openai_degradation",
 ];
 
 fn strip_secrets_deep(value: Value, infra: bool, depth: usize) -> Value {
@@ -376,5 +451,30 @@ mod tests {
         assert!(items[0].get("access_token").is_none());
         assert!(items[0].get("supplier_id").is_none());
         assert!(items[0].get("estimate_5h").is_none());
+    }
+
+    #[test]
+    fn extract_pool_viewer_restrictions_parses_platforms_and_hide_logs() {
+        let key = derive_pool_viewer_key("placeholder-secret-at-least-32-chars-long");
+        let claims = json!({
+            "u": "demo-viewer",
+            "uid": "user-demo-1",
+            "iat": 1_700_000_000_i64,
+            "exp": 1_700_003_600_i64,
+            "pl": ["Claude", " openai "],
+            "nl": true,
+        });
+        let tok = sign_pool_viewer_token(&claims, &key);
+        let headers =
+            vm2_panel::node_headers::NodeHeaders::from_pairs([("x-panel-token", tok.as_str())]);
+        let (platforms, hide_logs) = extract_pool_viewer_restrictions(&headers);
+        assert!(hide_logs);
+        let platforms = platforms.expect("expected platform set");
+        assert!(platforms.contains("claude"));
+        assert!(platforms.contains("openai"));
+        assert!(!platforms.contains("gemini"));
+
+        let empty = vm2_panel::node_headers::NodeHeaders::default();
+        assert_eq!(extract_pool_viewer_restrictions(&empty), (None, false));
     }
 }

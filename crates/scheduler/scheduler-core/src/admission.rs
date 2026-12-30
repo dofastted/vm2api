@@ -3451,6 +3451,8 @@ mod fable_7d_gate_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     }
 
@@ -3637,6 +3639,8 @@ mod overload_reason_split_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     }
 
@@ -3857,6 +3861,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     }
 
@@ -4157,6 +4163,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
 
         let make_snap = |n: BackendNodeConfig| {
@@ -4317,6 +4325,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let pool = PoolConfig {
             id: CompactString::const_new("pool-img"),
@@ -4516,6 +4526,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let snap = IndexedSnapshot::from_config(ConfigSnapshot {
             config_version: 1,
@@ -4605,6 +4617,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let deg_node = make_codex("deg-1");
         let ok_node = make_codex("ok-2");
@@ -4893,6 +4907,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let zero_inj_node = mk_claude("cf-zero");
         let official_node = mk_claude("cf-official");
@@ -5016,6 +5032,8 @@ mod api_endpoint_protocol_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let plat_excl = mk_claude("cf-plat-zero", None);
         let plat_shared = mk_claude("cf-plat-shared", None);

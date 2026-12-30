@@ -61,6 +61,8 @@ fn node(id: &str, plan: Option<&str>) -> BackendNodeConfig {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     }
 }
 

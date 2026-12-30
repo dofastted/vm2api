@@ -143,6 +143,9 @@ pub trait ProxyPersistence: Send + Sync {
     /// Write rows that changed since the last save and delete rows that are gone (Node
     /// `_flushPgDiff`), then the config when it changed.
     async fn save(&self, rows: &[JsObject], config: &JsObject) -> Result<(), String>;
+
+    /// The pool was replaced by stored rows: the next save is a difference from these.
+    async fn reloaded(&self, _rows: &[JsObject], _config: &JsObject) {}
 }
 
 /// The host side of an exit (vm2-slot `egress::ops`: kin-egress networks / helpers, slot reloads).
@@ -357,6 +360,18 @@ impl ProxyService {
         copy
     }
 
+    /// Replaces the pool with stored rows, for a restore or a standby that takes over: the
+    /// previous leader kept editing its own pool after this process loaded one.
+    pub async fn replace_pool(&self, rows: &[JsObject], config: Option<&JsObject>, now_ms: i64) {
+        let mut ctl = self.ctl.lock().await;
+        ctl.pool = Pool::load(rows, config, now_ms);
+        self.persistence
+            .reloaded(ctl.pool.rows(), &ctl.pool.config)
+            .await;
+        let copy = self.copy_locked(&ctl);
+        self.publish_copy(copy);
+    }
+
     pub async fn write_pool(&self) -> PoolWrite<'_> {
         self.begin_write(self.ctl.lock().await)
     }
@@ -370,6 +385,8 @@ impl ProxyService {
         ctl: tokio::sync::MutexGuard<'a, ExitController<SharedSlots>>,
     ) -> PoolWrite<'a> {
         let before = self.copy_locked(&ctl);
+        // The guard is held across a PostgreSQL save; readers that do not wait for it get this.
+        self.publish_copy(before.clone());
         self.writing.send_replace(Some(before.clone()));
         PoolWrite {
             ctl,
@@ -2761,21 +2778,25 @@ fn config_key(config: &JsObject) -> String {
     vm2_slot::jscompat_local::json::stringify(&JsValue::Object(config.clone()))
 }
 
+/// What PostgreSQL holds once `rows` and `config` were just read from it.
+fn persisted_baseline(rows: &[JsObject], config: &JsObject) -> Baseline {
+    let fps = rows
+        .iter()
+        .filter_map(|p| {
+            let id = p.get("id").filter(|v| v.truthy())?.to_js_string();
+            let fp = vm2_store::repos::proxies::proxy_column_fingerprint(&encode_row(p)).ok()?;
+            Some((id, fp))
+        })
+        .collect();
+    (config_key(config), fps)
+}
+
 impl PgProxyPersistence {
     /// `_resetPersistedBaseline()` after `loadAsync()`.
     pub fn new(store: vm2_store::Store, rows: &[JsObject], config: &JsObject) -> Self {
-        let fps = rows
-            .iter()
-            .filter_map(|p| {
-                let id = p.get("id").filter(|v| v.truthy())?.to_js_string();
-                let fp =
-                    vm2_store::repos::proxies::proxy_column_fingerprint(&encode_row(p)).ok()?;
-                Some((id, fp))
-            })
-            .collect();
         Self {
             store,
-            baseline: Mutex::new((config_key(config), fps)),
+            baseline: Mutex::new(persisted_baseline(rows, config)),
         }
     }
 
@@ -2799,6 +2820,10 @@ impl PgProxyPersistence {
 
 #[async_trait]
 impl ProxyPersistence for PgProxyPersistence {
+    async fn reloaded(&self, rows: &[JsObject], config: &JsObject) {
+        *self.baseline.lock().await = persisted_baseline(rows, config);
+    }
+
     async fn save(&self, rows: &[JsObject], config: &JsObject) -> Result<(), String> {
         let mut base = self.baseline.lock().await;
         let key = config_key(config);

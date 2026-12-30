@@ -325,6 +325,11 @@ async fn gemini_health_explicit_403_survives_drain_and_hydration() {
 }
 
 #[tokio::test]
+async fn gemini_health_rows_survive_a_late_inventory() {
+    gemini_pool_and_quota::gemini_health_rows_survive_a_late_inventory().await;
+}
+
+#[tokio::test]
 async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {
     gemini_pool_and_quota::gemini_unrest_keeps_operator_stop_until_explicit_enable().await;
 }

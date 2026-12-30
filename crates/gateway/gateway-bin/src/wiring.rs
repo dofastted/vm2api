@@ -630,6 +630,18 @@ pub fn sync_runtime_vm_telemetry(
         .updated
 }
 
+/// Waits until the published topology no longer lacks the Gemini host inventory. Hosts without
+/// Gemini never report it missing.
+pub async fn wait_gemini_inventory(engine: &SchedulerEngine, max: Duration) -> bool {
+    tokio::time::timeout(max, async {
+        while engine.config_snapshot().raw.gemini_inventory_unavailable {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// Hydrate or refresh [`SchedulerEngine`] topology directly from PG18 (`scheduler_pools`,
 /// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] while no control-plane bootstrap
 /// (`/internal/v1/bootstrap`) has been applied. Returns `false` immediately once `is_control_plane_bootstrapped()`.
@@ -1426,16 +1438,21 @@ fn build_proxy_latency_ms_by_vm(raw_vms: &[Value], proxies: &[Value]) -> HashMap
         })?;
         (1..=60_000).contains(&raw).then_some(raw as u32)
     };
+    const PROXY_FAILED_SENTINEL_LATENCY_MS: u32 = 60_000;
+    const PROXY_UNKNOWN_DEFAULT_LATENCY_MS: u32 = 350;
     let mut by_proxy_id: HashMap<String, u32> = HashMap::new();
     let mut by_vm_bound: HashMap<String, u32> = HashMap::new();
     for row in proxies {
-        if row.get("enabled") == Some(&Value::Bool(false))
-            || row.get("status").and_then(Value::as_str) == Some("dead")
-        {
-            continue;
-        }
-        let Some(lat) = parse_latency(row.get("latency_ms")) else {
-            continue;
+        let disabled = row.get("enabled") == Some(&Value::Bool(false))
+            || row.get("enabled").and_then(Value::as_i64) == Some(0);
+        let failed = matches!(
+            row.get("status").and_then(Value::as_str),
+            Some("dead" | "fail" | "failed" | "error")
+        );
+        let lat = if disabled || failed {
+            PROXY_FAILED_SENTINEL_LATENCY_MS
+        } else {
+            parse_latency(row.get("latency_ms")).unwrap_or(PROXY_UNKNOWN_DEFAULT_LATENCY_MS)
         };
         if let Some(pid) = row
             .get("id")
@@ -4492,6 +4509,7 @@ impl WiredGatewayRuntime {
             let monitor_slot = Arc::clone(&codex_degraded_monitor);
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
+                let mut e2_last_probe_at: HashMap<String, tokio::time::Instant> = HashMap::new();
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -4505,7 +4523,7 @@ impl WiredGatewayRuntime {
                                 continue;
                             };
                             let input = vm2_monitors::openai_degraded::PassiveDegradationInput {
-                                vm_id: ev.vm_id,
+                                vm_id: ev.vm_id.clone(),
                                 degraded: ev.observation.degraded,
                                 model: ev.observation.model.clone(),
                                 detail: ev.observation.detail.clone(),
@@ -4516,7 +4534,40 @@ impl WiredGatewayRuntime {
                             )
                             .await
                             {
-                                Ok(Ok(_)) => {}
+                                Ok(Ok(Some(st_rec))) => {
+                                    // E2 paired micro-probe: on the first passive degradation hit
+                                    // of an unrestricted slot, fire one 88-tok audio probe within
+                                    // seconds (rate-limited to once per 15m per slot).
+                                    if ev.observation.degraded
+                                        && !st_rec.restricted
+                                        && st_rec.consecutive_degraded == 1
+                                    {
+                                        let now_inst = tokio::time::Instant::now();
+                                        let should_probe = e2_last_probe_at
+                                            .get(&st_rec.vm_id)
+                                            .is_none_or(|prev| {
+                                                now_inst.duration_since(*prev)
+                                                    >= Duration::from_secs(900)
+                                            });
+                                        if should_probe {
+                                            if e2_last_probe_at.len() >= 512 {
+                                                e2_last_probe_at.retain(|_, t| {
+                                                    now_inst.duration_since(*t)
+                                                        < Duration::from_secs(3600)
+                                                });
+                                            }
+                                            e2_last_probe_at.insert(st_rec.vm_id.clone(), now_inst);
+                                            let mon_pair = Arc::clone(&mon);
+                                            let pair_vm_id = st_rec.vm_id.clone();
+                                            tokio::spawn(async move {
+                                                let _ = mon_pair
+                                                    .run_e2_paired_probe(&pair_vm_id)
+                                                    .await;
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(Ok(None)) => {}
                                 Ok(Err(e)) => {
                                     tracing::warn!(
                                         error = %e,
@@ -5600,6 +5651,8 @@ mod tests {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 ..Default::default()
             }));
@@ -8945,5 +8998,62 @@ mod tests {
         );
         assert!((live_5h("vm-1") - 25.0).abs() < 0.01);
         assert!((live_5h("vm-2") - 88.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn standby_warm_waits_for_the_first_gemini_inventory() {
+        let tmp = std::env::temp_dir().join(format!("topology-warm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let mut state = MockTopologyState::healthy_with(
+            Vec::new(),
+            vec![("g-1".into(), "owner-1".into())],
+            None,
+        );
+        state.gemini_fetch = GeminiHostListFetch::TransientError("timeout");
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(state),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
+        assert!(ctrl.sync_topology("startup").await);
+        assert!(!wait_gemini_inventory(&engine, Duration::from_millis(20)).await);
+
+        let waiter = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { wait_gemini_inventory(&engine, Duration::from_secs(10)).await }
+        });
+        port.state.lock().gemini_fetch = GeminiHostListFetch::Loaded(GeminiHostListView {
+            environments: vec![make_test_gemini_env("g-1")],
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+        });
+        ctrl.inner.gemini_host.lock().next_retry_at_ms = 1;
+        ctrl.tick().await;
+        assert!(waiter.await.unwrap());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn proxy_latency_map_assigns_sentinel_to_failed_and_unknown_proxies() {
+        use serde_json::json;
+        let raw_vms = vec![
+            json!({ "id": "vm-ok", "proxy_id": "px-ok" }),
+            json!({ "id": "vm-fail", "proxy_id": "px-fail" }),
+            json!({ "id": "vm-dead", "proxy_id": "px-dead" }),
+            json!({ "id": "vm-disabled", "proxy_id": "px-disabled" }),
+            json!({ "id": "vm-unknown", "proxy_id": "px-unknown" }),
+        ];
+        let proxies = vec![
+            json!({ "id": "px-ok", "enabled": 1, "status": "ok", "latency_ms": 25 }),
+            json!({ "id": "px-fail", "enabled": 1, "status": "fail", "latency_ms": null }),
+            json!({ "id": "px-dead", "enabled": 1, "status": "dead", "latency_ms": 18 }),
+            json!({ "id": "px-disabled", "enabled": false, "status": "ok", "latency_ms": 12 }),
+            json!({ "id": "px-unknown", "enabled": 1, "status": "unknown", "latency_ms": null }),
+        ];
+        let out = build_proxy_latency_ms_by_vm(&raw_vms, &proxies);
+        assert_eq!(out.get("vm-ok").copied(), Some(25));
+        assert_eq!(out.get("vm-fail").copied(), Some(60_000));
+        assert_eq!(out.get("vm-dead").copied(), Some(60_000));
+        assert_eq!(out.get("vm-disabled").copied(), Some(60_000));
+        assert_eq!(out.get("vm-unknown").copied(), Some(350));
     }
 }

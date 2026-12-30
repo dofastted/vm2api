@@ -64,6 +64,8 @@ pub(super) async fn unified_non_retryable_error_bridges_live_recent_via_log_sink
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_gemini__"),
@@ -223,6 +225,8 @@ pub(super) async fn unified_blocked_crag_license_writes_usage_log_and_live_recen
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_claude__"),
@@ -496,6 +500,8 @@ pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_securi
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_api__"),
@@ -1015,6 +1021,8 @@ pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnec
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1372,6 +1380,8 @@ pub(super) async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runti
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -1608,6 +1618,8 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_codex__"),
@@ -1859,6 +1871,8 @@ async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avo
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_codex__"),

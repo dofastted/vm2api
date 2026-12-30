@@ -389,6 +389,68 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
+                "prefill_guard" => {
+                    let Some(pg) = plain_object(Some(v)) else {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.prefill_guard must be an object",
+                        ));
+                    };
+                    if let Some(m) = pg.get("mode") {
+                        let ok = m
+                            .as_str()
+                            .is_some_and(|s| matches!(s, "off" | "observe" | "enforce" | "rct"));
+                        if !ok {
+                            return Err(bad(
+                                "invalid_codex_quota",
+                                "codex.quota.prefill_guard.mode must be off, observe, enforce, or rct",
+                            ));
+                        }
+                    }
+                    for (pk, pv) in pg {
+                        if pk == "mode" {
+                            continue;
+                        }
+                        if matches!(
+                            pk.as_str(),
+                            "eta_drain"
+                                | "eta_hard"
+                                | "tau_short_sec"
+                                | "tau_mid_sec"
+                                | "tau_long_sec"
+                                | "alpha2"
+                                | "u0_tokens"
+                                | "alpha_c"
+                                | "alpha_y"
+                                | "beta_short"
+                                | "beta_mid"
+                                | "beta_long"
+                                | "scale_short"
+                                | "scale_mid"
+                                | "scale_long"
+                                | "headroom_gamma"
+                                | "ramp_rho0"
+                                | "ramp_tau_sec"
+                                | "ramp_min_u_tokens"
+                                | "rct_e1_uncached_cap_tokens"
+                        ) {
+                            let ok = pv.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0);
+                            if !ok {
+                                return Err(bad(
+                                    "invalid_codex_quota",
+                                    format!(
+                                        "codex.quota.prefill_guard.{pk} must be a non-negative number"
+                                    ),
+                                ));
+                            }
+                        } else {
+                            return Err(bad(
+                                "invalid_codex_quota",
+                                format!("codex.quota.prefill_guard.{pk} is not supported"),
+                            ));
+                        }
+                    }
+                }
                 _ => {
                     return Err(bad(
                         "invalid_codex_quota",
@@ -450,6 +512,33 @@ pub fn websocket(body: &Value) -> VResult {
         "invalid_codex_ingress_limits",
         &["requests", "body_mib", "images"],
     )?;
+    v_int(
+        codex,
+        "preamble_commit_grace_ms",
+        0.0,
+        10_000.0,
+        "codex",
+        "invalid_codex_preamble_commit_grace_ms",
+    )?;
+    v_int(
+        codex,
+        "transport_header_timeout_ms",
+        0.0,
+        120_000.0,
+        "codex",
+        "invalid_codex_transport_header_timeout_ms",
+    )?;
+    if let Some(n) = codex
+        .get("transport_header_timeout_ms")
+        .and_then(Value::as_u64)
+        && n > 0
+        && n < 1_000
+    {
+        return Err(bad(
+            "invalid_codex_transport_header_timeout_ms",
+            "codex.transport_header_timeout_ms 必须是 0 或 1000 到 120000 之间的整数",
+        ));
+    }
     Ok(())
 }
 

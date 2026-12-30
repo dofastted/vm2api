@@ -38,6 +38,8 @@ fn codex_node(id: &str, until_ms: Option<u64>, reason: Option<&str>) -> BackendN
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     }
 }
 
@@ -66,6 +68,8 @@ fn claude_node(id: &str) -> BackendNodeConfig {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     }
 }
 
@@ -215,6 +219,7 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
             limit_5h: 0.8,
             limit_7d: 1.0,
             account_max_concurrency: 0,
+            prefill_guard: Default::default(),
         },
         pools: vec![pool_with(node.clone())],
         nodes: vec![node.clone()],
@@ -313,6 +318,7 @@ fn invalid_quota_fraction_falls_back_to_legacy_95() {
         limit_5h: f64::NAN,
         limit_7d: 1.0,
         account_max_concurrency: 0,
+        prefill_guard: Default::default(),
     };
     assert!((policy.limit_5h_percent() - 95.0).abs() < 0.01);
 }
@@ -363,6 +369,7 @@ fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
             limit_5h: 1.0,
             limit_7d: 1.0,
             account_max_concurrency: 0,
+            prefill_guard: Default::default(),
         },
         pools: vec![pool_with(node.clone())],
         nodes: vec![node.clone()],
@@ -576,6 +583,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
                 limit_5h: 0.80,
                 limit_7d: 0.95,
                 account_max_concurrency: 0,
+                prefill_guard: Default::default(),
             },
             pools: vec![
                 PoolConfig {
@@ -1736,6 +1744,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
                 limit_5h: 1.0,
                 limit_7d: 1.0,
                 account_max_concurrency: 0,
+                prefill_guard: Default::default(),
             },
             anthropic_quota: Some(ant_policy),
             pools: vec![
@@ -2131,6 +2140,8 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let mut policy = AnthropicQuotaPolicy::default();
     policy.tiers.pro.max_concurrency = 1;
@@ -2293,6 +2304,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
         limit_5h: 0.90,
         limit_7d: 0.95,
         account_max_concurrency: 0,
+        prefill_guard: Default::default(),
     };
     let mut node = codex_node("c_ov", None, None);
     node.quota_override = Some(scheduler_proto::NodeQuotaOverride {
@@ -2428,6 +2440,8 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let pool = PoolConfig {
         id: CompactString::const_new("p_eg"),
@@ -2584,6 +2598,8 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let m1 = PoolMemberConfig {
         node_key: g1.node_key.clone(),
@@ -2719,6 +2735,7 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
             limit_5h: 1.0,
             limit_7d: 1.0,
             account_max_concurrency: 0,
+            prefill_guard: Default::default(),
         },
         pools: vec![pool_with(node.clone())],
         nodes: vec![node.clone()],

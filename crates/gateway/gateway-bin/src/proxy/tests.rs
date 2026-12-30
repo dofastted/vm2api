@@ -134,6 +134,8 @@ fn boot_single_vm_engine(node_key: &str) -> Arc<SchedulerEngine> {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             ..Default::default()
         },

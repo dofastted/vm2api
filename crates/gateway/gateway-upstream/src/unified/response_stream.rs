@@ -109,7 +109,8 @@ impl UnifiedRawStream {
     pub(super) fn submission_uncertain(&self, error: &CanonicalStreamError) -> bool {
         matches!(self, Self::Gemini(body) if body.turn.is_some() || matches!(
             error.code.as_str(),
-            "upstream_empty_stream" | "upstream_truncated_empty" | "truncated_response"
+            "upstream_empty_stream" | "upstream_truncated_empty" | UPSTREAM_EMPTY_REPLY
+                | "truncated_response"
                 | "upstream_truncated" | "upstream_decode_error"
         ))
     }
@@ -770,6 +771,34 @@ pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
     matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
+pub(super) fn codex_preamble_commit_grace(routing: &Value) -> Option<std::time::Duration> {
+    let ms = routing
+        .pointer("/codex/preamble_commit_grace_ms")
+        .and_then(Value::as_u64)?;
+    if ms == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_millis(ms.min(10_000)))
+}
+
+/// The kernel answered with opening and usage frames only: no text, thought, tool call or finish
+/// reason. The same input usually gets the same empty reply again on the same account.
+pub(super) const UPSTREAM_EMPTY_REPLY: &str = "upstream_empty_reply";
+
+/// How long a Gemini stream may hold back HTTP 200 after opening frames without content. An empty
+/// reply ends within it, and real content normally follows the opening frame within milliseconds.
+pub(super) const GEMINI_PREAMBLE_COMMIT_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+fn is_preamble_event(event: &FlatStreamEvent) -> bool {
+    matches!(
+        event,
+        FlatStreamEvent::KeepAlive
+            | FlatStreamEvent::MessageStart { .. }
+            | FlatStreamEvent::Usage(_)
+    )
+}
+
 // Responses failures may carry usage without any output. Preserve the same
 // retry decision for both framed and unterminated terminal events.
 fn only_precommit_metadata(decoder: &AnyUpstreamDecoder, buffered: &[FlatStreamEvent]) -> bool {
@@ -802,6 +831,7 @@ pub(super) async fn hold_until_first_stream_commit(
         deadline,
         None,
         None,
+        None,
     )
     .await?;
     Ok((evs, eof, framer, utf8_rem))
@@ -819,6 +849,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     deadline: Instant,
     stall_after: Option<Duration>,
     mut cancel_state: Option<&mut ClientCancelDropState>,
+    preamble_commit_grace: Option<std::time::Duration>,
 ) -> Result<
     (
         Vec<FlatStreamEvent>,
@@ -897,13 +928,20 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     let mut framer = new_upstream_sse_framer();
     let mut utf8_rem = Vec::new();
     let mut buffered = Vec::new();
+    let mut preamble_commit_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         let waiting_since = Instant::now();
-        let next_chunk = match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await
+        let wait_deadline = preamble_commit_deadline
+            .map(|gd| gd.min(tokio_deadline))
+            .unwrap_or(tokio_deadline);
+        let next_chunk = match tokio::time::timeout_at(wait_deadline, up_stream.next_chunk()).await
         {
             Ok(opt) => opt,
             Err(_) => {
+                if preamble_commit_deadline.is_some_and(|gd| gd <= tokio_deadline) {
+                    return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
+                }
                 if stall_after.is_some_and(|silence| waiting_since.elapsed() >= silence) {
                     diagnostics.stream_transport_error =
                         Some(crate::error::UpstreamTransportKind::IdleTimeout);
@@ -990,12 +1028,32 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
 
                 // Responses opening frames also emit MessageStart. Keep it buffered
                 // until the decoder sees actual progress or a terminal event.
+                // Gemini opening frames are held the same way when the caller sets a grace.
+                let hold_gemini_preamble = decoder.is_gemini() && preamble_commit_grace.is_some();
                 let has_meaningful = !matches!(decoder, AnyUpstreamDecoder::Responses(_))
-                    && buffered
-                        .iter()
-                        .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
+                    && buffered.iter().any(|e| {
+                        if hold_gemini_preamble {
+                            !is_preamble_event(e)
+                        } else {
+                            !matches!(e, FlatStreamEvent::KeepAlive)
+                        }
+                    });
                 if has_meaningful {
                     return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
+                }
+
+                // For Codex Responses SSE, arm a short overload-probe window after
+                // MessageStart (`response.created`) so long silent reasoning does not
+                // hold HTTP 200 stream headers for seconds.
+                if let Some(grace) = preamble_commit_grace
+                    && preamble_commit_deadline.is_none()
+                    && (hold_gemini_preamble || matches!(decoder, AnyUpstreamDecoder::Responses(_)))
+                    && buffered
+                        .iter()
+                        .any(|e| matches!(e, FlatStreamEvent::MessageStart { .. }))
+                {
+                    let gd = (tokio::time::Instant::now() + grace).min(tokio_deadline);
+                    preamble_commit_deadline = Some(gd);
                 }
             }
             Some(Err(e)) => {
@@ -1025,15 +1083,24 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                             })?;
                     }
                 }
-                decoder
-                    .finish(&mut buffered)
-                    .map_err(|e| CanonicalStreamError {
-                        code: CompactString::const_new("upstream_truncated_empty"),
+                if let Err(e) = decoder.finish(&mut buffered) {
+                    let empty_reply = decoder.is_gemini()
+                        && buffered
+                            .iter()
+                            .any(|e| matches!(e, FlatStreamEvent::MessageStart { .. }))
+                        && buffered.iter().all(is_preamble_event);
+                    return Err(CanonicalStreamError {
+                        code: CompactString::const_new(if empty_reply {
+                            UPSTREAM_EMPTY_REPLY
+                        } else {
+                            "upstream_truncated_empty"
+                        }),
                         message: e.to_string(),
                         status: 502,
                         retryable: !responses_output_started(decoder),
                         is_context_length_exceeded: false,
-                    })?;
+                    });
+                }
                 observe_events(
                     &buffered[prev_len..],
                     decoder,

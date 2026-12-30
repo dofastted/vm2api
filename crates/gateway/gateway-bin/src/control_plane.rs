@@ -1722,6 +1722,17 @@ impl ControlPlaneRuntime {
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.host.reload_stores().await;
+        // Proxies the old leader added or probed since this standby booted: an account bound to
+        // one would otherwise stay on `gemini_proxy_unavailable` until the next restart.
+        match vm2_panel::handlers::proxies::PgProxyPersistence::load(&self.vm2_store).await {
+            Ok((rows, cfg)) => {
+                self.slots
+                    .proxies
+                    .replace_pool(&rows, cfg.as_ref(), vm2_jscompat::time::now_millis() as i64)
+                    .await;
+            }
+            Err(e) => warn!(error = %e, "proxy pool reload on promotion failed"),
+        }
         // The panel's settings may have changed (in PG) since this standby booted: plugins
         // re-read their rows before they start serving traffic as the Leader. A read that
         // fails or times out disables the plugin rather than letting the standby's stale

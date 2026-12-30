@@ -104,8 +104,13 @@ pub fn vm2api_started(s: &Started<'_>) -> Value {
 }
 
 /// `server.mjs:1950`.
-pub fn standby_warm(ms: u64, links: Value) -> Value {
-    json!({ "event": "standby-warm", "ms": ms, "links": links })
+pub fn standby_warm(ms: u64, links: Value, gemini_inventory: bool) -> Value {
+    json!({
+        "event": "standby-warm",
+        "ms": ms,
+        "links": links,
+        "gemini_inventory": gemini_inventory,
+    })
 }
 
 /// `server.mjs:377`.

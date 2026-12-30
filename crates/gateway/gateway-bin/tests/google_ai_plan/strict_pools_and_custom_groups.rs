@@ -182,6 +182,8 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let mk_member = |id: &str, order: i32| PoolMemberConfig {
         node_key: CompactString::from(format!("gemini_env:{id}")),

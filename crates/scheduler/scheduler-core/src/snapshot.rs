@@ -714,6 +714,8 @@ mod tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let codex_node = BackendNodeConfig {
             node_key: CompactString::const_new("codex_vm:cx-1"),
@@ -742,6 +744,8 @@ mod tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
 
         // Pool mask On + member override None -> On.
@@ -884,6 +888,8 @@ mod tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
 
         for mode in [

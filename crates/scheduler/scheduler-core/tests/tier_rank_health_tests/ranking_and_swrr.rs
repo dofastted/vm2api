@@ -1857,6 +1857,8 @@ pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let codex_member = |id: &str, order: i32| PoolMemberConfig {
         node_key: CompactString::from(format!("codex_vm:{id}")),

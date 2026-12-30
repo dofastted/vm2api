@@ -277,6 +277,8 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let mk_member = |id: &str, tier: u16, enabled: bool, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("gemini_env:{id}")),

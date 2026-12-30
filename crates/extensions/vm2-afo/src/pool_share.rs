@@ -55,6 +55,12 @@ pub const POOL_SHARE_API: &str = "/api/panel/pool-share";
 pub const POOL_VIEWER_SESSION_TTL_MS: i64 = 60 * 60_000;
 const SCOPE_CACHE_MS: i64 = 60_000;
 const POOL_CACHE_MS: i64 = 20_000;
+/// Slot traffic aggregates 7 days of `usage_logs` (~4s on the production pool), so it is cached
+/// apart from the 20s view: fresh for 1 min, then served stale while one background task reloads.
+const TRAFFIC_FRESH_MS: i64 = 60_000;
+const TRAFFIC_STALE_MS: i64 = 5 * 60_000;
+/// After a failed load, wait before querying again so waiting callers do not retry one by one.
+const TRAFFIC_RETRY_MS: i64 = 10_000;
 pub const POOL_SHARE_TOKEN_HEADER: &str = "x-pool-share";
 pub const POOL_SHARE_SECRET_KEY: &str = "pool_share.secret";
 pub const POOL_SHARE_NOT_BEFORE_KEY: &str = "pool_share.not_before";
@@ -372,6 +378,40 @@ impl SlotTraffic {
     }
 }
 
+pub fn codex_plan_label(vm: &Value) -> Option<&'static str> {
+    let plan = vm
+        .get("chatgpt_plan_type")
+        .or_else(|| vm.get("plan_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match plan.as_str() {
+        "pro" => Some("ChatGPT Pro"),
+        "plus" => Some("ChatGPT Plus"),
+        "team" => Some("ChatGPT Team"),
+        "enterprise" => Some("ChatGPT Enterprise"),
+        "free" => Some("ChatGPT Free"),
+        _ => None,
+    }
+}
+
+pub fn project_codex_slot(vm: &Value, traffic: &SlotTraffic, now_ms: i64) -> Value {
+    json!({
+        "slot": vm.get("slot_code").cloned().unwrap_or(Value::Null),
+        "platform": "openai",
+        "plan": codex_plan_label(vm),
+        "state": claude_state(vm, now_ms),
+        "usage": {
+            "h5": { "pct": pct(vm.get("utilization_5h")), "reset_at": iso_opt(vm.get("reset_5h")) },
+            "d7": { "pct": pct(vm.get("utilization_7d")), "reset_at": iso_opt(vm.get("reset_7d")) },
+        },
+        "quota": null,
+        "loaded_at": iso_opt(vm.get("created_at")),
+        "traffic": traffic.to_json(),
+    })
+}
+
 pub fn project_claude_slot(vm: &Value, traffic: &SlotTraffic, now_ms: i64) -> Value {
     json!({
         "slot": vm.get("slot_code").cloned().unwrap_or(Value::Null),
@@ -488,6 +528,7 @@ pub fn build_pool_view(
     now_ms: i64,
 ) -> Value {
     let mut claude = Vec::new();
+    let mut codex = Vec::new();
     for vm in vms {
         let Some(id) = vm
             .get("id")
@@ -506,12 +547,11 @@ pub fn build_pool_view(
         let Some(t) = traffic.get(id) else {
             continue;
         };
-        if let Some(plat) = vm.get("platform").and_then(Value::as_str) {
-            if !plat.is_empty() && plat != "anthropic" {
-                continue;
-            }
+        match vm.get("platform").and_then(Value::as_str).unwrap_or("") {
+            "" | "anthropic" => claude.push(project_claude_slot(vm, t, now_ms)),
+            "openai" => codex.push(project_codex_slot(vm, t, now_ms)),
+            _ => continue,
         }
-        claude.push(project_claude_slot(vm, t, now_ms));
     }
     let mut gemini = Vec::new();
     for env in envs {
@@ -539,16 +579,40 @@ pub fn build_pool_view(
         gemini.push(project_gemini_env(env, t));
     }
     sort_slots(&mut claude);
+    sort_slots(&mut codex);
     sort_slots(&mut gemini);
     let claude_summary = summarize(&claude);
+    let codex_summary = summarize(&codex);
     let gemini_summary = summarize(&gemini);
     json!({
         "generated_at": iso_from_ms(now_ms),
         "window": { "traffic": "24h", "membership": "7d" },
-        "summary": { "claude": claude_summary, "gemini": gemini_summary },
+        "summary": { "claude": claude_summary, "codex": codex_summary, "gemini": gemini_summary },
         "claude": claude,
+        "codex": codex,
         "gemini": gemini,
     })
+}
+
+pub fn normalize_platforms(raw: Option<&Value>) -> Option<Vec<String>> {
+    let arr = raw?.as_array()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for v in arr {
+        let Some(s) = v.as_str() else {
+            continue;
+        };
+        let norm = match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "anthropic" => "claude",
+            "openai" | "codex" | "gpt" => "openai",
+            "gemini" | "google" => "gemini",
+            _ => continue,
+        };
+        if seen.insert(norm) {
+            out.push(norm.to_owned());
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 pub fn normalize_key_ids(raw: Option<&Value>) -> Vec<String> {
@@ -660,10 +724,30 @@ pub struct PoolViewerScope {
 }
 
 type InvCacheEntry = (i64, Vec<Value>, Vec<Value>);
+type TrafficMap = Arc<HashMap<String, SlotTraffic>>;
+
+struct TrafficSnapshot {
+    at_ms: i64,
+    keys: Vec<String>,
+    map: TrafficMap,
+}
+
+#[derive(Debug)]
+enum TrafficLookup {
+    Fresh(TrafficMap),
+    Stale(TrafficMap),
+    Miss,
+}
 
 #[derive(Default)]
 pub struct PoolShareState {
     pool_cache: Mutex<Option<(i64, Value)>>,
+    /// Lets one caller build an expired pool view while the others wait for its result.
+    pool_build_lock: AsyncMutex<()>,
+    traffic_cache: Mutex<Option<TrafficSnapshot>>,
+    traffic_failed_at_ms: AtomicI64,
+    /// Single-flight guard for the slot traffic aggregate.
+    traffic_load_lock: AsyncMutex<()>,
     inv_cache: Mutex<Option<InvCacheEntry>>,
     scope_cache: Mutex<Option<(i64, u64, PoolViewerScope)>>,
     used_nonces: Mutex<HashMap<String, i64>>,
@@ -702,6 +786,50 @@ pub struct PoolShareState {
 impl PoolShareState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn cached_pool_view(&self, now_ms: i64) -> Option<Value> {
+        let cache = self.pool_cache.lock();
+        let (at, view) = cache.as_ref()?;
+        (now_ms - at < POOL_CACHE_MS).then(|| view.clone())
+    }
+
+    /// A snapshot only answers for the exact key set it was loaded with, so narrowing the pool
+    /// keys never serves traffic of the removed ones.
+    fn lookup_traffic(&self, keys: &[String], now_ms: i64) -> TrafficLookup {
+        let cache = self.traffic_cache.lock();
+        let Some(snap) = cache.as_ref().filter(|s| s.keys == keys) else {
+            return TrafficLookup::Miss;
+        };
+        match now_ms - snap.at_ms {
+            age if age < TRAFFIC_FRESH_MS => TrafficLookup::Fresh(snap.map.clone()),
+            age if age < TRAFFIC_STALE_MS => TrafficLookup::Stale(snap.map.clone()),
+            _ => TrafficLookup::Miss,
+        }
+    }
+
+    /// Record a load result. A failure keeps the previous snapshot and starts the retry delay.
+    fn store_traffic(
+        &self,
+        keys: &[String],
+        now_ms: i64,
+        loaded: Option<HashMap<String, SlotTraffic>>,
+    ) -> TrafficMap {
+        let Some(map) = loaded.map(Arc::new) else {
+            self.traffic_failed_at_ms.store(now_ms, Ordering::Release);
+            return TrafficMap::default();
+        };
+        self.traffic_failed_at_ms.store(0, Ordering::Release);
+        *self.traffic_cache.lock() = Some(TrafficSnapshot {
+            at_ms: now_ms,
+            keys: keys.to_vec(),
+            map: map.clone(),
+        });
+        map
+    }
+
+    fn traffic_retry_blocked(&self, now_ms: i64) -> bool {
+        now_ms - self.traffic_failed_at_ms.load(Ordering::Acquire) < TRAFFIC_RETRY_MS
     }
 
     pub fn current_not_before_ms(&self) -> i64 {
@@ -1294,24 +1422,23 @@ pub async fn persist_monotonic_not_before(
     Ok(committed)
 }
 
+/// `None` means the query failed; the caller must not treat it as "no traffic".
 async fn load_traffic(
     state: &PanelState,
     keys: &[String],
     now_ms: i64,
-) -> HashMap<String, SlotTraffic> {
+) -> Option<HashMap<String, SlotTraffic>> {
     let mut map: HashMap<String, SlotTraffic> = HashMap::new();
     if keys.is_empty() {
-        return map;
+        return Some(map);
     }
     let Some(usage) = state.usage.as_ref() else {
-        return map;
+        return Some(map);
     };
-    let Ok(c) = usage.store.db().heavy().await else {
-        return map;
-    };
+    let c = usage.store.db().heavy().await.ok()?;
     let since_7d = iso_from_ms(now_ms - 7 * DAY_MS);
     let since_24h = iso_from_ms(now_ms - DAY_MS);
-    if let Ok(rows) = c
+    let rows = c
         .query(
             "SELECT vm_id, COUNT(*)::bigint AS requests_7d, \
                COALESCE(SUM(CASE WHEN created_at >= $3 THEN 1 ELSE 0 END), 0)::bigint AS requests_24h, \
@@ -1324,29 +1451,28 @@ async fn load_traffic(
             &[&keys, &since_7d, &since_24h],
         )
         .await
-    {
-        for r in rows {
-            let Ok(Some(vm_id)) = r.try_get::<_, Option<String>>("vm_id") else {
-                continue;
-            };
-            if vm_id.is_empty() {
-                continue;
-            }
-            let last_raw: Option<String> = r.try_get("last_success_at").ok().flatten();
-            let t = SlotTraffic {
-                requests_7d: r.try_get::<_, i64>("requests_7d").unwrap_or(0),
-                requests_24h: r.try_get::<_, i64>("requests_24h").unwrap_or(0),
-                success_24h: r.try_get::<_, i64>("success_24h").unwrap_or(0),
-                last_success_at: last_raw.as_deref().and_then(parse_iso_ms).map(iso_from_ms),
-                hourly: [0; 24],
-                hourly_ok: [0; 24],
-            };
-            map.insert(vm_id, t);
+        .ok()?;
+    for r in rows {
+        let Ok(Some(vm_id)) = r.try_get::<_, Option<String>>("vm_id") else {
+            continue;
+        };
+        if vm_id.is_empty() {
+            continue;
         }
+        let last_raw: Option<String> = r.try_get("last_success_at").ok().flatten();
+        let t = SlotTraffic {
+            requests_7d: r.try_get::<_, i64>("requests_7d").unwrap_or(0),
+            requests_24h: r.try_get::<_, i64>("requests_24h").unwrap_or(0),
+            success_24h: r.try_get::<_, i64>("success_24h").unwrap_or(0),
+            last_success_at: last_raw.as_deref().and_then(parse_iso_ms).map(iso_from_ms),
+            hourly: [0; 24],
+            hourly_ok: [0; 24],
+        };
+        map.insert(vm_id, t);
     }
     let current_hour = now_ms.div_euclid(3_600_000);
     let since_hour = iso_from_ms((current_hour - 23) * 3_600_000);
-    if let Ok(rows) = c
+    let rows = c
         .query(
             "SELECT vm_id, SUBSTR(created_at, 1, 13) AS hour, COUNT(*)::bigint AS requests, \
                COALESCE(SUM(CASE WHEN status = 200 THEN 1 ELSE 0 END), 0)::bigint AS success \
@@ -1357,28 +1483,58 @@ async fn load_traffic(
             &[&keys, &since_hour],
         )
         .await
-    {
-        for r in rows {
-            let Ok(Some(vm_id)) = r.try_get::<_, Option<String>>("vm_id") else {
-                continue;
-            };
-            let Some(t) = map.get_mut(&vm_id) else {
-                continue;
-            };
-            let Ok(Some(hour_str)) = r.try_get::<_, Option<String>>("hour") else {
-                continue;
-            };
-            let Some(h_ms) = parse_iso_ms(&format!("{hour_str}:00:00.000Z")) else {
-                continue;
-            };
-            let idx = 23 - (current_hour - h_ms.div_euclid(3_600_000));
-            if (0..=23).contains(&idx) {
-                t.hourly[idx as usize] += r.try_get::<_, i64>("requests").unwrap_or(0);
-                t.hourly_ok[idx as usize] += r.try_get::<_, i64>("success").unwrap_or(0);
-            }
+        .ok()?;
+    for r in rows {
+        let Ok(Some(vm_id)) = r.try_get::<_, Option<String>>("vm_id") else {
+            continue;
+        };
+        let Some(t) = map.get_mut(&vm_id) else {
+            continue;
+        };
+        let Ok(Some(hour_str)) = r.try_get::<_, Option<String>>("hour") else {
+            continue;
+        };
+        let Some(h_ms) = parse_iso_ms(&format!("{hour_str}:00:00.000Z")) else {
+            continue;
+        };
+        let idx = 23 - (current_hour - h_ms.div_euclid(3_600_000));
+        if (0..=23).contains(&idx) {
+            t.hourly[idx as usize] += r.try_get::<_, i64>("requests").unwrap_or(0);
+            t.hourly_ok[idx as usize] += r.try_get::<_, i64>("success").unwrap_or(0);
         }
     }
-    map
+    Some(map)
+}
+
+async fn traffic_cached(state: &PanelState, keys: &[String]) -> TrafficMap {
+    let share = &state.plugin.pool_share;
+    match share.lookup_traffic(keys, state.now()) {
+        TrafficLookup::Fresh(map) => return map,
+        TrafficLookup::Stale(map) => {
+            if !share.traffic_retry_blocked(state.now()) {
+                let (state, keys) = (state.clone(), keys.to_vec());
+                tokio::spawn(async move {
+                    let share = &state.plugin.pool_share;
+                    let Ok(_guard) = share.traffic_load_lock.try_lock() else {
+                        return;
+                    };
+                    let now = state.now();
+                    if !matches!(share.lookup_traffic(&keys, now), TrafficLookup::Fresh(_)) {
+                        share.store_traffic(&keys, now, load_traffic(&state, &keys, now).await);
+                    }
+                });
+            }
+            return map;
+        }
+        TrafficLookup::Miss => {}
+    }
+    let _guard = share.traffic_load_lock.lock().await;
+    let now = state.now();
+    match share.lookup_traffic(keys, now) {
+        TrafficLookup::Fresh(map) | TrafficLookup::Stale(map) => map,
+        TrafficLookup::Miss if share.traffic_retry_blocked(now) => TrafficMap::default(),
+        TrafficLookup::Miss => share.store_traffic(keys, now, load_traffic(state, keys, now).await),
+    }
 }
 
 async fn load_slot_requests(
@@ -1457,17 +1613,24 @@ async fn read_inventory(state: &PanelState) -> (Vec<Value>, Vec<Value>) {
 }
 
 async fn pool_view_cached(state: &PanelState) -> Value {
-    let now = state.now();
-    if let Some((at, view)) = state.plugin.pool_share.pool_cache.lock().clone() {
-        if now - at < POOL_CACHE_MS {
-            return view;
-        }
+    let share = &state.plugin.pool_share;
+    if let Some(view) = share.cached_pool_view(state.now()) {
+        return view;
     }
+    let _guard = share.pool_build_lock.lock().await;
+    let now = state.now();
+    if let Some(view) = share.cached_pool_view(now) {
+        return view;
+    }
+    let epoch = share.current_scope_epoch();
     let keys = get_pool_keys(state).await;
-    let ((vms, envs), traffic) =
-        tokio::join!(read_inventory(state), load_traffic(state, &keys, now));
+    let ((vms, envs), traffic) = tokio::join!(read_inventory(state), traffic_cached(state, &keys));
     let view = build_pool_view(&vms, &envs, &traffic, now);
-    *state.plugin.pool_share.pool_cache.lock() = Some((now, view.clone()));
+    // A config change during the build cleared the cache; do not put the old view back.
+    let mut cache = share.pool_cache.lock();
+    if share.current_scope_epoch() == epoch {
+        *cache = Some((now, view.clone()));
+    }
     view
 }
 
@@ -1627,6 +1790,23 @@ pub async fn handle_pool_share(
             Err(res) => return res,
         };
         let mut view = pool_view_cached(state).await;
+        if let Some(allowed) = normalize_platforms(payload.get("pl")) {
+            let set: HashSet<&str> = allowed.iter().map(String::as_str).collect();
+            if let Some(obj) = view.as_object_mut() {
+                for (field, plat_key) in [
+                    ("claude", "claude"),
+                    ("codex", "openai"),
+                    ("gemini", "gemini"),
+                ] {
+                    if !set.contains(plat_key) {
+                        obj.insert(field.to_owned(), json!([]));
+                        if let Some(sum) = obj.get_mut("summary").and_then(Value::as_object_mut) {
+                            sum.insert(field.to_owned(), summarize(&[]));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(obj) = view.as_object_mut() {
             obj.insert(
                 "highlight".to_owned(),
@@ -1728,7 +1908,7 @@ pub async fn handle_pool_share(
         hops.sort_by_key(|h| h.get("hop").and_then(Value::as_i64).unwrap_or(1));
         let view = pool_view_cached(state).await;
         let mut by_slot: HashMap<String, Value> = HashMap::new();
-        for key in ["claude", "gemini"] {
+        for key in ["claude", "codex", "gemini"] {
             if let Some(arr) = view.get(key).and_then(Value::as_array) {
                 for s in arr {
                     if let Some(code) = s.get("slot").and_then(Value::as_str) {
@@ -1857,13 +2037,19 @@ pub async fn handle_pool_share(
         let key = derive_pool_viewer_key(&secret);
         let iat = now.div_euclid(1000);
         let ttl_s = POOL_VIEWER_SESSION_TTL_MS / 1000;
-        let claims = json!({
-            "u": rec.username,
-            "uid": rec.id,
-            "iat": iat,
-            "exp": iat + ttl_s,
-            "n": nonce,
-        });
+        let mut claims_map = Map::new();
+        claims_map.insert("u".to_owned(), Value::String(rec.username.clone()));
+        claims_map.insert("uid".to_owned(), Value::String(rec.id.clone()));
+        claims_map.insert("iat".to_owned(), Value::from(iat));
+        claims_map.insert("exp".to_owned(), Value::from(iat + ttl_s));
+        claims_map.insert("n".to_owned(), Value::String(nonce.to_owned()));
+        if let Some(pl) = payload.get("pl").filter(|v| v.is_array()) {
+            claims_map.insert("pl".to_owned(), pl.clone());
+        }
+        if payload.get("nl").and_then(Value::as_bool) == Some(true) {
+            claims_map.insert("nl".to_owned(), Value::Bool(true));
+        }
+        let claims = Value::Object(claims_map);
         let token = sign_pool_viewer_token(&claims, &key);
         let next = enter_target(state, &payload).await;
         let secure = panel_cookie_secure(&meta.headers, meta.encrypted, &state.config.env);
@@ -1958,6 +2144,15 @@ pub async fn handle_pool_share(
         if panel_mode {
             payload.insert("m".to_owned(), Value::String("panel".to_owned()));
         }
+        if let Some(platforms) = normalize_platforms(parsed.get("platforms")) {
+            payload.insert(
+                "pl".to_owned(),
+                Value::Array(platforms.into_iter().map(Value::String).collect()),
+            );
+        }
+        if parsed.get("hide_logs").and_then(Value::as_bool) == Some(true) {
+            payload.insert("nl".to_owned(), Value::Bool(true));
+        }
         let secret = get_or_create_secret(state).await.unwrap_or_default();
         let token = sign_share_token(&Value::Object(payload), &secret);
         let base = get_public_base(state).await;
@@ -2017,11 +2212,15 @@ pub async fn handle_pool_share(
                     .unwrap_or("");
                 format!("gemini:{}", raw.strip_prefix("gemini:").unwrap_or(raw))
             };
-            let traffic = load_traffic(state, &keys, now).await;
+            let traffic = traffic_cached(state, &keys).await;
             let empty = SlotTraffic::default();
             let tr = traffic.get(&vm_id).unwrap_or(&empty);
             let account = if let Some(v) = vm {
-                project_claude_slot(v, tr, now)
+                if v.get("platform").and_then(Value::as_str) == Some("openai") {
+                    project_codex_slot(v, tr, now)
+                } else {
+                    project_claude_slot(v, tr, now)
+                }
             } else {
                 project_gemini_env(env.unwrap(), tr)
             };
@@ -2238,6 +2437,53 @@ mod tests {
             ),
             ShareVerifyResult::Err("invalid")
         ));
+    }
+
+    #[test]
+    fn traffic_cache_serves_stale_and_survives_failed_loads() {
+        let share = PoolShareState::new();
+        let keys = vec!["key_a".to_owned(), "key_b".to_owned()];
+        let t0 = 1_700_000_000_000_i64;
+        assert!(matches!(
+            share.lookup_traffic(&keys, t0),
+            TrafficLookup::Miss
+        ));
+        assert!(!share.traffic_retry_blocked(t0));
+
+        let loaded = HashMap::from([(
+            "vm1".to_owned(),
+            SlotTraffic {
+                requests_7d: 9,
+                ..SlotTraffic::default()
+            },
+        )]);
+        share.store_traffic(&keys, t0, Some(loaded));
+        let fresh_until = t0 + TRAFFIC_FRESH_MS;
+        match share.lookup_traffic(&keys, fresh_until - 1) {
+            TrafficLookup::Fresh(map) => assert_eq!(map["vm1"].requests_7d, 9),
+            other => panic!("expected Fresh, got {other:?}"),
+        }
+        // Narrowed keys must not see the wider snapshot.
+        assert!(matches!(
+            share.lookup_traffic(&keys[..1], t0),
+            TrafficLookup::Miss
+        ));
+
+        // A failed reload keeps the old numbers and delays the next attempt.
+        assert!(share.store_traffic(&keys, fresh_until, None).is_empty());
+        match share.lookup_traffic(&keys, fresh_until) {
+            TrafficLookup::Stale(map) => assert_eq!(map["vm1"].requests_7d, 9),
+            other => panic!("expected Stale, got {other:?}"),
+        }
+        assert!(share.traffic_retry_blocked(fresh_until + TRAFFIC_RETRY_MS - 1));
+        assert!(!share.traffic_retry_blocked(fresh_until + TRAFFIC_RETRY_MS));
+        assert!(matches!(
+            share.lookup_traffic(&keys, t0 + TRAFFIC_STALE_MS),
+            TrafficLookup::Miss
+        ));
+
+        share.store_traffic(&keys, t0 + TRAFFIC_STALE_MS, Some(HashMap::new()));
+        assert!(!share.traffic_retry_blocked(t0 + TRAFFIC_STALE_MS));
     }
 
     #[test]

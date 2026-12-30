@@ -131,6 +131,8 @@ pub(super) fn official_probe_admission_gates_and_recovers() {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -509,6 +511,8 @@ pub(super) fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_c
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-gem"),

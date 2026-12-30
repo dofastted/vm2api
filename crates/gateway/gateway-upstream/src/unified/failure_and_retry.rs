@@ -141,6 +141,41 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 /// `CLIENT_POOL_BUSY_MESSAGE` in `vm2-core`.
 pub const CLIENT_POOL_BUSY_MESSAGE: &str = "号池负载过高，稍后再试";
 
+/// Header marking a local pre-dispatch offload refusal (never forwarded upstream).
+pub const HEADER_VM2API_OFFLOAD: &str = "x-vm2api-offload";
+/// Offload header value when Codex prefill pressure budget is exceeded.
+pub const OFFLOAD_PREFILL_BUDGET_EXCEEDED: &str = "prefill_budget_exceeded";
+
+/// Map `ScheduleError` with `ErrorCode::PrefillBudgetExceeded` directly to HTTP 503
+/// carrying `X-Vm2api-Offload: prefill_budget_exceeded` and `Retry-After: 1`
+/// (never dispatching upstream).
+pub fn prefill_budget_exceeded_response(
+    inbound_proto: WireProtocol,
+    sched_err: &scheduler_proto::ScheduleError,
+) -> Option<RenderedClientResponse> {
+    if sched_err.code() != scheduler_proto::ErrorCode::PrefillBudgetExceeded {
+        return None;
+    }
+    let canonical = CanonicalStreamError {
+        code: CompactString::const_new(OFFLOAD_PREFILL_BUDGET_EXCEEDED),
+        message: sched_err.to_string(),
+        status: 503,
+        retryable: true,
+        is_context_length_exceeded: false,
+    };
+    let mut rendered = write_error_as(inbound_proto, &canonical);
+    rendered.status = StatusCode::SERVICE_UNAVAILABLE;
+    rendered.headers.insert(
+        HeaderName::from_static(HEADER_VM2API_OFFLOAD),
+        HeaderValue::from_static(OFFLOAD_PREFILL_BUDGET_EXCEEDED),
+    );
+    let retry_sec = sched_err.retry_after_sec().unwrap_or(1).max(1);
+    if let Ok(val) = HeaderValue::from_str(&retry_sec.to_string()) {
+        rendered.headers.insert(http::header::RETRY_AFTER, val);
+    }
+    Some(rendered)
+}
+
 /// Every key of the channel is bound to a proxy that was deleted, disabled or has no address.
 pub(super) const KEY_PROXY_UNAVAILABLE: &str = "api_key_proxy_unavailable";
 
@@ -819,6 +854,11 @@ pub(super) fn selection_notes(
         } else if probe && note["why"] == "session_moved" {
             note["reason"] = Value::from("ephemeral_probe");
         }
+    }
+    if let Some(shadow) = &acquired.explain.ttft_shadow {
+        let mut note = serde_json::json!(shadow);
+        note["why"] = Value::from("ttft_shadow");
+        notes.push(note);
     }
     (!notes.is_empty()).then(|| Value::Array(notes).to_string())
 }
@@ -2984,5 +3024,81 @@ mod overload_retry_tests {
         assert!(!preserves_gemini_tool_continuations_on_blocked(
             "gemini_environment_conflict"
         ));
+    }
+
+    #[test]
+    fn selection_notes_carry_the_ttft_shadow() {
+        let mut acquired: scheduler_proto::AcquireResponse = serde_json::from_value(serde_json::json!({
+            "lease_id": "l1",
+            "lease_ttl_ms": 1_000,
+            "resolved_pool_id": "google",
+            "prompt_policy": scheduler_proto::ResolvedPromptPolicy::default(),
+            "stood_in": false,
+            "preserve_machine_home": false,
+            "session_gate_wait_ms": 0,
+            "selected_node": {"node_key": "gemini_env:a", "node_type": "gemini_env", "node_id": "a", "provider": "google", "effective_weight_tier": 1, "sub_weight": 1},
+            "explain": scheduler_proto::DecisionExplain::default(),
+        }))
+        .unwrap();
+        assert_eq!(selection_notes(&acquired, false), None);
+        acquired.explain.ttft_shadow = Some(scheduler_proto::TtftShadowExplain {
+            node: "gemini_env:b".into(),
+            node_ttft_ms: Some(5_000),
+            selected_ttft_ms: Some(12_000),
+            median_ttft_ms: 6_000,
+            peers: 9,
+            slow: 2,
+        });
+        let notes: Value =
+            serde_json::from_str(&selection_notes(&acquired, false).unwrap()).unwrap();
+        assert_eq!(
+            notes,
+            serde_json::json!([{
+                "why": "ttft_shadow", "node": "gemini_env:b", "node_ttft_ms": 5_000,
+                "selected_ttft_ms": 12_000, "median_ttft_ms": 6_000, "peers": 9, "slow": 2
+            }])
+        );
+    }
+
+    #[test]
+    fn prefill_budget_exceeded_maps_to_503_with_offload_and_retry_after_headers() {
+        let err = scheduler_proto::ScheduleError::PrefillBudgetExceeded {
+            retry_after_sec: None,
+            explain: Box::new(scheduler_proto::DecisionExplain::default()),
+        };
+        assert_eq!(
+            err.code(),
+            scheduler_proto::ErrorCode::PrefillBudgetExceeded
+        );
+        assert_eq!(err.http_status_code(), 503);
+        assert_eq!(schedule_busy_retry_after(&err), None);
+
+        for proto in [
+            WireProtocol::OpenAiResponses,
+            WireProtocol::OpenAiChat,
+            WireProtocol::Anthropic,
+        ] {
+            let resp = prefill_budget_exceeded_response(proto, &err)
+                .expect("PrefillBudgetExceeded must render 503 offload response");
+            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers
+                    .get(HEADER_VM2API_OFFLOAD)
+                    .and_then(|v| v.to_str().ok()),
+                Some(OFFLOAD_PREFILL_BUDGET_EXCEEDED)
+            );
+            assert_eq!(
+                resp.headers
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+        }
+
+        let other = scheduler_proto::ScheduleError::PoolExhausted {
+            retry_after_sec: Some(5),
+            explain: Box::new(scheduler_proto::DecisionExplain::default()),
+        };
+        assert!(prefill_budget_exceeded_response(WireProtocol::OpenAiResponses, &other).is_none());
     }
 }

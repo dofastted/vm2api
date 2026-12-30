@@ -735,6 +735,9 @@ pub fn normalize_openai_quota_policy(raw: Option<&Value>) -> Value {
     {
         result["daily_image_limit"] = num(value);
     }
+    if let Some(pg) = at(src, "prefill_guard").and_then(Value::as_object) {
+        result["prefill_guard"] = Value::Object(pg.clone());
+    }
     result
 }
 

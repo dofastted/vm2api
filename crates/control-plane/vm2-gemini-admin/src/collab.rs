@@ -19,6 +19,15 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Result of looking up a proxy row or credentials while distinguishing lock contention (`Busy`)
+/// from a confirmed absence (`Missing`).
+#[derive(Clone, Debug)]
+pub enum ProxyLookup {
+    Found(Value),
+    Missing,
+    Busy,
+}
+
 /// `proxyPool` as the Gemini routes read it.
 pub trait ProxyPoolView: Send + Sync {
     /// `proxyPool.snapshot({ ownerUserId }).proxies`.
@@ -30,6 +39,20 @@ pub trait ProxyPoolView: Send + Sync {
         self.proxies(owner)
             .into_iter()
             .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
+    }
+    /// Non-mutating lookup that distinguishes pool lock timeouts (`Busy`) from missing proxies.
+    fn try_proxy_row(&self, owner: Option<&str>, id: &str) -> ProxyLookup {
+        match self.proxy_row(owner, id) {
+            Some(row) => ProxyLookup::Found(row),
+            None => ProxyLookup::Missing,
+        }
+    }
+    /// Credential lookup that distinguishes pool lock timeouts (`Busy`) from missing proxies.
+    fn try_with_auth(&self, id: &str) -> ProxyLookup {
+        match self.with_auth(id) {
+            Some(row) => ProxyLookup::Found(row),
+            None => ProxyLookup::Missing,
+        }
     }
     /// `typeof pool.bindLimitFor === 'function' ? pool.bindLimitFor('gemini') : (no limit)`.
     fn bind_limit_gemini(&self) -> Option<f64> {
