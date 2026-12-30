@@ -195,6 +195,15 @@ const USER_EXACT_GET: &[&str] = &[
 
 const USER_EXACT_POST: &[&str] = &["/api/panel/vms/create", "/api/panel/test-schedule/sync"];
 
+fn is_siwc_terms_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/panel/siwc/terms")
+            | ("POST", "/api/panel/siwc/terms/accept")
+            | ("POST", "/api/panel/siwc/terms/withdraw")
+    )
+}
+
 const USER_VM_DENIED: &[&str] = &[
     "fleet-status",
     "fleet-update",
@@ -482,6 +491,9 @@ pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> Ac
     if r == PanelRole::User && is_user_allowed(m, p) {
         return AclDecision::allow(r);
     }
+    if is_siwc_terms_route(m, p) {
+        return AclDecision::allow(r);
+    }
     if p == "/api/panel/onboarding" && (m == "GET" || m == "PUT") {
         return AclDecision::allow(r);
     }
@@ -634,6 +646,22 @@ mod tests {
         assert!(allowed("GET", "/api/panel/vms/create-options", "user"));
         assert!(allowed("POST", "/api/panel/vms/create", "user"));
         assert!(!allowed("GET", "/api/panel/vms/create-options", "super"));
+    }
+
+    #[test]
+    fn siwc_terms_are_available_to_signed_in_panel_roles() {
+        for role in ["admin", "user", "super"] {
+            assert!(allowed("GET", "/api/panel/siwc/terms", role), "{role}");
+            assert!(
+                allowed("POST", "/api/panel/siwc/terms/accept", role),
+                "{role}"
+            );
+            assert!(
+                allowed("POST", "/api/panel/siwc/terms/withdraw", role),
+                "{role}"
+            );
+        }
+        assert!(!allowed("DELETE", "/api/panel/siwc/terms", "user"));
     }
 
     #[test]
