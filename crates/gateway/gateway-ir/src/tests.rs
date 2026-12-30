@@ -301,6 +301,175 @@ fn response_path_stream_preserves_markdown_link_text_and_unicode_escape() {
 }
 
 #[test]
+fn response_path_scanner_preserves_order_across_long_json_candidates() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let cases = [
+        (
+            "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+        ),
+        (
+            "object {                                        \"a\": 1} end",
+            "object {                                        \"a\": 1} end",
+        ),
+        (
+            r#"prefix /home/techacc/中文/src["a"]"#,
+            r#"prefix C:\Users\alice\中文\src["a"]"#,
+        ),
+        (
+            r#"{{"path":"/home/techacc/中文"}}"#,
+            r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let restored = id_map
+            .restore_mapped_text_cow_for_response(input)
+            .into_owned();
+        assert_eq!(restored, expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn response_path_scanner_bounds_long_number_arrays_and_whitespace() {
+    const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let mut numbers = String::from("values [");
+    for index in 0..40_000 {
+        if index > 0 {
+            numbers.push_str(", ");
+        }
+        numbers.push_str(&index.to_string());
+    }
+    numbers.push_str("] end");
+    let whitespace = format!("object {{{}\"a\": 1}} end", " ".repeat(200 * 1024));
+
+    for input in [numbers, whitespace] {
+        let mut restorer = ResponseTextPathRestorer::new();
+        let mut received = 0;
+        let mut emitted = 0;
+        let mut assembled = String::new();
+        for chunk in input.as_bytes().chunks(4096) {
+            let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+            received += chunk.len();
+            let piece = restorer.push(chunk, &id_map);
+            emitted += piece.len();
+            assembled.push_str(&piece);
+            assert!(
+                received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+                "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+                received.saturating_sub(emitted)
+            );
+        }
+        assembled.push_str(&restorer.flush(&id_map));
+        assert_eq!(assembled, input);
+    }
+}
+
+#[test]
+fn response_path_scanner_has_identity_for_fixed_seed_texts_and_splits() {
+    const TEMPLATES: [&str; 10] = [
+        "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+        "object {                                        \"a\": 1} end",
+        r#"nested {"items":[{"name":"tmp"}],"ok":true}"#,
+        r#"broken {a: "b /tmp/log.txt" and [1, 2, 3]"#,
+        "```json\n{\"path\":\"/tmp/a\\\\b\"}\n```",
+        "```text\ncat C:\\Users\\alice\\x\nlog /tmp/a\n```",
+        "[link](https://example.com/a[b]) /tmp/file.txt",
+        r#"中文 🧪 é，全角：；（） [ ] { } \"#,
+        r#"prefix ["x", {"y": [1, 2, 3]}] suffix"#,
+        "long                                                \"a\": 1",
+    ];
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state
+    }
+
+    fn restore_with_random_splits(input: &str, id_map: &AttemptIdMap, state: &mut u64) -> String {
+        let chars: Vec<char> = input.chars().collect();
+        let mut restorer = ResponseTextPathRestorer::new();
+        let mut output = String::new();
+        let mut offset = 0;
+        while offset < chars.len() {
+            let width = (next_random(state) as usize % 7) + 1;
+            let end = (offset + width).min(chars.len());
+            let chunk: String = chars[offset..end].iter().collect();
+            output.push_str(&restorer.push(&chunk, id_map));
+            offset = end;
+        }
+        output.push_str(&restorer.flush(id_map));
+        output
+    }
+
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let mut state = 0x4d595df4d0f33173;
+    for case in 0..10_000 {
+        let first = TEMPLATES[next_random(&mut state) as usize % TEMPLATES.len()];
+        let second = TEMPLATES[next_random(&mut state) as usize % TEMPLATES.len()];
+        let input = format!("case {case} {first} {second}");
+        assert!(!input.contains("/home/techacc/中文"));
+
+        let full = id_map
+            .restore_mapped_text_cow_for_response(&input)
+            .into_owned();
+        assert_eq!(full, input, "full case {case}");
+
+        let mut one_byte = ResponseTextPathRestorer::new();
+        let mut one_byte_out = String::new();
+        for ch in input.chars() {
+            let chunk = ch.to_string();
+            one_byte_out.push_str(&one_byte.push(&chunk, &id_map));
+        }
+        one_byte_out.push_str(&one_byte.flush(&id_map));
+        assert_eq!(one_byte_out, input, "one-char case {case}");
+
+        let random_out = restore_with_random_splits(&input, &id_map, &mut state);
+        assert_eq!(random_out, input, "random-split case {case}");
+    }
+}
+
+#[test]
+fn response_path_scanner_has_split_invariance_around_mapped_brackets() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+    let cases = [
+        r#"before /home/techacc/中文/src["a"] after"#,
+        r#"before /home/techacc/中文/src{"a":1} after"#,
+        r#"before /home/techacc/中文/src[] after"#,
+        r#"before /home/techacc/中文/src{} after"#,
+        r#"before /home/techacc/中文/src"a" after"#,
+        r#"before ["/home/techacc/中文/src"] after"#,
+    ];
+
+    for input in cases {
+        let expected = id_map
+            .restore_mapped_text_cow_for_response(input)
+            .into_owned();
+        for width in 1..=9 {
+            let chars: Vec<char> = input.chars().collect();
+            let mut restorer = ResponseTextPathRestorer::new();
+            let mut output = String::new();
+            let mut offset = 0;
+            while offset < chars.len() {
+                let end = (offset + width).min(chars.len());
+                let chunk: String = chars[offset..end].iter().collect();
+                output.push_str(&restorer.push(&chunk, &id_map));
+                offset = end;
+            }
+            output.push_str(&restorer.flush(&id_map));
+            assert_eq!(output, expected, "width {width}, input {input:?}");
+        }
+    }
+}
+
+#[test]
 fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_orphans() {
     let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Gemini,

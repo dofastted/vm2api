@@ -2436,6 +2436,75 @@ mod tests {
     }
 
     #[test]
+    fn sse_redactor_preserves_order_across_long_json_candidates() {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let cases = [
+            (
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            ),
+            (
+                "object {                                        \"a\": 1} end",
+                "object {                                        \"a\": 1} end",
+            ),
+            (
+                r#"prefix /home/techacc/中文/src["a"]"#,
+                r#"prefix C:\Users\alice\中文\src["a"]"#,
+            ),
+            (
+                r#"{{"path":"/home/techacc/中文"}}"#,
+                r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let mut restorer = SseRedactionRestorer::new();
+            let mut output = restorer.push_chunk(input, &id_map);
+            output.push_str(&restorer.flush(&id_map));
+            assert_eq!(output, expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn sse_redactor_bounds_long_number_arrays_and_whitespace() {
+        const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let mut numbers = String::from("values [");
+        for index in 0..40_000 {
+            if index > 0 {
+                numbers.push_str(", ");
+            }
+            numbers.push_str(&index.to_string());
+        }
+        numbers.push_str("] end");
+        let whitespace = format!("object {{{}\"a\": 1}} end", " ".repeat(200 * 1024));
+
+        for input in [numbers, whitespace] {
+            let mut restorer = SseRedactionRestorer::new();
+            let mut received = 0;
+            let mut emitted = 0;
+            let mut assembled = String::new();
+            for chunk in input.as_bytes().chunks(4096) {
+                let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+                received += chunk.len();
+                let piece = restorer.push_chunk(chunk, &id_map);
+                emitted += piece.len();
+                assembled.push_str(&piece);
+                assert!(
+                    received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+                    "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+                    received.saturating_sub(emitted)
+                );
+            }
+            assembled.push_str(&restorer.flush(&id_map));
+            assert_eq!(assembled, input);
+        }
+    }
+
+    #[test]
     fn sse_redactor_without_mapping_passes_each_delta_immediately() {
         let id_map = AttemptIdMap::default();
         let mut restorer = SseRedactionRestorer::new();

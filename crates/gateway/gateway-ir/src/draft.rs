@@ -2445,6 +2445,98 @@ struct EmbeddedJsonSegmentScanner {
 
 const MAX_JSON_PREFIX_HOLD_BYTES: usize = 32;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OrderedSegmentKind {
+    Plain,
+    Json,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OrderedSegmentBuilder {
+    kind: Option<OrderedSegmentKind>,
+    bytes: Vec<u8>,
+}
+
+impl OrderedSegmentBuilder {
+    fn push_bytes(
+        &mut self,
+        segments: &mut Vec<EmbeddedJsonSegment>,
+        kind: OrderedSegmentKind,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.kind != Some(kind) {
+            self.flush(segments, false);
+            self.kind = Some(kind);
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn push_byte(
+        &mut self,
+        segments: &mut Vec<EmbeddedJsonSegment>,
+        kind: OrderedSegmentKind,
+        byte: u8,
+    ) {
+        self.push_bytes(segments, kind, std::slice::from_ref(&byte));
+    }
+
+    fn flush(&mut self, segments: &mut Vec<EmbeddedJsonSegment>, json_boundary: bool) {
+        let Some(kind) = self.kind.take() else {
+            return;
+        };
+        match kind {
+            OrderedSegmentKind::Plain => {
+                push_embedded_segment(segments, &mut self.bytes, EmbeddedJsonSegmentKind::Plain);
+            }
+            OrderedSegmentKind::Json => {
+                let text = String::from_utf8(std::mem::take(&mut self.bytes))
+                    .expect("response text is valid UTF-8");
+                if !text.is_empty() || json_boundary {
+                    segments.push(EmbeddedJsonSegment {
+                        text,
+                        kind: EmbeddedJsonSegmentKind::Json {
+                            boundary: json_boundary,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    fn flush_json_boundary(&mut self, segments: &mut Vec<EmbeddedJsonSegment>) {
+        if self.kind == Some(OrderedSegmentKind::Json) {
+            self.flush(segments, true);
+            return;
+        }
+        self.flush(segments, false);
+        segments.push(EmbeddedJsonSegment {
+            text: String::new(),
+            kind: EmbeddedJsonSegmentKind::Json { boundary: true },
+        });
+    }
+
+    fn take_plain_tail(
+        &mut self,
+        segments: &mut Vec<EmbeddedJsonSegment>,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        if self.kind != Some(OrderedSegmentKind::Plain) {
+            return Vec::new();
+        }
+        let keep = self.bytes.len().min(max_bytes);
+        let mut split = self.bytes.len() - keep;
+        while split > 0 && std::str::from_utf8(&self.bytes[..split]).is_err() {
+            split -= 1;
+        }
+        let tail = self.bytes.split_off(split);
+        self.flush(segments, false);
+        tail
+    }
+}
+
 impl EmbeddedJsonSegmentScanner {
     fn push(&mut self, text: &str) -> Vec<EmbeddedJsonSegment> {
         self.processed_bytes += text.len();
@@ -2485,113 +2577,127 @@ impl EmbeddedJsonSegmentScanner {
 
     fn scan(&mut self, bytes: &[u8]) -> Vec<EmbeddedJsonSegment> {
         let mut segments = Vec::new();
-        let mut plain = Vec::new();
-        let mut json = Vec::new();
+        let mut ordered = OrderedSegmentBuilder::default();
         for &byte in bytes {
-            if self.json.is_some() {
-                let status = self
-                    .json
-                    .as_mut()
-                    .expect("JSON parser exists while scanning a candidate")
-                    .consume(byte);
-                match status {
-                    JsonByteStatus::Valid => {
-                        if self.json_committed {
-                            json.push(byte);
-                        } else if self
-                            .json
-                            .as_ref()
-                            .is_some_and(JsonPrefixState::candidate_is_unambiguous)
-                        {
-                            self.json_prefix.push(byte);
-                            push_embedded_segment(
-                                &mut segments,
-                                &mut self.candidate_plain,
-                                EmbeddedJsonSegmentKind::Plain,
-                            );
-                            json.extend(std::mem::take(&mut self.json_prefix));
-                            self.json_committed = true;
-                        } else if !self.json_prefix.is_empty() {
-                            self.json_prefix.push(byte);
-                            if self.json_prefix.len() >= MAX_JSON_PREFIX_HOLD_BYTES {
+            let mut next_byte = Some(byte);
+            while let Some(byte) = next_byte.take() {
+                if self.json.is_some() {
+                    let status = self
+                        .json
+                        .as_mut()
+                        .expect("JSON parser exists while scanning a candidate")
+                        .consume(byte);
+                    match status {
+                        JsonByteStatus::Valid => {
+                            if self.json_committed {
+                                ordered.push_byte(&mut segments, OrderedSegmentKind::Json, byte);
+                            } else if self
+                                .json
+                                .as_ref()
+                                .is_some_and(JsonPrefixState::candidate_is_unambiguous)
+                            {
+                                self.json_prefix.push(byte);
+                                ordered.push_bytes(
+                                    &mut segments,
+                                    OrderedSegmentKind::Plain,
+                                    &std::mem::take(&mut self.candidate_plain),
+                                );
+                                ordered.push_bytes(
+                                    &mut segments,
+                                    OrderedSegmentKind::Json,
+                                    &std::mem::take(&mut self.json_prefix),
+                                );
+                                self.json_committed = true;
+                            } else if !self.json_prefix.is_empty() {
+                                self.json_prefix.push(byte);
+                                if self.json_prefix.len() >= MAX_JSON_PREFIX_HOLD_BYTES {
+                                    self.candidate_plain
+                                        .extend(std::mem::take(&mut self.json_prefix));
+                                    ordered.push_bytes(
+                                        &mut segments,
+                                        OrderedSegmentKind::Plain,
+                                        &std::mem::take(&mut self.candidate_plain),
+                                    );
+                                }
+                            } else {
+                                ordered.push_byte(&mut segments, OrderedSegmentKind::Plain, byte);
+                            }
+                        }
+                        JsonByteStatus::Complete => {
+                            if self.json_committed {
+                                ordered.push_byte(&mut segments, OrderedSegmentKind::Json, byte);
+                                ordered.flush_json_boundary(&mut segments);
+                            } else {
+                                self.json_prefix.push(byte);
                                 self.candidate_plain
                                     .extend(std::mem::take(&mut self.json_prefix));
-                                push_embedded_segment(
+                                ordered.push_bytes(
                                     &mut segments,
-                                    &mut self.candidate_plain,
-                                    EmbeddedJsonSegmentKind::Plain,
+                                    OrderedSegmentKind::Plain,
+                                    &std::mem::take(&mut self.candidate_plain),
                                 );
                             }
-                        } else {
-                            plain.push(byte);
-                        }
-                    }
-                    JsonByteStatus::Complete => {
-                        if self.json_committed {
-                            json.push(byte);
-                            push_embedded_segment(
-                                &mut segments,
-                                &mut json,
-                                EmbeddedJsonSegmentKind::Json { boundary: true },
-                            );
-                        } else {
-                            self.json_prefix.push(byte);
-                            self.candidate_plain
-                                .extend(std::mem::take(&mut self.json_prefix));
-                            push_embedded_segment(
-                                &mut segments,
-                                &mut self.candidate_plain,
-                                EmbeddedJsonSegmentKind::Plain,
-                            );
-                        }
-                        self.json = None;
-                        self.json_committed = false;
-                    }
-                    JsonByteStatus::Invalid => {
-                        if self.json_committed {
-                            push_embedded_segment(
-                                &mut segments,
-                                &mut json,
-                                EmbeddedJsonSegmentKind::Json { boundary: true },
-                            );
                             self.json = None;
                             self.json_committed = false;
-                            plain.push(byte);
-                        } else {
-                            self.json = None;
-                            self.json_committed = false;
-                            self.candidate_plain
-                                .extend(std::mem::take(&mut self.json_prefix));
-                            self.candidate_plain.push(byte);
-                            plain.extend(std::mem::take(&mut self.candidate_plain));
+                        }
+                        JsonByteStatus::Invalid => {
+                            if self.json_committed {
+                                ordered.flush_json_boundary(&mut segments);
+                                self.json = None;
+                                self.json_committed = false;
+                                if matches!(byte, b'{' | b'[') {
+                                    next_byte = Some(byte);
+                                } else {
+                                    ordered.push_byte(
+                                        &mut segments,
+                                        OrderedSegmentKind::Plain,
+                                        byte,
+                                    );
+                                }
+                            } else {
+                                self.json = None;
+                                self.json_committed = false;
+                                self.candidate_plain
+                                    .extend(std::mem::take(&mut self.json_prefix));
+                                if matches!(byte, b'{' | b'[') {
+                                    ordered.push_bytes(
+                                        &mut segments,
+                                        OrderedSegmentKind::Plain,
+                                        &std::mem::take(&mut self.candidate_plain),
+                                    );
+                                    self.candidate_plain.extend(ordered.take_plain_tail(
+                                        &mut segments,
+                                        MAX_JSON_PREFIX_HOLD_BYTES,
+                                    ));
+                                    self.json = JsonPrefixState::begin(byte);
+                                    self.json_prefix.push(byte);
+                                    self.json_committed = false;
+                                } else {
+                                    self.candidate_plain.push(byte);
+                                    ordered.push_bytes(
+                                        &mut segments,
+                                        OrderedSegmentKind::Plain,
+                                        &std::mem::take(&mut self.candidate_plain),
+                                    );
+                                }
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            if matches!(byte, b'{' | b'[') {
-                let keep = plain.len().min(MAX_JSON_PREFIX_HOLD_BYTES);
-                let mut split = plain.len() - keep;
-                while split > 0 && std::str::from_utf8(&plain[..split]).is_err() {
-                    split -= 1;
+                if matches!(byte, b'{' | b'[') {
+                    self.candidate_plain
+                        .extend(ordered.take_plain_tail(&mut segments, MAX_JSON_PREFIX_HOLD_BYTES));
+                    self.json = JsonPrefixState::begin(byte);
+                    self.json_prefix.push(byte);
+                    self.json_committed = false;
+                } else {
+                    ordered.push_byte(&mut segments, OrderedSegmentKind::Plain, byte);
                 }
-                let tail = plain.split_off(split);
-                push_embedded_segment(&mut segments, &mut plain, EmbeddedJsonSegmentKind::Plain);
-                self.candidate_plain.extend(tail);
-                self.json = JsonPrefixState::begin(byte);
-                self.json_prefix.push(byte);
-                self.json_committed = false;
-            } else {
-                plain.push(byte);
             }
         }
-        push_embedded_segment(&mut segments, &mut plain, EmbeddedJsonSegmentKind::Plain);
-        push_embedded_segment(
-            &mut segments,
-            &mut json,
-            EmbeddedJsonSegmentKind::Json { boundary: false },
-        );
+        ordered.flush(&mut segments, false);
         segments
     }
 }
@@ -3087,6 +3193,7 @@ impl ResponseTextPathRestorer {
                     restored.push_str(&self.drain_path_buffer(id_map));
                 }
                 EmbeddedJsonSegmentKind::Json { boundary } => {
+                    restored.push_str(&self.flush_path_buffer(id_map));
                     restored.push_str(&self.json_paths.push(&segment.text, id_map));
                     if boundary {
                         restored.push_str(&self.json_paths.flush(id_map));

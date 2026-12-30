@@ -2360,6 +2360,111 @@ mod tests {
         assert_eq!(parsed["path"], r#"C:\Users\alice\中文"#);
     }
 
+    async fn restore_native_sse_text_once(input: &str, id_map: gateway_ir::AttemptIdMap) -> String {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut processor =
+            SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+                .with_text_path_id_map(Some(Arc::new(id_map)));
+        let frame =
+            |event_type: &str, value: Value| format!("event: {event_type}\ndata: {value}\n\n");
+        for frame in [
+            frame(
+                "message_start",
+                serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_order_regression",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            frame(
+                "content_block_start",
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": input}
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                serde_json::json!({"type": "content_block_stop", "index": 0}),
+            ),
+            frame(
+                "message_delta",
+                serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"output_tokens": 1}
+                }),
+            ),
+            frame("message_stop", serde_json::json!({"type": "message_stop"})),
+        ] {
+            processor.push_chunk(frame.as_bytes()).await.unwrap();
+        }
+        processor.finish().await.unwrap();
+
+        let mut restored = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            for line in String::from_utf8(chunk.to_vec())
+                .expect("UTF-8 SSE frame")
+                .lines()
+            {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    restored.push_str(event["delta"]["text"].as_str().unwrap());
+                }
+            }
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn native_sse_path_scanner_preserves_order_across_long_json_candidates() {
+        let cases = [
+            (
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+                "values [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] end",
+            ),
+            (
+                "object {                                        \"a\": 1} end",
+                "object {                                        \"a\": 1} end",
+            ),
+            (
+                r#"prefix /home/techacc/中文/src["a"]"#,
+                r#"prefix C:\Users\alice\中文\src["a"]"#,
+            ),
+            (
+                r#"{{"path":"/home/techacc/中文"}}"#,
+                r#"{{"path":"C:\\Users\\alice\\中文"}}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let mut id_map = gateway_ir::AttemptIdMap::new();
+            id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+            assert_eq!(restore_native_sse_text_once(input, id_map).await, expected);
+        }
+    }
+
     #[tokio::test]
     async fn claude_native_boundary_overwritten_control_fields_stay_private() {
         let start = b"data: {\"type\":\"message_start\",\"message\":{}}\n\n";
