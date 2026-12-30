@@ -338,4 +338,40 @@ describe('OpenAI 24h window rendering (#1744)', () => {
     expect(html).not.toContain('5h 重置')
     expect(html).not.toContain('未探测')
   })
+
+  it('shows previous-window fallback capacity projections for Codex 5h and 7d meters', () => {
+    const html = renderToStaticMarkup(
+      <OpenaiQuotaPanel
+        vm={makeVm({
+          utilization_5h: 0.02,
+          utilization_7d: 0.03,
+        })}
+        now={NOW}
+        cost5={2.5}
+        cost7={10}
+        proj5={{ source: 'previous', total_usd: 30, remaining_usd: 27.5 }}
+        proj7={{ source: 'previous', total_usd: 240, remaining_usd: 230 }}
+      />
+    )
+    expect(html).toContain('$2.50 / ≈$30.00')
+    expect(html).toContain('余 $27.50（按上个窗口）')
+    expect(html).toContain('$10.00 / ≈$240.00')
+    expect(html).toContain('余 $230.00（按上个窗口）')
+
+    // Even immediately after rollover when current pct is null (待刷新), previous-window fallback still shows.
+    const rolloverHtml = renderToStaticMarkup(
+      <OpenaiQuotaPanel
+        vm={makeVm({
+          utilization_5h: 0.9,
+          reset_5h: new Date(NOW - 60_000).toISOString(),
+        })}
+        now={NOW}
+        cost5={0}
+        proj5={{ source: 'previous', total_usd: 30, remaining_usd: 30 }}
+      />
+    )
+    expect(rolloverHtml).toContain('待刷新')
+    expect(rolloverHtml).toContain('$0.00 / ≈$30.00')
+    expect(rolloverHtml).toContain('余 $30.00（按上个窗口）')
+  })
 })

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Vm } from '@/types/panel-vm'
+import type { Vm, VmWindowProjection } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtUsd } from '@/lib/format'
@@ -38,11 +38,15 @@ export function OpenaiQuotaPanel({
   now,
   cost5 = 0,
   cost7 = 0,
+  proj5,
+  proj7,
 }: {
   vm: Vm
   now: number
   cost5?: number
   cost7?: number
+  proj5?: VmWindowProjection | null
+  proj7?: VmWindowProjection | null
 }) {
   const qc = useQueryClient()
   const [confirm, setConfirm] = useState(false)
@@ -97,13 +101,15 @@ export function OpenaiQuotaPanel({
     <div className='grid gap-3'>
       <p className='m-0 text-xs text-muted-foreground'>Codex 额度</p>
       {vmWindows(vm, now).map((w) => {
+        const proj = w.key === '5h' ? proj5 : w.key === '7d' ? proj7 : undefined
+        const cost = w.key === '5h' ? cost5 : w.key === '7d' ? cost7 : 0
         const hint =
           w.pct == null
-            ? (w.note ?? '未探测')
+            ? unprobedQuotaHint(w.note ?? '未探测', cost, proj)
             : w.key === '5h'
-              ? quotaHint(vm.status_5h, cost5, vm.estimate_5h)
+              ? quotaHint(vm.status_5h, cost5, vm.estimate_5h, proj5)
               : w.key === '7d'
-                ? quotaHint(vm.status_7d, cost7, vm.estimate_7d)
+                ? quotaHint(vm.status_7d, cost7, vm.estimate_7d, proj7)
                 : undefined
         return (
           <div key={w.key} className='grid gap-1.5'>
@@ -217,15 +223,43 @@ function codexWindowMeterLabel(
   return `${id} 已用`
 }
 
+function unprobedQuotaHint(
+  base: string,
+  cost: number,
+  proj?: VmWindowProjection | null
+): string {
+  if (
+    proj?.source === 'previous' &&
+    proj.total_usd != null &&
+    proj.remaining_usd != null
+  ) {
+    return [
+      base,
+      `${fmtUsd(cost, 2)} / ≈${fmtUsd(proj.total_usd, 2)}`,
+      `余 ${fmtUsd(proj.remaining_usd, 2)}（按上个窗口）`,
+    ].join(' · ')
+  }
+  return base
+}
+
 function quotaHint(
   status: unknown,
   cost: number,
-  est: Vm['estimate_5h']
+  est: Vm['estimate_5h'],
+  proj?: VmWindowProjection | null
 ): string {
   const bits: string[] = []
   const text = String(status || '').trim()
   if (text) bits.push(text)
-  const spend = formatWindowSpend(cost, est)
+  const spend =
+    proj?.source === 'previous' &&
+    proj.total_usd != null &&
+    proj.remaining_usd != null
+      ? {
+          costText: `${fmtUsd(cost, 2)} / ≈${fmtUsd(proj.total_usd, 2)}`,
+          remainText: `余 ${fmtUsd(proj.remaining_usd, 2)}（按上个窗口）`,
+        }
+      : formatWindowSpend(cost, est)
   if (spend.costText) bits.push(spend.costText)
   if (spend.remainText) bits.push(spend.remainText)
   if (!spend.costText) bits.push(`合计 ${fmtUsd(cost, 2)}`)
