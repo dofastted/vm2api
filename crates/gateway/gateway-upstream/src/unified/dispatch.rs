@@ -192,15 +192,42 @@ fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
     {
         body_object.remove("tools");
     }
-    if !additional_tools.is_empty() {
-        let input = body_object
-            .get_mut("input")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| "SIWC request input must be an array".to_owned())?;
-        input.push(serde_json::json!({
-            "type": "additional_tools",
-            "tools": additional_tools,
-        }));
+    if let Some(input) = body_object.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input.iter_mut() {
+            if item.get("role").and_then(Value::as_str) == Some("system") {
+                if let Some(object) = item.as_object_mut() {
+                    object.insert("role".to_owned(), Value::String("developer".to_owned()));
+                }
+            }
+        }
+        if !additional_tools.is_empty() {
+            if let Some(existing) = input
+                .iter_mut()
+                .find(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+            {
+                let Some(existing_tools) = existing.get_mut("tools").and_then(Value::as_array_mut)
+                else {
+                    return Err("SIWC additional_tools must contain a tools array".to_owned());
+                };
+                existing_tools.extend(additional_tools);
+            } else {
+                let insert_at = input
+                    .iter()
+                    .position(|item| {
+                        item.get("role").and_then(Value::as_str) != Some("developer")
+                    })
+                    .unwrap_or(input.len());
+                input.insert(
+                    insert_at,
+                    serde_json::json!({
+                        "type": "additional_tools",
+                        "tools": additional_tools,
+                    }),
+                );
+            }
+        }
+    } else if !additional_tools.is_empty() {
+        return Err("SIWC request input must be an array".to_owned());
     }
     Ok(())
 }
@@ -2138,20 +2165,43 @@ mod siwc_capability_tests {
     #[test]
     fn moves_top_level_function_and_custom_tools_into_additional_tools() {
         let mut body = json!({
-            "input": [{ "type": "message", "role": "user", "content": [] }],
+            "input": [
+                { "type": "message", "role": "developer", "content": "stable context" },
+                { "type": "additional_tools", "tools": [{ "type": "function", "name": "existing" }] },
+                { "type": "message", "role": "user", "content": "turn one" },
+                { "type": "message", "role": "user", "content": "turn two" }
+            ],
             "tools": [
                 { "type": "function", "name": "lookup", "parameters": { "type": "object" } },
                 { "type": "custom", "name": "shell" },
                 { "type": "web_search" }
-            ]
+            ],
+            "tool_choice": { "type": "function", "name": "lookup" }
         });
 
         normalize_siwc_tool_transport(&mut body).unwrap();
 
         assert_eq!(body["tools"], json!([{ "type": "web_search" }]));
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
         assert_eq!(body["input"][1]["type"], "additional_tools");
-        assert_eq!(body["input"][1]["tools"][0]["name"], "lookup");
-        assert_eq!(body["input"][1]["tools"][1]["name"], "shell");
+        assert_eq!(body["input"][1]["tools"][0]["name"], "existing");
+        assert_eq!(body["input"][1]["tools"][1]["name"], "lookup");
+        assert_eq!(body["input"][1]["tools"][2]["name"], "shell");
+        assert_eq!(body["tool_choice"]["name"], "lookup");
+    }
+
+    #[test]
+    fn converts_siwc_system_input_messages_to_developer_messages() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "system", "content": "system context" },
+                { "type": "message", "role": "user", "content": "question" }
+            ]
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        assert_eq!(body["input"][0]["role"], "developer");
     }
 
     #[test]
