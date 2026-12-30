@@ -35,6 +35,8 @@ const state = vi.hoisted(() => ({
   meRefetch: vi.fn(),
   targetResult: {} as Record<string, unknown>,
   hostStatus: undefined as CragHostStatus | undefined,
+  clusterLocal: undefined as
+    { docker?: { managed_containers?: number | null } } | undefined,
   slots: {} as { data?: CragShopSlots; isError?: boolean; error?: Error },
   hostRefetch: vi.fn(),
   upgradeConfirm: undefined as ConfirmProps | undefined,
@@ -162,6 +164,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
       return {
         refetch: vi.fn(),
         ...(options.enabled === false ? {} : state.slots),
+      }
+    if (options.queryKey.join('/') === 'panel/cluster/local')
+      return {
+        data: options.enabled === false ? undefined : state.clusterLocal,
+        isError: false,
+        isFetching: false,
+        refetch: vi.fn(),
       }
     return {
       data: options.initialData,
@@ -2513,5 +2522,22 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       chooseProduct('crag-v2')
       if (typeof firstCleanup === 'function') firstCleanup()
     }
+  })
+
+  it('检测到托管集群容器时在顶部提醒切回主控购买或兑换', () => {
+    state.clusterLocal = { docker: { managed_containers: 2 } }
+    try {
+      const html = render()
+      expect(html).toContain(
+        '检测到本机 Docker 存在 2 个由其他主控托管的集群容器'
+      )
+      expect(html).toContain('请前往主控面板购买、续费或兑换')
+      expect(html).toContain('节点上无需重复购买或兑换')
+    } finally {
+      state.clusterLocal = undefined
+    }
+
+    const cleanHtml = render()
+    expect(cleanHtml).not.toContain('由其他主控托管的集群容器')
   })
 })

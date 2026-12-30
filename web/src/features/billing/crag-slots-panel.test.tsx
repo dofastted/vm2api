@@ -26,6 +26,7 @@ const state = vi.hoisted(() => ({
   values: [] as unknown[],
   cursor: 0,
   slots: {} as { data?: unknown; isError?: boolean; error?: unknown },
+  nodes: undefined as unknown,
   gemini: undefined as unknown,
   keys: [] as string[],
   results: {} as Record<string, unknown>,
@@ -65,6 +66,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     if (key.endsWith('switch-results')) return { data: state.results }
     if (key === 'panel/crag-shop/slots')
       return { refetch: vi.fn(), ...state.slots }
+    if (key === 'panel/cluster/nodes')
+      return { data: state.nodes, refetch: vi.fn() }
     return { data: state.gemini, refetch: vi.fn() }
   },
 }))
@@ -170,6 +173,7 @@ const job = (extra: Partial<VmKernelSwitchJob> = {}) =>
 beforeEach(() => {
   state.values = []
   state.slots = { data: slots }
+  state.nodes = undefined
   state.gemini = undefined
   state.results = {}
   state.invalidated = []
@@ -188,6 +192,67 @@ describe('每个槽的状态', () => {
     expect(html).toContain('还有 1 个 CRAG 槽没有槽位')
     button('补 ')?.onClick?.({} as never)
     expect(onBuyMore).toHaveBeenCalledOnce()
+  })
+
+  it('显示集群额度分布与本机、各节点在用槽位明细', () => {
+    state.nodes = [
+      { id: 'n1', label: '东京节点', host: '10.0.1.1' },
+      { id: 'n2', label: '新加坡节点', host: '10.0.1.2' },
+    ]
+    state.slots = {
+      data: {
+        available_seats: 1,
+        crag_matched: 2,
+        crag_missing: 1,
+        cli_node: 0,
+        by_host: [
+          {
+            host_key: 'local',
+            node_id: null,
+            crag_matched: 1,
+            crag_missing: 0,
+            cli_node: 0,
+          },
+          {
+            host_key: 'n1',
+            node_id: 'n1',
+            crag_matched: 1,
+            crag_missing: 1,
+            cli_node: 0,
+          },
+        ],
+        slots: [
+          {
+            vm_id: 'local-1',
+            name: '主控槽',
+            dataplane: 'crag',
+            matched: true,
+            license_code: null,
+            node_id: null,
+            runtime_type: 'docker',
+          },
+          {
+            vm_id: 'remote-kvm-1',
+            name: '远端KVM',
+            dataplane: 'crag',
+            matched: true,
+            license_code: null,
+            node_id: 'n1',
+            runtime_type: 'kvm',
+          },
+        ],
+      },
+    }
+    const html = render({
+      host: { state: 'active', ready: true, slot_limit: 3, available_seats: 1 },
+    })
+    expect(html).toContain('集群额度分布')
+    expect(html).toContain('在主控购买一次')
+    expect(html).toContain('本机（主控）')
+    expect(html).toContain('东京节点')
+    expect(html).toContain('新加坡节点')
+    expect(html).toContain('东京节点 · KVM')
+    expect(html).toContain('所在机器')
   })
 
   it.each([
