@@ -268,6 +268,89 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+fn siwc_request_has_current_candidate(
+    snapshot: &scheduler_core::snapshot::IndexedSnapshot,
+    req: &AcquireRequest,
+    vms: &[Arc<VmRuntimeRecord>],
+    endpoints: &[Arc<ApiEndpointRecord>],
+    want_siwc: bool,
+    now_ms: u64,
+) -> bool {
+    let mut pool_id = req.origin_pool_id.clone();
+    let mut visited = Vec::with_capacity(3);
+    for _ in 0..3 {
+        if visited.iter().any(|id: &PoolId| id == &pool_id) {
+            return false;
+        }
+        visited.push(pool_id.clone());
+        let Ok(pool) = snapshot.resolve_authorized_pool(&pool_id, &req.api_key_scope) else {
+            return false;
+        };
+        for member in &pool.members {
+            let Some(node) = snapshot.get_node(member.node_key.as_str()) else {
+                continue;
+            };
+            if !req.api_key_scope.resource_routes.is_empty()
+                && !req.api_key_scope.resource_routes.iter().any(|route| {
+                    route.pool_id == pool.id && route.node_keys.contains(&member.node_key)
+                })
+            {
+                continue;
+            }
+            if !scheduler_core::admission::request_matches_static_node(pool, member, node, req) {
+                continue;
+            }
+            match node.node_type {
+                NodeType::CodexVm => {
+                    let Some(vm) = vms.iter().find(|vm| vm.node_key == node.node_key) else {
+                        continue;
+                    };
+                    if !vm.schedulable {
+                        continue;
+                    }
+                    let has_ordinary_credential = vm.codex_credential_present
+                        || (!vm.siwc_present && vm.account_id.is_some());
+                    let siwc_available = vm.siwc_present
+                        && vm.siwc_enabled
+                        && vm.siwc_global_enabled.unwrap_or(true);
+                    if (want_siwc && siwc_available) || (!want_siwc && has_ordinary_credential) {
+                        return true;
+                    }
+                }
+                NodeType::ApiEndpoint if !want_siwc => {
+                    let Some(endpoint) = endpoints
+                        .iter()
+                        .find(|ep| ep.node_key == node.node_key || ep.id == member.node_id)
+                    else {
+                        continue;
+                    };
+                    let has_available_key = endpoint.api_key_entries.is_empty()
+                        || endpoint.api_key_entries.iter().any(|key| {
+                            !key.disabled
+                                && key.proxy_unavailable.is_none()
+                                && key.cooldown_until_ms.is_none_or(|until| until <= now_ms)
+                        });
+                    if endpoint.enabled && has_available_key {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(next_id) = pool.fallback_pool_id.clone() else {
+            return false;
+        };
+        let Ok(next_pool) = snapshot.resolve_authorized_pool(&next_id, &req.api_key_scope) else {
+            return false;
+        };
+        if !snapshot.fallback_prompt_allowed(pool, next_pool) {
+            return false;
+        }
+        pool_id = next_id;
+    }
+    false
+}
+
 use billing_and_logging::{
     BoundedRefusalRecordOutcome, DispatchedAttemptMeta, ExtraBillingUsage,
     PreCommitRawSseCancelCtx, UnifiedUsageLogMeta, canonical_logged_usage_account_id,
@@ -1010,35 +1093,6 @@ impl FailoverRunner {
             has_trailing_tool_results,
             deadline,
         };
-        if model_family == ModelFamily::Openai
-            && let Some(field) = dispatch::siwc_request_capability_error(input_body, input_audio)
-        {
-            let vms = self.fleet_store().list_vms();
-            let has_active_siwc = vms.iter().any(|vm| {
-                vm.siwc_present && vm.siwc_enabled && vm.siwc_global_enabled.unwrap_or(true)
-            });
-            let has_ordinary_codex = vms.iter().any(|vm| !vm.siwc_present && vm.schedulable)
-                || self
-                    .fleet_store()
-                    .list_api_endpoints()
-                    .iter()
-                    .any(|ep| ep.protocol.to_ascii_lowercase().contains("openai"));
-            if has_active_siwc && !has_ordinary_codex {
-                let err = CanonicalStreamError {
-                    code: CompactString::from(format!("siwc_unsupported_capability:{field}")),
-                    message: format!(
-                        "SIWC does not support {field} and no ordinary Codex slot is available"
-                    ),
-                    status: 400,
-                    retryable: false,
-                    is_context_length_exceeded: false,
-                };
-                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                    inbound_proto,
-                    &err,
-                )));
-            }
-        }
         let no_pool_queue_header = header_disables_pool_queue(&ctx.headers);
         let build_acq_req = |acq_req_ctx: &attempt_prep::AcquireRequestBuildCtx<'_>,
                              attempt_no: u32,
@@ -1056,6 +1110,65 @@ impl FailoverRunner {
                 disable_queue,
             )
         };
+        if model_family == ModelFamily::Openai
+            && let Some(field) = dispatch::siwc_request_capability_error(input_body, input_audio)
+        {
+            let preview_req = build_acq_req(
+                &acq_req_ctx,
+                1,
+                hard_exclude_nodes.clone(),
+                transient_tried_nodes.clone(),
+                &attempt_model_gated_nodes,
+                no_pool_queue_header,
+            );
+            let mut siwc_probe_req = preview_req.clone();
+            let active_siwc_nodes: HashSet<NodeKey> = self
+                .fleet_store()
+                .list_vms()
+                .into_iter()
+                .filter(|vm| {
+                    vm.siwc_present && vm.siwc_enabled && vm.siwc_global_enabled.unwrap_or(true)
+                })
+                .map(|vm| vm.node_key.clone())
+                .collect();
+            siwc_probe_req
+                .exclude_nodes
+                .retain(|node| !active_siwc_nodes.contains(node));
+            let vms = self.fleet_store().list_vms();
+            let endpoints = self.fleet_store().list_api_endpoints();
+            let snapshot = self.engine().config_snapshot();
+            let has_active_siwc = siwc_request_has_current_candidate(
+                &snapshot,
+                &siwc_probe_req,
+                &vms,
+                &endpoints,
+                true,
+                self.engine().now_ms(),
+            );
+            let has_ordinary_codex = siwc_request_has_current_candidate(
+                &snapshot,
+                &preview_req,
+                &vms,
+                &endpoints,
+                false,
+                self.engine().now_ms(),
+            );
+            if has_active_siwc && !has_ordinary_codex {
+                let err = CanonicalStreamError {
+                    code: CompactString::from(format!("siwc_unsupported_capability:{field}")),
+                    message: format!(
+                        "SIWC does not support {field} and no ordinary Codex slot is available"
+                    ),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+        }
 
         let heartbeat_sent = || {
             pre_commit_keepalive

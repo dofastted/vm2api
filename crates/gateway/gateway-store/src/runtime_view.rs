@@ -1086,6 +1086,20 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .map(CompactString::from)
     };
+    let codex_credential_present = is_codex
+        && (obj.get("codex").is_some_and(|codex| {
+            codex.get("has_access").and_then(Value::as_bool) == Some(true)
+                || codex.get("has_refresh").and_then(Value::as_bool) == Some(true)
+                || codex
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+                || codex
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+        }) || obj.get("has_token").and_then(Value::as_bool) == Some(true)
+            || obj.get("has_refresh").and_then(Value::as_bool) == Some(true));
 
     let plan_tier = if is_codex {
         // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
@@ -1579,6 +1593,7 @@ pub fn parse_vm_runtime_record(
         siwc_present,
         siwc_enabled,
         siwc_global_enabled,
+        codex_credential_present,
         proxy_id,
         proxy_url,
         proxy_ready,

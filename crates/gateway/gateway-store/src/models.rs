@@ -801,6 +801,10 @@ pub struct VmRuntimeRecord {
     /// that predate this field and follows the default-enabled routing behavior.
     #[serde(default)]
     pub siwc_global_enabled: Option<bool>,
+    /// A normal Codex OAuth credential is present alongside the optional SIWC credential.
+    /// This is kept separate from `account_id`, which is also populated for SIWC-only slots.
+    #[serde(default)]
+    pub codex_credential_present: bool,
     #[serde(default)]
     pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,

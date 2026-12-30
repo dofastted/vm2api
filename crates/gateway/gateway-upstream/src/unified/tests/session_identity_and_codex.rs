@@ -2521,6 +2521,7 @@ fn codex_two_slot_runner_with_stores_siwc_flags(
                 account_id: Some(CompactString::const_new("acct-codex-a")),
                 siwc_present: siwc_present_a,
                 siwc_enabled: siwc_enabled_a,
+                codex_credential_present: !siwc_present_a || !siwc_enabled_a,
                 proxy_url: Some(url_a),
                 schedulable: true,
                 ..Default::default()
@@ -2532,6 +2533,7 @@ fn codex_two_slot_runner_with_stores_siwc_flags(
                 account_id: Some(CompactString::const_new("acct-codex-b")),
                 siwc_present: siwc_present_b,
                 siwc_enabled: siwc_enabled_b,
+                codex_credential_present: !siwc_present_b || !siwc_enabled_b,
                 proxy_url: Some(url_b),
                 schedulable: true,
                 ..Default::default()
