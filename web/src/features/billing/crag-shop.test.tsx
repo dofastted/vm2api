@@ -12,7 +12,7 @@ import type * as JsxRuntime from 'react/jsx-runtime'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api, cragDeviceApi } from '@/lib/api'
-import type { CragHostStatus } from '@/features/vm/queries'
+import type { CragHostStatus, GeminiHostStatus } from '@/features/vm/queries'
 import type { CragCommerce } from './crag-commerce'
 import { CragDevicePurchasePage, type ShopTool } from './crag-shop'
 import type { CragShopSlots } from './crag-shop-slots'
@@ -35,6 +35,7 @@ const state = vi.hoisted(() => ({
   meRefetch: vi.fn(),
   targetResult: {} as Record<string, unknown>,
   hostStatus: undefined as CragHostStatus | undefined,
+  geminiHostStatus: undefined as GeminiHostStatus | undefined,
   slots: {} as { data?: CragShopSlots; isError?: boolean; error?: Error },
   hostRefetch: vi.fn(),
   upgradeConfirm: undefined as ConfirmProps | undefined,
@@ -43,6 +44,8 @@ const state = vi.hoisted(() => ({
   invalidateQueries: vi.fn(),
   hostForm: undefined as FormHTMLAttributes<HTMLFormElement> | undefined,
   hostInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
+  claimForm: undefined as FormHTMLAttributes<HTMLFormElement> | undefined,
+  claimInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
   confirmCancel: undefined as (() => void) | undefined,
   cancelConfirm: undefined as ConfirmProps | undefined,
   rebuildConfirm: undefined as ConfirmProps | undefined,
@@ -67,6 +70,8 @@ function captureHostControls<Rest extends unknown[], Result>(
     if (type === 'form') {
       const form = props as FormHTMLAttributes<HTMLFormElement>
       if (form['aria-label'] === '兑换订阅使用券') state.hostForm = form
+      if (form['aria-label'] === '用订单号取回 CRAG 额度')
+        state.claimForm = form
     } else if (type === 'button') {
       // 分段选择、产品卡、折叠行和工具列表用的是原生按钮；下面 mock 的 Button 不带
       // onClick，不会重复记录。
@@ -76,6 +81,8 @@ function captureHostControls<Rest extends unknown[], Result>(
       const input = props as InputHTMLAttributes<HTMLInputElement>
       if (input['aria-describedby'] === 'crag-host-redeem-code-help')
         state.hostInput = input
+      if (input['aria-describedby'] === 'crag-host-claim-order-id-help')
+        state.claimInput = input
     }
     return jsx(type, props, ...rest)
   }
@@ -157,6 +164,16 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
       return {
         data: options.enabled === false ? undefined : state.hostStatus,
         refetch: state.hostRefetch,
+      }
+    if (
+      options.queryKey.join('/') ===
+      'panel/gemini-environments/crag-subscription'
+    )
+      return {
+        data: options.enabled === false ? undefined : state.geminiHostStatus,
+        isError: false,
+        isFetching: false,
+        refetch: vi.fn(),
       }
     if (options.queryKey.join('/') === 'panel/crag-shop/slots')
       return {
@@ -247,6 +264,8 @@ function render(device = false) {
   state.commerce = undefined
   state.hostForm = undefined
   state.hostInput = undefined
+  state.claimForm = undefined
+  state.claimInput = undefined
   state.upgradeConfirm = undefined
   state.recoveryConfirm = undefined
   state.confirmCancel = undefined
@@ -372,6 +391,7 @@ beforeEach(async () => {
   state.meRefetch.mockReset()
   state.refs = []
   state.hostStatus = undefined
+  state.geminiHostStatus = undefined
   state.slots = {}
   state.hostRefetch.mockReset()
   state.hostRefetch.mockResolvedValue(undefined)
@@ -2384,14 +2404,17 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     )
   })
 
-  it('keeps the host rebuild dialog open with error when rebuild-identity fails', async () => {
+  it('keeps the host rebuild dialog open with specific cause and next step when rebuild-identity fails', async () => {
     state.hostStatus = {
       state: 'unredeemed',
       ready: false,
-      credential_recovery: 'host_id_collision',
+      credential_recovery: 'not_activated',
     } as CragHostStatus
     openTool('identity')
-    render()
+    const identityHtml = render()
+    expect(identityHtml).toContain('重建本机标识')
+    expect(identityHtml).toContain('凭订单号取回')
+    expect(identityHtml).not.toContain('现在没有检测到标识冲突，不需要重建')
     click('重建本机标识…')
     render()
     expect(state.rebuildConfirm?.open).toBe(true)
@@ -2403,9 +2426,99 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
 
     render()
     expect(state.rebuildConfirm?.open).toBe(true)
-    expect(renderToStaticMarkup(state.rebuildConfirm?.children)).toContain(
-      '兑换尚未确认，请刷新或继续同步'
+    const networkErrHtml = renderToStaticMarkup(state.rebuildConfirm?.children)
+    expect(networkErrHtml).toContain('network boom')
+    expect(networkErrHtml).toContain('重建本机标识')
+    expect(networkErrHtml).not.toContain('兑换尚未确认')
+
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('crag_subscription_storage_unavailable', 503, {
+        code: 'crag_subscription_storage_unavailable',
+      })
     )
+    state.rebuildConfirm?.handleConfirm?.()
+    await settle()
+
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+    const storageErrHtml = renderToStaticMarkup(state.rebuildConfirm?.children)
+    expect(storageErrHtml).toContain('数据目录')
+    expect(storageErrHtml).toContain('重建本机标识')
+  })
+
+  it('guides operators to rebuild identity when claim-by-order returns auth_forbidden', async () => {
+    openTool('claim')
+    render()
+    state.claimInput?.onChange?.({
+      target: { value: 'ord_collision_ui_1' },
+    } as never)
+    render()
+
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('auth_forbidden', 403, {
+        code: 'auth_forbidden',
+        details: { recovery: 'not_activated' },
+      })
+    )
+    state.claimForm?.onSubmit?.({ preventDefault: vi.fn() } as never)
+    await settle()
+
+    const html = render()
+    expect(html).toContain('重建本机标识')
+    expect(html).toContain('凭订单号取回')
+    expect(html).toContain('去重建本机标识')
+    click('去重建本机标识')
+    expect(state.values[TOOL]).toBe('identity')
+  })
+
+  it('enables Gemini identity rebuild on host_id_collision and reports specific rebuild errors', async () => {
+    state.geminiHostStatus = {
+      configured: true,
+      active: false,
+      product: 'craggemini',
+      host_id: 'a'.repeat(64),
+      sync_pending: false,
+      version: null,
+      revision: null,
+      issued_at: null,
+      expires_at: null,
+      slot_limit: 0,
+      used_slots: 0,
+      available_slots: 0,
+      reclaim_supported: false,
+      credential_recovery: 'host_id_collision',
+    }
+    render()
+    chooseProduct('craggemini')
+    state.values[1] = { status: 'ready', data: catalog }
+    state.values[FOLDS] = { detail: true, orders: true }
+    const html = render()
+    expect(html).toContain('/etc/machine-id')
+    expect(html).toContain('凭订单号取回')
+    click('去处理')
+    const toolHtml = render()
+    expect(toolHtml).not.toContain('现在没有检测到标识冲突，不需要重建')
+    expect(
+      state.buttons.find((b) => textOf(b.children) === '重建本机标识…')
+        ?.disabled
+    ).toBe(false)
+
+    click('重建本机标识…')
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('license_invalid', 503, { code: 'license_invalid' })
+    )
+    state.rebuildConfirm?.handleConfirm?.()
+    await settle()
+
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+    const errHtml = renderToStaticMarkup(state.rebuildConfirm?.children)
+    expect(errHtml).toContain('数据目录')
+    expect(errHtml).toContain('重建本机标识')
+    chooseProduct('crag-v2')
   })
 
   it('标签页切到后台后跳过定时目录轮询', async () => {

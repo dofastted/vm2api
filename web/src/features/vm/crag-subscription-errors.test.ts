@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
+import { ApiError } from '@/lib/api'
 import {
   cragCredentialRecoveryFaults,
   cragSubscriptionErrors,
+  describeClaimOrRedeemAuthForbidden,
   describeCragCreditSyncFailure,
   describeCragOrderActivationFailure,
+  describeRebuildIdentityFailure,
 } from './crag-subscription-errors'
 
 const faults = Object.values(cragCredentialRecoveryFaults)
@@ -74,5 +77,87 @@ describe('cragCredentialRecoveryFaults', () => {
       expect(text).toContain('不要重复购买')
       expect(text).not.toMatch(/目标槽|已停止|native code/)
     }
+  })
+
+  it('guides operators to rebuild identity and then claim by order id on collision or not_activated', () => {
+    for (const key of ['host_id_collision', 'not_activated'] as const) {
+      expect(cragCredentialRecoveryFaults[key]).toContain('重建本机标识')
+      expect(cragCredentialRecoveryFaults[key]).toContain('凭订单号取回')
+    }
+  })
+
+  it('explains rebuild-identity failures with specific causes and next click steps instead of raw codes', () => {
+    const cases: Array<[unknown, string, string]> = [
+      [
+        new ApiError('crag_subscription_storage_unavailable', 503, {
+          code: 'crag_subscription_storage_unavailable',
+        }),
+        '数据目录',
+        '重建本机标识',
+      ],
+      [
+        new ApiError('crag_subscription_host_identity_unavailable', 503, {
+          code: 'crag_subscription_host_identity_unavailable',
+        }),
+        'machine-id',
+        '重建本机标识',
+      ],
+      [
+        new ApiError('crag_subscription_origin_denied', 403, {
+          code: 'crag_subscription_origin_denied',
+        }),
+        '来源校验',
+        '重建本机标识',
+      ],
+      [
+        new ApiError('crag_subscription_busy', 409, {
+          code: 'crag_subscription_busy',
+        }),
+        '正在执行',
+        '重建本机标识',
+      ],
+      [
+        new ApiError('crag_subscription_failed', 500, {
+          code: 'crag_subscription_failed',
+        }),
+        'HTTP 500',
+        '授权与内核文件',
+      ],
+      [new Error('network boom'), 'network boom', '重建本机标识'],
+    ]
+    for (const [error, expectedCause, expectedNext] of cases) {
+      const text = describeRebuildIdentityFailure(error, 'crag-v2')
+      expect(text).toContain(expectedCause)
+      expect(text).toContain(expectedNext)
+      expect(text).not.toBe('crag_subscription_failed')
+      expect(text).not.toContain('兑换尚未确认')
+    }
+  })
+
+  it('explains claim and redeem auth_forbidden with clear next click guidance', () => {
+    const reqId = '6945109e-80be-4d23-9793-68ba195765ce'
+    const claimText = describeClaimOrRedeemAuthForbidden(
+      new ApiError('auth_forbidden', 403, {
+        code: 'auth_forbidden',
+        details: { recovery: 'not_activated', authority_request_id: reqId },
+      }),
+      'claim',
+      'crag-v2'
+    )
+    expect(claimText).toContain('重建本机标识')
+    expect(claimText).toContain('凭订单号取回')
+    expect(claimText).toContain(reqId)
+
+    const geminiClaimText = describeClaimOrRedeemAuthForbidden(
+      new ApiError('auth_forbidden', 403, {
+        code: 'auth_forbidden',
+        details: { recovery: 'host_id_collision' },
+      }),
+      'claim',
+      'craggemini'
+    )
+    expect(geminiClaimText).toContain('CRAG Gemini')
+    expect(geminiClaimText).toContain('重建本机标识')
+    expect(geminiClaimText).toContain('凭订单号取回')
   })
 })

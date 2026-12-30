@@ -17,6 +17,9 @@ import {
   cragCredentialRecoveryFaults,
   cragOrderClaimErrors,
   cragSubscriptionErrors,
+  describeClaimOrRedeemAuthForbidden,
+  describeRebuildIdentityFailure,
+  extractCredentialRecovery,
 } from '@/features/vm/crag-subscription-errors'
 import {
   cragHostStatusQueryOptions,
@@ -72,21 +75,35 @@ const toolName = (tool: ShopTool) =>
   toolGroups.flatMap(([, items]) => items).find(([key]) => key === tool)?.[1] ??
   ''
 
-type Notice = { text: string; error?: true }
+type Notice = {
+  text: string
+  error?: true
+  action?: { label: string; onClick: () => void }
+}
 
 function ToolNotice({ notice }: { notice?: Notice }) {
   if (!notice) return null
   return (
-    <p
+    <div
       role={notice.error ? 'alert' : 'status'}
       className={
         notice.error
-          ? 'rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive'
-          : 'rounded-lg border border-ok-2 bg-ok-1 px-3 py-2 text-sm text-ok-3'
+          ? 'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive'
+          : 'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ok-2 bg-ok-1 px-3 py-2 text-sm text-ok-3'
       }
     >
-      {notice.text}
-    </p>
+      <p className='min-w-0 flex-1'>{notice.text}</p>
+      {notice.action ? (
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={notice.action.onClick}
+        >
+          {notice.action.label}
+        </Button>
+      ) : null}
+    </div>
   )
 }
 
@@ -322,16 +339,18 @@ function CragHostTool({
   tool,
   host,
   onUpdated,
+  onTool,
 }: {
   tool: HostTool
   host: UseQueryResult<CragHostStatus>
   onUpdated: () => void
+  onTool: (tool: ShopTool) => void
 }) {
   const qc = useQueryClient()
   const [confirmUpgrade, setConfirmUpgrade] = useState(false)
   const [upgradeFailed, setUpgradeFailed] = useState(false)
   const [code, setCode] = useState('')
-  const [notice, setNotice] = useState<{ text: string; error?: true }>()
+  const [notice, setNotice] = useState<Notice>()
   const [action, setAction] = useState<
     'redeem' | 'recover' | 'upgrade' | 'rebuild-identity' | 'claim' | 'unbind'
   >()
@@ -461,7 +480,28 @@ function CragHostTool({
             error.code === 'crag_subscription_host_package_changed'
         )
         setConfirmRecovery(false)
-        setNotice({ text: hostRedemptionError(error), error: true })
+        const recovery = extractCredentialRecovery(error)
+        if (
+          operation === 'redeem' &&
+          isApiError(error) &&
+          error.code === 'auth_forbidden' &&
+          (recovery === 'host_id_collision' || recovery === 'not_activated')
+        ) {
+          setNotice({
+            text: describeClaimOrRedeemAuthForbidden(
+              error,
+              'redeem',
+              'crag-v2'
+            ),
+            error: true,
+            action: {
+              label: '去重建本机标识',
+              onClick: () => onTool('identity'),
+            },
+          })
+        } else {
+          setNotice({ text: hostRedemptionError(error), error: true })
+        }
       }
     } finally {
       if (!handledByGemini) {
@@ -508,11 +548,12 @@ function CragHostTool({
       setConfirmRebuild(false)
       setRebuildError('')
       setNotice({
-        text: '已为本机重建设备标识。请重新提交原兑换码或使用原订单号迁移恢复订阅。',
+        text: '已为本机重建设备标识。请前往「凭订单号取回」输入原订单号恢复订阅，或前往「兑换码」重新提交原兑换码。',
+        action: { label: '去凭订单号取回', onClick: () => onTool('claim') },
       })
       onUpdated()
     } catch (error) {
-      setRebuildError(hostRedemptionError(error))
+      setRebuildError(describeRebuildIdentityFailure(error, 'crag-v2'))
     } finally {
       await qc.invalidateQueries({ queryKey })
       operating.current = false
@@ -553,14 +594,29 @@ function CragHostTool({
       }
       onUpdated()
     } catch (error) {
-      setNotice({
-        text:
-          (isApiError(error) &&
-            ((operation === 'claim' && cragOrderClaimErrors[error.code]) ||
-              cragSubscriptionErrors[error.code])) ||
-          '没有确认操作结果，请刷新本机订阅后核对，不要重复操作。',
-        error: true,
-      })
+      if (
+        operation === 'claim' &&
+        isApiError(error) &&
+        error.code === 'auth_forbidden'
+      ) {
+        setNotice({
+          text: describeClaimOrRedeemAuthForbidden(error, 'claim', 'crag-v2'),
+          error: true,
+          action: {
+            label: '去重建本机标识',
+            onClick: () => onTool('identity'),
+          },
+        })
+      } else {
+        setNotice({
+          text:
+            (isApiError(error) &&
+              ((operation === 'claim' && cragOrderClaimErrors[error.code]) ||
+                cragSubscriptionErrors[error.code])) ||
+            '没有确认操作结果，请前往「授权与内核文件」刷新本机订阅后核对，不要重复操作。',
+          error: true,
+        })
+      }
     } finally {
       setConfirmUnbind(false)
       setOrdersNoted(false)
@@ -889,7 +945,7 @@ function IdentityTool({
   return (
     <>
       <p className={bodyText}>
-        多台机器从同一个镜像克隆出来时会共用一个标识，授权服务分不清是哪一台。重建后，本机得到新的标识，再用原订单号或原兑换码恢复订阅。请先记下订单号。
+        多台机器从同一个镜像克隆出来时会共用一个标识，授权服务分不清是哪一台。重建后，本机得到新的标识，再前往「凭订单号取回」输入原订单号恢复订阅，或前往「兑换码」重新提交原兑换码。请先记下订单号。
       </p>
       {fault ? (
         <p role='alert' className='text-sm text-destructive'>
@@ -927,11 +983,7 @@ function GeminiHostTool({
   const qc = useQueryClient()
   const [code, setCode] = useState('')
   const [claimOrderId, setClaimOrderId] = useState('')
-  const [notice, setNotice] = useState<{
-    text: string
-    error?: true
-    collision?: true
-  }>()
+  const [notice, setNotice] = useState<Notice & { collision?: true }>()
   const [action, setAction] = useState<
     'sync' | 'redeem' | 'claim' | 'rebuild-identity'
   >()
@@ -987,12 +1039,11 @@ function GeminiHostTool({
       setRebuildError('')
       onUpdated()
       setNotice({
-        text: '已为本机重建 CRAG Gemini 设备标识。请重新提交原兑换码或使用原订单号取回订阅。',
+        text: '已为本机重建 CRAG Gemini 设备标识。请前往「凭订单号取回」输入原订单号取回订阅，或前往「兑换码」重新提交原兑换码。',
+        action: { label: '去凭订单号取回', onClick: () => onTool('claim') },
       })
     } catch (error) {
-      setRebuildError(
-        isApiError(error) ? error.message : '重建设备标识失败，请稍后重试。'
-      )
+      setRebuildError(describeRebuildIdentityFailure(error, 'craggemini'))
     } finally {
       operating.current = false
       setAction(undefined)
@@ -1034,24 +1085,36 @@ function GeminiHostTool({
         ? (error.details as
             { recovery?: unknown; authority_request_id?: unknown } | undefined)
         : undefined
+      const authForbidden = isApiError(error) && error.code === 'auth_forbidden'
       const collision =
-        isApiError(error) &&
-        error.code === 'auth_forbidden' &&
-        details?.recovery === 'host_id_collision'
+        authForbidden &&
+        (details?.recovery === 'host_id_collision' ||
+          details?.recovery === 'not_activated')
       const requestId =
         typeof details?.authority_request_id === 'string'
           ? `（请求 ID：${details.authority_request_id}）`
           : ''
       setNotice({
-        text: collision
-          ? `检测到本机 CRAG Gemini 设备标识与其他主机冲突（常见于克隆镜像未重置 machine-id）。请用「重建本机标识」后重新兑换。${requestId}`
+        text: authForbidden
+          ? describeClaimOrRedeemAuthForbidden(error, 'redeem', 'craggemini')
           : isApiError(error)
             ? `${error.message}${requestId}`
             : 'CRAG Gemini 兑换失败，请检查兑换码后重试。',
         error: true,
+        ...(authForbidden
+          ? {
+              action: {
+                label: '去重建本机标识',
+                onClick: () => onTool('identity'),
+              },
+            }
+          : {}),
         ...(collision ? { collision: true as const } : {}),
       })
     } finally {
+      await qc.invalidateQueries({
+        queryKey: geminiCragSubscriptionQueryOptions().queryKey,
+      })
       operating.current = false
       setAction(undefined)
     }
@@ -1077,20 +1140,42 @@ function GeminiHostTool({
       onUpdated()
       setNotice({ text: '已通过订单号将 CRAG Gemini 订阅取回到当前宿主机。' })
     } catch (error) {
-      setNotice({
-        text: isApiError(error)
-          ? error.message
-          : '无法通过该订单号取回 CRAG Gemini 订阅，请核对订单号后重试。',
-        error: true,
-      })
+      if (isApiError(error) && error.code === 'auth_forbidden') {
+        setNotice({
+          text: describeClaimOrRedeemAuthForbidden(
+            error,
+            'claim',
+            'craggemini'
+          ),
+          error: true,
+          collision: true,
+          action: {
+            label: '去重建本机标识',
+            onClick: () => onTool('identity'),
+          },
+        })
+      } else {
+        setNotice({
+          text: isApiError(error)
+            ? error.message
+            : '无法通过该订单号取回 CRAG Gemini 订阅，请核对订单号后重试。',
+          error: true,
+        })
+      }
     } finally {
+      await qc.invalidateQueries({
+        queryKey: geminiCragSubscriptionQueryOptions().queryKey,
+      })
       operating.current = false
       setAction(undefined)
     }
   }
 
-  const collision =
-    status?.credential_recovery === 'host_id_collision' || notice?.collision
+  const fault = status?.credential_recovery
+  const canRebuild =
+    fault === 'host_id_collision' ||
+    fault === 'not_activated' ||
+    !!notice?.collision
   let body: ReactNode
   if (tool === 'voucher')
     body = (
@@ -1172,13 +1257,14 @@ function GeminiHostTool({
     body = (
       <IdentityTool
         fault={
-          collision
-            ? cragCredentialRecoveryFaults.host_id_collision
-            : status?.credential_recovery
-              ? cragCredentialRecoveryFaults[status.credential_recovery]
+          fault
+            ? (cragCredentialRecoveryFaults[fault] ??
+              cragSubscriptionErrors.auth_forbidden)
+            : notice?.collision
+              ? cragCredentialRecoveryFaults.host_id_collision
               : undefined
         }
-        canRebuild={!!collision}
+        canRebuild={canRebuild}
         disabled={host.isFetching || !!action}
         onRebuild={() => {
           setRebuildError('')
@@ -1380,6 +1466,7 @@ export default function CragShopTools({
                   tool={tool}
                   host={host}
                   onUpdated={onHostChanged}
+                  onTool={onTool}
                 />
               )}
             </>

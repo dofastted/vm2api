@@ -529,6 +529,38 @@ impl HostSubscription {
         .await
     }
 
+    fn has_any_redemption_receipt(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.paths.private_dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                return false;
+            };
+            s.starts_with("redeemed-") && s.ends_with(".json")
+        })
+    }
+
+    /// Only an unactivated host that has never stored a local entitlement or redemption receipt
+    /// may automatically rebuild its identity once when the Authority explicitly rejects its
+    /// credential with HTTP 403 `auth_forbidden`.
+    fn can_auto_rebuild_for_auth_rejection(
+        &self,
+        previous: Option<&Previous>,
+        err: &CragError,
+    ) -> bool {
+        previous.is_none()
+            && !fsx::exists(&self.paths.entitlement_file)
+            && !self.has_any_redemption_receipt()
+            && err.code == "auth_forbidden"
+            && err.status == Some(403)
+            && matches!(
+                err.recovery.as_deref(),
+                Some("host_id_collision" | "not_activated")
+            )
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn redeem_with_collision_rebuild(
         &self,
@@ -548,8 +580,7 @@ impl HostSubscription {
             Err(e) => {
                 if renewal
                     || expected_host
-                    || e.code != "auth_forbidden"
-                    || e.recovery.as_deref() != Some("host_id_collision")
+                    || !self.can_auto_rebuild_for_auth_rejection(previous, &e)
                 {
                     return Err(e);
                 }
@@ -999,9 +1030,7 @@ impl HostSubscription {
             {
                 Ok(d) => d,
                 Err(e) => {
-                    if e.code != "auth_forbidden"
-                        || e.recovery.as_deref() != Some("host_id_collision")
-                    {
+                    if !self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) {
                         return Err(e);
                     }
                     let rebuilt = self.rebuild_device_identity("host_id_collision")?;
@@ -1466,5 +1495,301 @@ impl HostSubscription {
     /// `node_id` helper for callers.
     pub fn is_node_slot(vm: &Value) -> bool {
         vm_node(vm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::{MockFault, NOW_S, World};
+    use crate::js;
+
+    fn test_voucher(seed: u8) -> String {
+        format!("CRAGR1.{}", js::b64url(&[seed; 32]))
+    }
+
+    #[tokio::test]
+    async fn status_reports_credential_recovery_when_unactivated_host_gets_403() {
+        // Case 1: local has no entitlement, has saved host_id + credential, Authority returns 403.
+        let (world, sub, _, dir) = World::new("status-403-with-cred", vec![]);
+        let host_id = sub.identity().unwrap();
+        sub.credential(&host_id, true).unwrap();
+        world.forbid_host(&host_id);
+
+        let st = sub.status().await;
+        assert_eq!(st["state"], "unredeemed");
+        assert!(
+            matches!(
+                st["credential_recovery"].as_str(),
+                Some("not_activated" | "host_id_collision")
+            ),
+            "expected credential_recovery to report collision/not_activated, got: {st}"
+        );
+
+        // Case 2: local has no entitlement and no credential yet, Authority still rejects status with 403.
+        let (world2, sub2, _, dir2) = World::new("status-403-no-cred", vec![]);
+        let host_id2 = sub2.identity().unwrap();
+        world2.forbid_host(&host_id2);
+
+        let st2 = sub2.status().await;
+        assert_eq!(st2["state"], "unredeemed");
+        assert!(
+            matches!(
+                st2["credential_recovery"].as_str(),
+                Some("not_activated" | "host_id_collision")
+            ),
+            "expected credential_recovery without local cred on 403, got: {st2}"
+        );
+
+        // Case 3: 404 / 503 / 429 must NOT set credential_recovery.
+        for fault in [
+            MockFault::Http(404, Some("not_found")),
+            MockFault::Http(503, None),
+            MockFault::Http(429, None),
+            MockFault::Network,
+        ] {
+            world2.set_fault(Some(fault));
+            let st_err = sub2.status().await;
+            assert!(
+                st_err.get("credential_recovery").is_none(),
+                "non-403 error must not report credential_recovery: {st_err}"
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_by_order_auto_rebuilds_once_for_unactivated_host_on_403() {
+        let (world, sub, _, dir) = World::new("claim-403-auto-rebuild", vec![]);
+        let old_host_id = sub.identity().unwrap();
+        sub.credential(&old_host_id, true).unwrap();
+        world.forbid_host(&old_host_id);
+
+        let out = sub
+            .claim_by_order("ord_collision_test_1")
+            .await
+            .expect("unactivated host should auto-rebuild identity once and succeed");
+        let new_host_id = sub.identity().unwrap();
+        assert_ne!(new_host_id, old_host_id);
+        assert_eq!(out["state"], "active");
+        assert_eq!(out["host_id"], new_host_id);
+
+        let claim_calls: Vec<(String, String)> = world
+            .call_hosts()
+            .into_iter()
+            .filter(|(action, _)| action == "claim-by-order")
+            .collect();
+        assert_eq!(claim_calls.len(), 2);
+        assert_eq!(claim_calls[0].1, old_host_id);
+        assert_eq!(claim_calls[1].1, new_host_id);
+
+        // If the retry ALSO returns 403, stop after one retry (no loop).
+        let (world2, sub2, _, dir2) = World::new("claim-403-retry-fails", vec![]);
+        let initial_host_id = sub2.identity().unwrap();
+        sub2.credential(&initial_host_id, true).unwrap();
+        world2.reject_all_forbidden(true);
+
+        let err = sub2
+            .claim_by_order("ord_collision_test_2")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "auth_forbidden");
+        let claim_calls2: Vec<_> = world2
+            .call_hosts()
+            .into_iter()
+            .filter(|(action, _)| action == "claim-by-order")
+            .collect();
+        assert_eq!(claim_calls2.len(), 2, "must retry at most once");
+        assert_ne!(claim_calls2[0].1, claim_calls2[1].1);
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn redeem_auto_rebuilds_once_for_unactivated_host_on_403() {
+        let (world, sub, _, dir) = World::new("redeem-403-auto-rebuild", vec![]);
+        let old_host_id = sub.identity().unwrap();
+        sub.credential(&old_host_id, true).unwrap();
+        world.forbid_host(&old_host_id);
+
+        let out = sub
+            .redeem(&test_voucher(9), false, None, None)
+            .await
+            .expect("unactivated host redeem should auto-rebuild once and succeed")
+            .unwrap();
+        let new_host_id = sub.identity().unwrap();
+        assert_ne!(new_host_id, old_host_id);
+        assert_eq!(out["state"], "active");
+        assert_eq!(out["host_id"], new_host_id);
+
+        let redeem_calls: Vec<(String, String)> = world
+            .call_hosts()
+            .into_iter()
+            .filter(|(action, _)| action == "redeem")
+            .collect();
+        assert_eq!(redeem_calls.len(), 2);
+        assert_eq!(redeem_calls[0].1, old_host_id);
+        assert_eq!(redeem_calls[1].1, new_host_id);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_with_existing_entitlement_never_auto_rebuilds_on_403() {
+        for (name, expires_s) in [
+            ("active-entitlement", Some(NOW_S + 86_400)),
+            ("expired-entitlement", Some(NOW_S - 60)),
+        ] {
+            let (world, sub, _, dir) = World::new(&format!("keep-id-{name}"), vec![]);
+            let host_id = sub.identity().unwrap();
+            world.credit(2);
+            world.set_expires_s(expires_s);
+            sub.claim_by_order("ord_initial_1").await.unwrap();
+            let entitlement_before =
+                std::fs::read_to_string(&sub.paths().entitlement_file).unwrap();
+            let cred_before = std::fs::read_to_string(&sub.paths().key_file).unwrap();
+
+            // Now Authority rejects both requests and /recover with 403 -> recovery = host_id_collision.
+            world.clear_calls();
+            world.forbid_host(&host_id);
+
+            let claim_err = sub.claim_by_order("ord_second_2").await.unwrap_err();
+            assert_eq!(claim_err.code, "auth_forbidden");
+            assert_eq!(claim_err.recovery.as_deref(), Some("host_id_collision"));
+            assert_eq!(
+                sub.identity().unwrap(),
+                host_id,
+                "claim_by_order must NEVER auto-rebuild when local entitlement exists ({name})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sub.paths().entitlement_file).unwrap(),
+                entitlement_before
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sub.paths().key_file).unwrap(),
+                cred_before
+            );
+
+            let redeem_err = sub
+                .redeem(&test_voucher(11), false, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(redeem_err.code, "auth_forbidden");
+            assert_eq!(redeem_err.recovery.as_deref(), Some("host_id_collision"));
+            assert_eq!(
+                sub.identity().unwrap(),
+                host_id,
+                "redeem must NEVER auto-rebuild when local entitlement exists ({name})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sub.paths().entitlement_file).unwrap(),
+                entitlement_before
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn non_auth_errors_never_trigger_auto_rebuild() {
+        for (idx, fault) in [
+            MockFault::Network,
+            MockFault::Http(429, None),
+            MockFault::Http(500, None),
+            MockFault::Http(502, None),
+            MockFault::Http(503, None),
+            MockFault::Http(404, Some("not_found")),
+            MockFault::Http(404, Some("redeem_unavailable")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (world, sub, _, dir) = World::new(&format!("no-rebuild-non-403-{idx}"), vec![]);
+            let host_id = sub.identity().unwrap();
+            let cred_before = sub.credential(&host_id, true).unwrap();
+            world.set_fault(Some(fault.clone()));
+
+            assert!(sub.claim_by_order("ord_fault_test").await.is_err());
+            assert_eq!(sub.identity().unwrap(), host_id, "claim fault: {fault:?}");
+            assert_eq!(
+                sub.credential(&host_id, false).unwrap(),
+                cred_before,
+                "claim cred fault: {fault:?}"
+            );
+            assert_eq!(
+                world
+                    .call_hosts()
+                    .iter()
+                    .filter(|(a, _)| a == "claim-by-order")
+                    .count(),
+                1,
+                "claim must not retry on {fault:?}"
+            );
+
+            world.clear_calls();
+            assert!(
+                sub.redeem(&test_voucher(13), false, None, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(sub.identity().unwrap(), host_id, "redeem fault: {fault:?}");
+            assert_eq!(
+                sub.credential(&host_id, false).unwrap(),
+                cred_before,
+                "redeem cred fault: {fault:?}"
+            );
+            assert_eq!(
+                world
+                    .call_hosts()
+                    .iter()
+                    .filter(|(a, _)| a == "redeem")
+                    .count(),
+                1,
+                "redeem must not retry on {fault:?}"
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_rebuild_changes_identity_without_saved_host_file_and_keeps_gemini_dir_isolated()
+    {
+        let (world, sub, _, dir) = World::new("manual-rebuild-isolation", vec![]);
+        let gemini_pub = dir.join("crag-gemini-subscription").join("public");
+        let gemini_priv = dir.join("crag-gemini-subscription").join("private");
+        std::fs::create_dir_all(&gemini_pub).unwrap();
+        std::fs::create_dir_all(&gemini_priv).unwrap();
+        let gemini_host_file = gemini_pub.join("host_id");
+        let gemini_cred_file = gemini_priv.join("credential");
+        std::fs::write(&gemini_host_file, "a".repeat(64)).unwrap();
+        std::fs::write(&gemini_cred_file, "gemini-cred-marker").unwrap();
+
+        let original_host_id = sub.identity().unwrap();
+        assert!(!sub.host_file_present().unwrap());
+        world.forbid_host(&original_host_id);
+
+        let rebuilt = sub.rebuild_identity().await.unwrap();
+        let new_host_id = sub.identity().unwrap();
+        assert_ne!(
+            new_host_id, original_host_id,
+            "rebuild must generate a different host_id even before host_file was saved"
+        );
+        assert_eq!(rebuilt["host_id"], new_host_id);
+        assert!(rebuilt.get("credential_recovery").is_none());
+
+        // CRAG Gemini files must be completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(&gemini_host_file).unwrap(),
+            "a".repeat(64)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&gemini_cred_file).unwrap(),
+            "gemini-cred-marker"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -213,6 +213,7 @@ pub struct GeminiCragSubscription {
     auto_bind_backoff: Mutex<HashMap<String, i64>>,
     deferred_flush_backoff_until: Mutex<i64>,
     last_expiry_refresh: Mutex<Option<(String, i64)>>,
+    last_credential_recovery: Mutex<Option<(String, String)>>,
 }
 
 /// What `syncFromAuthorityLocked` returns.
@@ -287,6 +288,7 @@ impl GeminiCragSubscription {
             auto_bind_backoff: Mutex::new(HashMap::new()),
             deferred_flush_backoff_until: Mutex::new(0),
             last_expiry_refresh: Mutex::new(None),
+            last_credential_recovery: Mutex::new(None),
         })
     }
 
@@ -423,6 +425,44 @@ impl GeminiCragSubscription {
                 self.package_authority()
             }
         }
+    }
+
+    fn record_credential_recovery(&self, host_id: &str, recovery: Option<&str>) {
+        let mut slot = self.last_credential_recovery.lock();
+        match recovery.filter(|r| !r.is_empty() && *r != "unavailable") {
+            Some(r) => *slot = Some((host_id.to_owned(), r.to_owned())),
+            None => {
+                if slot.as_ref().is_some_and(|(h, _)| h == host_id) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn remembered_credential_recovery(&self, host_id: &str) -> Option<String> {
+        self.last_credential_recovery
+            .lock()
+            .as_ref()
+            .filter(|(h, _)| h == host_id)
+            .map(|(_, r)| r.clone())
+    }
+
+    /// Only an unactivated Gemini host with no local entitlement file may automatically rebuild
+    /// its identity once when the Authority explicitly rejects its credential with HTTP 403
+    /// `auth_forbidden`.
+    fn can_auto_rebuild_for_auth_rejection(
+        &self,
+        previous: Option<&Local>,
+        err: &PanelError,
+    ) -> bool {
+        previous.is_none()
+            && !self.paths.entitlement().exists()
+            && err.code() == "auth_forbidden"
+            && err.status() == Some(403)
+            && matches!(
+                err.recovery.as_deref(),
+                Some("host_id_collision" | "not_activated")
+            )
     }
 
     /// `readLocalEntitlement(authority)`.
@@ -982,17 +1022,20 @@ impl GeminiCragSubscription {
                 let c = self.resolve_credential(&host_id, true)?;
                 let mut b = Map::new();
                 b.insert("entitlement".into(), Value::from(l.code.as_str()));
-                if self
+                if let Err(e) = self
                     .call_authority("recover", &host_id, Some(&c), b, false)
                     .await
-                    .is_err()
                 {
+                    let recovery = recovery_of(&e);
+                    if let Some(r) = recovery.as_deref() {
+                        self.record_credential_recovery(&host_id, Some(r));
+                    }
                     return Ok(Synced {
                         host_id,
                         local,
                         remote: None,
                         cleared_orphan: false,
-                        credential_recovery: None,
+                        credential_recovery: recovery,
                     });
                 }
                 cred = Some(c);
@@ -1268,6 +1311,7 @@ impl GeminiCragSubscription {
             )
             .await;
         let recovery = rec.or(synced.credential_recovery.clone());
+        self.record_credential_recovery(&host, recovery.as_deref());
         let status = self.format_status(
             Some(&host),
             Some(&authority),
@@ -1324,6 +1368,7 @@ impl GeminiCragSubscription {
             return Ok(no());
         }
         let synced = self.sync_locked(&authority).await?;
+        self.record_credential_recovery(&synced.host_id, synced.credential_recovery.as_deref());
         let status = self.format_status(
             Some(&synced.host_id),
             Some(&authority),
@@ -1370,6 +1415,7 @@ impl GeminiCragSubscription {
                 )
                 .await;
             let recovery = rec.or(synced.credential_recovery.clone());
+            self.record_credential_recovery(&host, recovery.as_deref());
             return Ok(self.format_status(
                 Some(&host),
                 Some(&authority),
@@ -1380,7 +1426,32 @@ impl GeminiCragSubscription {
         }
         let host = self.resolve_host_id(false)?;
         let local = self.read_local(&authority)?;
-        Ok(self.format_status(Some(&host), Some(&authority), local.as_ref(), None, None))
+        let mut recovery = self.remembered_credential_recovery(&host);
+        if local.is_none() && !self.has_sync_marker() && !self.busy.load(Ordering::Acquire) {
+            if let Some(cred) = self.stored_credential() {
+                match self
+                    .call_authority("status", &host, Some(&cred), Map::new(), false)
+                    .await
+                {
+                    Ok(_) => {
+                        self.record_credential_recovery(&host, None);
+                        recovery = None;
+                    }
+                    Err(e) if e.code() == "auth_forbidden" => {
+                        self.record_credential_recovery(&host, Some("host_id_collision"));
+                        recovery = Some("host_id_collision".to_owned());
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(self.format_status(
+            Some(&host),
+            Some(&authority),
+            local.as_ref(),
+            None,
+            recovery.as_deref(),
+        ))
     }
 
     /// Fetch the host's rights from the Authority and store them. `Ok` only when the Authority
@@ -1431,24 +1502,58 @@ impl GeminiCragSubscription {
         }
         let _g = self.lock()?;
         let authority = self.ensure_package_authority().await?;
-        let host = self.resolve_host_id(true)?;
-        let cred = self.resolve_credential(&host, true)?;
-        let previous = self.read_local(&authority)?;
+        let mut host = self.resolve_host_id(true)?;
+        let mut cred = self.resolve_credential(&host, true)?;
+        let mut previous = self.read_local(&authority)?;
         publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
-        let res: GResult<Value> = async {
-            let mut body = Map::new();
-            body.insert("redemption_code".into(), Value::from(code.as_str()));
-            body.insert(
+        let body = |a: &PackageAuthority| {
+            let mut m = Map::new();
+            m.insert("redemption_code".into(), Value::from(code.as_str()));
+            m.insert(
                 "issuer_public_key_id".into(),
-                Value::from(authority.issuer_id.as_str()),
+                Value::from(a.issuer_id.as_str()),
             );
-            body.insert(
+            m.insert(
                 "payload_key_id".into(),
-                Value::from(authority.payload_key_id.as_str()),
+                Value::from(a.payload_key_id.as_str()),
             );
-            let data = self
-                .call_authority_recovering("redeem", &host, &cred, body, previous.as_ref())
-                .await?;
+            m
+        };
+        let res: GResult<Value> = async {
+            let data = match self
+                .call_authority_recovering(
+                    "redeem",
+                    &host,
+                    &cred,
+                    body(&authority),
+                    previous.as_ref(),
+                )
+                .await
+            {
+                Ok(d) => d,
+                Err(e) if self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) => {
+                    host = self.rebuild_local_identity()?;
+                    previous = None;
+                    cred = self.resolve_credential(&host, true)?;
+                    publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
+                    self.call_authority("redeem", &host, Some(&cred), body(&authority), false)
+                        .await
+                        .inspect_err(|retry_err| {
+                            if retry_err.code() == "auth_forbidden" {
+                                self.record_credential_recovery(&host, Some("host_id_collision"));
+                            }
+                        })?
+                }
+                Err(e) => {
+                    if e.code() == "auth_forbidden" {
+                        self.record_credential_recovery(
+                            &host,
+                            e.recovery.as_deref().or(Some("host_id_collision")),
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             let ent = data
                 .get("entitlement")
                 .and_then(Value::as_str)
@@ -1463,6 +1568,7 @@ impl GeminiCragSubscription {
             }
             publish(&self.paths.entitlement(), &format!("{ent}\n"), 0o644, false)?;
             remove(&self.paths.sync_marker());
+            self.record_credential_recovery(&host, None);
             self.auto_bind_backoff.lock().clear();
             let l = Local {
                 host_id: host.clone(),
@@ -2001,9 +2107,15 @@ impl GeminiCragSubscription {
     /// `rebuildLocalIdentity()`.
     fn rebuild_local_identity(&self) -> GResult<String> {
         self.ensure_storage()?;
-        let mut b = [0u8; 16];
-        let _ = getrandom::getrandom(&mut b);
-        let next = sha256_hex(format!("{HOST_DOMAIN}{}", hex::encode(b)).as_bytes());
+        let previous = self.resolve_host_id(false).ok();
+        let next = loop {
+            let mut b = [0u8; 16];
+            let _ = getrandom::getrandom(&mut b);
+            let candidate = sha256_hex(format!("{HOST_DOMAIN}{}", hex::encode(b)).as_bytes());
+            if previous.as_deref() != Some(candidate.as_str()) {
+                break candidate;
+            }
+        };
         for f in [
             self.paths.entitlement(),
             self.paths.sync_marker(),
@@ -2016,6 +2128,7 @@ impl GeminiCragSubscription {
         self.auto_bind_backoff.lock().clear();
         *self.deferred_flush_backoff_until.lock() = 0;
         *self.last_expiry_refresh.lock() = None;
+        *self.last_credential_recovery.lock() = None;
         Ok(next)
     }
 
@@ -2154,11 +2267,7 @@ impl GeminiCragSubscription {
                 .await
             {
                 Ok(d) => d,
-                Err(e)
-                    if e.code() == "auth_forbidden"
-                        && e.recovery.as_deref() == Some("host_id_collision")
-                        && previous.is_none() =>
-                {
+                Err(e) if self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) => {
                     host = self.rebuild_local_identity()?;
                     previous = None;
                     cred = self.resolve_credential(&host, true)?;
@@ -2170,9 +2279,22 @@ impl GeminiCragSubscription {
                         body(&authority),
                         false,
                     )
-                    .await?
+                    .await
+                    .inspect_err(|retry_err| {
+                        if retry_err.code() == "auth_forbidden" {
+                            self.record_credential_recovery(&host, Some("host_id_collision"));
+                        }
+                    })?
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if e.code() == "auth_forbidden" {
+                        self.record_credential_recovery(
+                            &host,
+                            e.recovery.as_deref().or(Some("host_id_collision")),
+                        );
+                    }
+                    return Err(e);
+                }
             };
             let ent = data
                 .get("entitlement")
@@ -2189,6 +2311,7 @@ impl GeminiCragSubscription {
             }
             publish(&self.paths.entitlement(), &format!("{ent}\n"), 0o644, false)?;
             remove(&self.paths.sync_marker());
+            self.record_credential_recovery(&host, None);
             self.auto_bind_backoff.lock().clear();
             let l = Local {
                 host_id: host.clone(),

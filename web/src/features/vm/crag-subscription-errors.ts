@@ -1,3 +1,5 @@
+import { isApiError } from '@/lib/api'
+
 /**
  * 宿主订阅（按槽位计）相关错误码的唯一文案表。
  *
@@ -24,6 +26,15 @@ export const cragSubscriptionErrors: Record<string, string> = {
   crag_subscription_target_changed: '目标槽或内核已变化，请核对后重试。',
   crag_subscription_sync_pending:
     '上次订阅变更尚未同步。请先点「继续同步」完成，再进行新的绑定或兑换。',
+  crag_subscription_busy: '另一项宿主订阅操作正在处理，请稍后再试。',
+  crag_subscription_origin_denied:
+    '当前页面来源校验未通过，请刷新面板或检查反向代理 Host / Origin 配置后重试。',
+  crag_subscription_host_package_unready:
+    '请先在「授权与内核文件」拉取可信 CRAG 发行包后再试。',
+  crag_subscription_storage_unavailable:
+    '本机订阅数据目录不可读写或权限异常，请检查宿主数据目录权限后重试。',
+  crag_subscription_host_identity_unavailable:
+    '当前环境无法读取宿主机标识来源，请检查宿主机 machine-id 配置后重试。',
   crag_subscription_authority_unavailable:
     '尚未确认操作结果，请在同一目标槽重试，不必重新购买。',
   payload_key_unknown:
@@ -80,9 +91,107 @@ export const cragOrderClaimErrors: Record<string, string> = {
  */
 export const cragCredentialRecoveryFaults: Record<string, string> = {
   host_id_collision:
-    '本机的设备标识与另一台设备相同，授权服务因此不接受本机凭据。常见于从同一镜像克隆、未重置 /etc/machine-id 的 VPS。',
+    '本机的设备标识与另一台设备相同，授权服务因此不接受本机凭据。常见于从同一镜像克隆、未重置 /etc/machine-id 的 VPS。请点击「重建本机标识」生成新标识，完成后前往「凭订单号取回」输入原订单号恢复订阅。',
   failed: '本机凭据未能自动换回，授权服务仍不接受。已运行的槽不受影响。',
-  not_activated: '本机没有可用于证明归属的授权记录，请先完成兑换。',
+  not_activated:
+    '授权服务拒绝了本机凭据，且本机没有本地授权记录（常见于从同一镜像克隆、共用设备标识，或重置数据目录后丢失原凭据）。请点击「重建本机标识」生成新标识，完成后前往「凭订单号取回」输入原订单号恢复订阅。',
+}
+
+const AUTHORITY_REQUEST_ID_RE =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
+
+const RAW_CODE_MESSAGE_RE = /^(?:[a-z0-9_.-]+|HTTP\s+\d{3})$/i
+
+export function extractAuthorityRequestId(error: unknown): string | undefined {
+  if (!isApiError(error)) return undefined
+  const id = (error.details as { authority_request_id?: unknown } | undefined)
+    ?.authority_request_id
+  return typeof id === 'string' && AUTHORITY_REQUEST_ID_RE.test(id)
+    ? id
+    : undefined
+}
+
+export function extractCredentialRecovery(
+  error: unknown
+): CragOrderActivationRecovery | undefined {
+  if (!isApiError(error)) return undefined
+  const recovery = (error.details as { recovery?: unknown } | undefined)
+    ?.recovery
+  return recovery === 'host_id_collision' ||
+    recovery === 'not_activated' ||
+    recovery === 'failed'
+    ? recovery
+    : undefined
+}
+
+export function describeRebuildIdentityFailure(
+  error: unknown,
+  product: 'crag-v2' | 'craggemini' = 'crag-v2'
+): string {
+  const label =
+    product === 'craggemini' ? 'CRAG Gemini 设备标识' : '本机设备标识'
+  if (isApiError(error)) {
+    switch (error.code) {
+      case 'forbidden':
+        return `当前账号没有管理员权限，无法重建${label}。请使用管理员账号重新登录后，再打开「重建本机标识」重试。`
+      case 'crag_subscription_origin_denied':
+        return `当前页面来源校验未通过，重建${label}请求被拒绝。请刷新面板页面或检查反向代理 Host / Origin 配置后，重新点击「重建本机标识」。`
+      case 'crag_subscription_busy':
+      case 'gemini_subscription_busy':
+        return `当前有另一项订阅操作正在执行，暂无法重建${label}。请等待几秒后，重新点击「重建本机标识」。`
+      case 'crag_subscription_storage_unavailable':
+        return `本机订阅数据目录不可写或权限异常，无法保存新的${label}。请检查宿主机订阅数据目录权限后，回到「重建本机标识」重试。`
+      case 'crag_subscription_host_identity_unavailable':
+        return `当前环境无法读取可用的宿主机标识来源，无法生成新的${label}。请检查宿主机 machine-id 配置后，回到「重建本机标识」重试。`
+      case 'license_invalid':
+      case 'license_unconfigured':
+        return `本机订阅存储目录或授权配置异常，无法写入新的${label}。请检查数据目录权限与宿主配置后，回到「重建本机标识」重试。`
+      case 'crag_subscription_sync_pending':
+      case 'gemini_subscription_sync_pending':
+        return `上一笔订阅变更尚未同步完成。请先前往「授权与内核文件」点击「继续同步」，完成后再回到「重建本机标识」重试。`
+      default: {
+        const msg = error.message.trim()
+        const readable =
+          msg.length > 0 && msg !== error.code && !RAW_CODE_MESSAGE_RE.test(msg)
+        if (readable) {
+          return `重建${label}失败：${msg}。请先前往「授权与内核文件」刷新本机订阅，确认状态后再重试。`
+        }
+        const detail = error.status
+          ? `服务返回 HTTP ${error.status}${error.code ? `（${error.code}）` : ''}`
+          : error.code
+            ? `服务返回异常（${error.code}）`
+            : '服务未返回有效结果'
+        return `重建${label}失败：${detail}。请先前往「授权与内核文件」刷新本机订阅或检查宿主日志后重试。`
+      }
+    }
+  }
+  const reason = error instanceof Error ? error.message.trim() : ''
+  if (reason) {
+    return `重建${label}失败：无法连接面板服务（${reason}）。请检查网络连接或服务状态后，重新点击「重建本机标识」。`
+  }
+  return `重建${label}失败：未能收到服务响应。请先前往「授权与内核文件」刷新本机订阅，确认状态后再重试。`
+}
+
+export function describeClaimOrRedeemAuthForbidden(
+  error: unknown,
+  action: 'claim' | 'redeem',
+  product: 'crag-v2' | 'craggemini' = 'crag-v2'
+): string {
+  const productLabel = product === 'craggemini' ? 'CRAG Gemini ' : ''
+  const recovery = extractCredentialRecovery(error)
+  const requestId = extractAuthorityRequestId(error)
+  const reqSuffix = requestId ? `（请求 ID：${requestId}）` : ''
+  const nextStep =
+    action === 'claim'
+      ? '请先前往高级工具中的「重建本机标识」生成新标识，完成后再回到「凭订单号取回」输入原订单号重试。'
+      : '请先前往高级工具中的「重建本机标识」生成新标识，完成后再回到「兑换码」重新提交原兑换码，或改用「凭订单号取回」。'
+  if (recovery === 'host_id_collision') {
+    return `授权服务拒绝了本机 ${productLabel}凭据：检测到本机设备标识与另一台主机冲突（常见于克隆镜像未重置 /etc/machine-id）。${nextStep}${reqSuffix}`
+  }
+  if (recovery === 'not_activated') {
+    return `授权服务拒绝了本机 ${productLabel}凭据（本机尚无本地授权记录，常见于克隆镜像共用设备标识或重置数据目录后丢失原凭据）。${nextStep}${reqSuffix}`
+  }
+  return `授权服务拒绝了本机 ${productLabel}凭据。${nextStep}${reqSuffix}`
 }
 
 export type CragOrderActivationRecovery =
