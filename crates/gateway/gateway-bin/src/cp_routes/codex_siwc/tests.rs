@@ -290,6 +290,23 @@ impl Fixture {
         );
     }
 
+    fn clear_no_credential_marker(&self, vm_id: &str) {
+        let patched = self
+            .rt
+            .vm_store
+            .patch(vm_id, |record| {
+                vm2_slot::schedule_state::apply_clear_unschedulable(
+                    record,
+                    "credential_import",
+                    CpRoutesState::now_ms(),
+                )
+                .expect("credential import may clear the onboarding marker");
+                vm2_slot::vm_file::Patch::Mutated
+            })
+            .expect("clear the onboarding marker");
+        assert!(patched.is_some(), "the fixture VM must exist");
+    }
+
     /// Rewrite the stored credential, e.g. to age it.
     fn edit_stored(&self, vm_id: &str, edit: impl FnOnce(&mut Credential)) {
         let mut cred = self.stored(vm_id);
@@ -965,6 +982,7 @@ async fn inference_auth_failure_keeps_a_dual_credential_slot_schedulable() {
         &[json!({"access_token":"codex-at", "refresh_token":"codex-rt"})],
     )
     .unwrap();
+    f.clear_no_credential_marker("vm-c-01");
     f.set_test_proxy("vm-c-01");
 
     f.siwc.report_inference_error(
