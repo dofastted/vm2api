@@ -1676,6 +1676,7 @@ fn parse_responses_input_items(
             }
             "input_image" | "output_image" | "input_file" | "input_audio" | "output_audio"
             | "audio_url" | "video_url" | "input_video" => {
+                validate_responses_media_part(itype, iobj)?;
                 if let Some(media) = parse_responses_media_part(itype, iobj) {
                     req.items.push(FlatItem {
                         turn_index: 0,
@@ -2015,6 +2016,39 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
     }
 }
 
+fn validate_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Result<(), WireError> {
+    if ptype != "input_file" {
+        return Ok(());
+    }
+    let filename = pobj.get("filename").and_then(Value::as_str);
+    let raw = pobj
+        .get("file_url")
+        .or_else(|| pobj.get("file_data"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    if !gateway_ir::is_local_file_reference(raw) {
+        return Ok(());
+    }
+    let looks_like_pdf = |value: &str| {
+        value
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+    };
+    if filename.is_some_and(looks_like_pdf) || looks_like_pdf(raw) {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local PDF input_file references are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_responses_message_content(
     role: FlatRole,
     content: Option<&Value>,
@@ -2097,6 +2131,7 @@ fn parse_responses_message_content(
                     }
                     "input_image" | "output_image" | "input_file" | "input_audio"
                     | "output_audio" | "audio_url" | "video_url" | "input_video" => {
+                        validate_responses_media_part(ptype, pobj)?;
                         if let Some(media) = parse_responses_media_part(ptype, pobj) {
                             req.items.push(FlatItem {
                                 turn_index: 0,
@@ -2110,7 +2145,7 @@ fn parse_responses_message_content(
                             });
                         }
                     }
-                    "resource" => {
+                    "resource" | "resource_link" => {
                         if let Some(media) = parse_inline_document_resource(pobj)? {
                             req.items.push(FlatItem {
                                 turn_index: 0,
@@ -2208,11 +2243,14 @@ fn extract_responses_tool_output(
                     if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                         texts.push(t.to_owned());
                     }
-                } else if let Some(media) = parse_responses_media_part(ptype, pobj) {
-                    attachments.push(media);
-                } else if ptype == "resource" {
-                    if let Some(media) = parse_inline_document_resource(pobj)? {
+                } else {
+                    validate_responses_media_part(ptype, pobj)?;
+                    if let Some(media) = parse_responses_media_part(ptype, pobj) {
                         attachments.push(media);
+                    } else if matches!(ptype, "resource" | "resource_link") {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            attachments.push(media);
+                        }
                     }
                 }
             }

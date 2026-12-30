@@ -38,20 +38,14 @@ pub(super) fn is_model_only_from_overlay(
         || gap_canonical_model.is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
 }
 
-fn gemini_model_supports_native_pdf(model: &str) -> bool {
+pub(super) fn gemini_model_supports_native_pdf(model: &str) -> bool {
     let bare = model
         .trim()
         .rsplit('/')
         .next()
         .unwrap_or(model.trim())
         .to_ascii_lowercase();
-    (bare.starts_with("gemini-")
-        || bare.starts_with("anti-claude-")
-        || bare.starts_with("ag-")
-        || bare.starts_with("antigravity-")
-        || bare.starts_with("nano-banana-"))
-        && !bare.contains("image")
-        && !bare.contains("nano-banana")
+    bare.starts_with("gemini-") && !bare.contains("image") && !bare.contains("nano-banana")
 }
 
 // Only inline text history can move without resolving response, tool or file ownership.
@@ -1033,6 +1027,20 @@ impl FailoverRunner {
                     },
                 ));
             }
+            if has_inline_pdf
+                && worker_caps.and_then(|caps| caps.native_pdf_runtime_ready) == Some(false)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker reports native_pdf_runtime_ready=false".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
             if has_inline_pdf && worker_caps.and_then(|caps| caps.native_pdf_v1) != Some(true) {
                 return Err((
                     "unsupported_media_type",
@@ -1644,6 +1652,7 @@ impl FailoverRunner {
     pub(super) async fn normalize_and_materialize_request(
         &self,
         parsed_inbound: &ParsedInbound,
+        target_channel: TargetChannel,
         headers: &HeaderMap,
         previous_metadata: Option<&super::session_stores::ResponseMetadata>,
         materialize_images_cfg: bool,
@@ -1666,8 +1675,15 @@ impl FailoverRunner {
         {
             parsed.after_parse();
         }
-        gateway_proto::wire::validate_inline_pdf_request(&parsed)
-            .map_err(Step2NormalizeAbort::ParseError)?;
+        if matches!(
+            target_channel,
+            TargetChannel::GeminiCrag
+                | TargetChannel::GoogleAiPlan
+                | TargetChannel::ApiDirect(WireProtocol::Gemini)
+        ) {
+            gateway_proto::wire::validate_inline_pdf_request(&mut parsed)
+                .map_err(Step2NormalizeAbort::ParseError)?;
+        }
         // Step 2b: the `claude-translation` plugin may rewrite the current user turn. It runs before
         // the image fetch so neither waits on the other, and inside the gateway's own deadline.
         // When the slot's native redaction is on, the redactor stays between the plugin and its

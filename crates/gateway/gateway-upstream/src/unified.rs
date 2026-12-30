@@ -1794,6 +1794,7 @@ impl FailoverRunner {
                 match self
                     .normalize_and_materialize_request(
                         &parsed_inbound,
+                        target_channel,
                         &ctx.headers,
                         previous_metadata.as_ref(),
                         materialize_images_cfg,

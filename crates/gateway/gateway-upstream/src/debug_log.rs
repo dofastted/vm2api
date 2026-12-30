@@ -477,12 +477,35 @@ pub fn redact_pdf_payloads(value: &Value) -> Value {
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
     }
 
-    fn recurse(value: &Value, inherited_pdf: bool) -> Value {
+    fn is_pdf_data_url(value: &Value) -> bool {
+        let Some(raw) = value.as_str() else {
+            return false;
+        };
+        let Some((scheme, rest)) = raw.split_once(':') else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("data") {
+            return false;
+        }
+        let Some((metadata, _)) = rest.split_once(',') else {
+            return false;
+        };
+        let mut parts = metadata.split(';');
+        parts.next().is_some_and(|mime| {
+            mime.trim().eq_ignore_ascii_case("application/pdf")
+                && parts.any(|part| part.trim().eq_ignore_ascii_case("base64"))
+        })
+    }
+
+    fn recurse(value: &Value, inherited_pdf: bool, depth: usize) -> Value {
+        if depth >= REDACT_MAX_DEPTH {
+            return Value::String("[REDACTED MAX DEPTH]".to_owned());
+        }
         match value {
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|item| recurse(item, inherited_pdf))
+                    .map(|item| recurse(item, inherited_pdf, depth + 1))
                     .collect(),
             ),
             Value::Object(map) => {
@@ -493,15 +516,16 @@ pub fn redact_pdf_payloads(value: &Value) -> Value {
                     || map.get("type").and_then(Value::as_str) == Some("resource");
                 let mut out = Map::with_capacity(map.len());
                 for (key, child) in map {
-                    let redact =
-                        (own_pdf && matches!(key.as_str(), "data" | "blob")) || key == "file_data";
+                    let redact = (own_pdf && matches!(key.as_str(), "data" | "blob"))
+                        || key == "file_data"
+                        || (key == "file_url" && is_pdf_data_url(child));
                     if redact && child.is_string() {
                         out.insert(
                             key.clone(),
                             Value::String("[REDACTED PDF BASE64]".to_owned()),
                         );
                     } else {
-                        out.insert(key.clone(), recurse(child, own_pdf));
+                        out.insert(key.clone(), recurse(child, own_pdf, depth + 1));
                     }
                 }
                 Value::Object(out)
@@ -510,7 +534,7 @@ pub fn redact_pdf_payloads(value: &Value) -> Value {
         }
     }
 
-    recurse(value, false)
+    recurse(value, false, 0)
 }
 
 fn sanitize_snapshot_inner(value: &Value, depth: usize) -> Value {
@@ -1096,6 +1120,27 @@ mod tests {
             row.record_json.contains("REDACTED PDF BASE64"),
             "{}",
             row.record_json
+        );
+    }
+
+    #[test]
+    fn pdf_data_file_urls_are_redacted_and_deep_payloads_are_bounded() {
+        let mut nested = json!("data:application/pdf;base64,SECRET");
+        for _ in 0..REDACT_MAX_DEPTH + 2 {
+            nested = json!({"next": nested});
+        }
+        let redacted = redact_pdf_payloads(&json!({
+            "file_url": "data:application/pdf;base64,PDF_FILE_SECRET",
+            "nested": nested,
+            "ordinary": "https://example.test/document.pdf"
+        }));
+        let output = redacted.to_string();
+        assert!(!output.contains("PDF_FILE_SECRET"), "{output}");
+        assert!(output.contains("REDACTED PDF BASE64"), "{output}");
+        assert!(output.contains("REDACTED MAX DEPTH"), "{output}");
+        assert!(
+            output.contains("https://example.test/document.pdf"),
+            "{output}"
         );
     }
 

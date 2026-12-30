@@ -2499,7 +2499,7 @@ fn extract_anthropic_tool_result_content(
                     if let Some(media) = parse_anthropic_media_block(kind, obj) {
                         attachments.push(media);
                     }
-                } else if btype == "resource" {
+                } else if matches!(btype, "resource" | "resource_link") {
                     if let Some(media) = parse_inline_document_resource(obj)? {
                         attachments.push(media);
                     }
@@ -2814,7 +2814,7 @@ fn parse_anthropic_content_block(
                 });
             }
         }
-        "resource" => {
+        "resource" | "resource_link" => {
             if let Some(media) = parse_inline_document_resource(bobj)? {
                 req.items.push(FlatItem {
                     turn_index: 0,
@@ -2921,7 +2921,7 @@ fn parse_anthropic_content_block(
                                     attachments.push(m);
                                 }
                             }
-                            "resource" => {
+                            "resource" | "resource_link" => {
                                 if let Some(m) = parse_inline_document_resource(pobj)? {
                                     attachments.push(m);
                                 }
