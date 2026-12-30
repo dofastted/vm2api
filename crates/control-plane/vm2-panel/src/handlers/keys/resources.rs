@@ -346,6 +346,16 @@ pub(super) fn normalize(
         Some(value) => list(value)?,
         None => bound.to_vec(),
     };
+    // A resource scope replaces legacy VM pins. Never silently discard an explicit restriction.
+    if let Some(value) = body.get("allowed_vms")
+        && !list(value)?.is_empty()
+    {
+        return Err(KeyError::new(
+            "invalid_resource_scope",
+            "请单独选择「可用 VM」，不能同时设置全部可用、平台或分组池",
+        )
+        .with_status(400));
+    }
     if !admin
         && (!ids.is_empty()
             || !bound.is_empty()
