@@ -4560,9 +4560,27 @@ impl WiredGatewayRuntime {
                                             let mon_pair = Arc::clone(&mon);
                                             let pair_vm_id = st_rec.vm_id.clone();
                                             tokio::spawn(async move {
-                                                let _ = mon_pair
+                                                if let Err(err) = mon_pair
                                                     .run_e2_paired_probe(&pair_vm_id)
-                                                    .await;
+                                                    .await
+                                                {
+                                                    if matches!(
+                                                        err.code,
+                                                        "plugin_disabled"
+                                                            | "scheduled_probe_disabled"
+                                                    ) {
+                                                        tracing::debug!(
+                                                            code = err.code,
+                                                            "[plugin:openai-degraded] e2 paired probe skipped"
+                                                        );
+                                                    } else {
+                                                        tracing::warn!(
+                                                            code = err.code,
+                                                            status = err.status,
+                                                            "[plugin:openai-degraded] e2 paired probe failed"
+                                                        );
+                                                    }
+                                                }
                                             });
                                         }
                                     }

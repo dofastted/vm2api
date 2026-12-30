@@ -1540,7 +1540,7 @@ impl OpenAiDegradedMonitor {
         if due_ms > now_ms {
             return None;
         }
-        match self.run_internal("scheduled", None).await {
+        match self.run_internal("scheduled", None, false).await {
             Ok(res) => Some(res),
             Err(e)
                 if matches!(
@@ -1562,12 +1562,15 @@ impl OpenAiDegradedMonitor {
     }
 
     /// Run a single-slot E2 paired audio probe tagged with `trigger_kind = "e2_passive_pair"`.
+    ///
+    /// Waits for any in-flight probe to release `run_lock` instead of failing with `plugin_busy`,
+    /// and obeys both the plugin master switch (`enabled`) and `scheduled_probe_enabled`.
     pub async fn run_e2_paired_probe(
         &self,
         vm_id: &str,
     ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
-        let _run_guard = self.run_lock.lock().await;
-        self.run_internal("e2_passive_pair", Some(vm_id)).await
+        self.run_internal("e2_passive_pair", Some(vm_id.trim()), true)
+            .await
     }
 
     /// Manual trigger (`POST /api/panel/plugins/openai-degraded/run`).
@@ -1577,7 +1580,7 @@ impl OpenAiDegradedMonitor {
     ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
         let target = vm_id.map(str::trim).filter(|s| !s.is_empty());
         let trigger = if target.is_some() { "single" } else { "manual" };
-        self.run_internal(trigger, target).await
+        self.run_internal(trigger, target, false).await
     }
 
     /// Record a passive real-time Codex observation from live upstream traffic.
@@ -1949,12 +1952,18 @@ impl OpenAiDegradedMonitor {
         &self,
         trigger_kind: &str,
         single_vm_id: Option<&str>,
+        wait_for_lock: bool,
     ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
-        let Ok(_guard) = self.run_lock.try_lock() else {
-            return Err(PluginRunError::conflict(
-                "plugin_busy",
-                "openai-degraded 正在执行探测，请稍后重试",
-            ));
+        let _guard = if wait_for_lock {
+            self.run_lock.lock().await
+        } else {
+            let Ok(guard) = self.run_lock.try_lock() else {
+                return Err(PluginRunError::conflict(
+                    "plugin_busy",
+                    "openai-degraded 正在执行探测，请稍后重试",
+                ));
+            };
+            guard
         };
         struct RunFlag<'a>(&'a AtomicBool);
         impl Drop for RunFlag<'_> {
@@ -1975,7 +1984,7 @@ impl OpenAiDegradedMonitor {
                 "OpenAI 降级检测插件已停用，请先启用后再执行探测",
             ));
         }
-        if trigger_kind == "scheduled" && !cfg.scheduled_probe_enabled {
+        if matches!(trigger_kind, "scheduled" | "e2_passive_pair") && !cfg.scheduled_probe_enabled {
             return Err(PluginRunError::conflict(
                 "scheduled_probe_disabled",
                 "定时探测已关闭",
@@ -5132,5 +5141,101 @@ mod tests {
             &cfg,
             later_ms
         ));
+    }
+
+    #[tokio::test]
+    async fn run_e2_paired_probe_executes_with_trigger_kind_and_waits_for_active_run() {
+        let mut st = FakeWorldState {
+            slots: vec![slot("vm-e2", "running")],
+            ..Default::default()
+        };
+        st.probe_replies.insert(
+            "vm-e2".to_owned(),
+            VecDeque::from([
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "742" }),
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "742" }),
+            ]),
+        );
+        let world = FakeWorld::new(st);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = Arc::new(zero_delay_monitor(world.clone(), &clock));
+        mon.update(&json!({
+            "enabled": true,
+            "config": { "scheduled_probe_enabled": true },
+        }))
+        .await
+        .unwrap();
+
+        // 1. Direct call must actually execute one probe tagged `e2_passive_pair` (never `plugin_busy`).
+        let res = mon.run_e2_paired_probe("vm-e2").await.expect(
+            "run_e2_paired_probe must execute instead of self-deadlocking with plugin_busy",
+        );
+        assert_eq!(res.run.trigger_kind, "e2_passive_pair");
+        assert_eq!(res.run.total, 1);
+        assert_eq!(res.run.normal_count, 1);
+        assert_eq!(world.st.lock().seen_sessions.len(), 1);
+
+        // 2. While another probe holds `run_lock`, `run_e2_paired_probe` must wait for it to finish
+        // rather than failing with `plugin_busy`.
+        let held = mon.run_lock.lock().await;
+        let mon2 = Arc::clone(&mon);
+        let mut handle = tokio::spawn(async move { mon2.run_e2_paired_probe("vm-e2").await });
+        tokio::select! {
+            biased;
+            res = &mut handle => panic!("e2 probe returned early while run_lock was held: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+        drop(held);
+        let res2 = handle
+            .await
+            .unwrap()
+            .expect("e2 probe must run once active probe releases run_lock");
+        assert_eq!(res2.run.trigger_kind, "e2_passive_pair");
+        assert_eq!(world.st.lock().seen_sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_e2_paired_probe_respects_plugin_enabled_and_scheduled_probe_enabled() {
+        let mut st = FakeWorldState {
+            slots: vec![slot("vm-e2-gate", "running")],
+            ..Default::default()
+        };
+        st.probe_replies.insert(
+            "vm-e2-gate".to_owned(),
+            VecDeque::from([
+                json!({ "ok": true, "status": 200, "duration_ms": 40, "text": "742" }),
+            ]),
+        );
+        let world = FakeWorld::new(st);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let mon = zero_delay_monitor(world.clone(), &clock);
+
+        // 1. Plugin enabled, scheduled_probe_enabled = false -> must NOT send any probe.
+        mon.update(&json!({
+            "enabled": true,
+            "config": { "scheduled_probe_enabled": false },
+        }))
+        .await
+        .unwrap();
+        let err = mon
+            .run_e2_paired_probe("vm-e2-gate")
+            .await
+            .expect_err("must skip when scheduled_probe_enabled is false");
+        assert_eq!(err.code, "scheduled_probe_disabled");
+        assert!(world.st.lock().seen_sessions.is_empty());
+
+        // 2. Plugin disabled, scheduled_probe_enabled = true -> must NOT send any probe.
+        mon.update(&json!({
+            "enabled": false,
+            "config": { "scheduled_probe_enabled": true },
+        }))
+        .await
+        .unwrap();
+        let err = mon
+            .run_e2_paired_probe("vm-e2-gate")
+            .await
+            .expect_err("must skip when plugin is disabled");
+        assert_eq!(err.code, "plugin_disabled");
+        assert!(world.st.lock().seen_sessions.is_empty());
     }
 }
