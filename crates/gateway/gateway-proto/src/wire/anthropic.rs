@@ -533,6 +533,7 @@ pub(crate) fn av_media_from_reference(
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     })
 }
 
@@ -2680,7 +2681,7 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         .map(str::to_owned);
     let citations = bobj.get("citations").filter(|v| !v.is_null()).cloned();
 
-    Some(FlatMedia {
+    let mut media = FlatMedia {
         kind,
         media_type,
         source,
@@ -2690,7 +2691,10 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         citations,
         video_metadata: None,
         media_resolution: None,
-    })
+        media_options: None,
+    };
+    crate::wire::gemini::apply_part_media_options(&mut media, bobj);
+    Some(media)
 }
 
 fn parse_anthropic_content_block(

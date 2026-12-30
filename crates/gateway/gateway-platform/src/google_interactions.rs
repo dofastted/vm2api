@@ -2720,6 +2720,7 @@ mod tests {
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 }],
                 is_error: false,
                 loaded_tools: vec![],

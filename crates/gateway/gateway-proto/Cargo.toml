@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+flate2.workspace = true
 parking_lot.workspace = true
 memchr.workspace = true
 aho-corasick.workspace = true

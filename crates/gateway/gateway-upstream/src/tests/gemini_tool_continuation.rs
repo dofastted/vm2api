@@ -3199,6 +3199,7 @@ pub(super) fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }),
             block_boundary: true,
             cache_ttl: None,

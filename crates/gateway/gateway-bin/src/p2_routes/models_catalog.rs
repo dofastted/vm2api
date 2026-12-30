@@ -327,136 +327,8 @@ pub(super) fn default_gpt_seed_models() -> Vec<Value> {
 }
 
 fn default_gemini_seed_models() -> Vec<Value> {
-    let entries: &[(&str, &str, bool, &[&str])] = &[
-        (
-            "gemini-4-neon",
-            "Gemini 4 Neon",
-            true,
-            &["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "gemini-4-argon",
-            "Gemini 4 Argon",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-helium",
-            "Gemini Helium",
-            true,
-            &["minimal", "low", "medium", "high", "xhigh"],
-        ),
-        (
-            "gemini-4-hydrogen",
-            "Gemini 4 Hydrogen",
-            true,
-            &["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "gemini-4-carbon",
-            "Gemini 4 Carbon",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.5-flash-lite",
-            "Gemini 3.5 Flash-Lite",
-            true,
-            &["minimal", "low", "medium", "high"],
-        ),
-        (
-            "gemini-3.8-flash",
-            "Gemini 3.8 Flash",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.7-flash",
-            "Gemini 3.7 Flash",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.6-flash",
-            "Gemini 3.6 Flash",
-            true,
-            &["low", "medium", "high"],
-        ),
-        (
-            "gemini-3.1-pro",
-            "Gemini 3.1 Pro",
-            true,
-            &["low", "medium", "high"],
-        ),
-        ("gemini-3.1-flash-image", "Nano Banana 2", false, &[]),
-        (
-            "anti-claude-opus-4-6",
-            "Claude Opus 4.6",
-            true,
-            &["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "anti-claude-sonnet-4-6",
-            "Claude Sonnet 4.6",
-            true,
-            &["low", "medium", "high"],
-        ),
-        ("anti-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
-        (
-            "ag-gpt-oss-120b-medium",
-            "GPT-OSS 120B (Medium)",
-            true,
-            &["low", "medium", "high"],
-        ),
-    ];
-    entries
-        .iter()
-        .map(|(id, display_name, thinking, efforts)| {
-            let owned_by = if id.starts_with("anti-claude-") {
-                "anthropic"
-            } else if id.starts_with("ag-gpt-") {
-                "openai"
-            } else {
-                "google"
-            };
-            let has_effort = *thinking && !efforts.is_empty();
-            let has = |k: &str| has_effort && efforts.contains(&k);
-            let xhigh = has("xhigh") || has("max");
-            let mut effort_caps = serde_json::Map::new();
-            effort_caps.insert("supported".to_owned(), json!(has_effort));
-            if has("minimal") {
-                effort_caps.insert("minimal".to_owned(), json!({ "supported": true }));
-            }
-            effort_caps.insert("low".to_owned(), json!({ "supported": has("low") }));
-            effort_caps.insert("medium".to_owned(), json!({ "supported": has("medium") }));
-            effort_caps.insert("high".to_owned(), json!({ "supported": has("high") }));
-            effort_caps.insert("xhigh".to_owned(), json!({ "supported": xhigh }));
-            effort_caps.insert("max".to_owned(), json!({ "supported": xhigh }));
-            json!({
-                "id": id,
-                "object": "model",
-                "type": "model",
-                "display_name": display_name,
-                "owned_by": owned_by,
-                "family": if id.starts_with("anti-") || id.starts_with("ag-") { "antigravity" } else { "gemini" },
-                "enabled": true,
-                "source": "gemini-model-policy",
-                "capabilities": {
-                    "supports_thinking": thinking,
-                    "supports_effort": has_effort,
-                    "supported_efforts": efforts,
-                    "thinking": {
-                        "supported": thinking,
-                        "types": {
-                            "adaptive": { "supported": thinking },
-                            "enabled": { "supported": thinking },
-                        }
-                    },
-                    "effort": Value::Object(effort_caps)
-                }
-            })
-        })
-        .collect()
+    let seed = vm2_catalog::gemini::seed("");
+    models_from_policy_setting(&seed, "google", "gemini", "gemini-model-policy")
 }
 
 fn models_from_policy_setting(
@@ -1367,11 +1239,26 @@ pub async fn handle_models_route(
     let (gpt_public_models, gpt_image_models) =
         build_gpt_public_and_image_models(&gpt_doc, &codex_mapping_keys);
     let gemini_setting = gemini_setting.ok().flatten();
-    let gemini_models = gemini_setting
-        .as_ref()
-        .map(|v| models_from_policy_setting(v, "google", "gemini", "gemini-model-policy"))
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(default_gemini_seed_models);
+    let gemini_policy = vm2_catalog::gemini::load(gemini_setting.as_ref(), "").0;
+    let gemini_models = {
+        let rows: serde_json::Map<String, Value> = vm2_catalog::gemini::list_models(&gemini_policy)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["id"].as_str()?.to_owned(), m.clone())))
+            .collect();
+        let list = models_from_policy_setting(
+            &json!({ "models": rows }),
+            "google",
+            "gemini",
+            "gemini-model-policy",
+        );
+        if list.is_empty() && gemini_setting.is_none() {
+            default_gemini_seed_models()
+        } else {
+            list
+        }
+    };
     // What this key's Google accounts really offer. API endpoints keep the policy list above.
     let probed_gemini = {
         let nodes: Vec<&BackendNodeConfig> = if api_key.has_resource_scope() {
@@ -1404,11 +1291,10 @@ pub async fn handle_models_route(
                 })
                 .collect()
         };
-        let policy = vm2_catalog::gemini::load(gemini_setting.as_ref(), "").0;
         probed_gemini_accounts(
             &dp.engine,
             dp.fleet_store.as_ref(),
-            &policy,
+            &gemini_policy,
             nodes.into_iter().filter(|n| {
                 overlay
                     .as_ref()

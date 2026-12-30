@@ -4179,11 +4179,47 @@ impl FailoverRunner {
                     }
                     let replaced_with_400_copy = refusal_block_details.is_some();
 
+                    let crag_cooldown_details = diagnostics
+                        .error_details
+                        .get("cooldown_source")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|source| {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("cooldown_source".into(), Value::String(source.to_owned()));
+                            if let Some(scope) = diagnostics
+                                .error_details
+                                .get("error_scope")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                obj.insert("error_scope".into(), Value::String(scope.to_owned()));
+                            }
+                            if let Some(sec) = diagnostics
+                                .error_details
+                                .get("cooldown_remaining_sec")
+                                .and_then(Value::as_u64)
+                                .filter(|&s| s > 0)
+                            {
+                                obj.insert("cooldown_remaining_sec".into(), Value::from(sec));
+                                let until_ms = self
+                                    .engine()
+                                    .now_ms()
+                                    .saturating_add(sec.saturating_mul(1000));
+                                obj.insert(
+                                    "cooldown_until".into(),
+                                    Value::String(crate::error::format_utc_rfc3339_ms(until_ms)),
+                                );
+                            }
+                            Value::Object(obj).to_string()
+                        });
+
                     let failure_snapshot = || LastAttemptLogSnapshot {
                         upstream_error_message: Some(raw_upstream_error_message),
                         error_details: refusal_block_details
                             .clone()
-                            .or_else(|| gem_error_details.clone()),
+                            .or_else(|| gem_error_details.clone())
+                            .or_else(|| crag_cooldown_details.clone()),
                         ..make_post_dispatch_log_snap(
                             Some(up_status.as_u16() as i32),
                             extract_upstream_error_type(&err_text),

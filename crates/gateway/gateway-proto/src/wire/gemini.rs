@@ -35,8 +35,8 @@ use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
-    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
-    FlatToolDef, FlatUsage, FlatVideoMetadata, MediaSource, NormalizedFlatRequest,
+    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatMediaOptions, FlatRole, FlatStopReason,
+    FlatStreamEvent, FlatToolDef, FlatUsage, FlatVideoMetadata, MediaSource, NormalizedFlatRequest,
     OfficialHarnessKind, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
     VendorProto, VendorSignature, WireProtocol, media_kind_from_mime,
 };
@@ -2268,6 +2268,7 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
             citations: None,
             video_metadata: parse_part_video_metadata(pobj),
             media_resolution: parse_part_media_resolution(pobj),
+            media_options: parse_part_media_options(pobj),
         });
     }
     if let Some(fd_val) = pobj
@@ -2301,6 +2302,7 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
                 citations: None,
                 video_metadata: parse_part_video_metadata(pobj),
                 media_resolution: parse_part_media_resolution(pobj),
+                media_options: parse_part_media_options(pobj),
             });
         }
     }
@@ -2330,8 +2332,52 @@ pub(crate) fn parse_part_video_metadata(pobj: &Map<String, Value>) -> Option<Fla
             Value::Number(n) => Some(n.clone()),
             _ => None,
         }),
+        content_layers: vm
+            .get("contentLayers")
+            .or_else(|| vm.get("content_layers"))
+            .and_then(Value::as_array)
+            .map(|layers| {
+                layers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|layer| CompactString::from(layer.trim()))
+                    .filter(|layer| !layer.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|layers| !layers.is_empty()),
     };
     (!meta.is_empty()).then_some(meta)
+}
+
+/// Explicit agy 1.6.1 media options. Values are retained exactly as supplied by the client.
+pub(crate) fn parse_part_media_options(pobj: &Map<String, Value>) -> Option<FlatMediaOptions> {
+    let value = |camel: &str, snake: &str| {
+        pobj.get(camel)
+            .or_else(|| pobj.get(snake))
+            .filter(|value| !value.is_null())
+            .cloned()
+    };
+    let options = FlatMediaOptions {
+        document_metadata: value("documentMetadata", "document_metadata"),
+        spreadsheet_metadata: value("spreadsheetMetadata", "spreadsheet_metadata"),
+        audio_metadata: value("audioMetadata", "audio_metadata"),
+        media_processing: value("mediaProcessing", "media_processing"),
+    };
+    (!options.is_empty()).then_some(options)
+}
+
+/// Applies explicit Gemini part metadata to a canonical media item without synthesizing fields.
+/// Callers invoke this only after they have identified an actual media block.
+pub(crate) fn apply_part_media_options(media: &mut FlatMedia, pobj: &Map<String, Value>) {
+    if let Some(metadata) = parse_part_video_metadata(pobj) {
+        media.video_metadata = Some(metadata);
+    }
+    if let Some(resolution) = parse_part_media_resolution(pobj) {
+        media.media_resolution = Some(resolution);
+    }
+    if let Some(options) = parse_part_media_options(pobj) {
+        media.media_options = Some(options);
+    }
 }
 
 /// Part-level Gemini `mediaResolution` / `media_resolution` (string enum or `{level}` object).
