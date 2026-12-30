@@ -18,6 +18,7 @@ import {
   formatDynamicRuleCategory,
   formatDynamicRuleSource,
   jevKeyStatusTone,
+  jevProviderLabel,
   matchesAggregatedSource,
   riskSearch,
   scopeMatches,
@@ -706,5 +707,15 @@ describe('risk account scope', () => {
     ['ep-1', 'ep-1'],
   ])('selects one account by %s', (want, id) => {
     expect(hits({ account_ids: [want] })).toEqual([id])
+  })
+})
+
+describe('Safe-JEV provider label', () => {
+  it('labels safe_jev clearly as testing and preserves existing defaults', () => {
+    expect(jevProviderLabel(undefined)).toBe('Jev (TypeSafe)')
+    expect(jevProviderLabel('jev')).toBe('Jev (TypeSafe)')
+    expect(jevProviderLabel('laya')).toBe('Laya')
+    expect(jevProviderLabel('modernbert')).toBe('ModernBERT')
+    expect(jevProviderLabel('safe_jev')).toBe('Safe-JEV（测试用）')
   })
 })

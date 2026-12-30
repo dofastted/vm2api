@@ -37,6 +37,12 @@ impl Action {
     }
 }
 
+/// Safe-JEV correlation info when a request was genuinely passed by Safe-JEV (`safe` / `replay`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeJevPassContext {
+    pub judge_request_id: Option<String>,
+}
+
 /// One gate decision, field for field as the Node object.
 #[derive(Clone, Debug, Default)]
 pub struct Decision {
@@ -82,6 +88,8 @@ pub struct Decision {
     /// Safety margin computed by `after_judge` (`min(score) - safety_threshold` when
     /// `block_if_below`, or `safety_threshold - max(score)` for reverse scoring).
     pub jev_margin: Option<f64>,
+    /// Populated only when Safe-JEV genuinely passed this request (`safe` or cached `replay`).
+    pub safe_jev_pass: Option<SafeJevPassContext>,
 }
 
 /// intercept-stats.mjs:86 `gateVerdict({ kind, by, keyword, rule })` over UTF-16 text (a matched

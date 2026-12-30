@@ -24,9 +24,13 @@ use super::alert::FailureWatch;
 use super::builtins::JevBuiltins;
 use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictCache};
 pub use super::config::split_key_line;
-use super::config::{JevConfig, POLICY_NOUL_BAND, decision_url, questions_for, questions_value};
+use super::config::{
+    JevConfig, POLICY_NOUL_BAND, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
+    is_safe_jev_url, questions_for, questions_value,
+};
 use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
+use super::safe_jev_feedback::SafeJevFeedbackService;
 use super::usage::{
     AttemptUsage, JevUsageSink, UsageRecorder, is_official_typesafe_url, jev_key_fingerprint,
 };
@@ -281,6 +285,7 @@ pub struct JevClient {
     builtins: Arc<JevBuiltins>,
     caches: LaneCaches<Shared>,
     state: Arc<State>,
+    feedback: Arc<SafeJevFeedbackService>,
     opts: ClientOptions,
 }
 
@@ -335,8 +340,13 @@ impl JevClient {
                 clock,
                 transport,
             }),
+            feedback: Arc::new(SafeJevFeedbackService::new()),
             opts,
         }
+    }
+
+    pub fn feedback(&self) -> &Arc<SafeJevFeedbackService> {
+        &self.feedback
     }
 
     pub fn builtins(&self) -> &Arc<JevBuiltins> {
@@ -362,6 +372,7 @@ impl JevClient {
             .map(Target::health_target)
             .collect();
         self.state.health.configure(&health, api_keys_changed);
+        self.feedback.configure(config);
     }
 
     /// `resumeJevKeys(config, fingerprint)`: clear the pauses of `config`'s targets (all, or those
@@ -518,6 +529,25 @@ impl JevClient {
             &config.questions,
             Some(&Value::String(config.safety_instruction.clone())),
         );
+        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only for Safe-JEV while
+        // preserving `tool_evidence` when required; other providers remain untouched.
+        let is_safe_jev =
+            config.provider == SAFE_JEV_PROVIDER || is_safe_jev_url(&lossy(&config.base_url));
+        if is_safe_jev && asked.len() > SAFE_JEV_MAX_QUESTIONS {
+            let tool_ev = asked
+                .iter()
+                .position(|(id, _)| vm2_jscompat::string::eq_str(id, "tool_evidence"))
+                .map(|idx| asked.remove(idx));
+            let limit = if tool_ev.is_some() {
+                SAFE_JEV_MAX_QUESTIONS - 1
+            } else {
+                SAFE_JEV_MAX_QUESTIONS
+            };
+            asked.truncate(limit);
+            if let Some(ev) = tool_ev {
+                asked.push(ev);
+            }
+        }
         let unprefixed = asked.clone();
         if source_doc.is_some() {
             for (_, text) in asked.iter_mut() {
@@ -976,7 +1006,9 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                 }
                             }
                         }
-                        super::http::JudgeReply::Ok { body, .. } => match parse_body(&body) {
+                        super::http::JudgeReply::Ok {
+                            body, request_id, ..
+                        } => match parse_body(&body) {
                             None => {
                                 // `response.json()` threw: host-level, like a network error.
                                 skip_url.push(target.url.clone());
@@ -1006,7 +1038,18 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                         health = Some(Ok(()));
                                         let hits =
                                             hits_of(&scores, plan.threshold, plan.block_if_below);
-                                        Shared::Decided(Verdict::decided(&hits, scores))
+                                        let mut v = Verdict::decided(&hits, scores);
+                                        v.judge_request_id = request_id;
+                                        v.judge_provider = Some(
+                                            if plan.provider == SAFE_JEV_PROVIDER
+                                                || is_safe_jev_url(&lossy(&target.url))
+                                            {
+                                                SAFE_JEV_PROVIDER
+                                            } else {
+                                                plan.provider
+                                            },
+                                        );
+                                        Shared::Decided(v)
                                     }
                                 });
                             }

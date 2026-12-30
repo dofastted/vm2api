@@ -4500,9 +4500,12 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "bytes",
+ "flate2",
  "hex",
  "parking_lot",
+ "regex",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",

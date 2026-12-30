@@ -91,6 +91,47 @@ impl Upstream400Guard {
             )
             .await;
         if verdict.is_policy_refusal {
+            let original_request = self
+                .inbound_json
+                .as_deref()
+                .cloned()
+                .or_else(|| serde_json::from_slice::<Value>(&self.raw_body).ok());
+            if let Some(original_request) = original_request {
+                let upstream_error_body =
+                    serde_json::from_str::<Value>(text).unwrap_or_else(|_| {
+                        json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": code,
+                                "message": text,
+                            }
+                        })
+                    });
+                let original_protocol = match self.protocol {
+                    WireProtocol::Anthropic => "anthropic_messages",
+                    WireProtocol::OpenAiChat => "openai_chat_completions",
+                    WireProtocol::OpenAiResponses => "openai_responses",
+                    WireProtocol::Gemini => "gemini_generate_content",
+                };
+                let upstream_provider = match self.platform {
+                    "claude" => "anthropic",
+                    "gpt" => "openai",
+                    "google" => "google",
+                    other => other,
+                };
+                self.gate.report_safe_jev_upstream_rejection(
+                    gateway_risk::SafeJevRejectionReport {
+                        gateway_request_id: ctx.request_id.to_string(),
+                        api_key_id: ctx.api_key.id.to_string(),
+                        original_protocol: original_protocol.to_owned(),
+                        upstream_provider: upstream_provider.to_owned(),
+                        http_status: error.status,
+                        original_request,
+                        upstream_error_body,
+                    },
+                );
+            }
             if self.cooldown
                 && let Some(until_ms) = self
                     .engine
@@ -181,5 +222,159 @@ impl Upstream400Guard {
                 "expires_at_ms": expires,
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput, RiskError};
+    use gateway_store::ApiKeyAuthRecord;
+    use http::HeaderMap;
+    use std::sync::Mutex;
+
+    struct RecordingGate {
+        reports: Mutex<Vec<gateway_risk::SafeJevRejectionReport>>,
+    }
+
+    impl RecordingGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                reports: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PreDispatchGate for RecordingGate {
+        async fn evaluate(
+            &self,
+            _input: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+
+        fn report_safe_jev_upstream_rejection(
+            &self,
+            report: gateway_risk::SafeJevRejectionReport,
+        ) -> bool {
+            self.reports.lock().unwrap().push(report);
+            true
+        }
+    }
+
+    fn test_ctx(inbound_json: &Value) -> UnifiedRequestContext {
+        let raw = Bytes::from(serde_json::to_vec(inbound_json).unwrap());
+        UnifiedRequestContext {
+            request_id: CompactString::const_new("gw-req-safe-jev-1"),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-safe-1"),
+                ..ApiKeyAuthRecord::default()
+            },
+            endpoint_kind: super::super::InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: raw,
+            client_ip: Some(CompactString::const_new("198.51.100.9")),
+            device_id: None,
+        }
+    }
+
+    fn test_guard(gate: Arc<RecordingGate>, inbound: Value) -> Upstream400Guard {
+        let raw = Bytes::from(serde_json::to_vec(&inbound).unwrap());
+        Upstream400Guard {
+            gate,
+            engine: Arc::new(SchedulerEngine::new(Default::default())),
+            node_key: CompactString::const_new("claude_vm:vm-1"),
+            cooldown: false,
+            principal: RiskPrincipal::default(),
+            platform: "claude",
+            protocol: WireProtocol::Anthropic,
+            model: "claude-sonnet-4-6".to_owned(),
+            target: TargetChannel::CcNativeCrag,
+            check_state_mismatch: false,
+            raw_body: raw,
+            inbound_json: Some(Arc::new(inbound)),
+            inflight: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_jev_feedback_fires_only_on_upstream_content_policy_rejection() {
+        let inbound = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "User original system prompt",
+            "messages": [{"role": "user", "content": "Original user message"}],
+            "metadata": {"user_id": "u-secret"}
+        });
+        let ctx = test_ctx(&inbound);
+        let gate = RecordingGate::new();
+        let guard = test_guard(Arc::clone(&gate), inbound);
+
+        // Non-policy cases must NOT trigger Safe-JEV feedback: 429, 401, 500, context length, syntax 400.
+        let non_policy = [
+            (429, "rate_limit_error", "too many requests", false, false),
+            (401, "authentication_error", "invalid api key", false, false),
+            (500, "api_error", "internal server error", true, false),
+            (
+                400,
+                "invalid_request_error",
+                "prompt is too long: 210000 tokens > 200000 maximum",
+                false,
+                true,
+            ),
+            (
+                400,
+                "invalid_request_error",
+                "messages: Field required",
+                false,
+                false,
+            ),
+        ];
+        for (status, code, msg, retryable, ctx_len) in non_policy {
+            let err = CanonicalStreamError {
+                code: CompactString::new(code),
+                message: msg.to_owned(),
+                status,
+                retryable,
+                is_context_length_exceeded: ctx_len,
+            };
+            let _ = guard.evaluate(&ctx, &err, Some(msg), None).await;
+        }
+        assert!(
+            gate.reports.lock().unwrap().is_empty(),
+            "non-policy upstream errors must never report to Safe-JEV feedback"
+        );
+
+        // Genuine content-policy 400 triggers feedback with original inbound request.
+        let policy_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}"#;
+        let policy_err = CanonicalStreamError {
+            code: CompactString::const_new("invalid_request_error"),
+            message: "Output blocked by content filtering policy".to_owned(),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        let guarded = guard
+            .evaluate(&ctx, &policy_err, Some(policy_body), None)
+            .await;
+        assert!(guarded.is_some());
+        let reports = gate.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].gateway_request_id, "gw-req-safe-jev-1");
+        assert_eq!(reports[0].api_key_id, "ak-safe-1");
+        assert_eq!(reports[0].original_protocol, "anthropic_messages");
+        assert_eq!(reports[0].upstream_provider, "anthropic");
+        assert_eq!(reports[0].http_status, 400);
+        assert_eq!(
+            reports[0].original_request["system"],
+            "User original system prompt"
+        );
+        assert_eq!(
+            reports[0].upstream_error_body["error"]["message"],
+            "Output blocked by content filtering policy"
+        );
     }
 }

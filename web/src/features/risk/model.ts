@@ -124,6 +124,18 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   },
 }
 
+export const JEV_PROVIDER_LABELS: Record<string, string> = {
+  jev: 'Jev (TypeSafe)',
+  laya: 'Laya',
+  modernbert: 'ModernBERT',
+  safe_jev: 'Safe-JEV（测试用）',
+}
+
+export function jevProviderLabel(provider: string | undefined): string {
+  if (!provider) return JEV_PROVIDER_LABELS.jev
+  return JEV_PROVIDER_LABELS[provider] || provider
+}
+
 export const JEV_KEY_STATUS: Record<string, StatusTone> = {
   normal: { key: 'ok', cls: 'ok', text: '正常' },
   unrequested: { key: 'none', cls: 'none', text: '未请求' },

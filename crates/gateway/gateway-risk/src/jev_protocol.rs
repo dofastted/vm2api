@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use vm2_review::jev::config::{is_typesafe_base, is_typesafe_key_line, timeout_limit};
+use vm2_review::jev::config::{
+    SAFE_JEV_DEFAULT_MODEL, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, is_safe_jev_url,
+    is_typesafe_base, is_typesafe_key_line, timeout_limit,
+};
 use vm2_review::jev::http::{
     LONG_CONTEXT_HEADER, MAX_TOKENS_EXCEEDED, http_error_outcome, is_typesafe_systemone,
 };
@@ -144,6 +147,7 @@ pub struct JevHttpRequest {
 pub struct JevHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub request_id: Option<String>,
 }
 
 impl JevHttpResponse {
@@ -343,6 +347,7 @@ struct JevTarget {
 
 #[derive(Clone, Debug)]
 struct NormalizedJevRuntimeConfig {
+    provider: String,
     base_url: String,
     model: Option<String>,
     api_keys: Vec<String>,
@@ -671,13 +676,21 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
                             continue;
                         }
                     };
-                    let Some(verdict) = evaluate_systemone_decision(&parsed, &cfg) else {
+                    let Some(mut verdict) = evaluate_systemone_decision(&parsed, &cfg) else {
                         skipped_urls.insert(target.url.clone());
                         if first_http_err.is_none() {
                             first_http_err = Some("审核评分无效".to_owned());
                         }
                         continue;
                     };
+                    let effective_provider =
+                        if cfg.provider == SAFE_JEV_PROVIDER || is_safe_jev_url(&target.url) {
+                            SAFE_JEV_PROVIDER
+                        } else {
+                            cfg.provider.as_str()
+                        };
+                    verdict.judge_provider = Some(CompactString::new(effective_provider));
+                    verdict.judge_request_id = resp.request_id.clone();
 
                     if !target.api_key.is_empty() {
                         self.clear_key_pause(&target.id);
@@ -747,6 +760,7 @@ fn default_model_for_provider(provider: &str) -> Option<String> {
     match provider.trim().to_ascii_lowercase().as_str() {
         "laya" => None,
         "modernbert" => Some("english".to_owned()),
+        SAFE_JEV_PROVIDER => Some(SAFE_JEV_DEFAULT_MODEL.to_owned()),
         _ => Some("jev-latest".to_owned()),
     }
 }
@@ -897,6 +911,14 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         questions.insert("custom".to_owned(), JevNoulQuestion::noul(custom_inst));
     }
 
+    if (provider == SAFE_JEV_PROVIDER || is_safe_jev_url(&base_url))
+        && asked_order.len() > SAFE_JEV_MAX_QUESTIONS
+    {
+        asked_order.truncate(SAFE_JEV_MAX_QUESTIONS);
+        let keep: HashSet<&str> = asked_order.iter().map(String::as_str).collect();
+        questions.retain(|k, _| keep.contains(k.as_str()));
+    }
+
     let prescreen = cfg
         .get("prescreen")
         .and_then(Value::as_object)
@@ -941,6 +963,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         });
 
     NormalizedJevRuntimeConfig {
+        provider,
         base_url,
         model,
         api_keys,
@@ -1245,6 +1268,7 @@ mod tests {
         let transport = Arc::new(MockTransport::new(vec![Ok(JevHttpResponse {
             status: 400,
             body: br#"{"detail":{"code":"max_tokens_exceeded","message":"private text"}}"#.to_vec(),
+            request_id: None,
         })]));
         let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
         let cfg = json!({
@@ -1292,6 +1316,7 @@ mod tests {
             Ok(JevHttpResponse {
                 status: 429,
                 body: b"{}".to_vec(),
+                request_id: None,
             }),
             // Key 2 returns lone near-miss on `abuse` (0.45 >= 0.5 - 0.08 = 0.42) -> exempted Pass!
             Ok(JevHttpResponse {
@@ -1305,6 +1330,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
         ]));
 
@@ -1360,6 +1386,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
             Err(JevTransportError::Timeout),
         ]));
@@ -1400,6 +1427,7 @@ mod tests {
                     }]
                 }))
                 .unwrap(),
+                request_id: None,
             }),
             Err(JevTransportError::Network("conn refused".to_owned())),
         ]));
@@ -1478,6 +1506,7 @@ mod tests {
             Ok(JevHttpResponse {
                 status: 200,
                 body: b"<html><body>502 gateway html on 200</body></html>".to_vec(),
+                request_id: None,
             }),
             // Backup JEV host returns valid scores
             Ok(JevHttpResponse {
@@ -1491,6 +1520,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
         ]));
         let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
@@ -1574,6 +1604,7 @@ mod tests {
                     }
                 }))
                 .unwrap(),
+                request_id: None,
             }),
             Ok(JevHttpResponse {
                 status: 200,
@@ -1585,6 +1616,7 @@ mod tests {
                     }]
                 }))
                 .unwrap(),
+                request_id: None,
             }),
         ]));
         let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));

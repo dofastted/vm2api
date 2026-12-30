@@ -379,6 +379,24 @@ export interface JevPrescreenConfig {
   timeout_ms: number
 }
 
+export interface SafeJevFeedbackStats {
+  sent: number
+  failed: number
+  dropped: number
+  queued: number
+}
+
+export interface SafeJevConfig {
+  consent_accepted: boolean
+  consent_version: string
+  consent_required_version: string
+  consent_text: string
+  feedback_enabled: boolean
+  feedback_api_key_ids: string[]
+  feedback_api_key_count: number
+  stats?: SafeJevFeedbackStats
+}
+
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
 export type JevInterceptConfig = {
   enabled: boolean
@@ -397,7 +415,7 @@ export type JevInterceptConfig = {
   /** Only skip the semantic judge for this authenticated key record. */
   jev_only_api_key_id?: string
   account_scope?: JevScopeInventory
-  provider: 'jev' | 'laya' | 'modernbert'
+  provider: 'jev' | 'laya' | 'modernbert' | 'safe_jev'
   providers?: {
     id: string
     label: string
@@ -450,6 +468,7 @@ export type JevInterceptConfig = {
   rules_customized?: boolean
   patterns: string[]
   prescreen?: JevPrescreenConfig
+  safe_jev?: SafeJevConfig
 }
 
 export type NotifyQuotaScope = 'all' | 'hard_only'
