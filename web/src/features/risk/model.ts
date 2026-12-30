@@ -5,6 +5,7 @@ import type {
   AggregatedRiskStage,
   AggregatedSessionBanState,
   JevEndpointKey,
+  JevProviderId,
   JevScopeAccount,
   RefusalGuardConfig,
   RiskDynamicRuleStatus,
@@ -131,9 +132,116 @@ export const JEV_PROVIDER_LABELS: Record<string, string> = {
   safe_jev: 'Safe-JEV（测试用）',
 }
 
+export const JEV_PROVIDER_OPTIONS: ReadonlyArray<{
+  id: JevProviderId
+  label: string
+  badge?: string
+  defaultBaseUrl: string
+  defaultModel: string
+  hint: string
+}> = [
+  {
+    id: 'jev',
+    label: 'Jev (TypeSafe)',
+    defaultBaseUrl: 'https://api.typesafe.ai',
+    defaultModel: 'jev-latest',
+    hint: '官方或兼容 /v1/systemone，常用 jev-latest',
+  },
+  {
+    id: 'laya',
+    label: 'Laya',
+    defaultBaseUrl: 'http://127.0.0.1:8000',
+    defaultModel: '',
+    hint: '本地或自建 Laya 服务，模型可留空',
+  },
+  {
+    id: 'modernbert',
+    label: 'ModernBERT',
+    defaultBaseUrl: 'http://127.0.0.1:8000',
+    defaultModel: 'english',
+    hint: '本地或自建 ModernBERT，常用 english',
+  },
+  {
+    id: 'safe_jev',
+    label: 'Safe-JEV（测试用）',
+    badge: '测试用',
+    defaultBaseUrl: 'https://jevtest.tersemind.cn',
+    defaultModel: 'M84',
+    hint: '第三方测试服务，默认 M84（最多 16 题）',
+  },
+]
+
 export function jevProviderLabel(provider: string | undefined): string {
   if (!provider) return JEV_PROVIDER_LABELS.jev
   return JEV_PROVIDER_LABELS[provider] || provider
+}
+
+export function isSafeJevHost(base: string): boolean {
+  try {
+    const url = new URL(base.trim())
+    return (
+      (url.protocol === 'https:' || url.protocol === 'http:') &&
+      url.hostname.toLowerCase() === 'jevtest.tersemind.cn'
+    )
+  } catch {
+    return false
+  }
+}
+
+export function defaultBaseUrlForProvider(provider: JevProviderId): string {
+  return (
+    JEV_PROVIDER_OPTIONS.find((opt) => opt.id === provider)?.defaultBaseUrl ??
+    'https://api.typesafe.ai'
+  )
+}
+
+export function defaultModelForProvider(provider: JevProviderId): string {
+  return (
+    JEV_PROVIDER_OPTIONS.find((opt) => opt.id === provider)?.defaultModel ?? ''
+  )
+}
+
+/**
+ * Validate that all endpoint URLs and bound key lines match the selected provider.
+ * Safe-JEV (`jevtest.tersemind.cn`) and other JEV providers are mutually exclusive.
+ */
+export function validateJevProviderEndpoints(
+  provider: JevProviderId,
+  endpoints: ReadonlyArray<{ base_url: string; keys?: ReadonlyArray<string> }>
+): string | null {
+  let hasSafeJev = false
+  let hasOther = false
+
+  const observe = (raw: string) => {
+    const text = raw.trim()
+    if (!text) return
+    if (isSafeJevHost(text)) {
+      hasSafeJev = true
+    } else {
+      hasOther = true
+    }
+  }
+
+  for (const row of endpoints) {
+    observe(row.base_url)
+    for (const line of row.keys ?? []) {
+      const head = line.trim().split(/\s+/, 1)[0] || ''
+      if (/^https?:\/\//i.test(head)) {
+        observe(head)
+      }
+    }
+  }
+
+  if (hasSafeJev && hasOther) {
+    return '同一组地址不能混用 Safe-JEV 与其他 JEV 服务商，请分开配置'
+  }
+  if (provider === 'safe_jev' && hasOther) {
+    return '已选择 Safe-JEV（测试用），所有地址必须指向 jevtest.tersemind.cn，不能混用其他 JEV 服务商'
+  }
+  if (provider !== 'safe_jev' && hasSafeJev) {
+    return '当前未选择 Safe-JEV，地址中不能包含 jevtest.tersemind.cn；如需使用 Safe-JEV 请先切换判定服务商'
+  }
+  return null
 }
 
 export interface SafeJevConsentInput {

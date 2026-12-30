@@ -32,9 +32,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use vm2_jscompat::string::lossy;
 
-use super::client::jev_targets;
+use super::client::jev_targets_for_provider;
 use super::config::{
-    JevConfig, SAFE_JEV_CONSENT_VERSION, SAFE_JEV_FEEDBACK_ENDPOINT, is_safe_jev_verdict_url,
+    JevConfig, SAFE_JEV_CONSENT_VERSION, SAFE_JEV_FEEDBACK_ENDPOINT, SAFE_JEV_PROVIDER,
+    is_safe_jev_verdict_url,
 };
 
 pub const DEFAULT_FEEDBACK_QUEUE_CAPACITY: usize = 64;
@@ -438,11 +439,12 @@ impl SafeJevFeedbackService {
     ///   key (`dropped`) and cancels any in-flight job belonging to that key.
     pub fn configure(&self, cfg: &JevConfig) {
         let base_str = lossy(&cfg.base_url);
-        let targets = jev_targets(&cfg.api_keys, &cfg.base_url);
-        let has_safe_jev_target = is_safe_jev_verdict_url(&base_str)
-            || targets
-                .iter()
-                .any(|t| is_safe_jev_verdict_url(&lossy(&t.url)));
+        let targets = jev_targets_for_provider(cfg.provider, &cfg.api_keys, &cfg.base_url);
+        let has_safe_jev_target = cfg.provider == SAFE_JEV_PROVIDER
+            && (is_safe_jev_verdict_url(&base_str)
+                || targets
+                    .iter()
+                    .any(|t| is_safe_jev_verdict_url(&lossy(&t.url))));
         let consent_ok = cfg.safe_jev.consent_accepted
             && lossy(&cfg.safe_jev.consent_version) == SAFE_JEV_CONSENT_VERSION;
         let allowed_keys: HashSet<String> = cfg
@@ -453,6 +455,7 @@ impl SafeJevFeedbackService {
             .filter(|id| !id.is_empty())
             .collect();
         let active = cfg.enabled
+            && cfg.provider == SAFE_JEV_PROVIDER
             && has_safe_jev_target
             && consent_ok
             && cfg.safe_jev.feedback_enabled
