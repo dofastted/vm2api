@@ -3437,6 +3437,69 @@ async fn siwc_usage_unavailable_retries_with_bounded_same_slot_backoff() {
 }
 
 #[tokio::test]
+async fn siwc_user_unavailable_retries_with_bounded_same_slot_backoff() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_user_unavailable\",\"message\":\"fixture user busy 1\"}}",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_user_unavailable\",\"message\":\"fixture user busy 2\"}}",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-after-user-backoff\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-user-unavailable",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-after-user-backoff"));
+        }
+        other => panic!("expected SIWC recovered response, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn siwc_stream_failed_usage_limit_cools_once_and_bills_once() {
     let failed_stream = concat!(
         "event: response.created\n",
