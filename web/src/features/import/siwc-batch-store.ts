@@ -337,9 +337,7 @@ export async function submitAllSiwcCallbacks(
     if (r.vmId) newRowByVmId.set(r.vmId, r.key)
   }
 
-  let sawTermsRequired = false
   const results = await submitSiwcCallbacks(ready, (vmId, row) => {
-    if (row.termsRequired) sawTermsRequired = true
     const newKey = newRowByVmId.get(vmId)
     if (newKey) {
       if (row.busy) {
@@ -361,12 +359,6 @@ export async function submitAllSiwcCallbacks(
       patchExistingSiwcRow(vmId, row)
     }
   })
-
-  if (sawTermsRequired) {
-    void client.invalidateQueries({
-      queryKey: siwcTermsQueryOptions().queryKey,
-    })
-  }
 
   const spent = new Set(results.filter((r) => !r.link).map((r) => r.text))
   const remainingText = text

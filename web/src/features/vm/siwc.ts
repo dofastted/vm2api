@@ -47,12 +47,6 @@ export function acceptSiwcTerms(version: string, confirmation: string) {
   })
 }
 
-export function withdrawSiwcTerms() {
-  return api<SiwcTermsState>('/api/panel/siwc/terms/withdraw', {
-    method: 'POST',
-  })
-}
-
 export function siwcTermsQueryOptions() {
   return queryOptions({
     queryKey: SIWC_TERMS_QUERY_KEY,
@@ -157,7 +151,6 @@ export type SiwcRow = {
   done?: boolean
   link?: SiwcLink
   error?: string
-  termsRequired?: boolean
 }
 
 export const errorText = (error: unknown) =>
@@ -176,16 +169,10 @@ export function submitSiwcCallbacks(
         await exchangeSiwcCallback(link, text)
         row = { done: true }
       } catch (error) {
-        // 登录服务暂时不可用或未同意风险条款时，授权码还没用掉；其他失败要重新生成链接。
-        const termsRequired = isSiwcTermsRequiredError(error)
+        // 登录服务暂时不可用时授权码还没用掉；其他失败要重新生成链接。
         const reusable =
-          termsRequired ||
-          (error instanceof ApiError && error.code === 'siwc_unavailable')
-        row = {
-          link: reusable ? link : undefined,
-          error: errorText(error),
-          ...(termsRequired ? { termsRequired: true } : {}),
-        }
+          error instanceof ApiError && error.code === 'siwc_unavailable'
+        row = { link: reusable ? link : undefined, error: errorText(error) }
       }
       onRow(link.vmId, row)
       return { ...row, text }

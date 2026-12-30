@@ -43,9 +43,9 @@ import {
   type SiwcTermsState,
   siwcTermsQueryOptions,
   submitSiwcCallbacks,
-  withdrawSiwcTerms,
 } from './siwc'
 import { SiwcPanel } from './siwc-panel'
+import { SiwcTermsStatusBar } from './siwc-terms-gate'
 import { slotAction, slotQuota } from './vm-brief-model'
 import { needsAttention } from './vm-rack-model'
 
@@ -461,20 +461,11 @@ describe('SIWC 批量从零建槽与逐槽选代理', () => {
   })
 })
 
-describe('SIWC 风险条款门禁与接口对接', () => {
-  it('按 terms-api.md 调用查询、同意、撤回接口', async () => {
+describe('SIWC 一次性风险提示门禁与接口对接', () => {
+  it('按新版 terms-api.md 只调用查询和同意接口（无撤回接口）', async () => {
     vi.mocked(api)
       .mockResolvedValueOnce(UNACCEPTED_TERMS)
       .mockResolvedValueOnce(ACCEPTED_TERMS)
-      .mockResolvedValueOnce({
-        ...UNACCEPTED_TERMS,
-        consent: {
-          ...ACCEPTED_TERMS.consent,
-          accepted: false,
-          withdrawn_at: '2026-12-30T04:00:00Z',
-        },
-        usable: false,
-      })
 
     const fetched = await fetchSiwcTerms()
     expect(fetched.usable).toBe(false)
@@ -495,16 +486,10 @@ describe('SIWC 风险条款门禁与接口对接', () => {
         }),
       },
     ])
-
-    const withdrawn = await withdrawSiwcTerms()
-    expect(withdrawn.usable).toBe(false)
-    expect(vi.mocked(api).mock.calls[2]).toEqual([
-      '/api/panel/siwc/terms/withdraw',
-      { method: 'POST' },
-    ])
+    expect(api).toHaveBeenCalledTimes(2)
   })
 
-  it('未同意时：批量与单台 SIWC 上号均展示条款全文、复选框不预先勾选且阻断上号操作', () => {
+  it('首次未同意时：批量与单台 SIWC 上号均展示条款全文、复选框不预先勾选且阻断上号操作', () => {
     for (const html of [
       render(<SiwcBatch />, [empty], UNACCEPTED_TERMS),
       render(<SiwcPanel vm={empty} />, [], UNACCEPTED_TERMS),
@@ -519,53 +504,41 @@ describe('SIWC 风险条款门禁与接口对接', () => {
       expect(html).toContain('data-state="unchecked"')
       expect(html).not.toContain('data-state="checked"')
       expect(html).toContain('同意并继续')
+      expect(html).not.toContain('撤回同意')
       expect(html).not.toContain('建槽并生成链接')
       expect(html).not.toContain('生成授权链接')
     }
   })
 
-  it('条款改版或已撤回时提示重新阅读并同意，且阻断上号', () => {
-    const outdated: SiwcTermsState = {
-      ...UNACCEPTED_TERMS,
+  it('确认过一次就不再弹窗（即使条款版本变更），且不出现撤回或重新同意界面', () => {
+    const olderAccepted: SiwcTermsState = {
+      enabled: true,
+      terms: SAMPLE_TERMS,
       consent: {
-        accepted: false,
+        accepted: true,
         accepted_version: '2026-12-01',
         accepted_at: '2026-12-01T00:00:00Z',
         accepted_by: 'admin',
         withdrawn_at: null,
       },
-      usable: false,
+      usable: true,
     }
-    const outdatedHtml = render(<SiwcBatch />, [empty], outdated)
-    expect(outdatedHtml).toContain('2026-12-01')
-    expect(outdatedHtml).toContain('2026-12-30')
-    expect(outdatedHtml).not.toContain('建槽并生成链接')
-
-    const withdrawn: SiwcTermsState = {
-      ...UNACCEPTED_TERMS,
-      consent: {
-        accepted: false,
-        accepted_version: '2026-12-30',
-        accepted_at: '2026-12-30T03:00:00Z',
-        accepted_by: 'admin',
-        withdrawn_at: '2026-12-30T04:00:00Z',
-      },
-      usable: false,
-    }
-    const withdrawnHtml = render(<SiwcPanel vm={empty} />, [], withdrawn)
-    expect(withdrawnHtml).toContain('已撤回')
-    expect(withdrawnHtml).not.toContain('生成授权链接')
-  })
-
-  it('已同意时展示上号界面并提供随时重看条款入口', () => {
-    const batchHtml = render(<SiwcBatch />, [empty], ACCEPTED_TERMS)
-    expect(batchHtml).toContain('查看风险条款')
-    expect(batchHtml).toContain('2026-12-30')
+    const batchHtml = render(<SiwcBatch />, [empty], olderAccepted)
     expect(batchHtml).toContain('建槽并生成链接')
+    expect(batchHtml).not.toContain('同意并继续')
+    expect(batchHtml).not.toContain('撤回同意')
+    expect(batchHtml).not.toContain('重新阅读')
 
-    const singleHtml = render(<SiwcPanel vm={empty} />, [], ACCEPTED_TERMS)
-    expect(singleHtml).toContain('查看风险条款')
+    const singleHtml = render(<SiwcPanel vm={empty} />, [], olderAccepted)
     expect(singleHtml).toContain('生成授权链接')
+    expect(singleHtml).not.toContain('同意并继续')
+    expect(singleHtml).not.toContain('撤回同意')
+    expect(singleHtml).not.toContain('重新阅读')
+
+    // 状态栏为纯只读入口，不含撤回同意按钮。
+    const barHtml = render(<SiwcTermsStatusBar state={olderAccepted} />)
+    expect(barHtml).toContain('查看风险提示')
+    expect(barHtml).not.toContain('撤回同意')
   })
 
   it('未加载条款或被关闭时 fail-closed，不放行上号表单', () => {
@@ -579,27 +552,6 @@ describe('SIWC 风险条款门禁与接口对接', () => {
     })
     expect(disabledHtml).toContain('已关闭')
     expect(disabledHtml).not.toContain('生成授权链接')
-  })
-
-  it('提交回调若后端返回 siwc_terms_required 保留链接便于同意后重试', async () => {
-    vi.mocked(api).mockRejectedValueOnce(
-      new ApiError(
-        '请先阅读并同意 SIWC 用户风险条款',
-        403,
-        'siwc_terms_required'
-      )
-    )
-    const rows: Record<string, SiwcRow> = {}
-    const results = await submitSiwcCallbacks(
-      [{ link: link(1), text: callback('state-1') }],
-      (id, row) => (rows[id] = row)
-    )
-    expect(rows['vm-c-01']).toEqual({
-      link: link(1),
-      error: '请先阅读并同意 SIWC 用户风险条款',
-      termsRequired: true,
-    })
-    expect(results[0].link).toEqual(link(1))
   })
 
   it('普通 Codex 批量导入不受影响，不弹 SIWC 条款也不请求条款接口', () => {

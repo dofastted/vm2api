@@ -122,7 +122,7 @@ export function SiwcPanel({
       if (onCommitted) onCommitted(data, vm.id, '已完成 SIWC 上号')
       else toast.success('已完成 SIWC 上号')
     },
-    onError: onSiwcError,
+    onError: (error: Error) => toast.error(error.message),
   })
 
   const refresh = useMutation({

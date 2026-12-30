@@ -19,7 +19,6 @@ import { Label } from '@/components/ui/label'
 import {
   acceptSiwcTerms,
   siwcTermsQueryOptions,
-  withdrawSiwcTerms,
   type SiwcTermsDocument,
   type SiwcTermsState,
 } from './siwc'
@@ -38,37 +37,28 @@ export function useSiwcTerms() {
     }) => acceptSiwcTerms(version, confirmation),
     onSuccess: (next) => {
       qc.setQueryData(siwcTermsQueryOptions().queryKey, next)
-      toast.success('已同意 SIWC 风险条款')
+      toast.success('已确认 SIWC 风险提示')
     },
     onError: (error: Error) => {
       if (isApiError(error) && error.code === 'siwc_terms_version_mismatch') {
         void qc.invalidateQueries({
           queryKey: siwcTermsQueryOptions().queryKey,
         })
-        toast.error('条款已更新，请阅读最新版本后重新同意')
+        toast.error('风险提示版本已更新，请重新确认')
         return
       }
       toast.error(error.message)
     },
   })
 
-  const withdraw = useMutation({
-    mutationFn: () => withdrawSiwcTerms(),
-    onSuccess: (next) => {
-      qc.setQueryData(siwcTermsQueryOptions().queryKey, next)
-      toast.success('已撤回 SIWC 风险条款同意')
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  return { query, accept, withdraw }
+  return { query, accept }
 }
 
 function SiwcTermsBody({ terms }: { terms: SiwcTermsDocument }) {
   return (
     <div className='space-y-3 text-sm'>
       <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
-        <span>条款版本：{terms.version}</span>
+        <span>版本：{terms.version}</span>
         {terms.official_terms_url ? (
           <a
             href={terms.official_terms_url}
@@ -118,16 +108,11 @@ function SiwcTermsConsentCard({
 }) {
   const checkboxId = useId()
   const [checked, setChecked] = useState(false)
-  const { terms, consent } = state
+  const { terms } = state
 
   useEffect(() => {
     setChecked(false)
-  }, [terms.version, consent.withdrawn_at])
-
-  const versionChanged =
-    Boolean(consent.accepted_version) &&
-    consent.accepted_version !== terms.version
-  const withdrawn = Boolean(consent.withdrawn_at) && !consent.accepted
+  }, [terms.version])
 
   return (
     <div
@@ -144,20 +129,10 @@ function SiwcTermsConsentCard({
           <h2 className='text-base font-semibold text-foreground'>
             {terms.title}
           </h2>
-          {versionChanged ? (
-            <p className='text-xs text-amber-700 dark:text-amber-300'>
-              条款已更新至 {terms.version}（此前同意版本：
-              {consent.accepted_version}），请重新阅读并勾选同意后继续使用。
-            </p>
-          ) : withdrawn ? (
-            <p className='text-xs text-amber-700 dark:text-amber-300'>
-              你已撤回此前的条款同意；重新阅读并勾选同意后才可继续 SIWC 上号。
-            </p>
-          ) : (
-            <p className='text-xs text-muted-foreground'>
-              使用 SIWC 上号前，请完整阅读以下风险提示并主动勾选确认。
-            </p>
-          )}
+          <p className='text-xs text-muted-foreground'>
+            首次使用 SIWC
+            导入前请完整阅读以下风险提示并主动勾选确认，确认一次后单台与批量导入通用、不再重复弹窗。
+          </p>
         </div>
       </div>
 
@@ -195,49 +170,35 @@ function SiwcTermsConsentCard({
   )
 }
 
+/** 只读重看风险提示弹窗（不包含撤回或重新同意操作）。 */
 export function SiwcTermsDialog({
   open,
   onOpenChange,
   state,
-  withdrawing,
-  onWithdraw,
 }: {
   open: boolean
   onOpenChange: (next: boolean) => void
   state: SiwcTermsState
-  withdrawing: boolean
-  onWithdraw: () => void
 }) {
   const { terms, consent } = state
+  const shownVersion = consent.accepted_version || terms.version
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className='sm:max-w-2xl'>
         <DialogHeader>
           <DialogTitle>{terms.title}</DialogTitle>
           <DialogDescription>
-            {consent.accepted
-              ? `当前已同意版本 ${consent.accepted_version || terms.version}${consent.accepted_by ? `（${consent.accepted_by}）` : ''}${consent.accepted_at ? ` · ${fmtExpiresAt(consent.accepted_at)}` : ''}`
-              : '尚未同意当前版本'}
+            已确认版本 {shownVersion}
+            {consent.accepted_by ? `（${consent.accepted_by}）` : ''}
+            {consent.accepted_at
+              ? ` · ${fmtExpiresAt(consent.accepted_at)}`
+              : ''}
           </DialogDescription>
         </DialogHeader>
 
         <SiwcTermsBody terms={terms} />
 
-        <DialogFooter className='flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between'>
-          {consent.accepted ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              disabled={withdrawing}
-              loading={withdrawing}
-              onClick={() => onWithdraw()}
-            >
-              撤回同意
-            </Button>
-          ) : (
-            <span />
-          )}
+        <DialogFooter>
           <Button
             type='button'
             size='sm'
@@ -252,22 +213,15 @@ export function SiwcTermsDialog({
   )
 }
 
-export function SiwcTermsStatusBar({
-  state,
-  withdrawing,
-  onWithdraw,
-}: {
-  state: SiwcTermsState
-  withdrawing: boolean
-  onWithdraw: () => void
-}) {
+export function SiwcTermsStatusBar({ state }: { state: SiwcTermsState }) {
   const [open, setOpen] = useState(false)
+  const shownVersion = state.consent.accepted_version || state.terms.version
   return (
     <>
       <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-xs'>
         <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
           <FileText className='size-3.5 shrink-0' aria-hidden='true' />
-          已同意 SIWC 风险条款（版本 {state.terms.version}）
+          已确认 SIWC 风险提示（版本 {shownVersion}）
         </span>
         <Button
           type='button'
@@ -276,27 +230,18 @@ export function SiwcTermsStatusBar({
           className='h-7 px-2 text-xs'
           onClick={() => setOpen(true)}
         >
-          查看风险条款
+          查看风险提示
         </Button>
       </div>
-      <SiwcTermsDialog
-        open={open}
-        onOpenChange={setOpen}
-        state={state}
-        withdrawing={withdrawing}
-        onWithdraw={() => {
-          onWithdraw()
-          setOpen(false)
-        }}
-      />
+      <SiwcTermsDialog open={open} onOpenChange={setOpen} state={state} />
     </>
   )
 }
 
 /**
- * SIWC 风险条款门禁：
- * - 未加载/出错/已关闭/未同意或已撤回时 fail-closed，不展示上号表单；
- * - 同意后在页面顶部保留随时重看与撤回同意入口。
+ * SIWC 一次性风险提示门禁：
+ * - 未加载/出错/已关闭/首次未确认时 fail-closed，不展示上号表单；
+ * - 确认一次后对单台与批量持续有效，不再重复弹窗，顶部仅保留只读重看入口。
  */
 export function SiwcTermsGate({
   children,
@@ -305,12 +250,12 @@ export function SiwcTermsGate({
   children: ReactNode
   compact?: boolean
 }) {
-  const { query, accept, withdraw } = useSiwcTerms()
+  const { query, accept } = useSiwcTerms()
 
   if (query.isPending) {
     return (
       <div className='rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground'>
-        正在读取 SIWC 风险条款…
+        正在读取 SIWC 风险提示…
       </div>
     )
   }
@@ -322,10 +267,10 @@ export function SiwcTermsGate({
         className='max-w-2xl space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs'
       >
         <p className='font-medium text-destructive'>
-          读取 SIWC 风险条款失败：{query.error?.message || '请稍后重试'}
+          读取 SIWC 风险提示失败：{query.error?.message || '请稍后重试'}
         </p>
         <p className='text-muted-foreground'>
-          未能确认当前账号的风险条款同意状态，已暂停 SIWC 上号入口。
+          未能确认当前账号的风险提示状态，已暂停 SIWC 导入入口。
         </p>
         <Button
           type='button'
@@ -347,7 +292,7 @@ export function SiwcTermsGate({
         role='status'
         className='max-w-2xl rounded-lg border border-border/80 bg-muted/30 px-4 py-3 text-xs text-muted-foreground'
       >
-        SIWC 功能当前已关闭，无法进行 SIWC 上号。
+        SIWC 功能当前已关闭，无法进行 SIWC 导入。
       </div>
     )
   }
@@ -369,11 +314,7 @@ export function SiwcTermsGate({
 
   return (
     <div className={compact ? 'space-y-3' : 'space-y-4'}>
-      <SiwcTermsStatusBar
-        state={state}
-        withdrawing={withdraw.isPending}
-        onWithdraw={() => withdraw.mutate()}
-      />
+      <SiwcTermsStatusBar state={state} />
       {children}
     </div>
   )
