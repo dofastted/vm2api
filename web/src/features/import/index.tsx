@@ -55,7 +55,14 @@ export function ImportPage() {
   }, [onboardActive, onboardVisited])
   const onboardMounted = onboardVisited || onboardActive
   // 打开过就不卸载：切走再回来，已生成的授权链接还在。
-  const [siwcVisited, setSiwcVisited] = useState(false)
+  const siwcActive = activeTab === 'siwc'
+  const [siwcVisited, setSiwcVisited] = useState(siwcActive)
+  useEffect(() => {
+    if (siwcActive && !siwcVisited) {
+      setSiwcVisited(true)
+    }
+  }, [siwcActive, siwcVisited])
+  const siwcMounted = siwcVisited || siwcActive
   const dash = useQuery({
     ...dashboardQueryOptions(),
     enabled: onboardMounted,
@@ -74,7 +81,7 @@ export function ImportPage() {
         }}
         className='max-w-6xl gap-6'
       >
-        <TabsList>
+        <TabsList className='h-auto flex-wrap justify-start'>
           <TabsTrigger value='onboard'>上线一台</TabsTrigger>
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='codex'>Codex 批量</TabsTrigger> : null}
@@ -138,10 +145,10 @@ export function ImportPage() {
         {isAdmin ? (
           <TabsContent
             value='siwc'
-            forceMount={siwcVisited || undefined}
+            forceMount={siwcMounted || undefined}
             className='data-[state=inactive]:hidden'
           >
-            {siwcVisited ? (
+            {siwcMounted ? (
               <Suspense
                 fallback={
                   <SectionSkeleton

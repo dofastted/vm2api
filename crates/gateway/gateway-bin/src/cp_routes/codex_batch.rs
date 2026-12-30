@@ -96,9 +96,40 @@ fn text_at(v: &Value, pointer: &str) -> Option<String> {
 /// would accept because it only looks for token fields.
 fn foreign_platform(candidate: &Value) -> bool {
     ["/platform", "/provider"].iter().any(|p| {
-        text_at(candidate, p)
-            .is_some_and(|s| !matches!(s.to_ascii_lowercase().as_str(), "openai" | "codex"))
+        text_at(candidate, p).is_some_and(|s| {
+            !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "openai" | "codex" | "chatgpt"
+            )
+        })
     })
+}
+
+/// Parse one JSON document or a whitespace/newline-separated stream of JSON documents (NDJSON).
+fn parse_preview_documents(text: &str) -> Option<Vec<(String, Value)>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(doc) = serde_json::from_str::<Value>(trimmed) {
+        return Some(vec![(String::new(), doc)]);
+    }
+    let mut docs = Vec::new();
+    for parsed in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
+        match parsed {
+            Ok(val) => docs.push(val),
+            Err(_) => return None,
+        }
+    }
+    if docs.len() < 2 {
+        return None;
+    }
+    Some(
+        docs.into_iter()
+            .enumerate()
+            .map(|(i, d)| (format!("/__ndjson/{i}"), d))
+            .collect(),
+    )
 }
 
 fn preview_tokens(candidate: &Value, now_ms: i64) -> Result<ParsedCodexTokens, CodexCredError> {
@@ -198,12 +229,14 @@ impl GatewaySlotCredRuntime {
                     "status": "invalid", "code": code, "message": message,
                 }));
             };
-            let Ok(doc) = serde_json::from_str::<Value>(text.trim()) else {
+            let Some(docs) = parse_preview_documents(text) else {
                 invalid("", "invalid_json", "不是合法 JSON");
                 continue;
             };
             let mut candidates = Vec::new();
-            collect_import_candidates(&doc, "", &mut candidates, 0);
+            for (prefix, doc) in &docs {
+                collect_import_candidates(doc, prefix, &mut candidates, 0);
+            }
             if candidates.is_empty() {
                 invalid("", "no_account", "没有识别到 Codex 账号");
                 continue;

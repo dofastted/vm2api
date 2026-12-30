@@ -698,7 +698,11 @@ pub(super) fn collect_import_candidates<'a>(
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .unwrap_or_default();
-                    if !provider.is_empty() && provider != "openai" && provider != "codex" {
+                    if !provider.is_empty()
+                        && provider != "openai"
+                        && provider != "codex"
+                        && provider != "chatgpt"
+                    {
                         continue;
                     }
                     if let Some(nested_doc) = eobj
@@ -4044,6 +4048,38 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "too_many_accounts");
+
+        // Multi-document paste (NDJSON) and provider="chatgpt" exports are recognized cleanly.
+        let mut chatgpt_acct = batch_account("cgpt@x.io", "acct-cgpt", far, "rt-cgpt");
+        chatgpt_acct["provider"] = json!("chatgpt");
+        let ndjson = format!(
+            "{}\n{}",
+            batch_account("nd1@x.io", "acct-nd1", far, "rt-nd1"),
+            chatgpt_acct
+        );
+        let nd_out = rt
+            .codex_batch_preview(&json!({ "files": [{ "name": "粘贴内容", "text": ndjson }] }))
+            .await
+            .unwrap();
+        let nd_rows: Vec<(&str, &str, Option<&str>)> = nd_out["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["pointer"].as_str().unwrap(),
+                    i["status"].as_str().unwrap(),
+                    i["email"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            nd_rows,
+            vec![
+                ("/__ndjson/0", "ready", Some("nd1@x.io")),
+                ("/__ndjson/1", "ready", Some("cgpt@x.io")),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

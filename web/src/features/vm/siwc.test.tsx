@@ -18,7 +18,16 @@ import {
   credentialStatus,
   poolStatus,
 } from '@/lib/vm-status'
+import { PROXY_RANDOM } from '@/features/import/batch-proxy'
 import { SiwcBatch } from '@/features/import/siwc-batch'
+import {
+  removeSiwcLeftovers,
+  retrySiwcNewRow,
+  setSiwcRowProxyChoice,
+  startSiwcCreateBatch,
+  submitAllSiwcCallbacks,
+  useSiwcBatch,
+} from '@/features/import/siwc-batch-store'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CodexCredentialPanel } from './codex-credential-panel'
 import { vmSchedulableProps } from './schedulable-switch'
@@ -32,6 +41,9 @@ import {
 import { slotAction, slotQuota } from './vm-brief-model'
 import { needsAttention } from './vm-rack-model'
 
+vi.hoisted(() =>
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
+)
 vi.mock('@/lib/api', async (original) => ({
   ...(await original<typeof import('@/lib/api')>()),
   api: vi.fn(),
@@ -189,7 +201,9 @@ describe('批量提交', () => {
     expect(html).toContain('空槽一')
     expect(html).toContain('没出口')
     expect(html).toContain('未绑出口')
-    expect(html.match(/生成链接/g)).toHaveLength(1 + 1) // 标题一次，按钮一次
+    expect(html).toContain('从零新建槽并生成链接')
+    expect(html).toContain('建槽并生成链接')
+    expect(html.match(/>生成链接</g)).toHaveLength(1)
     for (const name of ['已上号', '有凭证', 'Claude 槽'])
       expect(html).not.toContain(name)
   })
@@ -238,5 +252,147 @@ describe('SIWC 槽的标识', () => {
     expect(html).toContain('ChatGPT 设置')
     expect(html).not.toContain('role="tab"')
     expect(render(<CodexCredentialPanel vm={empty} />)).toContain('SIWC')
+  })
+})
+
+describe('SIWC 批量从零建槽与逐槽选代理', () => {
+  beforeEach(() => {
+    useSiwcBatch.setState({ newRows: [], existingRows: {} })
+  })
+
+  it('从零新建多槽：随机分散代理、单槽满额不影响其他槽、重试不重复建槽', async () => {
+    const client = new QueryClient()
+    let created = 0
+    const bound: Record<string, string[]> = {
+      'px-full': ['old-1'],
+      'px-a': [],
+      'px-b': [],
+    }
+    const deleted: string[] = []
+    vi.mocked(api).mockImplementation(async (path, opts = {}) => {
+      const method = opts.method ?? 'GET'
+      const body = opts.body ? JSON.parse(String(opts.body)) : undefined
+      if (path === '/api/panel/proxies') {
+        return {
+          proxies: [
+            {
+              id: 'px-full',
+              host: '198.51.100.1',
+              port: 1080,
+              scheme: 'socks5',
+              kind: 'socks5',
+              enabled: true,
+              status: 'ok',
+              bound_vm_ids: bound['px-full'],
+              bind_limit: 1,
+            },
+            {
+              id: 'px-a',
+              label: '线 A',
+              host: '198.51.100.2',
+              port: 1080,
+              scheme: 'socks5',
+              kind: 'socks5',
+              enabled: true,
+              status: 'ok',
+              bound_vm_ids: bound['px-a'],
+              bind_limit: 5,
+            },
+            {
+              id: 'px-b',
+              label: '线 B',
+              host: '198.51.100.3',
+              port: 1080,
+              scheme: 'socks5',
+              kind: 'socks5',
+              enabled: true,
+              status: 'ok',
+              bound_vm_ids: bound['px-b'],
+              bind_limit: 5,
+            },
+          ],
+          config: { bind_limit: 5, degraded_pool_ids: [] },
+        }
+      }
+      if (path === '/api/panel/vms/create-options') return {}
+      if (path === '/api/panel/vms/create') {
+        const pid = body.proxy_id as string
+        if (pid === 'px-full') {
+          throw new ApiError('所选代理已达绑定上限', 409, 'proxy_bind_limit')
+        }
+        created += 1
+        const id = `vm-new-${created}`
+        bound[pid] = [...(bound[pid] ?? []), id]
+        return { vm: { id }, allocated_proxy: { id: pid } }
+      }
+      if (String(path).endsWith('/oauth/generate-auth-url')) {
+        const id = String(path).split('/')[4]
+        return {
+          auth_url: `https://auth.example.invalid/${id}`,
+          session_id: `sess-${id}`,
+          state: `st-${id}`,
+          expires_at: NOW + 600_000,
+        }
+      }
+      if (String(path).endsWith('/oauth/exchange-code')) {
+        const id = String(path).split('/')[4]
+        return { vm: { id, siwc: { email: `${id}@example.invalid` } } }
+      }
+      if (method === 'DELETE') {
+        const id = String(path).split('/')[4]
+        deleted.push(id)
+        return {}
+      }
+      if (String(path).includes('?refresh=1')) {
+        return { vm: { has_token: false, has_refresh: false } }
+      }
+      return {}
+    })
+
+    await startSiwcCreateBatch(client, 'vm2api', [
+      'px-full',
+      PROXY_RANDOM,
+      PROXY_RANDOM,
+    ])
+    await vi.waitFor(() =>
+      expect(
+        useSiwcBatch.getState().newRows.filter((r) => r.status === 'running')
+      ).toEqual([])
+    )
+    const after = useSiwcBatch.getState().newRows
+    expect(after[0]).toMatchObject({
+      status: 'failed',
+      proxyId: 'px-full',
+    })
+    expect(after[0].vmId).toBeUndefined()
+    expect(after[0].message).toContain('绑定上限')
+    expect(after[1].status).toBe('waiting')
+    expect(after[2].status).toBe('waiting')
+    expect(new Set([after[1].proxyId, after[2].proxyId])).toEqual(
+      new Set(['px-a', 'px-b'])
+    )
+
+    // 未改选直接重试：沿用 px-full。
+    await retrySiwcNewRow(client, after[0], 'vm2api')
+    expect(useSiwcBatch.getState().newRows[0]).toMatchObject({
+      status: 'failed',
+      proxyId: 'px-full',
+    })
+
+    // 改选 px-a 后重试成功建槽并生成链接。
+    setSiwcRowProxyChoice(after[0].key, 'px-a')
+    await retrySiwcNewRow(client, useSiwcBatch.getState().newRows[0], 'vm2api')
+    const retried = useSiwcBatch.getState().newRows[0]
+    expect(retried.status).toBe('waiting')
+    expect(retried.vmId).toBe('vm-new-3')
+
+    // 提交回调给其中一台，再清理剩余空槽：已上号的不删，未上号的删掉。
+    const cb = `http://127.0.0.1:1455/auth/callback?code=c1&state=${after[1].link!.state}&client_id=app_1`
+    await submitAllSiwcCallbacks(client, cb, NOW)
+    expect(useSiwcBatch.getState().newRows[1].status).toBe('done')
+    await removeSiwcLeftovers(client)
+    expect(deleted).toContain(after[2].vmId)
+    expect(deleted).toContain(retried.vmId)
+    expect(deleted).not.toContain(after[1].vmId)
   })
 })
