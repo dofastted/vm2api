@@ -2628,6 +2628,45 @@ impl SiwcCredentialProvider for FakeSiwcProvider {
     }
 }
 
+struct ControlledSiwcProvider {
+    proxy_url: String,
+    credential_error: Option<SiwcCredentialError>,
+    refresh_error: Option<SiwcCredentialError>,
+    reports: Arc<Mutex<Vec<(String, StatusCode)>>>,
+    refreshes: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SiwcCredentialProvider for ControlledSiwcProvider {
+    async fn credential(&self, _vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        if let Some(error) = self.credential_error {
+            return Err(error);
+        }
+        Ok(SiwcRequestCredential {
+            access_token: "fixture-siwc-access".to_owned(),
+            proxy_url: self.proxy_url.clone(),
+        })
+    }
+
+    async fn force_refresh(
+        &self,
+        vm_id: &str,
+    ) -> Result<SiwcRequestCredential, SiwcCredentialError> {
+        self.refreshes.lock().unwrap().push(vm_id.to_owned());
+        if let Some(error) = self.refresh_error {
+            return Err(error);
+        }
+        self.credential(vm_id).await
+    }
+
+    fn report_status(&self, vm_id: &str, status: StatusCode) {
+        self.reports
+            .lock()
+            .unwrap()
+            .push((vm_id.to_owned(), status));
+    }
+}
+
 async fn spawn_siwc_responses_proxy(
     replies: Vec<(StatusCode, &'static str, &'static str)>,
 ) -> (
@@ -3409,6 +3448,155 @@ async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rot
             .iter()
             .any(|delta| delta.is_attempt_error && delta.provider == "openai")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_rejected_refresh_reports_401_without_a_structured_error_code() {
+    for body in [
+        r#"{"error":{"message":"fixture auth expired"}}"#,
+        r#"{"error":{"code":"different_auth_error","message":"fixture auth expired"}}"#,
+    ] {
+        let (proxy_url, captured, server) =
+            spawn_siwc_responses_proxy(vec![(StatusCode::UNAUTHORIZED, "application/json", body)])
+                .await;
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let refreshes = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::new(super::support::CaptureLogSink::new());
+        let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+            proxy_url.clone(),
+            proxy_url.clone(),
+            Arc::new(scheduler_core::SystemClock),
+            json!({
+                "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+                "codex": {"upstream_transport": "http"}
+            }),
+            Arc::new(QaTestAuthStore),
+            logs,
+            true,
+        );
+        runner
+            .api_direct_client()
+            .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+        let provider = Arc::new(ControlledSiwcProvider {
+            proxy_url,
+            credential_error: None,
+            refresh_error: Some(SiwcCredentialError::ReauthRequired),
+            reports: Arc::clone(&reports),
+            refreshes: Arc::clone(&refreshes),
+        });
+        let runner = runner.with_siwc_provider(provider);
+        prefer_codex_slot_a(runner.engine());
+
+        let outcome = runner
+            .execute_unified(siwc_unified_request(
+                &api_key,
+                "siwc-rejected-refresh",
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, UnifiedExecutionOutcome::Immediate(_)));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+        assert_eq!(
+            reports.lock().unwrap().as_slice(),
+            [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn siwc_credential_reauth_required_reports_the_slot_before_dispatch() {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        "http://127.0.0.1:1".to_owned(),
+        "http://127.0.0.1:1".to_owned(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0, "max_total_attempts": 1}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    let provider = Arc::new(ControlledSiwcProvider {
+        proxy_url: "http://127.0.0.1:1".to_owned(),
+        credential_error: Some(SiwcCredentialError::ReauthRequired),
+        refresh_error: None,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-credential-reauth",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(outcome, UnifiedExecutionOutcome::Immediate(_)));
+    assert!(refreshes.lock().unwrap().is_empty());
+    assert_eq!(
+        reports.lock().unwrap().as_slice(),
+        [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
+    );
+}
+
+#[tokio::test]
+async fn siwc_transient_refresh_failure_keeps_the_slot() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::UNAUTHORIZED,
+        "application/json",
+        r#"{"error":{"code":"subscription_sharing_invalid_user","message":"fixture auth expired"}}"#,
+    )])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(ControlledSiwcProvider {
+        proxy_url,
+        credential_error: None,
+        refresh_error: Some(SiwcCredentialError::Unavailable),
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let _ = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-transient-refresh",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+    assert!(reports.lock().unwrap().is_empty());
     server.abort();
 }
 
