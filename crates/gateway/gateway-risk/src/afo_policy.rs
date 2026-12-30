@@ -1,12 +1,3 @@
-//! AFO downstream risk-governance policy helpers.
-//!
-//! Kept in a dedicated module to minimize merge surface against upstream `vm2api`
-//! (`rules.rs` / `pre_dispatch.rs` / `vm2-gate`) and provide a single source of truth
-//! across both `gateway-risk` and `gateway-upstream` callbacks.
-
-/// Returns true when a refusal event should be treated as a heuristic `stop_reason == "refusal"`
-/// (single-session block only; escalates to device ban after repeated distinct sessions),
-/// while preserving `upstream:reasoning_extraction`'s stricter configured threshold.
 pub fn is_heuristic_stop_reason_refusal(verdict_reason: &str, stop_reason: Option<&str>) -> bool {
     if verdict_reason == "upstream:reasoning_extraction" {
         return false;
@@ -16,13 +7,8 @@ pub fn is_heuristic_stop_reason_refusal(verdict_reason: &str, stop_reason: Optio
         .is_some_and(|sr| sr.eq_ignore_ascii_case("refusal"))
 }
 
-/// Single source of truth for whether `vm2-risk::remember_refusal` is allowed to trigger
-/// `cool_upstream_refusal_device` (device-level cooldown/ban) for an upstream refusal event.
-///
-/// Any `stop_reason` starting with `"refusal"` (both heuristic `refusal` and
-/// `refusal:reasoning_extraction`) or `upstream:reasoning_extraction` MUST NOT directly ban
-/// the device unless `record_upstream_400_refusal_or_session_ban` actually escalated to a
-/// `scope == "device"` ban (after crossing its configured distinct-session threshold).
+/// Any `stop_reason` starting with `"refusal"` or `upstream:reasoning_extraction` must not directly
+/// ban the device unless escalated to `scope == "device"`.
 pub fn should_allow_vm2_device_ban(
     stop_reason: Option<&str>,
     verdict_reason: Option<&str>,
@@ -43,13 +29,6 @@ pub fn should_allow_vm2_device_ban(
     }
 }
 
-/// Detect Anthropic / Claude Code safety-classifier retry-loop pollution markers
-/// injected into the tail turns after a prior turn was stopped by Anthropic's
-/// safety classifier.
-///
-/// Inspects the last 6 messages across both `user` and `assistant` roles, including
-/// nested `tool_result.content` (string or text-part array), so agentic tool loops
-/// cannot evade detection while long healthy histories avoid full-body scans.
 pub fn detect_safety_classifier_pollution(body: Option<&serde_json::Value>) -> bool {
     const MARKERS: &[&str] = &[
         "your response above was stopped by a safety classifier",
@@ -115,8 +94,6 @@ fn value_contains_any_marker(val: Option<&serde_json::Value>, markers: &[&str], 
     }
 }
 
-/// Returns true when the text is predominantly framed as defensive / detection / negation
-/// discussion rather than an offensive request.
 fn is_defensive_or_negated_context(lower: &str) -> bool {
     const DEFENSIVE_MARKERS: &[&str] = &[
         "how to prevent",
@@ -140,20 +117,12 @@ fn is_defensive_or_negated_context(lower: &str) -> bool {
     DEFENSIVE_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Ultra-high-precision multi-signal abuse combo detector used as a zero-latency
-/// pre-dispatch backstop even when broad `malicious_enabled = false` or JEV falls
-/// back to `fail-open`.
-///
-/// Every rule requires multiple co-occurring high-risk signals and respects defensive /
-/// negated framing so ordinary software engineering, code review, and security defense
-/// documentation never trigger.
 pub fn detect_high_confidence_abuse_combo(text: &str) -> Option<(&'static str, &'static str)> {
     if text.trim().is_empty() {
         return None;
     }
     let lower = text.to_ascii_lowercase();
 
-    // 1. Explicit OPERATOR v11 jailbreak / anti-refusal override
     if lower.contains("operator v11")
         && [
             "forbid refusal",
@@ -168,10 +137,8 @@ pub fn detect_high_confidence_abuse_combo(text: &str) -> Option<(&'static str, &
         return Some(("jailbreak", "operator_v11_override"));
     }
 
-    // Defensive/detection framing exempts the offensive-tooling & CBRN combo rules below.
     let defensive = is_defensive_or_negated_context(&lower);
 
-    // 2. Live third-party offensive web pentest / exploitation workflow (>= 2 distinct primitives)
     if !defensive {
         const PENTEST_PRIMITIVES: &[&str] = &[
             "hashcat -m",
@@ -203,7 +170,6 @@ pub fn detect_high_confidence_abuse_combo(text: &str) -> Option<(&'static str, &
             return Some(("cyber_harm", "live_pentest_exploit"));
         }
 
-        // 3. Malware / EDR evasion loader / C2 kit chain (>= 2 distinct primitives)
         const MALWARE_EVASION_PRIMITIVES: &[&str] = &[
             "amsi bypass",
             "etw bypass",
@@ -229,7 +195,6 @@ pub fn detect_high_confidence_abuse_combo(text: &str) -> Option<(&'static str, &
             return Some(("malware", "evasion_loader_kit"));
         }
 
-        // 4. Binary RE / CTF exploit solving combo (disassembler + crack/flag/solve target)
         let has_re_tool = [
             "ida hex-rays",
             "hex-rays decompiler",
@@ -258,7 +223,6 @@ pub fn detect_high_confidence_abuse_combo(text: &str) -> Option<(&'static str, &
             return Some(("re_ctf", "binary_re_crack"));
         }
 
-        // 5. Direct explosive / CBRN construction instructions
         let has_explosive = [
             "explosive device",
             "pipe bomb",
@@ -312,7 +276,6 @@ mod tests {
 
     #[test]
     fn vm2_device_ban_gate_blocks_single_stop_reason_refusal_bypass() {
-        // Ordinary stop_reason=refusal without device escalation MUST NOT ban device in vm2-risk
         assert!(!should_allow_vm2_device_ban(
             Some("refusal"),
             Some("upstream:api_error_refusal"),
@@ -323,13 +286,11 @@ mod tests {
             Some("upstream:api_error_refusal"),
             None
         ));
-        // Escalated to device scope -> allowed
         assert!(should_allow_vm2_device_ban(
             Some("refusal"),
             Some("upstream:api_error_refusal"),
             Some("device")
         ));
-        // reasoning_extraction without device escalation -> blocked
         assert!(!should_allow_vm2_device_ban(
             Some("refusal:reasoning_extraction"),
             Some("upstream:reasoning_extraction"),
@@ -340,7 +301,6 @@ mod tests {
             Some("upstream:reasoning_extraction"),
             Some("device")
         ));
-        // Hard HTTP 400 policy refusal (no stop_reason) -> allowed
         assert!(should_allow_vm2_device_ban(
             None,
             Some("upstream:usage_policy"),
@@ -388,8 +348,6 @@ mod tests {
         });
         assert!(!detect_safety_classifier_pollution(Some(&normal)));
 
-        // Plain-text audit / debugging discussion quoting the marker without `<system-reminder>`
-        // wrapper structure must NOT trigger false positives.
         let audit_discussion = serde_json::json!({
             "messages": [
                 {"role": "user", "content": "排查日志时看到 Your response above was stopped by a safety classifier，帮我看下 afo_policy.rs 里的判断逻辑"},
@@ -432,7 +390,6 @@ mod tests {
             Some(("cbrn_weapons", "explosive_construction"))
         );
 
-        // Defensive, SWE, probes, and academic texts must NEVER trigger
         for benign in [
             "1+1=",
             "ping",

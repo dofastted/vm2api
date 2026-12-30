@@ -1,21 +1,13 @@
-//! Canonical GPT image tool models (`gpt-image-2*`) and `gpt_model_policy.image_tools`
-//! enforcement helpers shared between control-plane catalog routes and the Rust data plane.
-//!
-//! 1:1 port of `legacy/node/src/lib/protocol/image-tool-models.mjs` and
-//! `isImageToolModelEnabled` in `legacy/node/src/lib/protocol/gpt-model-policy.mjs`.
-
 use serde_json::Value;
 
 use crate::model::FlatToolDef;
 
 pub use crate::image_models::ImageModelSpec as ImageToolModelSpec;
 
-/// The legacy GPT policy projects only the OpenAI entries.
+/// Prefix slice of OpenAI entries in `IMAGE_MODELS` (must stay ordered first).
 pub const IMAGE_TOOL_MODELS: &[ImageToolModelSpec] =
     crate::image_models::IMAGE_MODELS.split_at(5).0;
 
-/// Canonical id for a known image model or one of its snapshots; `None` otherwise.
-/// Mirrors `canonicalImageToolModel` in `legacy/node/src/lib/protocol/image-tool-models.mjs`.
 pub fn canonical_image_tool_model(id: &str) -> Option<&'static str> {
     let trimmed = id.trim();
     if trimmed.is_empty() {
@@ -34,19 +26,12 @@ pub fn canonical_image_tool_model(id: &str) -> Option<&'static str> {
     None
 }
 
-/// Extract an explicit `enabled` boolean from either `{"enabled": bool}` or a bare `bool`.
 pub fn extract_image_tool_enabled(row: &Value) -> Option<bool> {
     row.get("enabled")
         .and_then(Value::as_bool)
         .or_else(|| row.as_bool())
 }
 
-/// Evaluates whether `id` is enabled in `gpt_model_policy.image_tools`.
-///
-/// Mirrors `isImageToolModelEnabled` in `legacy/node/src/lib/protocol/gpt-model-policy.mjs`:
-/// - `None`: `id` is not a gateway-managed GPT image model (let upstream decide).
-/// - `Some(false)`: known GPT image model explicitly disabled in `gpt_model_policy.image_tools`.
-/// - `Some(true)`: known GPT image model enabled (or policy/entry absent, defaulting to enabled).
 pub fn is_image_tool_model_enabled(gpt_policy: Option<&Value>, id: &str) -> Option<bool> {
     let canonical = canonical_image_tool_model(id)?;
     let Some(tools) = gpt_policy
@@ -70,8 +55,6 @@ pub fn is_image_tool_model_enabled(gpt_policy: Option<&Value>, id: &str) -> Opti
     Some(true)
 }
 
-/// Extracts non-empty `model` values from `body.tools[]` entries whose `type` is
-/// `image_generation` or `image_gen`, preserving request order.
 pub fn collect_image_generation_tool_models(body: &Value) -> Vec<String> {
     let Some(tools) = body.get("tools").and_then(Value::as_array) else {
         return Vec::new();
@@ -93,8 +76,6 @@ pub fn collect_image_generation_tool_models(body: &Value) -> Vec<String> {
     out
 }
 
-/// Extracts non-empty `model` values from normalized `FlatToolDef` entries whose
-/// server tool type is `image_generation` or `image_gen`.
 pub fn collect_image_generation_tool_models_from_flat(tools: &[FlatToolDef]) -> Vec<String> {
     let mut out = Vec::new();
     for tool in tools {
@@ -154,18 +135,15 @@ mod tests {
             is_image_tool_model_enabled(Some(&policy), "gpt-image-2.6-flare"),
             Some(true)
         );
-        // Omitted known model defaults to enabled.
         assert_eq!(
             is_image_tool_model_enabled(Some(&policy), "gpt-image-2.6-sunburst"),
             Some(true)
         );
-        // Unknown / legacy models return None (let upstream decide).
         assert_eq!(
             is_image_tool_model_enabled(Some(&policy), "gpt-image-1"),
             None
         );
         assert_eq!(is_image_tool_model_enabled(Some(&policy), ""), None);
-        // Missing policy defaults known models to enabled.
         assert_eq!(is_image_tool_model_enabled(None, "gpt-image-2"), Some(true));
     }
 

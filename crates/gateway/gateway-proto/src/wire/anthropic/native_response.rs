@@ -1,5 +1,3 @@
-//! Zero-loss native Anthropic non-streaming JSON passthrough and direct SSE-to-Message assembly.
-
 use super::{record_advisor_block_owner, record_anthropic_signature_owner};
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use bytes::Bytes;
@@ -8,12 +6,6 @@ use gateway_ir::{CanonicalStreamError, FlatStopReason, FlatUsage};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
-// ============================================================================
-// Native Anthropic Non-Streaming Passthrough / Direct SSE Assembler (Zero-Loss)
-// ============================================================================
-
-/// Outcome of preserving or assembling an official Anthropic non-streaming Message JSON
-/// without lossy round-tripping through `FlatResultCollector` / `AnthropicResponseRenderer`.
 #[derive(Clone, Debug)]
 pub struct NativeAnthropicMessageResult {
     pub body_bytes: Bytes,
@@ -351,9 +343,6 @@ fn build_native_message_result(
     })
 }
 
-/// Preserves an official Anthropic non-streaming JSON body verbatim (re-serializing ONLY if
-/// tool-name or tool-ID restoration mutates a field), while extracting billing/usage facts and
-/// recording thinking signature owners.
 pub fn finalize_native_anthropic_json(
     raw_bytes: &[u8],
     origin_account_id: Option<&str>,
@@ -371,8 +360,6 @@ pub fn finalize_native_anthropic_json(
     )
 }
 
-/// Same as [`finalize_native_anthropic_json`] plus targeted virtual-path / Git-SHA restoration
-/// on `text`, `thinking`, and `tool_use.input` strings without dropping any native Anthropic fields.
 pub fn finalize_native_anthropic_json_with_id_map(
     raw_bytes: &[u8],
     origin_account_id: Option<&str>,
@@ -408,11 +395,6 @@ pub fn finalize_native_anthropic_json_with_id_map(
     )
 }
 
-/// Assembles a native Anthropic non-streaming `Message` JSON directly from upstream Anthropic SSE
-/// frames while preserving ALL official fields (`container`, `stop_details`, `context_management`,
-/// `usage.inference_geo`, `usage.service_tier`, `usage.cache_creation`, `0` cache counts,
-/// `thinking.signature`, `text.citations` + `citations_delta`, `tool_use.caller`, `compaction`,
-/// `server_tool_use`, `advisor_*`).
 pub fn assemble_native_anthropic_message_from_sse(
     frames: &[(Option<String>, String)],
     origin_account_id: Option<&str>,
@@ -430,9 +412,6 @@ pub fn assemble_native_anthropic_message_from_sse(
     )
 }
 
-/// Same as [`assemble_native_anthropic_message_from_sse`] plus targeted virtual-path / Git-SHA
-/// restoration on `text`, `thinking`, and reassembled `tool_use.input` strings without dropping
-/// any native Anthropic fields.
 pub fn assemble_native_anthropic_message_from_sse_with_id_map(
     frames: &[(Option<String>, String)],
     origin_account_id: Option<&str>,

@@ -1,5 +1,3 @@
-//! CRAGGemini ACP prompt text byte-budget policy, measurement, and compact UTF-8 trimming.
-
 use crate::BuildError;
 use gateway_ir::AttemptDraft;
 use serde::{Deserialize, Serialize};
@@ -7,20 +5,15 @@ use serde_json::{Value, json};
 
 use super::{GeminiNativeBuilderConfig, GeminiNativePayload};
 
-/// Default single-request prompt text byte ceiling on CRAGGemini ACP (`config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
 
-/// Hard per-turn OOM text byte ceiling (`4 MiB`) enforced even under `AcpPromptOverflowPolicy::Truncate`.
 pub const DEFAULT_MAX_ACP_OOM_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Overflow policy for CRAGGemini ACP prompt text (`config/agy-acp-spec.json`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpPromptOverflowPolicy {
-    /// Delegates `> 190KB` prompts to CRAGGemini layered truncation and enforces only the `4 MiB` OOM ceiling.
     #[default]
     Truncate,
-    /// Hard-rejects single-turn / prompt text exceeding `max_acp_prompt_text_bytes`.
     Reject,
 }
 
@@ -76,8 +69,8 @@ pub(super) fn enforce_crag_acp_prompt_budget(
     };
     let max_turn_bytes = measure_max_user_turn_text_bytes(payload);
     let total_bytes = measure_acp_prompt_text_bytes(payload);
-    // An admin `acp_overrides` reject (builder config) bounds the single user turn, like Node;
-    // `/compact` and the legacy `acp_policy` / `acp_spec` reject keep the whole-payload check.
+    // Builder-level `acp_overrides` reject bounds a single user turn;
+    // `/compact` and legacy `acp_policy`/`acp_spec` reject check the whole payload.
     let per_turn_reject = config.prompt_overflow_policy == AcpPromptOverflowPolicy::Reject;
     let checked_bytes = match overflow_policy {
         AcpPromptOverflowPolicy::Reject if !per_turn_reject || is_compact => {
@@ -215,7 +208,6 @@ fn trim_compact_gemini_payload_to_fit(
         }
     };
 
-    // 1. Shed oversized system instruction text parts first (> 8 KiB)
     if exceeds(payload) {
         if let Some(sys) = payload.system_instruction.as_mut() {
             if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
@@ -230,7 +222,6 @@ fn trim_compact_gemini_payload_to_fit(
         }
     }
 
-    // 2. Drop older middle turns while keeping opening turn (index 0) and trailing compact turn(s)
     if exceeds(payload) && payload.contents.len() > 2 {
         let mut dropped_any = false;
         while exceeds(payload) && payload.contents.len() > 2 {
@@ -251,7 +242,6 @@ fn trim_compact_gemini_payload_to_fit(
         }
     }
 
-    // 3. Ensure every individual user turn fits `effective_limit` via UTF-8 head+tail trimming
     for turn in &mut payload.contents {
         let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
             continue;
@@ -290,7 +280,6 @@ fn trim_compact_gemini_payload_to_fit(
         }
     }
 
-    // 4. Final total-bytes guard for `Reject` policy (including system_instruction + functionResponse)
     for _ in 0..3 {
         if !exceeds(payload) {
             break;

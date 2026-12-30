@@ -1,5 +1,3 @@
-//! Case-insensitive single-line glob matching for Anthropic custom sanitizer rules.
-
 #[derive(Clone, Debug)]
 pub(super) struct ParsedLineGlob {
     lower_segments: Vec<Vec<char>>,

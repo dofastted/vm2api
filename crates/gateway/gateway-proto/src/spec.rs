@@ -1,15 +1,3 @@
-//! Three-tier fail-closed SSOT loader & hot-reloadable registry for the Claude Code
-//! wire protocol specification (`config/claude-code-spec.json`, synced byte-identically
-//! with CRAG `crates/crag-runtime/src/protocol_spec.json`).
-//!
-//! Priority order (fail-closed with automatic fallback to next tier on missing/invalid file):
-//!   1. Manual local override: `KIN_CLAUDE_CODE_SPEC_PATH` env var OR
-//!      `<project_root>/data/claude-code-spec.override.json`
-//!   2. Cloud CRAG-derived spec: `<project_root>/share/crag/kernels/v2/current-spec.json`
-//!   3. Compiled embedded baseline: `include_str!("../../../../config/claude-code-spec.json")`
-//!
-//! Security guarantee: error messages and fallback warnings NEVER echo file contents.
-
 use crate::crypto_util::{hex_encode_lower, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,8 +14,7 @@ pub const CLOUD_SPEC_REL_PATH: &str = "share/crag/kernels/v2/protocol-spec.json"
 pub const LEGACY_CLOUD_SPEC_REL_PATH: &str = "share/crag/kernels/v2/current-spec.json";
 pub const MAX_SPEC_FILE_BYTES: u64 = 2 << 20; // 2 MiB hard upper bound
 
-/// Hop-by-hop, credential, and gateway-internal headers that must NEVER be accepted
-/// as caller-forwarded headers even if listed in a spec override.
+/// Never accepted as caller-forwarded headers even if listed in a spec override.
 pub const FORBIDDEN_INBOUND_FORWARD_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
@@ -45,8 +32,6 @@ pub const FORBIDDEN_INBOUND_FORWARD_HEADERS: &[&str] = &[
     "x-internal-token",
 ];
 
-/// Baseline official server tool base names (paired with spec `provider_tool_names`
-/// & `provider_execution_extra_names`).
 const BASELINE_SERVER_TOOL_NAMES: &[&str] = &[
     "web_search",
     "web_fetch",
@@ -276,8 +261,6 @@ pub struct SpecReloadOutcome {
     pub explicit_override_failed: bool,
 }
 
-// --- Raw JSON deserialization types (strictly validated during load) ---
-
 #[derive(Deserialize)]
 struct RawClaudeCodeSpec {
     schema_version: u32,
@@ -452,8 +435,7 @@ fn clean_vec(items: Vec<String>, lowercase: bool) -> Vec<String> {
 }
 
 impl ClaudeCodeSpec {
-    /// Parse and strictly validate a `claude-code-spec.json` payload.
-    /// Returned errors NEVER include raw file content or raw field values.
+    /// Returned errors must never include raw file content or field values.
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         let parsed: RawClaudeCodeSpec = serde_json::from_str(raw).map_err(|e| {
             format!(
@@ -742,8 +724,6 @@ impl ClaudeCodeSpec {
         })
     }
 
-    /// Read and strictly validate a spec file from disk with size & UTF-8 bounds.
-    /// NEVER includes file contents in error messages.
     pub fn load_from_path(path: &Path) -> Result<Self, SpecFileLoadError> {
         let file = std::fs::File::open(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -875,7 +855,6 @@ fn load_three_tier(
 ) -> LoadedClaudeCodeSpec {
     let mut warnings: Vec<String> = Vec::new();
 
-    // Tier 1: Manual override (KIN_CLAUDE_CODE_SPEC_PATH or <project_root>/data/claude-code-spec.override.json)
     let (tier1_path, tier1_explicit) = cfg.resolve_tier1(one_shot_override);
     if let Some(path) = tier1_path {
         match ClaudeCodeSpec::load_from_path(&path) {
@@ -912,8 +891,6 @@ fn load_three_tier(
         }
     }
 
-    // Tier 2: Cloud CRAG-derived spec (`share/crag/kernels/v2/protocol-spec.json`,
-    // with backward-compatible fallback to `share/crag/kernels/v2/current-spec.json`).
     for path in cfg.resolve_tier2_candidates() {
         match ClaudeCodeSpec::load_from_path(&path) {
             Ok(spec) => {
@@ -938,7 +915,6 @@ fn load_three_tier(
         }
     }
 
-    // Tier 3: Compiled embedded baseline
     LoadedClaudeCodeSpec {
         spec: Arc::clone(embedded),
         source: SpecSourceTier::EmbeddedBaseline,
@@ -947,8 +923,6 @@ fn load_three_tier(
     }
 }
 
-/// Hot-reloadable 3-tier Claude Code protocol specification registry with atomic `Arc` swap.
-/// Uses `std::sync::RwLock<Arc<LoadedClaudeCodeSpec>>` (zero extra deps / preserves `Cargo.lock`).
 pub struct SpecRegistry {
     active: RwLock<Arc<LoadedClaudeCodeSpec>>,
     embedded: Arc<ClaudeCodeSpec>,
@@ -968,9 +942,6 @@ impl std::fmt::Debug for SpecRegistry {
 }
 
 impl SpecRegistry {
-    /// Construct a 3-tier registry rooted at `project_root` (checks `KIN_CLAUDE_CODE_SPEC_PATH`
-    /// env var or `<project_root>/data/claude-code-spec.override.json` -> `<project_root>/share/crag/kernels/v2/current-spec.json`
-    /// -> compiled embedded baseline).
     pub fn new(project_root: PathBuf) -> Self {
         let embedded = Arc::new(ClaudeCodeSpec::embedded());
         let cfg = SpecTierConfig {
@@ -987,8 +958,6 @@ impl SpecRegistry {
         }
     }
 
-    /// Construct a registry with explicit Tier 1 / Tier 2 paths (ignoring env vars; ideal for
-    /// deterministic unit/integration tests).
     pub fn with_tier_paths(
         manual_override_path: Option<PathBuf>,
         cloud_spec_path: Option<PathBuf>,
@@ -1008,8 +977,6 @@ impl SpecRegistry {
         }
     }
 
-    /// Construct a registry initialized directly from the compiled embedded baseline
-    /// (still respects `KIN_CLAUDE_CODE_SPEC_PATH` if set when `reload()` is called).
     pub fn embedded_default() -> Self {
         let embedded = Arc::new(ClaudeCodeSpec::embedded());
         let cfg = SpecTierConfig {
@@ -1031,7 +998,6 @@ impl SpecRegistry {
         }
     }
 
-    /// Snapshot of the currently active loaded spec + tier metadata.
     pub fn current(&self) -> Arc<LoadedClaudeCodeSpec> {
         Arc::clone(
             &self
@@ -1041,24 +1007,18 @@ impl SpecRegistry {
         )
     }
 
-    /// Convenience accessor returning just the active `Arc<ClaudeCodeSpec>`.
     pub fn spec(&self) -> Arc<ClaudeCodeSpec> {
         Arc::clone(&self.current().spec)
     }
 
-    /// Returns the effective file path backing the active spec (`None` for embedded baseline).
     pub fn effective_path(&self) -> Option<PathBuf> {
         self.current().effective_path.clone()
     }
 
-    /// Re-evaluate the 3-tier priority fail-closed and atomically swap the active spec.
     pub fn reload(&self) -> SpecReloadOutcome {
         self.reload_with_override_path(None)
     }
 
-    /// Re-evaluate the 3-tier priority with an optional one-shot override path.
-    /// When an explicit `override_path` is provided and fails to load/validate,
-    /// preserves the currently active spec fail-closed and marks `explicit_override_failed = true`.
     pub fn reload_with_override_path(&self, override_path: Option<&Path>) -> SpecReloadOutcome {
         if let Some(explicit_path) = override_path {
             match ClaudeCodeSpec::load_from_path(explicit_path) {
@@ -1136,7 +1096,6 @@ impl SpecRegistry {
         outcome
     }
 
-    /// Atomically store a pre-built `LoadedClaudeCodeSpec` (useful for tests or controlled swaps).
     pub fn store_loaded(&self, loaded: LoadedClaudeCodeSpec) {
         *self
             .active
@@ -1161,12 +1120,10 @@ static GLOBAL_SPEC_REGISTRY: LazyLock<Arc<SpecRegistry>> = LazyLock::new(|| {
     })
 });
 
-/// Process-wide default `SpecRegistry` (callers without an explicit registry still read the live spec).
 pub fn global_spec_registry() -> &'static Arc<SpecRegistry> {
     &GLOBAL_SPEC_REGISTRY
 }
 
-/// Lock-free read of the currently active process-wide `ClaudeCodeSpec`.
 pub fn current_spec() -> Arc<ClaudeCodeSpec> {
     global_spec_registry().spec()
 }

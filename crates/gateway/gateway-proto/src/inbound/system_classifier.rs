@@ -1,6 +1,3 @@
-//! Official Claude Code system-prompt block classification (environment, title, naming,
-//! anchored identity prefixes, foreign system detection, and substantial harness detection).
-
 use super::{
     CLAUDE_CODE_SECURITY_MONITOR_MARKERS, CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN,
     CLAUDE_CODE_SECURITY_MONITOR_PREFIX, OFFICIAL_CHILD_ONLY_PREFIXES, OFFICIAL_IDENTITY_PREFIXES,
@@ -82,9 +79,7 @@ fn classify_env_metadata_line(trimmed: &str, strong_hits: &mut usize, secondary_
     }
 }
 
-/// Anchored official Claude Code `# Environment` / legacy `<env>` block detector.
-/// Requires an exact `# Environment` heading line (NOT `# Environment Variables` / `# Environment Setup`)
-/// or a closed `<env>...</env>` block paired with official Claude Code environment metadata sub-features.
+/// Requires exact `# Environment` (never `# Environment Variables`/`Setup`) or closed `<env>`.
 pub fn is_official_environment_block(text: &str) -> bool {
     let mut in_env_section = false;
     let mut strong_hits = 0usize;
@@ -104,7 +99,6 @@ pub fn is_official_environment_block(text: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        // Stop scanning the environment section once another markdown heading begins.
         if trimmed.starts_with('#') {
             break;
         }
@@ -116,7 +110,6 @@ pub fn is_official_environment_block(text: &str) -> bool {
         return true;
     }
 
-    // Legacy CC 1.x / 2.0.x `<env>...\nWorking directory: ...\nPlatform: ...\n</env>` block
     let mut in_env_tag = false;
     let mut tag_strong = 0usize;
     let mut tag_secondary = 0usize;

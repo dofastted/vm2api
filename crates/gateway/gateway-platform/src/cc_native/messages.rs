@@ -1,5 +1,3 @@
-//! Outbound `messages[]` staging, C3 placement rules, caller environment reminders, and block serialization.
-
 use super::CcPromptMode;
 use super::cache::{attach_carried_breakpoint_to_out_messages, is_pure_control_wire_msg};
 use super::headers::{BETA_ADVISOR_TOOL, BETA_TOOL_PROVENANCE, is_advisor_history_payload};
@@ -17,25 +15,17 @@ use gateway_proto::{ClaudeCodeSpec, strip_billing_lines_from_text};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-// ============================================================================
-// `messages[]` Assembly, `Leading` & `[mid-conv-system]` Placement (C3 Rules 1-3)
-// ============================================================================
-
 #[derive(Clone, Debug)]
 enum StagedMessage {
     Conversation {
         role: FlatRole,
         blocks: Vec<Value>,
-        /// User-side system / `<system-reminder>` blocks placed BELOW real user body blocks
-        /// (preserving leading `tool_result` blocks first).
         reminder_blocks: Vec<Value>,
     },
     MidSystem {
         directive: Box<SystemDirective>,
         extra_inline_blocks: Vec<Value>,
     },
-    /// Reminder block relocated out of a stripped `OfficialEnvBlock` (`messages[1]`) into the
-    /// nearest preceding `user` turn so `messages[1]` stays pure-control for CRAG `# Environment` rebuild.
     FoldReminder(Value),
     CarryBreakpoint(CacheControlMark),
 }
@@ -126,8 +116,6 @@ fn merge_user_wire_blocks(
     existing.extend(reminders);
 }
 
-/// Splits leading balanced `<system-reminder>` segments concatenated ahead of real user text
-/// inside a single non-`is_system_context` `user` text block (e.g. OpenAI Chat/Responses/Gemini).
 fn split_leading_reminders_from_user_text(raw: &str) -> Option<(Vec<String>, String)> {
     let mut cursor = raw;
     let mut reminders = Vec::new();
@@ -211,8 +199,7 @@ fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDir
     })
 }
 
-// Surviving custom directives and embedded reminders must not reintroduce caller
-// locale settings. Keep ordinary text (e.g. "Language: Rust") outside the section.
+// Strip caller locale fields inside env sections without touching ordinary text like "Language: Rust".
 fn is_region_field(field: &str) -> bool {
     field.split_once([':', '=']).is_some_and(|(label, _)| {
         ["timezone", "time zone", "tz", "locale", "language"]
@@ -240,7 +227,6 @@ fn without_caller_region(text: &str) -> Option<String> {
             output.get_or_insert_with(|| text[..start].to_owned());
             continue;
         }
-        // Older CC clients can put both region fields on the OS version bullet.
         if in_env
             && field
                 .split_once(':')
@@ -298,10 +284,6 @@ pub(super) fn strip_caller_region(draft: &AttemptDraft) -> Option<AttemptDraft> 
     cleaned
 }
 
-// Recover validated caller `PWD=` from stripped `# Environment` / `<env>` blocks when the
-// sanitizer did not already capture a working directory. Cross-OS `Platform`/`Shell`/`OS Version`
-// facts are intentionally NOT injected into `messages[0]`: CRAG assembles the single slot-aligned
-// `# Environment` (native `messages[1]` on 5.x, `system[3]` on 4.x) via `prompt_spec.sections.environment`.
 pub(super) fn extract_caller_pwd_from_env_directives(draft: &AttemptDraft) -> Option<String> {
     for dir in draft.directives() {
         let mut in_env = false;
@@ -346,7 +328,6 @@ pub(super) fn assemble_cc_messages(
     spec: &ClaudeCodeSpec,
 ) -> (Vec<Value>, bool) {
     let is_official_cc_inbound = false;
-    // 1. Collect leading custom system blocks (`messages[0].content[..]`).
     let mut leading_reminder_blocks: Vec<Value> = Vec::new();
     if let Some(text) = caller_environment {
         leading_reminder_blocks.push(make_text_block_no_global_scope(text, None, default_ttl));
@@ -362,9 +343,6 @@ pub(super) fn assemble_cc_messages(
                 continue;
             }
             DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock) => {
-                // In `Zero` mode, non-control leading `OfficialEnvBlock` directives have their
-                // surviving co-located custom instructions placed directly in `payload.system`
-                // (never relocated into `messages[0]`).
                 if prompt_mode == CcPromptMode::Zero && dir.turn_controls.is_none() {
                     continue;
                 }
@@ -384,8 +362,6 @@ pub(super) fn assemble_cc_messages(
                         }
                         continue;
                     }
-                    // Surgical `# Environment` stripping: preserve co-located non-environment
-                    // sections (e.g. `# MCP Server Instructions`, `# Language`, `# Advisor Tool`, Skills).
                     let wrapped = ReminderWrapper::wrap_bare_idempotent(effective, true);
                     if !wrapped.trim().is_empty() {
                         let cc = if matches!(
@@ -437,17 +413,13 @@ pub(super) fn assemble_cc_messages(
                 continue;
             }
             DirectiveOrigin::CustomSystem | DirectiveOrigin::MidTurnContext => {
-                // In `Zero` and `Custom`, leading non-control directives are
-                // emitted directly into `payload.system` — NEVER duplicate into `messages[0]`.
+                // `Zero`/`Custom` emit leading non-control directives in `payload.system`; never duplicate into `messages[0]`.
                 if matches!(prompt_mode, CcPromptMode::Zero | CcPromptMode::Custom)
                     && dir.origin == DirectiveOrigin::CustomSystem
                     && dir.turn_controls.is_none()
                 {
                     continue;
                 }
-                // Pure built-in fixed tasks (`compact` / `title` / `auto_mode_classifier`):
-                // strip caller's version-specific built-in system block so CRAG emits its
-                // locked-version built-in template without duplicating caller boilerplate.
                 if let Some(kind) = builtin_task_kind {
                     if gateway_proto::wire::anthropic::is_builtin_task_boilerplate_text(
                         &dir.text, kind,
@@ -458,7 +430,6 @@ pub(super) fn assemble_cc_messages(
                         continue;
                     }
                 }
-                // Strip CC official boilerplate unconditionally across ALL protocols & origins!
                 let effective_owned: String = match strip_official_boilerplate_from_text(&dir.text)
                 {
                     Some(cleaned) if cleaned.trim().is_empty() => {
@@ -481,18 +452,13 @@ pub(super) fn assemble_cc_messages(
                     }
                     continue;
                 }
-                // #22 Rule 3: Always wrap custom system in canonical bare `<system-reminder>`
-                // with the `MHi` override preamble (never generating `id=`).
                 let wrapped = if is_official_cc_inbound {
                     dir.wrapper.wrap_idempotent(effective, true)
                 } else {
                     ReminderWrapper::wrap_bare_idempotent(effective, true)
                 };
                 if !wrapped.trim().is_empty() {
-                    // Scheme A (#4195): in fixed-official mode (`Official` / `OfficialFull`),
-                    // gateway/CRAG owns the `system[]` cache prefix. Never migrate a leading
-                    // `system[]` breakpoint into `messages[0]`, where it becomes a static
-                    // head marker that consumes message budget and blinds rolling tail guards.
+                    // In `Official`/`OfficialFull`, never migrate a leading `system[]` breakpoint into `messages[0]` (blinds rolling tail).
                     let cc = if matches!(
                         prompt_mode,
                         CcPromptMode::Official | CcPromptMode::OfficialFull
@@ -512,8 +478,6 @@ pub(super) fn assemble_cc_messages(
         }
     }
 
-    // Index `AfterItem(idx)` directives by item index, preserving carried breakpoints
-    // when boilerplate/env directives are stripped (#4195 Invariant 2).
     let mut after_item_dirs: BTreeMap<usize, Vec<StagedMessage>> = BTreeMap::new();
     for dir in draft.directives() {
         if let DirectivePos::AfterItem(idx) = dir.position {
@@ -550,8 +514,7 @@ pub(super) fn assemble_cc_messages(
                     };
                     let effective = remaining.trim();
                     if effective.is_empty() {
-                        // #74 cascade guard + #4195 carry-over: never swallow per-turn
-                        // `output_config` or `cache_control` when stripping pure `# Environment`!
+                        // Never swallow per-turn `output_config` or `cache_control` when stripping `# Environment`.
                         if let Some(cc) = directive_cache_control(dir) {
                             after_item_dirs
                                 .entry(idx)
@@ -568,12 +531,6 @@ pub(super) fn assemble_cc_messages(
                         }
                         continue;
                     }
-                    // Surgical `# Environment` stripping on mixed `messages[1]` `role: "system"`
-                    // turns: drop ONLY `# Environment` / model / date / `<total_tokens>`, fold the
-                    // surviving non-environment sections (`# MCP Server Instructions`, `# Language`,
-                    // `# Advisor Tool`, deferred tools, Skills) into the preceding `user` turn as a
-                    // `<system-reminder>`, and keep `messages[1]` pure-control so CRAG rebuilds the
-                    // slot-aligned `# Environment` (with `caller_cwd`) in `messages[1]`!
                     let wrapped = ReminderWrapper::wrap_bare_idempotent(effective, false);
                     if !wrapped.trim().is_empty() {
                         let cc = directive_cache_control(dir);
@@ -603,8 +560,7 @@ pub(super) fn assemble_cc_messages(
                 DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
                     if is_shm_channel || !is_official_cc_inbound =>
                 {
-                    // #74 cascade guard + #4195 carry-over: never swallow per-turn
-                    // `output_config` or `cache_control` when stripping attribution!
+                    // Never swallow per-turn `output_config` or `cache_control` when stripping attribution.
                     if let Some(cc) = directive_cache_control(dir) {
                         after_item_dirs
                             .entry(idx)
@@ -667,15 +623,9 @@ pub(super) fn assemble_cc_messages(
         }
     }
 
-    // 2. Convert `draft.items()` into `StagedMessage` runs while attaching `AfterItem(idx)`
-    //    directives at exact item boundaries and stripping leaked boilerplate from user reminders.
     let mut staged: Vec<StagedMessage> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         let mut item_override: Option<gateway_ir::FlatItem> = None;
-        // Issue #4195 (Diff A5): In fixed-official mode (`official` / `official_full`), strip
-        // standalone `<total_tokens>... tokens left</total_tokens>` volatile noise blocks inside
-        // `role: "user"` content arrays (e.g. trailing after `tool_result`) and carry their
-        // `cache_control` (preserving `ttl`) back onto the preceding retained block.
         if matches!(
             prompt_mode,
             CcPromptMode::Official | CcPromptMode::OfficialFull
@@ -737,9 +687,6 @@ pub(super) fn assemble_cc_messages(
             }
         }
 
-        // Also handle concatenated `<system-reminder>...</system-reminder>\n<user text>` inside
-        // a single user text item (e.g. OpenAI Chat/Responses/Gemini) so reminders are stripped
-        // of CC boilerplate and placed BELOW the real user text.
         if !is_official_cc_inbound
             && !is_reminder_item
             && item.role == FlatRole::User
@@ -831,8 +778,7 @@ pub(super) fn assemble_cc_messages(
             continue;
         }
 
-        // Inline `tool_addition` / `tool_removal` must reside inside a `role: "system"` turn
-        // rather than `user` or `assistant` (`crag-321-rectifier.mjs:44, 216`).
+        // Inline `tool_addition` / `tool_removal` must reside in a `role: "system"` turn.
         if let FlatBlock::InlineToolOp(op) = &item.block {
             if matches!(
                 op,
@@ -925,11 +871,6 @@ pub(super) fn assemble_cc_messages(
         push_staged_after_item_entries(&mut staged, entries);
     }
 
-    // 3. C3 Rule 2: Guarantee `messages[0]` is ALWAYS a valid `role: "user"` turn!
-    //    Never allow `messages[0].role == "system"` or `"assistant"`.
-    //    Relocated top-level `system` (`leading_reminder_blocks`) and inbound user `<system-reminder>`
-    //    blocks are ALWAYS placed BELOW real user body blocks (keeping leading `tool_result` blocks
-    //    first, then user body blocks, then `leading_reminder_blocks`, then inbound reminders).
     let has_leading_user = matches!(
         staged.first(),
         Some(StagedMessage::Conversation {
@@ -971,8 +912,6 @@ pub(super) fn assemble_cc_messages(
         );
     }
 
-    // Attach any `leading_mid_directives` (e.g. official `# Environment` parsed as Leading)
-    // immediately after `messages[0]` (`role: "user"`).
     if !leading_mid_directives.is_empty() {
         let insert_pos = 1usize.min(staged.len());
         for (offset, d) in leading_mid_directives.into_iter().enumerate() {
@@ -986,19 +925,8 @@ pub(super) fn assemble_cc_messages(
         }
     }
 
-    // Note: Do NOT inject a Turn-1-only synthetic `messages[1]` `# Environment` turn here;
-    // injecting it on Turn 1 and omitting it on Turn 2 breaks Turn 1 -> Turn 2 cache prefix
-    // (and mutates `messages[0]` on legacy 4.x models where mid-conv system folds in-place).
-    // Environment injection is governed uniformly by CRAG V6 `crag_prompt_spec.sections.environment`.
+    // Do not inject a Turn-1-only `# Environment` here; it breaks Turn 1 -> Turn 2 cache prefix (CRAG owns it).
 
-    // 5. Resolve all `MidSystem` entries against `[mid-conv-system]` positioning rules:
-    //    - C3 Rule 3: Pure control empty blocks (`is_pure_output_control` and `extra_inline_blocks.is_empty()`)
-    //      emit `{"role": "system", "content": [], "output_config": ...}` at any post-`messages[0]`
-    //      position (exempt from `user -> system -> user` sandwich check) when `allow_per_turn_control`.
-    //    - Non-empty mid-system turns: emit native `role: "system"` iff `allow_per_turn_control`,
-    //      preceded by `user` (or server `*_tool_result` assistant), AND followed by `assistant`
-    //      or end-of-array. Otherwise fold in-place into the preceding `user` turn's tail wrapped
-    //      idempotently in bare `<system-reminder>`!
     let mut out_messages: Vec<Value> = Vec::with_capacity(staged.len());
     let mut deferred_pure_controls: Vec<Value> = Vec::new();
 
@@ -1016,7 +944,6 @@ pub(super) fn assemble_cc_messages(
                     FlatRole::User => "user",
                     FlatRole::Assistant => "assistant",
                 };
-                // Merge if consecutive same-role conversation messages arose after folding.
                 if let Some(last) = out_messages.last_mut()
                     && last.get("role").and_then(Value::as_str) == Some(role_str)
                     && last.get("output_config").is_none()
@@ -1065,7 +992,6 @@ pub(super) fn assemble_cc_messages(
                     .and_then(|tc| tc.output_config.as_ref())
                     .and_then(|cfg| sanitize_turn_output_config(cfg, allow_effort));
 
-                // C3 Rule 3: Pure output-control empty turn (`content: []` + `output_config`).
                 let is_pure_ctrl = extra_inline_blocks.is_empty()
                     && directive
                         .turn_controls
@@ -1150,9 +1076,6 @@ pub(super) fn assemble_cc_messages(
                     }
                     push_or_merge_non_directive_system(&mut out_messages, Value::Object(sys_msg));
                 } else {
-                    // Violates `[mid-conv-system]` sandwich constraints (e.g. `user -> system -> user`
-                    // or `per-turn-control` disabled): fold in-place into the preceding `user` turn
-                    // wrapped idempotently in bare `<system-reminder>`!
                     if !stripped_text.trim().is_empty() {
                         let wrapped =
                             ReminderWrapper::wrap_bare_idempotent(stripped_text.trim(), false);
@@ -1180,7 +1103,6 @@ pub(super) fn assemble_cc_messages(
                             default_ttl,
                         );
                     }
-                    // Preserve any valid `output_config` as a pure-control `content: []` turn (C3 Rule 3).
                     if allow_per_turn_control && let Some(cfg_val) = cleaned_out_cfg {
                         if prev_non_pure_has_tool_use(&out_messages)
                             && next_conversation_has_tool_result(&staged[idx + 1..])
@@ -1279,7 +1201,6 @@ fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
                 if is_pure {
                     continue;
                 }
-                // Another non-empty MidSystem merges into the same system slot; keep looking ahead.
             }
             StagedMessage::FoldReminder(_) | StagedMessage::CarryBreakpoint(_) => continue,
             _ => {}
@@ -1357,9 +1278,7 @@ fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, mut sys_msg
         }
     }
     if !trailing_pure.is_empty() {
-        // Fold preceding adjacent pure-control `output_config` into this non-empty `role: "system"`
-        // turn (with `sys_msg`'s own `output_config` taking precedence) so stripping `# Environment`
-        // ahead of a sibling `tool_addition` never leaves a dangling `content: []` system turn.
+        // Fold adjacent pure-control `output_config` into this non-empty system turn to avoid a dangling `content: []` turn.
         let own_cfg = sys_msg
             .as_object_mut()
             .and_then(|o| o.remove("output_config"));
@@ -1402,10 +1321,6 @@ pub(super) fn ends_with_non_directive_assistant(messages: &[Value]) -> bool {
         == Some("assistant")
 }
 
-// ============================================================================
-// Block & Tool Serialization + Rolling `cache_control <= 4` Budget
-// ============================================================================
-
 pub(super) fn make_text_block_no_global_scope(
     text: String,
     cc: Option<&CacheControlMark>,
@@ -1414,7 +1329,7 @@ pub(super) fn make_text_block_no_global_scope(
     let mut obj = Map::new();
     obj.insert("type".to_owned(), Value::String("text".to_owned()));
     obj.insert("text".to_owned(), Value::String(text));
-    // #3084: `messages[]` blocks MUST NEVER carry `scope: "global"`.
+    // `messages[]` blocks must never carry `scope: "global"`.
     if let Some(mark) = cc {
         let ttl = mark
             .ttl
@@ -1441,7 +1356,6 @@ fn serialize_flat_item_block(
         if allow_cache {
             if let Some(item_ttl) = item.cache_ttl {
                 let effective_ttl = item_ttl.resolve_with_default(default_ttl);
-                // Never emit `scope: "global"` inside `messages[]` (#3084).
                 obj.insert(
                     "cache_control".to_owned(),
                     json!({
@@ -1492,9 +1406,7 @@ fn serialize_flat_item_block(
                         proto: VendorProto::Anthropic,
                         payload,
                     } => {
-                        // Advisor history is only accepted while `advisor-tool-2026-03-01` is
-                        // declared: once the beta is sticky-rejected, drop every advisor
-                        // `server_tool_use` / result together with the tool definition.
+                        // Drop advisor history blocks whenever `advisor-tool-2026-03-01` is sticky-rejected.
                         if rejected_betas.contains(BETA_ADVISOR_TOOL)
                             && is_advisor_history_payload(payload)
                         {
@@ -1502,14 +1414,11 @@ fn serialize_flat_item_block(
                         }
                         let mut cloned = payload.clone();
                         if let Some(obj) = cloned.as_object_mut() {
-                            // Never emit `scope: "global"` inside `messages[]` (#3084).
                             if let Some(cc_obj) =
                                 obj.get_mut("cache_control").and_then(Value::as_object_mut)
                             {
                                 cc_obj.remove("scope");
                             }
-                            // Defense-in-depth: guarantee `server_tool_use.id` and paired
-                            // `*_tool_result.tool_use_id` always match `^srvtoolu_[a-zA-Z0-9_]+$`.
                             let blk_ty = obj
                                 .get("type")
                                 .and_then(Value::as_str)

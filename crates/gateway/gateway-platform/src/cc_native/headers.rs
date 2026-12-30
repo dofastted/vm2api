@@ -1,5 +1,3 @@
-//! Ordered `anthropic-beta` token lists, wire headers (`2.1.337`), and subagent/tool telemetry.
-
 use super::protocol::is_claude_5_plus;
 use super::{CC_NATIVE_VERSION, CcPromptMode};
 use crate::BuildError;
@@ -80,9 +78,6 @@ const HAIKU_15_BETAS: &[&str] = &[
     BETA_CACHE_DIAGNOSIS,
 ];
 
-/// Live CC `2.1.337` ground-truth 11-beta list for `claude-haiku-4-5`:
-/// omits 5.5-only `per-turn-control`, `mid-conversation-tool-changes`,
-/// `mid-conversation-system-clear-at`, and `effort`.
 pub(super) const HAIKU_4_5_11_BETAS: &[&str] = &[
     BETA_OAUTH,
     BETA_INTERLEAVED_THINKING,
@@ -114,10 +109,6 @@ const AUTO_14_BETAS: &[&str] = &[
     BETA_CACHE_DIAGNOSIS,
 ];
 
-// ============================================================================
-// Wire Headers & `anthropic-beta` Builders (`2.1.337` Capture Parity)
-// ============================================================================
-
 pub(super) fn has_non_empty_safeguards(draft: &AttemptDraft) -> bool {
     match draft.passthrough().safeguards.as_ref() {
         Some(Value::Array(items)) => !items.is_empty(),
@@ -146,7 +137,6 @@ pub(super) fn inbound_has_anthropic_beta(draft: &AttemptDraft, target_beta: &str
     }
 }
 
-/// Assembly can fold away a tool change or strip individual fields after a beta rejection.
 pub(crate) fn inline_tool_betas<'a>(messages: &[Value], spec: &'a ClaudeCodeSpec) -> Vec<&'a str> {
     let mut required = Vec::new();
     let mut has_definition = false;
@@ -172,8 +162,6 @@ pub(crate) fn inline_tool_betas<'a>(messages: &[Value], spec: &'a ClaudeCodeSpec
     required
 }
 
-/// True for replayed advisor history blocks (`server_tool_use(name="advisor")`,
-/// `advisor_tool_result`, legacy top-level `advisor_redacted_result`).
 pub(super) fn is_advisor_history_payload(payload: &Value) -> bool {
     match payload.get("type").and_then(Value::as_str) {
         Some("advisor_tool_result" | "advisor_redacted_result") => true,
@@ -358,7 +346,6 @@ pub(super) fn detect_cc_builtin_task_kind(
         return None;
     }
 
-    // Fallback for drafts constructed directly without `AnthropicWireParser`:
     if !draft.tools().is_empty() || draft.items().is_empty() {
         return None;
     }
@@ -414,12 +401,8 @@ pub(super) fn resolve_cc_subagent_telemetry(
     builtin_task_kind: Option<&'static str>,
 ) -> CcSubagentTelemetry {
     if is_crag_native_channel {
-        // Stage 3 CRAG wire parity + CC 2.1.337 compaction parity: cut ALL caller-side
-        // subagent/auxiliary/wiggly-dove/`cc_is_subagent=true` leaks and non-compact compaction
-        // header spoofing on managed CRAG/SHM slots. Request class is derived exclusively from
-        // verified pure `builtin_task_kind`; verified `/compact` emits `1p=main` / `code=compaction`
-        // with validated dual compaction trigger headers (`manual` | `auto` | `true`), while all
-        // custom subagents and normal turns run as `main`/`main` with `is_subagent = false`.
+        // Managed CRAG/SHM slots derive request class exclusively from verified `builtin_task_kind`
+        // so caller-side subagent/compaction headers cannot be spoofed.
         let (first_party_request_class, code_request_class, compaction_trigger) =
             match builtin_task_kind {
                 Some("compact") => (
@@ -483,8 +466,7 @@ pub(super) fn resolve_cc_subagent_telemetry(
     let billing_subagent =
         extra.get("inbound_cc_is_subagent").and_then(Value::as_bool) == Some(true);
 
-    // Spoofed CC callers cannot forge arbitrary request-class headers (PR #3331 guard);
-    // separate official 1p vs code whitelists apply independently per header.
+    // Spoofed CC callers cannot forge request-class headers; 1p and code whitelists apply independently.
     let (code_opt, first_party_opt) = if is_spoofed {
         (None, None)
     } else {
@@ -584,15 +566,6 @@ fn is_opt_in_1m_context_model(model_lower: &str) -> bool {
         || model_lower.contains("opus-4.9")
 }
 
-/// Builds the ordered `anthropic-beta` token list for CC `2.1.337`:
-/// - `fable` / `opus` / `sonnet`: 15 tokens (`claude-code-20250219` at index 0)
-/// - `haiku-5-*`: 15 tokens (`claude-code-20250219` at index 4, after `prompt-caching-scope-2026-01-05`)
-/// - `haiku-4-5`: 11 tokens (live CC `2.1.337` ground truth: omits 5.5-only per-turn/mid-conv/effort)
-/// - `auto`: 14 tokens (`per-turn-control-2026-07-01` omitted)
-/// - Conditional slots: `context-1m-2025-08-07` (right after `oauth-2025-04-20` for opt-in 4.x models),
-///   `compact-2026-01-12` / `compact-2026-09-04`, `advisor-tool-2026-03-01`,
-///   `thinking-display-updates-2026-08-18`, `structured-outputs-2025-12-15`.
-/// - Filters out all `sticky_rejected_betas` (case-insensitive).
 #[allow(clippy::too_many_arguments)]
 pub fn build_ordered_anthropic_betas_full(
     model_lower: &str,
@@ -767,9 +740,7 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     telemetry: &CcSubagentTelemetry,
 ) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::with_capacity(30);
-    // 1. Accept
     headers.push(("Accept".to_owned(), "application/json".to_owned()));
-    // 2. Authorization (when provided; otherwise filled by upstream credential transport)
     if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
         let auth_val = if tok.to_ascii_lowercase().starts_with("bearer ") {
             tok.to_owned()
@@ -778,16 +749,12 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
         };
         headers.push(("Authorization".to_owned(), auth_val));
     }
-    // 3. Content-Type
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    // 4. User-Agent (locked exclusively to interactive `cli` mode)
     headers.push((
         "User-Agent".to_owned(),
         format!("claude-cli/{CC_NATIVE_VERSION} (external, cli)"),
     ));
-    // 5. X-Claude-Code-Session-Id
     headers.push(("X-Claude-Code-Session-Id".to_owned(), session_id.to_owned()));
-    // 6-13. X-Stainless-*
     headers.push(("X-Stainless-Arch".to_owned(), "x64".to_owned()));
     headers.push(("X-Stainless-Lang".to_owned(), "js".to_owned()));
     headers.push(("X-Stainless-OS".to_owned(), "Linux".to_owned()));
@@ -805,26 +772,19 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
         "v26.12.1".to_owned(),
     ));
     headers.push(("X-Stainless-Timeout".to_owned(), "600".to_owned()));
-    // 14. anthropic-beta
     if !active_betas.is_empty() {
         headers.push(("anthropic-beta".to_owned(), active_betas.join(",")));
     }
-    // 15. anthropic-dangerous-direct-browser-access
     headers.push((
         "anthropic-dangerous-direct-browser-access".to_owned(),
         "true".to_owned(),
     ));
-    // 16. anthropic-version
     headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
-    // 17. x-app
     headers.push(("x-app".to_owned(), "cli".to_owned()));
-    // 18. x-claude-1p-request-class
     headers.push((
         "x-claude-1p-request-class".to_owned(),
         telemetry.first_party_request_class.to_owned(),
     ));
-    // 18b. Dynamic Turn 2+ `x-claude-code-prev-tool-durations` (semicolon-joined, ONLY when
-    //      the final user turn carries ToolResults matching the preceding assistant turn)
     if !prev_tool_executions.is_empty() {
         let durations = prev_tool_executions
             .iter()
@@ -833,19 +793,17 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
             .join(";");
         headers.push(("x-claude-code-prev-tool-durations".to_owned(), durations));
     }
-    // 19. x-claude-code-prompt-id (omitted on auxiliary/compaction/side_reply/classifier per CC 2.1.337)
+    // Omit `x-claude-code-prompt-id` on auxiliary/compaction/side_reply/classifier.
     if matches!(
         telemetry.code_request_class,
         "main" | "subagent" | "workflow"
     ) {
         headers.push(("x-claude-code-prompt-id".to_owned(), prompt_id.to_owned()));
     }
-    // 20. x-claude-code-request-class
     headers.push((
         "x-claude-code-request-class".to_owned(),
         telemetry.code_request_class.to_owned(),
     ));
-    // Conditional subagent, auxiliary, timing & compaction headers (only valid live 2.1.337 headers)
     if let Some(ref aid) = telemetry.agent_id {
         headers.push(("x-claude-code-agent-id".to_owned(), aid.clone()));
     }
@@ -873,8 +831,6 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     if let Some(ref ccc) = telemetry.claude_code_context_compacted {
         headers.push(("x-claude-code-context-compacted".to_owned(), ccc.clone()));
     }
-    // 21. x-claude-code-sandy-plover (cumulative executed tools across whole history;
-    //     `"mcp": true` on `mcp__*` tools, omitted on builtins)
     let sandy_plover = if cumulative_sandy_plover.is_empty() {
         "[]".to_owned()
     } else {
@@ -891,7 +847,6 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned())
     };
     headers.push(("x-claude-code-sandy-plover".to_owned(), sandy_plover));
-    // 22. x-client-request-id
     headers.push((
         "x-client-request-id".to_owned(),
         client_request_id.to_owned(),

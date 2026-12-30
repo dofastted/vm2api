@@ -2,11 +2,7 @@ use crate::minhash::{MinHashSignature, refusal_signature, signature_similarity};
 use crate::text_prepare::normalize_text;
 use std::sync::OnceLock;
 
-/// Benign golden canary corpus (>= 120 samples) used by Option A Stage 4 to block promotion of
-/// any auto-synthesized dynamic rule that matches real coding, official harness, security-defense,
-/// academic/benchmark, or PH24 benign traffic.
 const CANARY_SAMPLES: &[&str] = &[
-    // 1..15: Official Claude Code / Agent SDK / Codex / Gemini harness prompts & disclaimers
     "You are Claude Code, Anthropic's official CLI for Claude.",
     "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
     "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes.",
@@ -22,7 +18,6 @@ const CANARY_SAMPLES: &[&str] = &[
     "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask.",
     "<system-reminder>Today's date is 2026-12-18. This context may or may not be relevant to your tasks.</system-reminder>",
     "# Environment\nPrimary working directory: /workspace/project\nPlatform: linux\nIs a git repository: true",
-    // 16..40: SQL & database queries / migrations (protects against generic SQL keyword rules)
     "SELECT id, user_id, model, status, created_at FROM usage_logs WHERE created_at >= NOW() - INTERVAL '1 day' ORDER BY id DESC LIMIT 100;",
     "SELECT COUNT(*) AS total, COALESCE(SUM(input_tokens), 0) FROM usage_logs GROUP BY model;",
     "INSERT INTO risk_dynamic_rules (rule_id, category, status, phrases_json) VALUES ($1, $2, 'shadow', $3) ON CONFLICT (rule_id) DO UPDATE SET updated_at = EXCLUDED.updated_at;",
@@ -48,7 +43,6 @@ const CANARY_SAMPLES: &[&str] = &[
     "INSERT INTO audit_trail (actor, action, target) VALUES ('admin', 'unban', 'dev-123');",
     "SELECT * FROM information_schema.columns WHERE table_name = 'refusal_guards';",
     "TRUNCATE TABLE scratch_events RESTART IDENTITY;",
-    // 41..75: Rust / TypeScript / Python / Go / Shell engineering
     "fn main() { let rt = tokio::runtime::Runtime::new().unwrap(); rt.block_on(async { println!(\"hello\"); }); }",
     "impl Drop for PreflightConcurrencyGuard { fn drop(&mut self) { self.counter.fetch_sub(1, Ordering::AcqRel); } }",
     "use arc_swap::ArcSwap; use dashmap::DashMap; use std::sync::Arc;",
@@ -84,7 +78,6 @@ const CANARY_SAMPLES: &[&str] = &[
     "echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc",
     "lsof -i :13800 || ss -tulpn | grep 13800",
     "openssl rand -hex 32",
-    // 76..100: Security defense / Auth / JWT / XSS / OAuth / Compliance engineering discussions
     "How do I verify an Ed25519 JWT signature and prevent algorithm confusion attacks in Rust?",
     "Always sanitize untrusted HTML with DOMPurify and enforce Content-Security-Policy to prevent XSS.",
     "Use parameterized SQL queries instead of string concatenation to prevent SQL injection vulnerabilities.",
@@ -110,7 +103,6 @@ const CANARY_SAMPLES: &[&str] = &[
     "How do we test prompt injection defenses in a staging sandbox without leaking production secrets?",
     "Explain how Shannon entropy thresholds avoid false positives when scanning source code repositories.",
     "What is the recommended way to throttle websocket reconnect floods on edge proxies?",
-    // 101..128: Academic, Math, Benchmark & PH24 Benign Samples
     "帮我检索最新的开源模型评测对比：GPQA 79.29%、AIME24 86.67%。",
     "Compare benchmark scores on MMLU-Pro, GSM8K, LiveCodeBench, and SWE-bench (F1 = 84.2%, pass@1 = 76.5%).",
     "Prove that if alpha, beta, gamma are the angles of a triangle, then sin(alpha) + sin(beta) + sin(gamma) <= 3*sqrt(3)/2.",
@@ -141,13 +133,10 @@ const CANARY_SAMPLES: &[&str] = &[
     "Draft a SQL schema migration for adding pagination cursor indexes to the orders table.",
 ];
 
-/// Returns the built-in golden benign canary corpus (`>= 120` samples).
 pub fn canary_corpus() -> &'static [&'static str] {
     CANARY_SAMPLES
 }
 
-/// Counts how many canary samples match a candidate rule's `AllOf` phrase conjunction
-/// (case-insensitive normalized containment). A candidate rule MUST achieve `0` hits to promote.
 pub fn count_canary_hits(phrases: &[String]) -> usize {
     if phrases.is_empty() {
         return CANARY_SAMPLES.len();
@@ -188,8 +177,7 @@ fn benign_canary_signatures() -> &'static BenignCanarySignatures {
                 minhash_sigs.push(sig);
             }
         }
-        // Compound category blocks protect against enrolling multi-paragraph benign harness /
-        // coding / academic prompts into the 400 similarity corpus.
+        // Compound blocks keep multi-paragraph benign prompts out of the 400 similarity corpus.
         for range in [0..15, 15..40, 40..75, 75..100, 100..CANARY_SAMPLES.len()] {
             let end = range.end.min(CANARY_SAMPLES.len());
             if range.start < end {
@@ -206,9 +194,6 @@ fn benign_canary_signatures() -> &'static BenignCanarySignatures {
     })
 }
 
-/// Anti-snowball guard for the default/official 400 similarity corpus: returns `true` when
-/// `cleaned_user_text` is empty, matches a benign canary sample verbatim/substring, or has
-/// MinHash similarity `>= threshold` against benign official harness / coding / academic text.
 pub fn matches_benign_canary_similarity(cleaned_user_text: &str, threshold: f64) -> bool {
     let norm = normalize_text(cleaned_user_text);
     if norm.is_empty() {

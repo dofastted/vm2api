@@ -1,5 +1,3 @@
-//! Gemini API-Direct generation builder (`GeminiApiDirectBuilder`, `GeminiApiDirectPayload`).
-
 use super::{SKIP_GEMINI_THOUGHT_SIG, resolve_api_direct_model};
 use crate::{BuildError, OutboundRequest, PlatformBuilder};
 use compact_str::CompactString;
@@ -11,10 +9,6 @@ use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-
-// ============================================================================
-// 4. Gemini API-Direct (`GeminiApiDirectBuilder`)
-// ============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,8 +62,6 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
             ));
         }
 
-        // 1) Original `systemInstruction` preserved 100% byte-transparently without billing strip
-        //    or CRAGGemini WAF/mode fields (#68 #4 / #75 #2)!
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
         for dir in draft.directives() {
@@ -86,15 +78,10 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
         }
         let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
 
-        // 2) `contents[]` (strictly alternating `"user"` / `"model"`, `thought: true` placed first
-        //    on `"model"` turns, `functionResponse` reverse-mapped to non-empty `"name"` and
-        //    JSON-object `"response"` per `#22` Iron Rule 5)
         let contents = build_gemini_direct_contents(draft, ctx, &mid_turn_dirs);
 
-        // 3) Standard `tools` & `toolConfig`
         let (tools, tool_config) = build_gemini_direct_tools_and_config(draft);
 
-        // 4) Standard `generationConfig` & `safetySettings` (zero CRAGGemini private keys!)
         let generation_config =
             build_gemini_direct_generation_config(draft, &bare_model, implied_effort.as_deref());
         let safety_settings = draft.passthrough().gemini_safety_settings.clone();
@@ -460,7 +447,7 @@ fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
                 "text": data,
             });
         }
-        // Multi-tenant LFI guard: a local file URI is never forwarded as a `fileUri`.
+        // Multi-tenant LFI guard: never forward a local file URI as `fileUri`.
         MediaSource::Url { url: uri } | MediaSource::FileId { file_id: uri }
             if gateway_ir::is_local_file_reference(uri) =>
         {

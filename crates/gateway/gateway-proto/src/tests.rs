@@ -1170,8 +1170,6 @@ fn non_gemini_pdf_size_limit_does_not_apply_during_wire_normalization() {
     );
 }
 
-// --- Frozen Wave 1 baseline tests (preserved verbatim) ---
-
 #[test]
 fn parse_anthropic_inbound_preserves_exact_raw_bytes() {
     let raw = Bytes::from_static(
@@ -1228,8 +1226,6 @@ fn evaluate_raw_sse_gate_matches_all_9_blockers_and_capabilities() {
     assert!(covered.eligible);
     assert!(covered.blockers.is_empty());
 }
-
-// --- Raw-SSE 9 gates individually toggled fail-closed ---
 
 #[test]
 fn raw_sse_each_of_9_gates_individually_blocks_fail_closed() {
@@ -1302,7 +1298,6 @@ fn raw_sse_each_of_9_gates_individually_blocks_fail_closed() {
         );
     }
 
-    // strictPassthrough + panelDiagnostics exempts error_remapper_active (handle-protocol.mjs:484).
     let exempt = RawSseGateInput {
         error_remapper_active: true,
         strict_passthrough: true,
@@ -1313,8 +1308,6 @@ fn raw_sse_each_of_9_gates_individually_blocks_fail_closed() {
     assert!(dec.eligible);
     assert!(dec.blockers.is_empty());
 }
-
-// --- Official CC Verifier, Dual-Gate & strictPassthrough Byte Preservation ---
 
 fn build_valid_official_cc_headers(session_id: &str) -> HeaderMap {
     let mut h = HeaderMap::new();
@@ -1360,7 +1353,6 @@ fn verify_official_cc_with_fp3_cch_and_strict_passthrough_byte_preservation() {
     let user_text = "Hello world, please check my Rust gateway implementation!";
     let fp3 = compute_fingerprint_from_text_utf16(user_text, "2.1.321");
 
-    // Construct raw JSON with placeholder cch=00000, compute real XXH64 cch, then seal it!
     let placeholder_raw = format!(
         r#"{{"model":"claude-sonnet-4-6","max_tokens":1024,"stream":true,"metadata":{{"user_id":"user_{device_id}_account__session_{session_id}"}},"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.{fp3}; cc_entrypoint=cli; cch=00000;"}},{{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}}],"tools":[{{"name":"Bash","input_schema":{{"type":"object"}}}},{{"name":"Read","input_schema":{{"type":"object"}}}},{{"name":"Edit","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"{user_text}"}}]}}"#
     );
@@ -1425,7 +1417,6 @@ fn strict_anthropic_outbound_rectifies_undeclared_tool_references() {
 
 #[test]
 fn dual_gate_rejects_clones_and_allows_claude_desktop_probe_and_blocked_clients() {
-    // 1. Zero-width obfuscated clone harness rejected fail-closed.
     let session_id = "11111111-2222-4333-8444-555555555555";
     let headers = build_valid_official_cc_headers(session_id);
     let spoofed_raw = Bytes::from(
@@ -1441,7 +1432,6 @@ fn dual_gate_rejects_clones_and_allows_claude_desktop_probe_and_blocked_clients(
     assert!(!v.verified);
     assert_eq!(v.reason.as_deref(), Some("clone:opencode"));
 
-    // 2. Claude Desktop sign-in probe recognized cleanly.
     let mut desktop_h = HeaderMap::new();
     desktop_h.insert(
         "user-agent",
@@ -1459,7 +1449,6 @@ fn dual_gate_rejects_clones_and_allows_claude_desktop_probe_and_blocked_clients(
         InboundGateOutcome::ClaudeDesktopProbe
     );
 
-    // 3. blocked_client_for blocks OpenClaw via system/tool only, never user messages.
     let routing_block = json!({
         "compatibility": { "blocked_clients": { "openclaw": true, "t3_code": true } }
     });
@@ -1480,11 +1469,8 @@ fn dual_gate_rejects_clones_and_allows_claude_desktop_probe_and_blocked_clients(
     );
 }
 
-// --- Shared Body Prep Helpers: Cache TTL Resolution & Feistel Tool IDs ---
-
 #[test]
 fn body_cache_ttl_and_resolve_cache_ttl_precedence() {
-    // Wire-order precedence: tools -> system -> messages -> root.
     let body_system_5m = json!({
         "system": [
             {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
@@ -1524,7 +1510,6 @@ fn body_cache_ttl_and_resolve_cache_ttl_precedence() {
     });
     assert_eq!(body_cache_ttl(&body_no_ttl), None);
 
-    // resolve_cache_ttl precedence: header override -> body -> routing -> default OneHour.
     let routing_5m = json!({"compatibility": {"cache_ttl": "5m"}});
     assert_eq!(
         resolve_cache_ttl(Some("1h"), &body_system_5m, Some(&routing_5m)),
@@ -1546,7 +1531,6 @@ fn body_cache_ttl_and_resolve_cache_ttl_precedence() {
 
 #[test]
 fn cache_ttl_none_serde_and_never_parsed_from_config() {
-    // dofastted/vm2api#4129 / dofastted/crag#119: `"none"` wire value.
     assert_eq!(CacheTtl::None.as_str(), "none");
     assert_eq!(serde_json::to_value(CacheTtl::None).unwrap(), json!("none"));
     assert_eq!(
@@ -1561,8 +1545,6 @@ fn cache_ttl_none_serde_and_never_parsed_from_config() {
         serde_json::to_value(CacheTtl::FiveMin).unwrap(),
         json!("5m")
     );
-    // Headers / routing config can never select `none` (only a capability-gated gateway
-    // decision can), so older CRAG slots never see it from these paths.
     assert_eq!(
         CacheTtl::parse("none", CacheTtl::OneHour),
         CacheTtl::OneHour
@@ -1575,7 +1557,6 @@ fn cache_ttl_none_serde_and_never_parsed_from_config() {
         resolve_cache_ttl(Some("none"), &json!({}), None),
         CacheTtl::OneHour
     );
-    // `none` never pins a conversation.
     assert_eq!(CacheTtl::None.ttl_ms(), 0);
     let mut pin = ConversationCacheTtlPin::default();
     assert_eq!(pin.pin("conv-n", CacheTtl::None, 1_000), CacheTtl::None);
@@ -1631,12 +1612,10 @@ fn feistel_tool_id_bijection_and_conversation_ttl_pin() {
         pin.pin("conv-1", CacheTtl::FiveMin, 1_000),
         CacheTtl::FiveMin
     );
-    // Within 5m window: stays pinned to 5m even if 1h is requested.
     assert_eq!(
         pin.pin("conv-1", CacheTtl::OneHour, 1_000 + 60_000),
         CacheTtl::FiveMin
     );
-    // Past 5m idle window: re-resolves to 1h.
     assert_eq!(
         pin.pin("conv-1", CacheTtl::OneHour, 1_000 + 60_000 + 5 * 60_000),
         CacheTtl::OneHour
@@ -1662,11 +1641,6 @@ fn sse_decoder_preserves_frames_at_every_chunk_boundary() {
 
 #[test]
 fn sse_decoder_repairs_kernel_multiline_frame_with_missing_data_prefixes() {
-    // #4355: kin-codex-kernel writes a multiline JSON payload with the `data:`
-    // prefix only on the first line. The spec aggregation would hand the
-    // decoder `{`; the repair reassembles the bare continuation lines in order
-    // so the real event (e.g. response.failed carrying the upstream error)
-    // survives instead of surfacing a 502 decode failure.
     let input = concat!(
         "event: response\n",
         "data: {\n",
@@ -1704,9 +1678,6 @@ fn sse_decoder_repairs_kernel_multiline_frame_with_missing_data_prefixes() {
 
 #[test]
 fn sse_decoder_multiline_repair_requires_parseable_json_and_leaves_compliant_frames_alone() {
-    // Bare lines that do not reassemble into JSON stay untouched (the payload
-    // keeps its spec aggregation), and compliant multi-line data frames never
-    // contain bare payload lines, so they are unaffected.
     let mut decoder = Utf8SseFrameDecoder::new(1024);
     let events = decoder
         .push_events(b"event: response\ndata: {\"type\":\"ok\"\nbare not json at all\n\n")
@@ -1727,8 +1698,6 @@ fn sse_decoder_multiline_repair_requires_parseable_json_and_leaves_compliant_fra
 
 #[test]
 fn sse_decoder_push_events_matches_line_framer_at_every_byte_split() {
-    // CRLF + LF delimiters, comments, multi-line data, a data-less frame, a 3-byte UTF-8 char,
-    // and an unterminated trailing event flushed at EOF.
     let input = "event: message_start\r\ndata: {\"a\":\"中\"}\r\n\r\n: ping\n\nevent: only\n\ndata: l1\ndata:l2\n\nevent: tail\ndata: end".as_bytes();
     let expected: Vec<SseEventData> = vec![
         (
@@ -1770,8 +1739,6 @@ fn sse_decoder_keeps_a_long_frame_intact_when_fed_line_by_line() {
     assert_eq!(decoder.finish(), None);
 }
 
-// --- Multi-byte UTF-8 split across arbitrary 1-byte chunks ---
-
 #[tokio::test]
 async fn sse_utf8_multibyte_split_byte_by_byte_across_chunks() {
     let (tx, mut rx) = mpsc::channel(64);
@@ -1792,12 +1759,10 @@ async fn sse_utf8_multibyte_split_byte_by_byte_across_chunks() {
         "data: {\"type\":\"message_stop\"}\n\n"
     );
 
-    // Feed EVERY single byte individually — splits every 3-byte CJK & 4-byte emoji across chunks!
     for byte in stream_payload.as_bytes() {
         proc.push_chunk(std::slice::from_ref(byte)).await.unwrap();
     }
 
-    // RawFastPath parsed 0 content_block_delta frames! (Only 5 non-delta lifecycle frames.)
     assert_eq!(proc.json_parse_count(), 5);
 
     let outcome = proc.finish().await.unwrap();
@@ -1816,9 +1781,6 @@ async fn sse_utf8_multibyte_split_byte_by_byte_across_chunks() {
     assert!(!output_str.contains('\u{FFFD}'));
 }
 
-/// P1-4 regression: `SseStreamProcessor` restores fragmented `input_json_delta` and text slot
-/// paths across arbitrary chunk splits while preserving native Anthropic fields (`tool_use.caller`,
-/// `container`, `context_management`, `stop_details`).
 #[tokio::test]
 async fn sse_text_path_restoration_preserves_native_anthropic_fields_and_chunked_tool_json() {
     let mut id_map = gateway_ir::AttemptIdMap::new();
@@ -1955,9 +1917,6 @@ async fn sse_text_path_restorer_restores_inline_content_block_start_tool_input()
         r"C:\Users\admin\a\b.txt"
     );
 
-    // 1-byte arbitrary chunk splitting through `SseStreamProcessor` across BOTH cross-OS
-    // directions: (a) Linux slot -> Windows caller with `\n` before path in `input_json_delta`,
-    // and (b) Win32 slot -> Linux caller with JSON-escaped `C:\\Users\\techacc\\app\\main.rs`.
     let mut win_slot_map = gateway_ir::AttemptIdMap::new();
     win_slot_map.record_path_mapping("/home/admin", r"C:\Users\techacc");
     win_slot_map.record_reverse_path_alias(r"C:\\Users\\techacc", "/home/admin");
@@ -2024,7 +1983,6 @@ async fn sse_text_path_restorer_restores_inline_content_block_start_tool_input()
         .unwrap_or_else(|e| panic!("invalid restored tool JSON ({e}): {tool_joined}"));
     assert_eq!(parsed_tool["cmd"], "echo hi\n/home/admin/app/run.sh");
 
-    // Non-streaming native Anthropic response restores `server_tool_use` and `mcp_tool_use` too.
     let native_msg = serde_json::json!({
         "id": "msg_native_mcp",
         "type": "message",
@@ -2057,8 +2015,6 @@ async fn sse_text_path_restorer_restores_inline_content_block_start_tool_input()
         "/home/admin/app/b.rs"
     );
 
-    // Cross-frame Anthropic SSE splitting of `file://` links, IPv6/key= remote URLs, and
-    // start-of-line vs mid-line `-` boundaries through `SseStreamProcessor` (1-byte chunks too!).
     let mut link_map = gateway_ir::AttemptIdMap::new();
     link_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
     link_map.record_reverse_path_alias("file:///home/techacc", "file:///C:/Users/admin");
@@ -2128,9 +2084,6 @@ async fn raw_sse_and_native_anthropic_restore_server_mcp_and_all_four_tool_resul
     let mut id_map = gateway_ir::AttemptIdMap::new();
     id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
 
-    // 1. Raw SSE (`SseStreamProcessor`): restores `server_tool_use`, `mcp_tool_use`, and all 4
-    //    `*_tool_result` blocks in `content_block_start` + chunked `input_json_delta`, while
-    //    leaving `compaction` / `advisor_tool_result` / `web_search_tool_result` untouched.
     let sse_frames = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tr_sse\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
@@ -2245,7 +2198,6 @@ async fn raw_sse_and_native_anthropic_restore_server_mcp_and_all_four_tool_resul
         "/home/techacc/enc"
     );
 
-    // 2. Native non-streaming Anthropic JSON (`parse_native_anthropic_message_with_id_map`):
     let native_json = serde_json::json!({
         "id": "msg_tr_json",
         "type": "message",
@@ -2304,9 +2256,6 @@ async fn raw_sse_and_native_anthropic_restore_server_mcp_and_all_four_tool_resul
     );
 }
 
-/// P2-1 regression: `SseStreamProcessor` must flush any held path-restoration buffer on a
-/// `thinking` block BEFORE emitting `signature_delta`, so a `thinking_delta` is never reordered
-/// after `signature_delta`.
 #[tokio::test]
 async fn sse_path_restorer_flushes_thinking_delta_before_signature_delta() {
     let mut id_map = gateway_ir::AttemptIdMap::new();
@@ -2316,8 +2265,6 @@ async fn sse_path_restorer_flushes_thinking_delta_before_signature_delta() {
     let mut proc = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
         .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
 
-    // Last `thinking_delta` ends with an unterminated cross-OS virtual path (held in buffer)
-    // right before `signature_delta`.
     let payload = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sig_ord\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
@@ -2380,8 +2327,6 @@ async fn sse_path_restorer_flushes_thinking_delta_before_signature_delta() {
         "thinking_delta emitted after signature_delta: {delta_types:?}"
     );
 }
-
-// --- native_handoff_v1 / provider_result_v2 internal frame stripping & authoritative usage ---
 
 #[tokio::test]
 async fn sse_native_handoff_strips_internal_frames_and_extracts_authoritative_usage() {
@@ -2452,11 +2397,8 @@ async fn sse_native_handoff_strips_internal_frames_and_extracts_authoritative_us
     assert!(out.contains("literal response_headers text stays intact"));
 }
 
-// --- Realtime vs Verified delivery modes ---
-
 #[tokio::test]
 async fn sse_realtime_vs_verified_delivery_modes() {
-    // 1. Realtime commits immediately on first business event, NOT on ping.
     let (tx_rt, mut rx_rt) = mpsc::channel(16);
     let mut rt = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx_rt);
     rt.push_chunk(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
@@ -2477,7 +2419,6 @@ async fn sse_realtime_vs_verified_delivery_modes() {
     assert!(rt_outcome.committed);
     assert!(rt_outcome.terminal_verified);
 
-    // 2. Verified buffers until message_stop; truncated stream emits NOTHING (committed == false).
     let (tx_v_trunc, mut rx_v_trunc) = mpsc::channel(16);
     let mut v_trunc =
         SseStreamProcessor::new(SseMode::Verified, SseTransformPlan::RawFastPath, tx_v_trunc);
@@ -2487,14 +2428,12 @@ async fn sse_realtime_vs_verified_delivery_modes() {
         )
         .await
         .unwrap();
-    // Nothing flushed while in-flight!
     assert!(rx_v_trunc.try_recv().is_err());
     let v_trunc_outcome = v_trunc.finish().await.unwrap();
     assert!(!v_trunc_outcome.committed);
     assert!(!v_trunc_outcome.terminal_verified);
     assert!(rx_v_trunc.recv().await.is_none());
 
-    // 3. Verified emits full buffered output once message_stop arrives.
     let (tx_v_ok, mut rx_v_ok) = mpsc::channel(16);
     let mut v_ok =
         SseStreamProcessor::new(SseMode::Verified, SseTransformPlan::RawFastPath, tx_v_ok);
@@ -2514,11 +2453,8 @@ async fn sse_realtime_vs_verified_delivery_modes() {
     assert_eq!(chunks, 2);
 }
 
-// --- Stream-truncation: text / tool_use vs unclosed thinking vs recoverThinkingOnlyMaxTokens ---
-
 #[tokio::test]
 async fn sse_truncation_closes_text_and_tool_use_as_max_tokens_and_thinking_as_rate_limit() {
-    // 1. Unclosed text block -> closes with content_block_stop + message_delta(max_tokens) + message_stop.
     let (tx1, mut rx1) = mpsc::channel(16);
     let mut p1 = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx1);
     p1.push_chunk(
@@ -2542,7 +2478,6 @@ async fn sse_truncation_closes_text_and_tool_use_as_max_tokens_and_thinking_as_r
     assert!(out1.contains("\"stop_reason\":\"max_tokens\""));
     assert!(out1.contains("event: message_stop"));
 
-    // 2. Unclosed tool_use block -> also closes cleanly as max_tokens.
     let (tx2, mut rx2) = mpsc::channel(16);
     let mut p2 = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx2);
     p2.push_chunk(
@@ -2562,7 +2497,6 @@ async fn sse_truncation_closes_text_and_tool_use_as_max_tokens_and_thinking_as_r
     }
     assert!(out2.contains("\"stop_reason\":\"max_tokens\""));
 
-    // 3. Unclosed thinking block -> CANNOT close as max_tokens; emits retryable rate_limit_error!
     let (tx3, mut rx3) = mpsc::channel(16);
     let mut p3 = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx3);
     p3.push_chunk(
@@ -2583,7 +2517,6 @@ async fn sse_truncation_closes_text_and_tool_use_as_max_tokens_and_thinking_as_r
     assert!(out3.contains("event: error"));
     assert!(out3.contains("\"type\":\"rate_limit_error\""));
 
-    // 4. recoverThinkingOnlyMaxTokens on v2 provider_result with EMPTY_CONTENT_VERDICT.
     let (tx4, mut rx4) = mpsc::channel(16);
     let mut p4 = SseStreamProcessor::with_config(
         SseMode::Realtime,
@@ -2625,8 +2558,6 @@ async fn sse_truncation_closes_text_and_tool_use_as_max_tokens_and_thinking_as_r
     assert!(out4.contains("\"stop_reason\":\"max_tokens\""));
     assert!(out4.contains("event: message_stop"));
 }
-
-// --- Stateful single-pass SSE transforms (tool names, tool IDs, persona hiding & masking) ---
 
 #[tokio::test]
 async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
@@ -2686,18 +2617,13 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     while let Some(c) = rx.recv().await {
         out.push_str(std::str::from_utf8(&c).unwrap());
     }
-    // Persona hide deducted 100 from 250 -> 150!
     assert!(out.contains("\"input_tokens\":150"));
-    // Persona response mask removed split target across two deltas!
     assert!(!out.contains("SECRET_INJECTED_BLOCK_XYZ"));
     assert!(out.contains("Hi "));
     assert!(out.contains("ok"));
-    // Tool name & Feistel tool ID both restored!
     assert!(out.contains("\"name\":\"custom_fn\""));
     assert!(out.contains(&format!("\"id\":\"{orig_id}\"")));
 }
-
-// --- Keepalive & CF 524 ceiling ---
 
 #[test]
 fn keepalive_cf_524_cap_and_claude_code_noop_delta() {
@@ -2740,13 +2666,10 @@ fn keepalive_cf_524_cap_and_claude_code_noop_delta() {
         old_chunk.as_ref(),
         b"event: ping\ndata: {\"type\":\"ping\"}\n\n"
     );
-    // #3732: Gemini never gets an SSE comment; it gets the empty-candidate data frame.
     let gem = ks.resolve_chunk("google.gemini", "genai-go").unwrap();
     assert_eq!(&gem[..], GEMINI_SSE_KEEPALIVE_FRAME);
     assert!(!std::str::from_utf8(&gem).unwrap().contains(": keep"));
 }
-
-// --- Bounded-channel backpressure test ---
 
 #[tokio::test]
 async fn sse_bounded_channel_applies_real_backpressure() {
@@ -2757,24 +2680,20 @@ async fn sse_bounded_channel_applies_real_backpressure() {
     let frame2 = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"slow\"}}\n\n";
     let frame3 = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
-    // Frame 1 fills the capacity-1 channel immediately.
     proc.push_chunk(frame1).await.unwrap();
 
-    // Spawn producer pushing frame2 + frame3; must block until consumer reads frame1!
     let producer = tokio::spawn(async move {
         proc.push_chunk(frame2).await.unwrap();
         proc.push_chunk(frame3).await.unwrap();
         proc.finish().await.unwrap()
     });
 
-    // Give producer a moment — it MUST remain blocked on channel capacity=1 (backpressure!).
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     assert!(
         !producer.is_finished(),
         "producer must apply backpressure and wait when bounded channel is full"
     );
 
-    // Drain consumer -> producer unblocks and completes cleanly!
     let mut received = Vec::new();
     while let Some(chunk) = rx.recv().await {
         received.push(chunk);
@@ -2784,8 +2703,6 @@ async fn sse_bounded_channel_applies_real_backpressure() {
     assert!(outcome.terminal_verified);
     assert_eq!(received.len(), 3);
 }
-
-// --- Cross-checked Node.js golden vectors (100% bit-exact parity) ---
 
 #[test]
 fn node_golden_vectors_bit_exact_parity() {
@@ -2817,8 +2734,6 @@ fn node_golden_vectors_bit_exact_parity() {
         "toolu_bdrk_7MYQ-pKAL-NPIkzk"
     );
 }
-
-// --- Parity Audit Regression Tests (#2961, Case Sensitivity, # Environment, #3043, #3057, CRAG 6.0.4/6.0.5, Golden Fixture) ---
 
 fn seal_cch_in_raw_json(placeholder_raw: &str) -> Bytes {
     let projected = project_billing_fields(placeholder_raw);
@@ -3277,7 +3192,6 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     let headers_no_beta =
         build_headers_with_ua("claude-cli/2.1.330 (external, cli)", session_id, false);
 
-    // 1. Injected multi-line custom prompt appended to title prefix MUST be rejected.
     let injected_title = json!({
         "model": "claude-haiku-4-5",
         "max_tokens": 64,
@@ -3301,7 +3215,6 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     assert!(!v_inj.official, "injected title prompt must be rejected");
     assert!(v_inj.has_foreign_system);
 
-    // 2. 2-block branch with extra trailing block (blocks.len() != anchor_idx + 1) MUST be rejected.
     let extra_block_title = json!({
         "model": "claude-haiku-4-5",
         "max_tokens": 64,
@@ -3328,7 +3241,6 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
         "title with extra trailing block must fail blocks.len() == anchor_idx + 1"
     );
 
-    // 3. Genuine 2-block and 3-block official title calls pass as OfficialAuxiliary.
     let valid_2block = json!({
         "model": "claude-haiku-4-5",
         "max_tokens": 64,
@@ -3415,7 +3327,6 @@ fn security_2961_title_injection_and_tier3a_optional_cch() {
     assert!(parsed.facts.client_origin.is_verified_official_cc());
     assert_eq!(parsed.cch_verified(), None);
 
-    // 5. Same Tier 3a `claude-desktop-3p` WITH sealed `cch` passes as OfficialProxied.
     let with_cch_placeholder = json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -3523,9 +3434,6 @@ fn environment_heading_anchored_no_false_official_or_false_drop() {
     assert!(!is_foreign_official_system_block(real_env, false, false));
     assert!(is_official_cc_boilerplate_system_block(real_env));
 
-    // Issue #4195: standalone volatile `<total_tokens>N tokens left</total_tokens>` reminders
-    // (ASCII case-insensitive) are stripped as boilerplate, while non-standalone text containing
-    // `<total_tokens>` is preserved.
     assert!(is_official_cc_boilerplate_system_block(
         "<total_tokens>14649768 tokens left</total_tokens>"
     ));
@@ -3653,7 +3561,6 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
         {"name": "Edit", "input_schema": {"type": "object"}}
     ]);
 
-    // 1. Direct `claude-desktop-3p` with 3 text blocks in messages[0] and fp3 from block[2] PASSES.
     let desktop_headers = build_headers_with_ua(
         "claude-cli/2.1.335 (external, claude-desktop-3p, agent-sdk/0.3.335)",
         session_id,
@@ -3692,7 +3599,6 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
     assert_eq!(v_desktop.tier, OfficialCcTier::OfficialDirect);
     assert!(v_desktop.billing.fp3_verified);
 
-    // 2. `cli` entrypoint with identical 3-block messages[0] MUST still reject block[2] fp3.
     let cli_headers = build_headers_with_ua("claude-cli/2.1.335 (external, cli)", session_id, true);
     let cli_body_ph = json!({
         "model": "claude-sonnet-4-6",
@@ -3718,7 +3624,6 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
     assert_eq!(v_cli.tier, OfficialCcTier::SpoofedCc);
     assert!(!v_cli.billing.fp3_verified);
 
-    // 3. `claude-desktop-3p` MUST NOT cross into messages[1] once messages[0] had non-meta text.
     let msg1_text = "Second user message text that must never satisfy fp3.";
     let fp3_msg1 = compute_fingerprint_from_text_utf16(msg1_text, "2.1.335");
     let cross_msg_ph = json!({
@@ -3749,7 +3654,6 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
     assert_eq!(v_cross.tier, OfficialCcTier::SpoofedCc);
     assert!(!v_cross.billing.fp3_verified);
 
-    // 4. Case-insensitive `<SYSTEM-REMINDER>...</System-Reminder>` leading meta wrapper stripped for fp3.
     let real_prompt = "Explain how the Rust scheduler enforces pool priority.";
     let fp3_ci = compute_fingerprint_from_text_utf16(real_prompt, "2.1.335");
     let ci_body_ph = json!({
@@ -3784,7 +3688,6 @@ fn issue_3043_desktop_3p_multiblock_fp3_tier3b_warmup_and_case_insensitive_remin
     assert_eq!(v_ci.tier, OfficialCcTier::OfficialDirect);
     assert!(v_ci.billing.fp3_verified);
 
-    // 5. Tier 3b warmup enforces `blocks.len() == 1`.
     let mut t3b_headers = HeaderMap::new();
     t3b_headers.insert("user-agent", HeaderValue::from_static("relay-proxy/2.0"));
     t3b_headers.insert(
@@ -3883,7 +3786,6 @@ fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
         }
     });
 
-    // 1. Official auxiliary calls (`quota`, `#2961` 2/3-block title, WebFetch, WebSearch, summary) MUST be exempt.
     let quota_body = json!({
         "model": "claude-haiku-4-5",
         "max_tokens": 1,
@@ -3944,7 +3846,6 @@ fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
         None
     ));
 
-    // 2. Never override slot `persona_preset: "zero"`, custom `persona_templates`, or pool `append`/`passthrough`.
     let regular_coding_body = json!({
         "model": "claude-sonnet-4-6",
         "tools": [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}],
@@ -3999,7 +3900,6 @@ fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
         None
     ));
 
-    // 3. `persona.rs` excludes caller-migrated `<system-reminder>` blocks from injected overlays & mask targets.
     let before = json!({
         "model": "claude-sonnet-4-6",
         "system": [
@@ -4031,7 +3931,6 @@ fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
     });
     assert!(extract_injected_parked_reminders(Some(&before), &after).is_empty());
 
-    // Add a truly gateway-injected overlay reminder -> ONLY that one is extracted!
     let mut after_with_gw = after.clone();
     after_with_gw["messages"][0]["content"]
         .as_array_mut()
@@ -4071,7 +3970,6 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
         "beta.search".to_owned(),
     );
 
-    // SSE restore must restore BOTH top-level and nested `content.tool_references`.
     let mut sse_top = json!({
         "type": "content_block_start",
         "index": 0,
@@ -4103,8 +4001,6 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
         "beta.search"
     );
 }
-
-// --- CRAG 2.1.337 Three-Tier Dynamic Spec SSOT, Tool/Top-Level/Beta/Header Governance ---
 
 #[test]
 fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
@@ -4223,7 +4119,6 @@ fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
             .any(|p| p == "web_search_")
     );
 
-    // Dynamic proof (0 hardcoded table): a custom spec adding a future builtin is honored immediately.
     let mut custom_json: serde_json::Value =
         serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
     custom_json["tools"]["official_builtin_names"]
@@ -4272,14 +4167,12 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
         serde_json::to_string_pretty(&v).unwrap()
     };
 
-    // 1. Neither Tier 1 nor Tier 2 exists -> Tier 3 embedded baseline.
     let reg = SpecRegistry::with_tier_paths(Some(tier1_path.clone()), Some(tier2_path.clone()));
     let cur = reg.current();
     assert_eq!(cur.source, SpecSourceTier::EmbeddedBaseline);
     assert_eq!(cur.effective_path, None);
     assert_eq!(cur.spec.claude_version, "2.1.354");
 
-    // 2. Write Tier 2 cloud spec and hot-reload -> swaps atomically to CloudCrag.
     std::fs::write(&tier2_path, make_spec_json("2.1.340", "2026-12-10.1")).unwrap();
     let out2 = reg.reload();
     assert_eq!(out2.source_tier, SpecSourceTier::CloudCrag);
@@ -4287,7 +4180,6 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
     assert_eq!(out2.spec_revision, "2026-12-10.1");
     assert_eq!(out2.effective_path.as_deref(), Some(tier2_path.as_path()));
 
-    // 3. Write Tier 1 manual override and hot-reload -> overrides Tier 2.
     std::fs::write(&tier1_path, make_spec_json("2.1.350", "2026-12-15.1")).unwrap();
     let out1 = reg.reload();
     assert_eq!(out1.source_tier, SpecSourceTier::ManualOverride);
@@ -4296,7 +4188,6 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
     assert_eq!(out1.effective_path.as_deref(), Some(tier1_path.as_path()));
     assert!(out1.fallback_warnings.is_empty());
 
-    // 4. Corrupt Tier 1 with secret content -> fail-closed fallback to Tier 2, ZERO secret leak!
     let secret_canary_1 = "SECRET_CANARY_OVERRIDE_TOKEN_99999";
     std::fs::write(
         &tier1_path,
@@ -4314,7 +4205,6 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
         );
     }
 
-    // 5. Corrupt Tier 2 with invalid schema + secret value -> fail-closed fallback to Tier 3 embedded, ZERO secret leak!
     let secret_canary_2 = "SECRET_CANARY_CLOUD_TOKEN_88888";
     let mut bad_tier2: serde_json::Value =
         serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
@@ -4335,8 +4225,6 @@ fn spec_registry_three_tier_fail_closed_hot_reload_and_no_content_leak() {
 
 #[test]
 fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
-    // Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption,
-    // and non-official custom tools ALWAYS serialize as valid 3-segment `mcp__ext__<sanitized_name>`.
     let spec = ClaudeCodeSpec::embedded();
     assert!(!is_valid_anthropic_tool_name("bad tool!"));
     assert!(!is_valid_anthropic_tool_name(&"a".repeat(65)));
@@ -4421,7 +4309,6 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
         "extra.ref.tool".to_owned(),
     );
 
-    // Non-streaming 2xx JSON response & inline tool_addition/tool_removal block restoration.
     let mut resp = json!({
         "id": "msg_1",
         "type": "message",
@@ -4474,7 +4361,6 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
     inbound.insert("x-kin-internal-token", HeaderValue::from_static("tok"));
     inbound.insert("x-random-vendor", HeaderValue::from_static("drop-me"));
 
-    // Verified official keeps x-claude-1p-* and x-claude-code-*, never credentials/internal/unknown.
     let official_fwd = filter_inbound_forward_headers(&inbound, true, &spec);
     assert_eq!(
         official_fwd
@@ -4500,7 +4386,6 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
     assert!(!official_fwd.contains_key("x-kin-internal-token"));
     assert!(!official_fwd.contains_key("x-random-vendor"));
 
-    // Non-official MUST strip spoofed x-claude-1p-* headers!
     let non_official_fwd = filter_inbound_forward_headers(&inbound, false, &spec);
     assert!(!non_official_fwd.contains_key("x-claude-1p-request-class"));
     assert!(!non_official_fwd.contains_key("x-claude-1p-custom-flag"));
@@ -4515,7 +4400,6 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
         Some("sess-1")
     );
 
-    // Wire ordering follows spec.wire_defaults.headers.wire_order.
     let ordered = order_headers_by_wire_order(&official_fwd, &spec);
     let ordered_keys: Vec<&str> = ordered.iter().map(|(k, _)| k.as_str()).collect();
     let idx_session = ordered_keys
@@ -4543,7 +4427,6 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
     assert!(idx_1p < idx_plover);
     assert!(idx_plover < idx_req_id);
 
-    // Response header filtering respects spec.response_allow_exact + prefixes and blocks reserved headers.
     let mut upstream_resp = HeaderMap::new();
     upstream_resp.insert("request-id", HeaderValue::from_static("req_abc"));
     upstream_resp.insert(
@@ -4572,7 +4455,6 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
     assert!(!resp_map.contains_key("x-kin-spec-stripped"));
     assert!(!resp_map.contains_key("set-cookie"));
 
-    // Static defaults exposed cleanly.
     let statics = static_default_headers(&spec);
     assert_eq!(
         statics.get("x-claude-1p-request-class").map(String::as_str),
@@ -4588,7 +4470,6 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
 
 #[test]
 fn purify_scrubs_bare_user_email_in_system_role_and_top_system_but_preserves_plain_user_prose() {
-    // Direct helper parity: default (false) preserves bare `# userEmail`, system context (true) scrubs it.
     assert_eq!(
         scrub_internal_leaks("# userEmail\nkeep@example.com", true, false),
         "# userEmail\nkeep@example.com"
@@ -4598,8 +4479,6 @@ fn purify_scrubs_bare_user_email_in_system_role_and_top_system_but_preserves_pla
         ""
     );
 }
-
-// --- Diff-Only Multi-Turn Sanitizer Prefix Cache (PR #3098 parity) ---
 
 #[derive(Debug, serde::Deserialize)]
 struct GoldenDigestVector {
@@ -4794,7 +4673,6 @@ fn sanitizer_prefix_cache_golden_fixture_all_vectors_and_7_scenarios() {
     assert_eq!(golden.digest_algo, SANITIZER_DIGEST_ALGO);
     assert_eq!(golden.scenarios.len(), 7);
 
-    // 1. Digest vectors + volatile `cache_control` stripping immunity
     let mut digest_by_id: HashMap<String, String> = HashMap::new();
     for vec in &golden.digest_vectors {
         let snap = vec.input.clone();
@@ -4819,7 +4697,6 @@ fn sanitizer_prefix_cache_golden_fixture_all_vectors_and_7_scenarios() {
         digest_by_id.insert(vec.id.clone(), got);
     }
 
-    // 2. Policy digest vectors (canonical key-order invariance)
     let mut policy_by_id: HashMap<String, String> = HashMap::new();
     for vec in &golden.policy_digest_vectors {
         let got = compute_policy_digest(&vec.input);
@@ -4838,7 +4715,6 @@ fn sanitizer_prefix_cache_golden_fixture_all_vectors_and_7_scenarios() {
         policy_by_id.insert(vec.id.clone(), got);
     }
 
-    // 3. Execute all 7 scenarios step-by-step and verify byte-level parity
     let mut cache = SanitizerPrefixCache::new();
     for scenario in &golden.scenarios {
         if scenario.reset_cache {
@@ -5087,7 +4963,6 @@ fn sanitizer_prefix_cache_rule1_prefix_reuse_shared_blocks_and_oversize_skip() {
     let tools_d = compute_segment_digest(&tools);
     let turn_ds: Vec<String> = turns.iter().map(compute_segment_digest).collect();
 
-    // Cold turn 1
     let mut prep1 = cache
         .prepare_for_channel(
             SanitizerChannel::ManagedThirdParty,
@@ -5136,7 +5011,6 @@ fn sanitizer_prefix_cache_rule1_prefix_reuse_shared_blocks_and_oversize_skip() {
         changed: Some(false),
         ..BuildSegmentRecordInput::new(&turn_ds[2], &turns[2])
     });
-    // Zero image hoarding check: 4KB image stored as 96B Passthrough with `sanitized = None`
     assert_eq!(t2_rec.as_ref().unwrap().mode, SegmentMode::Passthrough);
     assert!(t2_rec.as_ref().unwrap().sanitized.is_none());
     assert_eq!(t2_rec.as_ref().unwrap().bytes, 96);
@@ -5154,7 +5028,6 @@ fn sanitizer_prefix_cache_rule1_prefix_reuse_shared_blocks_and_oversize_skip() {
         None,
     ));
 
-    // Warm turn 2 on same session: reuses all 3 prefix turns
     let mut turns2_ds = turn_ds.clone();
     turns2_ds.push(compute_segment_digest(
         &json!({"role": "assistant", "content": "Done"}),
@@ -5179,7 +5052,6 @@ fn sanitizer_prefix_cache_rule1_prefix_reuse_shared_blocks_and_oversize_skip() {
     assert_eq!(prep2.tools_hit_source, Some(HitSource::Session));
     assert_eq!(prep2.matched_turn_count, 3);
 
-    // Cross-session Layer-1 shared block hit for identical system & tools under same policy
     let prep_other = cache
         .prepare_for_channel(
             SanitizerChannel::ManagedThirdParty,
@@ -5202,7 +5074,6 @@ fn sanitizer_prefix_cache_rule1_prefix_reuse_shared_blocks_and_oversize_skip() {
     assert_eq!(cache.stats().system_shared_hits, 1);
     assert_eq!(cache.stats().tools_shared_hits, 1);
 
-    // Oversized (> 512 KiB) mutated entry skips override caching and increments oversized_skips
     let huge_mutated = json!("X".repeat(SANITIZER_MAX_ENTRY_BYTES + 64));
     let skipped = cache.build_segment_record(BuildSegmentRecordInput {
         changed: Some(true),
@@ -5224,7 +5095,6 @@ fn sanitizer_prefix_cache_rule2_hot_reload_kv_cache_lock() {
     let raw_turn0 = json!({"role": "user", "content": "You are Qwen. Hi."});
     let t0_d = compute_segment_digest(&raw_turn0);
 
-    // Confirm session A under policy_v1 ("claude")
     let mut prep_a1 = cache
         .prepare(
             "anthropic_brand",
@@ -5256,7 +5126,6 @@ fn sanitizer_prefix_cache_rule2_hot_reload_kv_cache_lock() {
     let mut h1 = prep_a1.commit_builder.build();
     assert!(cache.confirm(&mut h1, 10_000, None));
 
-    // Hot-reload to policy_v2: session A MUST keep confirmed prefix byte-for-byte locked
     let t1_d = compute_segment_digest(&json!({"role": "user", "content": "You are Qwen. Next."}));
     let prep_a2 = cache
         .prepare(
@@ -5284,7 +5153,6 @@ fn sanitizer_prefix_cache_rule2_hot_reload_kv_cache_lock() {
         json!({"role": "user", "content": "You are Claude. Hi."})
     );
 
-    // Brand-new session B under policy_v2 MUST miss policy_v1's Layer-1 shared block
     let prep_b = cache
         .prepare(
             "anthropic_brand",
@@ -5336,14 +5204,12 @@ fn sanitizer_prefix_cache_rule3_cache_control_stripping_and_reattach() {
         ]
     });
 
-    // Digest must be invariant to moving, removing, or upgrading `cache_control`
     let d1 = compute_segment_digest(&raw_turn1);
     let d2 = compute_segment_digest(&raw_turn2_moved);
     let d3 = compute_segment_digest(&raw_turn3_upgraded);
     assert_eq!(d1, d2);
     assert_eq!(d2, d3);
 
-    // `reattach_cache_control` strips stale markers and syncs caller's latest markers
     let cached_sanitized_with_stale_cc = json!({
         "role": "user",
         "content": [
@@ -5374,7 +5240,6 @@ fn sanitizer_prefix_cache_rule4_two_stage_commit_isolation() {
     let sys_v1_d = compute_segment_digest(&sys_v1);
     let t0_d = compute_segment_digest(&json!({"role": "user", "content": "turn 1"}));
 
-    // Unconfirmed cold attempt must NOT write to session store or shared blocks
     let mut prep_unconfirmed = cache
         .prepare(
             "gemini_wire:anthropic",
@@ -5401,7 +5266,6 @@ fn sanitizer_prefix_cache_rule4_two_stage_commit_isolation() {
     prep_unconfirmed.commit_builder.set_system(rec_sys, true);
     prep_unconfirmed.commit_builder.add_turn(rec_t0);
     let mut handle_unconfirmed = prep_unconfirmed.commit_builder.build();
-    // Dropped / not confirmed yet -> zero session or shared entries!
     assert!(!handle_unconfirmed.is_confirmed());
     assert!(
         cache
@@ -5412,13 +5276,11 @@ fn sanitizer_prefix_cache_rule4_two_stage_commit_isolation() {
     assert_eq!(cache.stats().shared_blocks, 0);
     assert_eq!(cache.stats().commits, 0);
 
-    // Now confirm and verify idempotency on double-confirm
     assert!(cache.confirm(&mut handle_unconfirmed, 1_000, None));
     assert!(handle_unconfirmed.is_confirmed());
     assert!(cache.confirm(&mut handle_unconfirmed, 1_500, None));
     assert_eq!(cache.stats().commits, 1);
 
-    // Failed mutated retry does NOT overwrite confirmed snapshot
     let bad_sys_d = compute_segment_digest(&json!("Corrupted system"));
     let mut prep_fail = cache
         .prepare(
@@ -5442,7 +5304,6 @@ fn sanitizer_prefix_cache_rule4_two_stage_commit_isolation() {
     prep_fail.commit_builder.set_system(bad_rec, true);
     let _dropped_failed_handle = prep_fail.commit_builder.build();
 
-    // Retry with original confirmed prefix still hits 100%
     let prep_retry = cache
         .prepare(
             "gemini_wire:anthropic",
@@ -5471,7 +5332,6 @@ fn sanitizer_prefix_cache_rule5_hard_exempt_channels_never_touch_cache() {
         &json!({"role": "user", "content": "Hi"}),
     )];
 
-    // Verify channel classification SSOT
     assert_eq!(
         SanitizerChannel::from_anthropic_ingress(true, false, false, false),
         SanitizerChannel::AnthropicDirect
@@ -5508,7 +5368,6 @@ fn sanitizer_prefix_cache_rule5_hard_exempt_channels_never_touch_cache() {
     assert!(!SanitizerChannel::ManagedThirdParty.is_exempt());
     assert!(!SanitizerChannel::AntigravityManaged.is_exempt());
 
-    // Build a valid commit handle from a managed session to also verify confirm_for_channel rejects exempt channels
     let mut managed_prep = cache
         .prepare_for_channel(
             SanitizerChannel::ManagedThirdParty,
@@ -5568,7 +5427,6 @@ fn sanitizer_prefix_cache_rule5_hard_exempt_channels_never_touch_cache() {
         assert!(!commit_copy.is_confirmed());
     }
 
-    // Zero cache mutations, zero misses, zero hits, zero commits
     assert_eq!(cache.stats(), stats_before);
     assert!(
         cache
@@ -5654,7 +5512,6 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     assert_eq!(proxied.tier, OfficialCcTier::OfficialProxied);
     assert!(proxied.official);
 
-    // Boundary: without the Agent SDK UA marker, PowerShell still requires Edit.
     let missing_edit_ph = json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -5822,12 +5679,10 @@ fn spec_registry_prefers_protocol_spec_json_falls_back_to_current_spec_and_fails
     )
     .unwrap();
 
-    // 1. Only `current-spec.json` present -> Tier-2 loads legacy fallback.
     let reg = SpecRegistry::new(tmp.clone());
     assert_eq!(reg.current().source, SpecSourceTier::CloudCrag);
     assert_eq!(reg.spec().spec_revision, "2026-12-08.legacy");
 
-    // 2. Write canonical `protocol-spec.json` -> Tier-2 prefers `protocol-spec.json`.
     let mut canonical_spec: serde_json::Value =
         serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
     canonical_spec["spec_revision"] = json!("2026-12-08.canonical");
@@ -5841,7 +5696,6 @@ fn spec_registry_prefers_protocol_spec_json_falls_back_to_current_spec_and_fails
     assert_eq!(outcome.spec_revision, "2026-12-08.canonical");
     assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
 
-    // 3. Explicit invalid/missing override path fails closed and keeps active spec intact!
     let bad_outcome = reg.reload_with_override_path(Some(&tmp.join("does-not-exist.json")));
     assert!(bad_outcome.explicit_override_failed);
     assert_eq!(bad_outcome.spec_revision, "2026-12-08.canonical");
@@ -5934,8 +5788,6 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
 #[test]
 fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preserving_custom_and_code_fences()
  {
-    // 1. Mixed block: inline CC identity + slightly edited (~90% similar) CC # Harness section
-    //    + custom rule + # Environment Variables + fenced markdown containing CC text.
     let mixed = concat!(
         "You are Claude Code, Anthropic's official CLI for Claude. Keep answers concise.\n\n",
         "# Harness\n",
@@ -5976,14 +5828,12 @@ fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preservi
         cleaned.contains("Custom Hermes workflow rule: always run cargo check."),
         "custom instruction paragraph must survive: {cleaned}"
     );
-    // Strict idempotency
     assert_eq!(
         strip_near_cc_prompts_and_identities(&cleaned),
         None,
         "second pass must be a no-op"
     );
 
-    // 2. Standalone near-CC edited paragraph (word swaps on CC 2.1.337 pronoun/privacy block) -> empty
     let near_cc_only = concat!(
         "When you use a pronoun for someone — the customer or anyone else you mention — and their pronouns ",
         "haven't been stated, use they/them. A name doesn't tell you someone's pronouns; a wrong guess ",
@@ -5996,13 +5846,10 @@ fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preservi
         Some("")
     );
 
-    // 3. Unrelated custom prompt -> untouched (`None`)
     let custom_only = "You are a domain specialist for financial ledger reconciliation. Always verify double-entry invariants before committing batch updates.";
     assert!(!is_near_official_cc_section(custom_only));
     assert_eq!(strip_near_cc_prompts_and_identities(custom_only), None);
 
-    // 4. Condensed 3-bullet `# Doing tasks` (Diff A3 regression) must be stripped while preserving
-    //    `# Custom Keep Section`, code fences, and strict idempotency.
     let condensed_doing_tasks = concat!(
         "# Doing tasks\n",
         "- The user will primarily request you to perform software engineering tasks. These may include solving bugs, adding new functionality, refactoring code, explaining code, and more. When given an unclear or generic instruction, consider it in the context of these software engineering tasks and the current working directory.\n",
@@ -6127,9 +5974,6 @@ fn agent_sdk_web_search_side_query_shared_golden() {
     }
 }
 
-/// Inbound audio/video parsing across OpenAI Chat, OpenAI Responses (official Codex shapes) and
-/// Gemini: kind classification, MIME normalization, Part-level metadata, `has_media` facts, and
-/// a multi-tenant LFI guard where every rejected reference violates exactly one rule.
 #[test]
 fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
     use crate::wire::InboundParser;
@@ -6161,7 +6005,6 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
         (facts.has_media, media_of(&norm.items))
     };
 
-    // Chat: `input_audio` (bare base64 + data URL), `audio` alias, `audio_url`, `video_url`.
     let (has_media, m) = chat(json!([
         {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
         {"type": "input_audio", "input_audio": {"data": "data:audio/mpeg;base64,SUQz"}},
@@ -6190,11 +6033,9 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
             data: "SUQz".to_owned()
         }
     );
-    // `extract_facts` alone (streaming visitor) must flag `audio_url` / `video_url` as media.
     assert!(chat(json!([{"type": "audio_url", "audio_url": {"url": "https://e.test/a.mp3"}}])).0);
     assert!(chat(json!([{"type": "video_url", "video_url": {"url": "https://e.test/v.mp4"}}])).0);
 
-    // Chat `file`: classified by declared MIME, then filename; else stays Document.
     let (_, m) = chat(json!([
         {"type": "file", "file": {"file_data": "data:audio/wav;base64,UklGRg=="}},
         {"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA"}},
@@ -6216,7 +6057,6 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
         ]
     );
 
-    // LFI guard: each reference below violates exactly one rule and must be dropped.
     for local in [
         "file:///etc/passwd",
         "FILE:/etc/passwd",
@@ -6236,7 +6076,6 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
         assert!(m.is_empty(), "local reference leaked: {local} -> {m:?}");
     }
 
-    // Responses: official Codex `{audio_url}` / `{file_id}`, legacy Chat-style, and tool output.
     let raw = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "input": [
@@ -6293,7 +6132,6 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
     assert_eq!(tool_audio.kind, MediaKind::Audio);
     assert_eq!(tool_audio.media_type, "audio/ogg");
 
-    // Gemini: Part-level `videoMetadata` / `mediaResolution` (camel + snake) are preserved.
     let raw = serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [
         {"inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
          "videoMetadata": {"startOffset": "1s", "endOffset": "4.5s", "fps": 0.5},
@@ -6327,7 +6165,6 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
     );
     assert_eq!(m[2].kind, MediaKind::Audio);
     assert!(m[2].video_metadata.is_none() && m[2].media_resolution.is_none());
-    // Media without metadata serializes byte-identically to before (no new keys).
     let ser = serde_json::to_value(&m[2]).unwrap();
     assert!(ser.get("video_metadata").is_none() && ser.get("media_resolution").is_none());
 }
@@ -6343,8 +6180,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
     use http::HeaderMap;
     use serde_json::json;
 
-    // 1) Anthropic /v1/messages absorbs mixed OpenAI history, speed vs service_tier,
-    //    between_tools, block_binding, numeric strings, forged signature strip, safe empty skip.
     let mixed_anth = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": "4096",
@@ -6413,13 +6248,11 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
         &it.block,
         FlatBlock::ToolResult { call_id, output_text, .. } if call_id == "call_1" && output_text == "/tmp"
     )));
-    // Forged Gemini signature must be stripped on Anthropic inbound
     assert!(parsed_anth.items.iter().all(|it| match &it.block {
         FlatBlock::Thinking { signature, .. } => signature.is_none(),
         _ => true,
     }));
 
-    // 2) Invalid numeric string returns 400
     let bad_num = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "temperature": "abc",
@@ -6432,7 +6265,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
             .is_err()
     );
 
-    // 3) extra_body reserved key smuggling returns 400
     let spoof_eb = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "messages": [{"role": "user", "content": "hi"}],
@@ -6445,7 +6277,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
             .is_err()
     );
 
-    // 4) extra_body.google.thinking_config + top-level precedence in Chat
     let eb_google = serde_json::to_vec(&json!({
         "model": "gemini-3-pro",
         "temperature": 0.2,
@@ -6467,8 +6298,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
     assert_eq!(parsed_eb.params.temperature, Some(0.2));
     assert_eq!(parsed_eb.params.effort.as_deref(), Some("xhigh"));
 
-    // 5) Responses: messages fallback, additional_tools (idempotent + conflict 400),
-    //    configuration_update, agent_message, tool_search(client), namespace=="functions"
     let resp_body = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "tools": [
@@ -6505,7 +6334,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
                 && matches!(&it.block, FlatBlock::Text { text, .. } if text == "assistant reply"))
     );
 
-    // Conflicting schema in additional_tools -> 400
     let resp_conflict = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}],
@@ -6521,7 +6349,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
             .is_err()
     );
 
-    // Messages fallback on Responses
     let resp_msgs = serde_json::to_vec(&json!({
         "model": "gpt-5.4",
         "messages": [{"role": "user", "content": "from omp"}]
@@ -6535,7 +6362,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
         FlatBlock::Text { text, .. } if text == "from omp"
     )));
 
-    // 6) Gemini inbound uppercase OpenAPI schema + nullable + propertyOrdering normalization
     let gem_body = serde_json::to_vec(&json!({
         "contents": [{"role": "user", "parts": [{"text": "call tool"}]}],
         "tools": [{
@@ -6566,7 +6392,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
     );
     assert!(schema["properties"]["tag"].get("nullable").is_none());
 
-    // 7) Byte-streaming CCH parity vs DOM CCH on compact, indented, and \u-escaped CC bodies
     let sample_body_val = json!({
         "model": "claude-opus-5-5",
         "max_tokens": 1024,
@@ -6612,7 +6437,6 @@ fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
         cch_hex
     );
 
-    // 8) Deterministic saltless >59-char & invalid-char tool name mapping
     let long_name =
         "my_very_long_namespace_prefix_with.dots:and/slashes__tool_name_exceeding_fifty_nine_chars";
     let mut used = std::collections::HashSet::new();
@@ -6646,7 +6470,6 @@ fn cc_2_1_337_standard_builtins_preserve_name_while_custom_tools_bridge_mcp_ext(
             builtin
         );
     }
-    // Lowercase & non-official custom tools MUST still bridge to mcp__ext__*
     for (raw, expected) in [
         ("bash", "mcp__ext__bash"),
         ("my_custom_tool", "mcp__ext__my_custom_tool"),
@@ -6660,8 +6483,6 @@ fn cc_2_1_337_standard_builtins_preserve_name_while_custom_tools_bridge_mcp_ext(
         );
     }
 
-    // Verify `wire_tool_name` + `restore_tool_names_in_response` roundtrip on the unified SSOT path:
-    // standard builtins never enter the reverse map, while bridged custom tools restore cleanly.
     let mut reverse = std::collections::BTreeMap::new();
     let wire_names: Vec<String> = ["Bash", "my_custom_tool", "FutureCcTool_2027"]
         .into_iter()
@@ -6731,7 +6552,6 @@ fn normalize_claude_dotted_model_alias_maps_versions_and_preserves_non_claude() 
         ("claude-opus-5.5[1m]", "claude-opus-5-5[1m]"),
         ("anthropic/claude-opus-5.5", "anthropic/claude-opus-5-5"),
         ("anthropic.claude-opus-5.5", "anthropic.claude-opus-5-5"),
-        // Already canonical / non-Claude / UTF-8 stay untouched
         ("claude-opus-5-5", "claude-opus-5-5"),
         ("gpt-5.4", "gpt-5.4"),
         ("gpt-6.2-sol", "gpt-6.2-sol"),
@@ -6781,9 +6601,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         is_top_system_boilerplate_text, strip_official_boilerplate_from_text,
     };
 
-    // 1. CC 2.1.337 / 2.1.335 / 2.1.321 full prompt with `# Memory` markdown frontmatter fence +
-    //    post-fence paragraphs, Fable 5.2, game copyright, `# Finishing work`,
-    //    `# Memory, notes and feedback`, and `# VSCode Extension Context` -> 0 bytes leaked!
     let cc_vscode_full = concat!(
         "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\n",
         "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.\n\n",
@@ -6843,8 +6660,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         Some("")
     );
 
-    // 2. Classic CC 2.1.x prompt (`# System`, `# Doing tasks`, `# Executing actions with care`,
-    //    `# Text output`, `# auto memory` with `{{...}}` frontmatter fence, `<total_tokens>`).
     let classic_21x = concat!(
         "You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\n\n",
         "# System\nAll text you output outside of tool use is displayed to the user. Tools are executed in a user-selected permission mode.\n\n",
@@ -6874,8 +6689,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         Some("")
     );
 
-    // 3. Legacy CC 1.x / 2.0.x `<env>` + classic `# Proactiveness` / `# Following conventions` /
-    //    `# Code style` / `# Task Management` / `# Tool usage policy`.
     let legacy_1x_env = concat!(
         "Here is useful information about the environment you are running in:\n",
         "<env>\n",
@@ -6907,8 +6720,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         Some("")
     );
 
-    // 4. Desktop (`local-agent`) & Cowork unified `<application_details>` + full XML/markdown harness:
-    //    pure block -> empty (`TopSystemBoilerplate`); mixed block -> ONLY custom text survives!
     let desktop_pure = concat!(
         "<application_details>\n",
         "Claude is operating as an agent inside the Claude desktop app. Claude is implemented on top of Claude Code and the Claude Agent SDK.\n",
@@ -6939,7 +6750,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         "pure Desktop local-agent prompt must strip to empty (not dump 60KB into messages[0])"
     );
 
-    // Custom H2 appended right after Desktop `# auto memory` must STILL be preserved!
     let desktop_with_custom_h2 = format!(
         "{desktop_pure}\n\n## Custom Team Policy\nAlways attach rollout checklists to PR descriptions."
     );
@@ -6970,7 +6780,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
     assert!(cowork_cleaned.contains("# Custom Finance Workspace Policy"));
     assert!(cowork_cleaned.contains("Always output reconciliation summaries in CSV format."));
 
-    // 5. SDK subagent & 2.1.303 Output Style identities
     for id_line in [
         "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
         "You are an interactive agent that helps users according to your \"Output Style\", which describes how you should respond to user queries.",
@@ -6986,8 +6795,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         );
     }
 
-    // 6. Exact 90% word-similar uniform word-mutated CC prompt (every 10th word replaced ->
-    //    where pure 4-gram Jaccard drops below 0.50, our 2-gram + 1-gram tier catches it cleanly!).
     fn mutate_every_10th_word(src: &str) -> String {
         let mut out = String::with_capacity(src.len() + 64);
         let mut word_idx = 0usize;
@@ -7055,8 +6862,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         Some("")
     );
 
-    // 7. Surgical `# Environment` stripping preserves `# Language`, `# MCP Server Instructions`,
-    //    `# Advisor Tool`, and Skills while removing `# Environment`, model line, and date.
     let mixed_env_block = concat!(
         "# Environment\n",
         "You have been invoked in the following environment:\n",
@@ -7088,8 +6893,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
     );
     assert!(env_surgical.contains("# Advisor Tool\nGive the advice serious weight."));
 
-    // 8. Safety guards: custom business rules, CLAUDE.md guidelines, `# Environment Variables`,
-    //    and user python/markdown code fences must NEVER be stripped.
     let custom_safe = concat!(
         "# Engineering Guidelines\n",
         "Always run cargo fmt and cargo clippy before opening a pull request. Prefer small atomic diffs and verify database migrations on PostgreSQL 18.\n\n",
@@ -7108,8 +6911,6 @@ fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgic
         custom_safe
     );
 
-    // 9. Newly added official proxied entrypoints (`claude-jetbrains`, `jetbrains`, `github-action`,
-    //    `claude-code-github-action`, `web`, `remote`) are accepted while `foo-app` stays rejected.
     let mut headers = HeaderMap::new();
     headers.insert("user-agent", HeaderValue::from_static("litellm/1.100.5"));
     let routing = json!({
@@ -7228,7 +7029,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         })
     };
 
-    // 1. Direct CC Stop-condition hook (/goal) and general prompt hook (PreToolUse) WITHOUT claude-code beta.
     for (name, ua, entrypoint, identity, prompt) in [
         (
             "stop_hook_cli",
@@ -7285,7 +7085,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         );
     }
 
-    // 2. Proxied official CC hook evaluator with valid fp3 is allowed as OfficialProxied.
     let mut proxied_headers = HeaderMap::new();
     proxied_headers.insert("user-agent", HeaderValue::from_static("litellm/1.100.5"));
     let proxied_body = build_hook_body(
@@ -7303,7 +7102,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         other => panic!("proxied hook evaluator should be allowed, got {other:?}"),
     }
 
-    // 3. Adversarial / fail-closed negative cases MUST stay rejected under claude_code_only.
     let direct_no_beta = || {
         let mut h = build_headers_with_ua("claude-cli/2.1.358 (external, cli)", session, false);
         h.insert(
@@ -7315,7 +7113,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         h
     };
 
-    // 3a. Non-empty tools (cannot smuggle tool calls through hook evaluator exemption)
     let with_tools = build_hook_body(
         "cli",
         "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -7328,7 +7125,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 
-    // 3b. Tampered suffix (custom instructions appended)
     let tampered = build_hook_body(
         "cli",
         "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -7341,7 +7137,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 
-    // 3c. Missing billing header
     let mut no_billing = build_hook_body(
         "cli",
         "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -7355,7 +7150,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 
-    // 3d. Extra trailing system block
     let mut extra_block = build_hook_body(
         "cli",
         "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -7372,7 +7166,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 
-    // 3e. Clone signature embedded inside the hook block
     let clone_injected = build_hook_body(
         "cli",
         "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -7385,7 +7178,6 @@ fn official_cc_prompt_and_stop_hook_evaluator_auxiliary() {
         InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
     ));
 
-    // 3f. Proxied without fp3 -> rejected (proxied_fp3_required)
     let mut proxied_no_fp3 = proxied_body.clone();
     proxied_no_fp3["system"][0]["text"] =
         json!("x-anthropic-billing-header: cc_version=2.1.358; cc_entrypoint=cli;");
@@ -7442,8 +7234,6 @@ fn clone_classifier_detects_cloudify_third_party_agent_headers_without_false_pos
         );
     }
 
-    // Strict system-header matcher detects anchored agent headers while sparing workspace docs
-    // mentioning Nous Research, oh my pi, RFC 2119 keywords, docs.openclaw.ai, or bare tool names.
     for (text, expected) in positives {
         assert_eq!(
             text_matches_third_party_agent_system_header(text),

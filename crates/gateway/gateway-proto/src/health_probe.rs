@@ -1,23 +1,3 @@
-//! Inbound health & connectivity probe detection, adaptive default cache synthesis,
-//! and pre-dispatch hard-blocking of disallowed probes.
-//!
-//! - Orthogonal config (`cache_default.enabled`, `realtime_probe`, per-platform `enabled`,
-//!   and `block.*`).
-//! - Cache-synthesis factory default ships OFF (`cache_default.enabled == false`, all platforms
-//!   `enabled == false`), preserving 1:1 parity with `src/lib/admin/health-probe.mjs`.
-//! - Probe hard-blocking (`block.enabled`) ships OFF by default. When on, it rejects trivial arithmetic
-//!   probes (e.g. `1+1=`) and tiny `max_tokens` single-turn probes (`max_tokens <= 8`) with HTTP
-//!   403 before slot acquisition, while exempting verified official Claude Code warmup pings,
-//!   the Claude Desktop connection test,
-//!   multi-turn/tool/multimodal requests, and long-system-prompt classifiers.
-//! - Matches short probe words (including `pong`, `ok`, `check`, `alive`, `ready`, `status`,
-//!   `health`, `你好`, `测试`, `在吗`) and bounded EN/ZH instructional probes (`Reply with pong`,
-//!   `Reply with exactly one word, pong.`, `请回复 pong`) while rejecting real conversations
-//!   containing system prompts, tools, multi-turn history, multimodal parts, excessive tokens, or
-//!   verified official Claude Code traffic.
-//! - Synthesizes valid protocol responses across Anthropic Messages, OpenAI Chat/Completions,
-//!   OpenAI Responses (HTTP JSON, SSE, WebSocket bare JSON), and Google Gemini (JSON, SSE, JSON array).
-
 use crate::inbound::{is_claude_desktop_connection_probe, verify_direct_claude_code_headers};
 use crate::wire::anthropic::{
     AnthropicResponseRenderer, AnthropicStreamEncoder, detect_warmup_intercept,
@@ -816,8 +796,6 @@ fn inbound_max_tokens(body: &Value) -> u64 {
     json_u64_clamped(raw, 0, u64::MAX, 0)
 }
 
-/// Detects trivial arithmetic connectivity probes such as `1+1=`, `1 + 1 = ?`, `1+1+1=`, `2*3`,
-/// `what is 1+1?`, `calculate 1+1`, `1+1等于几`, `请回答1+1=`.
 pub fn is_arithmetic_probe(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 80 {
@@ -842,9 +820,7 @@ pub fn is_arithmetic_probe(text: &str) -> bool {
             .expect("valid pure arith regex")
     });
     if pure_re.is_match(&collapsed) {
-        // Avoid false positives on unspaced dates (`12-25`, `25/12/26`), ranges (`100-200`),
-        // fractions (`1/2`), scores (`1-1`), and hyphenated IDs/IPs (`192-168-1-1`):
-        // expressions containing only `-` or `/` must carry `=` or explicit spaces around the operator.
+        // Require `=` or spaced `-`/`/` so dates, ranges, fractions, and hyphenated IDs do not false-positive.
         let has_plus_or_mul = collapsed.contains('+') || collapsed.contains('*');
         let has_equals = collapsed.contains('=');
         let has_spaced_sub_or_div = collapsed.contains(" - ") || collapsed.contains(" / ");
@@ -883,9 +859,6 @@ struct ExtractedBlockTurn {
     inline_system_text: String,
 }
 
-/// Extracts single-turn user text for probe-blocking while separating inline `system`/`developer`
-/// messages (used by OpenAI Chat and OpenAI Responses) so prepending a system message cannot bypass
-/// single-turn probe detection.
 fn extract_probe_block_turn(body: &Value) -> ExtractedBlockTurn {
     let Some(obj) = body.as_object() else {
         return ExtractedBlockTurn {
@@ -1001,12 +974,7 @@ fn is_simple_or_short_system(combined_system: &str) -> bool {
     trimmed.starts_with(CC_BANNER) && char_len <= 512
 }
 
-/// Evaluates whether an inbound request is a disallowed probe using a pre-parsed
-/// `HealthProbeConfig` (avoiding redundant JSON parsing on the hot ingress path).
-///
-/// NOTE: Unlike `decide_health_probe_intercept`, this intentionally does NOT honor untrusted
-/// `x-kin-health-real` headers from external callers; internal diagnostics/probes are exempted by
-/// the caller via `panel_diagnostics` authentication.
+/// Intentionally ignores untrusted `x-kin-health-real`; internal probes exempt via `panel_diagnostics`.
 pub fn decide_probe_block_with_cfg(
     headers: &HeaderMap,
     body: &Value,
@@ -1105,9 +1073,6 @@ pub fn decide_probe_block_with_cfg(
     None
 }
 
-/// Evaluates whether an inbound request is a disallowed probe (e.g. `1+1=` arithmetic probes,
-/// tiny `max_tokens` single-turn probes, or optionally standard health probes) and should be
-/// hard-rejected with HTTP 403 before acquiring any upstream account or lease.
 pub fn decide_probe_block(
     headers: &HeaderMap,
     body: &Value,
@@ -1376,8 +1341,6 @@ fn is_health_shape_inner(
     analyze_probe_prompt(&extracted.text, match_cfg).matched
 }
 
-/// Evaluates whether an inbound HTTP/WS request should be answered locally from configured
-/// default health/probe responses (`cache_default.enabled == true`).
 pub fn decide_health_probe_intercept(
     headers: &HeaderMap,
     body: &Value,
@@ -1839,7 +1802,6 @@ mod tests {
         let routing_on = json!({ "health_probe": { "block": { "enabled": true } } });
         let headers = HeaderMap::new();
 
-        // 0. The switch is off unless it is set, and never covers the Claude Desktop connection test.
         for routing_off in [json!({}), json!({ "health_probe": { "block": {} } })] {
             assert!(
                 decide_probe_block(
@@ -1882,7 +1844,6 @@ mod tests {
             );
         }
 
-        // 1. Exact customer pattern: `1+1=` with `max_tokens: 4` on Anthropic Messages.
         let dec = decide_probe_block(
             &headers,
             &json!({
@@ -1899,8 +1860,6 @@ mod tests {
         assert_eq!(dec.status_code, 403);
         assert_eq!(dec.max_tokens, 4);
 
-        // 2. Arithmetic probes (`1 + 1 = ?`) are still blocked on official traffic by default
-        //    (`skip_official: false`), while explicit `skip_official: true` exempts official traffic.
         let dec_sys = decide_probe_block(
             &headers,
             &json!({
@@ -1941,7 +1900,6 @@ mod tests {
             "explicit skip_official=true must exempt official traffic"
         );
 
-        // 3. Chinese arithmetic probe on OpenAI Chat without max_tokens and no system.
         let dec_zh = decide_probe_block(
             &headers,
             &json!({
@@ -1955,9 +1913,6 @@ mod tests {
         .expect("chinese arithmetic probe must be blocked");
         assert_eq!(dec_zh.reason, ProbeBlockReason::ArithmeticProbe);
 
-        // 4. Non-arithmetic short prompt with tiny max_tokens=4 is blocked by default on
-        //    non-official traffic (`block_tiny_max_tokens: true`), while official traffic is
-        //    exempted from TinyMaxTokensProbe (but still subject to ArithmeticProbe above).
         let dec_tiny = decide_probe_block(
             &headers,
             &json!({
@@ -1990,7 +1945,6 @@ mod tests {
             "official traffic must be exempted from TinyMaxTokensProbe even when skip_official=false"
         );
 
-        // 5. Verified official Claude Code haiku ping (max_tokens=1) is exempted for warmup-intercept.
         let haiku_ping = decide_probe_block(
             &headers,
             &json!({
@@ -2007,7 +1961,6 @@ mod tests {
             "official Claude Code haiku warmup ping must not be hard-blocked"
         );
 
-        // 6. Untrusted x-kin-health-real: 1 header must NOT bypass probe block for external callers.
         let mut spoofed_bypass_headers = HeaderMap::new();
         spoofed_bypass_headers.insert(HEALTH_REAL_HEADER, HeaderValue::from_static("1"));
         assert!(
@@ -2026,7 +1979,6 @@ mod tests {
             "external x-kin-health-real header must not bypass probe blocking"
         );
 
-        // 7. OpenAI Chat & Responses inline system/developer message cannot bypass single-turn probe block.
         let oai_sys = decide_probe_block(
             &headers,
             &json!({
@@ -2061,7 +2013,6 @@ mod tests {
         .expect("OpenAI Responses with developer message + multi-term arithmetic must be blocked");
         assert_eq!(resp_dev.reason, ProbeBlockReason::ArithmeticProbe);
 
-        // 8. Legitimate multi-turn, tool-bearing, or long-system-prompt classifier requests are NOT blocked.
         let long_system =
             "Classify the user message into one of the billing categories. ".repeat(12);
         assert!(
@@ -2111,7 +2062,6 @@ mod tests {
             .is_none()
         );
 
-        // 8. block_standard_probes=true rejects standard `ping`/`hi` probes with 403.
         let routing_strict = json!({
             "health_probe": {
                 "block": {
@@ -2136,7 +2086,6 @@ mod tests {
         assert_eq!(dec_std.reason, ProbeBlockReason::StandardProbe);
         assert_eq!(dec_std.status_code, 403);
 
-        // 9. Explicit block.enabled=false disables all hard-blocking.
         let routing_off = json!({
             "health_probe": { "block": { "enabled": false } }
         });
@@ -2215,7 +2164,6 @@ mod tests {
             "messages": [{"role": "user", "content": "ping"}]
         });
 
-        // Cache intercept still honors x-kin-health-real: 1
         assert!(
             decide_health_probe_intercept(
                 &headers,
@@ -2228,7 +2176,6 @@ mod tests {
             .is_none()
         );
 
-        // Hard probe block MUST NOT be bypassed by x-kin-health-real: 1
         let dec = decide_probe_block(
             &headers,
             &body,

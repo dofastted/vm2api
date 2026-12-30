@@ -1,16 +1,3 @@
-//! The current user turn: what to translate, how to recognise a bad translation, and how to put a
-//! good one back.
-//!
-//! Ported from upstream PR #4058 `current-prompt.mjs` (`preparePrompt`, `restore`, `typedAnswers`).
-//! The Node gateway walked Claude message JSON; the same rules run here over the flat IR items of
-//! `NormalizedFlatRequest`, so every inbound protocol shares one implementation. A "message" is a
-//! run of consecutive items with the same role, a text block is a `FlatBlock::Text` item without a
-//! signature, and the answer a human typed into `AskUserQuestion` is the JSON body of the tool
-//! result that follows the call.
-//!
-//! Never search earlier turns: only the new request is translated, so history, code and literals
-//! stay byte-exact and the prompt-cache prefix is untouched.
-
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,11 +12,8 @@ use crate::error::TranslationError;
 use crate::protect;
 use crate::quantities::{compare_quantities, digits_accounted_for};
 
-/// Every candidate together.
 const MAX_INPUT: usize = 256_000;
-/// One provider request when the caller does not split.
 const MAX_UNSPLIT: usize = 64_000;
-/// A tool result body longer than this is not inspected as an answer.
 pub(crate) const MAX_ANSWER: usize = 32_000;
 const ANSWER_TOOL: &str = "AskUserQuestion";
 const OPEN: u16 = 0x27E6; // ⟦
@@ -56,17 +40,13 @@ fn separator() -> &'static JsString {
     CELL.get_or_init(|| string::w("⟦⟧"))
 }
 
-/// A message: a run of consecutive items with the same role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run {
-    /// Index of the first item.
     pub start: usize,
-    /// Index one past the last item.
     pub end: usize,
     pub role: FlatRole,
 }
 
-/// The trailing message.
 pub fn last_run(items: &[FlatItem]) -> Option<Run> {
     let role = items.last()?.role;
     let start = items
@@ -80,7 +60,6 @@ pub fn last_run(items: &[FlatItem]) -> Option<Run> {
     })
 }
 
-/// The message right before `run`.
 pub fn run_before(items: &[FlatItem], run: &Run) -> Option<Run> {
     if run.start == 0 {
         return None;
@@ -97,21 +76,15 @@ pub fn run_before(items: &[FlatItem], run: &Run) -> Option<Run> {
     })
 }
 
-/// Why the current turn needs no translation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
-    /// The turn only continues a tool loop.
     ToolResult,
-    /// There is no new human text (empty, or the request does not end with a user turn).
     NoInput,
-    /// The new text is all ASCII with English letters in it: nothing to translate.
     English,
-    /// Nothing written in the source language.
     Unchanged,
 }
 
 impl Skip {
-    /// The name the request log and the statistics use.
     pub const fn as_str(self) -> &'static str {
         match self {
             Skip::ToolResult => "tool_result",
@@ -122,8 +95,6 @@ impl Skip {
     }
 }
 
-/// How strictly a translation's numbers are checked. `Shadow` enforces the digit run and also
-/// computes the quantity comparison, so an operator can see what `V2` would have rejected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Validator {
     Legacy,
@@ -155,12 +126,9 @@ impl std::str::FromStr for Validator {
     }
 }
 
-/// What the number checks saw, for the request log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Numbers {
-    /// Every digit run survived (the rule `Legacy` and `Shadow` enforce).
     pub legacy: bool,
-    /// Every quantity survived value, range, sign, unit and bound (the rule `V2` enforces).
     pub candidate: bool,
     pub count: usize,
     pub reason: Option<&'static str>,
@@ -170,46 +138,32 @@ pub struct Numbers {
     pub legacy_block: Option<usize>,
 }
 
-/// A translation a human typed into `AskUserQuestion`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
-    /// Index of the tool result item.
     pub item: usize,
-    /// `result.response` rather than `result.answers[key]`.
     pub response: bool,
     pub key: JsString,
     pub value: JsString,
 }
 
-/// A translation put back into its slots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Restored {
-    /// `(item index, translated text)` of every text block.
     pub texts: Vec<(usize, JsString)>,
     pub answers: Vec<Answer>,
 }
 
 pub struct Options<'a> {
     pub mode: Mode,
-    /// Inspect tool results for typed `AskUserQuestion` answers.
     pub answers: bool,
-    /// The caller splits long text itself; lift the single-request size limit.
     pub split: bool,
-    /// The slot's redaction boundary: rejects text the deployment's redactor would mask. The
-    /// check runs per candidate block, on the pre-mask originals — masking first could hide
-    /// the very shapes the redactor looks for (a protected span swallowing half an email or
-    /// key). Any hit stops the whole turn.
     pub redaction: Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>,
 }
 
-/// An answer before translation.
 pub(crate) struct TypedAnswer {
     pub(crate) item: usize,
     pub(crate) response: bool,
     pub(crate) key: JsString,
     pub(crate) value: JsString,
-    /// The whole `output_text` the answer was extracted from. The redaction boundary
-    /// judges it too: the deployed rules see the full tool result (review 3.1).
     pub(crate) result_text: String,
 }
 
@@ -218,29 +172,23 @@ enum Slot {
     Answer { ordinal: usize },
 }
 
-/// The current turn, masked and ready to translate.
 pub struct Prepared {
     mode: Mode,
     typed: Vec<TypedAnswer>,
-    /// Where each input goes back, in translation order: the text blocks first, then the answers.
     slots: Vec<Slot>,
     inputs: Vec<JsString>,
-    /// Protected spans; a stored span never contains a marker.
     saved: Vec<JsString>,
     marker: Regex,
     boundary: JsString,
     originals: Vec<JsString>,
-    /// The text for the provider: the inputs joined by the block boundary.
     pub text: JsString,
 }
 
-/// `preparePrompt`: the current turn, or why it needs no translation.
 pub enum Current {
     Skip(Skip),
     Prompt(Prepared),
 }
 
-/// `randomBytes(5).toString('hex')`: ten hex characters no earlier request used.
 fn fresh_id() -> JsString {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -253,9 +201,6 @@ fn fresh_id() -> JsString {
     string::w(&string::sha256_hex(&seed)[..10])
 }
 
-/// A text block the gateway may rewrite: no signature, no read-only asset, no system context.
-/// `<system-reminder>` blocks (with or without an id) are machine envelopes, not user input —
-/// their text never goes to the provider.
 pub(crate) fn is_text_slot(item: &FlatItem) -> bool {
     matches!(
         item.block,
@@ -267,8 +212,6 @@ pub(crate) fn is_text_slot(item: &FlatItem) -> bool {
         && !item.is_system_context
 }
 
-/// `typedAnswers(body)`: only an explicit JSON answer paired with the `AskUserQuestion` call right
-/// before it. Never guess from a localised transcript or translate another tool's output.
 pub(crate) fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
     let mut out = Vec::new();
     let Some(turn) = last_run(items) else {
@@ -336,7 +279,6 @@ pub(crate) fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
                 else {
                     continue;
                 };
-                // A chosen option, or a comma-joined list of them, is not free text.
                 let labels: Vec<&[u16]> = question_def
                     .get_array("options")
                     .map(|options| options.iter().filter_map(|o| o.get_str("label")).collect())
@@ -375,7 +317,6 @@ pub(crate) fn typed_answers(items: &[FlatItem]) -> Vec<TypedAnswer> {
     out
 }
 
-/// `keep`: store the span with its inner markers expanded and return the marker standing in for it.
 fn keep(saved: &mut Vec<JsString>, marker: &Regex, id: &[u16], span: &[u16]) -> JsString {
     let inner = marker.replace_with(span, |m| saved_marker(saved, span, m).unwrap_or_default());
     let mut out = vec![OPEN];
@@ -394,12 +335,10 @@ fn saved_marker(saved: &[JsString], text: &[u16], m: &Match) -> Option<JsString>
         .cloned()
 }
 
-/// `preparePrompt`: mask what must survive and select the translatable parts of the current turn.
 pub fn prepare(items: &[FlatItem], opts: &Options) -> Result<Current, TranslationError> {
     prepare_except(items, opts, &[])
 }
 
-/// [`prepare`], leaving out the items in `done`: they already carry their translation.
 pub fn prepare_except(
     items: &[FlatItem],
     opts: &Options,
@@ -443,12 +382,7 @@ pub fn prepare_except(
     if candidates.iter().map(|c| c.len()).sum::<usize>() > MAX_INPUT {
         return Err(TranslationError::new("translation_input_too_large"));
     }
-    // The redaction boundary sees each block's pre-mask original: any hit stops the whole
-    // turn. Checking the masked, joined text instead would let a protected span that
-    // swallowed part of an email or key hide the remainder from the redactor's rules.
-    // A typed answer is judged on its own text *and* on the whole `output_text` it was
-    // extracted from: the deployed rules see the full tool result (review 3.1), so a rule
-    // like a keyed secret inside `{"answers":{…}}` stops the turn here too.
+    // Check redaction on pre-mask originals (and full tool result JSON) so masking cannot hide secrets.
     if let Some(rejects) = opts.redaction {
         let blocked = texts.iter().any(|(_, text)| rejects(&string::lossy(text)))
             || typed.iter().any(|a| {
@@ -481,7 +415,6 @@ pub fn prepare_except(
         if opts.mode == Mode::ZhEn && !protect::has_non_ascii(text) {
             continue;
         }
-        // A prompt that is one quoted span wants its content translated: keep the quote translatable.
         let quoted_prompt = opts.mode == Mode::ZhEn && protect::is_whole_quoted(text);
         let masked = {
             let mut hand_out =
@@ -497,14 +430,7 @@ pub fn prepare_except(
         if !in_source_language {
             continue;
         }
-        // The block really is about to leave (it passed every skip rule and its masked
-        // form goes into `prepared.inputs`): what `mask_text` left outside the markers —
-        // the translatable prose itself — is the envelope check's subject. Any reminder
-        // tag standing there is a broken half: masking it whole is impossible, so the
-        // turn stays home. Judging exactly this text keeps the check in step with
-        // `mask_text` for every input shape (review 6.1); the markers never carry one.
-        // A closing tag whose stem the path rule took as a literal lives in `saved` —
-        // the check reads the saved spans for that stem too (review #4905).
+        // Reject broken reminder halves left outside markers so reminder internals never leak.
         if protect::stray_reminder_outside_markers(&masked, &prepared.marker) {
             return Err(TranslationError::new("translation_envelope"));
         }
@@ -548,7 +474,6 @@ impl Prepared {
         })
     }
 
-    /// Every marker of `text`, in order.
     fn markers(&self, text: &[u16]) -> JsString {
         let mut out = Vec::new();
         for m in self.marker.iter(text) {
@@ -557,8 +482,7 @@ impl Prepared {
         out
     }
 
-    /// The quantity comparison must not let a number move across a protected span: a marker that
-    /// stands for a decimal literal is put back, every other marker becomes a separator.
+    /// Unmask decimal literals and split on other markers so quantities cannot drift across protected spans.
     fn spans(&self, text: &[u16]) -> Vec<JsString> {
         let replaced =
             self.marker
@@ -572,8 +496,6 @@ impl Prepared {
             .collect()
     }
 
-    /// `restore`: check the provider's answer and put it back into the turn's slots. Nothing is
-    /// written until every part passed.
     pub fn restore(
         self,
         output: &[u16],
@@ -653,7 +575,6 @@ impl Prepared {
                 Slot::Text { item } => {
                     let original = self.expand(before);
                     if self.mode == Mode::ZhEn {
-                        // Fail back to the original if the provider generated an extra copy.
                         let copied = (protect::doubled(&value) && !protect::doubled(&original))
                             || (value != original && self.originals.contains(&value));
                         if copied {
@@ -681,7 +602,6 @@ impl Prepared {
                 numbers.reason.unwrap_or("translation_unknown"),
             ));
         }
-        // `三` may come back as `3`: a digit the source spells out is not a changed number.
         if validator != Validator::V2 && !accounted {
             return Err(TranslationError::invalid(
                 numbers.reason.unwrap_or("translation_number_format"),
@@ -692,7 +612,6 @@ impl Prepared {
 }
 
 impl Restored {
-    /// Write the translation into the request items.
     pub fn apply(&self, items: &mut [FlatItem]) {
         for (index, text) in &self.texts {
             if let Some(FlatBlock::Text { text: slot, .. }) =
@@ -701,8 +620,6 @@ impl Restored {
                 *slot = string::lossy(text);
             }
         }
-        // The answers of one tool result share a result object: write them all back, then
-        // serialise once.
         let mut next = 0;
         while next < self.answers.len() {
             let item = self.answers[next].item;
@@ -741,7 +658,6 @@ mod tests {
         Translated { items: Vec<FlatItem>, sent: String },
     }
 
-    /// The conversation of #4058's `msg(content)`: a history turn, a reply, then the current turn.
     fn conversation(current: Vec<FlatItem>) -> Vec<FlatItem> {
         let mut items = vec![
             FlatItem::user_text(0, "历史需求"),
@@ -781,7 +697,6 @@ mod tests {
         panic!("the provider must not be called")
     }
 
-    /// `prepare`, answer with `reply(sent)`, `restore`, apply.
     fn run(
         items: &[FlatItem],
         mode: Mode,
@@ -812,7 +727,6 @@ mod tests {
 
     #[test]
     fn only_the_new_request_reaches_the_provider_and_history_stays_exact() {
-        // #4058 "only the new request reaches DeepSeek; history, code and literals stay exact".
         let prompt =
             "不要修改 `login()` /tmp/登录.ts\n- 保留“账号已锁定” 30\n```js\nconst a=\"代码\"\n```";
         let translate = |text: &str| {
@@ -838,7 +752,6 @@ mod tests {
 
     #[test]
     fn nothing_is_translated_for_empty_english_command_or_code_only_turns() {
-        // #4058 "no translation for continuations, commands, english, empty or code-only inputs".
         for (prompt, skip) in [
             ("", Skip::Unchanged),
             ("123", Skip::Unchanged),
@@ -868,7 +781,6 @@ mod tests {
 
     #[test]
     fn a_turn_that_only_continues_a_tool_loop_is_not_translated() {
-        // #4058 `loop(prompt)` and the tool-result case of the test above.
         let loop_turn = [
             FlatItem::user_text(0, "继续"),
             tool_call("Read", "{}"),
@@ -902,7 +814,6 @@ mod tests {
 
     #[test]
     fn mixed_blocks_translate_in_one_call_including_the_text_after_a_reminder() {
-        // #4058 "mixed blocks in one call, including the user text after system reminders".
         let Outcome::Translated { items, sent, .. } = run(
             &conversation(vec![
                 tool_result("不动"),
@@ -924,9 +835,6 @@ mod tests {
         for hidden in ["不要外发", "不动"] {
             assert!(!sent.contains(hidden), "{hidden} leaked into {sent:?}");
         }
-        // A parsed `<system-reminder id="...">` block (the wire parser marks it
-        // `is_system_context = true`) is an envelope, not user input: never translated,
-        // never sent. Real CC shape — the closing tag pairs the same hex id.
         let reminder_text = concat!(
             r#"<system-reminder id="abcd0123ef567890">"#,
             "\n不要外发\n",
@@ -945,7 +853,6 @@ mod tests {
         };
         assert_eq!(items[2], reminder);
         assert_eq!(items[3], FlatItem::user_text(2, "Optimize"));
-        // `sent` is what left for the provider: the reminder text is absent, the user text is.
         assert!(
             !sent.contains("不要外发"),
             "the reminder text leaked into {sent:?}"
@@ -955,9 +862,6 @@ mod tests {
 
     #[test]
     fn an_id_reminder_wedged_into_the_middle_of_user_text_stays_home() {
-        // The wire parser only splits *leading* reminders; one can sit in the middle or tail
-        // of the user's own text. `protect::mask` keeps the whole envelope (both tags carry
-        // the pairing id), so its inner text never reaches the provider (review 2.3).
         let prompt = concat!(
             "请继续优化\n",
             r#"<system-reminder id="abcd0123ef567890">"#,
@@ -983,7 +887,6 @@ mod tests {
         let FlatBlock::Text { text, .. } = &items[2].block else {
             panic!("a text block");
         };
-        // The envelope survives untouched around the translated prose.
         assert!(text.contains(r#"<system-reminder id="abcd0123ef567890">"#));
         assert!(text.contains("内部上下文"));
         assert!(text.contains("Please continue to optimize"));
@@ -992,9 +895,6 @@ mod tests {
 
     #[test]
     fn a_typed_answer_is_judged_with_its_whole_tool_result() {
-        // Review 3.1: the deployed rules see the full `output_text`, not only the extracted
-        // answer — a custom word rule keyed like `{"answers":{"客户":"星河公司"}}` hits the
-        // whole result while the bare answer does not. Any hit keeps the whole turn home.
         let call = FlatItem {
             block: FlatBlock::ToolCall {
                 call_id: "q".to_owned(),
@@ -1015,8 +915,6 @@ mod tests {
             },
             ..FlatItem::user_text(2, "")
         };
-        // A rule shaped like the review's example: only the *whole* result carries the
-        // keyed secret `客户":"星河公司`; the bare answer value `星河公司` does not.
         let rejects = |text: &str| text.contains(r#""客户":"星河公司""#);
         assert!(
             !rejects("星河公司"),
@@ -1040,8 +938,6 @@ mod tests {
 
     #[test]
     fn a_half_envelope_keeps_the_whole_block_home() {
-        // Review 3.4: an opening tag whose id-paired close never comes, or a stray close,
-        // cannot be masked whole — the block it sits in is not translated at all.
         let broken_open = concat!(
             "继续优化\n",
             r#"<system-reminder id="abcd0123ef567890">"#,
@@ -1054,10 +950,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "translation_envelope");
-        // A stray closing tag is *not* a path (review #4905: the path rule no longer takes
-        // `</system-reminder…>` whole): it stays visible in the outgoing prose, the check
-        // catches it, and the turn stays home — the text before it may be the reminder's
-        // inner content.
         let stray_close = "继续优化</system-reminder id=\"abcd0123ef567890\">收尾";
         let err = run(
             &conversation(vec![FlatItem::user_text(2, stray_close)]),
@@ -1066,10 +958,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "translation_envelope");
-        // The review's nested-reminder shape: `ENVELOPE` stops at the inner close, so the
-        // text between the closes ("内部规则") lands in the outgoing prose. The stray outer
-        // close is now visible there too — the whole turn stays home instead of leaking the
-        // reminder's inner content to the provider.
         let nested = concat!(
             "请继续\n",
             "<system-reminder>项目说明\n",
@@ -1084,8 +972,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "translation_envelope");
-        // Review #4905 round 2: a *path* merely named after the tag stays a protected
-        // literal — the exclusions only keep real closing tags visible.
         for path in [
             "请解释 src/system-reminder.ts 的逻辑",
             "请更新 docs/system-reminder.md 文档",
@@ -1114,8 +1000,6 @@ mod tests {
                 "the path survives: {text}"
             );
         }
-        // A closing tag right after a URL is not part of the URL: it stays visible and
-        // the turn stays home.
         let url_then_close = "参考 https://example.com/a</system-reminder>后续说明";
         let err = run(
             &conversation(vec![FlatItem::user_text(2, url_then_close)]),
@@ -1124,8 +1008,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "translation_envelope");
-        // A turn that mentions the tag without needing translation (review 4.2): an
-        // English question, or the tag only inside code, is never rejected.
         let english = "Explain <system-reminder> and what it wraps";
         assert_eq!(
             run(
@@ -1148,7 +1030,6 @@ mod tests {
         .unwrap() else {
             panic!("the prose around the code span must translate");
         };
-        // A well-formed envelope around prose still translates the prose around it.
         let whole = concat!(
             "请继续\n",
             r#"<system-reminder id="abcd0123ef567890">"#,
@@ -1200,8 +1081,6 @@ mod tests {
 
     #[test]
     fn empty_skipped_echoed_or_damaged_answers_fail_closed() {
-        // #4058 "invalid, skipped, echoed, truncated and damaged responses fail closed" (the
-        // provider-level cases are engine tests).
         let prompt = conversation(vec![FlatItem::user_text(2, "继续 `foo`")]);
         for answer in ["", "<<NO_TRANSLATION_NEEDED>>", "继续", "Go", "Go ⟦999⟧"] {
             let err = run(&prompt, Mode::ZhEn, |_| answer.to_owned())
@@ -1225,7 +1104,6 @@ mod tests {
 
     #[test]
     fn dropped_prohibitions_and_foreign_markers_are_rejected() {
-        // #4058 "reject dropped prohibitions and malformed markers".
         let items = conversation(vec![FlatItem::user_text(2, "不要删除记录")]);
         let err = run(&items, Mode::ZhEn, |_| "Delete the records".to_owned()).unwrap_err();
         assert_eq!(err.reason, "translation_negation");
@@ -1236,7 +1114,6 @@ mod tests {
 
     #[test]
     fn only_typed_answers_to_a_paired_ask_user_question_are_translated() {
-        // #4058 "only typed answers to an explicitly paired AskUserQuestion are eligible".
         let call = tool_call(
             "AskUserQuestion",
             r#"{"questions":[{"question":"方案","options":[{"label":"一"},{"label":"二"}]},{"question":"备注"}]}"#,
@@ -1256,7 +1133,6 @@ mod tests {
             tool_result_content(&items[1]),
             r#"{"answers":{"方案":"一, 二","备注":"Continue"}}"#
         );
-        // The free-text answer of a single open question.
         let call = tool_call("AskUserQuestion", r#"{"questions":[{"question":"备注"}]}"#);
         let items = [call, tool_result(r#"{"response":"继续"}"#)];
         let Outcome::Translated { items, sent, .. } =
@@ -1266,7 +1142,6 @@ mod tests {
         };
         assert_eq!(sent, "继续");
         assert_eq!(tool_result_content(&items[1]), r#"{"response":"Continue"}"#);
-        // Another tool's output is never translated, chosen options are not free text.
         let other = tool_call(
             "Read",
             r#"{"questions":[{"question":"方案","options":[{"label":"一"}]}]}"#,
@@ -1306,7 +1181,6 @@ mod tests {
         };
         assert_ne!(first.text, second.text);
         assert_eq!(protect::without_markers(&first.text), string::w("继续 "));
-        // The provider echoes the markers and translates the prose around them.
         let sent = string::lossy(&first.text);
         let answer = string::w(&sent.replace("继续", "Continue"));
         let (restored, numbers) = first.restore(&answer, Validator::V2).unwrap();

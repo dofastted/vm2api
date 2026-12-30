@@ -1,6 +1,3 @@
-//! The request state machine, the statistics and the failure policy. Ported from upstream PR #4058
-//! `translate.mjs` (`createTranslation`, `translate`, `convert`, `preview`, `publicConfig`).
-
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -25,36 +22,25 @@ use crate::prompt::{
 use crate::provider::{self, Call, Transport};
 use crate::script::{self, Script};
 
-/// The provider key of the deployment, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Secret {
-    /// `DEEPSEEK_API_KEY`.
     Environment(String),
-    /// Saved from the panel and decrypted at load.
     Database(String),
-    /// Saved from the panel but impossible to decrypt: the database secret is missing or was
-    /// changed. An operator fault, never silently replaced by another key.
     Locked,
 }
 
-/// What one translation consumed and concluded. Kept with the request log and added to the panel
-/// statistics. The counters are atomic: the pieces of a split prompt are requested in parallel.
 #[derive(Debug)]
 pub struct Meta {
     pub mode: Mode,
-    /// `"opencc"` for a script conversion, `"deepseek"` otherwise.
     pub provider: &'static str,
     pub model: Option<String>,
     pub validator: Validator,
-    /// `pending`, the name of a [`Skip`], `translated`, `degraded` or `failed`.
     pub status: &'static str,
     pub code: Option<&'static str>,
     pub reason: Option<&'static str>,
-    /// Requests the prompt was split into.
     pub parts: AtomicU32,
     pub tier: Option<&'static str>,
     pub budget_ms: Option<u64>,
-    /// Written once, when the translation ends.
     pub duration_ms: AtomicU64,
     pub numbers: Option<Numbers>,
     pub attempts: AtomicU32,
@@ -86,7 +72,6 @@ impl Meta {
         }
     }
 
-    /// The fields the request log keeps.
     pub fn to_json(&self) -> Value {
         let mut out = json!({
             "mode": self.mode.as_str(),
@@ -121,17 +106,11 @@ impl Meta {
     }
 }
 
-/// The configuration in force and the key it runs with. Replaced whole on every change, so a
-/// request reads one consistent pair.
 #[derive(Clone, Default)]
 pub struct Settings {
     pub config: TranslationConfig,
     pub secret: Option<Secret>,
-    /// The stored settings could not be re-read when they had to be (a promotion whose
-    /// database read failed). Not the administrator's switch: a stale deployment still
-    /// honours its last-known `on_failure` — `forward` sends the original text to Claude,
-    /// `reject` answers 503 — but nothing goes to the translation provider until a reload
-    /// succeeds. Cleared by the next `configure` (review 4.1).
+    /// Set after a failed reload: honors last-known `on_failure` while blocking provider calls until next `configure`.
     pub stale: bool,
 }
 
@@ -145,8 +124,6 @@ impl std::fmt::Debug for Settings {
 }
 
 impl Settings {
-    /// `getKey(c)`: the stored key, else the environment's. A stored key that cannot be opened is
-    /// an operator fault, whoever asks: a request or a test from the panel.
     fn get_key(&self) -> Result<Option<String>, TranslationError> {
         match &self.secret {
             Some(Secret::Environment(key)) | Some(Secret::Database(key)) => Ok(Some(key.clone())),
@@ -164,7 +141,6 @@ impl Settings {
     }
 }
 
-/// Counters since the process started.
 #[derive(Debug, Default)]
 struct Stats {
     translated: AtomicU64,
@@ -173,17 +149,14 @@ struct Stats {
     tool_result: AtomicU64,
     english: AtomicU64,
     unchanged: AtomicU64,
-    /// Blocks of earlier requests sent again in their translation.
     recalled: AtomicU64,
     failed: AtomicU64,
     degraded: AtomicU64,
     retries: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
-    /// `f64` bits.
     cost: AtomicU64,
     errors: Mutex<BTreeMap<&'static str, u64>>,
-    /// The last 1000 durations in milliseconds.
     latencies: Mutex<VecDeque<u64>>,
 }
 
@@ -204,7 +177,6 @@ impl Stats {
         .ok();
     }
 
-    /// `average_ms` and `p95_ms` over the kept latencies.
     fn latency_percentiles(&self) -> (u64, u64) {
         let mut sorted: Vec<u64> = self.latencies.lock().iter().copied().collect();
         sorted.sort_unstable();
@@ -244,93 +216,49 @@ impl Stats {
     }
 }
 
-/// What the gateway knows about the request being translated.
 #[derive(Default)]
 pub struct Request<'a> {
-    /// Cancelled when the client goes away or the gateway's own deadline passes.
     pub cancel: Option<&'a Cancel>,
-    /// Absolute end of the gateway's time for this request, on the clock of [`now_ms`].
     pub deadline_ms: Option<f64>,
-    /// When the gateway received the request, on the same clock.
     pub received_at_ms: Option<f64>,
-    /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
     pub answers: bool,
-    /// Opaque internal ID of the inbound API key. Never the presented credential.
     pub api_key_id: Option<&'a str>,
-    /// ID of the slot, and so of the Claude account, that serves the attempt.
     pub account_id: Option<&'a str>,
-    /// The slot's data boundary, set when its native redaction is on: answers `true` when
-    /// `text` carries content the deployment's redactor would mask. What it rejects is not
-    /// sent to the provider — the failure policy then decides between forwarding the
-    /// original prompt and rejecting the request. Borrowed for the duration of the call,
-    /// like `cancel`.
     pub outbound_filter: Option<OutboundFilter<'a>>,
-    /// The same boundary in an owned form, for the reply side: the response outlives this
-    /// call (the stream task keeps the handle), so the borrowed filter cannot cross.
-    /// `None` keeps the reply translation unbounded — same as a deployment whose
-    /// redaction is off.
     pub reply_filter: Option<OwnedFilter>,
 }
 
-/// The redaction boundary a cloud provider request is shown to before it leaves.
 pub type OutboundFilter<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
-/// The owned form of the same boundary for anything that outlives the call (the reply side's
-/// stream task keeps its handle). Shared by the prompt and the reply translation.
 pub type OwnedFilter = std::sync::Arc<dyn for<'x> Fn(&'x str) -> bool + Send + Sync>;
 
-/// A request after the plugin looked at it.
 #[derive(Debug)]
 pub struct Outcome {
-    /// `None` when the plugin is disabled.
     pub meta: Option<Meta>,
-    /// Whether the request was rewritten: false when the turn needed no translation or the
-    /// translation degraded into forwarding the original.
     pub changed: bool,
-    /// The reply-side translator of this request, when the settings promise one: the response
-    /// path appends each block's Chinese as a verified segment (#4058's `replyTranslator`).
-    /// `None` keeps the response untouched.
     pub reply: Option<Arc<ReplyHandle>>,
 }
 
-/// The reply side of one request (`replyTranslator`): the settings and key frozen at request
-/// time, a per-request attempt budget, and the echo block of the translated prompt. A settings
-/// change while Claude is generating cannot opt an in-flight request into cloud use — or out
-/// of it.
+/// Snapshots settings and key at request time so mid-flight changes cannot alter reply translation.
 pub struct ReplyHandle {
     transport: Arc<dyn Transport>,
     validator: Validator,
     settings: Arc<Settings>,
-    /// `reverse[c.mode]`: the direction a reply is translated in.
     mode: Mode,
-    /// #4058's `english_fallback`: a script-only mode first translates English to Simplified
-    /// Chinese, then converts.
     english_fallback: bool,
-    /// The echo block of the translated prompt (`echoText(before, after)`); empty when the
-    /// prompt was not rewritten.
     echo: String,
-    /// `remaining = 8`: attempts budgeted per request; the first failure stops the whole
-    /// response-side translation.
     remaining: AtomicUsize,
-    /// Milliseconds this request has waited for reply translations. Retries and blocks add up
-    /// while the slot is held, so the whole request gets [`MAX_ATTEMPT_MS`].
     spent_ms: AtomicU64,
-    /// The slot's data boundary for the reply direction too: a block the deployment's
-    /// redactor would mask is not sent to the provider (#4058 judges replies with the same
-    /// rule as prompts). The block then passes through untranslated.
     redaction: Option<OwnedFilter>,
-    /// Counters shared with the engine (`replies`, `reply_fallbacks`, token accounting).
     stats: Arc<ReplyStats>,
 }
 
-/// The reply-side counters an [`Engine`] keeps; shared with its [`ReplyHandle`]s.
 #[derive(Debug, Default)]
 pub struct ReplyStats {
     replies: AtomicU64,
     fallbacks: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
-    /// `f64` bits.
     cost: AtomicU64,
 }
 
@@ -345,19 +273,14 @@ impl std::fmt::Debug for ReplyHandle {
 }
 
 impl ReplyHandle {
-    /// 与本轮翻译方向共用同一份设置快照。
     pub fn final_only(&self) -> bool {
         self.settings.config.final_only
     }
 
-    /// The echo block to inject ahead of the first upstream block; empty when there is none.
     pub fn echo(&self) -> &str {
         &self.echo
     }
 
-    /// The translating half of #4058's `suffix(reply, text)`: the Chinese of one block, or an
-    /// empty string when the block passes through unchanged (empty, oversized, cancelled,
-    /// provider failure, or a translation that came back empty or equal).
     pub async fn translate_block(&self, text: &str, cancel: &Cancel) -> String {
         const MAX_BLOCK: usize = 512 * 1024;
         if text.is_empty() || text.len() >= MAX_BLOCK || cancel.is_cancelled() {
@@ -366,16 +289,13 @@ impl ReplyHandle {
         let Some(translated) = self.translate(text, cancel).await else {
             return String::new();
         };
-        // #4058's `suffix`: `trim` judges emptiness only — the segment carries the
-        // translation as it came back, not a trimmed copy.
+        // Trim only to check emptiness; preserve untrimmed translation bytes in the segment.
         if translated.trim().is_empty() || translated == text {
             return String::new();
         }
         translated
     }
 
-    /// The sealing half of `suffix`: the digest of `shown`, the English as the client stores
-    /// it, binds the segment to the text it follows.
     pub fn segment(&self, shown: &str, translated: &str) -> String {
         string::lossy(&crate::annotation::segment(
             crate::annotation::SegmentKind::Zh,
@@ -384,16 +304,10 @@ impl ReplyHandle {
         ))
     }
 
-    /// `reply(text, signal)`: the translation of one reply block, or `None` when it must pass
-    /// through unchanged (no attempts left, cancelled, or the provider failed — #4058 never
-    /// retries Claude or loses a tool call because translation was unavailable). A failure
-    /// spends the whole remaining budget: `remaining = 0`.
     pub async fn translate(&self, text: &str, cancel: &Cancel) -> Option<String> {
         if text.is_empty() || cancel.is_cancelled() {
             return None;
         }
-        // The slot's data boundary crosses into the provider call below (`prepare` checks
-        // the candidate through it, like the prompt side).
         if let Some(blocks) = &self.redaction
             && blocks(text)
         {
@@ -405,7 +319,6 @@ impl ReplyHandle {
             .ok()?;
         let left_ms = MAX_ATTEMPT_MS.saturating_sub(self.spent_ms.load(Ordering::Relaxed));
         let start = now_ms();
-        // Dropping the attempt on timeout aborts its provider request.
         let result = if left_ms == 0 {
             Err(TranslationError::new("translation_timeout"))
         } else {
@@ -420,8 +333,6 @@ impl ReplyHandle {
             .fetch_add((now_ms() - start).max(0.0).ceil() as u64, Ordering::Relaxed);
         match result {
             Ok(translated) => {
-                // A skipped block (nothing to translate) spends no attempt: the tool loop
-                // keeps its budget for the blocks that need it.
                 if translated == text {
                     self.remaining.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -438,7 +349,7 @@ impl ReplyHandle {
                     );
                 }
                 self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
-                // The upstream answer is already committed; no more attempts this request.
+                // First failure stops all further reply-block translation for this request.
                 self.remaining.store(0, Ordering::Relaxed);
                 None
             }
@@ -446,11 +357,6 @@ impl ReplyHandle {
     }
 }
 
-/// One reply block through the provider: #4058's `replyTranslator` inner closure — a
-/// single-message body, the reverse direction, quoted spans translatable (`reply: true`), and
-/// the script conversion after an `en-zh` translation. Unlike the prompt side there is no
-/// adaptive budget: each attempt gets the fixed `timeout_ms`, and the caller stops after the
-/// first failure.
 async fn translate_reply_one(
     handle: &ReplyHandle,
     text: &str,
@@ -461,11 +367,7 @@ async fn translate_reply_one(
     if cancel.is_cancelled() {
         return Err(TranslationError::new("translation_cancelled"));
     }
-    // `const message = (text) => ({ messages: [{ role: 'user', content: text }] })`
     let one = vec![FlatItem::user_text(0, text)];
-    // A script-only mode with `english_fallback` first translates English to Simplified
-    // Chinese (`preparePrompt(body, undefined, { mode: 'en-zh', reply: true })`); if that
-    // wants no translation, the plain script conversion runs.
     let mut mode = handle.mode;
     if mode.is_local() && handle.english_fallback {
         let fallback = crate::prompt::prepare(
@@ -520,8 +422,6 @@ async fn translate_reply_one(
             cancel,
         )
         .await?;
-        // #4058's `convert`: an `en-zh` reply (also the `english_fallback` path) gets the
-        // script conversion the settings ask for on top of the translation.
         if handle.mode.is_local() && handle.english_fallback {
             string::w(&script::convert_script(
                 &string::lossy(&translated),
@@ -536,9 +436,7 @@ async fn translate_reply_one(
         }
     };
     let (restored, _numbers) = prepared.restore(&output, handle.validator)?;
-    // A single-message body has exactly one slot; the restored text is the translation.
     let translated = string::lossy(&restored.texts[0].1);
-    // `account(c, meta, start)`: the reply side keeps its own counters.
     let duration = (now_ms() - start).max(0.0) as u64;
     let _ = duration;
     handle
@@ -561,32 +459,23 @@ async fn translate_reply_one(
     Ok(translated)
 }
 
-/// A translation that failed closed under the `reject` policy: the gateway answers 503.
 #[derive(Debug)]
 pub struct Failure {
     pub error: TranslationError,
     pub meta: Box<Meta>,
 }
 
-/// The answer of a panel preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     pub text: String,
-    /// The text needs no translation in that direction.
     pub skipped: bool,
 }
 
-/// The options object of #4058's `convert(prompt, c, mode, meta, { … })`.
 struct Convert {
-    /// A key that overrides the configured one (a panel preview).
     key: Option<String>,
-    /// Adaptive mode: the clock every attempt and retry is charged to.
     budget: Option<Mutex<Budget>>,
-    /// Split a long prompt into sentences.
     split: bool,
-    /// Target script of the extra conversion after an `en-zh` translation.
     script: Script,
-    /// The subject of the provider request: the assistant reply instead of the prompt.
     reply: bool,
 }
 
@@ -594,20 +483,15 @@ fn cancelled() -> TranslationError {
     TranslationError::new("translation_cancelled")
 }
 
-/// Time for the history of a conversation that moved to this account.
 const CARRY_OVER_MS: f64 = 30_000.0;
 const CARRY_OVER_PARALLEL: usize = 8;
 
-/// One translation service per gateway. Shared by the data plane and the panel; the panel swaps
-/// [`Settings`] and the data plane reads them.
 pub struct Engine {
     transport: Arc<dyn Transport>,
     settings: RwLock<Arc<Settings>>,
-    /// How strictly every translation checks numbers (`VM2API_TRANSLATION_VALIDATOR`).
     validator: Validator,
     stats: Stats,
     memory: Memory,
-    /// The reply-side counters, shared with the [`ReplyHandle`]s handed to responses.
     reply_stats: Arc<ReplyStats>,
 }
 
@@ -623,13 +507,10 @@ impl Engine {
         }
     }
 
-    /// Keep what was sent beyond this process.
     pub fn attach_store(&self, store: Arc<dyn SentStore>) {
         self.memory.attach(store);
     }
 
-    /// Load or change the configuration; takes effect for the next request. Clears any
-    /// stale mark: this is a settings state the deployment vouches for.
     pub fn configure(&self, config: TranslationConfig, secret: Option<Secret>) {
         *self.settings.write() = Arc::new(Settings {
             config,
@@ -638,10 +519,6 @@ impl Engine {
         });
     }
 
-    /// The stored settings could not be re-read when they had to be (a promotion). The
-    /// last-known settings stay — `on_failure` included — but nothing goes to the provider
-    /// until a reload succeeds (review 4.1). Distinct from `enabled: false`: a stale
-    /// deployment has not been switched off by its administrator.
     pub fn mark_stale(&self) {
         let mut settings = self.settings.write();
         if !settings.stale {
@@ -652,7 +529,6 @@ impl Engine {
         }
     }
 
-    /// Whether requests are translated at all. The data plane asks this before it touches a request.
     pub fn enabled(&self) -> bool {
         self.settings.read().config.enabled
     }
@@ -661,15 +537,12 @@ impl Engine {
         self.settings.read().clone()
     }
 
-    /// `publicConfig()`: the settings with the key reduced to where it comes from.
     pub fn public_config(&self) -> Value {
         let settings = self.settings();
         let mut out = serde_json::to_value(&settings.config).unwrap_or_else(|_| json!({}));
         if let Some(obj) = out.as_object_mut() {
             obj.insert("has_key".into(), json!(settings.secret.is_some()));
             obj.insert("key_source".into(), json!(settings.key_source()));
-            // A stored key the deployment can no longer open. Every cloud request then fails closed,
-            // so the panel has to say it here.
             obj.insert(
                 "key_locked".into(),
                 json!(matches!(settings.secret, Some(Secret::Locked))),
@@ -678,7 +551,6 @@ impl Engine {
         out
     }
 
-    /// The counters since the process started, as the panel lists them.
     pub fn stats(&self) -> Value {
         let mut out = self.stats.to_json();
         if let Some(obj) = out.as_object_mut() {
@@ -704,7 +576,6 @@ impl Engine {
         out
     }
 
-    /// `translate(body, { … })`: rewrite the current user turn of `items`.
     pub async fn translate(
         &self,
         items: &mut [FlatItem],
@@ -721,9 +592,9 @@ impl Engine {
             });
         };
         config.mode = mode;
-        // 在还原历史之前保留用户实际输入，避免工具轮和重试丢失原语言。
+        // Capture user input before projection/recall so tool turns and retries keep original language.
         let echo_before = (config.translate_replies && mode == Mode::ZhEn).then(|| items.to_vec());
-        // 先去掉展示段，确保历史缓存用原始助理回复定位，不把译文当上下文。
+        // Strip display segments first so history cache keys match raw assistant replies.
         let mut projected = false;
         if let Some((next, segments, _)) = crate::annotation::project(items)
             && next.len() == items.len()
@@ -737,8 +608,6 @@ impl Engine {
                 }
             }
         }
-        // History first: the turns this gateway translated go out again as they were sent. The
-        // current turn may be among them (a client retry, or a side request of the same turn).
         let slots = memory::slots(items, mode);
         let done = self.memory.recall(items, &slots).await;
         let mut recalled = projected || !done.is_empty();
@@ -746,10 +615,6 @@ impl Engine {
         self.stats
             .recalled
             .fetch_add(done.len() as u64, Ordering::Relaxed);
-        // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
-        // the last-known failure policy still governs the request — `forward` lets the
-        // original text through to Claude, `reject` answers 503 (review 4.1). A turn that
-        // needs no translation in the first place passes untouched either way (review 5.3).
         if settings.stale {
             if config.on_failure == OnFailure::Forward
                 || matches!(
@@ -806,7 +671,7 @@ impl Engine {
                 }
             }
         }
-        // Before the turn is rewritten: the address is that of the text as typed.
+        // Must run before rewriting `items`: keys are addressed by the text as typed.
         self.memory.mark(items, &slots, mode, turn).await;
         let run = async {
             if cancel.is_cancelled() {
@@ -818,9 +683,6 @@ impl Engine {
                     mode: config.mode,
                     answers: req.answers,
                     split,
-                    // The slot's redaction boundary: `prepare` checks each candidate block's
-                    // pre-mask original; a hit stops the turn (`on_failure` then decides
-                    // between forwarding the original and rejecting the request).
                     redaction: (!config.mode.is_local())
                         .then_some(req.outbound_filter)
                         .flatten(),
@@ -834,7 +696,6 @@ impl Engine {
                 }
                 Current::Prompt(prepared) => prepared,
             };
-            // `getKey(c)` raises `translation_key_locked` for a stored key that cannot be opened.
             if adaptive && settings.get_key()?.is_none() {
                 return Err(TranslationError::new("translation_key_missing"));
             }
@@ -877,8 +738,7 @@ impl Engine {
                 },
                 &cancel,
             );
-            // The gateway's deadline ends the translation whatever the mode. The adaptive budget
-            // stops before it; a fixed attempt only watches `timeout_ms` and could run past it.
+            // Enforce gateway deadline even in fixed-timeout mode (adaptive budget caps itself).
             let (restored, numbers) = match deadline {
                 Some(deadline) => {
                     let left = ((deadline - now_ms()) / 1000.0).max(0.0);
@@ -896,7 +756,6 @@ impl Engine {
             if matches!(meta.validator, Validator::Shadow | Validator::V2) {
                 meta.numbers = Some(numbers);
             }
-            // What is about to change, to be recorded as sent.
             let before: Vec<(&Slot, String)> = slots
                 .iter()
                 .filter(|slot| slot.item >= turn && !done.contains(&slot.item))
@@ -938,7 +797,6 @@ impl Engine {
                 meta.reason = Some(error.reason);
                 *self.stats.errors.lock().entry(error.code).or_default() += 1;
                 if config.on_failure == OnFailure::Forward && !error.is_closed() {
-                    // Claude reads the original language, so the prompt goes out as typed.
                     meta.status = "degraded";
                     tracing::warn!(
                         code = error.code,
@@ -962,7 +820,7 @@ impl Engine {
                 })
             }
         };
-        // 只看本轮是否翻译或命中缓存；仅历史被改写不能为英文新问题开启回复翻译。
+        // Enable reply translation only when this turn translated or hit cache, not for history-only rewrites.
         let human_foreign = echo_before
             .as_deref()
             .is_some_and(crate::annotation::last_prompt_foreign);
@@ -985,8 +843,6 @@ impl Engine {
             let echo = echo_before.as_deref().map_or_else(String::new, |before| {
                 string::lossy(&crate::annotation::echo_text(before, items))
             });
-            // The slot's data boundary the request was judged through, in its owned form:
-            // the reply direction honours it too, and the handle outlives this call.
             let redaction = req.reply_filter.clone();
             outcome.reply = Some(Arc::new(ReplyHandle {
                 transport: Arc::clone(&self.transport),
@@ -1004,9 +860,7 @@ impl Engine {
         outcome
     }
 
-    /// Translate the turns an account with another direction was sent, once: from the next request
-    /// on they are recalled. A turn that cannot be translated is recorded as typed, or the prompt
-    /// cache would be rebuilt from it on every request that tries again.
+    /// Translates moved history once; failures are recorded as typed so prompt cache does not thrash.
     async fn carry_over(
         &self,
         items: &mut [FlatItem],
@@ -1028,8 +882,6 @@ impl Engine {
             let item = slot.item;
             let meta = &meta;
             async move {
-                // The run the block stands in, as if it were the current turn, without its other
-                // blocks.
                 let role = source[item].role;
                 let start = source[..item]
                     .iter()
@@ -1108,7 +960,6 @@ impl Engine {
         refused.map_or(Ok(()), Err)
     }
 
-    /// `validator === 'legacy' || local(mode) ? 'legacy' : selected && mode === 'zh-en' ? 'v2' : 'shadow'`
     fn validator_for(&self, mode: Mode) -> Validator {
         if self.validator == Validator::Legacy || mode.is_local() {
             Validator::Legacy
@@ -1119,8 +970,6 @@ impl Engine {
         }
     }
 
-    /// `convert`: one prompt through the provider (or the script converter) and back through
-    /// `restore`, which checks the answer before anything is written.
     async fn convert(
         &self,
         prepared: Prepared,
@@ -1145,7 +994,6 @@ impl Engine {
                 let transport = &*self.transport;
                 let config = &settings.config;
                 provider::translate_pieces(&parts, budget, cancel, |text, stop| {
-                    // Owned by the piece: at most three pieces, so a short key copy is nothing.
                     let key = key.clone();
                     async move {
                         let key = key.as_deref().unwrap_or_default();
@@ -1208,7 +1056,6 @@ impl Engine {
         Ok((restored, numbers))
     }
 
-    /// `preview(patch)`: translate one text with the settings of `patch` applied, storing nothing.
     pub async fn preview(
         &self,
         patch: &Value,
@@ -1242,9 +1089,6 @@ impl Engine {
                 mode,
                 answers: false,
                 split: false,
-                // A panel test text is the admin's own, but it leaves for the same provider
-                // a real request would: the deployment's redaction boundary applies here too
-                // (review 2.5). A hit fails the preview with `translation_redaction_blocked`.
                 redaction: Some(redaction),
             },
         )? {
@@ -1257,13 +1101,9 @@ impl Engine {
             Current::Prompt(prepared) => prepared,
         };
         let config = patched.stored.public;
-        // The preview keeps the stored key and checks numbers like the gateway did before the
-        // quantity comparison existed.
         let settings = Arc::new(Settings {
             config: config.clone(),
             secret: settings.secret.clone(),
-            // A preview runs on the panel's own text against the stored settings; stale
-            // never applies here (the reload loop is the data plane's concern).
             stale: false,
         });
         let meta = Meta::new(&config, mode, Validator::Legacy);
@@ -1292,8 +1132,6 @@ impl Engine {
         }
     }
 
-    /// `account(c, meta, start)`: charge one finished translation to the statistics. Returns the
-    /// duration it recorded.
     fn account(&self, config: &TranslationConfig, meta: &Meta, start_ms: f64) -> u64 {
         let duration_ms = (now_ms() - start_ms).max(0.0) as u64;
         meta.duration_ms.store(duration_ms, Ordering::Relaxed);
@@ -1350,7 +1188,6 @@ mod tests {
         mock: Arc<Mock>,
     }
 
-    /// `createTranslation(repo, { envKey, fetchImpl })` over a scripted transport.
     fn service(config: TranslationConfig, key: Option<&str>, steps: Vec<Step>) -> Service {
         let mock = Mock::scripted(steps);
         let engine = Arc::new(Engine::new(mock.clone(), Validator::Shadow));
@@ -1374,7 +1211,6 @@ mod tests {
         engine.translate(items, Request::default()).await
     }
 
-    /// Translate one message and return `(status, last text)`.
     async fn translate(engine: &Engine, text: &str) -> (Result<Outcome, Failure>, String) {
         let mut items = msg(text);
         let out = run(engine, &mut items).await;
@@ -1428,13 +1264,11 @@ mod tests {
         let mut items = talk(&["检查日志"]);
         assert!(run(&first.engine, &mut items).await.unwrap().changed);
 
-        // The same turn again: no second provider call, the same bytes.
         let mut items = talk(&["检查日志"]);
         assert!(run(&first.engine, &mut items).await.unwrap().changed);
         assert_eq!(last_text(&items), "Check the logs");
         assert_eq!(first.mock.calls().len(), 1);
 
-        // Another process, one turn later.
         let second = service(enabled(), Some("mock"), vec![Step::Ok("Restart it")]);
         second.engine.attach_store(shared);
         let mut items = talk(&["检查日志", "Done.", "重启"]);
@@ -1448,7 +1282,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_turn_sent_as_typed_stays_as_typed() {
-        // The first turn degrades; an equal prompt later in the conversation is translated.
         let steps = vec![Step::Ok("继续"), Step::Ok("Continue"), Step::Ok("Stop")];
         let s = service(enabled(), Some("mock"), steps);
         let mut items = talk(&["继续"]);
@@ -1623,7 +1456,6 @@ mod tests {
     async fn a_conversation_that_moves_to_another_account_is_translated_once() {
         let steps = vec![Step::Ok("Hello"), Step::Ok("Check logs"), Step::Ok("Stop")];
         let s = service(two_accounts(OnFailure::Forward), Some("mock"), steps);
-        // `你好` is the same in both scripts, and still has to be translated later.
         assert_eq!(on(&s, "tw", &["你好"]).await.unwrap(), ["你好"]);
         let two = ["你好", "One.", "检查日志"];
         assert_eq!(on(&s, "tw", &two).await.unwrap()[2], "檢查日誌");
@@ -1634,7 +1466,6 @@ mod tests {
         assert_eq!(on(&s, "us", &three).await.unwrap(), english);
         assert_eq!(on(&s, "us", &three).await.unwrap(), english);
         assert_eq!(s.mock.calls().len(), 3);
-        // And back: the first account gets its own text again.
         let back = on(&s, "tw", &three).await.unwrap();
         assert_eq!((&*back[2], &*back[4]), ("檢查日誌", "停止"));
     }
@@ -1652,7 +1483,6 @@ mod tests {
                 continue;
             }
             assert_eq!(out.unwrap(), ["继续", "One.", "Stop"]);
-            // Not tried again: the prompt cache now holds it as typed.
             let next = ["继续", "One.", "停止", "Two.", "开始"];
             let sent = on(&s, "us", &next).await.unwrap();
             assert_eq!(sent, ["继续", "One.", "Stop", "Two.", "Go"]);
@@ -1706,7 +1536,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_transient_failures_are_retried_and_diagnostics_never_carry_the_key() {
-        // #4058 "retry only transient failures; never forward credentials in diagnostics".
         let s = service(
             enabled(),
             Some("test-only"),
@@ -1718,7 +1547,6 @@ mod tests {
         let meta = out.unwrap().meta.unwrap();
         assert_eq!(meta.retry_count.load(Ordering::Relaxed), 1);
         assert_eq!(s.mock.sent(), ["完成。", "完成。"]);
-        // Only a successful response reports usage.
         assert_eq!(
             (
                 meta.input_tokens.load(Ordering::Relaxed),
@@ -1727,7 +1555,6 @@ mod tests {
             (6, 2)
         );
 
-        // A long retry-after cannot consume the response margin of a budget.
         let config = TranslationConfig {
             adaptive_prompt: true,
             split_prompt: true,
@@ -1757,8 +1584,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_forward_policy_sends_the_original_and_operator_faults_stay_closed() {
-        // #4058 "forward policy sends the original prompt on degradation; operator faults stay
-        // closed".
         let stalling = TranslationConfig {
             timeout_ms: 500,
             max_retries: 0,
@@ -1787,7 +1612,6 @@ mod tests {
             translate(&s.engine, "继续").await.0.unwrap_err().error.code,
             "translation_auth"
         );
-        // Credentials alone never opt in; a key that is missing or locked is an operator fault.
         let s = service(enabled(), None, vec![]);
         assert_eq!(
             translate(&s.engine, "继续").await.0.unwrap_err().error.code,
@@ -1814,8 +1638,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_reject_policy_closes_the_request_and_cancellation_aborts_a_pending_translation() {
-        // #4058 "5xx remains closed after configured retries and cancellation aborts a pending
-        // translation".
         let strict = TranslationConfig {
             on_failure: OnFailure::Reject,
             ..enabled()
@@ -1851,9 +1673,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stall_is_retried_once_with_a_fresh_deadline() {
-        // #4058 "cancelled requests stop before calling DeepSeek; a stalled attempt is retried once
-        // before timing out" and "a stall on the first attempt recovers on the retry with a fresh
-        // deadline".
         let config = TranslationConfig {
             timeout_ms: 500,
             ..enabled()
@@ -1882,8 +1701,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_redaction_boundary_keeps_sensitive_text_off_the_wire() {
-        // Review point 1: text the deployment's redactor would mask is never sent to the
-        // provider; the failure policy then decides between forwarding and rejecting.
         let blocked = |_: &str| true;
         let config = enabled();
         let mock = Mock::new(|_, _| Step::Ok("Continue"));
@@ -1900,14 +1717,12 @@ mod tests {
             )
             .await
             .unwrap();
-        // `on_failure = forward`: nothing left, the original text goes to Claude unchanged.
         assert_eq!(
             (out.changed, last_text(&items)),
             (false, "继续 13800138000")
         );
         assert_eq!(mock.calls().len(), 0);
 
-        // `on_failure = reject`: the request is answered, not forwarded.
         let strict = TranslationConfig {
             on_failure: OnFailure::Reject,
             ..enabled()
@@ -1931,10 +1746,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_redaction_boundary_sees_each_blocks_original_not_the_masked_join() {
-        // Review 2.1: a protected span can swallow part of an email or key during masking; the
-        // boundary therefore checks the pre-mask original of each candidate block, never the
-        // assembled `prepared.text`. Here the filter models the deployed redactor noticing the
-        // email — the masked join would not.
         let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = std::sync::Arc::clone(&saw);
         let filter = move |text: &str| {
@@ -1963,7 +1774,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.error.code, "translation_redaction_blocked");
         assert_eq!(mock.calls().len(), 0);
-        // The boundary judged the block's original text, before any masking.
         assert_eq!(
             *saw.lock().unwrap(),
             vec!["继续 zhangsan@公司域名 改一下".to_owned()]
@@ -1972,8 +1782,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_gateway_deadline_ends_a_stalled_attempt_in_the_fixed_mode() {
-        // Not in #4058, whose caller owned the clock: here the request brings its deadline, and
-        // the fixed mode has to honour it as the adaptive one does.
         let config = TranslationConfig {
             timeout_ms: 30_000,
             ..enabled()
@@ -1997,7 +1805,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // Only the deadline can have ended the attempt, 30 s before its own timeout.
         let meta = out.meta.as_ref().unwrap();
         assert_eq!(
             (meta.status, meta.code, last_text(&items)),
@@ -2027,7 +1834,6 @@ mod tests {
             .await;
         assert_eq!(out.unwrap_err().error.code, "translation_timeout");
         assert_eq!(last_text(&items), "继续");
-        // A deadline that already passed lets a ready answer through and stops a stalled one.
         let s = service(
             TranslationConfig {
                 timeout_ms: 30_000,
@@ -2043,7 +1849,6 @@ mod tests {
         let mut items = msg("继续");
         s.engine.translate(&mut items, expired()).await.unwrap();
         assert_eq!(last_text(&items), "Continue");
-        // Another prompt: the first one would be answered from what was sent before.
         let mut items = msg("停止");
         let out = s.engine.translate(&mut items, expired()).await.unwrap();
         assert_eq!(
@@ -2054,8 +1859,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn credentials_alone_do_not_opt_in_and_disabling_restores_passthrough() {
-        // #4058 "fresh install, upgrade and configured key do not opt in; disabling restores
-        // exact passthrough".
         for stored in [
             None,
             Some(json!({})),
@@ -2091,8 +1894,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn script_conversion_needs_no_key_and_no_network() {
-        // #4058 "script conversion uses the pinned IT vocabulary in both directions, without
-        // credentials or network".
         let config = TranslationConfig {
             mode: Mode::S2t,
             ..enabled()
@@ -2142,7 +1943,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_exhausted_budget_forwards_the_original() {
-        // #4058 "exhausted budget uses the original, caller cancellation never forwards".
         let config = TranslationConfig {
             adaptive_prompt: true,
             split_prompt: true,
@@ -2181,8 +1981,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pieces_are_atomic_keep_their_spacing_and_never_leak_a_partial_result() {
-        // #4058 "out-of-order chunks are atomic, preserve literal spacing and never leak a partial
-        // result".
         let input = format!("{} 不要删除 37。", "检查。".repeat(1600));
         let expected = format!("{}Do not delete 37.", "Check. ".repeat(1600));
         for fail in [false, true] {
@@ -2224,7 +2022,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unsplittable_text_and_the_hard_limit_never_reach_the_provider() {
-        // #4058 "unsplittable text and hard limit never reach translator".
         let config = TranslationConfig {
             adaptive_prompt: true,
             split_prompt: true,
@@ -2252,7 +2049,6 @@ mod tests {
             None,
             vec![Step::Ok("Continue")],
         );
-        // "connect" checks the key against DeepSeek without changing any setting.
         assert_eq!(
             s.engine
                 .preview(
@@ -2301,7 +2097,6 @@ mod tests {
             "translation_bad_config"
         );
         assert_eq!(s.mock.calls().len(), 1);
-        // The panel sees where the key comes from, never the key.
         let public = s.engine.public_config();
         assert_eq!(
             (public["has_key"].clone(), public["key_source"].clone()),

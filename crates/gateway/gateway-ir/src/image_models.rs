@@ -1,5 +1,3 @@
-//! Exact identities for image-only authorization. Legacy routing accepts wider spellings.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageProvider {
     Openai,

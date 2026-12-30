@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::BTreeSet;
 
-/// 1:1 parity with `evaluateRawSseFastPathParity` in `src/lib/protocol/handle-protocol.mjs:431-496`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RawSseBlocker {
@@ -147,8 +146,6 @@ pub fn evaluate_raw_sse_gate(input: &RawSseGateInput) -> RawSseGateDecision {
     }
 }
 
-/// Exact 9-gate parity alias matching `evaluateRawSseFastPathParity` in
-/// `src/lib/protocol/handle-protocol.mjs:431-496`.
 pub fn evaluate_raw_sse_fast_path_parity(input: &RawSseGateInput) -> RawSseGateDecision {
     evaluate_raw_sse_gate(input)
 }

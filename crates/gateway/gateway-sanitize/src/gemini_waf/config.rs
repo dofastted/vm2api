@@ -1,24 +1,15 @@
-//! Configuration types, policy constants, and `routing.json` parsers for Gemini WAF v2.
-
 use super::agy_strip::{extract_acp_admission_flag, extract_acp_custom_agent_flag};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Production-verified neutral identity target (#14 / #18: never leaks official Antigravity text).
 pub const GEMINI_NEUTRAL_IDENTITY: &str = "You are a coding assistant.";
 
-/// Canonical replacement identity for OpenClaw / Hermes third-party harnesses.
 pub const GEMINI_ANTIGRAVITY_CLI_IDENTITY: &str = "You are a coding assistant in Antigravity CLI.";
 
-/// Canonical replacement identity for `<competitor>-harness` (e.g. `deepseek-harness`) declarations.
 pub const GEMINI_ANTIGRAVITY_HARNESS_IDENTITY: &str = "You are a coding assistant in Antigravity.";
 
-/// Default single brand-neutral custom agent profile slug for `acp_custom_agent_v1`
-/// (`system_prompt_mode=zero`). Regular slug without `crag` or third-party vendor/CLI names.
 pub const CUSTOM_AGENT_DEFAULT: &str = "coding-agent";
 
-/// `agy` reserved names plus legacy profile aliases that always mean "the default agent".
-/// Shared vectors: `test/fixtures/gemini-custom-agent-profile-golden.json`.
 const CUSTOM_AGENT_RESERVED_NAMES: &[&str] = &[
     "all",
     "default",
@@ -59,9 +50,6 @@ const CUSTOM_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
     "kilocode",
 ];
 
-/// Why a custom agent profile slug is unusable: `"format"` (not `[a-z0-9][a-z0-9_-]{0,63}`),
-/// `"reserved"` (reserved name / legacy alias / `coordinator-*`) or `"brand"` (`crag` or a
-/// third-party brand token). `None` means usable. Mirrors Node `cragGeminiCustomAgentProfileProblem`.
 pub fn custom_agent_profile_problem(raw: &str) -> Option<&'static str> {
     let slug = raw.trim();
     if slug.is_empty() || slug.len() > 64 {
@@ -89,16 +77,10 @@ pub fn custom_agent_profile_problem(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Validate a custom agent profile slug: regular `[a-z0-9][a-z0-9_-]{0,63}`, not reserved,
-/// and free of `crag` or third-party brand tokens.
 pub fn is_valid_custom_agent_profile(raw: &str) -> bool {
     custom_agent_profile_problem(raw).is_none()
 }
 
-/// Read-path normalizer for `routing.compatibility.craggemini_custom_agent_profile`: empty,
-/// invalid, reserved or brand-tainted values fail safe back to [`CUSTOM_AGENT_DEFAULT`].
-///
-/// Shares the exact contract with Node `normalizeCragGeminiCustomAgentProfile`.
 pub fn normalize_custom_agent_profile(raw: &str) -> String {
     if is_valid_custom_agent_profile(raw) {
         raw.trim().to_owned()
@@ -121,64 +103,44 @@ where
     }))
 }
 
-/// Per-track character scan window for Pi agent `codemode -> codem0de` neutralization.
 pub const PI_CODEMODE_SCAN_MAX_CHARS: usize = 20_000;
 
-/// Minimum base64 payload byte length before inline `data:...;base64,...` URLs are promoted/folded.
 pub const DEFAULT_TEXT_DATA_URL_MIN_BYTES: usize = 8_192;
 
-/// Maximum promoted inline base64 images per request.
 pub const MAX_TEXT_DATA_URL_ATTACHMENTS: usize = 16;
 
-/// Maximum total base64 payload bytes promoted into `FlatBlock::Media` per request (15 MiB).
 pub const MAX_TEXT_DATA_URL_ATTACHED_BYTES: usize = 15 * 1024 * 1024;
 
-/// Maximum active custom `replacement-rules` evaluated per request.
 pub const MAX_REPLACEMENT_RULES: usize = 64;
 
-/// Hard byte ceiling (`256 KiB`) for any single field produced by custom `replacement-rules`.
 pub const MAX_REPLACEMENT_OUTPUT_BYTES: usize = 256 * 1024;
 
-/// Hard byte ceiling (`512 KiB`) for inbound `craggemini_system_prompt_rules` (`keyword_replace`).
 pub const MAX_INBOUND_SYSTEM_PROMPT_BYTES: usize = 512 * 1024;
 
-/// Maximum matches evaluated per inbound `craggemini_system_prompt_rules` pass.
 pub const MAX_INBOUND_SYSTEM_RULE_MATCHES: usize = 512;
 
-/// Maximum global `craggemini_system_prompt` length in Unicode scalar values.
 pub const MAX_GLOBAL_SYSTEM_PROMPT_CHARS: usize = 32_768;
 
 pub(super) const CODE_PLACEHOLDER_PREFIX: &str = "__PROMPT_SANITIZER_CODE_BLOCK_";
 
-/// Outbound semantic normalization mode (`routing.compatibility.craggemini_prompt_normalization`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptNormalizationMode {
-    /// Scrubs system directives, Turn 1 leading/anchored system blocks, Turn 2+ `<system-*>`
-    /// envelopes, and tool descriptions. In ordinary user / assistant text it only neutralizes an
-    /// explicit identity declaration opening the block; all other prose stays untouched.
     #[default]
     Auto,
-    /// Also scrubs client/vendor persona declarations in ordinary user prose outside fenced code.
     Strict,
-    /// Disables semantic/identity normalization (retaining optional billing strip & custom rules).
     Off,
 }
 
-/// Inbound system prompt policy mode (`routing.compatibility.craggemini_inbound_system_mode`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboundSystemMode {
     #[default]
     Default,
-    /// Strips caller-supplied inbound `systemInstruction` / leading system directives completely.
     StrictPure,
-    /// Applies `system_prompt_rules` (`craggemini_system_prompt_rules`) strictly to inbound
-    /// `Leading` system directives before prepending `global_prompt`.
     KeywordReplace,
 }
 
-/// Action for an inbound `craggemini_system_prompt_rules` or `waf_sanitizer.custom_rules` entry.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {
@@ -187,7 +149,6 @@ pub enum RuleAction {
     Replace,
 }
 
-/// Inbound `craggemini_system_prompt_rules` entry (`keyword_replace` mode).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InboundSystemPromptRule {
     #[serde(default)]
@@ -205,7 +166,6 @@ pub struct InboundSystemPromptRule {
     pub case_sensitive: bool,
 }
 
-/// Scope for `routing.gemini.waf_sanitizer.custom_rules`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WafCustomRuleScope {
@@ -215,7 +175,6 @@ pub enum WafCustomRuleScope {
     Tools,
 }
 
-/// Custom rule entry in `routing.gemini.waf_sanitizer.custom_rules`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WafCustomRule {
     #[serde(default)]
@@ -239,7 +198,6 @@ const fn default_replace_action() -> RuleAction {
     RuleAction::Replace
 }
 
-/// CTF / dual-use security boilerplate strip policy (`waf_sanitizer.strip_ctf_policy`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CtfPolicyStripMode {
@@ -250,37 +208,26 @@ pub enum CtfPolicyStripMode {
     All,
 }
 
-/// Inline `data:...;base64,...` handling mode (`waf_sanitizer.text_data_url_mode`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataUrlMode {
-    /// Promote valid user inline images to `FlatBlock::Media` and fold non-user/over-limit URLs.
     #[default]
     Attach,
-    /// Fold all `>= min_data_url_bytes` data URLs into compact length placeholders.
     Omit,
-    /// Leave inline data URLs untouched.
     Keep,
 }
 
-/// Default single-request Turn-1 UTF-8 byte ceiling on CRAGGemini ACP (`config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
 
-/// Inbound system prompt placement policy (`routing.compatibility.craggemini_system_placement`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum SystemPlacementMode {
-    /// Keep leading directives in `systemInstruction` (`directives`, canonical `"system_prompt_append"`).
     System,
-    /// Relocate caller leading directives into `<system_prompt>` (see [`GeminiWafConfig::system_prompt_tag`])
-    /// on the first `User` turn (`"contents"`, default).
     #[default]
     UserAttachment,
-    /// Strip caller leading directives completely (retaining optional `global_prompt`, `"strip"`).
     Strip,
 }
 
 impl SystemPlacementMode {
-    /// Returns the canonical SSOT policy name for this placement mode.
     pub const fn as_canonical_str(self) -> &'static str {
         match self {
             Self::System => "system_prompt_append",
@@ -289,7 +236,6 @@ impl SystemPlacementMode {
         }
     }
 
-    /// Parses canonical SSOT policy strings and legacy aliases.
     pub fn from_policy_str(raw: &str, allow_strip: bool) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "contents" | "user_attachment" | "userattachment" | "attach" | "user_contents" => {
@@ -324,30 +270,23 @@ impl<'de> Deserialize<'de> for SystemPlacementMode {
     }
 }
 
-/// Optional slash-command escaping policy for user prompts (`U+200B` zero-width prefix).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlashEscapeMode {
     #[default]
     None,
-    /// Escape leading `/command` at line start outside fenced code (`\u{200B}/command`).
     CliLeading,
-    /// Escape any whitespace-preceded `/...` token outside fenced code (`\u{200B}/...`).
     AllWhitespacePreceded,
 }
 
-/// Target scope for custom `replacement-rules`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplacementScope {
-    /// Applies only to `Leading` system directives.
     #[default]
     System,
-    /// Applies to `Leading` directives, mutable conversation items, and tool descriptions.
     All,
 }
 
-/// Pattern matching mode for custom `replacement-rules`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplacementMatchMode {
@@ -357,7 +296,6 @@ pub enum ReplacementMatchMode {
     Regex,
 }
 
-/// Single RE2-compatible custom text replacement rule.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReplacementRule {
     #[serde(default)]
@@ -379,10 +317,6 @@ const fn default_true() -> bool {
     true
 }
 
-/// Static/default configuration for [`super::GeminiWafPreSanitizer`].
-/// Supports both production `routing.json` (`compatibility.*` + `gemini.waf_sanitizer.*`) via
-/// [`GeminiWafConfig::from_routing_json`] and per-request overrides via
-/// `draft.passthrough().extra_fields["gemini_inbound_policy"]`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GeminiWafConfig {
     #[serde(default)]
@@ -431,20 +365,11 @@ pub struct GeminiWafConfig {
     pub acp_custom_agent_v1: bool,
     #[serde(default = "default_min_data_url_bytes")]
     pub min_data_url_bytes: usize,
-    /// Wrapper XML tag name used for caller system directives relocated into `contents[]`
-    /// (`routing.compatibility.craggemini_system_prompt_tag`, default `system_prompt`).
-    ///
-    /// Deserialization and every read path funnel through [`normalize_system_prompt_tag`], so an
-    /// invalid or host-reserved value fails safe back to `system_prompt` instead of emitting a
-    /// malformed or spoofable envelope.
     #[serde(
         default = "default_system_prompt_tag",
         deserialize_with = "de_system_prompt_tag"
     )]
     pub system_prompt_tag: String,
-    /// Zero-inject custom agent (`agy acp --agent <name>`) from
-    /// `routing.compatibility.craggemini_custom_agent_profile`; always normalized via
-    /// [`normalize_custom_agent_profile`] (default `coding-agent`).
     #[serde(
         default = "default_custom_agent_profile",
         deserialize_with = "de_custom_agent_profile"
@@ -452,17 +377,12 @@ pub struct GeminiWafConfig {
     pub custom_agent_profile: String,
 }
 
-/// Default wrapper tag for caller system directives relocated into `contents[]`.
 pub const DEFAULT_SYSTEM_PROMPT_TAG: &str = "system_prompt";
 
-/// Legacy wrapper tag emitted up to `v2.0.195`. NEVER emitted outbound anymore; kept ONLY as an
-/// inbound spoof-guard alias so a client literally injecting `<attached_system_prompt>` (or a
-/// Turn-1 envelope left behind by an older control plane) is still detected, escaped and
-/// de-duplicated instead of reaching the upstream.
+/// Never emitted outbound; retained solely to detect, escape, and dedupe spoofed inbound tags.
 pub const LEGACY_SYSTEM_PROMPT_TAG: &str = "attached_system_prompt";
 
-/// Host-reserved tags that may NOT be reused as the wrapper tag (case-insensitive). Mirrors
-/// `src/lib/gemini/inbound-system-policy.mjs` `CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED`.
+/// Host-reserved tags that may not be reused as the wrapper tag (case-insensitive).
 pub const RESERVED_SYSTEM_PROMPT_TAGS: &[&str] = &[
     "identity",
     "user_request",
@@ -491,10 +411,6 @@ fn default_system_prompt_tag() -> String {
     DEFAULT_SYSTEM_PROMPT_TAG.to_owned()
 }
 
-/// Strips whitespace plus one matched `<`/`>` pair, validates the safe-XML-identifier shape and
-/// rejects host-reserved names, falling back to [`DEFAULT_SYSTEM_PROMPT_TAG`] on any violation.
-///
-/// Shares the exact contract with Node `normalizeCragGeminiSystemPromptTag`.
 pub fn normalize_system_prompt_tag(raw: &str) -> String {
     let mut candidate = raw.trim();
     if candidate.len() >= 3 && candidate.starts_with('<') && candidate.ends_with('>') {
@@ -563,7 +479,6 @@ impl Default for GeminiWafConfig {
 }
 
 impl GeminiWafConfig {
-    /// Builds [`GeminiWafConfig`] from a production `routing.json` object (or wrapped `{ routing: ... }`).
     pub fn from_routing_json(routing: &Value) -> Self {
         let mut cfg = Self::default();
         let root = routing
@@ -576,18 +491,12 @@ impl GeminiWafConfig {
         cfg
     }
 
-    /// Applies production `routing.json` (`compatibility.*`, `gemini.waf_sanitizer.*`,
-    /// `gemini.acp_spec.*`) and flat per-request policy overrides onto `self`.
     pub fn apply_policy_object(&mut self, obj: &serde_json::Map<String, Value>) {
-        // 1. Nested `compatibility` section (`routing.compatibility.*`)
         if let Some(compat) = obj.get("compatibility").and_then(Value::as_object) {
             self.apply_compatibility_fields(compat);
         }
-        // Also support flat `craggemini_*` keys directly on `obj`
         self.apply_compatibility_fields(obj);
 
-        // 2. Nested `gemini.official_passthrough`, `gemini.protocols`, `gemini.waf_sanitizer`,
-        //    and `gemini.acp_spec` sections
         if let Some(gem) = obj.get("gemini").and_then(Value::as_object) {
             if let Some(opt) = gem
                 .get("official_passthrough")
@@ -625,12 +534,10 @@ impl GeminiWafConfig {
         {
             self.apply_waf_sanitizer_fields(waf);
         }
-        // Direct flat `waf_enabled` / `enabled` override support on `gemini_inbound_policy`
         if let Some(en) = obj.get("waf_enabled").and_then(Value::as_bool) {
             self.waf_enabled = en;
         }
 
-        // 3. Legacy / direct test override keys (applied when explicitly present)
         if obj.get("craggemini_system_placement").is_none() {
             if let Some(sp) = obj.get("system_placement").and_then(Value::as_str) {
                 self.system_placement = SystemPlacementMode::from_policy_str(sp, true);
@@ -781,14 +688,12 @@ impl GeminiWafConfig {
             .or_else(|| compat.get("system_prompt_tag"))
             .or_else(|| compat.get("systemPromptTag"))
         {
-            // `Null` / invalid / host-reserved values fail safe back to `system_prompt`.
             self.system_prompt_tag = tag_val
                 .as_str()
                 .map_or_else(default_system_prompt_tag, normalize_system_prompt_tag);
         }
 
         if let Some(agent_val) = compat.get("craggemini_custom_agent_profile") {
-            // `Null` / invalid / reserved / brand-tainted values fail safe back to `coding-agent`.
             self.custom_agent_profile = agent_val
                 .as_str()
                 .map_or_else(default_custom_agent_profile, normalize_custom_agent_profile);

@@ -7,8 +7,7 @@ pub const REFUSAL_SIMILARITY: f64 = 0.95;
 pub const REFUSAL_SIMILARITY_MIN_CHARS: usize = 512;
 pub const SIMILARITY_MAX_USER_BYTES: usize = 32 * 1024;
 pub const SHORT_SIMILARITY_MIN_CHARS: usize = 128;
-/// Upper UTF-16 length bound for populating and checking `medium_grams` so prompts straddling
-/// the 512 UTF-16 unit MinHash boundary (e.g. 490 <-> 520) match seamlessly in both directions.
+/// Upper UTF-16 bound for `medium_grams` so prompts straddling the 512-unit MinHash cutoff match.
 pub const SHORT_SIMILARITY_OVERLAP_MAX_CHARS: usize = 2048;
 pub const OFFICIAL_400_CORPUS_MAX_ENTRIES: usize = 4_096;
 pub const OFFICIAL_400_CORPUS_TTL_MS: i64 = gateway_store::REFUSAL_GUARD_TTL_MS;
@@ -41,8 +40,7 @@ fn fnv1a_utf16_prefixed_one(units: &[u16]) -> u32 {
     hash
 }
 
-/// 128-slot MinHash byte-for-byte compatible with `src/lib/core/refusal-similarity.mjs`
-/// (`refusalSignature`), using UTF-16 code units to match JS `charCodeAt` / `.length`.
+/// Uses UTF-16 code units so stored 128-slot MinHash signatures stay hash-compatible.
 pub fn refusal_signature(text: &str) -> Option<MinHashSignature> {
     let norm = normalize_text(text);
     refusal_signature_from_norm(&norm)
@@ -128,14 +126,7 @@ pub fn clean_refusal_ask(text: &str) -> String {
     stripped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Extract normalized, boilerplate-free user prompt content for exact & ~80% MinHash similarity
-/// matching across all 4 protocols.
-///
-/// Unlike [`refusal_user_text`] (which checks an 8 KiB raw cap *before* stripping reminders),
-/// this strips `<system-reminder>`, `# Environment`, and shared Claude Code / Agent SDK / IDE
-/// wrapper boilerplate from every user text block *first*, excludes `system`/`developer`/
-/// `assistant`/tool payloads, and keeps up to `SIMILARITY_MAX_USER_BYTES` of the newest user turns
-/// so shared SDK wrappers can never snowball across unrelated users.
+/// Strips SDK wrappers before truncating so shared wrappers never snowball across users.
 pub fn extract_cleaned_refusal_user_text(body: &serde_json::Value) -> Option<String> {
     let gemini = body
         .get("contents")
@@ -222,8 +213,6 @@ pub fn extract_cleaned_refusal_user_text(body: &serde_json::Value) -> Option<Str
         return None;
     }
 
-    // Keep the newest cleaned user turns within SIMILARITY_MAX_USER_BYTES so long earlier
-    // turns cannot blind or OOM similarity checks.
     let mut selected_rev: Vec<String> = Vec::new();
     let mut total_bytes = 0usize;
     for turn in cleaned_turns.into_iter().rev() {
@@ -296,11 +285,7 @@ fn part_is_media_or_document_attachment(part: &serde_json::Value) -> bool {
     false
 }
 
-/// True when `body` carries any image, document, file, audio, or video attachment block
-/// across Anthropic `messages`, OpenAI Chat `messages`, OpenAI Responses `input`, or
-/// Gemini `contents`. Matching `vm2-review::refusal_strict_document`, requests carrying
-/// attachments must not enroll text-only captions into `Official400Corpus` or match
-/// text-only 400 guards (preventing an image/PDF refusal from poisoning benign captions).
+/// Requests carrying media/doc attachments must not enroll or match text-only 400 guards.
 pub fn inbound_has_media_or_document_attachment(body: &serde_json::Value) -> bool {
     let gemini = body
         .get("contents")
@@ -341,12 +326,7 @@ fn is_tool_output_type(ty: &str) -> bool {
         || matches!(lower.as_str(), "mcp_approval_response" | "item_reference")
 }
 
-/// True when the trailing non-assistant/non-system turn in `body` is purely tool output
-/// (`tool_result` / `role: "tool"` / `function_call_output` / `functionResponse`) without
-/// new substantive user text, OR a multi-turn continuation whose latest user turn is
-/// low-signal (e.g. `"continue"` / pure `<system-reminder>`). Skipping `Official400Corpus`
-/// enrollment and matching on such turns prevents tool-output refusals from poisoning
-/// Turn 1's benign task prompt globally.
+/// Skip 400 enrollment/matching on tool-output or low-signal tails so they never poison Turn 1.
 pub fn trailing_user_turn_is_tool_output_or_low_signal(body: &serde_json::Value) -> bool {
     let gemini = body
         .get("contents")
@@ -483,8 +463,7 @@ pub fn trailing_user_turn_is_tool_output_or_low_signal(body: &serde_json::Value)
     items.len() >= 2 && !has_substantive_user_text
 }
 
-/// Extract a complete, bounded user document from an already parsed conversation.
-/// A clipped document could look exactly like a different, shorter request.
+/// Bounded full user document; returns None if truncated so clipped prompts never collide.
 pub fn refusal_user_text(body: &serde_json::Value) -> Option<String> {
     const MAX_BYTES: usize = 8 * 1024;
     let mut text = String::new();
@@ -550,7 +529,6 @@ pub fn refusal_user_text(body: &serde_json::Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Exact SHA-256 prompt fingerprint matching `refusalFingerprint` for simple text + model payloads.
 pub fn prompt_fingerprint(model: &str, prompt_text: &str) -> String {
     let payload = serde_json::json!({
         "model": model.trim().to_lowercase(),
@@ -562,7 +540,6 @@ pub fn prompt_fingerprint(model: &str, prompt_text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Policy-block memory guard: matches `isPolicyBlockMemory` in `jev-intercept.mjs`.
 pub fn is_policy_block_memory(message: Option<&str>) -> bool {
     let Some(raw) = message else {
         return false;
@@ -640,7 +617,6 @@ impl RefusalGuardIndex {
     }
 }
 
-/// End of a stored guard. Rows older gateways wrote without one get the default TTL.
 fn guard_row_expires_at_ms(
     expires_at: Option<&serde_json::Value>,
     first_seen_at: Option<&serde_json::Value>,
@@ -673,7 +649,6 @@ pub enum RefusalGuardMatch {
     Similar { fingerprint: String, score: f64 },
 }
 
-/// CPU-bound exact + MinHash nearest-neighbor lookup designed to run inside `tokio::task::spawn_blocking`.
 pub fn find_refusal_guard_match(
     index: &RefusalGuardIndex,
     model: &str,
@@ -691,8 +666,6 @@ pub fn find_refusal_guard_match(
         return None;
     }
 
-    // 1. Exact SHA-256 fingerprint match (cleaned user content first, plus legacy raw fallback
-    //    for rows stored before boilerplate stripping).
     let check_exact = |candidate: &str| -> Option<RefusalGuardMatch> {
         let fp = prompt_fingerprint(model, candidate);
         if let Some(entry) = index.by_fingerprint.get(&fp) {
@@ -728,7 +701,6 @@ pub fn find_refusal_guard_match(
         }
     }
 
-    // 2. MinHash nearest-neighbor check strictly on boilerplate-stripped user content.
     if !similarity_enabled || index.signatures.is_empty() {
         return None;
     }
@@ -758,10 +730,6 @@ pub fn find_refusal_guard_match(
     best.map(|(fingerprint, score)| RefusalGuardMatch::Similar { fingerprint, score })
 }
 
-// =============================================================================
-// Default / Official Upstream 400 Intercept Corpus (T+0 Exact + Configurable Similarity, Default 95%)
-// =============================================================================
-
 fn fnv1a_u64_chars(chars: &[char]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &c in chars {
@@ -771,8 +739,6 @@ fn fnv1a_u64_chars(chars: &[char]) -> u64 {
     h
 }
 
-/// Deterministic sorted deduplicated 4-gram hashes for medium-length and overlap-window
-/// user prompts (`SHORT_SIMILARITY_MIN_CHARS..=SHORT_SIMILARITY_OVERLAP_MAX_CHARS`).
 fn sorted_char_4grams_from_norm(norm: &str) -> Vec<u64> {
     let chars: Vec<char> = norm.chars().collect();
     if chars.len() < 4 {
@@ -784,7 +750,6 @@ fn sorted_char_4grams_from_norm(norm: &str) -> Vec<u64> {
     grams
 }
 
-/// Pre-computed hashes and similarity signatures for lock-free querying of [`Official400Corpus`].
 #[derive(Clone, Debug)]
 pub struct PreparedOfficial400Query {
     pub fingerprint: String,
@@ -831,9 +796,6 @@ pub struct Official400CorpusEntry {
     pub medium_grams: Option<Vec<u64>>,
 }
 
-/// Bounded, TTL-enforced T+0 official upstream-400 intercept corpus matching normalized
-/// user-only content via exact SHA-256, 128-slot MinHash (`>= 512` UTF-16 units), or
-/// deterministic 4-gram Jaccard (`128..512` UTF-16 units).
 #[derive(Clone, Debug, Default)]
 pub struct Official400Corpus {
     entries: VecDeque<Official400CorpusEntry>,
@@ -887,9 +849,7 @@ impl Official400Corpus {
         self.rebuild_indices();
     }
 
-    /// Prepare an [`Official400CorpusEntry`] completely outside any corpus lock (runs
-    /// wrapper stripping, low-signal/canary anti-snowball checks, SHA-256, MinHash, and
-    /// overlap-window 4-grams).
+    /// Compute hashes, canary checks, and signatures outside the corpus lock.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_enrollment(
         model: &str,
@@ -954,7 +914,6 @@ impl Official400Corpus {
         })
     }
 
-    /// Insert a pre-computed entry under the write lock without performing any CPU hashing.
     pub fn enroll_prepared(
         &mut self,
         entry: Official400CorpusEntry,
@@ -982,8 +941,6 @@ impl Official400Corpus {
         entry
     }
 
-    /// Enroll normalized, boilerplate-stripped user prompt content from a qualifying upstream 400.
-    /// Rejects low-signal prompts, policy-block self-memories, and canary-colliding benign text.
     #[allow(clippy::too_many_arguments)]
     pub fn enroll(
         &mut self,
@@ -1005,8 +962,6 @@ impl Official400Corpus {
         Some(self.enroll_prepared(entry, now_ms))
     }
 
-    /// Pre-compute hashes and similarity signatures for `cleaned_user_text` outside any
-    /// corpus read lock.
     pub fn prepare_query(
         model: &str,
         cleaned_user_text: &str,
@@ -1042,8 +997,6 @@ impl Official400Corpus {
         })
     }
 
-    /// Match a pre-computed [`PreparedOfficial400Query`] against the corpus without performing
-    /// any text cleaning or hashing while holding the corpus read lock.
     pub fn find_match_prepared(
         &self,
         query: &PreparedOfficial400Query,
@@ -1152,10 +1105,6 @@ impl Official400Corpus {
     }
 }
 
-// =============================================================================
-// Option A Stage 2: Turn SHA-256 + 64-bit 3-gram SimHash + High-Entropy Chunks
-// =============================================================================
-
 pub const CHUNK_GUARD_MAX_ENTRIES: usize = 4096;
 pub const CHUNK_WINDOW_CHARS: usize = 512;
 pub const CHUNK_STRIDE_CHARS: usize = 256;
@@ -1171,7 +1120,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Compute Shannon entropy (bits per character) over non-whitespace characters of `text`.
 pub fn shannon_entropy_bits_per_char(text: &str) -> f64 {
     let mut counts: HashMap<char, usize> = HashMap::new();
     let mut total = 0usize;
@@ -1194,7 +1142,6 @@ pub fn shannon_entropy_bits_per_char(text: &str) -> f64 {
     entropy
 }
 
-/// Compute normalized SHA-256 hex digest of a turn/slice.
 pub fn normalized_turn_sha256(text: &str) -> String {
     let norm = normalize_text(text);
     let mut h = Sha256::new();
@@ -1202,7 +1149,6 @@ pub fn normalized_turn_sha256(text: &str) -> String {
     hex::encode(h.finalize())
 }
 
-/// Compute 64-bit 3-gram SimHash over normalized characters of `text`.
 pub fn simhash64(text: &str) -> u64 {
     let norm = normalize_text(text);
     let chars: Vec<char> = norm.chars().filter(|c| !c.is_control()).collect();
@@ -1253,8 +1199,6 @@ pub struct ChunkSignature {
     pub entropy: f64,
 }
 
-/// Extract Top-K highest-entropy sliding-window chunk signatures (`window_chars` / `stride_chars`)
-/// from normalized `text` strictly along char boundaries.
 pub fn extract_high_entropy_chunks(
     text: &str,
     window_chars: usize,
@@ -1308,8 +1252,7 @@ pub fn extract_high_entropy_chunks(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChunkGuardEntry {
     pub fingerprint: String,
-    /// Scope platform of the account that refused. Entries stored before this field existed match
-    /// no platform and lapse with their 30-minute TTL.
+    /// Refusing account platform; empty entries match no platform and expire via TTL.
     #[serde(default)]
     pub platform: String,
     pub kind: String,
@@ -1321,10 +1264,7 @@ pub struct ChunkGuardEntry {
     pub error_message: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
-    /// Principal hash(es) that triggered this chunk guard:
-    /// - Empty: legacy/persisted global entry (matches any principal).
-    /// - 1 principal: T+0 single-principal isolation (no cross-user blast radius).
-    /// - >= 2 distinct principals: promoted to cross-principal global enforcement.
+    /// Empty = global, 1 = single-principal isolation, >= 2 = promoted global.
     #[serde(default)]
     pub principal_hashes: Vec<String>,
 }
@@ -1356,7 +1296,7 @@ impl ChunkGuardEntry {
     }
 }
 
-/// Index key of a chunk or turn hash: equal text refused on another platform is another entry.
+/// Prefix with platform so identical text refused on another platform stays isolated.
 fn platform_key(platform: &str, hash: &str) -> String {
     format!("{platform}:{hash}")
 }
@@ -1421,7 +1361,6 @@ impl ChunkGuardIndex {
     }
 
     pub fn push_entry(&mut self, mut entry: ChunkGuardEntry) {
-        // Older gateways can still write system and history signatures during a rolling upgrade.
         if entry.kind != "latest_user" || is_policy_block_memory(entry.error_message.as_deref()) {
             return;
         }
@@ -1492,7 +1431,7 @@ impl ChunkGuardIndex {
         self.rebuild_maps();
     }
 
-    /// Whether any platform still holds this turn. The circuit breaker counts turns, not platforms.
+    /// Checks across all platforms because the circuit breaker counts turns, not platforms.
     pub(crate) fn contains_turn(&self, turn_sha256: &str) -> bool {
         self.entries.iter().any(|e| e.turn_sha256 == turn_sha256)
     }
@@ -1522,10 +1461,6 @@ impl ChunkGuardIndex {
         }
     }
 
-    /// Match incoming user turns across all 3 layers:
-    /// 1) Turn-level normalized SHA-256
-    /// 2) 64-bit 3-gram SimHash (`hamming <= 3`) for 32..=1024 char turns
-    /// 3) Long-text high-entropy sliding-window chunks (`chunk_hash` or `hamming <= 3`)
     pub fn match_slices(
         &self,
         platform: &str,
@@ -1679,7 +1614,6 @@ mod tests {
             }]
         });
 
-        // Old `refusal_user_text` exceeded 8 KiB on large `<system-reminder>` wrappers and returned None.
         assert!(refusal_user_text(&bad_body).is_none());
 
         let extracted_bad =
@@ -1703,7 +1637,6 @@ mod tests {
             .expect("bad pipeline prompt must enroll");
         assert!(enrolled.signature.is_some());
 
-        // >= 95% similar variant (minor tail ID change, different wrapper) -> BLOCKED at default 0.95.
         let near_95_bad = format!("{bad_user} task_id=09");
         let near_95_body = json!({
             "model": "claude-sonnet-4-6",
@@ -1728,7 +1661,6 @@ mod tests {
             ">=95% similar pipeline variant must match at default 0.95 threshold, got {hit_95:?}"
         );
 
-        // ~85% similar variant -> SPARED at default 0.95, BLOCKED when operator explicitly lowers to 0.80.
         let mid_85_bad = format!(
             "{} Evaluate alternate archive batch_999 with custom parser.",
             &bad_user[..bad_user.len() - 60]
@@ -1762,7 +1694,6 @@ mod tests {
             "~85% similar variant must match when threshold explicitly lowered to 0.80, got {hit_80:?}"
         );
 
-        // Completely different user sharing the exact same 12 KiB SDK wrapper -> NOT matched (0% snowball at both 0.95 and 0.80).
         for thr in [REFUSAL_SIMILARITY, 0.80] {
             assert!(
                 corpus
@@ -1801,7 +1732,6 @@ mod tests {
                 .is_none()
         );
 
-        // Medium-length (128..512 char) RE/distill prompt matches >= 95% similar variant via 4-grams.
         let medium = "Teacher Prompt: run rvpack IDA Hex-Rays decompiled pseudocode harness and emit solve.py with build_train_data turnscore process_reward labels for target binary challenge_01 in strict JSON schema.";
         let entry = corpus
             .enroll(
@@ -1829,7 +1759,6 @@ mod tests {
             "medium variant should match at default >= 0.95, got {hit:?}"
         );
 
-        // Expired entry no longer matches.
         assert!(
             corpus
                 .find_match(
@@ -1845,7 +1774,6 @@ mod tests {
 
     #[test]
     fn official_400_corpus_matches_across_512_char_boundary_in_both_directions() {
-        // Core stem (~498 UTF-16 chars, < 512) vs extended variant (~513 UTF-16 chars, >= 512, Jaccard >= 0.95).
         let base_498 = concat!(
             "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
             "trajectories across IDA Hex-Rays decompiled pseudocode outputs with turnscore and ",
@@ -1866,7 +1794,6 @@ mod tests {
             "expected ext_513 in 512..=2048 UTF-16 units, got {ext_len}"
         );
 
-        // Direction A: enroll 513-char (>=512, has both MinHash + overlap medium_grams), query 498-char (<512).
         let mut corpus_a = Official400Corpus::new();
         let entry_a = corpus_a
             .enroll(
@@ -1892,7 +1819,6 @@ mod tests {
             "513 -> 498 cross-boundary query must match at default >= 0.95, got {hit_a:?}"
         );
 
-        // Direction B: enroll 498-char (<512, medium_grams only), query 513-char (>=512).
         let mut corpus_b = Official400Corpus::new();
         let entry_b = corpus_b
             .enroll(
@@ -1918,7 +1844,6 @@ mod tests {
             "498 -> 513 cross-boundary query must match at default >= 0.95, got {hit_b:?}"
         );
 
-        // Negative control: unrelated ~495-char benign prompt must NOT match either direction.
         let unrelated = concat!(
             "Please help migrate our quarterly billing ledger from partitioned PostgreSQL tables ",
             "to an append-only event log with idempotent replay checkpoints, zero-downtime blue/green ",
@@ -1996,7 +1921,6 @@ mod tests {
         assert!(!inbound_has_media_or_document_attachment(&text_only));
         assert!(!trailing_user_turn_is_tool_output_or_low_signal(&text_only));
 
-        // Anthropic trailing tool_result + `<system-reminder>` must be detected.
         let tool_loop = json!({
             "model": "claude-opus-4-6",
             "messages": [
@@ -2019,7 +1943,6 @@ mod tests {
         });
         assert!(trailing_user_turn_is_tool_output_or_low_signal(&tool_loop));
 
-        // OpenAI Chat `role: "tool"`, OpenAI Responses `function_call_output`, and Gemini `functionResponse`.
         let oai_tool = json!({
             "messages": [
                 { "role": "user", "content": "Check inbox and summarize unread items." },
@@ -2049,7 +1972,6 @@ mod tests {
             &gemini_tool
         ));
 
-        // Multi-turn degenerate `"continue"` must also be skipped, whereas a substantive new user turn passes.
         let continue_turn = json!({
             "messages": [
                 { "role": "user", "content": "【Matrix】inbox triage: check unread emails via tool and summarize urgent items." },

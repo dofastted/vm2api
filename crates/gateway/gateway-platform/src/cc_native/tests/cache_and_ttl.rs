@@ -94,7 +94,6 @@ pub(super) fn d2_multi_breakpoint_and_d9_pdf_document_citations_preserved_under_
         )
         .unwrap();
 
-    // D9: PDF `title`, `context`, and `citations` must survive into outbound `messages[0]`.
     let msg0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
     let relocated_sys0 = msg0_blocks
         .iter()
@@ -116,8 +115,6 @@ pub(super) fn d2_multi_breakpoint_and_d9_pdf_document_citations_preserved_under_
     assert_eq!(pdf_blk["context"], "Q4 financial appendix");
     assert_eq!(pdf_blk["citations"], json!({ "enabled": true }));
 
-    // D2 + Scheme A: both caller message breakpoints (PDF doc B + turn-2 text C) and both
-    // gateway system breakpoints (`system[2]` + `system[3]`) fit cleanly within `<= 4`.
     let sys = out.payload.system.as_ref().unwrap();
     assert!(
         sys[2].get("cache_control").is_some(),
@@ -198,7 +195,6 @@ pub(super) fn codebuddy_system_block_and_1h_breakpoint_relocated_into_messages_w
         "Scheme A (#4195): relocated CodeBuddy system[0] must not emit a dead static m0 breakpoint in official_full mode"
     );
 
-    // Genuine official CC boilerplate is still stripped in fixed official_full mode.
     let raw_cc = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -237,7 +233,6 @@ pub(super) fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_t
     use gateway_proto::wire::InboundParser;
     use gateway_proto::wire::anthropic::AnthropicWireParser;
 
-    // 1) Official CC 2.1.328+ automatic caching with top-level 1h cache_control survives on wire.
     let raw_auto = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -276,8 +271,6 @@ pub(super) fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_t
         json!({ "type": "ephemeral", "ttl": "1h" }),
         "top-level cache_control must be preserved on CcNativeMessagesPayload"
     );
-    // 2 gateway-injected system breakpoints + 2 caller message breakpoints + 1 top-level = 5 ->
-    // evicted down to <= 4 (dropping injected system[3] first, preserving top-level).
     let count_bps = |v: &Value| -> usize {
         let t = v["tools"]
             .as_array()
@@ -324,8 +317,6 @@ pub(super) fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_t
         "dynamic injected system[3] should be evicted first to stay within <= 4"
     );
 
-    // 2) Single-turn with top-level omitted TTL does NOT stamp a duplicate rolling message breakpoint,
-    //    and fills TTL from `opts.cache_ttl`.
     let raw_omitted = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 512,
@@ -370,8 +361,6 @@ pub(super) fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_t
         "rolling breakpoint #3 must not duplicate top-level automatic cache_control"
     );
 
-    // 3) Sticky-rejected `extended-cache-ttl-2025-04-11` (`!allow_extended_ttl`) downgrades
-    //    top-level 1h -> 5m so upstream never 400s.
     let mut rej_ctx = ctx_fixed.clone();
     rej_ctx
         .sticky_rejected_betas
@@ -400,7 +389,6 @@ pub(super) fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_t
         Some("5m")
     );
 
-    // 4) Monotonic TTL: explicit 5m message breakpoint before top-level 1h downgrades top-level to 5m.
     let mut mono_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -539,9 +527,6 @@ pub(super) fn cc_native_rolling_cache_ignores_blocks_after_the_candidate() {
 }
 
 pub(super) fn cc_native_cache_breakpoints_none_emits_zero_gateway_breakpoints_and_none_envelope() {
-    // dofastted/vm2api#4129: zero-signal third-party request on a CRAG slot advertising
-    // `request_cache_ttl_none` -> no gateway rolling / fixed-system breakpoints and
-    // envelope `cache_ttl: "none"` (+ `preserve_cache_breakpoints: true`).
     let build = |none: bool, emit_fixed: bool, multi_turn: bool| {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
@@ -576,8 +561,6 @@ pub(super) fn cc_native_cache_breakpoints_none_emits_zero_gateway_breakpoints_an
         for multi_turn in [false, true] {
             let baseline = build(false, emit_fixed, multi_turn);
             let baseline_json = serde_json::to_value(&baseline.payload).unwrap();
-            // Turn 1 with CRAG-delegated `system` defers breakpoint #3 to CRAG's
-            // `# Environment` rebuild, so the gateway stamps nothing there by design.
             if emit_fixed || multi_turn {
                 assert!(
                     count_cache_control(&baseline_json) > 0,
@@ -651,10 +634,6 @@ pub(super) fn cc_native_honors_resolved_cache_ttl_five_min_across_system_message
         Some("5m")
     );
 
-    // Prod `CcNativeShm` (`emit_fixed_system_on_crag: false`, so `system_blocks` is `None`):
-    // inbound `1h` breakpoints on tools, user messages, and opaque blocks MUST ALL downgrade
-    // to `5m` (and strip `scope`) when `cache_ttl: Some(FiveMin)` so CRAG's injected `5m`
-    // system prefix never creates `system(5m) -> tools/messages(1h)` HTTP 400!
     let mut shm_req = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -720,9 +699,6 @@ pub(super) fn cc_native_honors_resolved_cache_ttl_five_min_across_system_message
         )
         .unwrap();
     assert!(out_shm.payload.system.is_none());
-    // With `official_full` (`reserved_gateway_system_breakpoints = 2`), wire budget is
-    // `4 - 2 = 2`: `tools[0]` is evicted while both message breakpoints survive and downgrade
-    // `1h -> 5m` (stripping `scope`).
     assert!(
         out_shm.payload.tools.as_ref().unwrap()[0]
             .get("cache_control")
@@ -745,8 +721,6 @@ pub(super) fn cc_native_honors_resolved_cache_ttl_five_min_across_system_message
         Some("5m")
     );
 
-    // When total wire breakpoints fit within `4 - reserved(2) = 2`, `tools[0]` 1h also
-    // survives and downgrades to `5m` on `CcNativeShm`.
     let mut shm_req_tools = NormalizedFlatRequest::new(RoutingFacts::new(
         WireProtocol::Anthropic,
         "claude-sonnet-4-6",
@@ -820,8 +794,6 @@ pub(super) fn cc_native_omitted_ttl_ephemeral_inherits_default_ttl_without_5m_ca
     ctx.persona_preset = Some(CompactString::const_new("official"));
     ctx.fixed_official = true;
 
-    // 1) Default 1h: bare `{"type":"ephemeral"}` on tools/system/messages inherits `1h`
-    //    and does NOT cascade `5m` onto subsequent `messages[1]` breakpoints!
     let out_1h = CcNativeBuilder::new()
         .fill_with_options(
             &AttemptDraft::from_shared(Arc::new(parsed.clone())),
@@ -858,7 +830,6 @@ pub(super) fn cc_native_omitted_ttl_ephemeral_inherits_default_ttl_without_5m_ca
         }
     }
 
-    // 2) Default 5m: bare `{"type":"ephemeral"}` inherits `5m`.
     let out_5m = CcNativeBuilder::new()
         .fill_with_options(
             &AttemptDraft::from_shared(Arc::new(parsed)),
@@ -880,7 +851,6 @@ pub(super) fn cc_native_omitted_ttl_ephemeral_inherits_default_ttl_without_5m_ca
         }
     }
 
-    // 3) Explicit caller `"ttl": "5m"` is still respected as `5m`.
     let raw_explicit_5m = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5-5",
         "max_tokens": 128000,
@@ -941,9 +911,6 @@ pub(super) fn issue_4195_cache_breakpoint_conservation_exact_shape_and_prefix_st
             .unwrap()
     };
 
-    // Turn k: Issue #4195 exact shape — `official_full`, `system[0]` with `1h` `cache_control`,
-    // multi-turn `user -> assistant(tool_use) -> user(tool_result)` + trailing `role: "system"`
-    // volatile `<total_tokens>14649768 tokens left</total_tokens>` carrying `cache_control`.
     let turn_k_body = json!({
         "model": "claude-sonnet-5-5",
         "max_tokens": 4096,
@@ -996,14 +963,12 @@ pub(super) fn issue_4195_cache_breakpoint_conservation_exact_shape_and_prefix_st
         );
         assert_eq!(out_k.payload.messages.len(), 3);
 
-        // Invariant 1 (Scheme A): `messages[0]` relocated `system[0]` MUST NOT hold a static breakpoint.
         let msg0_blocks = out_k.payload.messages[0]["content"].as_array().unwrap();
         assert!(
             msg0_blocks.iter().all(|b| b.get("cache_control").is_none()),
             "messages[0] must not have a static system breakpoint (emit_fixed={emit_fixed}): {msg0_blocks:?}"
         );
 
-        // Invariant 2 (Backward Carry-Over): `tool_result` receives the carried breakpoint.
         let tr_block = &out_k.payload.messages[2]["content"][0];
         assert_eq!(tr_block["type"], "tool_result");
         assert_eq!(
@@ -1012,7 +977,6 @@ pub(super) fn issue_4195_cache_breakpoint_conservation_exact_shape_and_prefix_st
             "tool_result must receive carried breakpoint with monotonic 1h TTL (emit_fixed={emit_fixed})"
         );
 
-        // Budget accounting: total wire breakpoints + reserved CRAG system breakpoints <= 4.
         let sys_bps = out_k
             .payload
             .system
@@ -1038,9 +1002,6 @@ pub(super) fn issue_4195_cache_breakpoint_conservation_exact_shape_and_prefix_st
         );
     }
 
-    // Turn k+1: conversation continues with a second tool round + decremented `<total_tokens>`.
-    // Prefix up to `tool_result_k` (excluding the rolling `cache_control` that moved to Turn k+1 tail)
-    // must match Turn k byte-for-byte!
     let turn_k1_body = json!({
         "model": "claude-sonnet-5-5",
         "max_tokens": 4096,
@@ -1177,20 +1138,17 @@ pub(super) fn issue_4195_carried_breakpoint_skips_preceding_thinking_only_turn()
     assert_eq!(out.payload.messages.len(), 3);
     let serialized = serde_json::to_string(&out.payload.messages).unwrap();
     assert!(!serialized.contains("<total_tokens>"));
-    // Assistant thinking-only block must NEVER carry `cache_control`.
     let assistant_blocks = out.payload.messages[1]["content"].as_array().unwrap();
     assert_eq!(assistant_blocks[0]["type"], "thinking");
     assert!(
         assistant_blocks[0].get("cache_control").is_none(),
         "thinking block must never receive cache_control"
     );
-    // Carried 5m breakpoint skips the thinking-only assistant turn and lands on user[0].
     assert_eq!(
         out.payload.messages[0]["content"][0]["cache_control"],
         json!({ "type": "ephemeral", "ttl": "5m" }),
         "carried breakpoint must skip preceding thinking-only turn onto previous cacheable block"
     );
-    // Trailing user[2] gets monotonic 5m rolling breakpoint (never 1h after 5m).
     assert_eq!(
         out.payload.messages[2]["content"][0]["cache_control"],
         json!({ "type": "ephemeral", "ttl": "5m" }),
@@ -1201,8 +1159,6 @@ pub(super) fn issue_4195_carried_breakpoint_skips_preceding_thinking_only_turn()
 pub(super) fn issue_4195_budget_full_multi_turn_tail_protection_evicts_stale_markers() {
     use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
 
-    // Earlier tool + head messages fill the wire budget (`tools[0]` + `messages[0]` + `messages[2]`),
-    // leaving the active multi-turn tail (`messages[4]`) without any breakpoint.
     let raw = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5-5",
         "max_tokens": 4096,
@@ -1242,8 +1198,6 @@ pub(super) fn issue_4195_budget_full_multi_turn_tail_protection_evicts_stale_mar
     ctx.persona_preset = Some(CompactString::const_new("official_full"));
     ctx.fixed_official = true;
 
-    // 1. Slim CRAG (`system.is_none()`, `reserved = 2`): wire ceiling is `4 - 2 = 2`.
-    //    Tail (`messages[4]`) MUST be stamped, and stale head/tool markers evicted!
     let out_slim = CcNativeBuilder::new()
         .fill_with_options(
             &AttemptDraft::from_shared(Arc::new(parsed.clone())),
@@ -1287,8 +1241,6 @@ pub(super) fn issue_4195_budget_full_multi_turn_tail_protection_evicts_stale_mar
         "stale messages[0] marker must be evicted before active tail"
     );
 
-    // 2. Fixed system (`emit_fixed_system_on_crag: true`, `reserved = 0`): total ceiling is 4.
-    //    Tail (`messages[4]`) MUST be stamped and total breakpoints across tools+system+messages <= 4.
     let out_fixed = CcNativeBuilder::new()
         .fill_with_options(
             &AttemptDraft::from_shared(Arc::new(parsed)),

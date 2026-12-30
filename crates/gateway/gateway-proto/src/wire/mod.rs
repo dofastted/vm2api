@@ -1,6 +1,3 @@
-//! Wire-layer traits (`InboundParser`, `ClientStreamEncoder`, `ClientResponseRenderer`)
-//! and isolated protocol submodules so parallel protocol authors edit independent files.
-
 pub mod anthropic;
 pub mod error_localize;
 pub mod gemini;
@@ -61,7 +58,6 @@ pub enum WireError {
     Unimplemented(&'static str),
 }
 
-/// Rendered non-streaming HTTP response ready to write back to the caller.
 #[derive(Clone, Debug)]
 pub struct RenderedClientResponse {
     pub status: StatusCode,
@@ -84,17 +80,13 @@ impl RenderedClientResponse {
     }
 }
 
-/// Step 1 & Step 2 inbound wire parser (1 implementation per client wire protocol).
 pub trait InboundParser: Send + Sync {
     fn wire_protocol(&self) -> WireProtocol;
 
-    /// Lightweight Step 1 routing & risk extraction (bounded `tail_text_8kb` <= 8192B, C4).
     fn extract_facts(&self, raw: &[u8], headers: &HeaderMap) -> Result<RoutingFacts, WireError>;
 
-    /// Parses raw wire bytes into a `NormalizedFlatRequest` prior to `after_parse()`.
     fn parse(&self, raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError>;
 
-    /// Canonical entrypoint: parses raw wire bytes and enforces all 5 `after_parse()` invariants.
     fn parse_normalized(
         &self,
         raw: &[u8],
@@ -160,8 +152,6 @@ fn is_office_family_mime(mime: &str) -> bool {
         || mime.starts_with("application/vnd.openxmlformats-officedocument.")
 }
 
-/// Converts a complete ACP/MCP resource block carrying inline document bytes into canonical media.
-/// Unknown or incomplete resource blocks remain available to the caller's protocol parser.
 pub(crate) fn parse_inline_document_resource(
     obj: &Map<String, Value>,
 ) -> Result<Option<FlatMedia>, WireError> {
@@ -255,7 +245,6 @@ fn resource_link_points_to_native_document(obj: &Map<String, Value>) -> bool {
         })
 }
 
-/// Applies the strict native-document rejection rules only to Gemini's native media path.
 pub(crate) fn parse_gemini_inline_document_resource(
     obj: &Map<String, Value>,
 ) -> Result<Option<FlatMedia>, WireError> {
@@ -764,8 +753,6 @@ fn validate_inline_media(media: &mut FlatMedia, total: &mut usize) -> Result<(),
     Ok(())
 }
 
-/// Validates and compacts every inline Gemini native document after protocol parsing, including
-/// attachments nested in tool results. The compacted base64 remains byte-identical after decoding.
 pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<(), WireError> {
     let mut total = 0usize;
     for item in &mut req.items {
@@ -781,7 +768,6 @@ pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<()
     Ok(())
 }
 
-/// Returns whether a normalized request contains an inline PDF that must use the native path.
 pub fn request_has_inline_pdf(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -795,7 +781,6 @@ pub fn request_has_inline_pdf(req: &NormalizedFlatRequest) -> bool {
     })
 }
 
-/// Returns whether any canonical media item is a PDF, including remote and file-ID references.
 pub fn request_has_pdf_media(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -820,7 +805,6 @@ pub fn request_has_non_inline_pdf(req: &NormalizedFlatRequest) -> bool {
     })
 }
 
-/// Returns whether a normalized request contains an inline Office/OpenDocument item.
 pub fn request_has_inline_office_documents(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -834,7 +818,6 @@ pub fn request_has_inline_office_documents(req: &NormalizedFlatRequest) -> bool 
     })
 }
 
-/// Returns whether a normalized request contains any Office/OpenDocument item.
 pub fn request_has_office_documents(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -846,7 +829,6 @@ pub fn request_has_office_documents(req: &NormalizedFlatRequest) -> bool {
     })
 }
 
-/// Returns whether a normalized request contains a non-inline Office/OpenDocument reference.
 pub fn request_has_non_inline_office_documents(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -860,10 +842,7 @@ pub fn request_has_non_inline_office_documents(req: &NormalizedFlatRequest) -> b
     })
 }
 
-/// Returns whether a request contains any explicit part-level agy media option.
-///
-/// This predicate controls capability negotiation. The document and spreadsheet subset has a
-/// separate gate because older workers must reject those fields instead of silently dropping them.
+/// Document/spreadsheet subset is gated separately so older workers reject instead of dropping it.
 pub fn request_has_native_media_options(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -884,7 +863,6 @@ pub fn request_has_native_media_options(req: &NormalizedFlatRequest) -> bool {
     })
 }
 
-/// Returns whether a request contains the agy 1.6.1 document or spreadsheet metadata fields.
 pub fn request_has_native_document_options(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
@@ -900,7 +878,6 @@ pub fn request_has_native_document_options(req: &NormalizedFlatRequest) -> bool 
     })
 }
 
-/// Step 5 streaming SSE/chunk encoder (converts canonical `FlatStreamEvent` into client wire frames).
 pub trait ClientStreamEncoder: Send {
     fn wire_protocol(&self) -> WireProtocol;
 
@@ -919,8 +896,6 @@ pub trait ClientStreamEncoder: Send {
     fn keepalive(&mut self, out: &mut BytesMut);
 }
 
-/// Step 5 non-streaming response renderer (consumes `CollectedFlatResponse` produced by
-/// `FlatResultCollector` so `stream=false` shares 100% of stream normalization invariants).
 pub trait ClientResponseRenderer: Send + Sync {
     fn wire_protocol(&self) -> WireProtocol;
 
@@ -928,10 +903,7 @@ pub trait ClientResponseRenderer: Send + Sync {
     -> Result<RenderedClientResponse, WireError>;
 }
 
-/// Zero-alloc fast path when `"extra_body"` is absent; otherwise safely expands `"extra_body"`
-/// into a cloned top-level JSON object with precedence `explicit top-level > extra_body > default`.
-/// Enforces [`is_reserved_internal_extra_key`] on all expanded keys so callers cannot smuggle
-/// internal gateway/policy keys through `extra_body`.
+/// Expands `extra_body` with precedence `top-level > extra_body`, rejecting reserved internal keys.
 pub(crate) fn merge_extra_body<'a>(
     obj: &'a serde_json::Map<String, serde_json::Value>,
 ) -> Result<std::borrow::Cow<'a, serde_json::Map<String, serde_json::Value>>, WireError> {
@@ -973,8 +945,6 @@ pub(crate) fn merge_extra_body<'a>(
     Ok(std::borrow::Cow::Owned(merged))
 }
 
-/// Parses an optional JSON finite `f64` from either a JSON number or a valid numeric string
-/// (e.g. `"0.7"`), returning 400 (`WireError::InvalidRequest`) on invalid strings like `"abc"` or `"NaN"`.
 pub(crate) fn parse_opt_f64(
     obj: &serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -1012,8 +982,6 @@ pub(crate) fn parse_opt_f64(
     }
 }
 
-/// Parses an optional non-negative `u32` from a JSON number or numeric string (e.g. `"4096"`).
-/// Rejects negative numbers, NaN, and non-numeric strings with 400.
 pub(crate) fn parse_opt_u32(
     obj: &serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -1076,7 +1044,6 @@ pub(crate) fn parse_value_opt_u32(
     }
 }
 
-/// Parses an optional `i64` from a JSON integer or numeric string.
 pub(crate) fn parse_opt_i64(
     obj: &serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -1110,8 +1077,6 @@ pub(crate) fn parse_opt_i64(
     }
 }
 
-/// Parses an Anthropic-style `thinking` JSON object (`enabled`, `adaptive`, `disabled`,
-/// `between_tools`, camelCase `budgetTokens`, `display`, `block_binding`).
 pub(crate) fn parse_unified_thinking_object(
     th_val: &serde_json::Value,
 ) -> Result<(gateway_ir::ThinkingMode, Option<compact_str::CompactString>), WireError> {
@@ -1168,8 +1133,6 @@ pub(crate) fn parse_unified_thinking_object(
     Ok((mode, block_binding))
 }
 
-/// Applies Gemini `thinkingConfig` / `thinking_config` object onto `req.params` (without overwriting
-/// already-set native fields).
 pub(crate) fn apply_google_thinking_config_to_params(
     tc_val: &serde_json::Value,
     req: &mut NormalizedFlatRequest,
@@ -1271,8 +1234,6 @@ pub(crate) fn apply_google_thinking_config_to_params(
     Ok(())
 }
 
-/// Applies cross-protocol parameters (including keys expanded from `extra_body`) onto
-/// `req.params` without overriding already-populated native protocol fields.
 pub(crate) fn apply_cross_protocol_params(
     obj: &serde_json::Map<String, serde_json::Value>,
     req: &mut NormalizedFlatRequest,
@@ -1330,7 +1291,6 @@ pub(crate) fn apply_cross_protocol_params(
         }
     }
 
-    // Cross-protocol `thinking` object
     if let Some(th_val) = obj.get("thinking").filter(|v| !v.is_null()) {
         let (mode, binding) = parse_unified_thinking_object(th_val)?;
         if req.params.thinking == gateway_ir::ThinkingMode::Unspecified
@@ -1343,7 +1303,6 @@ pub(crate) fn apply_cross_protocol_params(
         }
     }
 
-    // Cross-protocol `output_config`
     if let Some(oc_obj) = obj
         .get("output_config")
         .and_then(serde_json::Value::as_object)
@@ -1371,7 +1330,6 @@ pub(crate) fn apply_cross_protocol_params(
         }
     }
 
-    // Cross-protocol `reasoning` object
     if let Some(r_obj) = obj.get("reasoning").and_then(serde_json::Value::as_object) {
         if let Some(eff) = r_obj
             .get("effort")
@@ -1399,7 +1357,6 @@ pub(crate) fn apply_cross_protocol_params(
         }
     }
 
-    // Top-level `reasoning_effort` or `effort`
     for key in ["reasoning_effort", "effort"] {
         if let Some(eff) = obj
             .get(key)
@@ -1428,7 +1385,6 @@ pub(crate) fn apply_cross_protocol_params(
         }
     }
 
-    // `google.thinking_config` / `google.thinkingConfig` (including from `extra_body.google.thinking_config`)
     if let Some(g_obj) = obj.get("google").and_then(serde_json::Value::as_object) {
         if let Some(tc_val) = g_obj
             .get("thinking_config")
@@ -1446,7 +1402,6 @@ pub(crate) fn apply_cross_protocol_params(
         apply_google_thinking_config_to_params(tc_val, req)?;
     }
 
-    // Cross-protocol structured output (`response_format` / `text.format`)
     if req.params.response_format.is_none() {
         if let Some(rf) = obj.get("response_format").filter(|v| !v.is_null()) {
             req.params.response_format = Some(rf.clone());
@@ -1463,8 +1418,6 @@ pub(crate) fn apply_cross_protocol_params(
     Ok(())
 }
 
-/// Top-level JSON keys reserved for internal gateway/routing/policy state or cross-protocol
-/// system fields that untrusted inbound request bodies MUST NOT inject into `extra_fields`.
 pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
     key.starts_with("inbound_cc_")
         || key.starts_with("inbound_claude_code_")
@@ -1641,7 +1594,6 @@ mod tests {
             }
         }
 
-        // 1. GeminiWireParser
         let mut gem_map = spoof_obj.clone();
         gem_map.insert("model".to_owned(), json!("gemini-4-neon"));
         gem_map.insert(
@@ -1670,7 +1622,6 @@ mod tests {
             Some(&json!("cachedContents/abc"))
         );
 
-        // 2. AnthropicWireParser (also confirms header/directive telemetry is NOT overwritten by JSON body)
         let mut anth_map = spoof_obj.clone();
         anth_map.insert("model".to_owned(), json!("claude-sonnet-4-6"));
         anth_map.insert("max_tokens".to_owned(), json!(128));
@@ -1738,7 +1689,6 @@ mod tests {
             Some(&json!("th_legit"))
         );
 
-        // Without cc_is_subagent=true in directives, JSON-supplied inbound_cc_is_subagent MUST be ignored.
         let anth_spoof_subagent_raw = serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 64,
@@ -1756,7 +1706,6 @@ mod tests {
                 .contains_key("inbound_cc_is_subagent")
         );
 
-        // 3. OpenAiChatWireParser
         let mut chat_map = spoof_obj.clone();
         chat_map.insert("model".to_owned(), json!("gpt-5"));
         chat_map.insert(
@@ -1785,7 +1734,6 @@ mod tests {
             Some(&json!({"include_usage":true}))
         );
 
-        // 4. OpenAiResponsesWireParser
         let mut resp_map = spoof_obj;
         resp_map.insert("model".to_owned(), json!("gpt-5"));
         resp_map.insert("input".to_owned(), json!("hi"));
@@ -1811,8 +1759,6 @@ mod tests {
             Some(&json!(false))
         );
 
-        // External body / extra_body MUST NOT set or overwrite `responses_has_instructions`,
-        // `responses_input_was_string`, `instructions_kept`, `ws_response_create`, or `ws_replay`.
         let spoof_flags_raw = serde_json::to_vec(&json!({
             "model": "gpt-5.4",
             "instructions": "",

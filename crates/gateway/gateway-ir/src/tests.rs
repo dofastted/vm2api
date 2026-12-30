@@ -6,13 +6,11 @@ use std::sync::Arc;
 
 #[test]
 fn routing_facts_truncates_tail_text_to_8kb_on_utf8_boundary() {
-    // Each '中' is 3 UTF-8 bytes; 3000 chars = 9000 bytes > 8192 bytes.
     let raw = "中".repeat(3000);
     let facts =
         RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true).with_tail_text(&raw);
 
     assert!(facts.tail_text_8kb.len() <= MAX_TAIL_TEXT_BYTES);
-    // 8192 / 3 = 2730 chars = 8190 bytes (must not split a 3-byte codepoint).
     assert_eq!(facts.tail_text_8kb.len(), 8190);
     assert!(facts.tail_text_8kb.chars().all(|c| c == '中'));
 }
@@ -24,7 +22,6 @@ fn slot_context_c1_raw_fast_path_requires_every_single_gate() {
     base_ctx.official_passthrough = true;
     assert!(base_ctx.allows_raw_fast_path(&facts));
 
-    // Single-violation counterexamples (Code Standards §2 Rule 15 & C1):
     let mut retry_ctx = base_ctx.clone();
     retry_ctx.attempt = 2;
     assert!(!retry_ctx.allows_raw_fast_path(&facts));
@@ -72,7 +69,6 @@ fn invariant_1_splits_leading_vs_mid_turn_directives_around_first_assistant() {
         FlatItem::user_text(2, "Turn 2 follow-up"),
     ];
     req.directives = vec![
-        // Mis-labeled mid-turn before first assistant -> normalized to Leading + CustomSystem
         SystemDirective {
             origin: DirectiveOrigin::MidTurnContext,
             role_hint: DirectiveRole::Developer,
@@ -82,7 +78,6 @@ fn invariant_1_splits_leading_vs_mid_turn_directives_around_first_assistant() {
             cache_control: None,
             turn_controls: None,
         },
-        // Appears after first assistant -> stays AfterItem(1) and becomes MidTurnContext
         SystemDirective {
             origin: DirectiveOrigin::CustomSystem,
             role_hint: DirectiveRole::System,
@@ -101,7 +96,6 @@ fn invariant_1_splits_leading_vs_mid_turn_directives_around_first_assistant() {
 
     assert_eq!(req.directives[1].position, DirectivePos::AfterItem(1));
     assert_eq!(req.directives[1].origin, DirectiveOrigin::MidTurnContext);
-    // #3084: global scope stripped on mid-turn directive
     assert_eq!(
         req.directives[1]
             .cache_control
@@ -121,7 +115,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
 
     req.items = vec![
         FlatItem::user_text(0, "Inspect files"),
-        // Nameless call -> must be dropped along with its matching result
         FlatItem {
             turn_index: 99,
             role: FlatRole::Assistant,
@@ -137,7 +130,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
             is_system_context: false,
             readonly_protected: false,
         },
-        // Split assistant tool call #1 (missing ID + empty args_json)
         FlatItem {
             turn_index: 10,
             role: FlatRole::Assistant,
@@ -153,7 +145,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
             is_system_context: false,
             readonly_protected: false,
         },
-        // Split assistant tool call #2 (missing ID, unpaired -> must synthesize ToolResult)
         FlatItem {
             turn_index: 11,
             role: FlatRole::Assistant,
@@ -169,7 +160,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
             is_system_context: false,
             readonly_protected: false,
         },
-        // Result for nameless call -> dropped
         FlatItem {
             turn_index: 12,
             role: FlatRole::User,
@@ -187,7 +177,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
             is_system_context: false,
             readonly_protected: false,
         },
-        // Gemini mis-tagged `functionResponse` under `Assistant` with missing call_id -> coerced to `User` & FIFO paired to `Read`
         FlatItem {
             turn_index: 13,
             role: FlatRole::Assistant,
@@ -205,7 +194,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
             is_system_context: false,
             readonly_protected: false,
         },
-        // Orphan ToolResult with unknown ID -> downgraded to Text
         FlatItem {
             turn_index: 14,
             role: FlatRole::User,
@@ -227,13 +215,6 @@ fn invariant_2_pairs_tools_fifo_merges_split_calls_coerces_gemini_and_repairs_or
 
     req.after_parse();
 
-    // Expected items:
-    // [0] User("Inspect files") - turn 0
-    // [1] Assistant ToolCall("Read", call_auto_1, "{}") - turn 1
-    // [2] Assistant ToolCall("Bash", call_auto_2, "{\"cmd\":\"ls\"}") - turn 1 (merged!)
-    // [3] User ToolResult("Read", call_auto_1) - turn 2 (coerced to User!)
-    // [4] User synthetic ToolResult("Bash", call_auto_2, is_error=true) - turn 2
-    // [5] User downgraded Text("[tool_result (Grep)]: stray output") - turn 2
     assert_eq!(req.items.len(), 6);
     assert_eq!(req.items[0].turn_index, 0);
     assert_eq!(req.items[1].turn_index, 1);
@@ -313,7 +294,6 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
     ));
 
     req.directives = vec![
-        // Official top-level boilerplate keeps `scope: "global"`
         SystemDirective {
             origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
             role_hint: DirectiveRole::System,
@@ -323,7 +303,6 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
             cache_control: Some(CacheControlMark::global_one_hour()),
             turn_controls: None,
         },
-        // Third-party custom system has `scope: "global"` stripped (#3084) + `[undefined]` cleaned
         SystemDirective {
             origin: DirectiveOrigin::CustomSystem,
             role_hint: DirectiveRole::System,
@@ -383,11 +362,9 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
     ];
     req.after_parse();
 
-    // Invariant 3: OpenAiChat -> last_is_turn = true & has_client_cache_marks = true
     assert!(req.semantics.last_is_turn);
     assert!(req.semantics.has_client_cache_marks);
 
-    // Invariant 4: official keeps global, custom strips global
     assert_eq!(
         req.directives[0]
             .cache_control
@@ -407,12 +384,10 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
         "Follow rules. Keep ```[undefined]``` intact."
     );
 
-    // Pure "[undefined]" item dropped -> 4 items remain
     assert_eq!(req.items.len(), 4);
     assert_eq!(req.items[0].cache_scope, None);
     assert_eq!(req.items[0].cache_ttl, Some(CacheTtl::OneHour));
 
-    // Pasted content inside real_user kept `[undefined]` untouched while outer `[undefined]` was scrubbed
     assert_eq!(
         req.first_real_user_text_for_fp3(),
         Some(
@@ -420,7 +395,6 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
         )
     );
 
-    // Invariant 5: pure `<pasted_content>` and `Media` marked readonly_protected, remote image flagged
     assert!(req.items[2].readonly_protected);
     assert!(req.items[3].readonly_protected);
     assert!(req.facts.has_media);
@@ -442,16 +416,13 @@ fn reminder_wrapper_detects_bare_and_cc_2_1_337_hex_id_idempotently() {
     let (w_id, inner_id) = ReminderWrapper::detect_and_unwrap(&id_wrapped);
     assert_eq!(w_id, ReminderWrapper::IdSystemReminder(hex_id.to_owned()));
     assert_eq!(inner_id, "Project rule B");
-    // Already wrapped -> idempotent no-op
     assert_eq!(w_id.wrap_idempotent(&id_wrapped, true), id_wrapped);
 
-    // Mismatched closing hex ID must NOT unwrap
     let mismatched =
         "<system-reminder id=\"0123456789abcdef\">body</system-reminder id=\"ffffffffffffffff\">";
     let (w_mis, _) = ReminderWrapper::detect_and_unwrap(mismatched);
     assert_eq!(w_mis, ReminderWrapper::Plain);
 
-    // Plain input wraps once with CC 2.1.337 override preamble
     let freshly_wrapped = w_id.wrap_idempotent("Custom system prompt", true);
     assert!(freshly_wrapped.starts_with(&format!("<system-reminder id=\"{hex_id}\">\n")));
     assert!(freshly_wrapped.contains(CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE));
@@ -460,11 +431,6 @@ fn reminder_wrapper_detects_bare_and_cc_2_1_337_hex_id_idempotently() {
         freshly_wrapped
     );
 
-    // Regression (#43 P2-4 & #46):
-    // 1) Sibling `<system-reminder>A</system-reminder><system-reminder>B</system-reminder>` stays `Plain`
-    //    (depth drops to 0 mid-string) and is NOT double-wrapped.
-    // 2) Legitimately nested `<system-reminder>\n<system-reminder>\nA\n</system-reminder>\n</system-reminder>`
-    //    unwraps cleanly as `BareSystemReminder` (depth `1 -> 2 -> 1`, never 0 mid-string) without dangling close tags!
     let concat_rem = "<system-reminder>A</system-reminder>\n<system-reminder>B</system-reminder>";
     let (w_concat, inner_concat) = ReminderWrapper::detect_and_unwrap(concat_rem);
     assert_eq!(w_concat, ReminderWrapper::Plain);
@@ -505,7 +471,6 @@ fn attempt_draft_cow_and_attempt_id_map_guarantee_zero_cross_attempt_pollution()
 
     let shared = Arc::new(req.clone());
 
-    // Attempt 1 mutates draft heavily (simulating slot A / Gemini failover attempt)
     let mut attempt1 = AttemptDraft::from_shared(Arc::clone(&shared));
     assert!(attempt1.is_unmodified());
     attempt1.set_effective_model("gemini-2.5-pro");
@@ -542,12 +507,10 @@ fn attempt_draft_cow_and_attempt_id_map_guarantee_zero_cross_attempt_pollution()
             .unmask_redacted_text("Token is [REDACTED_KEY_1]"),
         "Token is sk-super-secret-value"
     );
-    // Security rule: Debug output of AttemptIdMap must NEVER leak raw secrets
     let dbg_str = format!("{:?}", attempt1.id_map);
     assert!(!dbg_str.contains("sk-super-secret-value"));
     assert!(dbg_str.contains("<1 redacted>"));
 
-    // Attempt 2 starts from the exact same `Arc<NormalizedFlatRequest>` -> 100% clean!
     let attempt2 = AttemptDraft::from_shared(Arc::clone(&shared));
     assert!(attempt2.is_unmodified());
     assert_eq!(attempt2.effective_model(), "claude-sonnet-4-6");
@@ -632,7 +595,6 @@ fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() 
 
     let shared = Arc::new(req);
 
-    // 1) `system_context_only()` touches only directive + `is_system_context` item
     let mut draft_sys = AttemptDraft::from_shared(Arc::clone(&shared));
     let changed_sys = FlatTextVisitor::new(TextVisitorScope::system_context_only()).visit_draft(
         &mut draft_sys,
@@ -646,7 +608,6 @@ fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() 
     );
     assert_eq!(changed_sys, 1);
 
-    // 2) `leading_only()` freezes post-assistant turns while shielding code fences & pasted_content
     let mut draft_lead = AttemptDraft::from_shared(Arc::clone(&shared));
     FlatTextVisitor::new(TextVisitorScope::leading_only()).visit_draft(&mut draft_lead, |_, s| {
         if s.contains("BRAND") {
@@ -669,7 +630,6 @@ fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() 
         }
         other => panic!("unexpected block: {other:?}"),
     }
-    // Media base64, signed thinking, Turn 2 user text, tool name & schema are 100% untouched
     match &draft_lead.items()[2].block {
         FlatBlock::Media(m) => {
             assert_eq!(
@@ -698,7 +658,6 @@ fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() 
         other => panic!("unexpected block: {other:?}"),
     }
 
-    // 3) `tools_only()` mutates `tools[].description` only, leaving `name` and `input_schema` untouched
     let mut draft_tools = AttemptDraft::from_shared(Arc::clone(&shared));
     let tool_edits = FlatTextVisitor::new(TextVisitorScope::tools_only())
         .visit_draft(&mut draft_tools, |_, s| {
@@ -767,7 +726,6 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             index: 2,
             signature: sig.clone(),
         },
-        // Zero-arg tool emitting an empty `""` delta (#2101)
         FlatStreamEvent::ToolCallStart {
             index: 3,
             call_id: "toolu_feistel_1".to_owned(),
@@ -785,7 +743,6 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             index: 3,
             call_id: Some("toolu_feistel_1".to_owned()),
         },
-        // Nameless tool call -> must be filtered out
         FlatStreamEvent::ToolCallStart {
             index: 4,
             call_id: "toolu_nameless".to_owned(),
@@ -825,7 +782,6 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
             output_tokens: Some(42),
             ..FlatUsage::default()
         }),
-        // Upstream sent EndTurn despite emitting a tool call -> collector promotes to ToolUse
         FlatStreamEvent::Stop {
             reason: FlatStopReason::EndTurn,
             stop_sequence: None,
@@ -863,7 +819,6 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         other => panic!("expected restored zero-arg ToolCall, got {other:?}"),
     }
 
-    // Truncated stream (missing ToolCallEnd) must fail closed
     let mut truncated = FlatResultCollector::new();
     truncated.push(FlatStreamEvent::ToolCallStart {
         index: 0,
@@ -883,7 +838,6 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         Err(IrError::TruncatedStream(_))
     ));
 
-    // Error event must fail closed
     let mut errored = FlatResultCollector::new();
     errored.push(FlatStreamEvent::Error(CanonicalStreamError {
         code: CompactString::const_new("overloaded_error"),
@@ -902,7 +856,6 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
 fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector_preserves_sealed_thinking()
  {
     let mut id_map = AttemptIdMap::new();
-    // Cyclic / chained collisions across SHAs, virtual paths, and redaction placeholders.
     id_map.record_git_sha("bbbb2222", "aaaa1111");
     id_map.record_git_sha("cccc3333", "bbbb2222");
     id_map.record_path_mapping("/tmp/work", "/srv/slot/workspace");
@@ -910,7 +863,6 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
     id_map.record_redaction("[REDACTED_OUTER_1]", "literal-[REDACTED_INNER_2]-payload");
     id_map.record_redaction("[REDACTED_INNER_2]", "SHOULD_NOT_EXPAND");
 
-    // Wildcard tool param fallback + stale overwrite cleanup.
     id_map.record_tool_param_name("*", "toolSummary", "_kin_tool_summary");
     id_map.record_tool_param_name("bash", "cwd", "workdir_old");
     id_map.record_tool_param_name("bash", "cwd", "workdir_new");
@@ -1074,8 +1026,6 @@ fn caller_cwd_validate_and_extract_match_shared_golden_fixture() {
             "extract_caller_cwd_from_json_body mismatch on golden case `{name}`"
         );
 
-        // Mirror the JSON body into an AttemptDraft to prove 100% parity between
-        // JSON-body extraction and IR AttemptDraft extraction.
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-4-6",
@@ -1170,7 +1120,6 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
     );
     assert_eq!(detect_cwd_os_family("/workspace/neutral"), None);
 
-    // Same OS -> None (no virtualization needed)
     assert_eq!(
         derive_cross_os_virtual_cwd("/home/carol/service", CwdOsFamily::Linux, None),
         None
@@ -1184,7 +1133,6 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
         None
     );
 
-    // macOS / Windows -> Linux slot (with custom effective_work_root and stale non-Linux root fallback)
     assert_eq!(
         derive_cross_os_virtual_cwd(
             "/Users/alice/My Repo!",
@@ -1204,7 +1152,6 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
         Some("/home/user/work/win-app")
     );
 
-    // Linux -> virtual darwin / win32 slots
     assert_eq!(
         derive_cross_os_virtual_cwd(
             "/home/carol/api-server",
@@ -1224,7 +1171,6 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
         Some(r"C:\Users\slotdev\work\api-server")
     );
 
-    // Non-ASCII basename produces deterministic ASCII fallback slug
     let derived_unicode = derive_cross_os_virtual_cwd(
         "/Users/alice/项目",
         CwdOsFamily::Linux,
@@ -1246,13 +1192,11 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
         detect_cwd_os_family(r"c:\users\bob\win-app"),
         Some(CwdOsFamily::Win32)
     );
-    // P2-2: `/users/...` matches Darwin case-insensitively (aligned with CRAG `alignCallerCwdToMachineProfileJs`).
     assert_eq!(
         detect_cwd_os_family("/users/alice/my-repo"),
         Some(CwdOsFamily::Darwin)
     );
     assert_eq!(detect_cwd_os_family("/users"), Some(CwdOsFamily::Darwin));
-    // JSON-safe restoration escapes Windows backslashes and normalizes cross-OS suffix separators
     let mut id_map = AttemptIdMap::new();
     id_map.record_path_mapping(r"C:\Users\bob\win-app", "/home/dev/work/win-app");
     assert_eq!(
@@ -1264,14 +1208,12 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
     let parsed: serde_json::Value = serde_json::from_str(&restored_json).expect("valid JSON");
     assert_eq!(parsed["file_path"], r"C:\Users\bob\win-app\src\lib.rs");
 
-    // UNC path and quote characters in client path escape validly in JSON restoration (B3)
     let mut unc_map = AttemptIdMap::new();
     unc_map.record_path_mapping(r"\\srv\share\proj", "/home/dev/work/proj");
     let unc_json = unc_map.restore_virtual_paths_in_json(r#"{"p":"/home/dev/work/proj/a/b.rs"}"#);
     let parsed_unc: serde_json::Value = serde_json::from_str(&unc_json).expect("valid UNC JSON");
     assert_eq!(parsed_unc["p"], r"\\srv\share\proj\a\b.rs");
 
-    // Reverse path aliases keep primary forward mapping intact while restoring all upstream variants
     let mut win_slot_map = AttemptIdMap::new();
     win_slot_map.record_path_mapping("/home/carol/app", r"C:\Users\slot\work\app");
     win_slot_map.record_reverse_path_alias(r"C:\\Users\\slot\\work\\app", "/home/carol/app");
@@ -1306,8 +1248,6 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
     let mut id_map = AttemptIdMap::new();
     id_map.record_path_mapping("/Users/alice/app", "/home/slot/app");
 
-    // Sibling prefix `/home/slot/apple/src/main.rs` MUST remain intact while
-    // `/home/slot/app/src/main.rs` restores cleanly in the same string.
     assert_eq!(
         id_map.restore_virtual_paths_in_text(
             "Compare /home/slot/apple/src/main.rs and /home/slot/app/src/main.rs"
@@ -1324,7 +1264,6 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
         ),
         r#"{"sibling":"/home/slot/apple/src/main.rs","target":"/Users/alice/app/src/main.rs"}"#
     );
-    // Preceding identifier / URL scheme guards stay intact too.
     assert_eq!(
         id_map.restore_virtual_paths_in_text("https:///home/slot/app/src/main.rs"),
         "https:///home/slot/app/src/main.rs"
@@ -1334,7 +1273,6 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
         "prefix_/home/slot/app/src/main.rs"
     );
 
-    // Prose punctuation & markup delimiters restore cleanly, while segment continuations stay guarded.
     assert_eq!(
         id_map.restore_virtual_paths_in_text(
             "Updated /home/slot/app. See /home/slot/app.\nAlso /home/slot/app... <cwd>/home/slot/app</cwd> **/home/slot/app** |/home/slot/app| /home/slot/app?q=1 /home/slot/app! /home/slot/app&a /home/slot/app#h /home/slot/app=1"
@@ -1348,8 +1286,6 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
         "/home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app.rs"
     );
 
-    // Shorter-key fallback: when `/home/slot/app` fails trailing boundary on `/home/slot/apple/x`,
-    // fall back to shorter registered prefix `/home/slot` -> `/Users/alice`.
     let mut nested = AttemptIdMap::new();
     nested.record_path_mapping("/Users/alice/my-app", "/home/slot/app");
     nested.record_path_mapping("/Users/alice", "/home/slot");
@@ -1364,7 +1300,6 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
     assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/app."));
     assert!(!nested.is_incomplete_virtual_path_prefix("/home/slot/app/"));
 
-    // Cross-OS prose punctuation + shorter-key fallback (Linux slot -> Win32 caller).
     let mut win_map = AttemptIdMap::new();
     win_map.record_path_mapping(r"C:\Users\bob\win-repo", "/home/kvmdev/work/win-repo");
     win_map.record_path_mapping(r"C:\Users\bob", "/home/kvmdev/work");
@@ -1392,7 +1327,6 @@ fn bare_cwd_key_counts_only_inside_an_environment_section() {
             "{text:?}"
         );
     }
-    // Every labelled tier still wins over a bare `cwd:` line.
     let labelled = format!("{}\n - Working directory: /home/localuser/other", env("\n"));
     assert_eq!(
         extract_caller_cwd_from_texts(&[&labelled]).as_deref(),
@@ -1420,14 +1354,12 @@ fn bare_cwd_key_ignores_code_fences_and_unclosed_env_tags() {
         format!("# Environment\n - Platform: linux\n```yaml\ncwd: {p}\n```"),
         format!("Notes\n<env>\ncwd: {p}\nrun: make"),
         format!("Intro\n<env>\n# Project\n - cwd: {p}"),
-        // A shorter or different closer does not end the fence; an unclosed fence runs to the end.
         format!("````\n```\n# Environment\ncwd: {p}\n````"),
         format!("```\n# Environment\ncwd: {p}\n~~~"),
         format!("<env>\n```\n</env>\n```\ncwd: {p}"),
     ] {
         assert_eq!(extract_caller_cwd_from_texts(&[&text]), None, "{text:?}");
     }
-    // Real sections around a closed fence still count.
     for text in [
         format!("```sh\nmake\n```\n# Environment\n - cwd: {p}"),
         format!("<ENV>\nPlatform: linux\ncwd: {p}\n</ENV>"),
@@ -1455,8 +1387,6 @@ fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
         ".claude/projects/-home-techacc-demo",
     );
 
-    // Remote URLs (including IPv6 `[::1]`, `key=https://...`, and double-slash paths) and
-    // invalid preceding `/`, `\`, `-` boundaries MUST NOT be rewritten.
     for untouched in [
         "https://[::1]/home/techacc/main.rs",
         "http://[::1]:8080/home/techacc/main.rs",
@@ -1482,7 +1412,6 @@ fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
             untouched,
             "must leave untouched: {untouched}"
         );
-        // 1-byte streaming parity for every untouched boundary case.
         let mut r = StreamingPathAndShaRestorer::new();
         let mut streamed = String::new();
         for ch in untouched.chars() {
@@ -1495,8 +1424,6 @@ fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
         );
     }
 
-    // Valid `file://` URI links, relative `~/.claude/projects/...`, unified-diff line-start `-`,
-    // and JSON newline escapes restore cleanly (including across 1-byte streaming splits).
     assert_eq!(
         id_map.restore_virtual_paths_in_text("[main.rs](file:///home/techacc/main.rs)"),
         "[main.rs](file:///C:/Users/admin/main.rs)"
@@ -1526,8 +1453,6 @@ fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
         r#"{"text":"https://[::1]/home/techacc\nC:\\Users\\admin\\main.rs","diff":"-C:\\Users\\admin\\old.rs\n-C:\\Users\\admin\\old2.rs","cmd":"rm -/home/techacc/keep"}"#
     );
 
-    // Cyclic collision streaming regression: restored client path `/home/techacc` MUST NEVER be
-    // re-held or double-rewritten into `C:\Users\admin` on subsequent chunks!
     let mut collide_map = AttemptIdMap::new();
     collide_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
     collide_map.record_path_mapping("/home/techacc", "/home/techacc-u2");
@@ -1538,9 +1463,6 @@ fn restore_virtual_paths_rejects_remote_urls_and_invalid_prefix_boundaries() {
     col_out.push_str(&col_r.flush(&collide_map, false));
     assert_eq!(col_out, "See /home/techacc/foo/bar.rs\n");
 
-    // Even without an explicit `file://` reverse alias, cross-OS Windows mapping must NEVER mangle
-    // `file:///home/techacc/main.rs` into `file://C:\Users\admin\main.rs`, whereas same-OS POSIX
-    // `file:///home/slot/app` still restores cleanly.
     let mut cross_no_uri = AttemptIdMap::new();
     cross_no_uri.record_path_mapping(r"C:\Users\admin", "/home/techacc");
     assert_eq!(
@@ -1560,7 +1482,6 @@ fn apply_reverse_mappings_restores_responses_local_tool_items_only() {
     let mut id_map = AttemptIdMap::new();
     id_map.record_path_mapping(r"C:\Users\admin", "/home/techacc");
 
-    // 1. `ResponsesCallbackItemAdded` (`shell_call`) restores `action` while keeping identifiers intact.
     let mut added_shell = FlatStreamEvent::SealedThinking {
         index: 0,
         sealed: SealedBlob::ResponsesCallbackItemAdded {
@@ -1592,8 +1513,6 @@ fn apply_reverse_mappings_restores_responses_local_tool_items_only() {
         r"cat C:\Users\admin\repo\main.rs"
     );
 
-    // 2. `Opaque(OpenAiResponses)` for `local_shell_call`, `apply_patch_call`, and `*_output`
-    //    (including embedded JSON string in `local_shell_call_output.output`).
     for (mut payload, check_ptr, expected) in [
         (
             json!({
@@ -1692,7 +1611,6 @@ fn apply_reverse_mappings_restores_responses_local_tool_items_only() {
         let _ = &mut payload;
     }
 
-    // 3. Hosted / encrypted opaque items MUST remain 100% untouched.
     for hosted in [
         json!({"type": "compaction", "encrypted_content": "/home/techacc/secret"}),
         json!({"type": "reasoning", "encrypted_content": "/home/techacc/enc"}),
@@ -1727,9 +1645,6 @@ fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
     id_map.record_redaction("[REDACTED_SECRET_1]", "sk-live-secret-999");
     id_map.record_git_sha("deadbeef1234567890", "aaaa11112222333344");
 
-    // 1. `server_tool_use` and `mcp_tool_use` restore paths, SHAs, redactions, and embedded JSON
-    //    inside `input` while keeping `id` (mapped via tool_ids), `type`, `name`, `server_name`,
-    //    and `signature` untouched.
     let mut stu = FlatStreamEvent::SealedThinking {
         index: 0,
         sealed: SealedBlob::Opaque {
@@ -1793,8 +1708,6 @@ fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
     assert_eq!(mtu_out["server_name"], "fs_/home/techacc");
     assert_eq!(mtu_out["input"]["path"], r"C:\Users\admin\repo\config.toml");
 
-    // 2. All 4 `*_tool_result` block types restore `content` while keeping IDs, `type`,
-    //    `file_id`, `file_type`, `error_code`, and base64 `data` untouched.
     for (payload, ptr, expected) in [
         (
             json!({
@@ -1901,7 +1814,6 @@ fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
         }
     }
 
-    // 2b. `code_execution_tool_result` error variant preserves `type` and `error_code`.
     let err_blk = json!({
         "type": "code_execution_tool_result",
         "tool_use_id": "srvtoolu_up_1",
@@ -1937,7 +1849,6 @@ fn apply_reverse_mappings_restores_anthropic_opaque_tool_blocks_only() {
         "/home/techacc/execution_time_exceeded"
     );
 
-    // 3. Non-tool / encrypted / hosted opaque blocks MUST remain 100% untouched.
     for sealed_blk in [
         json!({"type": "compaction", "content": "summary /home/techacc/secret"}),
         json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": {"type": "advisor_redacted_result", "encrypted_content": "/home/techacc/enc"}}),
