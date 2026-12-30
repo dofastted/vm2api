@@ -258,7 +258,6 @@ jobs:
         run: |
           cargo nextest archive --workspace --locked --archive-file /tmp/nextest-archive.tar.zst
           ls -lh /tmp/nextest-archive.tar.zst
-          cargo nextest list --archive-file /tmp/nextest-archive.tar.zst --workspace-remap . --list-type binaries-only
       - name: workspace doc-tests
         env: *rust-build-env
         run: cargo test --workspace --locked --doc --no-fail-fast
@@ -331,6 +330,8 @@ jobs:
           test "$locks" = 512
           cargo-nextest nextest run \
             --archive-file /tmp/nextest-archive.tar.zst \
+            --extract-to . \
+            --extract-overwrite \
             --workspace-remap . \
             --no-fail-fast \
             --retries 0 \
@@ -389,22 +390,17 @@ jobs:
           VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
           QUOTA_AFTER_WORKSPACE: '1'
         run: |
-          mkdir -p /tmp/nextest-extract
-          tar --zstd -xf /tmp/nextest-archive.tar.zst -C /tmp/nextest-extract
+          tar --zstd -xf /tmp/nextest-archive.tar.zst --wildcards \
+            'target/nextest/binaries-metadata.json' \
+            'target/debug/deps/gateway_store-*'
           QUOTA_TEST_BIN=$(python3 - <<'PY'
           import json, os
-          meta = json.load(open('/tmp/nextest-extract/target/nextest/binaries-metadata.json'))
-          matches = []
-          for bid, info in meta.get('rust-binaries', {}).items():
-              if info.get('kind') == 'lib' and info.get('binary-name') in ('gateway-store', 'gateway_store'):
-                  p = info['binary-path']
-                  for base in ('/tmp/nextest-extract', '/tmp/nextest-extract/target'):
-                      cand = p if os.path.isabs(p) else os.path.join(base, p)
-                      if os.path.isfile(cand):
-                          matches.append(cand)
-                          break
-          assert len(matches) == 1, f"expected 1 gateway-store lib binary, got {matches}"
-          print(matches[0])
+          meta = json.load(open('target/nextest/binaries-metadata.json'))
+          info = meta['rust-binaries']['gateway-store']
+          p = info['binary-path']
+          cand = p if os.path.isfile(p) else os.path.join('target', p)
+          assert os.path.isfile(cand), f"missing {cand} (raw={p})"
+          print(cand)
           PY
           )
           test -x "$QUOTA_TEST_BIN"
