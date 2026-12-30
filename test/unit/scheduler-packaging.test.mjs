@@ -326,3 +326,62 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
     /HTTP 500/,
   )
 })
+
+test('dev push cache-warming jobs share exact rust-cache keys without entering ci.needs or stamping receipts', () => {
+  const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
+  const extractJob = (jobId) => {
+    const re = new RegExp(`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:\\n|(?![\\s\\S]))`, 'm')
+    const m = ciYml.match(re)
+    assert.ok(m, `missing job block: ${jobId}`)
+    return m[1]
+  }
+
+  const ciJob = extractJob('ci')
+  const needsLine = ciJob.match(/^\s+needs:\s*\[([^\]]+)\]/m)
+  assert.ok(needsLine, 'ci job should declare needs')
+  const ciNeeds = needsLine[1].split(',').map((s) => s.trim())
+  assert.ok(!ciNeeds.includes('rust-cache-warm-test'), 'ci.needs must not include rust-cache-warm-test')
+  assert.ok(!ciNeeds.includes('rust-cache-warm-lint'), 'ci.needs must not include rust-cache-warm-lint')
+
+  const rustLint = extractJob('rust-lint')
+  const rustTest = extractJob('rust-test')
+  const rustQuota = extractJob('rust-test-quota')
+  const rustGateway = extractJob('rust-gateway')
+  const warmTest = extractJob('rust-cache-warm-test')
+  const warmLint = extractJob('rust-cache-warm-lint')
+
+  // Key and env parity across consumers and dev warmers.
+  for (const [label, block] of [
+    ['rust-test', rustTest],
+    ['rust-test-quota', rustQuota],
+    ['rust-gateway', rustGateway],
+    ['rust-cache-warm-test', warmTest],
+  ]) {
+    assert.match(block, /shared-key:\s*rust-d0-mold-v2/, `${label} must use shared-key rust-d0-mold-v2`)
+    assert.match(block, /env:\s*[&*]rust-build-env/, `${label} must use rust-build-env`)
+  }
+  for (const [label, block] of [
+    ['rust-lint', rustLint],
+    ['rust-cache-warm-lint', warmLint],
+  ]) {
+    assert.match(block, /shared-key:\s*rust-lint/, `${label} must use shared-key rust-lint`)
+    assert.match(block, /env:\s*[&*]rust-env/, `${label} must use rust-env`)
+  }
+
+  // Dev-push scoping, lookup-only fast path, compile-only warming, and zero receipt stamping.
+  for (const [label, block, reuseOutput, warmCmd] of [
+    ['rust-cache-warm-test', warmTest, 'rust_test_reuse_run', /cargo test --workspace --locked --no-run/],
+    ['rust-cache-warm-lint', warmLint, 'rust_lint_reuse_run', /cargo clippy --workspace --all-targets --locked/],
+  ]) {
+    assert.match(
+      block,
+      /github\.event_name == 'push' && github\.ref == 'refs\/heads\/dev'/,
+      `${label} must only run on dev push`,
+    )
+    assert.ok(block.includes(`needs.changes.outputs.${reuseOutput} == ''`), `${label} must skip when fresh job saves`)
+    assert.match(block, /lookup-only:\s*true/, `${label} must probe cache with lookup-only`)
+    assert.match(block, /steps\.probe\.outputs\.cache-hit != 'true'/, `${label} must skip compile on exact hit`)
+    assert.match(block, warmCmd, `${label} must compile/check only without running tests`)
+    assert.doesNotMatch(block, /upload-artifact|rust-pass-v1-/, `${label} must never upload pass receipts`)
+  }
+})

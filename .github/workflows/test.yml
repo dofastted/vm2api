@@ -255,13 +255,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
-      # rust-cache includes the job ID in its key by default.
+      # rust-cache uses shared-key so rust-lint and rust-cache-warm-lint share the exact same key.
       - &rust-cache
         uses: Swatinem/rust-cache@v2
         env: &rust-env
           RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: .
+          shared-key: rust-lint
           save-if: ${{ needs.changes.outputs.rust_cache_write }}
       - run: cargo fmt --check
         env: *rust-env
@@ -341,7 +342,7 @@ jobs:
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
         with:
           workspaces: .
-          shared-key: rust-d0-mold
+          shared-key: rust-d0-mold-v2
           save-if: ${{ needs.changes.outputs.rust_cache_write && matrix.save_cache == 'true' }}
       - name: workspace shard tests with PostgreSQL 18 (${{ matrix.shard }})
         env:
@@ -402,7 +403,7 @@ jobs:
         env: *rust-build-env
         with:
           workspaces: .
-          shared-key: rust-d0-mold
+          shared-key: rust-d0-mold-v2
           save-if: false
       # Runs in parallel with the workspace shards, compiling only gateway-store --lib;
       # covers fault injection, ignored recovery/permit suites, and Redis.
@@ -457,7 +458,7 @@ jobs:
         env: *rust-build-env
         with:
           workspaces: .
-          shared-key: rust-d0-mold
+          shared-key: rust-d0-mold-v2
           save-if: false
       - run: cargo build --locked --bin kin-gateway
         env: *rust-build-env
@@ -651,6 +652,75 @@ jobs:
           for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$WEB_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done
+
+  # Keep refs/heads/dev shared Rust caches warm even when B2 reuses a PR's verified
+  # pass (skipping rust-test / rust-lint on dev push). Intentionally NOT in `ci.needs`
+  # so cache warming never blocks or fails the required check and never stamps receipts.
+  rust-cache-warm-test:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && !(needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_test_reuse_run == '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: probe rust-d0-mold-v2 cache on dev
+        id: probe
+        uses: Swatinem/rust-cache@v2
+        env: *rust-build-env
+        with:
+          workspaces: .
+          shared-key: rust-d0-mold-v2
+          lookup-only: true
+          save-if: false
+      - uses: taiki-e/install-action@v2
+        if: steps.probe.outputs.cache-hit != 'true'
+        with:
+          tool: mold
+      - name: restore fallback and save rust-d0-mold-v2 cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        env: *rust-build-env
+        with:
+          workspaces: .
+          shared-key: rust-d0-mold-v2
+          save-if: true
+      - name: warm rust-d0-mold-v2 dependencies (compile only)
+        if: steps.probe.outputs.cache-hit != 'true'
+        env: *rust-build-env
+        run: cargo test --workspace --locked --no-run
+
+  rust-cache-warm-lint:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && !(needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_lint_reuse_run == '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - name: probe rust-lint cache on dev
+        id: probe
+        uses: Swatinem/rust-cache@v2
+        env: *rust-env
+        with:
+          workspaces: .
+          shared-key: rust-lint
+          lookup-only: true
+          save-if: false
+      - name: restore fallback and save rust-lint cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        env: *rust-env
+        with:
+          workspaces: .
+          shared-key: rust-lint
+          save-if: true
+      - name: warm rust-lint dependencies (check only)
+        if: steps.probe.outputs.cache-hit != 'true'
+        env: *rust-env
+        run: cargo clippy --workspace --all-targets --locked
 
   arm64-native-cli:
     if: github.event_name == 'workflow_dispatch' && inputs.arm64
