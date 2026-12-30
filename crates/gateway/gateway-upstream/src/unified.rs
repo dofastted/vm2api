@@ -659,6 +659,7 @@ impl FailoverRunner {
             gemini_ban_model,
             gemini_ban_session_id,
             gemini_system_prefix_key,
+            mut pending_context_baseline,
         } = match self
             .run_pre_dispatch_ingress(
                 &ctx,
@@ -4482,8 +4483,19 @@ impl FailoverRunner {
                                     // request clock (queue wait + earlier attempts + the whole response).
                                     // Report no TTFT, so a long non-streaming job cannot look like a slow
                                     // node in the quality EWMA and trip the sticky escape.
+                                    let history_restored =
+                                        history.as_ref().is_some_and(|ticket| ticket.restored);
                                     if let Some(ticket) = history.take() {
                                         ticket.commit(native.usage);
+                                    }
+                                    if let Some(ctx_base) = pending_context_baseline.take() {
+                                        ctx_base.commit(
+                                            native.usage,
+                                            native.message_id.as_deref(),
+                                            native.web_search_requests > 0
+                                                || native.usage_iterations.is_some(),
+                                            history_restored,
+                                        );
                                     }
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
@@ -4748,8 +4760,20 @@ impl FailoverRunner {
                                 // request clock (queue wait + earlier attempts + the whole response).
                                 // Report no TTFT, so a long non-streaming job cannot look like a slow
                                 // node in the quality EWMA and trip the sticky escape.
+                                let history_restored =
+                                    history.as_ref().is_some_and(|ticket| ticket.restored);
                                 if let Some(ticket) = history.take() {
                                     ticket.commit(collected.usage);
+                                }
+                                if let Some(ctx_base) = pending_context_baseline.take() {
+                                    ctx_base.commit(
+                                        collected.usage,
+                                        Some(collected.message_id.as_str())
+                                            .filter(|s| !s.is_empty()),
+                                        extra_billing.web_search_requests > 0
+                                            || !extra_billing.advisor_usage.is_empty(),
+                                        history_restored,
+                                    );
                                 }
                                 if target_channel == TargetChannel::CodexOAuth {
                                     stream_tasks::clear_codex_zero_output_stalls(
@@ -5901,6 +5925,7 @@ impl FailoverRunner {
                                 delivery_mode,
                                 quota_hdrs,
                                 pending_read,
+                                pending_context_baseline: pending_context_baseline.take(),
                                 raw_persona_hide,
                                 guard_400,
                                 inbound_json,
@@ -6620,6 +6645,7 @@ impl FailoverRunner {
                             framer,
                             utf8_rem,
                             pending_read,
+                            pending_context_baseline: pending_context_baseline.take(),
                             base_items,
                             base_custom_call_ids,
                             stream_custom_tool_names,

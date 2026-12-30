@@ -881,6 +881,16 @@ async fn anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_
 }
 
 #[tokio::test]
+async fn pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery().await;
+}
+
+#[tokio::test]
 async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
  {
     inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;

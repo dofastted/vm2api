@@ -464,6 +464,34 @@ impl ControlPlaneRuntime {
             }));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
+        {
+            let ps_for_ctx = Arc::clone(&policy_store);
+            let gpt_for_ctx = Arc::clone(&gpt_policy);
+            let _ = wired.dataplane.failover.model_context_window.set(Arc::new(
+                move |family, raw_model, wants_1m| match family {
+                    scheduler_proto::ModelFamily::Claude => {
+                        gateway_upstream::context_limit::resolve_claude_context_window_from_doc(
+                            &ps_for_ctx.claude_doc(),
+                            raw_model,
+                            wants_1m,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Gemini => {
+                        gateway_upstream::context_limit::resolve_gemini_context_window_from_doc(
+                            &ps_for_ctx.gemini_doc(),
+                            raw_model,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Openai => {
+                        gateway_upstream::context_limit::resolve_openai_context_window_from_doc(
+                            &gpt_for_ctx.policy(),
+                            raw_model,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Other => None,
+                },
+            ));
+        }
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 
         // 3. Shared `UsageDeps` with `GatewayPriceEngine`, PR #4294 `codex_metrics`, and live

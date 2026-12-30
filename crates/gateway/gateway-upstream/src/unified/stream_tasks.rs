@@ -177,6 +177,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) delivery_mode: SseMode,
     pub(super) quota_hdrs: Option<QuotaHeaders>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) raw_persona_hide: Option<PersonaHideConfig>,
     pub(super) guard_400: Option<super::refusal::Upstream400Guard>,
     pub(super) inbound_json: Option<Arc<Value>>,
@@ -249,6 +250,7 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         delivery_mode,
         quota_hdrs,
         pending_read,
+        pending_context_baseline,
         raw_persona_hide,
         guard_400,
         inbound_json,
@@ -600,10 +602,26 @@ async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         }
         // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
         // penalize the node that served the stream.
+        let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
         if outcome.as_ref().is_some_and(|o| o.terminal_verified)
             && let Some(ticket) = history
         {
             ticket.commit(raw_history_usage);
+        }
+        if outcome.as_ref().is_some_and(|o| o.terminal_verified)
+            && let Some(ctx_base) = pending_context_baseline
+        {
+            let has_multi_iter = outcome.as_ref().is_some_and(|o| {
+                o.web_search_requests > 0
+                    || o.usage_iterations.as_ref().is_some_and(|i| !i.is_empty())
+            }) || telemetry.observed_extra_billing.web_search_requests > 0
+                || !telemetry.observed_extra_billing.advisor_usage.is_empty();
+            ctx_base.commit(
+                raw_history_usage,
+                outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+                has_multi_iter,
+                history_restored,
+            );
         }
         let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
@@ -842,6 +860,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) framer: Utf8SseFrameDecoder,
     pub(super) utf8_rem: Vec<u8>,
     pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) pending_context_baseline: Option<crate::context_limit::PendingContextBaseline>,
     pub(super) base_items: Vec<FlatItem>,
     pub(super) base_custom_call_ids: BTreeSet<String>,
     pub(super) stream_custom_tool_names: BTreeSet<String>,
@@ -1238,6 +1257,7 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut framer,
         mut utf8_rem,
         pending_read,
+        pending_context_baseline,
         base_items,
         base_custom_call_ids,
         stream_custom_tool_names,
@@ -2073,6 +2093,23 @@ async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     } else {
         None
     };
+    let history_restored = history.as_ref().is_some_and(|ticket| ticket.restored);
+    if !truncated
+        && !saw_error_event
+        && !limiter_triggered
+        && let Some(ctx_base) = pending_context_baseline
+    {
+        let resp_id = collected_opt
+            .as_ref()
+            .map(|c| c.message_id.as_str())
+            .filter(|s| !s.is_empty());
+        ctx_base.commit(
+            raw_history_usage,
+            resp_id,
+            extra_billing.web_search_requests > 0 || !extra_billing.advisor_usage.is_empty(),
+            history_restored,
+        );
+    }
     // Recorded before the client sees the error event: its own retry can arrive right after.
     let mut codex_stall_cooldown_sec = None;
     if target_channel == TargetChannel::CodexOAuth

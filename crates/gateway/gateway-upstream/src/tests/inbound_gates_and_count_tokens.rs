@@ -818,9 +818,10 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
                 let _ = hyper_http1::Builder::new()
                     .serve_connection(
                         TokioIo::new(stream),
-                        service_fn(move |_req: Request<Incoming>| {
+                        service_fn(move |req: Request<Incoming>| {
                             let hits = Arc::clone(&hits);
                             async move {
+                                let _ = req.into_body().collect().await;
                                 hits.fetch_add(1, Ordering::SeqCst);
                                 Ok::<_, Infallible>(
                                     Response::builder()
@@ -888,7 +889,7 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-sonnet-5-5",
             "max_tokens": 1024,
-            "messages": [{ "role": "user", "content": "x".repeat(4_200_000) }]
+            "messages": [{ "role": "user", "content": "x".repeat(4_800_000) }]
         }))
         .unwrap(),
     );
@@ -953,6 +954,725 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
     };
     assert_eq!(ct_resp.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats_all_protocols() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                                    br#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#,
+                                                )))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore {
+        routing_raw: serde_json::json!({
+            "compatibility": { "count_tokens": true }
+        }),
+        ..MockFleetStore::default()
+    };
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_ctx_per_model"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+
+    // ~300k tokens of realistic mixed code/JSON text: exceeds 200k (Haiku 4.5 / anti-claude-opus-4-6)
+    // but well below 1,000,000 (Opus 5.6).
+    let medium_300k_text =
+        "fn check_token_budget(idx: usize, val: u64) -> bool { val > 200_000 } // 检查\n"
+            .repeat(18_000);
+
+    // 1. Anthropic `claude-haiku-4-5-20251001` (200k window) AND alias `haiku` are rejected locally.
+    for model in ["claude-haiku-4-5-20251001", "haiku"] {
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "model": model,
+                "max_tokens": 1024,
+                "messages": [{ "role": "user", "content": &medium_300k_text }]
+            }))
+            .unwrap(),
+        );
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req_haiku_{model}")),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: body,
+                api_key: key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate 400 for {model} >200k");
+        };
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "model={model}");
+        assert_eq!(
+            resp.headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        let msg = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.starts_with("prompt is too long: ")
+                && msg.contains(" tokens > 200000 maximum")
+                && msg.contains("estimated"),
+            "unexpected Anthropic message for {model}: {msg}"
+        );
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "200k-capped models must not hit upstream"
+    );
+    assert_eq!(engine.health().active_leases, 0);
+    {
+        let usage = logs.usage.lock().unwrap();
+        let last = usage.last().expect("usage log recorded");
+        assert_eq!(last.via.as_deref(), Some("local_context_guard"));
+        assert_eq!(last.final_state.as_deref(), Some("context_length_exceeded"));
+        assert_eq!(last.attempt_count, Some(0));
+        assert!(last.total_cost.unwrap_or(0.0) == 0.0);
+        let details: serde_json::Value =
+            serde_json::from_str(last.error_details.as_deref().unwrap_or("{}")).unwrap();
+        assert_eq!(details["max_context_tokens"], 200_000);
+        assert!(details["estimated_tokens"].as_u64().unwrap_or(0) > 200_000);
+    }
+
+    // 2. Same ~300k prompt on `claude-opus-5-6` (1M window) MUST pass to upstream.
+    let opus_ok_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &medium_300k_text }]
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_opus_300k_ok"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: opus_ok_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(ok_resp) = out else {
+        panic!("expected non-stream 200 OK for 300k prompt on 1M model");
+    };
+    assert_eq!(ok_resp.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Unknown model with >1.5M tokens MUST NOT be blocked locally.
+    let over_1m_text =
+        "fn overflow_payload(k: u64) -> u64 { k + 123456 } // 超长文本\n".repeat(90_000);
+    let unknown_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-unknown-future-9",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &over_1m_text }]
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_unknown_model"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: unknown_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(unk_resp) = out else {
+        panic!("expected unknown model to pass through to upstream");
+    };
+    assert_eq!(unk_resp.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 4. OpenAI Chat (`/v1/chat/completions`) >200k on `claude-haiku-4-5-20251001` -> HTTP 400 `context_length_exceeded`.
+    let chat_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "messages": [{ "role": "user", "content": &medium_300k_text }]
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_oai_chat_over"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: chat_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(chat_resp) = out else {
+        panic!("expected immediate 400 for OpenAI Chat");
+    };
+    assert_eq!(chat_resp.status, StatusCode::BAD_REQUEST);
+    let chat_v: serde_json::Value = serde_json::from_slice(&chat_resp.body).unwrap();
+    assert_eq!(chat_v["error"]["code"], "context_length_exceeded");
+    assert_eq!(chat_v["error"]["type"], "invalid_request_error");
+    assert!(
+        chat_v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("estimated")
+    );
+
+    // 5. OpenAI Responses non-streaming -> HTTP 400 JSON `context_length_exceeded`.
+    let resp_nonstream_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "stream": false,
+            "input": &medium_300k_text
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_oai_resp_nonstream"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: resp_nonstream_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(rn_resp) = out else {
+        panic!("expected immediate 400 for Responses non-stream");
+    };
+    assert_eq!(rn_resp.status, StatusCode::BAD_REQUEST);
+    let rn_v: serde_json::Value = serde_json::from_slice(&rn_resp.body).unwrap();
+    assert_eq!(rn_v["error"]["code"], "context_length_exceeded");
+
+    // 6. OpenAI Responses streaming HTTP (`stream: true`) -> HTTP 200 SSE `event: response.failed` with `context_length_exceeded`.
+    let resp_stream_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "stream": true,
+            "input": &medium_300k_text
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_oai_resp_stream"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: resp_stream_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(rs_resp) = out else {
+        panic!("expected immediate SSE response.failed for streaming Responses");
+    };
+    assert_eq!(rs_resp.status, StatusCode::OK);
+    let ct = rs_resp
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("text/event-stream"),
+        "expected SSE content-type, got: {ct}"
+    );
+    let sse_text = String::from_utf8_lossy(&rs_resp.body);
+    assert!(
+        sse_text.contains("event: response.failed"),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"code\":\"context_length_exceeded\""),
+        "got: {sse_text}"
+    );
+    assert!(!sse_text.contains("response.completed"), "got: {sse_text}");
+    assert!(!sse_text.contains("[DONE]"), "got: {sse_text}");
+
+    // 7. OpenAI Responses WebSocket -> JSON 400 (parsed by ws_rendered_error_frame).
+    let resp_ws_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "type": "response.create",
+            "model": "claude-haiku-4-5-20251001",
+            "stream": true,
+            "input": &medium_300k_text
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_oai_resp_ws"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesWs,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: resp_ws_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(ws_resp) = out else {
+        panic!("expected immediate JSON 400 for Responses WS");
+    };
+    assert_eq!(ws_resp.status, StatusCode::BAD_REQUEST);
+    let ws_v: serde_json::Value = serde_json::from_slice(&ws_resp.body).unwrap();
+    assert_eq!(ws_v["error"]["code"], "context_length_exceeded");
+
+    // 8. Gemini endpoint (`anti-claude-opus-4-6`, 200k window) -> HTTP 400 Gemini `INVALID_ARGUMENT`.
+    let gemini_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": &medium_300k_text }] }]
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_gemini_over_200k"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/anti-claude-opus-4-6:generateContent".to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/anti-claude-opus-4-6:generateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: gemini_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(gem_resp) = out else {
+        panic!("expected immediate 400 for Gemini >200k");
+    };
+    assert_eq!(gem_resp.status, StatusCode::BAD_REQUEST);
+    let gem_v: serde_json::Value = serde_json::from_slice(&gem_resp.body).unwrap();
+    assert_eq!(gem_v["error"]["code"], 400);
+    assert_eq!(gem_v["error"]["status"], "INVALID_ARGUMENT");
+    let gem_msg = gem_v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        gem_msg.contains("200000") && gem_msg.contains("estimated"),
+        "unexpected Gemini error message: {gem_msg}"
+    );
+
+    // 9. `claude-haiku-5-5` with ~250k tokens MUST pass (100k in seed is pricing tier; upstream accepts >368k).
+    let haiku55_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": &medium_300k_text }]
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_haiku55_ok"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: haiku55_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(h55_resp) = out else {
+        panic!("expected 200 OK for claude-haiku-5-5 300k prompt");
+    };
+    assert_eq!(h55_resp.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // 10. Wired live `model_context_window` resolver enforces OpenAI verified `metadata.max_context_window`
+    //     on streaming Responses while leaving stale 272k-only GPT models unblocked.
+    let gpt_policy_doc = serde_json::json!({
+        "models": {
+            "gpt-6.3-verified": {
+                "capabilities": { "context_window": 272_000 },
+                "metadata": { "max_context_window": 200_000 }
+            }
+        }
+    });
+    let _ = runner
+        .model_context_window
+        .set(Arc::new(move |family, raw_model, _wants_1m| match family {
+            ModelFamily::Openai => crate::context_limit::resolve_openai_context_window_from_doc(
+                &gpt_policy_doc,
+                raw_model,
+            ),
+            _ => None,
+        }));
+    let gpt_over_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-6.3-verified",
+            "stream": true,
+            "input": &medium_300k_text
+        }))
+        .unwrap(),
+    );
+    let out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_gpt_verified_over"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: gpt_over_body,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(gpt_resp) = out else {
+        panic!("expected immediate SSE response.failed for verified OpenAI model >200k");
+    };
+    assert_eq!(gpt_resp.status, StatusCode::OK);
+    let gpt_sse = String::from_utf8_lossy(&gpt_resp.body);
+    assert!(gpt_sse.contains("event: response.failed"), "got: {gpt_sse}");
+    assert!(
+        gpt_sse.contains("\"code\":\"context_length_exceeded\""),
+        "got: {gpt_sse}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "all blocked requests must hit upstream 0 times"
+    );
+    srv.abort();
+}
+
+pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_recovery() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                                // Turn 1 returns real upstream usage of 998,000 total input tokens.
+                                let body = if n == 1 {
+                                    r#"{"id":"msg_t1","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"Ack turn 1"}],"stop_reason":"end_turn","usage":{"input_tokens":1000,"cache_read_input_tokens":997000,"output_tokens":2000}}"#
+                                } else {
+                                    r#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"Compacted OK"}],"stop_reason":"end_turn","usage":{"input_tokens":500,"output_tokens":20}}"#
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(Bytes::from(
+                                                    body.as_bytes().to_vec(),
+                                                )))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_ctx_middle"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-session-id",
+        http::HeaderValue::from_static("sess-near-1m"),
+    );
+
+    // Turn 1: ~860k calibrated / ~720k lower_bound (middle zone, below 1M lower bound) -> passes to upstream,
+    // upstream reports real usage = 998,000 input tokens.
+    let base_chunk =
+        "The quick brown fox jumps over the lazy dog in production logs. ".repeat(52_000);
+    let turn1_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": 1024,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": &base_chunk, "cache_control": { "type": "ephemeral" } }]
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let out1 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_t1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: turn1_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r1) = out1 else {
+        panic!("expected turn 1 200 OK");
+    };
+    assert_eq!(r1.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Turn 2: SAME prefix (even with cache_control moved!) + ~15,000 lower-bound tokens of new user text.
+    // Total lower bound alone is STILL < 1M (~735k), but prior real 998k + 15k delta > 1M -> MUST reject locally!
+    let delta_15k = "let value_alpha: u64 = 12345; // 追加内容\n".repeat(1_800);
+    let turn2_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": &base_chunk }] },
+                { "role": "assistant", "content": "Ack turn 1" },
+                {
+                    "role": "user",
+                    "content": [{ "type": "text", "text": &delta_15k, "cache_control": { "type": "ephemeral" } }]
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let out2 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_t2_overflow"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: turn2_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r2) = out2 else {
+        panic!("expected turn 2 local 400 via prior-turn baseline + delta");
+    };
+    assert_eq!(r2.status, StatusCode::BAD_REQUEST);
+    let r2_v: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+    let r2_msg = r2_v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        r2_msg.starts_with("prompt is too long: ") && r2_msg.contains(" > 1000000 maximum"),
+        "unexpected turn 2 message: {r2_msg}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "turn 2 must NOT hit upstream"
+    );
+
+    // Turn 3: `/compact` request on the SAME session (shorter summary request) MUST pass normally!
+    let turn3_compact = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Please compact this conversation into a concise summary." }
+            ]
+        }))
+        .unwrap(),
+    );
+    let out3 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_t3_compact"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: turn3_compact,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r3) = out3 else {
+        panic!("expected /compact to succeed");
+    };
+    assert_eq!(r3.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Turn 4: Anthropic history containing >1.2M tokens BEFORE a `compaction` block and only 1k after MUST pass!
+    let giant_old = "fn old_history(x: u64) -> u64 { x * 2 } // 历史\n".repeat(90_000);
+    let turn4_compacted = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": &giant_old },
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "compaction", "content": "Compacted summary of earlier work." }]
+                },
+                { "role": "user", "content": "Continue with step 2." }
+            ]
+        }))
+        .unwrap(),
+    );
+    let out4 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_t4_compaction_block"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body: turn4_compacted,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r4) = out4 else {
+        panic!("expected post-compaction-block request to pass");
+    };
+    assert_eq!(r4.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
     srv.abort();
 }
 
