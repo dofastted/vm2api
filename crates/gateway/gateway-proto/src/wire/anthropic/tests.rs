@@ -653,7 +653,7 @@ fn parses_text_document_source_and_whitelisted_request_class_headers() {
                         "source": {
                             "type": "base64",
                             "media_type": "application/pdf",
-                            "data": "JVBERi0xLjQK"
+                            "data": "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKJSVFT0YK"
                         }
                     }
                 ]
@@ -718,7 +718,8 @@ fn parses_text_document_source_and_whitelisted_request_class_headers() {
             assert_eq!(
                 m.source,
                 MediaSource::Base64 {
-                    data: "JVBERi0xLjQK".to_owned()
+                    data: "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKJSVFT0YK"
+                        .to_owned()
                 }
             );
         }

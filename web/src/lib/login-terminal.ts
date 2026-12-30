@@ -1,5 +1,12 @@
 export type LoginAuthProvider = 'claude' | 'gemini'
 
+export function isGeminiOfficialLogin(
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider
+): boolean {
+  return officialLogin === true && provider === 'gemini'
+}
+
 const AUTH_URL =
   /https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
 const GEMINI_AUTH_URL =
@@ -171,6 +178,36 @@ export function loginAuthCode(
   return code && state && CODE_PART.test(code) && CODE_PART.test(state)
     ? `${code}#${state}`
     : ''
+}
+
+/** Build one terminal frame for a pasted authorization code and its submit key. */
+export function loginTerminalInput(raw = ''): string {
+  const value = raw.replace(/[\r\n]+$/, '')
+  return value ? `${value}\r` : ''
+}
+
+export type TerminalPastePlan =
+  | { kind: 'gemini-frame'; input: string }
+  | { kind: 'xterm-paste'; text: string; submit: '\r'; focus: boolean }
+
+/** Keep Claude and ordinary terminals on xterm's bracketed-paste path. */
+export function terminalPastePlan(
+  raw: string,
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider
+): TerminalPastePlan | null {
+  const value = String(raw || '')
+  if (!value) return null
+  if (isGeminiOfficialLogin(officialLogin, provider)) {
+    const input = loginTerminalInput(value)
+    return input ? { kind: 'gemini-frame', input } : null
+  }
+  return {
+    kind: 'xterm-paste',
+    text: value.replace(/[\r\n]+$/, ''),
+    submit: '\r',
+    focus: !officialLogin,
+  }
 }
 
 /** Bound the amount of output held while waiting for a partial authorize URL. */

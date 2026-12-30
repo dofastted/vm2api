@@ -830,21 +830,31 @@ pub struct ImageUsageInput {
     pub text_input_tokens: Option<u64>,
     pub image_input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_split: Option<(u64, u64)>,
     pub output_text_tokens: Option<u64>,
     pub output_image_tokens: Option<u64>,
 }
 
 impl ImageUsageInput {
-    fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
-        self.checked_inputs_with_cache(None)
+    /// An omitted cache count keeps the historical full input price, but is
+    /// different evidence from an upstream-confirmed zero. A complete split
+    /// can also establish the count without a separate total.
+    pub fn cache_count_omitted(usage: &Value) -> bool {
+        let details = &usage["input_tokens_details"];
+        usage["input_tokens"].as_u64().is_some_and(|n| n > 0)
+            && ["cached_tokens", "cached_tokens_details"]
+                .iter()
+                .all(|key| usage[*key].is_null() && details[*key].is_null())
     }
 
-    fn checked_inputs_with_cache(&self, split: Option<(u64, u64)>) -> Option<(u64, u64, u64, u64)> {
+    pub(crate) fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
+        let split = self.cached_split;
         let input = self.input_tokens;
         let output = self.output_tokens;
         let text = self.text_input_tokens?;
         let img_in = self.image_input_tokens?;
-        let cached = self.cached_input_tokens.unwrap_or(0);
+        let cached = self.cached_input_tokens?;
 
         if text.checked_add(img_in) != Some(input) || cached > input {
             return None;
@@ -928,9 +938,33 @@ impl ImageUsageInput {
         let in_details = obj.get("input_tokens_details").and_then(Value::as_object);
         let text_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("text_tokens")));
         let image_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("image_tokens")));
-        let cached_input_tokens = match in_details.and_then(|d| d.get("cached_tokens")) {
-            None | Some(Value::Null) => Some(0),
-            Some(v) => json_safe_u64(Some(v)),
+        // Responses reports the cache alongside input_tokens_details. Accept the
+        // historical nested shape as a fallback, never add the two together.
+        let cache = obj
+            .get("cached_tokens")
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens"));
+        let parts = obj
+            .get("cached_tokens_details")
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens_details"))
+            .filter(|v| !v.is_null());
+        let cached_split = parts.and_then(|v| {
+            Some((
+                json_safe_u64(v.get("cached_text_tokens").or_else(|| v.get("text_tokens")))?,
+                json_safe_u64(
+                    v.get("cached_image_tokens")
+                        .or_else(|| v.get("image_tokens")),
+                )?,
+            ))
+        });
+        let cached_input_tokens = match cache {
+            _ if parts.is_some() && cached_split.is_none() => None,
+            Some(v) if !v.is_null() => json_safe_u64(Some(v)),
+            _ if cached_split.is_some() => cached_split.and_then(|(a, b)| a.checked_add(b)),
+            // No cache evidence. Price both modalities as uncached and mark
+            // the omission separately in the usage log.
+            _ => Some(0),
         };
         if cached_input_tokens.is_none() {
             return Self {
@@ -973,6 +1007,7 @@ impl ImageUsageInput {
             text_input_tokens,
             image_input_tokens,
             cached_input_tokens,
+            cached_split,
             output_text_tokens,
             output_image_tokens,
         }
@@ -1000,6 +1035,7 @@ pub struct UnifiedPricingInput {
     pub advisor_usage: Vec<AdvisorIterationUsage>,
     pub image: Option<ImageUsageInput>,
     pub channel: PricingChannelContext,
+    pub openai_write: Option<gateway_ir::OpenAiCacheWrite>,
 }
 
 impl UnifiedPricingInput {
@@ -1061,7 +1097,12 @@ impl UnifiedPricingInput {
 
         let is_openai_wire = is_openai_wire_usage_map(obj);
         let cache_read_tokens = cache_read_opt.unwrap_or(0);
-        let cache_creation_tokens = cache_create_opt.unwrap_or(0);
+        let openai_write = is_openai_wire
+            .then(|| gateway_ir::OpenAiCacheWrite::from_details(details, cache_create_opt))
+            .flatten();
+        let cache_creation_tokens = cache_create_opt
+            .or_else(|| openai_write.and_then(|w| w.sum()))
+            .unwrap_or(0);
         let input_tokens = if is_openai_wire {
             raw_input
                 .saturating_sub(cache_read_tokens)
@@ -1110,6 +1151,7 @@ impl UnifiedPricingInput {
             advisor_usage,
             image: None,
             channel: PricingChannelContext::default(),
+            openai_write,
         }
     }
 }
@@ -3375,6 +3417,14 @@ impl PriceCatalog {
             };
         };
 
+        let openai_write = input
+            .openai_write
+            .filter(|_| resolved.platform == PricingPlatform::OpenAi);
+        let (cache_5m, cache_1h) = if openai_write.is_some() {
+            (0, 0)
+        } else {
+            (cache_5m, cache_1h)
+        };
         let req_speed = billed_speed_str(input.speed.as_deref());
         let (mode, service_tier): (&'static str, Option<String>) =
             if resolved.platform == PricingPlatform::OpenAi {
@@ -3416,6 +3466,11 @@ impl PriceCatalog {
             .input_tokens
             .saturating_add(input.cache_read_tokens)
             .saturating_add(cache_5m)
+            .saturating_add(if openai_write.is_some() {
+                input.cache_creation_tokens
+            } else {
+                0
+            })
             .saturating_add(cache_1h);
 
         let selected = select_band(&resolved.price, mode, prompt_tokens);
@@ -3466,7 +3521,15 @@ impl PriceCatalog {
         let cache_read_cost = usd(input.cache_read_tokens, rates.cache_read);
         let cache_5m_cost = usd(cache_5m, rates.cache_5m);
         let cache_1h_cost = usd(cache_1h, rates.cache_1h);
-        let cache_creation_cost = cache_5m_cost + cache_1h_cost;
+        let cache_creation_cost = if let Some(w) = openai_write {
+            let (short, long, unsplit) = w.split(input.cache_creation_tokens);
+            // Only the unclassified remainder keeps the catalog's legacy single write price.
+            usd(short, rates.input * 1.25)
+                + usd(long, rates.input * 2.5)
+                + usd(unsplit, rates.cache_5m)
+        } else {
+            cache_5m_cost + cache_1h_cost
+        };
         let web_search_rate = resolved
             .price
             .per_call
@@ -3735,6 +3798,7 @@ mod tests {
             text_input_tokens: Some(100),
             image_input_tokens: Some(200),
             cached_input_tokens: Some(0),
+            cached_split: None,
             output_text_tokens: Some(0),
             output_image_tokens: Some(1000),
         }
@@ -4165,6 +4229,44 @@ mod tests {
         close(c56.input_cost, 4.0);
         close(c56.cache_read_cost, 0.2);
         close(c56.cache_creation_cost, 2.5);
+    }
+
+    #[test]
+    fn openai_write_ttls_are_disjoint_and_use_the_inclusive_context_band() {
+        let cat = PriceCatalog::new();
+        for n in [271999, 272000, 272001] {
+            for (tier, boost) in [("default", 1.), ("priority", 2.)] {
+                let mut u = json!({"input_tokens":n,"output_tokens":100,"service_tier":tier,
+                    "input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,
+                    "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}});
+                for detailed in [true, false] {
+                    let usage = UnifiedPricingInput::from_wire_usage_json(&u);
+                    let c = cat.calculate_cost("gpt-6.3-astra", &usage, 1.5, 0);
+                    assert!(c.known);
+                    assert_eq!(c.long_context, n > 272000);
+                    let (p, out, r) = if n > 272000 {
+                        (16., 60., 0.8)
+                    } else {
+                        (8., 40., 0.4)
+                    };
+                    let write = if detailed { 13750. } else { 8750. };
+                    close(c.cache_creation_cost, write * p * boost / 1e6);
+                    close(
+                        c.actual_cost,
+                        ((n as f64 - 11000. + write) * p + out * 100. + r * 4000.) * boost * 1.5
+                            / 1e6,
+                    );
+                    assert_eq!(
+                        (c.cache_creation_5m_tokens, c.cache_creation_1h_tokens),
+                        (0, 0)
+                    );
+                    u["input_tokens_details"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("cache_write_tokens_details");
+                }
+            }
+        }
     }
 
     #[test]

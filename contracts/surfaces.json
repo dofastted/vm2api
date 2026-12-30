@@ -43,6 +43,7 @@
    "tools/bench/perf/replay-window/",
    "tools/test/probe-anthropic-thinking-signatures.mjs",
    "tools/test/run-isolated-tests.mjs",
+   "scripts/test-warm-reload.py",
    "tools/dev/rust-cache-gc.sh",
    "tools/spec/sync-agy-acp-spec.mjs",
    "tools/spec/sync-claude-code-spec.mjs",

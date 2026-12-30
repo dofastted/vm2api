@@ -5378,6 +5378,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_exchange_auth_code(vm, session_id, code, proxy_url, body, actor)
             .await?;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }
@@ -5395,8 +5396,6 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_import_credential(vm, body, proxy_url, actor)
             .await?;
-        // `vm` is the record before the import, the last place that names the account a row the
-        // gateway auto-opened was counting for.
         crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
@@ -5414,6 +5413,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_edit_credential(vm, body, actor)
             .await?;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }

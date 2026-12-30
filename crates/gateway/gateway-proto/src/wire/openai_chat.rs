@@ -26,7 +26,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -1483,6 +1483,44 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
     }
 }
 
+fn validate_chat_media_part(pobj: &Map<String, Value>) -> Result<(), WireError> {
+    if pobj.get("type").and_then(Value::as_str) != Some("file") {
+        return Ok(());
+    }
+    let Some(file) = pobj.get("file").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(raw) = file.get("file_data").and_then(Value::as_str).map(str::trim) else {
+        return Ok(());
+    };
+    if !gateway_ir::is_local_file_reference(raw) {
+        return Ok(());
+    }
+    let filename = file.get("filename").and_then(Value::as_str);
+    let declared = file
+        .get("mime_type")
+        .or_else(|| file.get("mimeType"))
+        .and_then(Value::as_str);
+    let looks_like_pdf = |value: &str| {
+        value
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+    };
+    if declared.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+        || filename.is_some_and(looks_like_pdf)
+        || looks_like_pdf(raw)
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local PDF file_data references are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_chat_user_content(
     content: Option<&Value>,
     seen_assistant: bool,
@@ -1539,7 +1577,22 @@ fn parse_chat_user_content(
                     }
                     "image_url" | "input_image" | "input_audio" | "audio" | "audio_url"
                     | "video_url" | "file" => {
+                        validate_chat_media_part(pobj)?;
                         if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role: FlatRole::User,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
+                    "resource" | "resource_link" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role: FlatRole::User,
@@ -1604,8 +1657,15 @@ fn extract_chat_tool_result_content(
                     if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                         texts.push(t.to_owned());
                     }
-                } else if let Some(media) = parse_chat_media_part(ptype, pobj) {
-                    attachments.push(media);
+                } else {
+                    validate_chat_media_part(pobj)?;
+                    if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                        attachments.push(media);
+                    } else if matches!(ptype, "resource" | "resource_link") {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            attachments.push(media);
+                        }
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))
@@ -2315,8 +2375,9 @@ fn build_chat_usage_json(u: &FlatUsage) -> Value {
         "total_tokens".to_owned(),
         Value::Number(total_tokens.into()),
     );
-    if cache_read > 0 || u.image_input_tokens.is_some_and(|v| v > 0) {
+    if cache_read > 0 || u.openai_write.is_some() || u.image_input_tokens.is_some_and(|v| v > 0) {
         let mut details = Map::new();
+        u.write_openai_cache(&mut details);
         if cache_read > 0 {
             details.insert("cached_tokens".to_owned(), Value::Number(cache_read.into()));
         }
