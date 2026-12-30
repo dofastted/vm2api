@@ -8,12 +8,14 @@ import { fileURLToPath } from 'node:url'
 import {
   CORE_DIR_PREFIXES,
   CORE_EXACT_FILES,
+  REQUIRED_JOB_SHARDS,
   WORKFLOW_PATH,
   computeFingerprints,
   findVerifiedPass,
   hasCoreRustChanges,
   receiptArtifactName,
 } from '../../tools/ci/rust-fingerprint.mjs'
+import { FIXED_EPOCH, pruneTargetDir, restoreMtimes, stampCache } from '../../tools/ci/rust-workspace-cache.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -101,7 +103,7 @@ test('computeFingerprints is deterministic and invalidates on any Rust-affecting
     fs.writeFileSync(full, content, 'utf8')
   }
 
-  writeRel('Cargo.toml', '[workspace]\nmembers = ["crates/demo"]\n')
+  writeRel('Cargo.toml', '[workspace]\nmembers = ["crates/demo", "crates/gateway/gateway-bin"]\n')
   writeRel('Cargo.lock', 'version = 4\n')
   writeRel('rust-toolchain.toml', '[toolchain]\nchannel = "1.98.0"\n')
   writeRel('mise.toml', '[tools]\nrust = "1.98.0"\n')
@@ -109,6 +111,8 @@ test('computeFingerprints is deterministic and invalidates on any Rust-affecting
   writeRel('crates/demo/Cargo.toml', '[package]\nname = "demo"\nversion = "0.1.0"\n')
   writeRel('crates/demo/src/lib.rs', 'pub fn x() -> u32 { 1 }\n')
   writeRel('crates/demo/README.md', '# Demo\n')
+  writeRel('crates/gateway/gateway-bin/Cargo.toml', '[package]\nname = "gateway-bin"\nversion = "0.1.0"\n')
+  writeRel('crates/gateway/gateway-bin/src/lib.rs', 'pub fn gw() -> u32 { 1 }\n')
   writeRel('migrations/001_init.sql', 'CREATE TABLE t (id INT);\n')
   writeRel('config/route-ownership.json', '{}\n')
   writeRel('contracts/surfaces.json', '{}\n')
@@ -152,6 +156,32 @@ test('computeFingerprints is deterministic and invalidates on any Rust-affecting
   assert.equal(afterNewFeature.core, base.core)
   assert.notEqual(afterNewFeature.gateway, base.gateway)
   fs.rmSync(path.join(dir, 'web/src/features/new-surface'), { recursive: true, force: true })
+  assert.deepEqual(computeFingerprints(dir), base)
+
+  // Editing gateway-bin Rust source invalidates core+gateway while keeping wsDeps and lockEnv stable.
+  writeRel('crates/gateway/gateway-bin/src/lib.rs', 'pub fn gw() -> u32 { 2 }\n')
+  const afterGwSrc = computeFingerprints(dir)
+  assert.notEqual(afterGwSrc.core, base.core)
+  assert.notEqual(afterGwSrc.gateway, base.gateway)
+  assert.equal(afterGwSrc.wsDeps, base.wsDeps)
+  assert.equal(afterGwSrc.lockEnv, base.lockEnv)
+  writeRel('crates/gateway/gateway-bin/src/lib.rs', 'pub fn gw() -> u32 { 1 }\n')
+  assert.deepEqual(computeFingerprints(dir), base)
+
+  // Editing an upstream crate invalidates core, gateway, and wsDeps (not lockEnv).
+  writeRel('crates/demo/src/lib.rs', 'pub fn x() -> u32 { 99 }\n')
+  const afterUpstreamSrc = computeFingerprints(dir)
+  assert.notEqual(afterUpstreamSrc.wsDeps, base.wsDeps)
+  assert.equal(afterUpstreamSrc.lockEnv, base.lockEnv)
+  writeRel('crates/demo/src/lib.rs', 'pub fn x() -> u32 { 1 }\n')
+  assert.deepEqual(computeFingerprints(dir), base)
+
+  // Editing Cargo.lock invalidates lockEnv as well as core/gateway/wsDeps.
+  writeRel('Cargo.lock', 'version = 4\n# bump\n')
+  const afterLock = computeFingerprints(dir)
+  assert.notEqual(afterLock.lockEnv, base.lockEnv)
+  assert.notEqual(afterLock.wsDeps, base.wsDeps)
+  writeRel('Cargo.lock', 'version = 4\n')
   assert.deepEqual(computeFingerprints(dir), base)
 
   // Every core Rust input mutation must invalidate BOTH `core` and `gateway`.
@@ -202,8 +232,9 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
     }
   }
 
-  const allThreeShards = [
-    { name: 'rust-test (gateway-bin)', status: 'completed', conclusion: 'success' },
+  const allShards = [
+    { name: 'rust-test (gateway-bin-unit)', status: 'completed', conclusion: 'success' },
+    { name: 'rust-test (panel-cp)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (workspace-rest)', status: 'completed', conclusion: 'success' },
   ]
@@ -223,7 +254,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
     ...overrides,
   })
 
-  // 1. Happy path: same-repo, all 3 shards completed+success.
+  // 1. Happy path: same-repo, all 4 shards completed+success.
   const ok = await findVerifiedPass({
     jobKey: 'rust-test',
     fp,
@@ -233,12 +264,12 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
     fetchImpl: makeFetch({
       artifacts: [makeArt(101)],
       runs: { 101: sameRepoRun(101) },
-      jobsByRun: { 101: allThreeShards },
+      jobsByRun: { 101: allShards },
     }),
   })
   assert.equal(ok?.runId, '101')
 
-  // 2. Rejects failed, cancelled, partial (2/3 shards), extra failing shard, fork, wrong workflow, expired, same runId.
+  // 2. Rejects failed, cancelled, partial (3/4 shards), extra failing shard, fork, wrong workflow, expired, same runId.
   const badCases = [
     {
       label: 'failed shard',
@@ -246,9 +277,10 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
       runs: { 201: sameRepoRun(201) },
       jobsByRun: {
         201: [
-          allThreeShards[0],
+          allShards[0],
+          allShards[1],
           { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'failure' },
-          allThreeShards[2],
+          allShards[3],
         ],
       },
     },
@@ -258,9 +290,10 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
       runs: { 202: sameRepoRun(202) },
       jobsByRun: {
         202: [
-          allThreeShards[0],
+          allShards[0],
+          allShards[1],
           { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'cancelled' },
-          allThreeShards[2],
+          allShards[3],
         ],
       },
     },
@@ -268,37 +301,37 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
       label: 'partial (missing shard)',
       artifacts: [makeArt(203)],
       runs: { 203: sameRepoRun(203) },
-      jobsByRun: { 203: allThreeShards.slice(0, 2) },
+      jobsByRun: { 203: allShards.slice(0, 3) },
     },
     {
       label: 'fork PR at artifact level',
       artifacts: [makeArt(204, { workflow_run: { id: 204, repository_id: 100, head_repository_id: 777 } })],
       runs: { 204: sameRepoRun(204) },
-      jobsByRun: { 204: allThreeShards },
+      jobsByRun: { 204: allShards },
     },
     {
       label: 'fork PR at run level',
       artifacts: [makeArt(205)],
       runs: { 205: { ...sameRepoRun(205), head_repository: { id: 777, full_name: 'attacker/vm2api' } } },
-      jobsByRun: { 205: allThreeShards },
+      jobsByRun: { 205: allShards },
     },
     {
       label: 'different workflow path',
       artifacts: [makeArt(206)],
       runs: { 206: sameRepoRun(206, '.github/workflows/evil.yml') },
-      jobsByRun: { 206: allThreeShards },
+      jobsByRun: { 206: allShards },
     },
     {
       label: 'expired artifact',
       artifacts: [makeArt(207, { expired: true })],
       runs: { 207: sameRepoRun(207) },
-      jobsByRun: { 207: allThreeShards },
+      jobsByRun: { 207: allShards },
     },
     {
       label: 'self run id',
       artifacts: [makeArt(999)],
       runs: { 999: sameRepoRun(999) },
-      jobsByRun: { 999: allThreeShards },
+      jobsByRun: { 999: allShards },
     },
   ]
 
@@ -327,7 +360,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
   )
 })
 
-test('dev push cache-warming jobs share exact rust-cache keys without entering ci.needs or stamping receipts', () => {
+test('dev push cache-warming jobs share rolling workspace cache keys, skip non-Rust pushes, and stay out of ci.needs', () => {
   const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8')
   const extractJob = (jobId) => {
     const re = new RegExp(`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:\\n|(?![\\s\\S]))`, 'm')
@@ -350,38 +383,198 @@ test('dev push cache-warming jobs share exact rust-cache keys without entering c
   const warmTest = extractJob('rust-cache-warm-test')
   const warmLint = extractJob('rust-cache-warm-lint')
 
-  // Key and env parity across consumers and dev warmers.
+  const testCacheKey =
+    'rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
+  const lintCacheKey =
+    'rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}'
+
+  // Rolling key parity and workspace-cache mtime restore across consumers and dev warmers.
   for (const [label, block] of [
     ['rust-test', rustTest],
     ['rust-test-quota', rustQuota],
     ['rust-gateway', rustGateway],
     ['rust-cache-warm-test', warmTest],
   ]) {
-    assert.match(block, /shared-key:\s*rust-d0-mold-v2/, `${label} must use shared-key rust-d0-mold-v2`)
-    assert.match(block, /env:\s*[&*]rust-build-env/, `${label} must use rust-build-env`)
+    assert.ok(block.includes(testCacheKey), `${label} must use rolling build cache key`)
+    assert.match(block, /rust-workspace-cache\.mjs restore/, `${label} must restore unchanged workspace mtimes`)
+    assert.match(
+      block,
+      /CARGO_INCREMENTAL:\s*'0'|env:\s*\*rust-build-env/,
+      `${label} must disable incremental compilation`,
+    )
   }
   for (const [label, block] of [
     ['rust-lint', rustLint],
     ['rust-cache-warm-lint', warmLint],
   ]) {
-    assert.match(block, /shared-key:\s*rust-lint/, `${label} must use shared-key rust-lint`)
-    assert.match(block, /env:\s*[&*]rust-env/, `${label} must use rust-env`)
+    assert.ok(block.includes(lintCacheKey), `${label} must use rolling lint cache key`)
+    assert.match(block, /rust-workspace-cache\.mjs restore/, `${label} must restore unchanged workspace mtimes`)
+    assert.match(block, /CARGO_INCREMENTAL:\s*'0'|env:\s*\*rust-env/, `${label} must disable incremental compilation`)
   }
 
-  // Dev-push scoping, lookup-only fast path, compile-only warming, and zero receipt stamping.
+  // rust-gateway reuses the kin-gateway binary built during gateway-bin integration/bin tests (no duplicate cargo build).
+  assert.match(
+    rustGateway,
+    /cargo nextest run --locked -p gateway-bin --bins --test '\*'/,
+    'rust-gateway must run gateway-bin bins/integration tests',
+  )
+  assert.doesNotMatch(
+    rustGateway,
+    /cargo build --locked --bin kin-gateway/,
+    'rust-gateway must not duplicate cargo build --bin kin-gateway',
+  )
+  assert.match(rustGateway, /cargo test --workspace --locked --doc/, 'rust-gateway must run workspace doc-tests')
+
+  // Dev-push scoping (only when rust_scheduler == true AND reuse skipped fresh job), lookup-only fast path,
+  // upstream-only warming (never compiling gateway-bin), and zero receipt stamping.
   for (const [label, block, reuseOutput, warmCmd] of [
-    ['rust-cache-warm-test', warmTest, 'rust_test_reuse_run', /cargo test --workspace --locked --no-run/],
-    ['rust-cache-warm-lint', warmLint, 'rust_lint_reuse_run', /cargo clippy --workspace --all-targets --locked/],
+    [
+      'rust-cache-warm-test',
+      warmTest,
+      'rust_test_reuse_run',
+      /cargo test --locked -p gateway-translation -p gateway-upstream -p vm2-jobports -p vm2-notify -p vm2-proxyprobe --lib --no-run/,
+    ],
+    [
+      'rust-cache-warm-lint',
+      warmLint,
+      'rust_lint_reuse_run',
+      /cargo clippy --workspace --exclude gateway-bin --all-targets --locked/,
+    ],
   ]) {
     assert.match(
       block,
-      /github\.event_name == 'push' && github\.ref == 'refs\/heads\/dev'/,
-      `${label} must only run on dev push`,
+      new RegExp(
+        `github\\.event_name == 'push' && github\\.ref == 'refs/heads/dev' && needs\\.changes\\.outputs\\.rust_scheduler == 'true' && needs\\.changes\\.outputs\\.${reuseOutput} != ''`,
+      ),
+      `${label} must run only on reused Rust dev pushes`,
     )
-    assert.ok(block.includes(`needs.changes.outputs.${reuseOutput} == ''`), `${label} must skip when fresh job saves`)
     assert.match(block, /lookup-only:\s*true/, `${label} must probe cache with lookup-only`)
     assert.match(block, /steps\.probe\.outputs\.cache-hit != 'true'/, `${label} must skip compile on exact hit`)
-    assert.match(block, warmCmd, `${label} must compile/check only without running tests`)
+    assert.match(block, warmCmd, `${label} must warm upstream workspace crates only`)
+    assert.match(
+      block,
+      /rust-workspace-cache\.mjs stamp --prune-target target\/debug --drop-crates gateway-bin/,
+      `${label} must stamp & prune before saving`,
+    )
     assert.doesNotMatch(block, /upload-artifact|rust-pass-v1-/, `${label} must never upload pass receipts`)
   }
+
+  // Shard matrix names in test.yml must match REQUIRED_JOB_SHARDS['rust-test'].exact 1:1,
+  // and workspace-rest excludes must match the exact crates tested in the other shards.
+  const shardMatches = [...rustTest.matchAll(/^\s+-\s+shard:\s+(\S+)/gm)].map((m) => `rust-test (${m[1]})`)
+  assert.deepEqual(shardMatches, REQUIRED_JOB_SHARDS['rust-test'].exact)
+
+  const panelPkgs = [...rustTest.match(/shard: panel-cp\n\s+cmd: '([^']+)'/)[1].matchAll(/-p ([a-z0-9-]+)/g)].map(
+    (m) => m[1],
+  )
+  const pgPkgs = [...rustTest.match(/shard: pg-stores\n\s+cmd: '([^']+)'/)[1].matchAll(/-p ([a-z0-9-]+)/g)].map(
+    (m) => m[1],
+  )
+  const restExcludes = [
+    ...rustTest.match(/shard: workspace-rest\n\s+cmd: '([^']+)'/)[1].matchAll(/--exclude ([a-z0-9-]+)/g),
+  ].map((m) => m[1])
+  const explicitSharded = ['gateway-bin', ...panelPkgs, ...pgPkgs].sort()
+  assert.equal(new Set(explicitSharded).size, explicitSharded.length, 'explicitly sharded crates must be disjoint')
+  assert.deepEqual(
+    [...restExcludes].sort(),
+    explicitSharded,
+    'workspace-rest excludes must equal the exact union of explicit shards',
+  )
+})
+
+test('rust-workspace-cache restores unchanged mtimes, marks edits and watched dirs dirty, fails safe, and prunes executables', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-ws-cache-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  const writeRel = (rel, content, mode) => {
+    const full = path.join(dir, rel)
+    fs.mkdirSync(path.dirname(full), { recursive: true })
+    fs.writeFileSync(full, content, mode ? { mode } : undefined)
+  }
+  const git = (...args) => {
+    const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+  }
+
+  writeRel('.gitignore', 'target/\ncache-meta/\n')
+  writeRel('crates/a/src/lib.rs', 'pub fn a() -> u32 { 1 }\n')
+  writeRel('crates/b/src/lib.rs', 'pub fn b() -> u32 { 2 }\n')
+  writeRel('crates/control-plane/vm2-store/build.rs', 'fn main() {}\n')
+  writeRel(
+    'crates/gateway/gateway-bin/Cargo.toml',
+    '[package]\nname = "gateway-bin"\nversion = "0.1.0"\n[[bin]]\nname = "kin-gateway"\npath = "src/main.rs"\n',
+  )
+  writeRel('crates/gateway/gateway-bin/build.rs', 'fn main() {}\n')
+  writeRel('crates/gateway/gateway-bin/tests/e2e_gateway_integration.rs', '')
+  writeRel('crates/gateway/gateway-bin/assets/extensions/ext.json', '{}\n')
+  writeRel('migrations/001_init.sql', 'SELECT 1;\n')
+
+  git('init', '-q')
+  git('config', 'user.email', 'test@localhost')
+  git('config', 'user.name', 'test')
+  git('add', '.')
+  git('commit', '-q', '-m', 'init')
+
+  const manifestPath = path.join(dir, 'cache-meta', 'manifest.json')
+  // Missing manifest must fail safe (no files lowered to FIXED_EPOCH).
+  const beforeStamp = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_000 })
+  assert.equal(beforeStamp.active, false)
+  assert.equal(beforeStamp.reason, 'manifest-missing')
+
+  // Prepare synthetic target/debug artifacts to verify pruning.
+  writeRel('target/debug/kin-gateway', 'elf-bin', 0o755)
+  writeRel('target/debug/incremental/junk', 'inc')
+  writeRel('target/debug/deps/libvm2_store-0123456789abcdef.rlib', 'rlib')
+  writeRel('target/debug/deps/libvm2_store-0123456789abcdef.rmeta', 'rmeta')
+  writeRel('target/debug/deps/libproc_macro-0123456789abcdef.so', 'so', 0o755)
+  writeRel('target/debug/deps/vm2_panel-0123456789abcdef', 'test-exe', 0o755)
+  writeRel('target/debug/deps/libgateway_bin-0123456789abcdef.rlib', 'gw-rlib')
+  writeRel('target/debug/deps/e2e_gateway_integration-0123456789abcdef', 'gw-e2e', 0o755)
+  writeRel('target/debug/.fingerprint/gateway-bin-0123456789abcdef/invoked.timestamp', '')
+  writeRel('target/debug/.fingerprint/vm2-store-0123456789abcdef/invoked.timestamp', '')
+
+  const stamped = stampCache({
+    root: dir,
+    manifestPath,
+    pruneTarget: 'target/debug',
+    dropCrates: ['gateway-bin'],
+    nowSec: 1_800_000_100,
+  })
+  assert.equal(stamped.dirtyExcluded, 0)
+  assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libvm2_store-0123456789abcdef.rlib')))
+  assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libvm2_store-0123456789abcdef.rmeta')))
+  assert.ok(fs.existsSync(path.join(dir, 'target/debug/deps/libproc_macro-0123456789abcdef.so')))
+  assert.ok(fs.existsSync(path.join(dir, 'target/debug/.fingerprint/vm2-store-0123456789abcdef/invoked.timestamp')))
+  assert.ok(!fs.existsSync(path.join(dir, 'target/debug/kin-gateway')))
+  assert.ok(!fs.existsSync(path.join(dir, 'target/debug/incremental')))
+  assert.ok(!fs.existsSync(path.join(dir, 'target/debug/deps/vm2_panel-0123456789abcdef')))
+  assert.ok(!fs.existsSync(path.join(dir, 'target/debug/deps/libgateway_bin-0123456789abcdef.rlib')))
+  assert.ok(!fs.existsSync(path.join(dir, 'target/debug/deps/e2e_gateway_integration-0123456789abcdef')))
+  assert.ok(!fs.existsSync(path.join(dir, 'target/debug/.fingerprint/gateway-bin-0123456789abcdef')))
+
+  // Mutate crates/b/src/lib.rs and add a new migration; leave crates/a untouched.
+  writeRel('crates/b/src/lib.rs', 'pub fn b() -> u32 { 3 }\n')
+  writeRel('migrations/002_next.sql', 'SELECT 2;\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'update b and migrations')
+
+  const restored = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_105 })
+  assert.equal(restored.active, true)
+  assert.equal(restored.watchedUnchanged, 1) // extensions unchanged, migrations changed
+  assert.equal(Math.floor(fs.statSync(path.join(dir, 'crates/a/src/lib.rs')).mtimeMs / 1000), FIXED_EPOCH)
+  assert.ok(Math.floor(fs.statSync(path.join(dir, 'crates/b/src/lib.rs')).mtimeMs / 1000) >= 1_800_000_110)
+  assert.ok(Math.floor(fs.statSync(path.join(dir, 'migrations')).mtimeMs / 1000) >= 1_800_000_110)
+  assert.ok(
+    Math.floor(fs.statSync(path.join(dir, 'crates/control-plane/vm2-store/build.rs')).mtimeMs / 1000) >= 1_800_000_110,
+  )
+  assert.equal(
+    Math.floor(fs.statSync(path.join(dir, 'crates/gateway/gateway-bin/assets/extensions')).mtimeMs / 1000),
+    FIXED_EPOCH,
+  )
+
+  // Corrupt/wrong-root manifest must fail safe.
+  fs.writeFileSync(manifestPath, JSON.stringify({ version: 1, workspaceRoot: '/other/root', stampSec: 1, files: {} }))
+  const wrongRoot = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_200 })
+  assert.equal(wrongRoot.active, false)
+  assert.equal(wrongRoot.reason, 'manifest-mismatch')
 })

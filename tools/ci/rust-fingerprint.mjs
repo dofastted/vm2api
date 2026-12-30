@@ -68,7 +68,12 @@ const GATEWAY_EXTRA_DIR_PREFIXES = ['scripts/', 'tools/']
 export const REQUIRED_JOB_SHARDS = {
   'rust-lint': { exact: ['rust-lint'], prefix: null },
   'rust-test': {
-    exact: ['rust-test (gateway-bin)', 'rust-test (pg-stores)', 'rust-test (workspace-rest)'],
+    exact: [
+      'rust-test (gateway-bin-unit)',
+      'rust-test (panel-cp)',
+      'rust-test (pg-stores)',
+      'rust-test (workspace-rest)',
+    ],
     prefix: 'rust-test (',
   },
   'rust-test-quota': { exact: ['rust-test-quota'], prefix: null },
@@ -80,6 +85,21 @@ export function isCoreRustInput(relPath) {
   if (CORE_EXACT_FILES.has(p)) return true
   if (p.startsWith('crates/') && p.endsWith('.md')) return false
   return CORE_DIR_PREFIXES.some((prefix) => p.startsWith(prefix))
+}
+
+export function isLockEnvInput(relPath) {
+  const p = relPath.replace(/\\/g, '/')
+  if (p === 'Cargo.toml' || p === 'Cargo.lock' || p === 'rust-toolchain.toml' || p === 'mise.toml') return true
+  if (p.startsWith('.cargo/')) return true
+  return p.startsWith('crates/') && p.endsWith('/Cargo.toml')
+}
+
+export function isWsDepsInput(relPath) {
+  const p = relPath.replace(/\\/g, '/')
+  if (!isCoreRustInput(p)) return false
+  if (p.startsWith('crates/gateway/gateway-bin/')) return false
+  if (p === WORKFLOW_PATH || p.startsWith('tools/ci/')) return false
+  return true
 }
 
 export function isGatewayExtraInput(relPath) {
@@ -138,6 +158,8 @@ export function computeFingerprints(root = REPO_ROOT) {
   const files = listRepoFiles(root)
   const coreHash = crypto.createHash('sha256').update(`${FINGERPRINT_VERSION}:core\n`)
   const gwExtraHash = crypto.createHash('sha256').update(`${FINGERPRINT_VERSION}:gateway-extra\n`)
+  const lockEnvHash = crypto.createHash('sha256').update(`${FINGERPRINT_VERSION}:lock-env\n`)
+  const wsDepsHash = crypto.createHash('sha256').update(`${FINGERPRINT_VERSION}:ws-deps\n`)
 
   let coreFiles = 0
   let gatewayExtraFiles = 0
@@ -151,6 +173,8 @@ export function computeFingerprints(root = REPO_ROOT) {
     if (inCore) {
       coreHash.update(line)
       coreFiles++
+      if (isLockEnvInput(rel)) lockEnvHash.update(line)
+      if (isWsDepsInput(rel)) wsDepsHash.update(line)
     } else {
       gwExtraHash.update(line)
       gatewayExtraFiles++
@@ -168,11 +192,15 @@ export function computeFingerprints(root = REPO_ROOT) {
     .update(`${FINGERPRINT_VERSION}:gateway\n${coreFull}\n${gwExtraHash.digest('hex')}\n`)
     .digest('hex')
   const gateway = gatewayFull.slice(0, 32)
+  const lockEnv = lockEnvHash.digest('hex').slice(0, 16)
+  const wsDeps = wsDepsHash.digest('hex').slice(0, 16)
 
   return {
     version: FINGERPRINT_VERSION,
     core,
     gateway,
+    lockEnv,
+    wsDeps,
     coreFiles,
     gatewayExtraFiles,
   }
@@ -308,6 +336,8 @@ async function main() {
           'rust_required=false',
           'rust_core_fp=',
           'rust_gateway_fp=',
+          'rust_lock_fp=',
+          'rust_ws_deps_fp=',
           'rust_lint_reuse_run=',
           'rust_test_reuse_run=',
           'rust_test_quota_reuse_run=',
@@ -362,6 +392,8 @@ async function main() {
       'rust_required=true',
       `rust_core_fp=${fps.core}`,
       `rust_gateway_fp=${fps.gateway}`,
+      `rust_lock_fp=${fps.lockEnv}`,
+      `rust_ws_deps_fp=${fps.wsDeps}`,
       `rust_lint_reuse_run=${reuse['rust-lint']?.runId || ''}`,
       `rust_test_reuse_run=${reuse['rust-test']?.runId || ''}`,
       `rust_test_quota_reuse_run=${reuse['rust-test-quota']?.runId || ''}`,
@@ -372,7 +404,7 @@ async function main() {
 
   if (checkReuse) {
     console.log(
-      `[rust-fingerprint] core=${fps.core} (${fps.coreFiles} files) gateway=${fps.gateway} (+${fps.gatewayExtraFiles} files)`,
+      `[rust-fingerprint] core=${fps.core} (${fps.coreFiles} files) gateway=${fps.gateway} (+${fps.gatewayExtraFiles} files) lock=${fps.lockEnv} wsDeps=${fps.wsDeps}`,
     )
     for (const [jobKey, fp] of Object.entries(jobFpMap)) {
       const hit = reuse[jobKey]

@@ -41,6 +41,8 @@ jobs:
       can_stamp: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       rust_core_fp: ${{ steps.rust_fp.outputs.rust_core_fp }}
       rust_gateway_fp: ${{ steps.rust_fp.outputs.rust_gateway_fp }}
+      rust_lock_fp: ${{ steps.rust_fp.outputs.rust_lock_fp }}
+      rust_ws_deps_fp: ${{ steps.rust_fp.outputs.rust_ws_deps_fp }}
       rust_lint_reuse_run: ${{ steps.rust_fp.outputs.rust_lint_reuse_run }}
       rust_test_reuse_run: ${{ steps.rust_fp.outputs.rust_test_reuse_run }}
       rust_test_quota_reuse_run: ${{ steps.rust_fp.outputs.rust_test_quota_reuse_run }}
@@ -255,19 +257,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
-      # rust-cache uses shared-key so rust-lint and rust-cache-warm-lint share the exact same key.
-      - &rust-cache
-        uses: Swatinem/rust-cache@v2
+      - name: restore rolling Rust lint cache
+        id: rust_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: &rust-cache-paths |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/registry/src/
+            ~/.cargo/git/db/
+            target/
+            /tmp/vm2api-ws-cache
+          key: rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-lint-v1-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - run: cargo fmt --check
         env: &rust-env
           RUSTUP_TOOLCHAIN: '1.98.0'
-        with:
-          workspaces: .
-          shared-key: rust-lint
-          save-if: ${{ needs.changes.outputs.rust_cache_write }}
-      - run: cargo fmt --check
-        env: *rust-env
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
       - run: cargo clippy --workspace --all-targets -- -D warnings
         env: *rust-env
+      - name: stamp and prune rolling Rust lint cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+      - name: save rolling Rust lint cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
       - name: write rust-lint pass receipt
         if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
         env:
@@ -295,26 +318,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exhaustive disjoint partition of all workspace tests; each shard builds
-        # only its own targets in parallel on its own dedicated PostgreSQL 18.
+        # Exhaustive disjoint partition of workspace tests (together with gateway-bin
+        # bins/integration tests + doc-tests in rust-gateway). Each shard runs on its
+        # own PostgreSQL 18; panel-cp groups vm2-panel with its 7 dependent crates so
+        # workspace-rest never compiles vm2-panel and panel-cp shares gateway-bin's
+        # exact Cargo feature set.
         include:
-          - shard: gateway-bin
-            cmd: 'cargo nextest run --locked -p gateway-bin --no-fail-fast --retries 0'
-            run_doc: 'true'
+          - shard: gateway-bin-unit
+            cmd: 'cargo nextest run --locked -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'true'
+          - shard: panel-cp
+            cmd: 'cargo nextest run --locked -p vm2-panel -p vm2-gemini-admin -p vm2-hostports -p vm2-jobports -p vm2-kernelops -p vm2-monitors -p vm2-notify -p vm2-proxyprobe --no-fail-fast --retries 0 --test-threads 6'
+            save_cache: 'false'
           - shard: pg-stores
-            cmd: 'cargo nextest run --locked -p vm2-panel -p gateway-store -p vm2-store --no-fail-fast --retries 0'
-            run_doc: 'false'
+            cmd: 'cargo nextest run --locked -p gateway-store -p vm2-store --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
           - shard: workspace-rest
-            cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude gateway-store --exclude vm2-store --lib --bins --tests --locked --no-fail-fast'
-            run_doc: 'false'
+            cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude vm2-gemini-admin --exclude vm2-hostports --exclude vm2-jobports --exclude vm2-kernelops --exclude vm2-monitors --exclude vm2-notify --exclude vm2-proxyprobe --exclude gateway-store --exclude vm2-store --lib --bins --tests --locked --no-fail-fast'
             save_cache: 'false'
     services:
       postgres:
         image: postgres:18-alpine
         # Every test builds its own migrated schema; the default 64 runs out of shared memory.
-        command: -c max_locks_per_transaction=512
+        command: -c max_locks_per_transaction=512 -c max_connections=200
         env:
           POSTGRES_USER: vm2api
           POSTGRES_PASSWORD: testpass
@@ -334,19 +360,21 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,mold
-      - uses: Swatinem/rust-cache@v2
-        env: &rust-build-env
-          RUSTUP_TOOLCHAIN: '1.98.0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+      - name: restore rolling Rust build cache
+        id: rust_cache
+        uses: actions/cache/restore@v4
         with:
-          workspaces: .
-          shared-key: rust-d0-mold-v2
-          save-if: ${{ needs.changes.outputs.rust_cache_write && matrix.save_cache == 'true' }}
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v1-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
       - name: workspace shard tests with PostgreSQL 18 (${{ matrix.shard }})
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
@@ -358,10 +386,16 @@ jobs:
           ${{ matrix.cmd }}
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
-      - name: workspace doc-tests
-        if: matrix.run_doc == 'true'
-        env: *rust-build-env
-        run: cargo test --workspace --locked --doc --no-fail-fast
+      - name: stamp and prune rolling Rust build cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && matrix.save_cache == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+      - name: save rolling Rust build cache
+        if: success() && needs.changes.outputs.rust_cache_write == 'true' && matrix.save_cache == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   rust-test-quota:
     needs: changes
@@ -399,17 +433,22 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: mold
-      - uses: Swatinem/rust-cache@v2
-        env: *rust-build-env
+      - name: restore rolling Rust build cache
+        uses: actions/cache/restore@v4
         with:
-          workspaces: .
-          shared-key: rust-d0-mold-v2
-          save-if: false
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v1-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
       # Runs in parallel with the workspace shards, compiling only gateway-store --lib;
       # covers fault injection, ignored recovery/permit suites, and Redis.
       - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
         env:
           RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
@@ -447,21 +486,67 @@ jobs:
     if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_gateway_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        command: -c max_locks_per_transaction=512 -c max_connections=200
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - *rust-checkout
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: taiki-e/install-action@v2
         with:
-          tool: mold
-      - uses: Swatinem/rust-cache@v2
-        env: *rust-build-env
+          tool: cargo-nextest,mold
+      - name: restore rolling Rust build cache
+        uses: actions/cache/restore@v4
         with:
-          workspaces: .
-          shared-key: rust-d0-mold-v2
-          save-if: false
-      - run: cargo build --locked --bin kin-gateway
-        env: *rust-build-env
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v1-
+      - name: restore unchanged workspace file mtimes
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      # Builds gateway_bin.rlib + target/debug/kin-gateway + all 6 integration test binaries
+      # once, runs the gateway-bin bin/integration suites, then reuses that exact kin-gateway
+      # binary for workspace doc-tests and the route-ownership gate (eliminating the duplicate
+      # `cargo build --bin kin-gateway` and tokio feature-mismatch recompile).
+      - name: gateway-bin integration & bin tests with PostgreSQL 18
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+        run: |
+          locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
+          echo "max_locks_per_transaction=$locks"
+          test "$locks" = 512
+          cargo nextest run --locked -p gateway-bin --bins --test '*' --no-fail-fast --retries 0 --test-threads 6
+          test -x target/debug/kin-gateway
+          psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
+      - name: workspace doc-tests
+        env: &rust-build-env
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+        run: cargo test --workspace --locked --doc --no-fail-fast
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -653,74 +738,104 @@ jobs:
             test "$r" = success -o "$r" = skipped
           done
 
-  # Keep refs/heads/dev shared Rust caches warm even when B2 reuses a PR's verified
-  # pass (skipping rust-test / rust-lint on dev push). Intentionally NOT in `ci.needs`
-  # so cache warming never blocks or fails the required check and never stamps receipts.
+  # Keep refs/heads/dev shared Rust caches warm when B2 reuses a PR's verified
+  # pass (skipping rust-test / rust-lint on a Rust-changing dev push). Only runs
+  # when rust_scheduler == 'true' and reuse skipped the fresh job (never on
+  # non-Rust dev pushes). Warms only the 36 upstream workspace crates (never
+  # gateway-bin) so cache refresh finishes well under 3 minutes. Intentionally NOT
+  # in `ci.needs` so cache warming never blocks or fails the required check and
+  # never stamps receipts.
   rust-cache-warm-test:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && !(needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_test_reuse_run == '') }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_test_reuse_run != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - name: probe rust-d0-mold-v2 cache on dev
+      - name: probe rolling Rust build cache on dev
         id: probe
-        uses: Swatinem/rust-cache@v2
-        env: *rust-build-env
+        uses: actions/cache/restore@v4
         with:
-          workspaces: .
-          shared-key: rust-d0-mold-v2
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           lookup-only: true
-          save-if: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+        if: steps.probe.outputs.cache-hit != 'true'
       - uses: taiki-e/install-action@v2
         if: steps.probe.outputs.cache-hit != 'true'
         with:
           tool: mold
-      - name: restore fallback and save rust-d0-mold-v2 cache
+      - name: restore fallback rolling Rust build cache
         if: steps.probe.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@v2
-        env: *rust-build-env
+        uses: actions/cache/restore@v4
         with:
-          workspaces: .
-          shared-key: rust-d0-mold-v2
-          save-if: true
-      - name: warm rust-d0-mold-v2 dependencies (compile only)
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v1-
+      - name: restore unchanged workspace file mtimes
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - name: warm 36 upstream workspace crates (compile only, excluding gateway-bin)
         if: steps.probe.outputs.cache-hit != 'true'
         env: *rust-build-env
-        run: cargo test --workspace --locked --no-run
+        run: cargo test --locked -p gateway-translation -p gateway-upstream -p vm2-jobports -p vm2-notify -p vm2-proxyprobe --lib --no-run
+      - name: stamp and prune rolling Rust build cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+      - name: save rolling Rust build cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-d0-mold-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   rust-cache-warm-lint:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && !(needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_lint_reuse_run == '') }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.changes.outputs.rust_scheduler == 'true' && needs.changes.outputs.rust_lint_reuse_run != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: probe rolling Rust lint cache on dev
+        id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          lookup-only: true
       - uses: dtolnay/rust-toolchain@1.98.0
+        if: steps.probe.outputs.cache-hit != 'true'
         with:
           components: clippy
-      - name: probe rust-lint cache on dev
-        id: probe
-        uses: Swatinem/rust-cache@v2
-        env: *rust-env
-        with:
-          workspaces: .
-          shared-key: rust-lint
-          lookup-only: true
-          save-if: false
-      - name: restore fallback and save rust-lint cache
+      - name: restore fallback rolling Rust lint cache
         if: steps.probe.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@v2
-        env: *rust-env
+        uses: actions/cache/restore@v4
         with:
-          workspaces: .
-          shared-key: rust-lint
-          save-if: true
-      - name: warm rust-lint dependencies (check only)
+          path: *rust-cache-paths
+          key: rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          restore-keys: |
+            rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-lint-v1-
+      - name: restore unchanged workspace file mtimes
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs restore
+      - name: warm upstream workspace lint metadata (check only, excluding gateway-bin)
         if: steps.probe.outputs.cache-hit != 'true'
         env: *rust-env
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --exclude gateway-bin --all-targets --locked
+      - name: stamp and prune rolling Rust lint cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+      - name: save rolling Rust lint cache
+        if: steps.probe.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-cache-paths
+          key: rust-ws-lint-v1-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   arm64-native-cli:
     if: github.event_name == 'workflow_dispatch' && inputs.arm64
