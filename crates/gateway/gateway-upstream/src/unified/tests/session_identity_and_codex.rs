@@ -2331,6 +2331,7 @@ fn codex_two_slot_runner_with_stores_mode(
     codex_two_slot_runner_with_stores_modes(url_a, url_b, clock, routing, auth, logs, siwc, siwc)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn codex_two_slot_runner_with_stores_modes(
     url_a: String,
     url_b: String,
