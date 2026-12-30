@@ -54,8 +54,10 @@ use panel_session::{
     PanelSessionEntry, PanelUserRow, ResolvedPanelSubject, resolve_active_panel_session_subject,
 };
 #[cfg(test)]
-use pg::commit_billing_ops_pg;
-use pg::{ensure_billing_ops_table_pg, load_api_key_pg, load_api_key_pg_with_client};
+use pg::{commit_billing_ops_pg, load_api_key_pg, load_api_key_pg_with_client};
+use pg::{
+    ensure_billing_ops_table_pg, load_api_key_pg_with_client_schema, load_api_key_pg_with_schema,
+};
 pub use quota::{
     AccumulatedBillingDelta, BillingFlushReport, ClaimedBillingBatch, QuotaCheckVerdict,
     WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, active_window_usage, check_api_key_quota,
@@ -78,9 +80,10 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-// Keep the shared invalidation namespace. Old gateways reject v3, and a v2
-// entry written during rollback lacks the policy even for an unbound all key.
-const CACHE_SCHEMA_VERSION: u32 = 3;
+// Keep the shared invalidation namespace. v4 rejects pre-fix v3 entries that
+// could have lost pool bindings under the concurrent-settlement `xmin` race,
+// and old gateways safely miss on v4 and fall back to PG during rolling upgrades.
+const CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -276,6 +279,7 @@ pub struct GatewayAuthStore {
     l2_stale_until: Arc<DashMap<String, Instant>>,
     l2_all_stale_until: Arc<Mutex<Option<Instant>>>,
     billing_ops_table_ready: Arc<AtomicBool>,
+    key_read_full_schema: Arc<AtomicBool>,
     quota_consistency_lock: Arc<tokio::sync::RwLock<()>>,
     post_commit_cache_lock: Arc<tokio::sync::Mutex<()>>,
     settlements: Arc<billing::Settlements>,
@@ -327,6 +331,7 @@ impl GatewayAuthStore {
             l2_stale_until: Arc::new(DashMap::new()),
             l2_all_stale_until: Arc::new(Mutex::new(None)),
             billing_ops_table_ready: Arc::new(AtomicBool::new(false)),
+            key_read_full_schema: Arc::new(AtomicBool::new(false)),
             quota_consistency_lock: Arc::new(tokio::sync::RwLock::new(())),
             post_commit_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
             settlements: Arc::default(),
@@ -433,6 +438,7 @@ impl GatewayAuthStore {
             l2_stale_until: Arc::clone(&self.l2_stale_until),
             l2_all_stale_until: Arc::clone(&self.l2_all_stale_until),
             billing_ops_table_ready: Arc::clone(&self.billing_ops_table_ready),
+            key_read_full_schema: Arc::clone(&self.key_read_full_schema),
             quota_consistency_lock: Arc::clone(&self.quota_consistency_lock),
             post_commit_cache_lock: Arc::clone(&self.post_commit_cache_lock),
             settlements: Arc::clone(&self.settlements),
@@ -710,7 +716,12 @@ impl GatewayAuthStore {
         let ((), record, applied) = tokio::try_join!(
             biased;
             limit,
-            load_api_key_pg_with_client(&tx, key_hash, false),
+            load_api_key_pg_with_client_schema(
+                &tx,
+                key_hash,
+                false,
+                Some(&self.key_read_full_schema)
+            ),
             read_applied_ops(&tx, &predicted)
         )?;
         let Some(rec) = record else {
@@ -758,7 +769,12 @@ impl GatewayAuthStore {
         let (client, turn, _) = self.checkout_auth(leader.as_ref(), None).await?;
         let tx = leader.as_ref().map(PendingCheckout::seal);
         let checked_out = Instant::now();
-        let read = load_api_key_pg_with_client(&client, key_hash, false);
+        let read = load_api_key_pg_with_client_schema(
+            &client,
+            key_hash,
+            false,
+            Some(&self.key_read_full_schema),
+        );
         let read = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await;
         let Ok(record) = read else {
             // Those who joined this read elect one of them for the next try,
@@ -786,7 +802,10 @@ impl GatewayAuthStore {
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
         match &self.db {
-            StoreDatabase::Postgres(pool) => load_api_key_pg(pool, key_id, true).await,
+            StoreDatabase::Postgres(pool) => {
+                load_api_key_pg_with_schema(pool, key_id, true, Some(&self.key_read_full_schema))
+                    .await
+            }
         }
     }
 }
@@ -941,7 +960,7 @@ impl AuthStore for GatewayAuthStore {
         for _attempt in 0..4usize {
             let ret_before = self.overlay_retire_seq.load(Ordering::Acquire);
             let auth_before = self.auth_read_seq.load(Ordering::Acquire);
-            let l1_ep_before = self.cache.invalidate_epoch();
+            let mut l1_ep_before = self.cache.invalidate_epoch();
             if (ret_before & 1) == 1 {
                 tokio::task::yield_now().await;
                 continue;
@@ -1017,6 +1036,7 @@ impl AuthStore for GatewayAuthStore {
                         tracing::debug!(target:"gateway_auth::miss", reconcile=true);
                         break;
                     }
+                    l1_ep_before = self.cache.invalidate_epoch();
                     l2_ver_before = self
                         .cache
                         .read_key_version(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
@@ -1400,19 +1420,23 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
 }
 
 #[test]
-fn auth_cache_requires_v3_and_explicit_consistent_mode() {
+fn auth_cache_requires_v4_and_explicit_consistent_mode() {
     use serde_json::json;
     let mut data = json!(ApiKeyAuthRecord::default());
-    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":4,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&data).is_none());
     data.as_object_mut().unwrap().remove("key_mode");
-    assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&json!({"v":4,"data":data})).is_none());
     for mode in ["unknown", "image_only"] {
         data["key_mode"] = json!(mode);
-        assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
+        assert!(decode_cached_api_key_value(&json!({"v":4,"data":data})).is_none());
     }
+    let mut bad_scoped = json!(ApiKeyAuthRecord::default());
+    bad_scoped["tier_policy"] = json!({"access_mode":"scoped","default_pool_id":"pool-a"});
+    assert!(decode_cached_api_key_value(&json!({"v":4,"data":bad_scoped})).is_none());
 }
 
 #[cfg(test)]

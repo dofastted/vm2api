@@ -4,7 +4,7 @@ use super::lua::{
 };
 use super::pg::{
     AppliedBillingBatch, BillingCheckout, CommitError, Committed, commit_billing_ops_pg,
-    journal_billing_ops_pg, refresh_api_keys_pg, valid_operation,
+    journal_billing_ops_pg, refresh_api_keys_pg_with_schema, valid_operation,
 };
 use super::quota::is_record_quota_capped;
 use super::{
@@ -1269,7 +1269,10 @@ impl GatewayAuthStore {
             };
         }
         match &self.db {
-            StoreDatabase::Postgres(pool) => refresh_api_keys_pg(pool, key_ids).await,
+            StoreDatabase::Postgres(pool) => {
+                refresh_api_keys_pg_with_schema(pool, key_ids, Some(&self.key_read_full_schema))
+                    .await
+            }
         }
     }
 
@@ -1309,7 +1312,15 @@ impl GatewayAuthStore {
         // The read stays under the lock: an older row must never overwrite a
         // newer snapshot. The client is handed on before any Redis round trip.
         let applied = match checkout {
-            Some(checkout) => checkout.refresh(self.db.pool(), committed_key_ids).await,
+            Some(checkout) => {
+                checkout
+                    .refresh_with_schema(
+                        self.db.pool(),
+                        committed_key_ids,
+                        Some(&self.key_read_full_schema),
+                    )
+                    .await
+            }
             None => self.refresh_api_keys_by_ids(committed_key_ids).await,
         };
         let mut invalidated_cache_keys = Vec::new();
