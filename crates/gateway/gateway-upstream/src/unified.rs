@@ -279,7 +279,7 @@ fn siwc_request_has_current_candidate(
     let mut pool_id = req.origin_pool_id.clone();
     let mut visited = Vec::with_capacity(3);
     for _ in 0..3 {
-        if visited.iter().any(|id: &PoolId| id == &pool_id) {
+        if visited.iter().any(|id: &PoolId| id == pool_id) {
             return false;
         }
         visited.push(pool_id.clone());
