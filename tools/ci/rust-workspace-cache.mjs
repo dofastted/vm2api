@@ -8,26 +8,31 @@
  * checkout every file gets the current wall-clock mtime, defeating workspace crate
  * caching even when 36 of 38 crates are byte-identical to the cached `dev` build.
  *
- * Protocol:
- *   1. After a cache-writing build, `stamp` records the exact git blob SHA-1 + mode
- *      of every clean tracked file, the watched `build.rs` directory trees, and
- *      `stampSec` into `/tmp/vm2api-ws-cache/manifest.json` (cached atomically with
- *      `target/`), normalizes cached `.fingerprint/` and `build/` mtimes to
- *      `FINGERPRINT_EPOCH` (2020-01-02Z), and prunes linked executables + dropped
- *      leaf crates.
- *   2. Before compiling on any job, `restore` compares the current checkout's
- *      `git ls-files -s` against the restored manifest and normalizes cached
- *      `.fingerprint/` + `build/` mtimes to `FINGERPRINT_EPOCH`:
- *      - Byte-identical clean tracked files -> mtime = FIXED_EPOCH (2020-01-01Z,
- *        strictly older than `FINGERPRINT_EPOCH`).
- *      - Changed, added, or dirty files -> mtime = max(FINGERPRINT_EPOCH + 10,
- *        nowSec - 2) (strictly newer than `FINGERPRINT_EPOCH` regardless of clock
- *        skew, yet strictly older than `now` so a second Cargo invocation in the
- *        same job, such as `cargo test --doc`, never recompiles modified crates).
- *      - Watched `build.rs` directories -> if any entry changed/added/removed, both
- *        the directory tree and its `build.rs` are marked dirty.
- *      - Missing, corrupt, or wrong-workspace manifest -> fail-safe no-op (all
- *        files keep fresh checkout mtimes so Cargo performs a full workspace build).
+ * Soundness protocol (CACHE_VERSION = 4):
+ *   1. `stamp` discovers the full workspace package graph via `cargo metadata`
+ *      (never hardcoded crate lists) and computes the exact set of packages
+ *      verified fresh by THIS build (`--built-workspace` or `--built-closure <pkgs>`,
+ *      minus `--drop-crates`, and restricted to library-bearing packages when
+ *      `--built-targets lib`).
+ *   2. Every unverified workspace package (dropped crates AND any crate outside
+ *      this build's dependency closure, such as `proxy-daemon` when stamping
+ *      `gateway-bin-unit`, or any future crate) is:
+ *      - Purged completely from `target/debug/{deps,.fingerprint,build}` (all its
+ *        lib/bin/test/example/bench/build-script targets), AND
+ *      - Excluded from `manifest.files` (and its `.fingerprint/` is never
+ *        normalized), so subsequent jobs ALWAYS compile it fresh from source.
+ *   3. When `--built-targets lib`, any non-library `.fingerprint/` entries
+ *      (`test-*`, `bin-*`, `bench-*`, `example-*`) and their matching `deps/*-<hash>*`
+ *      files are also purged so stale test/bin targets can never survive a `--lib`
+ *      stamp.
+ *   4. `restore` validates `version === 4` and `workspaceRoot` (rejecting older v3
+ *      or mismatched manifests fail-closed), normalizes ONLY `verifiedPackages`
+ *      `.fingerprint/` + `build/` entries to `FINGERPRINT_EPOCH` (2020-01-02Z),
+ *      sets unchanged clean files in `manifest.files` to `FIXED_EPOCH` (2020-01-01Z),
+ *      sets changed/added/dirty/unverified files to `dirtySec = max(FINGERPRINT_EPOCH + 10,
+ *      nowSec - 2)`, and on any file deletion since `manifest.files` marks ancestor
+ *      directories + owning package `Cargo.toml`/`build.rs` dirty and purges that
+ *      package's cached `.fingerprint/` + `build/` entries.
  */
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -36,26 +41,29 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-export const CACHE_VERSION = 3
+export const CACHE_VERSION = 4
 export const FIXED_EPOCH = 1577836800 // 2020-01-01T00:00:00Z
 export const FINGERPRINT_EPOCH = 1577923200 // 2020-01-02T00:00:00Z
 export const DEFAULT_MANIFEST_PATH = '/tmp/vm2api-ws-cache/manifest.json'
 
 // Directories tracked via `cargo:rerun-if-changed=<dir>` in workspace build scripts.
 export const WATCHED_BUILD_DIRS = [
-  { dir: 'migrations', buildScript: 'crates/control-plane/vm2-store/build.rs' },
+  { dir: 'migrations', buildScript: 'crates/control-plane/vm2-store/build.rs', ownerPackage: 'vm2-store' },
   {
     dir: 'crates/gateway/gateway-bin/assets/extensions',
     buildScript: 'crates/gateway/gateway-bin/build.rs',
+    ownerPackage: 'gateway-bin',
   },
 ]
 
 const KEEP_DEP_EXTENSIONS = ['.rlib', '.rmeta', '.d', '.so', '.dylib', '.a']
+const LIB_TARGET_KINDS = new Set(['lib', 'rlib', 'proc-macro'])
 
 function normalizeRel(p) {
   return String(p || '')
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
+    .replace(/\/+$/, '')
 }
 
 function listDirtyPaths(root) {
@@ -146,8 +154,157 @@ function safeSetDirTreeMtime(absDir, epochSec) {
   safeSetMtime(absDir, epochSec)
 }
 
-export function listWorkspaceCratePrefixes(root) {
+function touchAncestorsUpTo(root, relPath, stopRelDir, epochSec) {
+  const normStop = stopRelDir ? normalizeRel(stopRelDir) : ''
+  let cur = normalizeRel(path.posix.dirname(normalizeRel(relPath)))
+  while (cur && cur !== '.' && cur !== '/') {
+    safeSetMtime(path.join(root, cur), epochSec)
+    if (normStop && cur === normStop) break
+    const parent = normalizeRel(path.posix.dirname(cur))
+    if (parent === cur) break
+    cur = parent
+  }
+  if (normStop) {
+    safeSetMtime(path.join(root, normStop), epochSec)
+  }
+}
+
+/**
+ * Inspect workspace packages, target names, root dirs, and inter-package deps
+ * using `cargo metadata --format-version 1 --no-deps`. Fails closed (returns null)
+ * on error so callers never assume unverified crates are cached.
+ */
+export function inspectWorkspacePackages(root = REPO_ROOT, { cargoBin = process.env.CARGO || 'cargo' } = {}) {
+  const absRoot = fs.realpathSync(path.resolve(root))
+  const args = ['metadata', '--format-version', '1', '--no-deps']
+  if (fs.existsSync(path.join(absRoot, 'Cargo.lock'))) {
+    args.push('--locked')
+  }
+  let parsed
+  try {
+    const raw = execFileSync(cargoBin, args, {
+      cwd: absRoot,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!parsed || !Array.isArray(parsed.packages)) return null
+
+  const memberIds = new Set(Array.isArray(parsed.workspace_members) ? parsed.workspace_members : [])
+  const packages = new Map()
+
+  for (const pkg of parsed.packages) {
+    if (memberIds.size > 0 && !memberIds.has(pkg.id)) continue
+    const manifestDir = path.dirname(fs.realpathSync(pkg.manifest_path))
+    const relRoot = normalizeRel(path.relative(absRoot, manifestDir))
+    const targets = Array.isArray(pkg.targets) ? pkg.targets : []
+    const hasLib = targets.some((t) => Array.isArray(t.kind) && t.kind.some((k) => LIB_TARGET_KINDS.has(k)))
+    const targetNames = new Set([pkg.name])
+    for (const t of targets) {
+      if (t && typeof t.name === 'string' && t.name) targetNames.add(t.name)
+    }
+    const deps = Array.isArray(pkg.dependencies) ? pkg.dependencies : []
+    packages.set(pkg.name, {
+      name: pkg.name,
+      relRoot,
+      hasLib,
+      targetNames: [...targetNames],
+      dependencies: deps.map((d) => ({
+        name: d.name,
+        kind: d.kind ?? null,
+        optional: Boolean(d.optional),
+      })),
+    })
+  }
+  return packages
+}
+
+/**
+ * Compute the exact set of workspace packages verified fresh by a Cargo command.
+ * Fail-closed: optional workspace dependencies and packages without a lib target
+ * (when `builtTargets === 'lib'`) are never assumed compiled.
+ */
+export function resolveVerifiedPackages(
+  packages,
+  { builtScope = '', builtRoots = [], includeRootDevDeps = false, builtTargets = 'lib', dropCrates = [] } = {},
+) {
+  if (!packages || packages.size === 0) return new Set()
+  const dropped = new Set(dropCrates.map((s) => s.trim()).filter(Boolean))
+  const verified = new Set()
+
+  if (builtScope === 'workspace') {
+    for (const name of packages.keys()) verified.add(name)
+  } else if (builtScope === 'closure') {
+    const roots = builtRoots.map((s) => s.trim()).filter((s) => s && packages.has(s))
+    const queue = roots.map((name) => ({ name, isRoot: true }))
+    while (queue.length > 0) {
+      const { name, isRoot } = queue.shift()
+      if (verified.has(name)) continue
+      verified.add(name)
+      const pkg = packages.get(name)
+      if (!pkg) continue
+      for (const dep of pkg.dependencies) {
+        if (!packages.has(dep.name)) continue
+        // Fail closed on optional workspace dependencies.
+        if (dep.optional) continue
+        const isAllowedKind =
+          dep.kind === null || dep.kind === 'build' || (isRoot && includeRootDevDeps && dep.kind === 'dev')
+        if (!isAllowedKind) continue
+        if (!verified.has(dep.name)) {
+          queue.push({ name: dep.name, isRoot: false })
+        }
+      }
+    }
+  } else {
+    // Unknown or missing build scope: fail closed.
+    return new Set()
+  }
+
+  for (const name of dropped) verified.delete(name)
+  if (builtTargets === 'lib') {
+    for (const name of [...verified]) {
+      const pkg = packages.get(name)
+      if (!pkg || !pkg.hasLib) verified.delete(name)
+    }
+  }
+  return verified
+}
+
+function buildPrefixesForPackages(packages, packageNames) {
   const prefixes = new Set()
+  for (const name of packageNames) {
+    const add = (raw) => {
+      const n = String(raw || '').trim()
+      if (!n) return
+      const under = n.replace(/-/g, '_')
+      prefixes.add(n)
+      prefixes.add(under)
+      prefixes.add(`lib${under}`)
+    }
+    add(name)
+    const pkg = packages?.get(name)
+    if (pkg) {
+      for (const tName of pkg.targetNames) add(tName)
+    }
+  }
+  return prefixes
+}
+
+export function listWorkspaceCratePrefixes(root, onlyPackages = null) {
+  const prefixes = new Set()
+  const filter = onlyPackages ? new Set(onlyPackages) : null
+  const addName = (name) => {
+    prefixes.add(name)
+    prefixes.add(name.replace(/-/g, '_'))
+  }
+  if (filter) {
+    for (const name of filter) addName(name)
+    return prefixes
+  }
   const cratesDir = path.join(root, 'crates')
   if (!fs.existsSync(cratesDir)) return prefixes
   const walk = (dir, depth) => {
@@ -159,11 +316,7 @@ export function listWorkspaceCratePrefixes(root) {
       if (fs.existsSync(manifest)) {
         const text = fs.readFileSync(manifest, 'utf8')
         const pkgMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(text)
-        if (pkgMatch) {
-          const name = pkgMatch[1]
-          prefixes.add(name)
-          prefixes.add(name.replace(/-/g, '_'))
-        }
+        if (pkgMatch) addName(pkgMatch[1])
       }
       walk(full, depth + 1)
     }
@@ -172,8 +325,78 @@ export function listWorkspaceCratePrefixes(root) {
   return prefixes
 }
 
-export function normalizeTargetFingerprints(targetProfileDir, { root = REPO_ROOT, epochSec = FINGERPRINT_EPOCH } = {}) {
-  const wsPrefixes = listWorkspaceCratePrefixes(root)
+function matchesArtifactPrefix(entryName, prefixSet) {
+  for (const p of prefixSet) {
+    if (entryName === p || entryName.startsWith(`${p}-`) || entryName.startsWith(`${p}.`)) return true
+  }
+  return false
+}
+
+function isLibOrBuildScriptFingerprintDir(fpEntryDir) {
+  let entries
+  try {
+    entries = fs.readdirSync(fpEntryDir)
+  } catch {
+    return false
+  }
+  return entries.some(
+    (name) => name.startsWith('lib-') || name.startsWith('build-script-') || name.startsWith('run-build-script-'),
+  )
+}
+
+function rmEntryRecursive(fullPath) {
+  let removedFiles = 0
+  let removedBytes = 0
+  const walkRm = (target) => {
+    let st
+    try {
+      st = fs.lstatSync(target)
+    } catch {
+      return
+    }
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      for (const child of fs.readdirSync(target)) {
+        walkRm(path.join(target, child))
+      }
+      try {
+        fs.rmdirSync(target)
+      } catch {
+        fs.rmSync(target, { recursive: true, force: true })
+      }
+      return
+    }
+    removedFiles++
+    removedBytes += st.size || 0
+    try {
+      fs.unlinkSync(target)
+    } catch {}
+  }
+  walkRm(fullPath)
+  return { removedFiles, removedBytes }
+}
+
+function purgePackageFingerprints(targetProfileDir, packageNames) {
+  if (!targetProfileDir || packageNames.length === 0) return 0
+  const prefixes = buildPrefixesForPackages(null, packageNames)
+  let removedDirs = 0
+  for (const sub of ['.fingerprint', 'build']) {
+    const subDir = path.join(targetProfileDir, sub)
+    if (!fs.existsSync(subDir)) continue
+    for (const entry of fs.readdirSync(subDir, { withFileTypes: true })) {
+      if (matchesArtifactPrefix(entry.name, prefixes)) {
+        rmEntryRecursive(path.join(subDir, entry.name))
+        removedDirs++
+      }
+    }
+  }
+  return removedDirs
+}
+
+export function normalizeTargetFingerprints(
+  targetProfileDir,
+  { root = REPO_ROOT, epochSec = FINGERPRINT_EPOCH, onlyPackages = null } = {},
+) {
+  const wsPrefixes = listWorkspaceCratePrefixes(root, onlyPackages)
   if (wsPrefixes.size === 0) return 0
   let updated = 0
   const walk = (absDir) => {
@@ -193,10 +416,10 @@ export function normalizeTargetFingerprints(targetProfileDir, { root = REPO_ROOT
       }
     }
   }
-  // Only normalize workspace crates' `.fingerprint/` and `build/` entries. External
-  // registry crates live under `~/.cargo/registry/src/` with 2024+ tarball mtimes;
-  // lowering their fingerprints to 2020 would falsely mark every external `build.rs`
-  // crate (ring, zstd-sys, generic-array, num-traits, ...) dirty on every run.
+  // Only normalize verified workspace crates' `.fingerprint/` and `build/` entries.
+  // External registry crates live under `~/.cargo/registry/src/` with 2024+ tarball
+  // mtimes; lowering their fingerprints to 2020 would falsely mark every external
+  // `build.rs` crate (ring, zstd-sys, generic-array, num-traits, ...) dirty on every run.
   for (const sub of ['.fingerprint', 'build']) {
     const subDir = path.join(targetProfileDir, sub)
     if (!fs.existsSync(subDir)) continue
@@ -209,6 +432,23 @@ export function normalizeTargetFingerprints(targetProfileDir, { root = REPO_ROOT
   return updated
 }
 
+function findOwningPackage(relPath, packageRoots) {
+  const norm = normalizeRel(relPath)
+  let bestPkg = null
+  let bestLen = -1
+  for (const [pkgName, pkgRoot] of Object.entries(packageRoots || {})) {
+    const normRoot = normalizeRel(pkgRoot)
+    if (!normRoot) continue
+    if (norm === normRoot || norm.startsWith(`${normRoot}/`)) {
+      if (normRoot.length > bestLen) {
+        bestPkg = pkgName
+        bestLen = normRoot.length
+      }
+    }
+  }
+  return bestPkg
+}
+
 export function restoreMtimes({
   root = REPO_ROOT,
   manifestPath = DEFAULT_MANIFEST_PATH,
@@ -219,7 +459,7 @@ export function restoreMtimes({
   try {
     manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
   } catch {
-    return { active: false, reason: 'manifest-missing', unchanged: 0, changed: 0, watchedUnchanged: 0 }
+    return { active: false, reason: 'manifest-missing', unchanged: 0, changed: 0, deleted: 0, watchedUnchanged: 0 }
   }
   if (
     !manifest ||
@@ -227,9 +467,10 @@ export function restoreMtimes({
     manifest.workspaceRoot !== path.resolve(root) ||
     !manifest.files ||
     typeof manifest.files !== 'object' ||
-    typeof manifest.stampSec !== 'number'
+    typeof manifest.stampSec !== 'number' ||
+    !Array.isArray(manifest.verifiedPackages)
   ) {
-    return { active: false, reason: 'manifest-mismatch', unchanged: 0, changed: 0, watchedUnchanged: 0 }
+    return { active: false, reason: 'manifest-mismatch', unchanged: 0, changed: 0, deleted: 0, watchedUnchanged: 0 }
   }
 
   const absTarget = targetProfileDir
@@ -238,10 +479,15 @@ export function restoreMtimes({
       : path.join(root, targetProfileDir)
     : ''
   const fingerprintsNormalized = absTarget
-    ? normalizeTargetFingerprints(absTarget, { root, epochSec: FINGERPRINT_EPOCH })
+    ? normalizeTargetFingerprints(absTarget, {
+        root,
+        epochSec: FINGERPRINT_EPOCH,
+        onlyPackages: manifest.verifiedPackages,
+      })
     : 0
 
   const { files, dirty, watchedDirs } = collectTrackedState(root)
+  const packageRoots = manifest.packageRoots && typeof manifest.packageRoots === 'object' ? manifest.packageRoots : {}
   // Strictly newer than FINGERPRINT_EPOCH (immune to cross-runner clock skew) yet strictly
   // older than `nowSec` so a second Cargo command in the same job (e.g. `cargo test --doc`)
   // sees `dirtySec < invoked.timestamp` and never recompiles modified crates twice.
@@ -249,6 +495,8 @@ export function restoreMtimes({
 
   let unchanged = 0
   let changed = 0
+  let deleted = 0
+  const invalidatedPackages = new Set()
 
   for (const [rel, sig] of Object.entries(files)) {
     const full = path.join(root, rel)
@@ -256,13 +504,50 @@ export function restoreMtimes({
       if (safeSetMtime(full, FIXED_EPOCH)) unchanged++
     } else {
       if (safeSetMtime(full, dirtySec)) changed++
+      // If a file was newly added inside a verified package, touch ancestor dirs
+      // and build.rs so directory-scanning build scripts detect the addition.
+      if (!(rel in manifest.files)) {
+        const owner = findOwningPackage(rel, packageRoots)
+        if (owner) {
+          const pkgRoot = packageRoots[owner]
+          touchAncestorsUpTo(root, rel, pkgRoot, dirtySec)
+          safeSetMtime(path.join(root, pkgRoot, 'build.rs'), dirtySec)
+        }
+      }
     }
   }
 
   for (const rel of dirty) {
     if (!(rel in files)) {
       if (safeSetMtime(path.join(root, rel), dirtySec)) changed++
+      const owner = findOwningPackage(rel, packageRoots)
+      if (owner) {
+        const pkgRoot = packageRoots[owner]
+        touchAncestorsUpTo(root, rel, pkgRoot, dirtySec)
+        safeSetMtime(path.join(root, pkgRoot, 'build.rs'), dirtySec)
+      }
     }
+  }
+
+  // Detect files that existed in the stamped manifest but were deleted in this checkout.
+  // Touch ancestor dirs + owning package Cargo.toml/build.rs and purge the owning
+  // package's cached fingerprints so Cargo is guaranteed to recompile it.
+  for (const prevRel of Object.keys(manifest.files)) {
+    if (!(prevRel in files)) {
+      deleted++
+      const owner = findOwningPackage(prevRel, packageRoots)
+      const pkgRoot = owner ? packageRoots[owner] : ''
+      touchAncestorsUpTo(root, prevRel, pkgRoot, dirtySec)
+      if (owner && pkgRoot) {
+        safeSetMtime(path.join(root, pkgRoot, 'Cargo.toml'), dirtySec)
+        safeSetMtime(path.join(root, pkgRoot, 'build.rs'), dirtySec)
+        invalidatedPackages.add(owner)
+      }
+    }
+  }
+
+  if (invalidatedPackages.size > 0 && absTarget) {
+    purgePackageFingerprints(absTarget, [...invalidatedPackages])
   }
 
   let watchedUnchanged = 0
@@ -285,6 +570,8 @@ export function restoreMtimes({
     reason: 'restored',
     unchanged,
     changed,
+    deleted,
+    invalidatedPackages: [...invalidatedPackages].sort(),
     watchedUnchanged,
     watchedTotal: WATCHED_BUILD_DIRS.length,
     fingerprintsNormalized,
@@ -292,107 +579,63 @@ export function restoreMtimes({
   }
 }
 
-function listDroppedTargetPrefixes(root, dropCrates) {
-  const prefixes = new Set()
-  for (const raw of dropCrates) {
-    const name = raw.trim()
-    if (!name) continue
-    const under = name.replace(/-/g, '_')
-    prefixes.add(name)
-    prefixes.add(under)
-    prefixes.add(`lib${under}`)
-  }
-  // Also include bin and integration-test target names belonging to dropped crates.
-  const cratesDir = path.join(root, 'crates')
-  if (fs.existsSync(cratesDir) && dropCrates.length > 0) {
-    const dropped = new Set(dropCrates.map((c) => c.trim()).filter(Boolean))
-    const walk = (dir, depth) => {
-      if (depth > 3) return
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isDirectory() || entry.name === 'target') continue
-        const full = path.join(dir, entry.name)
-        const manifest = path.join(full, 'Cargo.toml')
-        if (fs.existsSync(manifest)) {
-          const text = fs.readFileSync(manifest, 'utf8')
-          const pkgMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(text)
-          if (pkgMatch && dropped.has(pkgMatch[1])) {
-            for (const binMatch of text.matchAll(/\[\[bin\]\][\s\S]*?^\s*name\s*=\s*"([^"]+)"/gm)) {
-              const b = binMatch[1]
-              prefixes.add(b)
-              prefixes.add(b.replace(/-/g, '_'))
-            }
-            const testsDir = path.join(full, 'tests')
-            if (fs.existsSync(testsDir)) {
-              for (const te of fs.readdirSync(testsDir, { withFileTypes: true })) {
-                if (te.isFile() && te.name.endsWith('.rs')) {
-                  const stem = te.name.slice(0, -3).replace(/-/g, '_')
-                  prefixes.add(stem)
-                }
-              }
-            }
-          }
-        }
-        walk(full, depth + 1)
-      }
-    }
-    walk(cratesDir, 0)
-  }
-  return prefixes
-}
-
-function matchesArtifactPrefix(entryName, prefixSet) {
-  for (const p of prefixSet) {
-    if (entryName === p || entryName.startsWith(`${p}-`) || entryName.startsWith(`${p}.`)) return true
-  }
-  return false
-}
-
-export function pruneTargetDir(targetProfileDir, { root = REPO_ROOT, dropCrates = [] } = {}) {
+export function pruneTargetDir(
+  targetProfileDir,
+  { root = REPO_ROOT, dropCrates = [], packages = null, verifiedPackages = null, builtTargets = 'lib' } = {},
+) {
   let removedFiles = 0
   let removedBytes = 0
-  if (!fs.existsSync(targetProfileDir)) return { removedFiles, removedBytes }
+  if (!fs.existsSync(targetProfileDir)) return { removedFiles, removedBytes, removedNonLibFingerprints: 0 }
 
   const rmEntry = (fullPath) => {
-    let st
-    try {
-      st = fs.lstatSync(fullPath)
-    } catch {
-      return
-    }
-    if (st.isDirectory() && !st.isSymbolicLink()) {
-      for (const child of fs.readdirSync(fullPath)) {
-        rmEntry(path.join(fullPath, child))
-      }
-      try {
-        fs.rmdirSync(fullPath)
-      } catch {
-        fs.rmSync(fullPath, { recursive: true, force: true })
-      }
-      return
-    }
-    removedFiles++
-    removedBytes += st.size || 0
-    try {
-      fs.unlinkSync(fullPath)
-    } catch {}
+    const res = rmEntryRecursive(fullPath)
+    removedFiles += res.removedFiles
+    removedBytes += res.removedBytes
   }
 
   // 1. Remove incremental dir and top-level linked binaries/files (e.g. kin-gateway, *.d).
   for (const entry of fs.readdirSync(targetProfileDir, { withFileTypes: true })) {
     const full = path.join(targetProfileDir, entry.name)
-    if (entry.name === 'incremental') {
-      rmEntry(full)
-    } else if (entry.isFile()) {
+    if (entry.name === 'incremental' || entry.isFile()) {
       rmEntry(full)
     }
   }
 
-  const droppedPrefixes = listDroppedTargetPrefixes(root, dropCrates)
+  // Determine the full set of unverified workspace packages to purge completely.
+  const unverifiedNames = new Set(dropCrates.map((s) => s.trim()).filter(Boolean))
+  if (packages && verifiedPackages) {
+    for (const pkgName of packages.keys()) {
+      if (!verifiedPackages.has(pkgName)) unverifiedNames.add(pkgName)
+    }
+  }
+  const droppedPrefixes = buildPrefixesForPackages(packages, unverifiedNames)
 
-  // 2. Clean `deps/`: remove linked executables and explicitly dropped leaf crates.
-  //    Cargo reuses the exact same metadata hash when `.rs` files change under a
-  //    constant lockfile/feature set, so keeping all remaining `.rlib`/`.rmeta`/`.d`
-  //    files preserves both lib and build-script / test-target entries cleanly.
+  // 2. When stamping a `--lib` build, purge any non-library `.fingerprint/` entries
+  //    (test-lib, test-bin, test-integration-test, bin, bench, example) belonging to
+  //    workspace crates and record their 16-hex hashes to remove matching `deps/` files.
+  let removedNonLibFingerprints = 0
+  const staleHashes = new Set()
+  const fpRoot = path.join(targetProfileDir, '.fingerprint')
+  const allWsPrefixes = packages
+    ? buildPrefixesForPackages(packages, packages.keys())
+    : listWorkspaceCratePrefixes(root)
+  if (builtTargets === 'lib' && fs.existsSync(fpRoot)) {
+    for (const entry of fs.readdirSync(fpRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+      if (!matchesArtifactPrefix(entry.name, allWsPrefixes)) continue
+      if (matchesArtifactPrefix(entry.name, droppedPrefixes)) continue
+      const full = path.join(fpRoot, entry.name)
+      if (!isLibOrBuildScriptFingerprintDir(full)) {
+        const hashMatch = /-([0-9a-f]{16})$/.exec(entry.name)
+        if (hashMatch) staleHashes.add(hashMatch[1])
+        rmEntry(full)
+        removedNonLibFingerprints++
+      }
+    }
+  }
+
+  // 3. Clean `deps/`: remove linked executables, unverified workspace crates, and
+  //    artifacts matching purged non-lib fingerprint hashes.
   const depsDir = path.join(targetProfileDir, 'deps')
   if (fs.existsSync(depsDir)) {
     for (const entry of fs.readdirSync(depsDir, { withFileTypes: true })) {
@@ -402,6 +645,19 @@ export function pruneTargetDir(targetProfileDir, { root = REPO_ROOT, dropCrates 
         rmEntry(full)
         continue
       }
+      if (staleHashes.size > 0) {
+        let hitStaleHash = false
+        for (const h of staleHashes) {
+          if (entry.name.includes(`-${h}`)) {
+            hitStaleHash = true
+            break
+          }
+        }
+        if (hitStaleHash) {
+          rmEntry(full)
+          continue
+        }
+      }
       const st = fs.lstatSync(full)
       const isKeepExt = KEEP_DEP_EXTENSIONS.some((ext) => entry.name.endsWith(ext))
       if (!isKeepExt && (st.mode & 0o111) !== 0) {
@@ -410,7 +666,7 @@ export function pruneTargetDir(targetProfileDir, { root = REPO_ROOT, dropCrates 
     }
   }
 
-  // 3. Clean `.fingerprint/` and `build/` for dropped crates only.
+  // 4. Clean `.fingerprint/` and `build/` for all unverified/dropped crates.
   if (droppedPrefixes.size > 0) {
     for (const sub of ['.fingerprint', 'build']) {
       const subDir = path.join(targetProfileDir, sub)
@@ -423,7 +679,7 @@ export function pruneTargetDir(targetProfileDir, { root = REPO_ROOT, dropCrates 
     }
   }
 
-  return { removedFiles, removedBytes }
+  return { removedFiles, removedBytes, removedNonLibFingerprints }
 }
 
 export function stampCache({
@@ -431,36 +687,104 @@ export function stampCache({
   manifestPath = DEFAULT_MANIFEST_PATH,
   pruneTarget = '',
   dropCrates = [],
+  builtScope = '',
+  builtRoots = [],
+  includeRootDevDeps = false,
+  builtTargets = 'lib',
+  cargoBin = process.env.CARGO || 'cargo',
   nowSec = Math.ceil(Date.now() / 1000),
 } = {}) {
-  const { files, dirty, watchedDirs } = collectTrackedState(root)
-  // Exclude dirty files from the stamped manifest so they can never be falsely treated as cached.
-  const cleanFiles = Object.create(null)
-  for (const [rel, sig] of Object.entries(files)) {
-    if (!dirty.has(rel)) cleanFiles[rel] = sig
+  const packages = inspectWorkspacePackages(root, { cargoBin })
+  const verifiedPackages = resolveVerifiedPackages(packages, {
+    builtScope,
+    builtRoots,
+    includeRootDevDeps,
+    builtTargets,
+    dropCrates,
+  })
+
+  const unverifiedRoots = []
+  const packageRoots = Object.create(null)
+  if (packages) {
+    for (const [name, pkg] of packages.entries()) {
+      if (verifiedPackages.has(name)) {
+        if (pkg.relRoot) packageRoots[name] = pkg.relRoot
+      } else if (pkg.relRoot) {
+        unverifiedRoots.push(pkg.relRoot)
+      }
+    }
   }
 
+  const isInUnverifiedRoot = (relPath) => {
+    const norm = normalizeRel(relPath)
+    for (const uRoot of unverifiedRoots) {
+      if (norm === uRoot || norm.startsWith(`${uRoot}/`)) return true
+    }
+    return false
+  }
+
+  const { files, dirty, watchedDirs } = collectTrackedState(root)
+  // Exclude dirty files and ALL files belonging to unverified workspace packages
+  // (or all workspace files if metadata inspection failed closed).
+  const cleanFiles = Object.create(null)
+  let unverifiedFilesExcluded = 0
+  if (verifiedPackages.size > 0) {
+    for (const [rel, sig] of Object.entries(files)) {
+      if (dirty.has(rel)) continue
+      if (isInUnverifiedRoot(rel)) {
+        unverifiedFilesExcluded++
+        continue
+      }
+      cleanFiles[rel] = sig
+    }
+  }
+
+  // Only keep watchedDirs entries whose owning package is verified fresh.
+  const keptWatchedDirs = Object.create(null)
+  for (const { dir, ownerPackage } of WATCHED_BUILD_DIRS) {
+    if (!ownerPackage || verifiedPackages.has(ownerPackage)) {
+      keptWatchedDirs[dir] = watchedDirs[dir]
+    }
+  }
+
+  const verifiedList = [...verifiedPackages].sort()
   const manifest = {
     version: CACHE_VERSION,
     workspaceRoot: path.resolve(root),
     stampSec: nowSec,
+    builtTargets,
+    verifiedPackages: verifiedList,
+    packageRoots,
     files: cleanFiles,
-    watchedDirs,
+    watchedDirs: keptWatchedDirs,
   }
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest)}\n`, 'utf8')
 
-  let pruned = { removedFiles: 0, removedBytes: 0 }
+  let pruned = { removedFiles: 0, removedBytes: 0, removedNonLibFingerprints: 0 }
   let fingerprintsNormalized = 0
   if (pruneTarget) {
     const absTarget = path.isAbsolute(pruneTarget) ? pruneTarget : path.join(root, pruneTarget)
-    pruned = pruneTargetDir(absTarget, { root, dropCrates })
-    fingerprintsNormalized = normalizeTargetFingerprints(absTarget, { root, epochSec: FINGERPRINT_EPOCH })
+    pruned = pruneTargetDir(absTarget, {
+      root,
+      dropCrates,
+      packages,
+      verifiedPackages,
+      builtTargets,
+    })
+    fingerprintsNormalized = normalizeTargetFingerprints(absTarget, {
+      root,
+      epochSec: FINGERPRINT_EPOCH,
+      onlyPackages: verifiedList,
+    })
   }
 
   return {
     fileCount: Object.keys(cleanFiles).length,
     dirtyExcluded: dirty.size,
+    unverifiedFilesExcluded,
+    verifiedPackageCount: verifiedList.length,
+    unverifiedPackageCount: packages ? packages.size - verifiedList.length : 0,
     stampSec: nowSec,
     fingerprintsNormalized,
     pruned,
@@ -484,7 +808,7 @@ function main() {
       console.log(`[rust-ws-cache] restore skipped (${res.reason}); all workspace files keep checkout mtimes`)
     } else {
       console.log(
-        `[rust-ws-cache] restored mtimes: ${res.unchanged} unchanged (cached), ${res.changed} changed (dirty), watchedDirs=${res.watchedUnchanged}/${res.watchedTotal} unchanged, normalized=${res.fingerprintsNormalized}`,
+        `[rust-ws-cache] restored mtimes: ${res.unchanged} unchanged (cached), ${res.changed} changed (dirty), ${res.deleted} deleted, watchedDirs=${res.watchedUnchanged}/${res.watchedTotal} unchanged, normalized=${res.fingerprintsNormalized}`,
       )
     }
     return
@@ -499,16 +823,37 @@ function main() {
           .map((s) => s.trim())
           .filter(Boolean)
       : []
-    const res = stampCache({ root: REPO_ROOT, manifestPath, pruneTarget, dropCrates })
+    const builtWorkspace = args.includes('--built-workspace')
+    const closureRaw = parseFlag(args, '--built-closure', '')
+    const builtRoots = closureRaw
+      ? closureRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+    const builtScope = builtWorkspace ? 'workspace' : builtRoots.length > 0 ? 'closure' : ''
+    const includeRootDevDeps = args.includes('--include-root-dev-deps')
+    const builtTargets = parseFlag(args, '--built-targets', 'lib')
+
+    const res = stampCache({
+      root: REPO_ROOT,
+      manifestPath,
+      pruneTarget,
+      dropCrates,
+      builtScope,
+      builtRoots,
+      includeRootDevDeps,
+      builtTargets,
+    })
     const mb = (res.pruned.removedBytes / (1024 * 1024)).toFixed(1)
     console.log(
-      `[rust-ws-cache] stamped ${res.fileCount} clean files (excluded ${res.dirtyExcluded} dirty, stampSec=${res.stampSec}); pruned ${res.pruned.removedFiles} files (${mb} MiB)`,
+      `[rust-ws-cache] stamped ${res.fileCount} clean files across ${res.verifiedPackageCount} verified packages (excluded ${res.dirtyExcluded} dirty, ${res.unverifiedFilesExcluded} files in ${res.unverifiedPackageCount} unverified packages, stampSec=${res.stampSec}); pruned ${res.pruned.removedFiles} files (${mb} MiB, nonLibFp=${res.pruned.removedNonLibFingerprints})`,
     )
     return
   }
 
   console.error(
-    'Usage: node tools/ci/rust-workspace-cache.mjs <restore|stamp> [--manifest PATH] [--prune-target DIR] [--drop-crates a,b]',
+    'Usage: node tools/ci/rust-workspace-cache.mjs <restore|stamp> [--manifest PATH] [--prune-target DIR] [--built-workspace | --built-closure a,b] [--include-root-dev-deps] [--built-targets lib|all] [--drop-crates a,b]',
   )
   process.exit(2)
 }

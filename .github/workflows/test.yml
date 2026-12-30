@@ -264,10 +264,10 @@ jobs:
             ~/.cargo/git/db/
             target/
             /tmp/vm2api-ws-cache
-          key: rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           restore-keys: |
-            rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-
-            rust-ws-lint-v3-
+            rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-lint-v4-
       - name: restore unchanged workspace file mtimes
         run: node tools/ci/rust-workspace-cache.mjs restore
       - run: cargo fmt --check
@@ -279,14 +279,14 @@ jobs:
         env: *rust-env
       - name: stamp and prune rolling Rust lint cache
         if: success() && needs.changes.outputs.rust_cache_write == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
-        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-workspace --built-targets all --drop-crates gateway-bin
       - name: save rolling Rust lint cache
         if: success() && needs.changes.outputs.rust_cache_write == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
       - name: write rust-lint pass receipt
         if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
         env:
@@ -369,10 +369,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           restore-keys: |
-            rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-
-            rust-ws-d0-mold-v3-
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
       - name: restore unchanged workspace file mtimes
         run: node tools/ci/rust-workspace-cache.mjs restore
       - name: workspace shard tests with PostgreSQL 18 (${{ matrix.shard }})
@@ -394,14 +394,14 @@ jobs:
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
       - name: stamp and prune rolling Rust build cache
         if: success() && needs.changes.outputs.rust_cache_write == 'true' && matrix.save_cache == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
-        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-closure gateway-bin --include-root-dev-deps --built-targets lib --drop-crates gateway-bin
       - name: save rolling Rust build cache
         if: success() && needs.changes.outputs.rust_cache_write == 'true' && matrix.save_cache == 'true' && steps.rust_cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   rust-test-quota:
     needs: changes
@@ -443,10 +443,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           restore-keys: |
-            rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-
-            rust-ws-d0-mold-v3-
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
       - name: restore unchanged workspace file mtimes
         run: node tools/ci/rust-workspace-cache.mjs restore
       # Runs in parallel with the workspace shards, compiling only gateway-store --lib;
@@ -521,10 +521,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           restore-keys: |
-            rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-
-            rust-ws-d0-mold-v3-
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
       - name: restore unchanged workspace file mtimes
         run: node tools/ci/rust-workspace-cache.mjs restore
       # Builds gateway_bin.rlib + target/debug/kin-gateway + all gateway-bin bin and
@@ -777,7 +777,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           lookup-only: true
       - uses: dtolnay/rust-toolchain@1.98.0
         if: steps.probe.outputs.cache-hit != 'true'
@@ -790,10 +790,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           restore-keys: |
-            rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-
-            rust-ws-d0-mold-v3-
+            rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-d0-mold-v4-
       - name: restore unchanged workspace file mtimes
         if: steps.probe.outputs.cache-hit != 'true'
         run: node tools/ci/rust-workspace-cache.mjs restore
@@ -803,14 +803,14 @@ jobs:
         run: cargo build --workspace --exclude gateway-bin --lib --locked --features scheduler-proto/ci-feature-unify
       - name: stamp and prune rolling Rust build cache
         if: steps.probe.outputs.cache-hit != 'true'
-        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-workspace --built-targets lib --drop-crates gateway-bin
       - name: save rolling Rust build cache
         if: steps.probe.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-d0-mold-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-d0-mold-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   rust-cache-warm-lint:
     needs: changes
@@ -824,7 +824,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           lookup-only: true
       - uses: dtolnay/rust-toolchain@1.98.0
         if: steps.probe.outputs.cache-hit != 'true'
@@ -835,10 +835,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
           restore-keys: |
-            rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-
-            rust-ws-lint-v3-
+            rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-
+            rust-ws-lint-v4-
       - name: restore unchanged workspace file mtimes
         if: steps.probe.outputs.cache-hit != 'true'
         run: node tools/ci/rust-workspace-cache.mjs restore
@@ -848,14 +848,14 @@ jobs:
         run: cargo clippy --workspace --exclude gateway-bin --all-targets --locked --features scheduler-proto/ci-feature-unify
       - name: stamp and prune rolling Rust lint cache
         if: steps.probe.outputs.cache-hit != 'true'
-        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --drop-crates gateway-bin
+        run: node tools/ci/rust-workspace-cache.mjs stamp --prune-target target/debug --built-workspace --built-targets all --drop-crates gateway-bin
       - name: save rolling Rust lint cache
         if: steps.probe.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: *rust-cache-paths
-          key: rust-ws-lint-v3-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
+          key: rust-ws-lint-v4-${{ needs.changes.outputs.rust_lock_fp }}-${{ needs.changes.outputs.rust_ws_deps_fp }}
 
   arm64-native-cli:
     if: github.event_name == 'workflow_dispatch' && inputs.arm64
