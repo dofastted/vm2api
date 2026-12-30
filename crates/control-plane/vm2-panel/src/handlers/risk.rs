@@ -25,9 +25,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use vm2_review::jev::client::saved_keys_for_base_url;
 use vm2_review::jev::config::{
-    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url,
-    provider_profiles_from_normalized, public_jev_config, read_jev_config, split_key_line,
+    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, is_safe_jev_url,
+    known_provider_id, provider_profiles_from_normalized, public_jev_config, read_jev_config,
+    split_key_line, validate_provider_target_url,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -2863,6 +2865,47 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
+/// Resolve the API key for `POST /api/panel/jev-intercept/models` without leaking another
+/// host/provider's key when `typed_key` is omitted.
+fn resolve_jev_models_key(
+    normalized: &vm2_jscompat::json::Value,
+    req_provider: &str,
+    base_url: &str,
+    typed_key: &str,
+) -> Result<String, &'static str> {
+    let provider_opt = if req_provider.trim().is_empty() {
+        None
+    } else {
+        Some(
+            known_provider_id(req_provider)
+                .ok_or("provider 只能是 jev、laya、modernbert、safe_jev")?,
+        )
+    };
+    if let Some(pid) = provider_opt {
+        validate_provider_target_url(pid, base_url)?;
+    }
+    if typed_key.is_empty() {
+        return Ok(saved_keys_for_base_url(normalized, provider_opt, base_url)
+            .into_iter()
+            .next()
+            .unwrap_or_default());
+    }
+    let units: Vec<u16> = typed_key.encode_utf16().collect();
+    let (bound, key) = split_key_line(&units);
+    if !bound.is_empty() {
+        let bound_str = String::from_utf16_lossy(&bound);
+        if let Some(pid) = provider_opt {
+            validate_provider_target_url(pid, &bound_str)?;
+        } else if !base_url.trim().is_empty()
+            && is_safe_jev_url(base_url) != is_safe_jev_url(&bound_str)
+        {
+            return Err("同一组地址不能混用 Safe-JEV 与其他 JEV 服务商，请分开配置");
+        }
+        return Ok(String::from_utf16_lossy(&key));
+    }
+    Ok(typed_key.to_owned())
+}
+
 /// `POST /api/panel/jev-intercept/models`: list the judge's models with the typed or stored key.
 async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
@@ -2873,27 +2916,42 @@ async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
         Ok(v) => v,
         Err(e) => return store_failed(&e),
     };
+    let req_provider = body_text(&body, "provider");
+    let typed_key = body_text(&body, "api_key");
+    let stored = match stored_jev(&d).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    let normalized = read_jev_config(&d.jev_builtins, stored.as_ref());
     let base_url = {
         let typed = body_text(&body, "base_url");
-        if typed.is_empty() {
-            body_text(&current, "base_url")
-        } else {
+        if !typed.is_empty() {
             typed
+        } else if let Some(pid) = known_provider_id(&req_provider) {
+            let cfg = JevConfig::from_normalized(&normalized);
+            if cfg.provider == pid {
+                String::from_utf16_lossy(&cfg.base_url)
+            } else {
+                provider_profiles_from_normalized(&normalized)
+                    .into_iter()
+                    .find(|(saved_pid, _)| *saved_pid == pid)
+                    .map(|(_, p)| String::from_utf16_lossy(&p.base_url))
+                    .unwrap_or_default()
+            }
+        } else {
+            body_text(&current, "base_url")
         }
     };
-    let typed_key = body_text(&body, "api_key");
-    let api_key = if typed_key.is_empty() {
-        let stored = match stored_jev(&d).await {
-            Ok(v) => v,
-            Err(e) => return store_failed(&e),
-        };
-        let cfg = JevConfig::from_raw(&d.jev_builtins, stored.as_ref());
-        cfg.api_keys
-            .first()
-            .map(|k| String::from_utf16_lossy(k))
-            .unwrap_or_default()
-    } else {
-        typed_key
+    let api_key = match resolve_jev_models_key(&normalized, &req_provider, &base_url, &typed_key) {
+        Ok(k) => k,
+        Err(msg) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_request_error"),
+                "invalid_jev_intercept",
+                msg,
+            );
+        }
     };
     // `Number(body?.timeout_ms) || current.timeout_ms`.
     let timeout = {
@@ -4004,6 +4062,77 @@ mod jev_usage_key_tests {
         );
         assert_eq!(sj_eps[0]["base_url"], "https://jevtest.tersemind.cn");
         assert_eq!(sj_eps[0]["keys"][0]["masked_key"], "sk-s********9999");
+
+        // /models key resolution must never leak another provider/host's key and must
+        // resolve saved keys from provider_profiles for switched-but-unsaved providers.
+        let both_saved = to_js(&json!({
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-typesafe-secret"],
+            "provider_profiles": {
+                "safe_jev": {
+                    "base_url": "https://jevtest.tersemind.cn",
+                    "api_keys": ["sk-safejev-secret"],
+                    "model": "M84"
+                },
+                "laya": {
+                    "base_url": "http://127.0.0.1:8000",
+                    "api_keys": ["sk-laya-secret"],
+                    "model": ""
+                }
+            }
+        }));
+        let both_norm = read_jev_config(&builtins, Some(&both_saved));
+        // Active host gets TypeSafe key.
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "jev", "https://api.typesafe.ai", "").unwrap(),
+            "sk-typesafe-secret"
+        );
+        // Switched provider (not yet saved as active) gets Safe-JEV's own saved key, NOT TypeSafe's.
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "safe_jev", "https://jevtest.tersemind.cn", "")
+                .unwrap(),
+            "sk-safejev-secret"
+        );
+        // Another provider sharing the same default URL (`http://127.0.0.1:8000`) never reads `laya`'s key.
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "modernbert", "http://127.0.0.1:8000", "").unwrap(),
+            ""
+        );
+        // Unrelated host NEVER receives TypeSafe's or Safe-JEV's key.
+        assert_eq!(
+            resolve_jev_models_key(&both_norm, "jev", "https://other.example.com", "").unwrap(),
+            ""
+        );
+        // Provider mismatch, unknown provider, and mixed bound key lines are rejected.
+        assert!(
+            resolve_jev_models_key(&both_norm, "bogus", "https://api.typesafe.ai", "").is_err()
+        );
+        assert!(
+            resolve_jev_models_key(&both_norm, "jev", "https://jevtest.tersemind.cn", "").is_err()
+        );
+        assert!(
+            resolve_jev_models_key(&both_norm, "safe_jev", "https://api.typesafe.ai", "").is_err()
+        );
+        assert!(
+            resolve_jev_models_key(
+                &both_norm,
+                "jev",
+                "https://api.typesafe.ai",
+                "https://jevtest.tersemind.cn sk-sj"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_jev_models_key(
+                &both_norm,
+                "",
+                "https://api.typesafe.ai",
+                "https://jevtest.tersemind.cn sk-sj"
+            )
+            .is_err()
+        );
     }
 }
 

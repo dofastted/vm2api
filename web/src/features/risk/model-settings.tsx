@@ -481,6 +481,14 @@ export function ModelSettings({
     if (!draft) return
     const base = form.base_url.trim()
     if (!base) return toast.error('先填模型地址')
+    const mixError = validateJevProviderEndpoints(activeProvider, [form])
+    if (mixError) {
+      setChecks((prev) => ({
+        ...prev,
+        [form.uid]: { ok: false, text: mixError },
+      }))
+      return toast.error(mixError)
+    }
     setPending((prev) => ({ ...prev, [form.uid]: kind }))
     try {
       const data = await api<{
@@ -489,6 +497,7 @@ export function ModelSettings({
       }>(`/api/panel/jev-intercept/${kind}`, {
         method: 'POST',
         body: JSON.stringify({
+          provider: activeProvider,
           base_url: base,
           api_keys: form.keys.map((key) => key.trim()).filter(Boolean),
           model: draft.model,
@@ -555,13 +564,16 @@ export function ModelSettings({
 
   const fetchModels = useMutation({
     mutationFn: () => {
-      const base = forms?.[0]?.base_url.trim() || ''
-      if (!base) throw new Error('先填模型地址')
-      const typed =
-        forms?.[0]?.keys.map((key) => key.trim()).find(Boolean) || ''
+      const firstForm = forms?.[0]
+      const base = firstForm?.base_url.trim() || ''
+      if (!base || !firstForm) throw new Error('先填模型地址')
+      const mixError = validateJevProviderEndpoints(activeProvider, [firstForm])
+      if (mixError) throw new Error(mixError)
+      const typed = firstForm.keys.map((key) => key.trim()).find(Boolean) || ''
       return api<{ models: string[] }>('/api/panel/jev-intercept/models', {
         method: 'POST',
         body: JSON.stringify({
+          provider: activeProvider,
           base_url: base,
           api_key: typed,
           timeout_ms: Number(draft?.timeout_ms) || 4000,

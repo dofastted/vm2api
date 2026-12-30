@@ -155,6 +155,23 @@ pub fn is_safe_jev_verdict_url(url: &str) -> bool {
         && parsed.password().is_none()
 }
 
+/// Returns the canonical static provider id if `provider` is one of [`POLICY_PROVIDERS`].
+pub fn known_provider_id(provider: &str) -> Option<&'static str> {
+    let trimmed = provider.trim();
+    POLICY_PROVIDERS
+        .iter()
+        .find(|(id, _, _, _)| *id == trimmed)
+        .map(|(id, _, _, _)| *id)
+}
+
+/// Default model name for `provider` from [`POLICY_PROVIDERS`].
+pub fn default_model_for_provider(provider: &str) -> &'static str {
+    POLICY_PROVIDERS
+        .iter()
+        .find(|(id, _, _, _)| *id == provider)
+        .map_or("", |(_, _, model, _)| *model)
+}
+
 /// Returns `true` when `url` is permitted for `provider`:
 /// - `safe_jev`: only Safe-JEV (`jevtest.tersemind.cn`) targets.
 /// - all other providers (`jev`, `laya`, `modernbert`): never Safe-JEV targets.
@@ -163,6 +180,26 @@ pub fn target_matches_provider(provider: &str, url: &str) -> bool {
         is_safe_jev_url(url)
     } else {
         !is_safe_jev_url(url)
+    }
+}
+
+/// Validate that `url` matches `provider` when `provider` is non-empty.
+pub fn validate_provider_target_url(provider: &str, url: &str) -> Result<(), &'static str> {
+    let trimmed_provider = provider.trim();
+    if trimmed_provider.is_empty()
+        || url.trim().is_empty()
+        || target_matches_provider(trimmed_provider, url)
+    {
+        return Ok(());
+    }
+    if trimmed_provider == SAFE_JEV_PROVIDER {
+        Err(
+            "已选择 Safe-JEV（测试用），所有地址必须指向 jevtest.tersemind.cn，不能混用其他 JEV 服务商",
+        )
+    } else {
+        Err(
+            "当前未选择 Safe-JEV，地址中不能包含 jevtest.tersemind.cn；如需使用 Safe-JEV 请先切换判定服务商",
+        )
     }
 }
 
@@ -2235,14 +2272,20 @@ pub fn apply_jev_patch(
         if !patch.has("base_url") {
             merged.set("base_url", Value::String(restored.base_url));
         }
-        if !patch.has("model") {
-            merged.set("model", Value::String(restored.model));
-        }
         str_arr(&restored.api_keys)
     } else {
         cur.get("api_keys").cloned().unwrap_or(Value::Null)
     };
     merged.set("api_keys", api_keys);
+    // Switching provider without an explicit `model` restores that provider's saved model
+    // (or empty to use its default) instead of leaking the previous provider's model.
+    if provider_changed && !patch.has("model") {
+        let restored_model = saved_next_profile
+            .as_ref()
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
+        merged.set("model", Value::String(restored_model));
+    }
     // A switch-only opt-out clamps the existing values instead of resetting both to defaults.
     if is_true(cur.get("typesafe_long_context"))
         && (matches!(patch.get("typesafe_long_context"), Some(Value::Bool(false)))

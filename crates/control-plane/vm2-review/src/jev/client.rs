@@ -26,8 +26,8 @@ use super::cache::{CacheConfig, KeyDigest, LaneCaches, Source, Storage, VerdictC
 pub use super::config::split_key_line;
 use super::config::{
     JevConfig, POLICY_NOUL_BAND, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
-    is_safe_jev_url, is_safe_jev_verdict_url, questions_for, questions_value,
-    target_matches_provider,
+    is_safe_jev_url, is_safe_jev_verdict_url, provider_profiles_from_normalized, questions_for,
+    questions_value, target_matches_provider,
 };
 use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
@@ -248,6 +248,68 @@ pub fn jev_targets_for_provider(
         .into_iter()
         .filter(|t| target_matches_provider(provider, &lossy(&t.url)))
         .collect()
+}
+
+/// Resolve saved API keys whose target `decision_url` exactly matches `base_url`.
+/// When `provider` is `Some(p)` (non-empty), only searches that provider's active config or saved
+/// `provider_profiles[p]` entry so providers sharing a default URL (e.g. `laya` and `modernbert`
+/// on `http://127.0.0.1:8000`) never cross-read each other's keys. Never returns keys belonging
+/// to another host.
+pub fn saved_keys_for_base_url(
+    normalized: &Value,
+    provider: Option<&str>,
+    base_url: &str,
+) -> Vec<String> {
+    let want_decision = decision_url(&w(base_url));
+    if want_decision.is_empty() {
+        return Vec::new();
+    }
+    let cfg = JevConfig::from_normalized(normalized);
+    let mut keys: Vec<String> = Vec::new();
+    let mut collect = |targets: Vec<Target>| {
+        for t in targets {
+            if t.url == want_decision && !t.api_key.is_empty() {
+                let k = lossy(&t.api_key);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+    };
+    let req_provider = provider.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(pid) = req_provider {
+        if cfg.provider == pid {
+            collect(jev_targets_for_provider(
+                cfg.provider,
+                &cfg.api_keys,
+                &cfg.base_url,
+            ));
+        } else {
+            for (saved_pid, prof) in provider_profiles_from_normalized(normalized) {
+                if saved_pid == pid {
+                    collect(jev_targets_for_provider(
+                        saved_pid,
+                        &prof.api_keys,
+                        &prof.base_url,
+                    ));
+                }
+            }
+        }
+        return keys;
+    }
+    collect(jev_targets_for_provider(
+        cfg.provider,
+        &cfg.api_keys,
+        &cfg.base_url,
+    ));
+    for (pid, prof) in provider_profiles_from_normalized(normalized) {
+        collect(jev_targets_for_provider(
+            pid,
+            &prof.api_keys,
+            &prof.base_url,
+        ));
+    }
+    keys
 }
 
 // ------------------------------------------------------------------------------------- clock
@@ -822,9 +884,15 @@ impl JevClient {
             require_tool_evidence: opts.require_tool_evidence,
             signal: opts.signal.clone(),
             document: document.clone(),
-            // Safe-JEV never silently falls back to another provider: unavailability honors `fail_open`.
+            // Safe-JEV never silently falls back to another provider: unavailability honors
+            // `fail_open`. Also never route a non-Safe-JEV provider's fallback to Safe-JEV.
             fallback: (config.provider != SAFE_JEV_PROVIDER)
-                .then(|| config.fallback.clone().filter(JevFallbackConfig::is_active))
+                .then(|| {
+                    config
+                        .fallback
+                        .clone()
+                        .filter(|fb| fb.is_active() && !is_safe_jev_url(&lossy(&fb.url)))
+                })
                 .flatten(),
         };
         let state = Arc::clone(&self.state);

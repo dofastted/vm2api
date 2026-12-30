@@ -1942,3 +1942,150 @@ async fn selected_provider_exclusively_routes_requests_to_matching_hosts() {
     assert_eq!(reqs_ts.len(), 1);
     assert_eq!(reqs_ts[0].url, "https://api.typesafe.ai/v1/systemone");
 }
+
+#[test]
+fn provider_switch_without_model_restores_saved_or_default_model_instead_of_leaking_previous() {
+    let builtins = JevBuiltins::fallback_graceful();
+
+    // Start on TypeSafe with explicit model `jev-1.16.0`.
+    let s1_patch = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "model": "jev-1.16.0",
+            "endpoints": [{"base_url": "https://api.typesafe.ai", "api_keys": ["sk-ts-1"]}]
+        }"#,
+    )
+    .unwrap();
+    let PatchOutcome::Applied { stored: s1, .. } = apply_jev_patch(&builtins, None, &s1_patch)
+    else {
+        panic!("step 1 should apply");
+    };
+
+    // Switch to Safe-JEV with `endpoints` but WITHOUT `model`: must NOT leak `jev-1.16.0`.
+    let s2_patch = json::parse(&format!(
+        r#"{{
+            "provider": "safe_jev",
+            "endpoints": [{{"base_url": "https://jevtest.tersemind.cn", "api_keys": ["sk-sj-1"]}}],
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let PatchOutcome::Applied { stored: s2, .. } = apply_jev_patch(&builtins, Some(&s1), &s2_patch)
+    else {
+        panic!("step 2 should apply");
+    };
+    let cfg2 = JevConfig::from_normalized(&s2);
+    assert_eq!(cfg2.provider, SAFE_JEV_PROVIDER);
+    assert_eq!(
+        lossy(&cfg2.model),
+        "",
+        "switching to a provider with no saved model must clear model instead of leaking previous provider's model"
+    );
+    assert_eq!(lossy(&cfg2.resolved_model()), SAFE_JEV_DEFAULT_MODEL);
+
+    // Switch back to `jev` with `api_keys` override and WITHOUT `model`: must restore saved `jev-1.16.0`.
+    let s3_patch = json::parse(
+        r#"{
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-2"]
+        }"#,
+    )
+    .unwrap();
+    let PatchOutcome::Applied { stored: s3, .. } = apply_jev_patch(&builtins, Some(&s2), &s3_patch)
+    else {
+        panic!("step 3 should apply");
+    };
+    let cfg3 = JevConfig::from_normalized(&s3);
+    assert_eq!(cfg3.provider, "jev");
+    assert_eq!(lossy(&cfg3.model), "jev-1.16.0");
+}
+
+#[tokio::test]
+async fn fallback_url_cannot_target_safe_jev_in_patch_or_runtime() {
+    let builtins = JevBuiltins::fallback_graceful();
+
+    // 1. PUT with fallback.url pointing to Safe-JEV (https or http) must be rejected.
+    for bad_url in [
+        "https://jevtest.tersemind.cn/v1",
+        "http://jevtest.tersemind.cn/v1/chat/completions",
+    ] {
+        let patch = json::parse(&format!(
+            r#"{{
+                "provider": "jev",
+                "base_url": "https://api.typesafe.ai",
+                "fallback": {{
+                    "enabled": true,
+                    "url": "{bad_url}",
+                    "api_key": "sk-fb",
+                    "model": "gpt-4o-mini"
+                }}
+            }}"#
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                apply_jev_patch(&builtins, None, &patch),
+                PatchOutcome::Invalid(_)
+            ),
+            "fallback.url pointing to {bad_url} must be rejected"
+        );
+    }
+
+    // 2. Even if a legacy stored config has fallback.url pointing to jevtest.tersemind.cn,
+    //    runtime evaluation on non-Safe-JEV must NEVER route fallback traffic to Safe-JEV.
+    let fallback_block = serde_json::to_vec(&json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"category":"jailbreak","would_refuse":0.95,"reason":"fallback"}"#
+            }
+        }]
+    }))
+    .unwrap();
+    let judge = ScriptedJudge::new(vec![
+        Ok(JudgeReply::Status {
+            status: 503,
+            outcome: "http_error",
+        }),
+        Ok(JudgeReply::Ok {
+            status: 200,
+            body: fallback_block,
+            request_id: None,
+        }),
+    ]);
+    let client = make_client(judge.clone());
+    let legacy_cfg = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-1"],
+            "model": "jev-latest",
+            "fail_open": true,
+            "dedup_sec": 0,
+            "fallback": {
+                "enabled": true,
+                "url": "https://jevtest.tersemind.cn/v1",
+                "api_key": "sk-fb",
+                "model": "M84"
+            }
+        }"#,
+    )
+    .unwrap();
+    let v = client
+        .classify_raw(&w("hello"), Some(&legacy_cfg), None)
+        .await;
+    assert!(v.is_pass(), "should honor fail_open when primary fails");
+    assert_eq!(v.reason(), Some(w("unavailable").as_slice()));
+    let sent = judge.captured();
+    assert_eq!(
+        sent.len(),
+        1,
+        "non-Safe-JEV provider must never call jevtest.tersemind.cn via fallback"
+    );
+    assert_eq!(sent[0].url, "https://api.typesafe.ai/v1/systemone");
+}
