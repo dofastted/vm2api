@@ -487,6 +487,13 @@ impl JevHttpTransport for ReqwestJevTransport {
             }
         })?;
         let status = resp.status().as_u16();
+        let request_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
         let bytes = resp.bytes().await.map_err(|e| {
             if e.is_timeout() {
                 JevTransportError::Timeout
@@ -497,6 +504,7 @@ impl JevHttpTransport for ReqwestJevTransport {
         Ok(JevHttpResponse {
             status,
             body: bytes.to_vec(),
+            request_id,
         })
     }
 }

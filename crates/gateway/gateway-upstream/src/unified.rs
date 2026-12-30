@@ -4081,6 +4081,35 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                     }
 
+                    if !canonical.retryable
+                        && !image_blocked
+                        && !audio_unsupported
+                        && !crag_local_validation
+                        && refusal::is_safe_jev_non_2xx_policy_rejection(
+                            up_status.as_u16(),
+                            Some(canonical.code.as_str()),
+                            &err_text,
+                            class.refusal,
+                            canonical.is_context_length_exceeded,
+                        )
+                    {
+                        refusal::report_safe_jev_policy_rejection(
+                            self.pre_dispatch().as_ref(),
+                            &ctx,
+                            inbound_proto,
+                            risk_platform,
+                            target_channel,
+                            up_status.as_u16(),
+                            inbound_body_json_arc.as_ref(),
+                            &ctx.raw_body,
+                            gateway_risk::FeedbackJsonInput::RawErrorText {
+                                code: canonical.code.to_string(),
+                                text: err_text.clone(),
+                            },
+                            err_text.len(),
+                        );
+                    }
+
                     if up_status == StatusCode::BAD_REQUEST
                         && !image_blocked
                         && !audio_unsupported
@@ -5903,6 +5932,9 @@ impl FailoverRunner {
                                 pending_read,
                                 raw_persona_hide,
                                 guard_400,
+                                pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
+                                inbound_proto,
+                                risk_platform,
                                 inbound_json,
                                 resume_session_key_clone,
                                 slot_id_str,
@@ -6630,6 +6662,9 @@ impl FailoverRunner {
                             base_dirs,
                             base_tools,
                             guard_400,
+                            pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
+                            inbound_proto,
+                            risk_platform,
                             inbound_json,
                             quota_hdrs,
                             resume_session_key_clone,

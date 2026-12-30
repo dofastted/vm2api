@@ -2686,6 +2686,26 @@ async fn stored_jev(d: &P5Deps) -> vm2_store::Result<Option<vm2_jscompat::json::
         .map(|v| to_js(&v)))
 }
 
+/// Attach live Safe-JEV feedback counters to `safe_jev` in the panel payload.
+fn with_safe_jev_stats(d: &P5Deps, out: &mut Map<String, Value>) {
+    let stats = d
+        .jev
+        .as_ref()
+        .map(|j| j.safe_jev_feedback_stats())
+        .unwrap_or_default();
+    if let Some(Value::Object(sj)) = out.get_mut("safe_jev") {
+        sj.insert(
+            "stats".into(),
+            json!({
+                "sent": stats.sent,
+                "failed": stats.failed,
+                "dropped": stats.dropped,
+                "queued": stats.queued,
+            }),
+        );
+    }
+}
+
 /// `jevInterceptSnapshot()`.
 pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let stored = stored_jev(d).await?;
@@ -2695,6 +2715,7 @@ pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    with_safe_jev_stats(d, &mut out);
     with_jev_endpoints(d, &cfg, &mut out).await;
     let selected = out
         .get("account_platform_plans")
@@ -2801,6 +2822,7 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
+            with_safe_jev_stats(&d, &mut out);
             with_jev_endpoints(&d, &stored, &mut out).await;
             let selected = out
                 .get("account_platform_plans")
