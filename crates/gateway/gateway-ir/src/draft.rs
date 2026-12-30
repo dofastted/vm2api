@@ -9,7 +9,7 @@ use crate::model::{
 use aho_corasick::{AhoCorasick, MatchKind};
 use parking_lot::Mutex;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -112,6 +112,9 @@ pub struct AttemptIdMap {
     tool_params_to_upstream: HashMap<(String, String), String>,
     tool_params_to_client: HashMap<(String, String), String>,
     virtual_paths: BidirectionalMap,
+    /// Slot virtual paths whose client-side separator style is explicitly forward-slash
+    /// (e.g. `D:/work` or Git Bash `Shell: bash` Windows drives where `client_path` is bare `D:`).
+    virtual_path_forward_slash_slots: HashSet<String>,
     /// Reversible third-party tool directory segment mappings (e.g. `.claude/ext/d1` <-> `.cursor`),
     /// applied right after home/drive/WSL path restoration so cross-OS tails are also restored.
     tool_dir_aliases: BidirectionalMap,
@@ -135,6 +138,7 @@ impl Clone for AttemptIdMap {
             tool_params_to_upstream: self.tool_params_to_upstream.clone(),
             tool_params_to_client: self.tool_params_to_client.clone(),
             virtual_paths: self.virtual_paths.clone(),
+            virtual_path_forward_slash_slots: self.virtual_path_forward_slash_slots.clone(),
             tool_dir_aliases: self.tool_dir_aliases.clone(),
             brand_aliases: self.brand_aliases.clone(),
             git_shas: self.git_shas.clone(),
@@ -153,6 +157,7 @@ impl PartialEq for AttemptIdMap {
             && self.tool_params_to_upstream == other.tool_params_to_upstream
             && self.tool_params_to_client == other.tool_params_to_client
             && self.virtual_paths == other.virtual_paths
+            && self.virtual_path_forward_slash_slots == other.virtual_path_forward_slash_slots
             && self.tool_dir_aliases == other.tool_dir_aliases
             && self.brand_aliases == other.brand_aliases
             && self.git_shas == other.git_shas
@@ -409,6 +414,7 @@ impl AttemptIdMap {
         }
         let compiled = Arc::new(compile_path_ac_table(
             &self.virtual_paths.upstream_to_client,
+            &self.virtual_path_forward_slash_slots,
             false,
         ));
         guard.virtual_paths = Some(Arc::clone(&compiled));
@@ -422,6 +428,7 @@ impl AttemptIdMap {
         }
         let compiled = Arc::new(compile_path_ac_table(
             &self.virtual_paths.upstream_to_client,
+            &self.virtual_path_forward_slash_slots,
             true,
         ));
         guard.virtual_paths_json = Some(Arc::clone(&compiled));
@@ -611,6 +618,20 @@ impl AttemptIdMap {
             return;
         }
         self.virtual_paths.upstream_to_client.entry(u).or_insert(c);
+        let cache = self.ac_cache.get_mut();
+        cache.virtual_paths = None;
+        cache.virtual_paths_json = None;
+    }
+
+    /// Marks `slot_virtual_path` as restoring to forward-slash separators even when its mapped
+    /// client root is a bare 2-character Windows drive (`D:`), preserving forward-slash / Git Bash
+    /// paths like `D:/work/repo`.
+    pub fn mark_virtual_path_forward_slash(&mut self, slot_virtual_path: impl Into<String>) {
+        let u = slot_virtual_path.into();
+        if u.is_empty() {
+            return;
+        }
+        self.virtual_path_forward_slash_slots.insert(u);
         let cache = self.ac_cache.get_mut();
         cache.virtual_paths = None;
         cache.virtual_paths_json = None;
@@ -1195,7 +1216,7 @@ fn apply_compiled_brand_ac(text: &str, table: &CompiledAcTable, is_json: bool) -
 }
 
 fn tool_dir_boundary_before_ok(before: &str) -> bool {
-    if ends_with_unicode_delimiter_escape(before) {
+    if ends_with_unicode_delimiter_escape(before) || ends_with_json_whitespace_escape(before) {
         return true;
     }
     before
@@ -1332,10 +1353,15 @@ fn ends_with_line_start_diff_minus(before: &str, is_json: bool) -> bool {
     prefix.is_empty()
         || prefix.ends_with('\n')
         || prefix.ends_with('\r')
-        || (is_json && (prefix.ends_with('"') || ends_with_json_newline_escape(prefix)))
+        || ends_with_json_newline_escape(prefix)
+        || (is_json && prefix.ends_with('"'))
 }
 
-fn compile_path_ac_table(map: &HashMap<String, String>, is_json: bool) -> CompiledPathAcTable {
+fn compile_path_ac_table(
+    map: &HashMap<String, String>,
+    forward_slash_slots: &HashSet<String>,
+    is_json: bool,
+) -> CompiledPathAcTable {
     let mut pairs: Vec<(&str, &str)> = map
         .iter()
         .filter(|(k, v)| !k.is_empty() && k.as_str() != v.as_str())
@@ -1348,10 +1374,15 @@ fn compile_path_ac_table(map: &HashMap<String, String>, is_json: bool) -> Compil
     let mut pattern_is_json_escaped = Vec::with_capacity(pairs.len());
     let mut has_cross_os = false;
     for &(slot_key, client_val) in &pairs {
-        let mode = match (
-            classify_path_sep_kind(slot_key),
-            classify_path_sep_kind(client_val),
-        ) {
+        let client_kind = if forward_slash_slots.contains(slot_key) {
+            match classify_path_sep_kind(client_val) {
+                PathSepKind::WinBackslash => PathSepKind::WinForward,
+                other => other,
+            }
+        } else {
+            classify_path_sep_kind(client_val)
+        };
+        let mode = match (classify_path_sep_kind(slot_key), client_kind) {
             (PathSepKind::WinBackslash | PathSepKind::WinForward, PathSepKind::Posix)
             | (PathSepKind::WinBackslash, PathSepKind::WinForward) => TailSepMode::ToPosixSlash,
             (PathSepKind::Posix | PathSepKind::WinForward, PathSepKind::WinBackslash) => {
@@ -1434,6 +1465,21 @@ fn is_cjk_path_terminator(c: char) -> bool {
     )
 }
 
+/// True iff `bytes` begins with a literal `\n`/`\r`/`\t` escape immediately followed by another
+/// path root (`/` or `<drive>:\` / `<drive>:/`), e.g. `r"/home/techacc/a.rs\n/home/techacc/b.rs"`.
+/// Real Windows directory names like `\notes\a.rs` or `\new\b.rs` return `false`.
+#[inline]
+fn starts_with_literal_ws_escape_before_path_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 || bytes[0] != b'\\' || !matches!(bytes[1], b'n' | b'r' | b't') {
+        return false;
+    }
+    let next = bytes[2];
+    next == b'/'
+        || (next.is_ascii_alphabetic()
+            && bytes.get(3) == Some(&b':')
+            && matches!(bytes.get(4), Some(b'/' | b'\\')))
+}
+
 fn is_unterminated_path_tail(tail: &str, is_json: bool) -> bool {
     if tail.is_empty() {
         return true;
@@ -1473,6 +1519,9 @@ fn is_unterminated_path_tail(tail: &str, is_json: bool) -> bool {
                 continue;
             }
             // JSON escape sequence like `\n`, `\t`, `\"` terminates the path.
+            return false;
+        }
+        if !is_json && b == b'\\' && starts_with_literal_ws_escape_before_path_bytes(&bytes[i..]) {
             return false;
         }
         i += 1;
@@ -1536,6 +1585,8 @@ fn append_normalized_path_tail(
                 i += 1;
                 continue;
             }
+        } else if b == b'\\' && starts_with_literal_ws_escape_before_path_bytes(&bytes[i..]) {
+            break;
         } else if b == b'\\' || b == b'/' {
             match mode {
                 TailSepMode::ToPosixSlash => out.push('/'),
@@ -1587,7 +1638,7 @@ fn token_contains_remote_scheme(token: &str) -> bool {
     })
 }
 
-fn before_starts_remote_url(before: &str, is_json: bool) -> bool {
+fn before_starts_remote_url(before: &str) -> bool {
     let mut token_start = 0usize;
     for (idx, ch) in before.char_indices().rev() {
         if ch.is_whitespace()
@@ -1604,10 +1655,7 @@ fn before_starts_remote_url(before: &str, is_json: bool) -> bool {
             token_start = idx + ch.len_utf8();
             break;
         }
-        if is_json
-            && matches!(ch, 'n' | 'r' | 't')
-            && ends_with_json_whitespace_escape(&before[..idx + 1])
-        {
+        if matches!(ch, 'n' | 'r' | 't') && ends_with_json_whitespace_escape(&before[..idx + 1]) {
             token_start = idx + 1;
             break;
         }
@@ -1624,10 +1672,10 @@ fn is_valid_before_for_file_scheme(before: &str, is_json: bool) -> bool {
     if ends_with_unicode_delimiter_escape(before) {
         return true;
     }
-    if is_json && ends_with_json_whitespace_escape(before) {
+    if ends_with_json_whitespace_escape(before) {
         return true;
     }
-    if before_starts_remote_url(before, is_json) {
+    if before_starts_remote_url(before) {
         return false;
     }
     if ends_with_line_start_diff_minus(before, is_json) {
@@ -1639,6 +1687,34 @@ fn is_valid_before_for_file_scheme(before: &str, is_json: bool) -> bool {
         .is_none_or(|&b| !is_disallowed_before_byte(b))
 }
 
+fn ends_with_double_bs_whitespace_escape(before: &str) -> bool {
+    let b = before.as_bytes();
+    let Some(&last) = b.last() else {
+        return false;
+    };
+    if !matches!(last, b'n' | b'r' | b't') || b.len() < 3 {
+        return false;
+    }
+    let mut bs = 0usize;
+    let mut i = b.len() - 1;
+    while i > 0 && b[i - 1] == b'\\' {
+        bs += 1;
+        i -= 1;
+    }
+    bs == 2 && (i == 0 || b[i - 1] != b':')
+}
+
+fn ends_with_standalone_at(before: &str, is_json: bool) -> bool {
+    let b = before.as_bytes();
+    if b.len() < 2 || !b[b.len() - 2..].eq_ignore_ascii_case(b"at") {
+        return false;
+    }
+    if before_starts_remote_url(before) {
+        return false;
+    }
+    is_valid_before_for_file_scheme(&before[..before.len() - 2], is_json)
+}
+
 fn is_url_or_mid_word_before(
     before: &str,
     matched: &str,
@@ -1648,10 +1724,10 @@ fn is_url_or_mid_word_before(
     if ends_with_unicode_delimiter_escape(before) {
         return false;
     }
-    if is_json && ends_with_json_whitespace_escape(before) {
+    if ends_with_json_whitespace_escape(before) {
         return false;
     }
-    if before_starts_remote_url(before, is_json) {
+    if before_starts_remote_url(before) {
         return true;
     }
     if ends_with_line_start_diff_minus(before, is_json) {
@@ -1664,6 +1740,15 @@ fn is_url_or_mid_word_before(
     if matched.starts_with(".claude/") || matched.starts_with(r".claude\") {
         return prev_byte
             .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    }
+    let is_bare_drive = matched.len() == 2
+        && matched.as_bytes()[0].is_ascii_alphabetic()
+        && matched.as_bytes()[1] == b':';
+    if !is_bare_drive
+        && (ends_with_standalone_at(before, is_json)
+            || ends_with_double_bs_whitespace_escape(before))
+    {
+        return false;
     }
     if prev_byte == Some(b'/') {
         if matched.starts_with('/')
@@ -1686,7 +1771,7 @@ fn is_url_or_mid_word_before(
     prev_byte.is_some_and(is_disallowed_before_byte)
 }
 
-fn slice_has_token_delimiter(s: &str, is_json: bool) -> bool {
+fn slice_has_token_delimiter(s: &str, _is_json: bool) -> bool {
     for (idx, ch) in s.char_indices() {
         if ch.is_whitespace()
             || matches!(
@@ -1700,9 +1785,9 @@ fn slice_has_token_delimiter(s: &str, is_json: bool) -> bool {
         if ends_with_unicode_delimiter_escape(&s[..idx + ch.len_utf8()]) {
             return true;
         }
-        if is_json
-            && matches!(ch, 'n' | 'r' | 't')
-            && ends_with_json_whitespace_escape(&s[..idx + 1])
+        if matches!(ch, 'n' | 'r' | 't')
+            && (ends_with_json_whitespace_escape(&s[..idx + 1])
+                || ends_with_double_bs_whitespace_escape(&s[..idx + 1]))
         {
             return true;
         }
@@ -1712,7 +1797,7 @@ fn slice_has_token_delimiter(s: &str, is_json: bool) -> bool {
 
 /// Updates the bounded preceding-token context carried across streaming chunks so URL and
 /// prefix boundary guards stay exact across arbitrary chunk splits.
-pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, is_json: bool) {
+pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, _is_json: bool) {
     if emitted.is_empty() {
         return;
     }
@@ -1735,9 +1820,9 @@ pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, is_json:
             last_delim = Some((idx + ch.len_utf8(), marker));
             break;
         }
-        if is_json
-            && matches!(ch, 'n' | 'r' | 't')
-            && ends_with_json_whitespace_escape(&emitted[..idx + 1])
+        if matches!(ch, 'n' | 'r' | 't')
+            && (ends_with_json_whitespace_escape(&emitted[..idx + 1])
+                || ends_with_double_bs_whitespace_escape(&emitted[..idx + 1]))
         {
             let marker = if ch == 't' { " " } else { "\n" };
             last_delim = Some((idx + 1, marker));
@@ -1751,10 +1836,10 @@ pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, is_json:
     } else {
         let old_len = ctx.len();
         ctx.push_str(emitted);
-        if is_json
-            && old_len > 0
+        if old_len > 0
             && matches!(emitted.as_bytes()[0], b'n' | b'r' | b't')
-            && ends_with_json_whitespace_escape(&ctx[..old_len + 1])
+            && (ends_with_json_whitespace_escape(&ctx[..old_len + 1])
+                || ends_with_double_bs_whitespace_escape(&ctx[..old_len + 1]))
         {
             let marker = if emitted.as_bytes()[0] == b't' {
                 " "
@@ -1774,7 +1859,7 @@ pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, is_json:
             tail_start += 1;
         }
         let tail = ctx[tail_start..].to_owned();
-        let is_remote = before_starts_remote_url(ctx, is_json);
+        let is_remote = before_starts_remote_url(ctx);
         ctx.clear();
         if is_remote {
             ctx.push_str("https://x/");
@@ -1968,6 +2053,13 @@ pub struct HomePathSessionState {
     pub slug_pairs: Vec<(String, String)>,
     pub tool_dir_pairs: Vec<(String, String)>,
     pub forward_ac_cache: CachedForwardAcSlot,
+    /// Locked session-level decision for recognizing bare single-letter Windows drive roots
+    /// (`D:\...`, `D:/...`): `Some(true)` for Windows/WSL/Git Bash sessions, `Some(false)` for
+    /// confirmed non-Windows sessions, `None` when not yet determined.
+    pub bare_win_drives_policy: Option<bool>,
+    /// True when the Windows caller runs in a POSIX shell (e.g. Git Bash `Shell: bash` or
+    /// MSYS/Cygwin cwd), so restored Windows drive-letter paths use `/` instead of `\`.
+    pub prefer_win_forward_slash: bool,
 }
 
 /// Session-scoped reversible brand aliasing state carried across turns on a VM/KVM slot.

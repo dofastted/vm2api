@@ -49,6 +49,65 @@ use vm2_slot::lifecycle::{SlotCmd, StartBy};
 
 const DRAFT_TTL_MS: i64 = 15 * 60 * 1000;
 const MAX_DRAFTS: usize = 128;
+const SIWC_UNSUPPORTED_CODE: &str = "siwc_not_supported";
+const SIWC_UNSUPPORTED_MESSAGE: &str =
+    "账号导入仅支持普通 Codex / Claude 账号；SIWC 请使用专用的 SIWC 授权入口";
+
+/// Detects explicit SIWC markers on an object (`flavor`, `type`, `mode`, `credential_mode`,
+/// `import_mode`, `source`, `authenticationKind`, `authentication_kind`).
+fn has_siwc_marker(v: &Value) -> bool {
+    if crate::handlers::siwc_terms::is_siwc_request(v) {
+        return true;
+    }
+    [
+        "flavor",
+        "type",
+        "mode",
+        "credential_mode",
+        "import_mode",
+        "source",
+        "authenticationKind",
+        "authentication_kind",
+    ]
+    .iter()
+    .filter_map(|key| v.get(*key).and_then(Value::as_str))
+    .any(|val| val.trim().eq_ignore_ascii_case("siwc"))
+}
+
+/// Recursively detects a SIWC credential payload (including JSON-encoded strings inside
+/// `manual_credential`, `authenticationKind`/`authentication_kind: "siwc"`, or
+/// `ext_agent_host_id`) so `account-import/commit` rejects SIWC before touching any slot.
+fn contains_siwc_payload(v: &Value, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match v {
+        Value::Object(map) => {
+            if has_siwc_marker(v) || map.contains_key("ext_agent_host_id") {
+                return true;
+            }
+            map.values()
+                .any(|child| contains_siwc_payload(child, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_siwc_payload(item, depth + 1)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return contains_siwc_payload(&parsed, depth + 1);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn siwc_not_supported() -> Response {
+    err(400, SIWC_UNSUPPORTED_CODE, SIWC_UNSUPPORTED_MESSAGE)
+}
 
 fn random_hex_16() -> String {
     let mut bytes = [0u8; 16];
@@ -541,6 +600,9 @@ pub async fn auth_url(State(state): State<PanelState>, body: Body) -> Response {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
+    if has_siwc_marker(&body) {
+        return siwc_not_supported();
+    }
     let platform = match normalize_platform(body.get("platform")) {
         Ok(p) => p,
         Err(m) => return err(400, "invalid_platform", m),
@@ -620,6 +682,9 @@ pub async fn exchange(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
+    if has_siwc_marker(&body) {
+        return siwc_not_supported();
+    }
     let platform = match normalize_platform(body.get("platform")) {
         Ok(p) => p,
         Err(m) => return err(400, "invalid_platform", m),
@@ -983,6 +1048,14 @@ pub async fn commit(
         .get("manual_credential")
         .filter(|v| v.is_object())
         .cloned();
+    if has_siwc_marker(&body)
+        || body.get("create").is_some_and(has_siwc_marker)
+        || body
+            .get("manual_credential")
+            .is_some_and(|manual| contains_siwc_payload(manual, 0))
+    {
+        return siwc_not_supported();
+    }
 
     // 1. Resolve platform & target upfront before mutating anything.
     let existing_target = if let Some(ref tid) = target_vm_id {
@@ -2524,6 +2597,550 @@ mod tests {
         );
         assert_eq!(v_cx_retry["data"]["created_new"], json!(true));
         assert_eq!(v_cx_retry["data"]["credential_committed"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn account_import_routes_reject_siwc_without_invoking_runtime_or_creating_slots() {
+        use crate::IntegrationDelegated;
+        use crate::app::panel_app;
+        use crate::config::{Env, PanelConfig};
+        use crate::handlers::slots::create::SlotCreateRuntime;
+        use crate::handlers::slots::credw::port::{
+            CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ResolvedImportProxy,
+            SlotCredRuntime,
+        };
+        use crate::handlers::slots::credw::refresh::admin_refresh_tests::test_lifecycle;
+        use crate::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use async_trait::async_trait;
+        use http::{Request, StatusCode};
+        use http_body_util::BodyExt as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt as _;
+        use vm2_oauth::refresh::RefreshCoordinator;
+        use vm2_oauth::worker::{EgressView, WorkerExecutor};
+        use vm2_slot::lifecycle::create::{BuiltRecord, Caller, RecordFactory};
+
+        struct CountingFactory;
+        impl RecordFactory for CountingFactory {
+            fn build<'a>(
+                &'a self,
+                id: &'a str,
+                _index: u64,
+                _live: &'a [JsObject],
+            ) -> vm2_slot::lifecycle::BoxFut<'a, Result<BuiltRecord, vm2_slot::lifecycle::StepError>>
+            {
+                let mut record = JsObject::new();
+                record.set("id", id);
+                record.set("platform", "openai");
+                record.set("schedulable", true);
+                Box::pin(async move {
+                    Ok(BuiltRecord {
+                        record,
+                        ..BuiltRecord::default()
+                    })
+                })
+            }
+        }
+
+        struct CountingCreateRt {
+            create_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl SlotCreateRuntime for CountingCreateRt {
+            async fn factory(
+                &self,
+                _body: &JsObject,
+                _caller: Caller,
+            ) -> Box<dyn RecordFactory + '_> {
+                self.create_calls.fetch_add(1, Ordering::SeqCst);
+                Box::new(CountingFactory)
+            }
+            async fn historic_ids(&self) -> Vec<String> {
+                vec![]
+            }
+            async fn codex_id_in_use(&self, _id: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn user_vm_create_quota(&self, _id: &str) -> Option<f64> {
+                None
+            }
+            fn afo_enabled(&self) -> bool {
+                false
+            }
+            fn check_supplier(
+                &self,
+                _body: &Value,
+                _owner: Option<&str>,
+            ) -> Result<(), (u16, String, String)> {
+                Ok(())
+            }
+            fn apply_supplier(
+                &self,
+                _vm_id: &str,
+                _body: &Value,
+                _owner: Option<&str>,
+            ) -> Option<Value> {
+                None
+            }
+            fn exit_row(&self, _vm_id: &str, _proxy_id: &str) -> Option<Value> {
+                None
+            }
+        }
+
+        struct CountingCredRt {
+            codex_auth_url_calls: AtomicUsize,
+            claude_auth_url_calls: AtomicUsize,
+            codex_exchange_calls: AtomicUsize,
+            codex_import_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl SlotCredRuntime for CountingCredRt {
+            fn routing(&self) -> Value {
+                json!({})
+            }
+            fn require_slot_proxy(
+                &self,
+                _vm: &Value,
+                _body: &Value,
+            ) -> Result<String, ProxyRefusal> {
+                Ok("socks5h://127.0.0.1:1080".into())
+            }
+            fn proxy_label(&self, _proxy_id: Option<&str>) -> Option<String> {
+                Some("px-jp-01".into())
+            }
+            fn supplier_tag(&self, _vm_id: &str) -> Option<Value> {
+                None
+            }
+            fn egress_view(&self, _vm: &Value) -> EgressView {
+                EgressView::Explicit("socks5h://127.0.0.1:1080".into())
+            }
+            fn invalidate_live_credentials(&self) {}
+            async fn generate_auth_url(
+                &self,
+                _vm_id: &str,
+                _proxy_url: &str,
+                _flavor: &Value,
+            ) -> Result<Value, HelperError> {
+                self.claude_auth_url_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "auth_url": "https://claude.ai/oauth/authorize?state=ok",
+                    "session_id": "sess-claude-ok"
+                }))
+            }
+            async fn exchange_auth_code(
+                &self,
+                _vm: &Value,
+                _session_id: &str,
+                _code: &str,
+            ) -> Result<Grant, HelperError> {
+                Err(HelperError::new("unused", "unused"))
+            }
+            async fn complete_setup_token(
+                &self,
+                _vm_id: &str,
+                _session_id: &str,
+                _code: &str,
+            ) -> Result<Grant, HelperError> {
+                Err(HelperError::new("unused", "unused"))
+            }
+            async fn session_key_to_oauth(
+                &self,
+                _vm: &Value,
+                _session_key: &str,
+                _inference: bool,
+            ) -> Result<Grant, HelperError> {
+                Err(HelperError::new("unused", "unused"))
+            }
+            async fn enrich_identity(&self, oauth: Value, _proxy_url: &str) -> Value {
+                oauth
+            }
+            async fn finish_oauth_import(&self, _attempt: &str, _ok: bool) -> Option<Value> {
+                None
+            }
+            fn ensure_machine_profile(
+                &self,
+                _vm: &mut Value,
+                _account_uuid: Option<&str>,
+                _email: Option<&str>,
+                _org_uuid: Option<&str>,
+                _timezone_hint: Option<&str>,
+                _force_reseed: bool,
+            ) -> ProfileEnsured {
+                ProfileEnsured::default()
+            }
+            fn sync_claude_profile_json(&self, _vm: &Value, _wipe_account_state: bool) {}
+            fn kernel_supports_machine_profile(
+                &self,
+                _vm: &Value,
+                _health: Option<&Value>,
+            ) -> bool {
+                false
+            }
+            fn write_guest_machine_id(&self, _vm_id: &str, _machine_id: &str) {}
+            fn apply_official_fingerprint(&self, _vm_id: &str) {}
+            async fn sync_identity_timezone(&self, _vm: &Value, _telemetry: Option<bool>) {}
+            fn host_native(&self, _vm: &Value) -> bool {
+                false
+            }
+            fn host_supports_official_cc(&self, _vm: &Value) -> bool {
+                false
+            }
+            async fn host_wipe_credentials(&self, _vm: &Value) {}
+            async fn host_sync_credentials(&self, _vm: &Value) -> Result<(), String> {
+                Ok(())
+            }
+            async fn host_sync_claude_profile(&self, _vm: &Value) {}
+            fn custom_kvm_slot(&self, _vm: &Value) -> bool {
+                false
+            }
+            async fn sync_custom_kvm(&self, _vm: &Value, _targets: &[&str]) {}
+            fn proxy_desynced(&self, _vm: &Value) -> bool {
+                false
+            }
+            fn adopt_pool_proxy(&self, _vm_id: &str, _existing: &mut Value) {}
+            async fn kernel_health(&self, _vm: &Value, _timeout_ms: Option<u64>) -> Option<Value> {
+                None
+            }
+            fn kernel_reachable(&self, _health: Option<&Value>) -> bool {
+                false
+            }
+            fn kernel_busy(&self, _health: Option<&Value>) -> bool {
+                false
+            }
+            async fn prepare_slot(&self, _vm: &Value, _reload: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn write_kernel_config(&self, _vm: &Value, _publish: bool, _caps: Option<&Value>) {}
+            async fn kernel_slot_reset(&self, _vm: &Value, _health: Option<&Value>) {}
+            fn trigger_kernel_slot_reset(&self, _vm: &Value) {}
+            async fn restart_kernel(&self, _vm: &Value) -> Value {
+                json!({ "ok": true })
+            }
+            fn wrap_hop_inflight(&self, _vm: &Value) -> f64 {
+                0.0
+            }
+            fn reload_kernel_when_idle(&self, _vm: &Value) {}
+            async fn client_credentials_sync(&self, _vm: &Value) -> Value {
+                json!({ "ok": true })
+            }
+            fn write_seed_files(
+                &self,
+                _vm: &Value,
+                _existing: Option<&Value>,
+                _replace: Option<bool>,
+            ) -> Value {
+                json!({ "wrote": true })
+            }
+            fn host_kind(&self, _vm: &Value) -> String {
+                "docker".into()
+            }
+            async fn host_seed_files(&self, _vm: &Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            async fn host_sync_seed(&self, _vm: &Value) -> Result<Value, String> {
+                Ok(json!({ "published": true }))
+            }
+            async fn telemetry_runtime(&self, _vm: &Value) -> Option<Value> {
+                None
+            }
+            async fn telemetry_log(&self, _vm: &Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            async fn timezone_from_proxy(&self, _vm_id: &str) -> Value {
+                json!({})
+            }
+            async fn apply_native_telemetry(&self, _vm: &Value, _replace_env: bool) -> Value {
+                json!({})
+            }
+            fn clear_auth_cooldowns(&self, _vm_id: &str, _account_id: &str) {}
+            fn rebind_account(&self, _account_uuid: &str, _vm_id: &str, _email: Option<&str>) {}
+            fn set_max_rpm(&self, _account_uuid: &str, _rpm: f64) {}
+            fn ensure_slot(
+                &self,
+                _vm_id: &str,
+                _email: Option<&str>,
+                _display_name: Option<&str>,
+            ) -> Option<Value> {
+                None
+            }
+            fn sync_slot_metadata(&self, _vm_id: &str, _email: Option<&str>, _clear_email: bool) {}
+            fn lifecycle(&self, _call: vm2_oauth::lifecycle::TrackerCall) {}
+            async fn delete_sticky(&self, _vm_id: &str) {}
+            fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: f64) {}
+            async fn sync_config_now(&self, _reason: &str) {}
+            async fn unrest_node(&self, _vm_id: &str) {}
+            fn account_repo_clear_email(&self, _vm_id: &str) {}
+            fn schedule_official_cc(
+                &self,
+                _vm_id: &str,
+                _mode: &str,
+                _account_uuid: Option<&str>,
+                _email: Option<&str>,
+            ) -> Value {
+                json!({})
+            }
+            fn probe_usage(&self, _vm_id: &str) {}
+            async fn codex_generate_auth_url(
+                &self,
+                _vm_id: &str,
+                _proxy_url: &str,
+                body: &Value,
+            ) -> Result<Value, CodexCredError> {
+                self.codex_auth_url_calls.fetch_add(1, Ordering::SeqCst);
+                let is_siwc = ["flavor", "type"]
+                    .iter()
+                    .find_map(|k| body.get(*k).and_then(Value::as_str))
+                    .is_some_and(|f| f.trim().eq_ignore_ascii_case("siwc"));
+                Ok(json!({
+                    "auth_url": if is_siwc {
+                        "https://auth.openai.com/oauth/authorize?siwc=1"
+                    } else {
+                        "https://auth.openai.com/oauth/authorize?state=cx-ok"
+                    },
+                    "session_id": if is_siwc { "sess-siwc-bypass" } else { "sess-codex-ok" }
+                }))
+            }
+            async fn codex_import_credential(
+                &self,
+                _vm: &Value,
+                _body: &Value,
+                _proxy_url: &str,
+                _actor: &str,
+            ) -> Result<Value, CodexCredError> {
+                self.codex_import_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn resolve_import_proxy_by_id(
+                &self,
+                _proxy_id: Option<&str>,
+            ) -> Result<ResolvedImportProxy, ProxyRefusal> {
+                Ok(ResolvedImportProxy {
+                    proxy_id: Some("px-jp-01".into()),
+                    proxy_url: "socks5h://127.0.0.1:1080".into(),
+                    proxy_hint: Some("JP-1 · 127.0.0.1:1080".into()),
+                })
+            }
+            async fn draft_exchange_codex(
+                &self,
+                _draft_scope_id: &str,
+                _session_id: &str,
+                _code: &str,
+                _proxy_url: &str,
+            ) -> Result<Value, CodexCredError> {
+                self.codex_exchange_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "tokens_json": { "tokens": { "access_token": "at", "refresh_token": "rt" } },
+                    "profile": { "email": "cx@example.com", "has_refresh": true }
+                }))
+            }
+        }
+
+        struct EmptySlotData;
+        #[async_trait]
+        impl SlotDataSource for EmptySlotData {
+            async fn records(&self) -> Vec<Value> {
+                vec![]
+            }
+            async fn inputs(&self, _recs: &[Value], _detail: bool) -> ListInputs {
+                ListInputs::default()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-account-import-siwc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+
+        let lc = test_lifecycle(&dir);
+        let cred_rt = Arc::new(CountingCredRt {
+            codex_auth_url_calls: AtomicUsize::new(0),
+            claude_auth_url_calls: AtomicUsize::new(0),
+            codex_exchange_calls: AtomicUsize::new(0),
+            codex_import_calls: AtomicUsize::new(0),
+        });
+        let create_calls = Arc::new(AtomicUsize::new(0));
+        let oauth = Arc::new(RefreshCoordinator::new(
+            &dir,
+            Arc::new(WorkerExecutor::new(&dir)),
+        ));
+        let mut svc = SlotsService::new(Arc::new(EmptySlotData), Arc::new(|| 1_700_000_000_000))
+            .with_lifecycle(lc.clone())
+            .with_cred_runtime(cred_rt.clone(), oauth);
+        svc.create_runtime = Some(Arc::new(CountingCreateRt {
+            create_calls: create_calls.clone(),
+        }));
+
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([
+                ("VM2API_API_KEY", "test-master-key"),
+                ("VM2API_ADMIN_USER", "admin"),
+                ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+            ])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .slots(Arc::new(svc))
+        .build();
+        let app = panel_app(state);
+
+        let post_json = |app: axum::Router, uri: &'static str, payload: Value| async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .extension(IntegrationDelegated)
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, val)
+        };
+
+        // 1. auth-url MUST reject every SIWC flavor/type variant (including mixed keys & case).
+        for payload in [
+            json!({ "platform": "openai", "flavor": "siwc" }),
+            json!({ "platform": "openai", "type": "SIWC" }),
+            json!({ "platform": "codex", "flavor": " siwc " }),
+            json!({ "platform": "openai", "flavor": "", "type": "siwc" }),
+            json!({ "platform": "anthropic", "flavor": "siwc" }),
+        ] {
+            let (st, v) = post_json(
+                app.clone(),
+                "/api/panel/vms/account-import/auth-url",
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "payload={payload} resp={v}");
+            assert_eq!(
+                v["error"]["code"],
+                json!("siwc_not_supported"),
+                "payload={payload} resp={v}"
+            );
+        }
+        assert_eq!(cred_rt.codex_auth_url_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cred_rt.claude_auth_url_calls.load(Ordering::SeqCst), 0);
+
+        // 2. exchange MUST reject SIWC markers without calling runtime exchange.
+        for payload in [
+            json!({
+                "platform": "openai",
+                "flavor": "siwc",
+                "draft_scope_id": "draft-1",
+                "session_id": "sess-1",
+                "code": "cb-1"
+            }),
+            json!({
+                "platform": "openai",
+                "type": "SIWC",
+                "draft_scope_id": "draft-1",
+                "session_id": "sess-1",
+                "code": "cb-1"
+            }),
+        ] {
+            let (st, v) = post_json(
+                app.clone(),
+                "/api/panel/vms/account-import/exchange",
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "payload={payload} resp={v}");
+            assert_eq!(v["error"]["code"], json!("siwc_not_supported"));
+        }
+        assert_eq!(cred_rt.codex_exchange_calls.load(Ordering::SeqCst), 0);
+
+        // 3. commit MUST reject SIWC markers in body, create, or manual_credential BEFORE creating any slot.
+        for payload in [
+            json!({
+                "platform": "openai",
+                "flavor": "siwc",
+                "create": { "platform": "openai", "start": false }
+            }),
+            json!({
+                "platform": "openai",
+                "create": { "platform": "openai", "flavor": "siwc", "start": false }
+            }),
+            json!({
+                "platform": "openai",
+                "create": { "platform": "openai", "start": false },
+                "manual_credential": {
+                    "type": "siwc",
+                    "access_token": "tok-1"
+                }
+            }),
+            json!({
+                "platform": "openai",
+                "create": { "platform": "openai", "start": false },
+                "manual_credential": {
+                    "mode": "json",
+                    "auth_json": "{\"source\":\"siwc\",\"access_token\":\"tok-2\"}"
+                }
+            }),
+            json!({
+                "platform": "openai",
+                "create": { "platform": "openai", "start": false },
+                "manual_credential": {
+                    "mode": "json",
+                    "auth_json": "{\"authenticationKind\":\"siwc\",\"access_token\":\"tok-3\"}"
+                }
+            }),
+            json!({
+                "platform": "openai",
+                "create": { "platform": "openai", "start": false },
+                "manual_credential": {
+                    "mode": "json",
+                    "auth_json": { "ext_agent_host_id": "host-1", "access_token": "tok-4" }
+                }
+            }),
+        ] {
+            let (st, v) = post_json(
+                app.clone(),
+                "/api/panel/vms/account-import/commit",
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "payload={payload} resp={v}");
+            assert_eq!(v["error"]["code"], json!("siwc_not_supported"));
+        }
+        assert_eq!(
+            create_calls.load(Ordering::SeqCst),
+            0,
+            "SIWC commit must be rejected before creating a slot"
+        );
+        assert_eq!(cred_rt.codex_import_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Normal Codex & Claude auth-url flows remain untouched.
+        let (st_cx, v_cx) = post_json(
+            app.clone(),
+            "/api/panel/vms/account-import/auth-url",
+            json!({ "platform": "openai", "flavor": "codex" }),
+        )
+        .await;
+        assert_eq!(st_cx, StatusCode::OK, "codex auth-url resp={v_cx}");
+        assert_eq!(v_cx["data"]["flavor"], json!("codex"));
+        assert_eq!(cred_rt.codex_auth_url_calls.load(Ordering::SeqCst), 1);
+
+        let (st_cl, v_cl) = post_json(
+            app.clone(),
+            "/api/panel/vms/account-import/auth-url",
+            json!({ "platform": "anthropic", "flavor": "cai" }),
+        )
+        .await;
+        assert_eq!(st_cl, StatusCode::OK, "claude auth-url resp={v_cl}");
+        assert_eq!(v_cl["data"]["flavor"], json!("cai"));
+        assert_eq!(cred_rt.claude_auth_url_calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

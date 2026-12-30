@@ -1,6 +1,6 @@
 {
  "version": 1,
- "seed_version": 6,
+ "seed_version": 7,
  "updated_at": "__NOW__",
  "source": "seed",
  "platform": "google",
@@ -56,66 +56,6 @@
      },
      "max": {
       "supported": true
-     }
-    }
-   },
-   "params": {
-    "max_tokens_default": 16384,
-    "max_tokens_cap": 65536,
-    "default_effort": "medium"
-   },
-   "aliases": [],
-   "effort_overrides": {}
-  },
-  "gemini-4-argon": {
-   "id": "gemini-4-argon",
-   "display_name": "Gemini 4 Argon",
-   "family": "gemini",
-   "enabled": true,
-   "sort": 12,
-   "capabilities": {
-    "context_window": 1000000,
-    "supports_1m": true,
-    "thinking_mode": "level",
-    "supports_thinking": true,
-    "supports_adaptive": false,
-    "requires_adaptive": false,
-    "supports_interleaved": false,
-    "supports_effort": true,
-    "supports_context_management": false,
-    "supported_efforts": [
-     "low",
-     "medium",
-     "high"
-    ],
-    "min_effort": "low",
-    "thinking": {
-     "supported": true,
-     "types": {
-      "adaptive": {
-       "supported": true
-      },
-      "enabled": {
-       "supported": true
-      }
-     }
-    },
-    "effort": {
-     "supported": true,
-     "low": {
-      "supported": true
-     },
-     "medium": {
-      "supported": true
-     },
-     "high": {
-      "supported": true
-     },
-     "xhigh": {
-      "supported": false
-     },
-     "max": {
-      "supported": false
      }
     }
    },
@@ -315,9 +255,130 @@
    "aliases": [],
    "effort_overrides": {}
   },
-  "gemini-3.8-flash": {
-   "id": "gemini-3.8-flash",
-   "display_name": "Gemini 3.8 Flash",
+  "gemini-pro-orchestrator": {
+   "id": "gemini-pro-orchestrator",
+   "display_name": "Orchestrator (Carbon)",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 16,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-pro-orchestrator-neon": {
+   "id": "gemini-pro-orchestrator-neon",
+   "display_name": "Orchestrator (Neon)",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 17,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": true
+     },
+     "max": {
+      "supported": true
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-3-flash": {
+   "id": "gemini-3-flash",
+   "display_name": "Gemini 3 Flash",
    "family": "gemini",
    "enabled": true,
    "sort": 20,
@@ -332,11 +393,12 @@
     "supports_effort": true,
     "supports_context_management": false,
     "supported_efforts": [
+     "minimal",
      "low",
      "medium",
      "high"
     ],
-    "min_effort": "low",
+    "min_effort": "minimal",
     "thinking": {
      "supported": true,
      "types": {
@@ -350,6 +412,9 @@
     },
     "effort": {
      "supported": true,
+     "minimal": {
+      "supported": true
+     },
      "low": {
       "supported": true
      },
@@ -372,12 +437,14 @@
     "max_tokens_cap": 65536,
     "default_effort": "medium"
    },
-   "aliases": [],
+   "aliases": [
+    "gemini-3-flash-preview"
+   ],
    "effort_overrides": {}
   },
-  "gemini-3.7-flash": {
-   "id": "gemini-3.7-flash",
-   "display_name": "Gemini 3.7 Flash",
+  "gemini-3.1-flash-lite": {
+   "id": "gemini-3.1-flash-lite",
+   "display_name": "Gemini 3.1 Flash Lite",
    "family": "gemini",
    "enabled": true,
    "sort": 22,
@@ -392,11 +459,12 @@
     "supports_effort": true,
     "supports_context_management": false,
     "supported_efforts": [
+     "minimal",
      "low",
      "medium",
      "high"
     ],
-    "min_effort": "low",
+    "min_effort": "minimal",
     "thinking": {
      "supported": true,
      "types": {
@@ -410,6 +478,9 @@
     },
     "effort": {
      "supported": true,
+     "minimal": {
+      "supported": true
+     },
      "low": {
       "supported": true
      },
@@ -432,12 +503,14 @@
     "max_tokens_cap": 65536,
     "default_effort": "medium"
    },
-   "aliases": [],
+   "aliases": [
+    "gemini-3.1-flash-lite-preview"
+   ],
    "effort_overrides": {}
   },
-  "gemini-3.6-flash": {
-   "id": "gemini-3.6-flash",
-   "display_name": "Gemini 3.6 Flash",
+  "gemini-3.5-flash-lite": {
+   "id": "gemini-3.5-flash-lite",
+   "display_name": "Gemini 3.5 Flash-Lite",
    "family": "gemini",
    "enabled": true,
    "sort": 24,
@@ -452,11 +525,12 @@
     "supports_effort": true,
     "supports_context_management": false,
     "supported_efforts": [
+     "minimal",
      "low",
      "medium",
      "high"
     ],
-    "min_effort": "low",
+    "min_effort": "minimal",
     "thinking": {
      "supported": true,
      "types": {
@@ -470,66 +544,9 @@
     },
     "effort": {
      "supported": true,
-     "low": {
+     "minimal": {
       "supported": true
      },
-     "medium": {
-      "supported": true
-     },
-     "high": {
-      "supported": true
-     },
-     "xhigh": {
-      "supported": false
-     },
-     "max": {
-      "supported": false
-     }
-    }
-   },
-   "params": {
-    "max_tokens_default": 16384,
-    "max_tokens_cap": 65536,
-    "default_effort": "medium"
-   },
-   "aliases": [],
-   "effort_overrides": {}
-  },
-  "gemini-3.1-pro": {
-   "id": "gemini-3.1-pro",
-   "display_name": "Gemini 3.1 Pro",
-   "family": "gemini",
-   "enabled": true,
-   "sort": 26,
-   "capabilities": {
-    "context_window": 1000000,
-    "supports_1m": true,
-    "thinking_mode": "level",
-    "supports_thinking": true,
-    "supports_adaptive": false,
-    "requires_adaptive": false,
-    "supports_interleaved": false,
-    "supports_effort": true,
-    "supports_context_management": false,
-    "supported_efforts": [
-     "low",
-     "medium",
-     "high"
-    ],
-    "min_effort": "low",
-    "thinking": {
-     "supported": true,
-     "types": {
-      "adaptive": {
-       "supported": true
-      },
-      "enabled": {
-       "supported": true
-      }
-     }
-    },
-    "effort": {
-     "supported": true,
      "low": {
       "supported": true
      },
@@ -617,7 +634,7 @@
    "id": "gemini-nano-banana-3",
    "display_name": "Nano Banana 3",
    "family": "gemini",
-   "enabled": false,
+   "enabled": true,
    "sort": 31,
    "capabilities": {
     "context_window": 1000000,
@@ -671,9 +688,9 @@
    ],
    "effort_overrides": {}
   },
-  "anti-claude-opus-4-6": {
-   "id": "anti-claude-opus-4-6",
-   "display_name": "Claude Opus 4.6",
+  "anti-claude-opus-5-5": {
+   "id": "anti-claude-opus-5-5",
+   "display_name": "Claude Opus 5.5",
    "family": "claude",
    "enabled": true,
    "sort": 32,
@@ -690,8 +707,7 @@
     "supported_efforts": [
      "low",
      "medium",
-     "high",
-     "xhigh"
+     "high"
     ],
     "min_effort": "low",
     "thinking": {
@@ -717,10 +733,10 @@
       "supported": true
      },
      "xhigh": {
-      "supported": true
+      "supported": false
      },
      "max": {
-      "supported": true
+      "supported": false
      }
     }
    },
@@ -732,9 +748,9 @@
    "aliases": [],
    "effort_overrides": {}
   },
-  "anti-claude-sonnet-4-6": {
-   "id": "anti-claude-sonnet-4-6",
-   "display_name": "Claude Sonnet 4.6",
+  "anti-claude-sonnet-5-5": {
+   "id": "anti-claude-sonnet-5-5",
+   "display_name": "Claude Sonnet 5.5",
    "family": "claude",
    "enabled": true,
    "sort": 34,
@@ -759,122 +775,6 @@
      "types": {
       "adaptive": {
        "supported": true
-      },
-      "enabled": {
-       "supported": true
-      }
-     }
-    },
-    "effort": {
-     "supported": true,
-     "low": {
-      "supported": true
-     },
-     "medium": {
-      "supported": true
-     },
-     "high": {
-      "supported": true
-     },
-     "xhigh": {
-      "supported": false
-     },
-     "max": {
-      "supported": false
-     }
-    }
-   },
-   "params": {
-    "max_tokens_default": 16384,
-    "max_tokens_cap": 65536,
-    "default_effort": "medium"
-   },
-   "aliases": [],
-   "effort_overrides": {}
-  },
-  "anti-claude-haiku-4-5": {
-   "id": "anti-claude-haiku-4-5",
-   "display_name": "Claude Haiku 4.5",
-   "family": "claude",
-   "enabled": true,
-   "sort": 36,
-   "capabilities": {
-    "context_window": 200000,
-    "supports_1m": false,
-    "thinking_mode": "enabled_only",
-    "supports_thinking": true,
-    "supports_adaptive": false,
-    "requires_adaptive": false,
-    "supports_interleaved": true,
-    "supports_effort": false,
-    "supports_context_management": false,
-    "supported_efforts": [],
-    "min_effort": "",
-    "thinking": {
-     "supported": true,
-     "types": {
-      "adaptive": {
-       "supported": false
-      },
-      "enabled": {
-       "supported": true
-      }
-     }
-    },
-    "effort": {
-     "supported": false,
-     "low": {
-      "supported": false
-     },
-     "medium": {
-      "supported": false
-     },
-     "high": {
-      "supported": false
-     },
-     "xhigh": {
-      "supported": false
-     },
-     "max": {
-      "supported": false
-     }
-    }
-   },
-   "params": {
-    "max_tokens_default": 16384,
-    "max_tokens_cap": 65536,
-    "default_effort": "off"
-   },
-   "aliases": [],
-   "effort_overrides": {}
-  },
-  "ag-gpt-oss-120b-medium": {
-   "id": "ag-gpt-oss-120b-medium",
-   "display_name": "GPT-OSS 120B (Medium)",
-   "family": "openai",
-   "enabled": true,
-   "sort": 38,
-   "capabilities": {
-    "context_window": 131072,
-    "supports_1m": false,
-    "thinking_mode": "effort_only",
-    "supports_thinking": true,
-    "supports_adaptive": false,
-    "requires_adaptive": false,
-    "supports_interleaved": false,
-    "supports_effort": true,
-    "supports_context_management": false,
-    "supported_efforts": [
-     "low",
-     "medium",
-     "high"
-    ],
-    "min_effort": "low",
-    "thinking": {
-     "supported": true,
-     "types": {
-      "adaptive": {
-       "supported": false
       },
       "enabled": {
        "supported": true
