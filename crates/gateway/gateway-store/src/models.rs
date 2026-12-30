@@ -797,6 +797,10 @@ pub struct VmRuntimeRecord {
     /// Administrator-selected SIWC transport mode for this slot.
     #[serde(default)]
     pub siwc_enabled: bool,
+    /// Fleet-wide SIWC switch from routing.json. `None` keeps compatibility with synthetic records
+    /// that predate this field and follows the default-enabled routing behavior.
+    #[serde(default)]
+    pub siwc_global_enabled: Option<bool>,
     #[serde(default)]
     pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,

@@ -1433,6 +1433,12 @@ pub fn parse_vm_runtime_record(
         .and_then(|metadata| metadata.get("enabled"))
         .and_then(Value::as_bool)
         == Some(true);
+    let siwc_global_enabled = Some(
+        routing
+            .pointer("/codex/siwc/enabled")
+            .and_then(Value::as_bool)
+            != Some(false),
+    );
     let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
     let format_home_for_os = |user: &str, os: &str| -> String {
         match os {
@@ -1572,6 +1578,7 @@ pub fn parse_vm_runtime_record(
         plan_tier,
         siwc_present,
         siwc_enabled,
+        siwc_global_enabled,
         proxy_id,
         proxy_url,
         proxy_ready,

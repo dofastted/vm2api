@@ -3428,7 +3428,11 @@ pub(super) fn resolve_target_channel(
             }
         }
         NodeType::CodexVm => {
-            if vm.is_some_and(|v| v.siwc_present && v.siwc_enabled) {
+            if vm.is_some_and(|v| {
+                v.siwc_present
+                    && v.siwc_enabled
+                    && v.siwc_global_enabled.unwrap_or(true)
+            }) {
                 TargetChannel::Siwc
             } else {
                 TargetChannel::CodexOAuth
@@ -3485,6 +3489,25 @@ mod siwc_target_channel_tests {
                 NodeType::CodexVm,
                 WireProtocol::OpenAiResponses,
                 Some(&Default::default()),
+                None,
+            ),
+            TargetChannel::CodexOAuth
+        );
+    }
+
+    #[test]
+    fn global_siwc_switch_off_keeps_a_siwc_metadata_slot_on_codex_oauth() {
+        let vm = gateway_store::VmRuntimeRecord {
+            siwc_present: true,
+            siwc_enabled: true,
+            siwc_global_enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_target_channel(
+                NodeType::CodexVm,
+                WireProtocol::OpenAiResponses,
+                Some(&vm),
                 None,
             ),
             TargetChannel::CodexOAuth
