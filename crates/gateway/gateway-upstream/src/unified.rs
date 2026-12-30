@@ -1051,6 +1051,12 @@ impl FailoverRunner {
                 .as_ref()
                 .is_some_and(|meta| meta.input_audio)
                 || attempt_prep::request_contains_input_audio(input_body, inbound_proto));
+        let siwc_request_requires_ordinary_codex = model_family == ModelFamily::Openai
+            && dispatch::siwc_request_requires_ordinary_codex(
+                input_body,
+                input_audio,
+                previous_metadata.is_some(),
+            );
         let bound_audio = input_audio
             && (has_previous_response_id
                 || effective_parent_session_id.is_some()
@@ -1536,6 +1542,7 @@ impl FailoverRunner {
                             inbound_proto,
                             vm_rec.as_deref(),
                             ep_rec.as_deref(),
+                            siwc_request_requires_ordinary_codex,
                         ),
                         false,
                     )

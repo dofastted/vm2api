@@ -3418,6 +3418,7 @@ pub(super) fn resolve_target_channel(
     inbound_proto: WireProtocol,
     vm: Option<&gateway_store::VmRuntimeRecord>,
     ep: Option<&ApiEndpointRecord>,
+    requires_ordinary_codex: bool,
 ) -> TargetChannel {
     match node_type {
         NodeType::ClaudeVm => {
@@ -3433,6 +3434,7 @@ pub(super) fn resolve_target_channel(
                     && v.siwc_enabled
                     && v.siwc_global_enabled.unwrap_or(true)
                     && v.siwc_available.unwrap_or(true)
+                    && !(requires_ordinary_codex && v.codex_credential_present)
             }) {
                 TargetChannel::Siwc
             } else {
@@ -3478,6 +3480,7 @@ mod siwc_target_channel_tests {
                 WireProtocol::OpenAiResponses,
                 Some(&vm),
                 None,
+                false,
             ),
             TargetChannel::Siwc
         );
@@ -3491,6 +3494,7 @@ mod siwc_target_channel_tests {
                 WireProtocol::OpenAiResponses,
                 Some(&Default::default()),
                 None,
+                false,
             ),
             TargetChannel::CodexOAuth
         );
@@ -3510,6 +3514,7 @@ mod siwc_target_channel_tests {
                 WireProtocol::OpenAiResponses,
                 Some(&vm),
                 None,
+                false,
             ),
             TargetChannel::CodexOAuth
         );
@@ -3530,6 +3535,7 @@ mod siwc_target_channel_tests {
                 WireProtocol::OpenAiResponses,
                 Some(&vm),
                 None,
+                false,
             ),
             TargetChannel::CodexOAuth
         );
