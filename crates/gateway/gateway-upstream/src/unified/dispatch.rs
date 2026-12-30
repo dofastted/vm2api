@@ -6,24 +6,24 @@ use super::{
     ClaudeUpstreamEventDecoder, ClientOrigin, CodexKernelEnvelopeConfig, CodexOAuthBuilder,
     CompactString, CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_MESSAGES_PATH,
     DebugOutboundCapture, DispatchedAttemptMeta, Duration, FailoverConfig, FailoverRunner,
-    FlatBlock, GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
-    GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
-    HeaderMap, Instant, OfficialCcOriginTier, OpenAiApiDirectBuilder, OpenAiApiDirectPayload,
-    OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound,
-    PersonaHideConfig, PlatformBuilder, PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy,
-    ResponsesUpstreamEventDecoder, SelectedSubKey, SlotContext, StatusCode, SystemPromptMode,
-    TargetChannel, UnifiedRawStream, UnifiedRequestContext, UpstreamStreamError, Value,
-    WireProtocol, build_cc_persona_mask_audit, build_unified_outbound_epoch,
-    codex_kernel_options_from_routing, correlation_id, draft_has_video,
-    eager_tool_streaming_enabled, effective_api_direct_cache_ttl, ensure_uuid_v4_installation_id,
-    extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
-    flatten_headers_lowercase, normalize_reasoning_effort, outbound_session_mode_from_routing,
-    parse_gemini_endpoint_path, proto_to_ir_cache_ttl, resolve_anthropic_logged_reasoning_effort,
-    resolve_codex_logged_reasoning_effort, resolve_effective_prompt_mask_enabled,
-    resolve_gemini_default_google_search, resolve_gemini_logged_reasoning_effort,
-    resolve_outbound_session_id, resolve_proto_cache_ttl, session_context_discriminator,
-    session_id_for_log, third_party_request_has_zero_cache_signals, uuid_from_seed,
-    vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
+    FlatBlock, GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder,
+    GeminiUpstreamEventDecoder, GoogleAiPlanConfig, GoogleInteractionsBuilder,
+    GoogleInteractionsUpstreamEventDecoder, HeaderMap, Instant, OfficialCcOriginTier,
+    OpenAiApiDirectBuilder, OpenAiApiDirectPayload, OpenAiChatUpstreamEventDecoder,
+    OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound, PersonaHideConfig, PlatformBuilder,
+    PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy, ResponsesUpstreamEventDecoder,
+    SelectedSubKey, SlotContext, StatusCode, SystemPromptMode, TargetChannel, UnifiedRawStream,
+    UnifiedRequestContext, UpstreamStreamError, Value, WireProtocol, build_cc_persona_mask_audit,
+    build_unified_outbound_epoch, codex_kernel_options_from_routing, correlation_id,
+    draft_has_video, eager_tool_streaming_enabled, effective_api_direct_cache_ttl,
+    ensure_uuid_v4_installation_id, extract_session_id_from_anthropic_body,
+    extract_session_id_from_metadata, flatten_headers_lowercase, normalize_reasoning_effort,
+    outbound_session_mode_from_routing, parse_gemini_endpoint_path, proto_to_ir_cache_ttl,
+    resolve_anthropic_logged_reasoning_effort, resolve_codex_logged_reasoning_effort,
+    resolve_effective_prompt_mask_enabled, resolve_gemini_default_google_search,
+    resolve_gemini_logged_reasoning_effort, resolve_outbound_session_id, resolve_proto_cache_ttl,
+    session_context_discriminator, session_id_for_log, third_party_request_has_zero_cache_signals,
+    uuid_from_seed, vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
 use gateway_platform::codex_oauth::CodexKeyScope;
@@ -205,7 +205,8 @@ fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
     }
     if let Some(input) = body_object.get_mut("input").and_then(Value::as_array_mut) {
         let mut had_additional_tools = false;
-        let mut stable_input = Vec::with_capacity(input.len() + usize::from(!additional_tools.is_empty()));
+        let mut stable_input =
+            Vec::with_capacity(input.len() + usize::from(!additional_tools.is_empty()));
         let mut client_additional_tools = Vec::new();
         for mut item in input.drain(..) {
             if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
@@ -2235,7 +2236,10 @@ mod siwc_capability_tests {
         assert_eq!(input[1]["tools"][1]["name"], "lookup");
         assert_eq!(input[2]["role"], "user");
         assert_eq!(input[3]["role"], "user");
-        assert_eq!(body["tool_choice"], json!({ "type": "function", "name": "lookup" }));
+        assert_eq!(
+            body["tool_choice"],
+            json!({ "type": "function", "name": "lookup" })
+        );
     }
 
     #[test]

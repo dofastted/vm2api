@@ -54,7 +54,13 @@ pub trait SiwcCredentialProvider: Send + Sync {
 
     fn report_status(&self, vm_id: &str, status: StatusCode);
 
-    fn report_error(&self, vm_id: &str, status: StatusCode, _code: Option<&str>, _detail: Option<&str>) {
+    fn report_error(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        _code: Option<&str>,
+        _detail: Option<&str>,
+    ) {
         self.report_status(vm_id, status);
     }
 }

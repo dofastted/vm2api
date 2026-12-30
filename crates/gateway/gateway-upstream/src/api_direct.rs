@@ -1258,13 +1258,9 @@ mod tests {
                                 .unwrap()
                                 .push((uri, authorization, body.to_vec()));
                             let request_json = serde_json::from_slice::<Value>(&body).ok();
-                            if request_json
-                                .as_ref()
-                                .and_then(|body| body.get("store"))
+                            if request_json.as_ref().and_then(|body| body.get("store"))
                                 != Some(&Value::Bool(false))
-                                || request_json
-                                    .as_ref()
-                                    .and_then(|body| body.get("stream"))
+                                || request_json.as_ref().and_then(|body| body.get("stream"))
                                     != Some(&Value::Bool(true))
                             {
                                 return Ok::<_, Infallible>(
@@ -1419,7 +1415,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let aggregated_body = aggregated_response.body.collect_bounded(4096).await.unwrap();
+        let aggregated_body = aggregated_response
+            .body
+            .collect_bounded(4096)
+            .await
+            .unwrap();
         let mut aggregated_decoder =
             gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder::for_codex("siwc-test");
         decode_sse_body(&aggregated_body, &mut aggregated_decoder);

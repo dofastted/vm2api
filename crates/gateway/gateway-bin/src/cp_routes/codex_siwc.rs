@@ -748,17 +748,12 @@ impl SiwcRuntime {
             }
             codex.set("siwc", siwc);
             record.set("codex", codex);
-            let _ =
-                vm2_slot::schedule_state::apply_unschedulable(record, stop_reason, None, now);
+            let _ = vm2_slot::schedule_state::apply_unschedulable(record, stop_reason, None, now);
             record.set("updated_at", vm2_store::jscompat_local::iso_from_ms(now));
             Patch::Mutated
         });
         if patched.is_ok() {
-            topology_resync(
-                self.resync_wake.as_ref(),
-                &self.gateway_store,
-                stop_reason,
-            );
+            topology_resync(self.resync_wake.as_ref(), &self.gateway_store, stop_reason);
         } else {
             tracing::warn!(vm_id, code = ?code, "SIWC inference failure could not be persisted");
         }
@@ -1028,11 +1023,7 @@ impl SiwcRuntime {
         self.refresh_with_mode(vm_id, true).await
     }
 
-    async fn refresh_with_mode(
-        &self,
-        vm_id: &str,
-        force: bool,
-    ) -> Result<Value, CodexCredError> {
+    async fn refresh_with_mode(&self, vm_id: &str, force: bool) -> Result<Value, CodexCredError> {
         let seen = self.load(vm_id)?.ok_or_else(|| {
             CodexCredError::new(409, "siwc_reauth_required", "SIWC 凭证不存在，请重新授权")
         })?;
@@ -1166,19 +1157,18 @@ impl SiwcRuntime {
             storage("写入 SIWC 凭证失败")
         })?;
         let metadata = cred.metadata();
-        self
-            .patch_metadata(vm_id, |current| {
-                let mut next = metadata.clone();
-                if let Some(enabled) = current
-                    .as_ref()
-                    .and_then(|value| value.get("enabled"))
-                    .and_then(Value::as_bool)
-                {
-                    next["enabled"] = json!(enabled);
-                }
-                Some(next)
-            })?
-            .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        self.patch_metadata(vm_id, |current| {
+            let mut next = metadata.clone();
+            if let Some(enabled) = current
+                .as_ref()
+                .and_then(|value| value.get("enabled"))
+                .and_then(Value::as_bool)
+            {
+                next["enabled"] = json!(enabled);
+            }
+            Some(next)
+        })?
+        .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
         let vm = self
             .vm_store
             .patch(vm_id, |record| {

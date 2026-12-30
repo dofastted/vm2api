@@ -1026,7 +1026,9 @@ impl FailoverRunner {
             if has_active_siwc && !has_ordinary_codex {
                 let err = CanonicalStreamError {
                     code: CompactString::from(format!("siwc_unsupported_capability:{field}")),
-                    message: format!("SIWC does not support {field} and no ordinary Codex slot is available"),
+                    message: format!(
+                        "SIWC does not support {field} and no ordinary Codex slot is available"
+                    ),
                     status: 400,
                     retryable: false,
                     is_context_length_exceeded: false,
@@ -4101,7 +4103,11 @@ impl FailoverRunner {
                                 class.retryable = true;
                                 class.retry_same_account = true;
                             }
-                            _ if matches!(up_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                            _ if matches!(
+                                up_status,
+                                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                            ) =>
+                            {
                                 class.error_class = ErrorClass::Client4xx;
                                 class.retryable = false;
                                 class.retry_same_account = false;
@@ -4138,17 +4144,19 @@ impl FailoverRunner {
                     }
                     if target_channel == TargetChannel::Siwc
                         && (class.auth_dead
-                            || siwc_code.as_deref() == Some("subscription_sharing_user_not_eligible"))
+                            || siwc_code.as_deref()
+                                == Some("subscription_sharing_user_not_eligible"))
                         && let Some(provider) = self.siwc_provider()
                     {
-                        let detail = serde_json::from_str::<Value>(&err_text)
-                            .ok()
-                            .and_then(|body| {
-                                body.pointer("/error/message")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| body.get("message").and_then(Value::as_str))
-                                    .map(str::to_owned)
-                            });
+                        let detail =
+                            serde_json::from_str::<Value>(&err_text)
+                                .ok()
+                                .and_then(|body| {
+                                    body.pointer("/error/message")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| body.get("message").and_then(Value::as_str))
+                                        .map(str::to_owned)
+                                });
                         provider.report_error(
                             slot_ctx.slot_id.as_str(),
                             up_status,

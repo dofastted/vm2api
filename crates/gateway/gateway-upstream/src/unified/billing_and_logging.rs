@@ -643,10 +643,8 @@ pub(super) async fn record_usage_and_billing_impl(
             meta.final_state
         };
         let attempt_error_code = meta.error_code.clone();
-        let upstream_status = siwc_stream_upstream_status(
-            target_channel,
-            attempt_error_code.as_deref(),
-        );
+        let upstream_status =
+            siwc_stream_upstream_status(target_channel, attempt_error_code.as_deref());
         let attempt_row = RequestAttemptRow {
             request_id: ctx.request_id.to_string(),
             attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),

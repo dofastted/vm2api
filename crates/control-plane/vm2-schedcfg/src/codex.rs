@@ -2539,8 +2539,10 @@ mod codex_credits_tests {
         let dual_disabled = build_codex_node(&vm, None, 0, None, None, &ctx).unwrap();
         assert_eq!(dual_disabled.node["enabled"], json!(true));
         assert_eq!(
-            codex_telemetry_update(&vm, None, None, ctx.now, false, false, 0.0, true, &ctx, None)
-                .unwrap()["schedulable"],
+            codex_telemetry_update(
+                &vm, None, None, ctx.now, false, false, 0.0, true, &ctx, None
+            )
+            .unwrap()["schedulable"],
             json!(true)
         );
 
@@ -2597,9 +2599,11 @@ mod codex_credits_tests {
         )
         .unwrap();
         assert_eq!(telemetry_off["schedulable"], json!(true));
-        assert!(telemetry_off
-            .get("unschedulable_reason")
-            .is_none_or(Value::is_null));
+        assert!(
+            telemetry_off
+                .get("unschedulable_reason")
+                .is_none_or(Value::is_null)
+        );
     }
 
     #[test]

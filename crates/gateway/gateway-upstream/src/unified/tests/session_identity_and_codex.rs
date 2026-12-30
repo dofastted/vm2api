@@ -2621,13 +2621,8 @@ async fn spawn_siwc_responses_proxy(
                 .unwrap()
                 .push((uri, authorization, body.to_vec()));
             let request_json = serde_json::from_slice::<Value>(&body).ok();
-            if request_json
-                .as_ref()
-                .and_then(|body| body.get("store"))
-                != Some(&Value::Bool(false))
-                || request_json
-                    .as_ref()
-                    .and_then(|body| body.get("stream"))
+            if request_json.as_ref().and_then(|body| body.get("store")) != Some(&Value::Bool(false))
+                || request_json.as_ref().and_then(|body| body.get("stream"))
                     != Some(&Value::Bool(true))
             {
                 return http::Response::builder()
@@ -2964,7 +2959,10 @@ async fn siwc_route_keeps_tool_declarations_stable_and_restores_function_and_cus
     assert_eq!(additional_indexes, vec![1, 1]);
     for body in &sent_bodies {
         assert!(body.get("tools").is_none());
-        assert_eq!(body["tool_choice"], json!({"type": "custom", "name": "shell"}));
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "custom", "name": "shell"})
+        );
         assert_eq!(body.get("previous_response_id"), None);
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[0]["role"], "developer");
@@ -2987,12 +2985,9 @@ async fn siwc_route_keeps_tool_declarations_stable_and_restores_function_and_cus
 async fn mixed_pool_routes_siwc_unsupported_fields_to_ordinary_codex_without_cooling() {
     let (siwc_url, siwc_captured, siwc_server) = spawn_siwc_responses_proxy(Vec::new()).await;
     let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
-    let (ordinary_url, ordinary_captured, ordinary_server) = spawn_siwc_responses_proxy(vec![(
-        StatusCode::OK,
-        "text/event-stream",
-        ordinary_body,
-    )])
-    .await;
+    let (ordinary_url, ordinary_captured, ordinary_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", ordinary_body)])
+            .await;
     let logs = Arc::new(super::support::CaptureLogSink::new());
     let (runner, api_key, _) = codex_mixed_slot_runner_with_stores(
         siwc_url,
@@ -3028,18 +3023,11 @@ async fn mixed_pool_routes_siwc_unsupported_fields_to_ordinary_codex_without_coo
 async fn sticky_siwc_session_excludes_bound_slot_for_unsupported_fields() {
     let siwc_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sticky-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
     let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sticky-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
-    let (siwc_url, siwc_captured, siwc_server) = spawn_siwc_responses_proxy(vec![(
-        StatusCode::OK,
-        "text/event-stream",
-        siwc_body,
-    )])
-    .await;
-    let (ordinary_url, ordinary_captured, ordinary_server) = spawn_siwc_responses_proxy(vec![(
-        StatusCode::OK,
-        "text/event-stream",
-        ordinary_body,
-    )])
-    .await;
+    let (siwc_url, siwc_captured, siwc_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", siwc_body)]).await;
+    let (ordinary_url, ordinary_captured, ordinary_server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", ordinary_body)])
+            .await;
     let logs = Arc::new(super::support::CaptureLogSink::new());
     let (runner, api_key, _) = codex_mixed_slot_runner_with_stores(
         siwc_url.clone(),
@@ -3291,8 +3279,10 @@ async fn siwc_user_not_eligible_stops_with_eligibility_status() {
     match outcome {
         UnifiedExecutionOutcome::Immediate(response) => {
             assert_eq!(response.status, StatusCode::FORBIDDEN);
-            assert!(String::from_utf8_lossy(&response.body)
-                .contains("subscription_sharing_user_not_eligible"));
+            assert!(
+                String::from_utf8_lossy(&response.body)
+                    .contains("subscription_sharing_user_not_eligible")
+            );
         }
         other => panic!("expected SIWC eligibility error, got {other:?}"),
     }
@@ -3347,17 +3337,18 @@ async fn siwc_non_auth_403s_keep_the_slot_and_credentials() {
     prefer_codex_slot_a(runner.engine());
 
     for (request_id, expected) in [
-        ("siwc-route-unsupported", "subscription_sharing_route_not_supported"),
-        ("siwc-chatpass-unsupported", "chatpass_v2_scope_not_authorized"),
+        (
+            "siwc-route-unsupported",
+            "subscription_sharing_route_not_supported",
+        ),
+        (
+            "siwc-chatpass-unsupported",
+            "chatpass_v2_scope_not_authorized",
+        ),
         ("siwc-code-less-403", "fixture policy detail"),
     ] {
         let outcome = runner
-            .execute_unified(siwc_unified_request(
-                &api_key,
-                request_id,
-                false,
-                false,
-            ))
+            .execute_unified(siwc_unified_request(&api_key, request_id, false, false))
             .await
             .unwrap();
         match outcome {
@@ -3509,12 +3500,9 @@ async fn siwc_stream_failed_usage_limit_cools_once_and_bills_once() {
         "event: response.failed\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-stream-failed\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture limit\"},\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n",
     );
-    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
-        StatusCode::OK,
-        "text/event-stream",
-        failed_stream,
-    )])
-    .await;
+    let (proxy_url, captured, server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", failed_stream)])
+            .await;
     let logs = Arc::new(super::support::CaptureLogSink::new());
     let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
         proxy_url.clone(),
@@ -3578,12 +3566,9 @@ async fn siwc_stream_failed_usage_unavailable_cools_once_and_bills_once() {
         "event: response.failed\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-stream-unavailable\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture unavailable\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
     );
-    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
-        StatusCode::OK,
-        "text/event-stream",
-        failed_stream,
-    )])
-    .await;
+    let (proxy_url, captured, server) =
+        spawn_siwc_responses_proxy(vec![(StatusCode::OK, "text/event-stream", failed_stream)])
+            .await;
     let logs = Arc::new(super::support::CaptureLogSink::new());
     let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
         proxy_url.clone(),
