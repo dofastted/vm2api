@@ -2227,7 +2227,11 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod stop_category_tests {
-    use super::{ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category};
+    use super::{
+        ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category,
+        target_channel_auth_method, target_channel_via,
+    };
+    use gateway_ir::{TargetChannel, WireProtocol};
 
     #[test]
     fn split_cache_pricing_ignores_fallback_ttl() {
@@ -2290,5 +2294,19 @@ mod stop_category_tests {
         let fresh = enrich_intercept_stop_category(None, Some("cyber")).unwrap();
         let parsed_fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
         assert_eq!(parsed_fresh["stop_category"], "cyber");
+    }
+
+    #[test]
+    fn siwc_billing_is_distinct_while_using_the_openai_oauth_pricing_lane() {
+        assert_eq!(target_channel_via(TargetChannel::Siwc), "siwc");
+        assert_eq!(
+            target_channel_auth_method(TargetChannel::Siwc),
+            Some("oauth")
+        );
+        assert_eq!(target_channel_via(TargetChannel::CodexOAuth), "codex-uds");
+        assert_eq!(
+            target_channel_auth_method(TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)),
+            Some("apikey")
+        );
     }
 }

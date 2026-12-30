@@ -3850,7 +3850,11 @@ impl FailoverRunner {
                             .or_else(|| body.get("code").and_then(Value::as_str))
                     {
                         match code {
-                            "subscription_sharing_user_not_eligible"
+                            "user_not_eligible"
+                            | "invalid_user"
+                            | "route_not_supported"
+                            | "unsupported_capability"
+                            | "subscription_sharing_user_not_eligible"
                             | "subscription_sharing_invalid_user"
                             | "subscription_sharing_route_not_supported"
                             | "subscription_sharing_unsupported_capability" => {
@@ -3858,30 +3862,24 @@ impl FailoverRunner {
                                 class.retry_same_account = false;
                                 class.auth_dead = matches!(
                                     code,
-                                    "subscription_sharing_user_not_eligible"
+                                    "user_not_eligible"
+                                        | "invalid_user"
+                                        | "subscription_sharing_user_not_eligible"
                                         | "subscription_sharing_invalid_user"
                                 );
                             }
-                            "subscription_sharing_usage_limit_exceeded" => {
+                            "subscription_sharing_usage_limit_exceeded"
+                            | "usage_limit_exceeded" => {
                                 class.retryable = true;
                                 class.retry_same_account = false;
                                 class.retry_after_sec = None;
                                 class.quota_exhausted_confirmed = None;
                             }
-                            "subscription_sharing_user_unavailable" => {
+                            "subscription_sharing_user_unavailable" | "user_unavailable" => {
                                 class.retryable = true;
                                 class.retry_same_account = false;
                             }
                             _ => {}
-                        }
-                        if matches!(
-                            code,
-                            "subscription_sharing_user_not_eligible"
-                                | "subscription_sharing_invalid_user"
-                        ) {
-                            if let Some(provider) = self.siwc_provider() {
-                                provider.report_status(slot_ctx.slot_id.as_str(), up_status);
-                            }
                         }
                     }
                     if host_model_test {
@@ -4211,6 +4209,7 @@ impl FailoverRunner {
                         } else {
                             class.error_class
                         };
+                    let siwc_auth_dead = target_channel == TargetChannel::Siwc && class.auth_dead;
                     let pending = PendingAttemptFailure {
                         scheduler_signature: if image_blocked {
                             Some(class.reason.clone())
@@ -4239,8 +4238,9 @@ impl FailoverRunner {
                         action_url: class.action_url.clone(),
                         html_or_edge_403: class.html_or_edge_403,
                         quota_exhausted_confirmed: class.quota_exhausted_confirmed,
-                        auth_dead: false,
-                        auth_dead_reason: None,
+                        auth_dead: siwc_auth_dead,
+                        auth_dead_reason: siwc_auth_dead
+                            .then(|| CompactString::const_new("siwc_auth_failed")),
                     }
                     .with_frame_observation(
                         active_lease

@@ -2557,7 +2557,10 @@ mod codex_credits_tests {
         )
         .unwrap();
         assert_eq!(telemetry_off["schedulable"], json!(false));
-        assert_eq!(telemetry_off["reason"], json!("siwc_global_disabled"));
+        assert_eq!(
+            telemetry_off["unschedulable_reason"],
+            json!("siwc_global_disabled")
+        );
     }
 
     #[test]

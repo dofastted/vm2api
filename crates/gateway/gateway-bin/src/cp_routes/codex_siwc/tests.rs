@@ -3,6 +3,7 @@
 use super::*;
 use crate::cp_routes::codex_cred_runtime::GatewaySlotCredRuntime;
 use crate::cp_routes::codex_cred_runtime::tests::{seed_codex_vm, siwc_runtime};
+use crate::cp_routes::vm_codex::has_codex_credential;
 use crate::cp_routes::vm_codex::write_codex_accounts;
 use axum::Router;
 use axum::http::StatusCode;
@@ -267,6 +268,26 @@ impl Fixture {
 
     fn stored(&self, vm_id: &str) -> Credential {
         self.siwc.load(vm_id).unwrap().expect("credential file")
+    }
+
+    fn set_test_proxy(&self, vm_id: &str) {
+        let mut vm = self.vm(vm_id);
+        vm["proxy"] = json!({
+            "id": "px-test",
+            "url": format!("http://{}", self.address),
+        });
+        assert!(
+            credential_proxy(&vm).unwrap().is_some(),
+            "test binding must resolve to an outbound proxy"
+        );
+        let JsValue::Object(record) = from_serde(&vm) else {
+            panic!("test VM must remain an object");
+        };
+        self.rt.vm_store.write_exit(vm_id, &record).unwrap();
+        assert!(
+            credential_proxy(&self.vm(vm_id)).unwrap().is_some(),
+            "test binding must be persisted"
+        );
     }
 
     /// Rewrite the stored credential, e.g. to age it.
@@ -607,6 +628,7 @@ async fn a_signed_in_slot_keeps_its_tokens_private_and_stays_out_of_dispatch() {
             "client_id",
             "earliest_refresh_at",
             "email",
+            "enabled",
             "expires_at",
             "refresh_error",
             "refreshed_at",
@@ -857,48 +879,72 @@ async fn a_refresh_before_the_allowed_time_sends_nothing() {
 }
 
 #[tokio::test]
-async fn codex_and_siwc_credentials_never_share_a_slot() {
+async fn codex_and_siwc_credentials_can_share_a_slot() {
     let f = fixture().await;
     f.sign_in("vm-c-01").await;
-    let vm = json!({ "id": "vm-c-01" });
+    assert!(f.siwc.refuse_codex("vm-c-01").is_ok());
     let tokens = json!({ "access_token": "at", "refresh_token": "rt" });
-    let file = std::fs::read(f.file("vm-c-01")).unwrap();
-    let before = f.mock.hits.lock().len();
-    for refused in [
-        f.rt.codex_import_credential(&vm, &tokens, "", "admin")
-            .await,
-        f.rt.codex_edit_credential(&vm, &tokens, "admin").await,
-        f.rt.codex_generate_auth_url("vm-c-01", "", &json!({}))
-            .await,
-        f.rt.codex_exchange_auth_code(&vm, "s", "c", "", &json!({}), "admin")
-            .await,
-    ] {
-        assert_eq!(code(refused), (409, "siwc_credential_present".into()));
+    write_codex_accounts(&f.dir, "vm-c-01", &[tokens]).unwrap();
+    assert!(
+        f.siwc
+            .slot_dir("vm-c-01")
+            .join("codex-credentials.json")
+            .exists()
+    );
+    assert!(f.file("vm-c-01").exists());
+    assert!(f.generate("vm-c-01").await.is_ok());
+}
+
+#[tokio::test]
+async fn inference_credential_refreshes_a_near_expiry_token_once() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.set_test_proxy("vm-c-01");
+    f.edit_stored("vm-c-01", |credential| {
+        credential.expires_at = CpRoutesState::now_ms() + 30_000;
+        credential.earliest_refresh_at = None;
+    });
+    let before = f.mock.token_requests().len();
+    f.mock.push(200, &answer(2, None));
+    let (a, b, c) = tokio::join!(
+        f.siwc.inference_credential("vm-c-01"),
+        f.siwc.inference_credential("vm-c-01"),
+        f.siwc.inference_credential("vm-c-01"),
+    );
+    for result in [a, b, c] {
+        assert_eq!(result.unwrap().access_token, "secret-at-2");
     }
-    assert_eq!(std::fs::read(f.file("vm-c-01")).unwrap(), file);
-    assert_eq!(f.mock.hits.lock().len(), before);
+    assert_eq!(f.mock.token_requests().len(), before + 1);
+    assert_eq!(f.stored("vm-c-01").refresh_token, "secret-rt-2");
+}
 
-    // Another account, or another client id, needs a clear first.
-    let other = f
-        .sign_in_with("vm-c-01", |c, _| c["sub"] = json!("user-subject-2"))
-        .await;
-    assert_eq!(code(other), (409, "siwc_account_conflict".into()));
-    let session = f.generate("vm-c-01").await.unwrap();
-    let url = callback(session["state"].as_str().unwrap(), "app_issued_2");
-    let other = f.exchange("vm-c-01", &session, &url).await;
-    assert_eq!(code(other), (409, "siwc_account_conflict".into()));
-    assert_eq!(f.stored("vm-c-01").subject, SUBJECT);
-
-    // The other way round, and on a Claude slot.
-    seed_codex_vm(&f.rt, "vm-c-02", local_slot("vm-c-02"));
-    write_codex_accounts(&f.dir, "vm-c-02", &[tokens]).unwrap();
-    let mut claude = local_slot("vm-03");
-    claude["platform"] = json!("anthropic");
-    claude["codex"] = Value::Null;
-    seed_codex_vm(&f.rt, "vm-03", claude);
-    for id in ["vm-c-02", "vm-03"] {
-        let refused = f.generate(id).await;
-        assert_eq!(code(refused), (409, "siwc_account_conflict".into()), "{id}");
+#[tokio::test]
+async fn inference_auth_failure_stops_the_current_siwc_slot() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.set_test_proxy("vm-c-01");
+    f.siwc
+        .report_inference_status("vm-c-01", StatusCode::UNAUTHORIZED);
+    let vm = f.vm("vm-c-01");
+    assert_eq!(vm["codex"]["siwc"]["refresh_error"], REAUTH_REQUIRED);
+    assert_eq!(vm["unschedulable"]["reason"], "oauth_revoked");
+    match f.siwc.inference_credential("vm-c-01").await {
+        Err(error) => assert_eq!(error, SiwcCredentialError::ReauthRequired),
+        Ok(_) => panic!("reauth-required SIWC slot must not yield a request credential"),
     }
 }
 
@@ -909,11 +955,21 @@ async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
     let session = f.generate("vm-c-01").await.unwrap();
     let account = json!({ "access_token": "at", "refresh_token": "rt" });
     write_codex_accounts(&f.dir, "vm-c-01", &[account]).unwrap();
+    f.set_test_proxy("vm-c-01");
+    f.mock.push(200, &answer(1, None));
     let url = callback(session["state"].as_str().unwrap(), CLIENT);
     let refused = f.exchange("vm-c-01", &session, &url).await;
-    assert_eq!(code(refused), (409, "siwc_account_conflict".into()));
-    assert!(f.mock.hits.lock().is_empty());
-    f.assert_not_signed_in("vm-c-01", "slot already filled");
+    assert!(
+        refused.is_ok(),
+        "SIWC and Codex credentials use separate files"
+    );
+    assert!(f.file("vm-c-01").exists());
+    assert!(
+        f.siwc
+            .slot_dir("vm-c-01")
+            .join("codex-credentials.json")
+            .exists()
+    );
 }
 
 #[tokio::test]
