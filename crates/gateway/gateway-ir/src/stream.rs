@@ -364,7 +364,9 @@ impl FlatStreamEvent {
             }
             Self::TextDelta { text, .. } | Self::ThinkingDelta { text, .. } => {
                 if !text.is_empty() && id_map.has_text_rewrites() {
-                    if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(text) {
+                    if let std::borrow::Cow::Owned(updated) =
+                        id_map.restore_mapped_text_cow_for_response(text)
+                    {
                         *text = updated;
                     }
                 }
@@ -377,7 +379,7 @@ impl FlatStreamEvent {
                     for part in summary.iter_mut() {
                         if !part.is_empty()
                             && let std::borrow::Cow::Owned(updated) =
-                                id_map.restore_mapped_text_cow(part)
+                                id_map.restore_mapped_text_cow_for_response(part)
                         {
                             *part = updated;
                         }

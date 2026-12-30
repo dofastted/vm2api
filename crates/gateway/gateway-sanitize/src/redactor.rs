@@ -15,8 +15,8 @@
 
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
-    AttemptDraft, AttemptIdMap, CodexFileScope, FenceProtectionMode, FlatStreamEvent,
-    FlatTextVisitor, SlotContext, TextSlotKind, TextVisitorScope,
+    AttemptDraft, AttemptIdMap, CodexFileScope, EmbeddedJsonTextState, FenceProtectionMode,
+    FlatStreamEvent, FlatTextVisitor, SlotContext, TextSlotKind, TextVisitorScope,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -1269,6 +1269,8 @@ struct StreamChunkBuf {
     sha_buf: String,
     brand_buf: String,
     prev_context: String,
+    json_state: EmbeddedJsonTextState,
+    vp_json_state: Option<EmbeddedJsonTextState>,
 }
 
 impl StreamChunkBuf {
@@ -1566,6 +1568,13 @@ impl SseRedactionRestorer {
             chunk.to_owned()
         };
 
+        if !is_json_args && !unmasked.is_empty() {
+            if state.vp_buf.is_empty() && state.vp_json_state.is_none() {
+                state.vp_json_state = Some(state.json_state);
+            }
+            state.json_state.advance(&unmasked);
+        }
+
         // Stage 2: Virtual-path restoration in its own `vp_buf`. Splitting off incomplete
         // prefixes and unterminated cross-OS tails BEFORE restoring ensures restored client
         // paths are NEVER re-scanned or double-rewritten even when they collide with another
@@ -1604,8 +1613,19 @@ impl SseRedactionRestorer {
                 let restored = if is_json_args {
                     id_map.restore_virtual_paths_in_json_with_prefix(&state.prev_context, &ready)
                 } else {
-                    id_map.restore_virtual_paths_in_text_with_prefix(&state.prev_context, &ready)
+                    id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
+                        &state.prev_context,
+                        &ready,
+                        state.vp_json_state.unwrap_or_default().in_string_value(),
+                    )
                 };
+                if state.vp_buf.is_empty() {
+                    state.vp_json_state = None;
+                } else {
+                    let mut tail_state = state.vp_json_state.unwrap_or_default();
+                    tail_state.advance(&ready);
+                    state.vp_json_state = Some(tail_state);
+                }
                 gateway_ir::advance_stream_boundary_context(
                     &mut state.prev_context,
                     &restored,
@@ -1698,6 +1718,12 @@ impl SseRedactionRestorer {
         let raw_redact = std::mem::take(&mut state.redact_buf);
         if !raw_redact.is_empty() {
             let unmasked = Self::unmask_fragment(id_map, is_json_args, &raw_redact);
+            if !is_json_args {
+                if state.vp_buf.is_empty() && state.vp_json_state.is_none() {
+                    state.vp_json_state = Some(state.json_state);
+                }
+                state.json_state.advance(&unmasked);
+            }
             state.vp_buf.push_str(&unmasked);
         }
         let raw_vp = std::mem::take(&mut state.vp_buf);
@@ -1706,10 +1732,15 @@ impl SseRedactionRestorer {
             let restored = if is_json_args {
                 id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw_vp)
             } else {
-                id_map.restore_virtual_paths_in_text_with_prefix(&prev, &raw_vp)
+                id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
+                    &prev,
+                    &raw_vp,
+                    state.vp_json_state.unwrap_or_default().in_string_value(),
+                )
             };
             state.sha_buf.push_str(&restored);
         }
+        state.vp_json_state = None;
         let raw_sha = std::mem::take(&mut state.sha_buf);
         if !raw_sha.is_empty() {
             state

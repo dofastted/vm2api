@@ -7919,4 +7919,93 @@ mod tests {
         );
         assert_eq!(parsed["note"], r#"\"完成 \"ab还"#);
     }
+
+    #[test]
+    fn mixed_windows_backslash_widths_restore_full_text_and_json_across_stream_chunks() {
+        let linux_ctx = make_ctx(
+            TargetChannel::CcNativeCrag,
+            "linux",
+            Some("/home/techacc"),
+            None,
+        );
+        let original = concat!(
+            r#"ordinary C:\Users\alice\项目\工具目录\main.py | "#,
+            r#"embedded {"path":"C:\\Users\\alice\\项目\\工具目录\\main.py"}"#,
+        );
+        let mut draft = make_draft(
+            &[
+                "# Environment\n - Primary working directory: C:\\Users\\alice\\项目\\工具目录\n - Platform: win32",
+            ],
+            original,
+            None,
+        );
+
+        let res = apply_home_path_unification(&mut draft, &linux_ctx);
+        let FlatBlock::Text { text: outbound, .. } = &draft.items()[0].block else {
+            panic!("expected text item");
+        };
+        assert!(res.rewrote_any);
+        assert_eq!(
+            outbound,
+            concat!(
+                r#"ordinary /home/techacc/项目/工具目录/main.py | "#,
+                r#"embedded {"path":"/home/techacc/项目/工具目录/main.py"}"#,
+            )
+        );
+
+        let mut nonstream = FlatStreamEvent::TextDelta {
+            index: 0,
+            text: outbound.to_owned(),
+            phase: None,
+        };
+        nonstream.apply_reverse_mappings(&draft.id_map);
+        let FlatStreamEvent::TextDelta {
+            text: nonstream_text,
+            ..
+        } = nonstream
+        else {
+            panic!("expected nonstream text delta");
+        };
+        assert_eq!(nonstream_text, original);
+        let restored = stream_restore_1byte(outbound, &draft.id_map, false);
+        assert_eq!(restored, original);
+        let embedded = restored
+            .split_once("embedded ")
+            .map(|(_, json)| json)
+            .expect("embedded JSON marker");
+        let parsed: Value = serde_json::from_str(embedded).expect("restored embedded JSON");
+        assert_eq!(parsed["path"], r#"C:\Users\alice\项目\工具目录\main.py"#);
+
+        let only_json_original = r#"{"path":"C:\\Users\\alice\\项目\\工具目录\\main.py"}"#;
+        let mut only_json = make_draft(
+            &[
+                "# Environment\n - Primary working directory: C:\\Users\\alice\\项目\\工具目录\n - Platform: win32",
+            ],
+            only_json_original,
+            None,
+        );
+        apply_home_path_unification(&mut only_json, &linux_ctx);
+        let FlatBlock::Text {
+            text: only_json_outbound,
+            ..
+        } = &only_json.items()[0].block
+        else {
+            panic!("expected JSON text item");
+        };
+        assert_eq!(
+            only_json_outbound,
+            r#"{"path":"/home/techacc/项目/工具目录/main.py"}"#
+        );
+        assert_eq!(
+            only_json
+                .id_map
+                .restore_mapped_text_cow_for_response(only_json_outbound)
+                .into_owned(),
+            only_json_original
+        );
+        assert_eq!(
+            stream_restore_1byte(only_json_outbound, &only_json.id_map, false),
+            only_json_original
+        );
+    }
 }

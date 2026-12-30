@@ -360,6 +360,20 @@ impl AttemptIdMap {
     /// Zero-copy text restoration for streaming deltas. Returns `Cow::Borrowed(text)` when no
     /// text rewrites are registered or no pattern matches in `text`.
     pub fn restore_mapped_text_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.restore_mapped_text_cow_with_json_detection(text, false)
+    }
+
+    /// Zero-copy restoration for model text responses. Embedded JSON string values use JSON
+    /// escaping for restored Windows separators while ordinary prose keeps its original form.
+    pub fn restore_mapped_text_cow_for_response<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.restore_mapped_text_cow_with_json_detection(text, true)
+    }
+
+    fn restore_mapped_text_cow_with_json_detection<'a>(
+        &self,
+        text: &'a str,
+        detect_embedded_json: bool,
+    ) -> Cow<'a, str> {
         if text.is_empty() || !self.has_text_rewrites() {
             return Cow::Borrowed(text);
         }
@@ -372,7 +386,12 @@ impl AttemptIdMap {
         }
         if !self.virtual_paths.upstream_to_client.is_empty() {
             let table = self.get_or_compile_virtual_paths_ac();
-            if let Some(replaced) = apply_compiled_path_ac(&cur, &table, false) {
+            let replaced = if detect_embedded_json {
+                apply_compiled_path_ac_with_json_state("", &cur, &table, false, false, true)
+            } else {
+                apply_compiled_path_ac(&cur, &table, false)
+            };
+            if let Some(replaced) = replaced {
                 cur = Cow::Owned(replaced);
             }
         }
@@ -670,6 +689,43 @@ impl AttemptIdMap {
             let table = self.get_or_compile_virtual_paths_ac();
             apply_compiled_path_ac_with_prefix(prev_context, text, &table, false)
                 .unwrap_or_else(|| text.to_owned())
+        } else {
+            text.to_owned()
+        };
+        if !self.tool_dir_aliases.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_tool_dirs_ac();
+            if let Some(replaced) = apply_compiled_tool_dir_ac(&cur, &table, false) {
+                cur = replaced;
+            }
+        }
+        cur
+    }
+
+    /// Same as [`Self::restore_virtual_paths_in_text_with_prefix`], preserving JSON backslash
+    /// escaping when the fragment starts inside a JSON string value split across stream deltas.
+    pub fn restore_virtual_paths_in_text_with_prefix_and_json_state(
+        &self,
+        prev_context: &str,
+        text: &str,
+        starts_in_json_string_value: bool,
+    ) -> String {
+        if (self.virtual_paths.upstream_to_client.is_empty()
+            && self.tool_dir_aliases.upstream_to_client.is_empty())
+            || text.is_empty()
+        {
+            return text.to_owned();
+        }
+        let mut cur = if !self.virtual_paths.upstream_to_client.is_empty() {
+            let table = self.get_or_compile_virtual_paths_ac();
+            apply_compiled_path_ac_with_json_state(
+                prev_context,
+                text,
+                &table,
+                false,
+                starts_in_json_string_value,
+                true,
+            )
+            .unwrap_or_else(|| text.to_owned())
         } else {
             text.to_owned()
         };
@@ -1929,6 +1985,69 @@ fn resolve_path_ac_match_with_prefix(
     None
 }
 
+/// Tracks the JSON structure needed to distinguish a path in an embedded JSON string value from
+/// the same path in surrounding prose.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmbeddedJsonTextState {
+    object_depth: usize,
+    in_string: bool,
+    string_is_value: bool,
+    escaped: bool,
+    previous_non_whitespace: Option<u8>,
+}
+
+impl EmbeddedJsonTextState {
+    pub fn with_string_value(in_string_value: bool) -> Self {
+        Self {
+            object_depth: usize::from(in_string_value),
+            in_string: in_string_value,
+            string_is_value: in_string_value,
+            ..Self::default()
+        }
+    }
+
+    pub fn in_string_value(self) -> bool {
+        self.in_string && self.string_is_value
+    }
+
+    pub fn advance(&mut self, text: &str) {
+        for byte in text.bytes() {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                    continue;
+                }
+                if byte == b'\\' {
+                    self.escaped = true;
+                    continue;
+                }
+                if byte == b'"' {
+                    self.in_string = false;
+                    self.string_is_value = false;
+                    self.previous_non_whitespace = Some(byte);
+                }
+                continue;
+            }
+
+            if byte == b'"' {
+                if self.object_depth > 0 {
+                    self.in_string = true;
+                    self.string_is_value = self.previous_non_whitespace == Some(b':');
+                }
+                self.previous_non_whitespace = Some(byte);
+                continue;
+            }
+            match byte {
+                b'{' | b'[' => self.object_depth = self.object_depth.saturating_add(1),
+                b'}' | b']' => self.object_depth = self.object_depth.saturating_sub(1),
+                b' ' | b'\t' | b'\r' | b'\n' => continue,
+                _ => {}
+            }
+            self.previous_non_whitespace = Some(byte);
+        }
+    }
+}
+
 fn apply_compiled_path_ac(
     text: &str,
     table: &CompiledPathAcTable,
@@ -1943,17 +2062,33 @@ fn apply_compiled_path_ac_with_prefix(
     table: &CompiledPathAcTable,
     is_json: bool,
 ) -> Option<String> {
+    apply_compiled_path_ac_with_json_state(prev_context, text, table, is_json, false, false)
+}
+
+fn apply_compiled_path_ac_with_json_state(
+    prev_context: &str,
+    text: &str,
+    table: &CompiledPathAcTable,
+    is_json: bool,
+    starts_in_json_string_value: bool,
+    detect_embedded_json: bool,
+) -> Option<String> {
     if table.replacements.is_empty() || text.is_empty() {
         return None;
     }
     let mut out: Option<String> = None;
     let mut last = 0usize;
+    let mut scanned = 0usize;
+    let mut json_state = EmbeddedJsonTextState::with_string_value(starts_in_json_string_value);
     for m in table.ac.find_iter(text) {
         let start = m.start();
         let end = m.end();
         if start < last {
             continue;
         }
+        json_state.advance(&text[scanned..start]);
+        let embedded_json_value = detect_embedded_json && !is_json && json_state.in_string_value();
+        let match_is_json = is_json || embedded_json_value;
         let Some((chosen_pat, chosen_end)) = resolve_path_ac_match_with_prefix(
             prev_context,
             text,
@@ -1961,14 +2096,22 @@ fn apply_compiled_path_ac_with_prefix(
             start,
             end,
             m.pattern().as_usize(),
-            is_json,
+            match_is_json,
         ) else {
+            scanned = end;
             continue;
         };
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[last..start]);
-        buf.push_str(&table.replacements[chosen_pat]);
-        let effective_is_json = is_json || table.pattern_is_json_escaped[chosen_pat];
+        let pattern_is_json = table.pattern_is_json_escaped[chosen_pat];
+        let effective_is_json = is_json || pattern_is_json || embedded_json_value;
+        if embedded_json_value && !pattern_is_json {
+            buf.push_str(&escape_json_string_fragment(
+                &table.replacements[chosen_pat],
+            ));
+        } else {
+            buf.push_str(&table.replacements[chosen_pat]);
+        }
         let consumed = append_normalized_path_tail(
             &text[chosen_end..],
             table.tail_modes[chosen_pat],
@@ -1976,6 +2119,7 @@ fn apply_compiled_path_ac_with_prefix(
             buf,
         );
         last = chosen_end + consumed;
+        scanned = last;
     }
     if let Some(mut buf) = out {
         buf.push_str(&text[last..]);
@@ -2301,6 +2445,8 @@ pub struct StreamingPathAndShaRestorer {
     sha_buf: String,
     brand_buf: String,
     prev_context: String,
+    json_state: EmbeddedJsonTextState,
+    vp_json_state: Option<EmbeddedJsonTextState>,
 }
 
 impl StreamingPathAndShaRestorer {
@@ -2321,6 +2467,12 @@ impl StreamingPathAndShaRestorer {
             return String::new();
         }
         self.buf.push_str(chunk);
+        if !is_json_args && !chunk.is_empty() {
+            if self.buf.len() == chunk.len() && self.vp_json_state.is_none() {
+                self.vp_json_state = Some(self.json_state);
+            }
+            self.json_state.advance(chunk);
+        }
 
         // Stage 1 (virtual paths & tool dirs): split off any trailing incomplete prefix or
         // unterminated cross-OS path BEFORE restoring so already-restored client paths are NEVER
@@ -2355,8 +2507,19 @@ impl StreamingPathAndShaRestorer {
                 let restored = if is_json_args {
                     id_map.restore_virtual_paths_in_json_with_prefix(&self.prev_context, &ready_raw)
                 } else {
-                    id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &ready_raw)
+                    id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
+                        &self.prev_context,
+                        &ready_raw,
+                        self.vp_json_state.unwrap_or_default().in_string_value(),
+                    )
                 };
+                if self.buf.is_empty() {
+                    self.vp_json_state = None;
+                } else {
+                    let mut tail_state = self.vp_json_state.unwrap_or_default();
+                    tail_state.advance(&ready_raw);
+                    self.vp_json_state = Some(tail_state);
+                }
                 advance_stream_boundary_context(&mut self.prev_context, &restored, is_json_args);
                 restored
             }
@@ -2446,8 +2609,13 @@ impl StreamingPathAndShaRestorer {
         } else if is_json_args {
             id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw)
         } else {
-            id_map.restore_virtual_paths_in_text_with_prefix(&prev, &raw)
+            id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
+                &prev,
+                &raw,
+                self.vp_json_state.unwrap_or_default().in_string_value(),
+            )
         };
+        self.vp_json_state = None;
         self.sha_buf.push_str(&restored);
         let final_sha_in = std::mem::take(&mut self.sha_buf);
         let final_sha = id_map.restore_git_shas_in_text(&final_sha_in);
