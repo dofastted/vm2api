@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { AccountImportFlow } from './account-import-flow'
 import { VmPackageImportCard } from './vm-package-card'
 
 /**
@@ -195,5 +196,19 @@ describe('导入页组件：3-OS 下线后不渲染模拟计算机系统选择�
     ;(find(createButton).onClick as () => void)()
     render()
     expect(apiMock).not.toHaveBeenCalled()
+  })
+
+  it('账号导入工作台可渲染 OAuth 自动填充与实时预览卡', () => {
+    ui.active = false
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <AccountImportFlow />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('OAuth 认证自动填充')
+    expect(html).toContain('手动输入配置')
+    expect(html).toContain('账号配置细节')
+    expect(html).toContain('即将写入的调度与闸门配置')
+    expect(html).toContain('创建并导入账号')
   })
 })
