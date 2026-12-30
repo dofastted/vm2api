@@ -3221,9 +3221,21 @@ dependencies = [
 name = "scheduler-proto"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "compact_str",
+ "ed25519-dalek 2.2.0",
+ "hmac 0.12.1",
+ "rayon",
+ "redis",
+ "reqwest",
+ "russh",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "x25519-dalek",
+ "zhconv",
+ "zstd",
 ]
 
 [[package]]
