@@ -319,6 +319,12 @@ fn siwc_request_has_current_candidate(
                     }
                 }
                 NodeType::ApiEndpoint if !want_siwc => {
+                    if snapshot
+                        .get_node_rt(node.node_key.as_str())
+                        .is_some_and(|rt| !rt.inner.lock().effective_schedulable())
+                    {
+                        continue;
+                    }
                     let Some(endpoint) = endpoints
                         .iter()
                         .find(|ep| ep.node_key == node.node_key || ep.id == member.node_id)
