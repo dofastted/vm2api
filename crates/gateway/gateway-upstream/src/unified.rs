@@ -351,6 +351,21 @@ fn siwc_request_has_current_candidate(
     false
 }
 
+fn credential_lifecycle_provider(target_channel: TargetChannel) -> &'static str {
+    match target_channel {
+        TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => "openai",
+        TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
+        | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
+        TargetChannel::CcNativeCrag
+        | TargetChannel::CcNativeShm
+        | TargetChannel::ApiDirect(WireProtocol::Anthropic) => "anthropic",
+    }
+}
+
 use billing_and_logging::{
     BoundedRefusalRecordOutcome, DispatchedAttemptMeta, ExtraBillingUsage,
     PreCommitRawSseCancelCtx, UnifiedUsageLogMeta, canonical_logged_usage_account_id,
@@ -4333,17 +4348,7 @@ impl FailoverRunner {
                         && !gemini_ban_eligible_429;
                     if !exempt_gemini_429_attempt_err && !image_blocked {
                         if let Some(obs) = self.observability() {
-                            let prov = match target_channel {
-                                TargetChannel::CodexOAuth
-                                | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
-                                | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
-                                    "openai"
-                                }
-                                TargetChannel::GeminiCrag
-                                | TargetChannel::GoogleAiPlan
-                                | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
-                                _ => "anthropic",
-                            };
+                            let prov = credential_lifecycle_provider(target_channel);
                             if let Some(delta) =
                                 gateway_store::CredentialLifecycleDelta::attempt_error(
                                     node.node_id.as_str(),
