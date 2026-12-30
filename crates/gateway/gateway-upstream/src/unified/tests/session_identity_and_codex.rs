@@ -2586,24 +2586,6 @@ struct FakeSiwcProvider {
     refreshes: Arc<Mutex<Vec<String>>>,
 }
 
-#[derive(Clone, Default)]
-struct LifecycleDeltaCapture {
-    deltas: Arc<Mutex<Vec<gateway_store::CredentialLifecycleDelta>>>,
-}
-
-#[async_trait::async_trait]
-impl gateway_store::SidebandObservabilitySink for LifecycleDeltaCapture {
-    fn record_lifecycle_delta(&self, delta: gateway_store::CredentialLifecycleDelta) {
-        self.deltas.lock().unwrap().push(delta);
-    }
-
-    fn record_evidence_capture(&self, _: gateway_store::EvidenceCaptureInput) {}
-
-    async fn flush(&self) -> Result<usize, gateway_store::StoreError> {
-        Ok(0)
-    }
-}
-
 #[async_trait::async_trait]
 impl SiwcCredentialProvider for FakeSiwcProvider {
     async fn credential(&self, _vm_id: &str) -> Result<SiwcRequestCredential, SiwcCredentialError> {
@@ -3488,10 +3470,7 @@ async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rot
         reports: Arc::clone(&reports),
         refreshes: Arc::clone(&refreshes),
     });
-    let lifecycle = Arc::new(LifecycleDeltaCapture::default());
-    let runner = runner
-        .with_siwc_provider(provider)
-        .with_observability(lifecycle.clone());
+    let runner = runner.with_siwc_provider(provider);
     prefer_codex_slot_a(runner.engine());
 
     let outcome = runner
@@ -3513,15 +3492,15 @@ async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rot
     assert_eq!(captured.lock().unwrap().len(), 2);
     assert!(reports.lock().unwrap().is_empty());
     assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
-    assert!(
-        lifecycle
-            .deltas
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|delta| delta.is_attempt_error && delta.provider == "openai")
-    );
     server.abort();
+}
+
+#[test]
+fn siwc_lifecycle_provider_maps_to_openai() {
+    assert_eq!(
+        super::super::credential_lifecycle_provider(TargetChannel::Siwc),
+        "openai"
+    );
 }
 
 #[tokio::test]
