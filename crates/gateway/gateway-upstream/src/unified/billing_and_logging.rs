@@ -378,6 +378,17 @@ pub(super) fn committed_stream_log_outcome(
     ("incomplete", Some(code.to_owned()))
 }
 
+fn siwc_stream_upstream_status(target_channel: TargetChannel, error_code: Option<&str>) -> u16 {
+    if target_channel != TargetChannel::Siwc {
+        return 200;
+    }
+    match error_code {
+        Some("subscription_sharing_usage_limit_exceeded") => 429,
+        Some("subscription_sharing_usage_unavailable") => 503,
+        _ => 200,
+    }
+}
+
 pub(super) fn observe_stream_events_for_log(
     events: &[FlatStreamEvent],
     started_at: Instant,
@@ -632,6 +643,10 @@ pub(super) async fn record_usage_and_billing_impl(
             meta.final_state
         };
         let attempt_error_code = meta.error_code.clone();
+        let upstream_status = siwc_stream_upstream_status(
+            target_channel,
+            attempt_error_code.as_deref(),
+        );
         let attempt_row = RequestAttemptRow {
             request_id: ctx.request_id.to_string(),
             attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
@@ -644,7 +659,7 @@ pub(super) async fn record_usage_and_billing_impl(
                     .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
             )),
             completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
-            upstream_status: Some(200),
+            upstream_status: Some(i32::from(upstream_status)),
             error_scope: attempt_error_code.is_some().then(|| "stream".to_owned()),
             action: Some(
                 if attempt_error_code.is_some() {
@@ -673,7 +688,7 @@ pub(super) async fn record_usage_and_billing_impl(
             }),
             error_details_json: attempt_error_code.as_deref().map(|code| {
                 meta.diagnostics.failure_details(
-                    200,
+                    upstream_status,
                     code,
                     meta.diagnostics.upstream_type.as_deref().or(Some(code)),
                 )
@@ -713,7 +728,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 stream: Some(i32::from(stream)),
                 has_tools: Some(i32::from(meta.has_tools)),
                 status: Some(200),
-                upstream_status: Some(200),
+                upstream_status: Some(i32::from(upstream_status)),
                 duration_ms: Some(duration_ms),
                 first_byte_ms: meta.first_byte_ms,
                 first_token_ms: meta.first_token_ms,

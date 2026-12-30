@@ -3266,6 +3266,143 @@ async fn siwc_usage_unavailable_retries_with_bounded_same_slot_backoff() {
 }
 
 #[tokio::test]
+async fn siwc_stream_failed_usage_limit_cools_once_and_bills_once() {
+    let failed_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-stream-failed\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-stream-failed\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-stream-failed\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture limit\"},\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n",
+    );
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::OK,
+        "text/event-stream",
+        failed_stream,
+    )])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs.clone(),
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-stream-failed-limit",
+            true,
+            false,
+        ))
+        .await
+        .unwrap();
+    let body = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC failed stream, got {other:?}"),
+    };
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("partial"));
+    assert!(body.contains("subscription_sharing_usage_limit_exceeded"));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    let rows = logs.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].upstream_status, Some(429));
+    assert_eq!(
+        rows[0].error_code.as_deref(),
+        Some("subscription_sharing_usage_limit_exceeded")
+    );
+    let (cooldown_until, _, _, _) = runner.engine().node_health_snapshot("codex_vm:cvm-a");
+    assert!(
+        cooldown_until > runner.engine().now_ms(),
+        "SIWC response.failed usage limit must cool the serving slot"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_stream_failed_usage_unavailable_cools_once_and_bills_once() {
+    let failed_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-stream-unavailable\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-stream-unavailable\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-stream-unavailable\",\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture unavailable\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
+    );
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::OK,
+        "text/event-stream",
+        failed_stream,
+    )])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs.clone(),
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-stream-failed-unavailable",
+            true,
+            false,
+        ))
+        .await
+        .unwrap();
+    let body = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected SIWC failed stream, got {other:?}"),
+    };
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("subscription_sharing_usage_unavailable"));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    let rows = logs.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].upstream_status, Some(503));
+    assert_eq!(
+        rows[0].error_code.as_deref(),
+        Some("subscription_sharing_usage_unavailable")
+    );
+    let (cooldown_until, _, _, _) = runner.engine().node_health_snapshot("codex_vm:cvm-a");
+    assert!(
+        cooldown_until > runner.engine().now_ms(),
+        "SIWC response.failed usage unavailable must cool the serving slot"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn responses_failed_usage_is_charged_once_only_after_commit() {
     use futures_util::{StreamExt, stream};
     use http_body_util::{Full, StreamBody};
