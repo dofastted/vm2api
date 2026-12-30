@@ -365,7 +365,7 @@ pub use session_stores::{
 pub(crate) use session_stores::{
     DraftToolHistoryValidation, GeminiLineageInflightGuard,
     is_unauthorized_tool_continuation_error, isolate_trailing_branch_tool_call_ids,
-    stop_reason_denies_tool_continuation, tool_continuation_session_scope,
+    refusal_recovery_grace, stop_reason_denies_tool_continuation, tool_continuation_session_scope,
     validate_gemini_tool_history_strictly_paired,
 };
 use session_stores::{
@@ -376,6 +376,7 @@ use session_stores::{
     extract_trailing_tool_result_call_ids, finalize_gemini_tool_continuation,
     lookup_session_last_message_id, normalize_frozen_gemini_preset, record_session_last_message_id,
     resolve_stable_outbound_epoch_generation, response_history_directives, short_hash_12,
+    trailing_turn_has_new_user_content,
 };
 
 fn classify_craggemini_stateful_tool_mismatch_400(

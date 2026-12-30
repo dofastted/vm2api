@@ -21,8 +21,9 @@ use super::{
     finalize_native_anthropic_json_with_id_map, flat_stop_reason_to_log,
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
-    observe_sse_billing_frame, record_session_last_message_id, response_history_directives,
-    session_id_for_log, stop_reason_denies_tool_continuation, tool_continuation_session_scope,
+    observe_sse_billing_frame, record_session_last_message_id, refusal_recovery_grace,
+    response_history_directives, session_id_for_log, stop_reason_denies_tool_continuation,
+    tool_continuation_session_scope,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -342,8 +343,7 @@ impl FailoverRunner {
                 );
             }
         }
-        // Proactively record any `tool_use` IDs emitted under a stop reason that does not
-        // authorize tool continuation (e.g. `refusal`, `end_turn`, `max_tokens`).
+        // Proactively record any `tool_use` IDs emitted by a refused turn.
         let native_stop_str = flat_stop_reason_to_log(&native.stop_reason);
         if stop_reason_denies_tool_continuation(
             native_stop_str.as_deref(),
@@ -369,6 +369,7 @@ impl FailoverRunner {
                     .record_non_resumable_tool_ids(
                         ctx.api_key.id.as_str(),
                         cont_scope.as_deref(),
+                        refusal_recovery_grace(native.stop_details_category.as_deref(), false),
                         ids,
                     );
             }
@@ -624,7 +625,7 @@ impl FailoverRunner {
             );
         }
 
-        // Proactively record Claude `tool_use` IDs emitted under a non-resumable stop reason.
+        // Proactively record Claude `tool_use` IDs emitted by a refused turn.
         if matches!(
             target_channel,
             TargetChannel::CcNativeCrag
@@ -657,6 +658,13 @@ impl FailoverRunner {
                         .record_non_resumable_tool_ids(
                             ctx.api_key.id.as_str(),
                             cont_scope.as_deref(),
+                            refusal_recovery_grace(
+                                decoder
+                                    .stop_details_category()
+                                    .as_deref()
+                                    .or(extra_billing.stop_details_category.as_deref()),
+                                false,
+                            ),
                             ids,
                         );
                 }
