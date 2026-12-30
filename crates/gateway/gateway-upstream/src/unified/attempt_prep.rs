@@ -17,6 +17,7 @@ use super::{
     Value, VmRuntimeRecord, WireError, WireProtocol, apply_pool_prompt_policy_to_draft,
     build_unified_outbound_epoch, collect_model_gated_nodes_for_request,
     continuation_binding_matches_inbound, derive_scoped_gemini_conversation_id_with_reset,
+    dispatch::siwc_request_requires_ordinary_codex,
     gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
     is_compact_flat_request, is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids,
     lookup_session_last_message_id, materialize_remote_image_sources, populate_acp_extra_fields,
@@ -1942,6 +1943,19 @@ impl FailoverRunner {
         }
         let lower_model = acq.facts.requested_model.to_ascii_lowercase();
         let now_ms = self.engine().now_ms();
+        if acq.model_family == ModelFamily::Openai
+            && siwc_request_requires_ordinary_codex(acq.inbound_body_json, acq.input_audio)
+        {
+            for vm in self.fleet_store().list_vms() {
+                if vm.siwc_present
+                    && vm.siwc_enabled
+                    && vm.siwc_global_enabled.unwrap_or(true)
+                    && !excluded.contains(&vm.node_key)
+                {
+                    excluded.push(vm.node_key.clone());
+                }
+            }
+        }
         let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
             self.fleet_store().as_ref(),
             acq.sched_model,

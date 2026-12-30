@@ -162,6 +162,10 @@ fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
         })
 }
 
+pub(super) fn siwc_request_requires_ordinary_codex(body: &Value, input_audio: bool) -> bool {
+    input_audio || siwc_unsupported_body_field(body).is_some()
+}
+
 fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
     if !body.is_object() {
         return Err("SIWC request must be a JSON object".to_owned());

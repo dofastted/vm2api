@@ -2316,7 +2316,7 @@ fn codex_two_slot_runner_with_stores(
     auth: Arc<dyn gateway_store::AuthStore>,
     logs: Arc<dyn gateway_store::LogSink>,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
-    codex_two_slot_runner_with_stores_mode(url_a, url_b, clock, routing, auth, logs, false)
+    codex_two_slot_runner_with_stores_modes(url_a, url_b, clock, routing, auth, logs, false, false)
 }
 
 fn codex_two_slot_runner_with_stores_mode(
@@ -2327,6 +2327,19 @@ fn codex_two_slot_runner_with_stores_mode(
     auth: Arc<dyn gateway_store::AuthStore>,
     logs: Arc<dyn gateway_store::LogSink>,
     siwc: bool,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores_modes(url_a, url_b, clock, routing, auth, logs, siwc, siwc)
+}
+
+fn codex_two_slot_runner_with_stores_modes(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+    siwc_a: bool,
+    siwc_b: bool,
 ) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -2487,8 +2500,8 @@ fn codex_two_slot_runner_with_stores_mode(
                 node_key: CompactString::const_new("codex_vm:cvm-a"),
                 dataplane: CompactString::const_new("http_mock"),
                 account_id: Some(CompactString::const_new("acct-codex-a")),
-                siwc_present: siwc,
-                siwc_enabled: siwc,
+                siwc_present: siwc_a,
+                siwc_enabled: siwc_a,
                 proxy_url: Some(url_a),
                 schedulable: true,
                 ..Default::default()
@@ -2498,8 +2511,8 @@ fn codex_two_slot_runner_with_stores_mode(
                 node_key: CompactString::const_new("codex_vm:cvm-b"),
                 dataplane: CompactString::const_new("http_mock"),
                 account_id: Some(CompactString::const_new("acct-codex-b")),
-                siwc_present: siwc,
-                siwc_enabled: siwc,
+                siwc_present: siwc_b,
+                siwc_enabled: siwc_b,
                 proxy_url: Some(url_b),
                 schedulable: true,
                 ..Default::default()
@@ -2530,6 +2543,19 @@ fn codex_two_slot_runner_with_stores_mode(
         ..Default::default()
     };
     (runner, api_key, gate.bans.clone())
+}
+
+fn codex_mixed_slot_runner_with_stores(
+    url_siwc: String,
+    url_codex: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+    routing: Value,
+    auth: Arc<dyn gateway_store::AuthStore>,
+    logs: Arc<dyn gateway_store::LogSink>,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
+    codex_two_slot_runner_with_stores_modes(
+        url_siwc, url_codex, clock, routing, auth, logs, true, false,
+    )
 }
 
 struct FakeSiwcProvider {
@@ -2774,6 +2800,47 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
     drop(captured);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn mixed_pool_routes_siwc_unsupported_fields_to_ordinary_codex_without_cooling() {
+    let (siwc_url, siwc_captured, siwc_server) = spawn_siwc_responses_proxy(Vec::new()).await;
+    let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let (ordinary_url, ordinary_captured, ordinary_server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::OK,
+        "text/event-stream",
+        ordinary_body,
+    )])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_mixed_slot_runner_with_stores(
+        siwc_url,
+        ordinary_url,
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+    );
+    prefer_codex_slot_a(runner.engine());
+
+    let mut request = siwc_unified_request(&api_key, "mixed-capability", true, false);
+    let mut body: Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["temperature"] = json!(0.2);
+    request.raw_body = Bytes::from(serde_json::to_vec(&body).unwrap());
+
+    let outcome = runner.execute_unified(request).await.unwrap();
+    let response = match outcome {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected ordinary Codex stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&response).contains("resp-ordinary"));
+    assert!(siwc_captured.lock().unwrap().is_empty());
+    assert_eq!(ordinary_captured.lock().unwrap().len(), 1);
+    siwc_server.abort();
+    ordinary_server.abort();
 }
 
 #[tokio::test]
