@@ -9,6 +9,7 @@ use super::{actor_of, commit_ctx, err, ok, read_existing, seg4, st, summary};
 use crate::auth::AuthContext;
 use crate::body::read_json_body;
 use crate::handlers::RequestMeta;
+use crate::handlers::siwc_terms::{is_siwc_request, require_current_terms};
 use crate::handlers::slots::js::{path, string_or_empty, truthy};
 use crate::response::json;
 use crate::state::PanelState;
@@ -81,8 +82,18 @@ pub(super) fn codex_err_response(e: super::port::CodexCredError) -> Response {
 pub async fn generate_auth_url(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
     body: Body,
 ) -> Response {
+    let body = match read_json_body(body, 8 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    if is_siwc_request(&body)
+        && let Err(response) = require_current_terms(&state, &auth).await
+    {
+        return response;
+    }
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
         Err(r) => return r,
@@ -90,10 +101,6 @@ pub async fn generate_auth_url(
     let id = seg4(&meta.path);
     let Some(existing) = read_existing(&cx, &id) else {
         return seed_vm_missing();
-    };
-    let body = match read_json_body(body, 8 * 1024).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
     };
     let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
         Ok(u) => u,
@@ -167,6 +174,10 @@ pub async fn exchange_code(
     Extension(auth): Extension<AuthContext>,
     body: Body,
 ) -> Response {
+    let body = match read_json_body(body, 16 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
         Err(r) => return r,
@@ -174,10 +185,6 @@ pub async fn exchange_code(
     let id = seg4(&meta.path);
     let Some(mut existing) = read_existing(&cx, &id) else {
         return seed_vm_missing();
-    };
-    let body = match read_json_body(body, 16 * 1024).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
     };
     let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
         Ok(u) => u,
