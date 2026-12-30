@@ -22,7 +22,7 @@ const RECORDED = {
     'deploy/payload.json': '3773cb7762aa29ce024f2e059ddba6ec37e0c6b492cda34ad4f9dc85468c7631',
     'scripts/fetch-default-gemini.py': '3de02ee4eec72fb78c09b6b2bd772e924ae5b3c8ea5dc754a6001cba252858cc',
     'scripts/gemini-host-egress.sh': 'a25938a104b3769b57ba4ba8785ac5998d080a6e4083974e0527f49a60d723a2',
-    'scripts/gemini-host.py': '6f3dcf3c931a7f4256ead892fff6899f7cdbd1e1afb3c1f6b8cd87e6c93e5e2d',
+    'scripts/gemini-host.py': 'c2eb8c9628702caa04724aa040b9cd4785e3c6e37b5ffd00bacf7f20925c69e0',
     'scripts/gemini-maintenance.py': '1f66f4686617df63d36da8a60ba7f8e8d0ed72a0632e22f47f68c48ca9c55006',
     'scripts/gemini_agy_patch.py': 'a248a7a826a5298609066ee8f7db2f8b0b19766fd9c9d789045f10ef19ca9399',
     'scripts/gemini_host_account.py': '89c552c29e16e0ae0955aa6deaf0684ff1e5f79f06c14d6ac625ca646034a98c',
