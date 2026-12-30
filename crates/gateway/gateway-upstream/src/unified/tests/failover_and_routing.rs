@@ -1321,6 +1321,7 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
         },
         error_class: ErrorClass::KernelBusy,
         retry_after_sec: None,
+        client_retry_after_sec: None,
         quota_headers: None,
         cooldown_scope: None,
         retry_same_account: false,

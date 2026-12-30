@@ -433,6 +433,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         },
         error_class: ErrorClass::Overloaded529,
         retry_after_sec: Some(5),
+        client_retry_after_sec: None,
         quota_headers: None,
         cooldown_scope: None,
         retry_same_account: false,
