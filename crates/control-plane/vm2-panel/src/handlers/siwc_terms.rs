@@ -37,11 +37,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/siwc/terms/accept",
             post(accept_terms),
         ),
-        (
-            Method::Post,
-            "/api/panel/siwc/terms/withdraw",
-            post(withdraw_terms),
-        ),
     ]
 }
 
@@ -52,7 +47,7 @@ pub(crate) fn is_siwc_request(body: &Value) -> bool {
         .is_some_and(|flavor| flavor.trim().eq_ignore_ascii_case("siwc"))
 }
 
-/// Check the current panel principal before any SIWC onboarding or admission work starts.
+/// Check the current panel principal before generating the SIWC authorization URL.
 pub(crate) async fn require_current_terms(
     state: &PanelState,
     auth: &AuthContext,
@@ -133,7 +128,7 @@ fn record_value(record: &ConsentRecord) -> Value {
 }
 
 pub(crate) fn is_usable(record: &ConsentRecord) -> bool {
-    record.accepted_version.as_deref() == Some(CURRENT_VERSION) && record.withdrawn_at.is_none()
+    record.accepted_version.is_some()
 }
 
 pub(crate) fn terms_document() -> Value {
@@ -146,7 +141,7 @@ pub(crate) fn terms_document() -> Value {
         "sections": [
             {
                 "title": "这是什么与当前状态",
-                "text": "Sign in with ChatGPT 用于把你的 ChatGPT 账号连接到本系统。vm2api 当前的 SIWC 只支持登录和凭据续期，不能处理推理请求，也不提供通过 SIWC 调用 ChatGPT 套餐额度的能力。同意本条款不代表功能已经可用。本系统不是 OpenAI 官方产品，也不代表 OpenAI 背书。官方条款第 1 节要求 Authentication Token 只能持久保存在你本人控制的本地环境，不得保存在远程或托管环境。当前 vm2api 的登录和续期实现会把 SIWC 凭据保存在服务端槽位文件中，因此这一现状与官方本地保存要求存在冲突。"
+                "text": "Sign in with ChatGPT 用于把你的 ChatGPT 账号连接到本系统。本系统不是 OpenAI 官方产品，也不代表 OpenAI 背书。功能开启后，SIWC 槽可加入 OpenAI 分组号池，由多个用户共用并处理请求。同意本条款不代表功能已经开启。官方条款第 1 节要求 Authentication Token 只能持久保存在你本人控制的本地环境，不得保存在远程或托管环境。当前 vm2api 会把 SIWC 凭据保存在服务端槽位文件中，因此这一现状与官方本地保存要求存在冲突。"
             },
             {
                 "title": "第 3.1 节的明确禁止",
@@ -158,7 +153,7 @@ pub(crate) fn terms_document() -> Value {
             },
             {
                 "title": "保存、撤回与官方执行",
-                "text": "当前系统会保存 SIWC 授权凭据和必要的授权元数据。授权凭据保存在服务端对应槽位的受保护凭据文件中，面板记录只保存必要的非令牌元数据，用于识别账号和刷新凭据。你可以在面板清除凭据，或在 ChatGPT 侧撤销授权来删除或使凭据失效。撤回本条款同意会停止新的 SIWC 上号、回调提交和调度准入，但不会删除已有凭据，已有凭据的续期和现有保活任务会继续运行。按照官方条款第 7 节，OpenAI 可能因违反条款，或出于安全、保障或滥用风险，暂停或停用本应用的 SIWC 访问。账号或应用访问也可能受到限制，是否退款取决于适用条款，系统不承诺退款。"
+                "text": "当前系统会保存 SIWC 授权凭据和必要的授权元数据。授权凭据保存在服务端对应槽位的受保护凭据文件中，面板记录只保存必要的非令牌元数据，用于识别账号和刷新凭据。你可以使用总开关停用 SIWC，停用单个槽位的调度，或在面板清除凭据，也可以在 ChatGPT 侧撤销授权来使凭据失效。按照官方条款第 7 节，OpenAI 可能因违反条款，或出于安全、保障或滥用风险，暂停或停用本应用的 SIWC 访问。账号或应用访问也可能受到限制，是否退款取决于适用条款，系统不承诺退款。"
             }
         ],
         "confirmation": CONFIRMATION,
@@ -261,36 +256,6 @@ async fn accept_terms(
     )
 }
 
-async fn withdraw_terms(
-    State(state): State<PanelState>,
-    Extension(auth): Extension<AuthContext>,
-) -> Response {
-    let previous = match state.settings.get(&settings_key(&auth)).await {
-        Ok(value) => record_from_value(value),
-        Err(_) => return storage_unavailable(),
-    };
-    let now = iso_from_ms(state.now());
-    let record = ConsentRecord {
-        accepted_version: previous.accepted_version,
-        accepted_at: previous.accepted_at,
-        accepted_by: previous.accepted_by,
-        withdrawn_at: Some(now.clone()),
-        withdrawn_by: Some(actor_name(&auth)),
-    };
-    if state
-        .settings
-        .set(&settings_key(&auth), &record_value(&record), &now)
-        .await
-        .is_err()
-    {
-        return storage_unavailable();
-    }
-    json(
-        http::StatusCode::OK,
-        &json!({ "ok": true, "data": response_data(&record) }),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -367,10 +332,6 @@ mod tests {
         Router::new()
             .route("/api/panel/siwc/terms", get(super::get_terms))
             .route("/api/panel/siwc/terms/accept", post(super::accept_terms))
-            .route(
-                "/api/panel/siwc/terms/withdraw",
-                post(super::withdraw_terms),
-            )
             .route(
                 "/api/panel/vms/{id}/oauth/generate-auth-url",
                 post(crate::handlers::slots::credw::authlink::generate_auth_url),
@@ -535,7 +496,7 @@ mod tests {
             "向其他工具或无关请求提供通用 API",
             "为使用该套餐额度向用户收费",
             "只能持久保存在你本人控制的本地环境",
-            "不能处理推理请求",
+            "功能开启后，SIWC 槽可加入 OpenAI 分组号池",
             "第 7 节",
         ] {
             assert!(text.contains(phrase), "terms must contain {phrase}");
@@ -543,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn consent_requires_current_version_and_no_withdrawal() {
+    fn any_recorded_consent_remains_usable() {
         let active = ConsentRecord {
             accepted_version: Some(CURRENT_VERSION.to_owned()),
             withdrawn_at: None,
@@ -555,16 +516,16 @@ mod tests {
             withdrawn_at: Some("2026-12-31T00:00:00.000Z".to_owned()),
             ..active
         };
-        assert!(!is_usable(&withdrawn));
+        assert!(is_usable(&withdrawn));
     }
 
     #[test]
-    fn old_versions_are_not_usable() {
+    fn old_versions_remain_usable_after_the_one_time_confirmation() {
         let old = ConsentRecord {
             accepted_version: Some("2026-12-29".to_owned()),
             ..ConsentRecord::default()
         };
-        assert!(!is_usable(&old));
+        assert!(is_usable(&old));
     }
 
     #[test]
@@ -582,7 +543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn siwc_routes_require_current_terms_until_acceptance() {
+    async fn only_generation_requires_terms_once() {
         let root = lifecycle_root("gate");
         let settings = Arc::new(MemorySettings::new());
         let state = state_with(settings.clone(), Some(siwc_slots(&root)));
@@ -592,7 +553,7 @@ mod tests {
         let records = [
             ("unconsented", None),
             (
-                "withdrawn",
+                "historically_withdrawn",
                 Some(ConsentRecord {
                     accepted_version: Some(CURRENT_VERSION.to_owned()),
                     accepted_at: Some("2026-12-30T00:00:00.000Z".to_owned()),
@@ -620,13 +581,23 @@ mod tests {
                 );
             }
             settings.replace_all(rows);
-            for (method, path, body) in route_cases() {
-                let (status, body) = call(&router, method, path, body, &auth).await;
+            let (status, body) = call(
+                &router,
+                Method::POST,
+                "/api/panel/vms/vm-siwc/oauth/generate-auth-url",
+                json!({"flavor":"siwc"}),
+                &auth,
+            )
+            .await;
+            if label == "unconsented" {
                 assert_terms_required(status, &body);
-                assert_eq!(
-                    body["error"]["code"], "siwc_terms_required",
-                    "{label} {path}"
-                );
+            } else {
+                assert_not_terms_required(status, &body);
+            }
+
+            for (method, path, body) in route_cases().into_iter().skip(1) {
+                let (status, body) = call(&router, method, path, body, &auth).await;
+                assert_not_terms_required(status, &body);
             }
         }
 

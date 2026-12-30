@@ -23,7 +23,6 @@ UNREGISTERED_PROBES = [('POST', '/api/__unregistered_probe__'), ('DELETE', '/api
 REQUIRED_REGISTERED_PROBES = [
     ('GET', '/api/panel/siwc/terms'),
     ('POST', '/api/panel/siwc/terms/accept'),
-    ('POST', '/api/panel/siwc/terms/withdraw'),
 ]
 UNREGISTERED_WS_PROBE = '/api/__unregistered_ws_probe__'
 NOT_FOUND = {'type': 'not_found_error', 'code': 'not_found', 'message': 'Route not found'}

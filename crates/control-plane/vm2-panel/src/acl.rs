@@ -198,9 +198,7 @@ const USER_EXACT_POST: &[&str] = &["/api/panel/vms/create", "/api/panel/test-sch
 fn is_siwc_terms_route(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
-        ("GET", "/api/panel/siwc/terms")
-            | ("POST", "/api/panel/siwc/terms/accept")
-            | ("POST", "/api/panel/siwc/terms/withdraw")
+        ("GET", "/api/panel/siwc/terms") | ("POST", "/api/panel/siwc/terms/accept")
     )
 }
 
@@ -654,10 +652,6 @@ mod tests {
             assert!(allowed("GET", "/api/panel/siwc/terms", role), "{role}");
             assert!(
                 allowed("POST", "/api/panel/siwc/terms/accept", role),
-                "{role}"
-            );
-            assert!(
-                allowed("POST", "/api/panel/siwc/terms/withdraw", role),
                 "{role}"
             );
         }

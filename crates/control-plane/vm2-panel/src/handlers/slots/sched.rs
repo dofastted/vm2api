@@ -161,17 +161,6 @@ pub async fn schedulable(
     };
     let id = seg4(&meta.path);
     let body = read_json_body_or_empty(body, 8192).await;
-    if body.get("schedulable") == Some(&Value::Bool(true)) {
-        let Some(current) = lc.deps.store.read(&id).ok().flatten() else {
-            return vm_not_found_make();
-        };
-        if vm2_slot::siwc::is_siwc_slot(&current)
-            && let Err(response) =
-                crate::handlers::siwc_terms::require_current_terms(&state, &auth).await
-        {
-            return response;
-        }
-    }
     let actor = actor_of(&auth);
     let lc2 = lc.clone();
     let id2 = id.clone();

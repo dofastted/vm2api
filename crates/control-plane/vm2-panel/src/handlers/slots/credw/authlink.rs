@@ -89,10 +89,10 @@ pub async fn generate_auth_url(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    if is_siwc_request(&body) {
-        if let Err(response) = require_current_terms(&state, &auth).await {
-            return response;
-        }
+    if is_siwc_request(&body)
+        && let Err(response) = require_current_terms(&state, &auth).await
+    {
+        return response;
     }
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
@@ -178,11 +178,6 @@ pub async fn exchange_code(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    if is_siwc_request(&body) {
-        if let Err(response) = require_current_terms(&state, &auth).await {
-            return response;
-        }
-    }
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
         Err(r) => return r,

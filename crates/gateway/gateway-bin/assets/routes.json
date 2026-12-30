@@ -1344,13 +1344,6 @@
   },
   {
    "method": "POST",
-   "path": "/api/panel/siwc/terms/withdraw",
-   "aliases": [],
-   "group": "panel",
-   "status": "ported"
-  },
-  {
-   "method": "POST",
    "path": "/api/panel/vms/:id/oauth/generate-auth-url",
    "aliases": [],
    "group": "oauth",

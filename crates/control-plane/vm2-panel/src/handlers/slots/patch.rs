@@ -25,7 +25,6 @@ use crate::acl::PanelRole;
 use crate::auth::AuthContext;
 use crate::body::read_json_body_or_empty;
 use crate::handlers::RequestMeta;
-use crate::handlers::siwc_terms::require_current_terms;
 use crate::response::json;
 use crate::state::PanelState;
 use async_trait::async_trait;
@@ -460,12 +459,6 @@ async fn run_patch(
         Value::Object(m) => m.clone(),
         _ => Map::new(),
     };
-    if b.get("schedulable") == Some(&Value::Bool(true))
-        && vm2_slot::siwc::is_siwc_slot(&current)
-        && let Err(response) = require_current_terms(state, auth).await
-    {
-        return response;
-    }
     // 1. Hard rules (vm2-slot): a new id is refused (D2, approved deviation).
     if let Some(v) = b.get("id") {
         let requested = if v.is_null() {
