@@ -24,6 +24,7 @@ pub const UNSCHEDULABLE_REASONS: &[(&str, &str)] = &[
     ("account_missing", "账号不存在"),
     ("account_disabled", "账号已禁用"),
     ("oauth_revoked", "凭证吊销"),
+    ("subscription_sharing_user_not_eligible", "不符合 SIWC 资格"),
     ("oauth_invalid_grant", "凭证失效"),
     ("oauth_no_refresh", "无刷新令牌"),
     ("oauth_cleared", "凭证已清空"),
