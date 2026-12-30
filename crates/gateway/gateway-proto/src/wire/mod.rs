@@ -113,7 +113,7 @@ const INLINE_PDF_ITEM_LIMIT: usize = 20 * 1024 * 1024;
 const INLINE_PDF_TURN_LIMIT: usize = 30 * 1024 * 1024;
 const OFFICE_ZIP_EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
 const OFFICE_ZIP_COMPRESSION_RATIO_LIMIT: usize = 100;
-const OFFICE_ZIP_RATIO_MIN_UNCOMPRESSED_SIZE: usize = 64 * 1024;
+const OFFICE_ZIP_RATIO_MIN_UNCOMPRESSED_SIZE: usize = 8 * 1024 * 1024;
 
 const NATIVE_OFFICE_MIMES: &[&str] = &[
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -860,9 +860,32 @@ pub fn request_has_non_inline_office_documents(req: &NormalizedFlatRequest) -> b
     })
 }
 
-/// Returns whether a request uses the agy 1.6.1 document or spreadsheet metadata fields.
-/// The audio/video fields remain on the agy 1.6.0 compatibility path.
+/// Returns whether a request contains any explicit part-level agy media option.
+///
+/// This predicate controls capability negotiation. The document and spreadsheet subset has a
+/// separate gate because older workers must reject those fields instead of silently dropping them.
 pub fn request_has_native_media_options(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            media.video_metadata.is_some()
+                || media.media_resolution.is_some()
+                || media.media_options.as_ref().is_some_and(|options| {
+                    options.document_metadata.is_some()
+                        || options.spreadsheet_metadata.is_some()
+                        || options.audio_metadata.is_some()
+                        || options.media_processing.is_some()
+                })
+        })
+    })
+}
+
+/// Returns whether a request contains the agy 1.6.1 document or spreadsheet metadata fields.
+pub fn request_has_native_document_options(req: &NormalizedFlatRequest) -> bool {
     req.items.iter().any(|item| {
         let attachments = match &item.block {
             FlatBlock::Media(media) => std::slice::from_ref(media),

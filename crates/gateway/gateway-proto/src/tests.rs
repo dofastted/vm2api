@@ -90,14 +90,18 @@ fn deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     for (name, body) in entries {
         let name = name.as_bytes();
         let crc = crc32(body);
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(body).unwrap();
-        let compressed = encoder.finish().unwrap();
+        let (method, compressed) = if name == b"mimetype" {
+            (0u16, body.to_vec())
+        } else {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+            encoder.write_all(body).unwrap();
+            (8u16, encoder.finish().unwrap())
+        };
         let offset = zip.len() as u32;
         zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         zip.extend_from_slice(&20u16.to_le_bytes());
         zip.extend_from_slice(&0x0800u16.to_le_bytes());
-        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&method.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&crc.to_le_bytes());
@@ -112,7 +116,7 @@ fn deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0x0800u16.to_le_bytes());
-        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
@@ -138,6 +142,16 @@ fn deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip.extend_from_slice(&central_offset.to_le_bytes());
     zip.extend_from_slice(&0u16.to_le_bytes());
     zip
+}
+
+fn repeated_xml_rows(prefix: &[u8], row: &[u8], suffix: &[u8], count: usize) -> Vec<u8> {
+    let mut body = Vec::with_capacity(prefix.len() + row.len() * count + suffix.len());
+    body.extend_from_slice(prefix);
+    for _ in 0..count {
+        body.extend_from_slice(row);
+    }
+    body.extend_from_slice(suffix);
+    body
 }
 
 fn native_office_fixture(mime: &str, body: &[u8]) -> Vec<u8> {
@@ -563,7 +577,7 @@ fn native_office_documents_reject_unsafe_entries_and_legacy_formats() {
         "deflated Office: {deflated_result:?}"
     );
 
-    let bomb_body = vec![b'a'; 2 * 1024 * 1024];
+    let bomb_body = vec![b'a'; 9 * 1024 * 1024];
     let bomb = deflated_zip(&[
         ("[Content_Types].xml", b"<Types/>"),
         ("word/document.xml", bomb_body.as_slice()),
@@ -650,16 +664,16 @@ fn native_office_documents_reject_unsafe_entries_and_legacy_formats() {
 }
 
 #[test]
-fn office_zip_ratio_gate_allows_small_repetitive_entries_but_rejects_large_bombs() {
+fn office_zip_ratio_gate_allows_realistic_repetitive_rows_but_rejects_ratio_and_total_bombs() {
     use base64::Engine;
 
     let headers = HeaderMap::new();
-    let parse = |data: Vec<u8>| {
+    let parse = |mime: &str, data: Vec<u8>| {
         wire::gemini::GeminiWireParser::default().parse_normalized(
             &serde_json::to_vec(&json!({
                 "contents": [{"role": "user", "parts": [{
                     "inlineData": {
-                        "mimeType": all_native_office_mimes()[1],
+                        "mimeType": mime,
                         "data": base64::engine::general_purpose::STANDARD.encode(data)
                     }
                 }]}]
@@ -669,24 +683,84 @@ fn office_zip_ratio_gate_allows_small_repetitive_entries_but_rejects_large_bombs
         )
     };
 
+    let xlsx_mime = all_native_office_mimes()[1];
+    let xlsx_rows = repeated_xml_rows(
+        br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        br#"<row><c t="inlineStr"><is><t>Northwind repeated table value repeated Northwind row value repeated Northwind row value repeated Northwind row value</t></is></c></row>"#,
+        br#"</sheetData></worksheet>"#,
+        20_000,
+    );
+    assert!(xlsx_rows.len() > 3 * 1024 * 1024);
     let normal_repetitive_xlsx = deflated_zip(&[
-        ("[Content_Types].xml", b"<Types/>"),
-        ("xl/worksheets/sheet1.xml", vec![b'a'; 48 * 1024].as_slice()),
+        (
+            "[Content_Types].xml",
+            br#"<Types><Override ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", xlsx_rows.as_slice()),
     ]);
     assert!(
-        parse(normal_repetitive_xlsx).is_ok(),
-        "small repetitive XLSX entries should not be rejected only for compression ratio"
+        parse(xlsx_mime, normal_repetitive_xlsx).is_ok(),
+        "realistic repetitive XLSX rows should not be rejected only for compression ratio"
+    );
+
+    let ods_mime = all_native_office_mimes()[4];
+    let ods_rows = repeated_xml_rows(
+        br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Sheet1">"#,
+        br#"<table:table-row><table:table-cell office:value-type="string"><text:p>Northwind repeated table value repeated Northwind row value repeated Northwind row value repeated Northwind row value</text:p></table:table-cell></table:table-row>"#,
+        br#"</table:table></office:spreadsheet></office:body></office:document-content>"#,
+        20_000,
+    );
+    assert!(ods_rows.len() > 2 * 1024 * 1024);
+    let normal_repetitive_ods = deflated_zip(&[
+        ("mimetype", ods_mime.as_bytes()),
+        (
+            "META-INF/manifest.xml",
+            br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:media-type="application/vnd.oasis.opendocument.spreadsheet" manifest:full-path="/"/></manifest:manifest>"#,
+        ),
+        ("content.xml", ods_rows.as_slice()),
+    ]);
+    assert!(
+        parse(ods_mime, normal_repetitive_ods).is_ok(),
+        "realistic repetitive ODS rows should not be rejected only for compression ratio"
     );
 
     let compression_bomb = deflated_zip(&[
         ("[Content_Types].xml", b"<Types/>"),
         (
             "xl/worksheets/sheet1.xml",
-            vec![b'a'; 2 * 1024 * 1024].as_slice(),
+            vec![b'a'; 9 * 1024 * 1024].as_slice(),
         ),
     ]);
-    let error = parse(compression_bomb).expect_err("large compression bombs must be rejected");
+    let error = parse(xlsx_mime, compression_bomb)
+        .expect_err("high-ratio entries above the exemption must be rejected");
     assert!(format!("{error:?}").contains("expansion"));
+
+    let mut random_chunk = Vec::with_capacity(2_500 * 1024);
+    let mut state = 0x1234_5678u32;
+    for _ in 0..2_500 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        random_chunk.push((state >> 24) as u8);
+    }
+    let mut total_entry = random_chunk;
+    total_entry.resize(10 * 1024 * 1024, 0);
+    let total_bomb = deflated_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("xl/media/part1.bin", total_entry.as_slice()),
+        ("xl/media/part2.bin", total_entry.as_slice()),
+        ("xl/media/part3.bin", total_entry.as_slice()),
+        ("xl/media/part4.bin", total_entry.as_slice()),
+        ("xl/media/part5.bin", total_entry.as_slice()),
+        ("xl/media/part6.bin", total_entry.as_slice()),
+        ("xl/media/part7.bin", total_entry.as_slice()),
+    ]);
+    let total_error = parse(xlsx_mime, total_bomb)
+        .expect_err("archives above the 64 MiB expanded total must be rejected");
+    assert!(
+        format!("{total_error:?}").contains("expansion"),
+        "unexpected expanded-total error: {total_error:?}"
+    );
 }
 
 #[test]
@@ -854,7 +928,7 @@ fn explicit_media_options_survive_all_supported_protocol_entries() {
             &headers,
         )
         .unwrap();
-    assert!(!wire::request_has_native_media_options(&legacy_audio_video));
+    assert!(wire::request_has_native_media_options(&legacy_audio_video));
 }
 
 #[test]
