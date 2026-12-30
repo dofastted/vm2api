@@ -1166,7 +1166,7 @@ impl SiwcRuntime {
             storage("写入 SIWC 凭证失败")
         })?;
         let metadata = cred.metadata();
-        let vm = self
+        self
             .patch_metadata(vm_id, |current| {
                 let mut next = metadata.clone();
                 if let Some(enabled) = current
@@ -1178,6 +1178,26 @@ impl SiwcRuntime {
                 }
                 Some(next)
             })?
+            .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        let vm = self
+            .vm_store
+            .patch(vm_id, |record| {
+                let revoked = record
+                    .get("unschedulable")
+                    .and_then(|value| value.get("reason"))
+                    .and_then(JsValue::as_str)
+                    == Some("oauth_revoked");
+                if !revoked {
+                    return Patch::Skip;
+                }
+                let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
+                    record,
+                    "credential_import",
+                    CpRoutesState::now_ms(),
+                );
+                Patch::Mutated
+            })
+            .map_err(|_| CodexCredError::new(500, "vm_patch_failed", "更新槽位记录失败"))?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
         topology_resync(
             self.resync_wake.as_ref(),

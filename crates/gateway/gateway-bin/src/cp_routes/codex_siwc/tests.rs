@@ -948,6 +948,31 @@ async fn inference_auth_failure_stops_the_current_siwc_slot() {
     }
 }
 
+#[tokio::test]
+async fn reauthorization_clears_oauth_revoked_but_preserves_siwc_enabled() {
+    let f = fixture().await;
+    f.sign_in("vm-c-01").await;
+    f.siwc
+        .patch_metadata("vm-c-01", |current| {
+            let mut next = current.unwrap_or_else(|| json!({}));
+            next["enabled"] = json!(true);
+            Some(next)
+        })
+        .unwrap();
+    f.siwc
+        .report_inference_status("vm-c-01", StatusCode::UNAUTHORIZED);
+    let revoked = f.vm("vm-c-01");
+    assert_eq!(revoked["codex"]["siwc"]["enabled"], true);
+    assert_eq!(revoked["unschedulable"]["reason"], "oauth_revoked");
+
+    f.sign_in("vm-c-01").await;
+    let recovered = f.vm("vm-c-01");
+    assert_eq!(recovered["codex"]["siwc"]["enabled"], true);
+    assert_eq!(recovered["codex"]["siwc"]["refresh_error"], Value::Null);
+    assert_eq!(recovered["unschedulable"], Value::Null);
+    assert_eq!(recovered["schedulable"], true);
+}
+
 /// A Codex import that lands between the link and the callback coexists without either file being overwritten.
 #[tokio::test]
 async fn a_slot_filled_during_the_sign_in_is_not_overwritten() {
