@@ -608,6 +608,28 @@ export function crossFieldProblem(
         message: `不能比日志保留的 ${keep} 天更长。`,
       }
     }
+    const attempts = get('logging.attempts_retain_days')
+    if (
+      typeof keep === 'number' &&
+      typeof attempts === 'number' &&
+      attempts > keep
+    ) {
+      return {
+        path: 'logging.attempts_retain_days',
+        message: `不能比日志保留的 ${keep} 天更长。`,
+      }
+    }
+    const archiveDays = get('logging.archive_retain_days')
+    if (
+      typeof keep === 'number' &&
+      typeof archiveDays === 'number' &&
+      archiveDays < keep
+    ) {
+      return {
+        path: 'logging.archive_retain_days',
+        message: `不能短于详细日志保留的 ${keep} 天。`,
+      }
+    }
   }
   if (touched('gemini.pool.min_warm_slots')) {
     const warm = get('gemini.pool.min_warm_slots')

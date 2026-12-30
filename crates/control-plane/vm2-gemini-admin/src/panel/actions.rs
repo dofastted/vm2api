@@ -429,7 +429,21 @@ impl GeminiPanel {
                     ("prev_window_7d", Value::Null),
                     ("window_5h_projection", Value::Null),
                 ]);
-                return Ok(Some(ok(obj([("billing", billing)]))));
+                let mut payload = obj([("billing", billing)]);
+                if let Some(lc_detail) = self.deps.slot_sync.lifecycle_detail(id)
+                    && let Value::Object(m) = &mut payload
+                {
+                    for key in [
+                        "credential_lifecycle",
+                        "credential_aggregate",
+                        "credential_history",
+                    ] {
+                        if let Some(v) = lc_detail.get(key) {
+                            m.insert(key.into(), v.clone());
+                        }
+                    }
+                }
+                return Ok(Some(ok(payload)));
             }
             _ => {}
         }

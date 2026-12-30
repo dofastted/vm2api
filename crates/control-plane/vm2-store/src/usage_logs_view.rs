@@ -1302,20 +1302,33 @@ impl UsageLogsView {
     pub async fn resolve_sessions(&self, fl: &Filters) -> Result<SessionFilter> {
         let mut sessions = SessionFilter::from_filters(fl);
         if sessions.active() {
+            let table = if fl.get("tier").and_then(Value::as_str) == Some("archive") {
+                "usage_logs_archive"
+            } else {
+                "usage_logs"
+            };
             let mut scope = Filters::new();
             if let Some(owner) = f(fl, "owner_user_id") {
                 scope.insert("owner_user_id".into(), owner.clone());
             }
             let b = build_filter(&scope, &[], false, &sessions);
             let sql = format!("SELECT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
-                FROM usage_logs {} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
+                FROM {table} {} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
                 AND session_id <> outbound_session_id AND session_id NOT IN ('', '第三方') AND outbound_session_id NOT IN ('', '第三方')
                 GROUP BY user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
                 ORDER BY MAX(created_at) DESC, session_id, outbound_session_id, user_id, api_key_id, vm_owner_user_id
                 LIMIT {SCAN_CAP}", b.where_sql());
             let c = self.store.db().heavy().await?;
-            for row in c.query(&sql, &b.param_refs()).await? {
-                sessions.learn(&Value::Object(crate::repos::row_json(&row)));
+            match c.query(&sql, &b.param_refs()).await {
+                Ok(rows) => {
+                    for row in rows {
+                        sessions.learn(&Value::Object(crate::repos::row_json(&row)));
+                    }
+                }
+                Err(e)
+                    if table == "usage_logs_archive"
+                        && e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(sessions)
@@ -1446,6 +1459,12 @@ impl UsageLogsView {
         sessions: &SessionFilter,
         pinned: &[String],
     ) -> Result<RawPage> {
+        let is_archive = fl.get("tier").and_then(Value::as_str) == Some("archive");
+        let table = if is_archive {
+            "usage_logs_archive"
+        } else {
+            "usage_logs"
+        };
         let limit =
             clamp_int(fl.get("limit"), 1, LIST_LIMIT_MAX).unwrap_or(LIST_LIMIT_DEFAULT) as usize;
         let mut cursor: Option<(String, String)> =
@@ -1493,8 +1512,8 @@ impl UsageLogsView {
                     wb.push(format!("{col_b} = {pv}"));
                     wb.push(format!("({col_a} IS NULL OR {col_a} <> {pv})"));
                     format!(
-                        "SELECT * FROM (SELECT * FROM usage_logs {} ORDER BY created_at DESC, id DESC LIMIT {pw}) AS u1 UNION ALL \
-                         SELECT * FROM (SELECT * FROM usage_logs {} ORDER BY created_at DESC, id DESC LIMIT {pw}) AS u2 \
+                        "SELECT * FROM (SELECT * FROM {table} {} ORDER BY created_at DESC, id DESC LIMIT {pw}) AS u1 UNION ALL \
+                         SELECT * FROM (SELECT * FROM {table} {} ORDER BY created_at DESC, id DESC LIMIT {pw}) AS u2 \
                          ORDER BY created_at DESC, id DESC LIMIT {pw}",
                         where_sql(&wa),
                         where_sql(&wb)
@@ -1503,7 +1522,7 @@ impl UsageLogsView {
                 None => {
                     let pw = b.bind(want);
                     format!(
-                        "SELECT * FROM usage_logs {} ORDER BY created_at DESC, id DESC LIMIT {pw}",
+                        "SELECT * FROM {table} {} ORDER BY created_at DESC, id DESC LIMIT {pw}",
                         where_sql(&b.where_)
                     )
                 }
@@ -1513,11 +1532,25 @@ impl UsageLogsView {
                 .iter()
                 .map(|p| p.as_ref() as &(dyn ToSql + Sync))
                 .collect();
-            let rows = c.query(&sql, &refs).await?;
+            let rows = match c.query(&sql, &refs).await {
+                Ok(rows) => rows,
+                Err(e)
+                    if is_archive
+                        && e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) =>
+                {
+                    exhausted = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let n = rows.len();
             for r in &rows {
                 scanned += 1;
-                let raw = Value::Object(crate::repos::row_json(r));
+                let mut raw_map = crate::repos::row_json(r);
+                if is_archive {
+                    raw_map.insert("archived_sample".into(), Value::Bool(true));
+                }
+                let raw = Value::Object(raw_map);
                 last_scanned = Some(raw.clone());
                 let row = ec::enrich_log_row(&raw);
                 if !b.keep(&row) {

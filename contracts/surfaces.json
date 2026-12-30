@@ -65,7 +65,9 @@
     "request_attempts",
     "request_log_debug",
     "sticky_sessions",
-    "usage_logs"
+    "usage_logs",
+    "usage_logs_archive",
+    "usage_logs_archive_scopes"
    ],
    "rust_crates": [
     "gateway-ir",

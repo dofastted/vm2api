@@ -580,7 +580,13 @@ impl RoutingRuntime {
             ("mode", "mode"),
             ("retainDays", "retain_days"),
             ("debugRetainDays", "debug_retain_days"),
+            ("attemptsRetainDays", "attempts_retain_days"),
+            ("auditRetainDays", "audit_retain_days"),
             ("maxMb", "max_mb"),
+            ("archiveEnabled", "archive_enabled"),
+            ("archiveRetainDays", "archive_retain_days"),
+            ("archiveRowsPerScope", "archive_rows_per_scope"),
+            ("archiveScope", "archive_scope"),
             ("mutedErrorClasses", "muted_error_classes"),
         ] {
             if let Some(v) = l.get(src) {

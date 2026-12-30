@@ -1106,7 +1106,8 @@ pub fn empty_lifecycle_summary() -> Value {
         "dead_total": 0,
         "by_provider": { "anthropic": bucket(), "openai": bucket(), "gemini": bucket() },
         "totals": {
-            "requests": 0, "success_requests": 0, "error_requests": 0, "input_tokens": 0, "output_tokens": 0,
+            "requests": 0, "success_requests": 0, "error_requests": 0, "billed_requests": 0,
+            "unbilled_requests": 0, "image_billed_requests": 0, "input_tokens": 0, "output_tokens": 0,
             "cache_read_tokens": 0, "cache_creation_tokens": 0, "total_tokens": 0, "total_cost": 0, "actual_cost": 0, "active_ms": 0,
         },
     })

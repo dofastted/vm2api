@@ -90,8 +90,14 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
         .unwrap_or_else(|| crate::usage::LogLimits {
             retain_days: 7.0,
             debug_retain_days: 3.0,
+            attempts_retain_days: 3.0,
+            audit_retain_days: 7.0,
             max_mb: 2048.0,
             debug_body_chars: gateway_store::resolve_debug_body_chars(None),
+            archive_enabled: true,
+            archive_retain_days: 30.0,
+            archive_rows_per_scope: 100,
+            archive_scope: "user".into(),
         });
     let pg_log_writer = d
         .pg_log_writer_stats
@@ -103,8 +109,14 @@ pub async fn snapshot(d: &UsageDeps) -> Value {
         "mode": d.mode(),
         "retain_days": number_value(limits.retain_days),
         "debug_retain_days": number_value(limits.debug_retain_days),
+        "attempts_retain_days": number_value(limits.attempts_retain_days),
+        "audit_retain_days": number_value(limits.audit_retain_days),
         "max_mb": number_value(limits.max_mb),
         "debug_body_chars": limits.debug_body_chars,
+        "archive_enabled": limits.archive_enabled,
+        "archive_retain_days": number_value(limits.archive_retain_days),
+        "archive_rows_per_scope": limits.archive_rows_per_scope,
+        "archive_scope": limits.archive_scope,
         "muted_error_classes": d.muted(),
         "recent_normal": 0,
         "backend": "postgres",
@@ -578,6 +590,25 @@ async fn belongs_to_owner_on_client(
     if hit.is_some() {
         return Ok(true);
     }
+    let archive_hit = if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        c.query_opt(
+            "SELECT 1 AS ok FROM usage_logs_archive WHERE request_id = $1 AND api_key_id = ANY($2::text[]) LIMIT 1",
+            &[&id, &scoped],
+        )
+        .await
+    } else {
+        c.query_opt(
+            "SELECT 1 AS ok FROM usage_logs_archive WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
+            &[&id, &owner],
+        )
+        .await
+    };
+    match archive_hit {
+        Ok(Some(_)) => return Ok(true),
+        Ok(None) => {}
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => {}
+        Err(e) => return Err(e.to_string()),
+    }
     match refusal_evidence_on_client(c, id).await? {
         Some((summary, _, _)) if !summary.is_null() => {
             Ok(evidence_belongs_on_client(c, &summary, owner).await)
@@ -642,6 +673,27 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
             if let Some((summary, _, _)) = &evidence {
                 if summary.is_object() {
                     rec = Some(from_row(summary));
+                }
+            }
+            if rec.is_none() {
+                match c
+                    .query_opt(
+                        "SELECT * FROM usage_logs_archive WHERE request_id = $1",
+                        &[&id],
+                    )
+                    .await
+                {
+                    Ok(Some(r)) => {
+                        let mut item = from_row(&row_json(&r));
+                        if let Some(o) = item.as_object_mut() {
+                            o.insert("archived_sample".into(), Value::Bool(true));
+                        }
+                        rec = Some(item);
+                    }
+                    Ok(None) => {}
+                    Err(e)
+                        if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => {}
+                    Err(e) => return Err(e.to_string()),
                 }
             }
         }

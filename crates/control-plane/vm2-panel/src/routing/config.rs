@@ -212,10 +212,64 @@ pub fn normalize_logging_config(raw: &Value) -> Obj {
     if debug > retain {
         debug = retain;
     }
+    let mut attempts = clamp_trunc(
+        coalesce(
+            prop(r, "attempts_retain_days"),
+            prop(r, "attemptsRetainDays"),
+        ),
+        1.0,
+        90.0,
+        3f64.min(retain),
+    );
+    if attempts > retain {
+        attempts = retain;
+    }
+    let audit = clamp_trunc(
+        coalesce(prop(r, "audit_retain_days"), prop(r, "auditRetainDays")),
+        1.0,
+        365.0,
+        7.0,
+    );
+    let archive_enabled = match coalesce(prop(r, "archive_enabled"), prop(r, "archiveEnabled")) {
+        Some(Value::Bool(b)) => *b,
+        _ => true,
+    };
+    let archive_retain = clamp_trunc(
+        coalesce(prop(r, "archive_retain_days"), prop(r, "archiveRetainDays")),
+        7.0,
+        365.0,
+        30f64.max(retain),
+    )
+    .max(retain);
+    let archive_rows = clamp_trunc(
+        coalesce(
+            prop(r, "archive_rows_per_scope"),
+            prop(r, "archiveRowsPerScope"),
+        ),
+        10.0,
+        2000.0,
+        100.0,
+    );
+    let archive_scope_raw = lower(trim(&str_truthy_or(
+        coalesce(prop(r, "archive_scope"), prop(r, "archiveScope")),
+        "user",
+    )));
+    let archive_scope =
+        if ["user", "api_key", "slot", "user_and_slot"].contains(&archive_scope_raw.as_str()) {
+            archive_scope_raw
+        } else {
+            "user".into()
+        };
     let mut out = present_logging(raw);
     set(&mut out, "mode", s(&mode));
     set(&mut out, "retain_days", num(retain));
     set(&mut out, "debug_retain_days", num(debug));
+    set(&mut out, "attempts_retain_days", num(attempts));
+    set(&mut out, "audit_retain_days", num(audit));
+    set(&mut out, "archive_enabled", Value::Bool(archive_enabled));
+    set(&mut out, "archive_retain_days", num(archive_retain));
+    set(&mut out, "archive_rows_per_scope", num(archive_rows));
+    set(&mut out, "archive_scope", s(&archive_scope));
     set(
         &mut out,
         "max_mb",

@@ -116,6 +116,8 @@ pub fn format_lifecycle_summary(row: &Value, now_ms: f64) -> Option<Value> {
     for k in [
         "first_used_at",
         "last_used_at",
+        "first_billed_at",
+        "last_billed_at",
         "ended_at",
         "end_reason",
         "end_detail",
@@ -139,6 +141,9 @@ pub fn format_lifecycle_summary(row: &Value, now_ms: f64) -> Option<Value> {
     for k in [
         "success_requests",
         "error_requests",
+        "billed_requests",
+        "unbilled_requests",
+        "image_billed_requests",
         "status_429_count",
         "status_401_count",
         "status_403_count",
@@ -465,5 +470,47 @@ mod tests {
         assert_eq!(items[0]["label"], "GPT-6.2 Astra");
         assert_eq!(items[0]["family"], "codex");
         assert_eq!(items[0]["source"], "gpt-policy");
+    }
+
+    #[test]
+    fn format_lifecycle_summary_projects_billed_metrics_across_providers() {
+        for (provider, slot_id) in [
+            ("anthropic", "vm-a-01"),
+            ("openai", "vm-c-01"),
+            ("gemini", "gemini:env-01"),
+        ] {
+            let row = json!({
+                "lifecycle_id": format!("lc-{provider}"),
+                "credential_key": format!("{provider}:acct-1"),
+                "provider": provider,
+                "slot_id": slot_id,
+                "status": "swapped",
+                "loaded_at": "2026-12-01T00:00:00.000Z",
+                "first_used_at": "2026-12-01T00:01:00.000Z",
+                "last_used_at": "2026-12-20T12:00:00.000Z",
+                "first_billed_at": "2026-12-01T00:01:00.000Z",
+                "last_billed_at": "2026-12-20T11:59:00.000Z",
+                "ended_at": "2026-12-20T12:05:00.000Z",
+                "requests": 120,
+                "success_requests": 115,
+                "error_requests": 5,
+                "billed_requests": 116,
+                "unbilled_requests": 4,
+                "image_billed_requests": 3,
+                "total_cost": 12.5,
+                "actual_cost": 10.25,
+            });
+            let out = format_lifecycle_summary(&row, 1_800_000_000_000.0).unwrap();
+            assert_eq!(out["provider"], provider);
+            assert_eq!(out["slot_id"], slot_id);
+            assert_eq!(out["loaded_at"], "2026-12-01T00:00:00.000Z");
+            assert_eq!(out["ended_at"], "2026-12-20T12:05:00.000Z");
+            assert_eq!(out["billed_requests"], 116);
+            assert_eq!(out["unbilled_requests"], 4);
+            assert_eq!(out["image_billed_requests"], 3);
+            assert_eq!(out["first_billed_at"], "2026-12-01T00:01:00.000Z");
+            assert_eq!(out["last_billed_at"], "2026-12-20T11:59:00.000Z");
+            assert_eq!(out["actual_cost"], 10.25);
+        }
     }
 }

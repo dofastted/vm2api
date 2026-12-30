@@ -9,10 +9,10 @@ use super::{
     RequestAttemptRow, ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink,
     SseStreamProcessor, TargetChannel, UnifiedPricingInput, UnifiedRequestContext, UsageLogRow,
     Value, api_key_kind_for_log, apply_persona_hide_to_flat_usage, build_client_stream_encoder,
-    compute_model_mismatch, emit_sideband_observability, extract_image_tool_model_from_inbound,
-    extract_inbound_facts, group_id_for_log, mpsc, scheduler_wait_ms, session_id_for_log,
-    should_force_sync_flush_for_request, sse_frame_is_substantive_progress,
-    target_channel_auth_method, target_channel_via,
+    compute_model_mismatch, emit_sideband_observability_with_billing,
+    extract_image_tool_model_from_inbound, extract_inbound_facts, group_id_for_log, mpsc,
+    scheduler_wait_ms, session_id_for_log, should_force_sync_flush_for_request,
+    sse_frame_is_substantive_progress, target_channel_auth_method, target_channel_via,
 };
 
 use super::billing_and_logging::cache_ttl_for_pricing;
@@ -1028,7 +1028,55 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         }
     }
 
+    let is_billed = billing_pending.is_some() || billed_snapshot.is_some();
+    let is_image_billed =
+        billed_snapshot
+            .as_ref()
+            .is_some_and(|(_, _, _, _, cost, extra, _, _)| {
+                (cost.known && cost.image_cost.unwrap_or(0.0) > 0.0)
+                    || extra
+                        .image
+                        .as_ref()
+                        .is_some_and(|img| img.input_tokens > 0 || img.output_tokens > 0)
+            });
+
     if log_cfg.is_off() {
+        if let Some(obs) = observability {
+            let mut minimal_row = UsageLogRow {
+                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                status: Some(499),
+                duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                first_token_ms,
+                vm_owner_user_id: engine.and_then(|e| e.resolve_vm_owner_user_id(logged_vm_id)),
+                vm_id: logged_vm_id.map(str::to_owned),
+                account_id: account_id.map(str::to_owned),
+                final_account_id: account_id.map(str::to_owned),
+                usage_account_id: logged_usage_account_id.map(str::to_owned),
+                via: via_str.map(str::to_owned),
+                error_code: Some("client_cancelled".to_owned()),
+                ..UsageLogRow::default()
+            };
+            if let Some((in_tok, out_tok, cache_read, cache_total, ref cost, _, _, _)) =
+                billed_snapshot
+            {
+                minimal_row.input_tokens = in_tok as i64;
+                minimal_row.output_tokens = out_tok as i64;
+                minimal_row.cache_read_tokens = cache_read as i64;
+                minimal_row.cache_creation_tokens = Some(cache_total as i64);
+                minimal_row.image_cost = cost.known.then_some(cost.image_cost).flatten();
+                minimal_row.total_cost = cost.known.then_some(cost.total_cost);
+                minimal_row.actual_cost = cost.known.then_some(cost.actual_cost);
+            }
+            if let Some(delta) =
+                gateway_store::CredentialLifecycleDelta::from_usage_log_with_billing(
+                    &minimal_row,
+                    Some(is_billed),
+                    is_image_billed,
+                )
+            {
+                obs.record_lifecycle_delta(delta);
+            }
+        }
         return billing_pending;
     }
 
@@ -1134,7 +1182,14 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         row.long_context = Some(i32::from(cost.long_context));
     }
     if let Some(obs) = observability {
-        emit_sideband_observability(obs, &row, now_ms, None);
+        emit_sideband_observability_with_billing(
+            obs,
+            &row,
+            now_ms,
+            None,
+            Some(is_billed),
+            is_image_billed,
+        );
     }
     // Only the stream pump owns the committed hop. The pre-commit drop
     // guard can run between attempts, so it must not synthesize a hop.

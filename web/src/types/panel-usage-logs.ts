@@ -177,6 +177,10 @@ export type UsageLogRow = {
   /** 是否仍在处理中（Redis 在飞请求合并到第 1 页顶部时为 true）。 */
   in_flight?: boolean
   inFlight?: boolean
+  /** 来自 30 天清洗归档冷表的抽样记录。 */
+  archivedSample?: boolean
+  /** 清洗归档样本分类（error / retry / slow / high_cost / normal）。 */
+  sampleReason?: string | null
   /** 进行中请求的实时阶段与当前尝试节点。 */
   _live?: UsageLogLiveMeta | null
   /** ISO-8601，请求完成时刻。 */
@@ -320,6 +324,7 @@ export type UsageLogsBatchResult = {
   logs: UsageLogRow[]
   nextCursor: UsageLogCursor | null
   hasMore: boolean
+  tier?: 'hot' | 'archive'
 }
 
 /**
@@ -373,6 +378,8 @@ export type UsageLogFilters = {
   endTime?: string
   /** (`q`) 在 path / error_code / error_message / request_id 上 LIKE。 */
   q?: string
+  /** (`tier`) `hot`（默认详细日志）或 `archive`（30 天清洗归档样本）。 */
+  tier?: 'hot' | 'archive'
 }
 
 /** `GET /api/panel/usage-logs/summary` 的 `data`。口径 = 当前筛选。 */

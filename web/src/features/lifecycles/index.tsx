@@ -319,7 +319,7 @@ function KpiSummaryStrip({
           }
           sub={
             summary
-              ? `${fmtNum(totals?.requests ?? 0)} 请求 (${successRatePct(totals?.requests ?? 0, totals?.success_requests ?? 0)}) · ${fmtNum(totals?.total_tokens ?? 0)} tok`
+              ? `${fmtNum(totals?.requests ?? 0)} 请求${Number(totals?.billed_requests || 0) > 0 ? `（计费 ${fmtNum(Number(totals?.billed_requests || 0))}）` : ''} (${successRatePct(totals?.requests ?? 0, totals?.success_requests ?? 0)}) · ${fmtNum(totals?.total_tokens ?? 0)} tok`
               : '—'
           }
           icon={<DollarSign className='size-4' />}
@@ -669,14 +669,26 @@ function LedgerTable({
                     <td
                       data-label='请求'
                       className='px-2 py-2.5 text-right font-mono whitespace-nowrap tabular-nums'
+                      title={
+                        item.billed_requests != null
+                          ? `总请求 ${fmtNum(reqs)} · 计费请求（含免费）${fmtNum(item.billed_requests)} · 未计费 ${fmtNum(item.unbilled_requests ?? 0)}${item.image_billed_requests ? ` · 生图 ${fmtNum(item.image_billed_requests)}` : ''}`
+                          : undefined
+                      }
                     >
-                      <span className='font-medium text-foreground'>
-                        {fmtNum(reqs)}
-                      </span>
-                      {reqs > 0 ? (
-                        <span className='ml-1 text-[10.5px] text-muted-foreground max-md:ml-0 max-md:inline-block'>
-                          ({successRatePct(reqs, ok)})
+                      <div>
+                        <span className='font-medium text-foreground'>
+                          {fmtNum(reqs)}
                         </span>
+                        {reqs > 0 ? (
+                          <span className='ml-1 text-[10.5px] text-muted-foreground max-md:ml-0 max-md:inline-block'>
+                            ({successRatePct(reqs, ok)})
+                          </span>
+                        ) : null}
+                      </div>
+                      {Number(item.billed_requests || 0) > 0 ? (
+                        <div className='mt-0.5 text-[10.5px] text-muted-foreground'>
+                          计费 {fmtNum(Number(item.billed_requests || 0))}
+                        </div>
                       ) : null}
                     </td>
                     <td

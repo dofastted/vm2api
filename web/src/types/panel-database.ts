@@ -85,9 +85,25 @@ export type MultiTierCacheMetrics = {
   redis_ping_ok?: boolean
 }
 
+export type DatabaseRetentionTableSize = {
+  table_name: string
+  total_bytes: number | null
+  table_bytes: number | null
+  index_bytes: number | null
+  est_rows: number | null
+}
+
+export type DatabaseRetentionMetrics = {
+  pruned_through: string | null
+  compacted_through: string | null
+  last_run: Record<string, unknown> | null
+  tables: DatabaseRetentionTableSize[] | null
+}
+
 export type DatabaseMetricsPayload = {
   sampled_at: string | null
   database: DatabaseRuntimeMetrics
+  retention?: DatabaseRetentionMetrics | null
   usage_cache: UsageCacheMetrics | null
   cache?: MultiTierCacheMetrics | null
 }

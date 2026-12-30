@@ -88,6 +88,13 @@ pub struct CredentialLifecycleDelta {
     pub upstream_status: Option<u16>,
     pub is_success: bool,
     pub is_attempt_error: bool,
+    /// Explicit billing settlement marker (`Some(true)` = billed including free/0-cost settled
+    /// requests, `Some(false)` = unbilled error/drop, `None` = infer from success/usage/cost).
+    #[serde(default)]
+    pub is_billed: Option<bool>,
+    /// True when this request settled image generation/edit billing.
+    #[serde(default)]
+    pub is_image_billed: bool,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -102,6 +109,24 @@ pub struct CredentialLifecycleDelta {
 impl CredentialLifecycleDelta {
     /// Build a completed-request lifecycle delta from a `UsageLogRow` (`recordRequest` parity).
     pub fn from_usage_log(row: &UsageLogRow) -> Option<Self> {
+        Self::from_usage_log_with_billing(row, None, false)
+    }
+
+    /// Variant of [`Self::from_usage_log`] that carries explicit billing/image-billing markers.
+    pub fn from_usage_log_with_billing(
+        row: &UsageLogRow,
+        is_billed: Option<bool>,
+        is_image_billed: bool,
+    ) -> Option<Self> {
+        // Direct external API endpoints (`via = "api-direct"`) do not belong to the OAuth slot
+        // credential lifecycle ledger and have no open/close lifecycle events.
+        if row
+            .via
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("api-direct"))
+        {
+            return None;
+        }
         let raw_slot = row
             .vm_id
             .as_deref()
@@ -130,6 +155,21 @@ impl CredentialLifecycleDelta {
             .cache_creation_tokens
             .unwrap_or(row.cache_creation_5m_tokens + row.cache_creation_1h_tokens)
             .max(0);
+        let inferred_image_billed = is_image_billed
+            || row.image_cost.unwrap_or(0.0) > 0.0
+            || row.image_output_tokens > 0
+            || row.image_input_tokens > 0
+            || row.image_billing_snapshot.is_some();
+        let effective_billed = is_billed.unwrap_or(
+            is_success
+                || inferred_image_billed
+                || row.actual_cost.unwrap_or(0.0) > 0.0
+                || row.total_cost.unwrap_or(0.0) > 0.0
+                || row.input_tokens > 0
+                || row.output_tokens > 0
+                || row.cache_read_tokens > 0
+                || cache_creation_tokens > 0,
+        );
         Some(Self {
             slot_id,
             provider: provider.to_string(),
@@ -143,6 +183,8 @@ impl CredentialLifecycleDelta {
             upstream_status,
             is_success,
             is_attempt_error: false,
+            is_billed: Some(effective_billed),
+            is_image_billed: inferred_image_billed && effective_billed,
             input_tokens: row.input_tokens.max(0),
             output_tokens: row.output_tokens.max(0),
             cache_read_tokens: row.cache_read_tokens.max(0),
@@ -661,6 +703,19 @@ UPDATE credential_lifecycles AS t SET
   duration_ms_sum = t.duration_ms_sum + d.duration_ms_sum,
   ttft_ms_sum = t.ttft_ms_sum + d.ttft_ms_sum,
   ttft_count = t.ttft_count + d.ttft_count,
+  billed_requests = t.billed_requests + d.billed_requests,
+  unbilled_requests = t.unbilled_requests + d.unbilled_requests,
+  image_billed_requests = t.image_billed_requests + d.image_billed_requests,
+  first_billed_at = CASE
+    WHEN d.first_billed_at IS NULL THEN t.first_billed_at
+    WHEN t.first_billed_at IS NULL OR d.first_billed_at < t.first_billed_at THEN d.first_billed_at
+    ELSE t.first_billed_at
+  END,
+  last_billed_at = CASE
+    WHEN d.last_billed_at IS NULL THEN t.last_billed_at
+    WHEN t.last_billed_at IS NULL OR d.last_billed_at > t.last_billed_at THEN d.last_billed_at
+    ELSE t.last_billed_at
+  END,
   updated_at = d.updated_at
 FROM UNNEST(
   $1::text[],
@@ -688,7 +743,12 @@ FROM UNNEST(
   $23::bigint[],
   $24::bigint[],
   $25::bigint[],
-  $26::text[]
+  $26::text[],
+  $27::bigint[],
+  $28::bigint[],
+  $29::bigint[],
+  $30::text[],
+  $31::text[]
 ) AS d(
   lifecycle_id,
   active_ms_delta,
@@ -715,7 +775,12 @@ FROM UNNEST(
   duration_ms_sum,
   ttft_ms_sum,
   ttft_count,
-  updated_at
+  updated_at,
+  billed_requests,
+  unbilled_requests,
+  image_billed_requests,
+  first_billed_at,
+  last_billed_at
 )
 WHERE t.lifecycle_id = d.lifecycle_id
 "#;
@@ -742,6 +807,11 @@ struct CoalescedSlotDelta {
     requests: i64,
     success_requests: i64,
     error_requests: i64,
+    billed_requests: i64,
+    unbilled_requests: i64,
+    image_billed_requests: i64,
+    first_billed_at: Option<String>,
+    last_billed_at: Option<String>,
     status_429_count: i64,
     status_401_count: i64,
     status_403_count: i64,
@@ -977,6 +1047,11 @@ fn merge_raw_delta_into_map(
         requests: 0,
         success_requests: 0,
         error_requests: 0,
+        billed_requests: 0,
+        unbilled_requests: 0,
+        image_billed_requests: 0,
+        first_billed_at: None,
+        last_billed_at: None,
         status_429_count: 0,
         status_401_count: 0,
         status_403_count: 0,
@@ -1023,6 +1098,32 @@ fn merge_raw_delta_into_map(
             entry.success_requests += 1;
         } else {
             entry.error_requests += 1;
+        }
+        let billed = d.is_billed.unwrap_or(
+            d.is_image_billed
+                || d.is_success
+                || d.actual_cost > 0.0
+                || d.total_cost > 0.0
+                || d.input_tokens > 0
+                || d.output_tokens > 0
+                || d.cache_read_tokens > 0
+                || d.cache_creation_tokens > 0,
+        );
+        if billed {
+            entry.billed_requests += 1;
+            if d.is_image_billed {
+                entry.image_billed_requests += 1;
+            }
+            match &entry.first_billed_at {
+                Some(cur) if ts >= *cur => {}
+                _ => entry.first_billed_at = Some(ts.clone()),
+            }
+            match &entry.last_billed_at {
+                Some(cur) if ts <= *cur => {}
+                _ => entry.last_billed_at = Some(ts.clone()),
+            }
+        } else {
+            entry.unbilled_requests += 1;
         }
         entry.input_tokens += d.input_tokens.max(0);
         entry.output_tokens += d.output_tokens.max(0);
@@ -1082,6 +1183,21 @@ fn merge_coalesced_slot_delta(target: &mut CoalescedSlotDelta, incoming: &Coales
     target.requests += incoming.requests;
     target.success_requests += incoming.success_requests;
     target.error_requests += incoming.error_requests;
+    target.billed_requests += incoming.billed_requests;
+    target.unbilled_requests += incoming.unbilled_requests;
+    target.image_billed_requests += incoming.image_billed_requests;
+    if let Some(ref ts) = incoming.first_billed_at {
+        match &target.first_billed_at {
+            Some(cur) if ts >= cur => {}
+            _ => target.first_billed_at = Some(ts.clone()),
+        }
+    }
+    if let Some(ref ts) = incoming.last_billed_at {
+        match &target.last_billed_at {
+            Some(cur) if ts <= cur => {}
+            _ => target.last_billed_at = Some(ts.clone()),
+        }
+    }
     target.status_429_count += incoming.status_429_count;
     target.status_401_count += incoming.status_401_count;
     target.status_403_count += incoming.status_403_count;
@@ -1278,6 +1394,11 @@ async fn apply_lifecycle_deltas_pg(
     let mut requests = Vec::with_capacity(n);
     let mut success_requests = Vec::with_capacity(n);
     let mut error_requests = Vec::with_capacity(n);
+    let mut billed_requests = Vec::with_capacity(n);
+    let mut unbilled_requests = Vec::with_capacity(n);
+    let mut image_billed_requests = Vec::with_capacity(n);
+    let mut first_billed_ats: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut last_billed_ats: Vec<Option<String>> = Vec::with_capacity(n);
     let mut s429 = Vec::with_capacity(n);
     let mut s401 = Vec::with_capacity(n);
     let mut s403 = Vec::with_capacity(n);
@@ -1301,6 +1422,11 @@ async fn apply_lifecycle_deltas_pg(
         requests.push(d.requests);
         success_requests.push(d.success_requests);
         error_requests.push(d.error_requests);
+        billed_requests.push(d.billed_requests);
+        unbilled_requests.push(d.unbilled_requests);
+        image_billed_requests.push(d.image_billed_requests);
+        first_billed_ats.push(d.first_billed_at.clone());
+        last_billed_ats.push(d.last_billed_at.clone());
         s429.push(d.status_429_count);
         s401.push(d.status_401_count);
         s403.push(d.status_403_count);
@@ -1353,6 +1479,11 @@ async fn apply_lifecycle_deltas_pg(
                 &ttft_ms_sums,
                 &ttft_counts,
                 &updated_ats,
+                &billed_requests,
+                &unbilled_requests,
+                &image_billed_requests,
+                &first_billed_ats,
+                &last_billed_ats,
             ],
         )
         .await
@@ -2525,6 +2656,11 @@ mod tests {
                     requests BIGINT NOT NULL DEFAULT 0,
                     success_requests BIGINT NOT NULL DEFAULT 0,
                     error_requests BIGINT NOT NULL DEFAULT 0,
+                    billed_requests BIGINT NOT NULL DEFAULT 0,
+                    unbilled_requests BIGINT NOT NULL DEFAULT 0,
+                    image_billed_requests BIGINT NOT NULL DEFAULT 0,
+                    first_billed_at TEXT,
+                    last_billed_at TEXT,
                     status_429_count BIGINT NOT NULL DEFAULT 0,
                     status_401_count BIGINT NOT NULL DEFAULT 0,
                     status_403_count BIGINT NOT NULL DEFAULT 0,
@@ -3446,5 +3582,79 @@ mod tests {
         );
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_delta_excludes_api_direct_and_counts_free_billed_requests() {
+        let api_direct = UsageLogRow {
+            vm_id: Some("ep-openai-1".to_string()),
+            via: Some("api-direct".to_string()),
+            status: Some(200),
+            created_at: "2026-12-29T10:00:00.000Z".to_string(),
+            ..UsageLogRow::default()
+        };
+        assert!(
+            CredentialLifecycleDelta::from_usage_log(&api_direct).is_none(),
+            "api-direct endpoints must not pollute OAuth credential_lifecycles"
+        );
+
+        let free_ok = UsageLogRow {
+            vm_id: Some("vm-01".to_string()),
+            via: Some("crag".to_string()),
+            status: Some(200),
+            actual_cost: Some(0.0),
+            total_cost: Some(0.0),
+            created_at: "2026-12-29T10:01:00.000Z".to_string(),
+            ..UsageLogRow::default()
+        };
+        let free_delta = CredentialLifecycleDelta::from_usage_log(&free_ok).unwrap();
+        assert_eq!(free_delta.is_billed, Some(true));
+        assert!(!free_delta.is_image_billed);
+
+        let err_row = UsageLogRow {
+            vm_id: Some("vm-01".to_string()),
+            via: Some("crag".to_string()),
+            status: Some(502),
+            error_code: Some("upstream_error".to_string()),
+            created_at: "2026-12-29T10:02:00.000Z".to_string(),
+            ..UsageLogRow::default()
+        };
+        let err_delta =
+            CredentialLifecycleDelta::from_usage_log_with_billing(&err_row, Some(false), false)
+                .unwrap();
+        assert_eq!(err_delta.is_billed, Some(false));
+
+        let img_row = UsageLogRow {
+            vm_id: Some("vm-01".to_string()),
+            via: Some("codex-images".to_string()),
+            status: Some(200),
+            image_cost: Some(0.04),
+            actual_cost: Some(0.04),
+            created_at: "2026-12-29T10:03:00.000Z".to_string(),
+            ..UsageLogRow::default()
+        };
+        let img_delta =
+            CredentialLifecycleDelta::from_usage_log_with_billing(&img_row, Some(true), true)
+                .unwrap();
+        assert_eq!(img_delta.is_billed, Some(true));
+        assert!(img_delta.is_image_billed);
+
+        let mut map = BTreeMap::new();
+        for d in [free_delta, err_delta, img_delta] {
+            merge_raw_delta_into_map(&mut map, &HashMap::new(), d, 8);
+        }
+        let slot = map.get("vm-01").expect("vm-01 coalesced");
+        assert_eq!(slot.requests, 3);
+        assert_eq!(slot.billed_requests, 2);
+        assert_eq!(slot.unbilled_requests, 1);
+        assert_eq!(slot.image_billed_requests, 1);
+        assert_eq!(
+            slot.first_billed_at.as_deref(),
+            Some("2026-12-29T10:01:00.000Z")
+        );
+        assert_eq!(
+            slot.last_billed_at.as_deref(),
+            Some("2026-12-29T10:03:00.000Z")
+        );
     }
 }

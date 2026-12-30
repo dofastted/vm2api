@@ -22,14 +22,15 @@ use gateway_risk::{
     PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, RiskApplicability,
 };
 use gateway_store::{
-    ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
-    QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, check_api_key_quota,
+    ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, CredentialLifecycleDelta, MASTER_API_KEY_ID,
+    PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord,
+    check_api_key_quota,
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
     ImageUsageInput, LeaseGuard, UnifiedCostBreakdown, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
-    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
+    emit_sideband_observability_with_billing, extract_upstream_error_type, format_utc_rfc3339_ms,
     group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
     summarize_schedule_error,
 };
@@ -1495,18 +1496,12 @@ pub(crate) async fn record_action_billing_and_log(
         drop(inflight);
     }
 
-    let log_cfg = resolve_request_log(&dp.fleet_store.routing(), headers);
-    if log_cfg.is_off() {
-        return;
-    }
-
-    let upstream_type = if status < 300 {
-        None
-    } else {
-        error_message
-            .as_deref()
-            .and_then(extract_upstream_error_type)
-    };
+    let is_billed = status < 300 && !matches!(media, Some(MediaBilling::LogOnly));
+    let is_image_billed = is_billed
+        && (is_images
+            || cost
+                .as_ref()
+                .is_some_and(|c| c.image_cost.unwrap_or(0.0) > 0.0));
     let is_gemini_via = via.eq_ignore_ascii_case("craggemini")
         || via.eq_ignore_ascii_case("gemini-images")
         || via.eq_ignore_ascii_case("gemini_api_key");
@@ -1533,6 +1528,45 @@ pub(crate) async fn record_action_billing_and_log(
         (!normalized.is_empty()).then_some(normalized)
     } else {
         account_id.map(str::to_owned)
+    };
+
+    let log_cfg = resolve_request_log(&dp.fleet_store.routing(), headers);
+    if log_cfg.is_off() {
+        if let Some(obs) = dp.observability.as_ref() {
+            let minimal_row = UsageLogRow {
+                created_at: format_utc_rfc3339_ms(now_ms),
+                status: Some(status as i32),
+                upstream_status: Some(status as i32),
+                duration_ms: Some(duration_ms),
+                vm_id: logged_vm_id,
+                vm_owner_user_id: dp.engine.resolve_vm_owner_user_id(vm_id),
+                account_id: account_id.map(str::to_owned),
+                final_account_id: account_id.map(str::to_owned),
+                usage_account_id: logged_usage_account_id,
+                via: Some(via.to_owned()),
+                error_code: error_code.clone(),
+                image_cost: cost.as_ref().and_then(|c| c.image_cost),
+                total_cost: cost.as_ref().map(|c| c.total_cost),
+                actual_cost: cost.as_ref().map(|c| c.actual_cost),
+                ..UsageLogRow::default()
+            };
+            if let Some(delta) = CredentialLifecycleDelta::from_usage_log_with_billing(
+                &minimal_row,
+                Some(is_billed),
+                is_image_billed,
+            ) {
+                obs.record_lifecycle_delta(delta);
+            }
+        }
+        return;
+    }
+
+    let upstream_type = if status < 300 {
+        None
+    } else {
+        error_message
+            .as_deref()
+            .and_then(extract_upstream_error_type)
     };
     let row = UsageLogRow {
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
@@ -1647,7 +1681,14 @@ pub(crate) async fn record_action_billing_and_log(
         ));
     }
     if let Some(obs) = dp.observability.as_ref() {
-        emit_sideband_observability(obs, &row, now_ms, inbound_val);
+        emit_sideband_observability_with_billing(
+            obs,
+            &row,
+            now_ms,
+            inbound_val,
+            Some(is_billed),
+            is_image_billed,
+        );
     }
     dp.log_sink.enqueue_usage(row);
 }
