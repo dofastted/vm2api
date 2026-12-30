@@ -2708,7 +2708,7 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
         (
             StatusCode::TOO_MANY_REQUESTS,
             "application/json",
-            "{\"error\":{\"code\":\"usage_limit_exceeded\",\"message\":\"fixture capacity\"}}",
+            "{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"fixture capacity\"}}",
         ),
     ])
     .await;
