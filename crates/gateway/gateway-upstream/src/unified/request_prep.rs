@@ -1962,8 +1962,9 @@ pub(super) fn make_pool_custom_directive(text: &str) -> SystemDirective {
     }
 }
 
-/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` /
-/// `target_protocol_capabilities` into `AttemptDraft.passthrough().extra_fields` for
+/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` / `native_pdf_v1` /
+/// `native_pdf_runtime_ready` / `target_protocol_capabilities` into
+/// `AttemptDraft.passthrough().extra_fields` for
 /// `GeminiCrag` / WAF.
 ///
 /// Precedence per flag: explicit `routing.json` value (including an explicit `false`) wins,
@@ -2093,6 +2094,44 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_custom_agent.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
 
+    let cap_list_has_native_pdf = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_pdf_v1")
+        });
+    let native_pdf = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_pdf_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| routing_raw.get("native_pdf_v1").and_then(Value::as_bool))
+        .or_else(|| cap_list_has_native_pdf.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_pdf_v1));
+
+    let cap_list_has_native_pdf_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_pdf_runtime_ready")
+        });
+    let native_pdf_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_pdf_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_pdf_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_pdf_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_pdf_runtime_ready));
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2103,6 +2142,16 @@ pub(super) fn populate_acp_extra_fields(
         extra.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(supported) = native_pdf {
+        extra.insert("native_pdf_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_pdf_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(ready) = native_pdf_runtime_ready {
+        extra.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
     }
     if let Some(caps) = merged_caps {
         extra.insert(

@@ -33,7 +33,13 @@ export function VmLifetimeMetric({
   return (
     <div
       className={cn('min-w-0', className)}
-      title={lifecycle ? credentialLifecycleTooltip(lifecycle) : total.note}
+      title={
+        current.lifetime_usage && current.billing_restarted !== true
+          ? total.note
+          : lifecycle
+            ? credentialLifecycleTooltip(lifecycle)
+            : total.note
+      }
     >
       <div className='text-xs text-muted-foreground'>{label}</div>
       <div className='mt-0.5 text-lg font-semibold tabular-nums'>
