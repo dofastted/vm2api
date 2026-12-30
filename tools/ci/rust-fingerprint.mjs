@@ -70,6 +70,7 @@ export const REQUIRED_JOB_SHARDS = {
   'rust-test': {
     exact: [
       'rust-test (gateway-bin-unit)',
+      'rust-test (gateway-bin-e2e)',
       'rust-test (panel-cp)',
       'rust-test (pg-stores)',
       'rust-test (workspace-rest)',

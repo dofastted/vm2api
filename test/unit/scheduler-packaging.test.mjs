@@ -234,6 +234,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
 
   const allShards = [
     { name: 'rust-test (gateway-bin-unit)', status: 'completed', conclusion: 'success' },
+    { name: 'rust-test (gateway-bin-e2e)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (panel-cp)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (workspace-rest)', status: 'completed', conclusion: 'success' },
@@ -279,8 +280,9 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
         201: [
           allShards[0],
           allShards[1],
+          allShards[2],
           { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'failure' },
-          allShards[3],
+          allShards[4],
         ],
       },
     },
@@ -292,8 +294,9 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
         202: [
           allShards[0],
           allShards[1],
+          allShards[2],
           { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'cancelled' },
-          allShards[3],
+          allShards[4],
         ],
       },
     },
@@ -301,7 +304,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
       label: 'partial (missing shard)',
       artifacts: [makeArt(203)],
       runs: { 203: sameRepoRun(203) },
-      jobsByRun: { 203: allShards.slice(0, 3) },
+      jobsByRun: { 203: allShards.slice(0, 4) },
     },
     {
       label: 'fork PR at artifact level',
@@ -412,11 +415,21 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
     assert.match(block, /CARGO_INCREMENTAL:\s*'0'|env:\s*\*rust-env/, `${label} must disable incremental compilation`)
   }
 
-  // rust-gateway reuses the kin-gateway binary built during gateway-bin integration/bin tests (no duplicate cargo build).
+  // rust-gateway reuses the kin-gateway binary built during gateway-bin bin/integration tests (no duplicate cargo build).
   assert.match(
     rustGateway,
-    /cargo nextest run --locked -p gateway-bin --bins --test '\*'/,
-    'rust-gateway must run gateway-bin bins/integration tests',
+    /args=\(--locked -p gateway-bin --bins\)/,
+    'rust-gateway must run gateway-bin bin and remaining integration tests',
+  )
+  assert.match(
+    rustGateway,
+    /\[ "\$name" = "e2e_gateway_integration" \] && continue/,
+    'rust-gateway must delegate e2e_gateway_integration to its dedicated shard',
+  )
+  assert.match(
+    rustTest,
+    /shard: gateway-bin-e2e\n\s+cmd: 'cargo nextest run --locked -p gateway-bin --test e2e_gateway_integration/,
+    'rust-test must run e2e_gateway_integration shard',
   )
   assert.doesNotMatch(
     rustGateway,

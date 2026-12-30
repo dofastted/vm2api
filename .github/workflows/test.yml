@@ -323,6 +323,9 @@ jobs:
           - shard: gateway-bin-unit
             cmd: 'cargo nextest run --locked -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'true'
+          - shard: gateway-bin-e2e
+            cmd: 'cargo nextest run --locked -p gateway-bin --test e2e_gateway_integration --no-fail-fast --retries 0 --test-threads 6'
+            save_cache: 'false'
           - shard: panel-cp
             cmd: 'cargo nextest run --locked -p vm2-panel -p vm2-gemini-admin -p vm2-hostports -p vm2-jobports -p vm2-kernelops -p vm2-monitors -p vm2-notify -p vm2-proxyprobe --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
@@ -515,9 +518,10 @@ jobs:
             rust-ws-d0-mold-v1-
       - name: restore unchanged workspace file mtimes
         run: node tools/ci/rust-workspace-cache.mjs restore
-      # Builds gateway_bin.rlib + target/debug/kin-gateway + all 6 integration test binaries
-      # once, runs the gateway-bin bin/integration suites, then reuses that exact kin-gateway
-      # binary for workspace doc-tests and the route-ownership gate (eliminating the duplicate
+      # Builds gateway_bin.rlib + target/debug/kin-gateway + all gateway-bin bin and
+      # non-e2e_gateway_integration test targets (e2e_gateway_integration runs in parallel
+      # in rust-test (gateway-bin-e2e)), then reuses that exact kin-gateway binary for
+      # workspace doc-tests and the route-ownership gate (eliminating the duplicate
       # `cargo build --bin kin-gateway` and tokio feature-mismatch recompile).
       - name: gateway-bin integration & bin tests with PostgreSQL 18
         env:
@@ -531,7 +535,13 @@ jobs:
           locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
           echo "max_locks_per_transaction=$locks"
           test "$locks" = 512
-          cargo nextest run --locked -p gateway-bin --bins --test '*' --no-fail-fast --retries 0 --test-threads 6
+          args=(--locked -p gateway-bin --bins)
+          for f in crates/gateway/gateway-bin/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            [ "$name" = "e2e_gateway_integration" ] && continue
+            args+=(--test "$name")
+          done
+          cargo nextest run "${args[@]}" --no-fail-fast --retries 0 --test-threads 6
           test -x target/debug/kin-gateway
           psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
             FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
