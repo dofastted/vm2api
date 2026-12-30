@@ -3380,6 +3380,77 @@ fn siwc_capability_candidates_are_scoped_to_codex_nodes_and_the_current_pool() {
     ));
 }
 
+#[test]
+fn siwc_capability_candidates_require_an_enabled_endpoint_in_the_current_scope() {
+    let (runner, _, _) = codex_two_slot_runner_with_stores_modes(
+        String::new(),
+        String::new(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({}),
+        Arc::new(QaTestAuthStore),
+        Arc::new(super::support::CaptureLogSink::new()),
+        true,
+        true,
+    );
+    let base = runner.engine().config_snapshot().raw.clone();
+    let mut node = base.nodes[0].clone();
+    node.node_key = "api_endpoint:ep-1".into();
+    node.node_type = NodeType::ApiEndpoint;
+    node.provider = Provider::Openai;
+    node.protocol = Some("openai_responses".into());
+    let mut member = base.pools[0].members[0].clone();
+    member.node_key = node.node_key.clone();
+    member.node_type = NodeType::ApiEndpoint;
+    member.node_id = "ep-1".into();
+    let snapshot = scheduler_core::snapshot::IndexedSnapshot::from_config(ConfigSnapshot {
+        nodes: vec![node.clone()],
+        pools: vec![PoolConfig {
+            id: "current-api".into(),
+            members: vec![member],
+            ..Default::default()
+        }],
+        ..base
+    });
+    let mut request = AcquireRequest {
+        origin_pool_id: "current-api".into(),
+        model: "gpt-5".into(),
+        model_family: ModelFamily::Openai,
+        protocol: "openai-responses".into(),
+        session_id: "siwc-endpoint-candidate-test".into(),
+        ..Default::default()
+    };
+    let endpoint = gateway_store::ApiEndpointRecord {
+        id: "ep-1".into(),
+        node_key: node.node_key.clone(),
+        protocol: "openai_responses".into(),
+        enabled: false,
+        ..Default::default()
+    };
+    assert!(!siwc_request_has_current_candidate(
+        &snapshot,
+        &request,
+        &[],
+        &[Arc::new(endpoint.clone())],
+        false,
+        0,
+    ));
+    let mut enabled = endpoint;
+    enabled.enabled = true;
+    request.api_key_scope.resource_routes = vec![scheduler_proto::ResourceRoute {
+        pool_id: "other-pool".into(),
+        node_keys: vec![node.node_key],
+        preferred: false,
+    }];
+    assert!(!siwc_request_has_current_candidate(
+        &snapshot,
+        &request,
+        &[],
+        &[Arc::new(enabled)],
+        false,
+        0,
+    ));
+}
+
 #[tokio::test]
 async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rotation() {
     let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
