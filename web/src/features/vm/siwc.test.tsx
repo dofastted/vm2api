@@ -291,7 +291,7 @@ describe('SIWC 槽的标识', () => {
 
   it('状态、类型和操作', () => {
     for (const status of [accountStatus, poolStatus]) {
-      expect(status(signedIn).text).toBe('SIWC · 已上号，不参与调度')
+      expect(status(signedIn).text).toBe('SIWC · 已上号，未加入推理号池')
       expect(status(ended)).toMatchObject({ key: 'bad', cls: 'bad' })
     }
     expect(credentialStatus(signedIn).text).toBe('有效')
@@ -323,7 +323,6 @@ describe('SIWC 槽的标识', () => {
     const html = render(<SiwcPanel vm={signedIn} canToggle />)
     expect(html).toContain('加入 SIWC 推理号池')
     expect(html).toContain('role="switch"')
-    expect(html).toContain('/api/panel/vms/')
   })
 })
 

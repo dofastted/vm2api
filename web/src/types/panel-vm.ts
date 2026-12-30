@@ -761,7 +761,7 @@ export type Vm = {
   origin?: string | null
   email?: string
   status?: string
-  /** 用 ChatGPT 登录（SIWC）上号的账号。有它的槽不参与调度，`has_token` 恒为 false。 */
+  /** 用 ChatGPT 登录（SIWC）上号的账号。`enabled` 控制是否加入 SIWC 推理号池。 */
   siwc?: VmSiwc | null
   has_token?: boolean
   has_refresh?: boolean
