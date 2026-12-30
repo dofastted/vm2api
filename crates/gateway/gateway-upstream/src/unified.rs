@@ -1989,6 +1989,7 @@ impl FailoverRunner {
             let mut codex_401_refreshed = false;
             let mut siwc_401_refreshed = false;
             let mut siwc_refresh_rejected = false;
+            let mut siwc_refresh_unavailable = false;
             let mut siwc_transient_retries = 0u8;
             let mut gemini_compact_trim_pass = 0u8;
             let mut gemini_state_mismatch_retry_salt: Option<u8> = None;
@@ -3405,12 +3406,12 @@ impl FailoverRunner {
                                         error,
                                         crate::siwc::SiwcCredentialError::ReauthRequired
                                     );
-                                    if !siwc_refresh_rejected {
-                                        siwc_refresh_rejected = false;
-                                    }
+                                    siwc_refresh_unavailable = !siwc_refresh_rejected;
                                 }
-                                Err(_) => {}
+                                Err(_) => siwc_refresh_unavailable = true,
                             }
+                        } else {
+                            siwc_refresh_unavailable = true;
                         }
                     }
                     let failover_veto = anthropic_body_veto
@@ -3920,13 +3921,18 @@ impl FailoverRunner {
                         )
                     };
                     if target_channel == TargetChannel::Siwc {
+                        if let Some(code) = siwc_code.as_deref() {
+                            class.reason = CompactString::from(code);
+                        }
                         match siwc_code.as_deref() {
                             Some("subscription_sharing_invalid_user") => {
                                 class.retryable = false;
                                 class.retry_same_account = false;
-                                class.auth_dead = siwc_refresh_rejected || siwc_401_refreshed;
+                                class.auth_dead = siwc_refresh_rejected
+                                    || (siwc_401_refreshed && !siwc_refresh_unavailable);
                             }
                             Some("subscription_sharing_user_not_eligible") => {
+                                class.error_class = ErrorClass::Client4xx;
                                 class.retryable = false;
                                 class.retry_same_account = false;
                                 class.auth_dead = false;
@@ -3936,6 +3942,7 @@ impl FailoverRunner {
                                 | "chatpass_v2_scope_not_authorized"
                                 | "chatpass_v2_invalid_authorization_context",
                             ) => {
+                                class.error_class = ErrorClass::Client4xx;
                                 class.retryable = false;
                                 class.retry_same_account = false;
                                 class.auth_dead = false;
@@ -3956,6 +3963,7 @@ impl FailoverRunner {
                                 class.retry_same_account = true;
                             }
                             _ if matches!(up_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                                class.error_class = ErrorClass::Client4xx;
                                 class.retryable = false;
                                 class.retry_same_account = false;
                                 class.auth_dead = false;

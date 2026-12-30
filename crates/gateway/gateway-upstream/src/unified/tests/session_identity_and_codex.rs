@@ -3017,6 +3017,255 @@ async fn siwc_unified_auth_failure_reports_the_current_slot_without_identity_rot
 }
 
 #[tokio::test]
+async fn siwc_invalid_user_after_refresh_stops_only_the_current_slot() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_invalid_user\",\"message\":\"fixture auth expired\"}}",
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_invalid_user\",\"message\":\"fixture still invalid\"}}",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::clone(&refreshes),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-invalid-after-refresh",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+        other => panic!("expected SIWC terminal auth failure, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 2);
+    assert_eq!(refreshes.lock().unwrap().as_slice(), ["cvm-a"]);
+    assert_eq!(
+        reports.lock().unwrap().as_slice(),
+        [("cvm-a".to_owned(), StatusCode::UNAUTHORIZED)]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_user_not_eligible_stops_with_eligibility_status() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::FORBIDDEN,
+        "application/json",
+        "{\"error\":{\"code\":\"subscription_sharing_user_not_eligible\",\"message\":\"fixture plan is not eligible\"}}",
+    )])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-not-eligible",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::FORBIDDEN);
+            assert!(String::from_utf8_lossy(&response.body)
+                .contains("subscription_sharing_user_not_eligible"));
+        }
+        other => panic!("expected SIWC eligibility error, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(
+        reports.lock().unwrap().as_slice(),
+        [("cvm-a".to_owned(), StatusCode::FORBIDDEN)]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_non_auth_403s_keep_the_slot_and_credentials() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::FORBIDDEN,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_route_not_supported\",\"message\":\"fixture route\"}}",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "application/json",
+            "{\"error\":{\"code\":\"chatpass_v2_scope_not_authorized\",\"message\":\"fixture scope\"}}",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "application/json",
+            "{\"detail\":\"fixture policy detail\"}",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 0}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    for (request_id, expected) in [
+        ("siwc-route-unsupported", "subscription_sharing_route_not_supported"),
+        ("siwc-chatpass-unsupported", "chatpass_v2_scope_not_authorized"),
+        ("siwc-code-less-403", "fixture policy detail"),
+    ] {
+        let outcome = runner
+            .execute_unified(siwc_unified_request(
+                &api_key,
+                request_id,
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        match outcome {
+            UnifiedExecutionOutcome::Immediate(response) => {
+                assert_eq!(response.status, StatusCode::FORBIDDEN);
+                assert!(String::from_utf8_lossy(&response.body).contains(expected));
+            }
+            other => panic!("expected SIWC 403 response, got {other:?}"),
+        }
+    }
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn siwc_usage_unavailable_retries_with_bounded_same_slot_backoff() {
+    let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture busy 1\"}}",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"fixture busy 2\"}}",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-after-backoff\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ),
+    ])
+    .await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_two_slot_runner_with_stores_mode(
+        proxy_url.clone(),
+        proxy_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({"failover": {"max_account_switches": 3}}),
+        Arc::new(QaTestAuthStore),
+        logs,
+        true,
+    );
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{proxy_url}/v1/responses"));
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url,
+        reports: Arc::clone(&reports),
+        refreshes: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    prefer_codex_slot_a(runner.engine());
+
+    let outcome = runner
+        .execute_unified(siwc_unified_request(
+            &api_key,
+            "siwc-usage-unavailable",
+            false,
+            false,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert_eq!(response.status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&response.body).contains("resp-after-backoff"));
+        }
+        other => panic!("expected SIWC recovered response, got {other:?}"),
+    }
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(reports.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn responses_failed_usage_is_charged_once_only_after_commit() {
     use futures_util::{StreamExt, stream};
     use http_body_util::{Full, StreamBody};
