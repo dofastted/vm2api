@@ -38,59 +38,6 @@ pub(super) fn uses_caller_body(ep: &ApiEndpointRecord) -> bool {
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"))
 }
 
-#[cfg(test)]
-mod siwc_capability_tests {
-    use super::siwc_unsupported_body_field;
-    use serde_json::json;
-
-    #[test]
-    fn rejects_officially_unsupported_siwc_fields_and_hosted_tools() {
-        for field in [
-            "background",
-            "conversation",
-            "max_output_tokens",
-            "max_tool_calls",
-            "metadata",
-            "moderation",
-            "multi_agent",
-            "prompt",
-            "prompt_cache_retention",
-            "safety_identifier",
-            "temperature",
-            "top_logprobs",
-            "top_p",
-            "truncation",
-            "user",
-            "max_tokens",
-            "max_completion_tokens",
-        ] {
-            assert_eq!(
-                siwc_unsupported_body_field(&json!({ field: true })),
-                Some(field.to_owned()),
-                "field {field}"
-            );
-        }
-        assert_eq!(
-            siwc_unsupported_body_field(&json!({
-                "tools": [{ "type": "file_search" }]
-            })),
-            Some("tools.hosted".to_owned())
-        );
-        assert_eq!(
-            siwc_unsupported_body_field(&json!({
-                "tools": [{ "type": "function", "name": "ok" }]
-            })),
-            None
-        );
-        assert_eq!(
-            siwc_unsupported_body_field(&json!({
-                "tools": [{ "type": "custom", "name": "shell" }]
-            })),
-            Some("tools.hosted".to_owned())
-        );
-    }
-}
-
 const SIWC_UNSUPPORTED_FIELDS: [&str; 21] = [
     "background",
     "conversation",
@@ -2006,5 +1953,58 @@ impl FailoverRunner {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod siwc_capability_tests {
+    use super::siwc_unsupported_body_field;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_officially_unsupported_siwc_fields_and_hosted_tools() {
+        for field in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "max_tokens",
+            "max_completion_tokens",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({ field: true })),
+                Some(field.to_owned()),
+                "field {field}"
+            );
+        }
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "file_search" }]
+            })),
+            Some("tools.hosted".to_owned())
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "function", "name": "ok" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "custom", "name": "shell" }]
+            })),
+            Some("tools.hosted".to_owned())
+        );
     }
 }
