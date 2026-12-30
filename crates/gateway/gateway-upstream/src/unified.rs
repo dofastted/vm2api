@@ -2423,6 +2423,18 @@ impl FailoverRunner {
                                     guard.release_aborted(Some("client_invalid_request".into()));
                             }
                             let msg = proto_err.to_string();
+                            tracing::warn!(
+                                request_id = %ctx.request_id,
+                                node_key = %node.node_key,
+                                account_id = %slot_ctx.account_id,
+                                channel = ?target_channel,
+                                slot_switched = sticky_switched,
+                                session_purified,
+                                stood_in = acquired.stood_in,
+                                sticky_generation = acquired.sticky_generation,
+                                error = %msg,
+                                "pre-dispatch protocol/draft rejection (400)"
+                            );
                             let err = CanonicalStreamError {
                                 is_context_length_exceeded: is_context_length_exceeded_message(
                                     &msg,

@@ -920,3 +920,9 @@ async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
 async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
     routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
 }
+
+#[tokio::test]
+async fn codex_sealed_history_survives_single_node_queue_wait_on_home_account() {
+    routing_and_policy::codex_sealed_history_survives_single_node_queue_wait_on_home_account()
+        .await;
+}

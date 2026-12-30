@@ -716,3 +716,304 @@ pub(super) async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dyn
     assert_eq!(eng.health().active_leases, 0);
     assert_eq!(eng.health().active_session_gates, 0);
 }
+
+pub(super) async fn single_node_and_pool_queue_wake_on_own_home_preserves_stood_in() {
+    // 1. WaitThenSpill & Strict single-node queue (`SessionHitAfterWait`):
+    //    Waking up on the session's own pinned home must inherit `stick.stood_in` (`false`)
+    //    and MUST NOT corrupt `scheduler_sticky_bindings.stood_in = true`, while still keeping
+    //    `preserve_machine_home = true` so L2 `machine_sticks` is not overwritten.
+    for policy in [
+        SessionOverflowPolicy::WaitThenSpill,
+        SessionOverflowPolicy::Strict,
+    ] {
+        let pool = PoolConfig {
+            id: CompactString::const_new("p_single_q"),
+            provider_scope: ProviderScope::Openai,
+            session_overflow_policy: policy,
+            session_busy_wait_ms: 2_000,
+            queue_wait_ms: 2_000,
+            queue_max: 8,
+            machine_sticky_enabled: true,
+            members: vec![
+                member("codex_vm:vm1", "vm1", MemberRole::Active, 1),
+                member("codex_vm:vm2", "vm2", MemberRole::Active, 2),
+            ],
+            ..Default::default()
+        };
+        let mut n1 = node_cfg("codex_vm:vm1", "vm1", 9, 10, 1, 8);
+        n1.node_type = NodeType::CodexVm;
+        n1.provider = Provider::Openai;
+        let mut n2 = node_cfg("codex_vm:vm2", "vm2", 8, 10, 1, 8);
+        n2.node_type = NodeType::CodexVm;
+        n2.provider = Provider::Openai;
+        let eng = boot_pool(EngineOptions::default(), pool, vec![n1, n2], vec![]);
+
+        let make_req = |rid: &str, sid: &str, mid: Option<&str>| {
+            let mut r = req(rid, "p_single_q", "gpt-5.4", sid);
+            r.model_family = ModelFamily::Openai;
+            r.protocol = CompactString::const_new("openai_responses");
+            r.machine_id = mid.map(CompactString::from);
+            r
+        };
+
+        // Pin `s_home` to vm1 (`stood_in = false`).
+        let r1 = eng
+            .acquire(make_req("r1", "s_home", Some("m1")))
+            .await
+            .unwrap();
+        assert_eq!(r1.selected_node.node_key, "codex_vm:vm1");
+        assert!(!r1.stood_in);
+        eng.commit(CommitRequest {
+            lease_id: r1.lease_id.clone(),
+        });
+        release_ok(&eng, &r1.lease_id);
+
+        // Pin machine `m_other` to vm2 while vm1 is busy.
+        let mut hold_req = make_req("r_hold_init", "s_blocker_0", None);
+        hold_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm1")];
+        let hold_vm1 = eng.acquire(hold_req).await.unwrap();
+        assert_eq!(hold_vm1.selected_node.node_key, "codex_vm:vm1");
+        let r_m2 = eng
+            .acquire(make_req("r_m2", "s_m2", Some("m_other")))
+            .await
+            .unwrap();
+        assert_eq!(r_m2.selected_node.node_key, "codex_vm:vm2");
+        eng.commit(CommitRequest {
+            lease_id: r_m2.lease_id.clone(),
+        });
+        release_ok(&eng, &r_m2.lease_id);
+
+        // `s_home` arrives while vm1 is occupied by `hold_vm1` -> waits in `wait_single_node_queue`.
+        let eng_w = Arc::clone(&eng);
+        let h_wait = tokio::spawn(async move {
+            eng_w
+                .acquire(make_req("r2_wait", "s_home", Some("m_other")))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!h_wait.is_finished(), "{policy:?} must wait on home node");
+
+        release_ok(&eng, &hold_vm1.lease_id);
+        let r2 = tokio::time::timeout(Duration::from_secs(2), h_wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.selected_node.node_key, "codex_vm:vm1");
+        assert_eq!(
+            r2.explain.affinity.why,
+            Some(AffinityWhy::SessionHitAfterWait),
+            "{policy:?}"
+        );
+        assert!(
+            !r2.stood_in,
+            "{policy:?}: SessionHitAfterWait on own home must keep stood_in=false"
+        );
+        assert!(
+            r2.preserve_machine_home,
+            "{policy:?}: SessionHitAfterWait must preserve L2 machine home"
+        );
+        eng.commit(CommitRequest {
+            lease_id: r2.lease_id.clone(),
+        });
+        release_ok(&eng, &r2.lease_id);
+
+        // Persisted sticky binding must stay `stood_in = false`, and `m_other` must stay on vm2.
+        let s_stick = eng.query_sticky(&StickyQuery {
+            scope_kind: Some(StickyScopeKind::Session),
+            session_id: Some(CompactString::const_new("s_home")),
+            ..Default::default()
+        });
+        assert_eq!(s_stick.bindings.len(), 1);
+        assert!(
+            !s_stick.bindings[0].stood_in,
+            "{policy:?}: committed sticky binding must keep stood_in=false"
+        );
+        let m_stick = eng.query_sticky(&StickyQuery {
+            scope_kind: Some(StickyScopeKind::Machine),
+            machine_id: Some(CompactString::const_new("m_other")),
+            ..Default::default()
+        });
+        assert_eq!(m_stick.bindings[0].node_key, "codex_vm:vm2");
+
+        // Subsequent normal `SessionHit` must also have `stood_in = false`.
+        let r3 = eng
+            .acquire(make_req("r3_after", "s_home", Some("m1")))
+            .await
+            .unwrap();
+        assert_eq!(r3.selected_node.node_key, "codex_vm:vm1");
+        assert!(
+            !r3.stood_in,
+            "{policy:?}: follow-up SessionHit must have stood_in=false"
+        );
+        release_ok(&eng, &r3.lease_id);
+    }
+
+    // 2. Joint pool queue (`PoolFullQueueWake`) under `SpillImmediately`:
+    //    - Waking back on the session's own pinned home must keep `stood_in = false`.
+    //    - Waking on a different peer node must still mark `stood_in = true` (real stand-in).
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_joint_q"),
+        provider_scope: ProviderScope::Openai,
+        session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+        session_busy_wait_ms: 0,
+        queue_wait_ms: 2_000,
+        queue_max: 8,
+        members: vec![
+            member("codex_vm:vm1", "vm1", MemberRole::Active, 1),
+            member("codex_vm:vm2", "vm2", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let mut n1 = node_cfg("codex_vm:vm1", "vm1", 9, 10, 1, 8);
+    n1.node_type = NodeType::CodexVm;
+    n1.provider = Provider::Openai;
+    let mut n2 = node_cfg("codex_vm:vm2", "vm2", 8, 10, 1, 8);
+    n2.node_type = NodeType::CodexVm;
+    n2.provider = Provider::Openai;
+    let eng = boot_pool(EngineOptions::default(), pool, vec![n1, n2], vec![]);
+
+    let make_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_joint_q", "gpt-5.4", sid);
+        r.model_family = ModelFamily::Openai;
+        r.protocol = CompactString::const_new("openai_responses");
+        r
+    };
+
+    for (sid, release_home_first, expected_node, expected_stood_in) in [
+        ("s_wake_home", true, "codex_vm:vm1", false),
+        ("s_wake_peer", false, "codex_vm:vm2", true),
+    ] {
+        // Pin session to vm1.
+        let mut seed_req = make_req(&format!("seed-{sid}"), sid);
+        seed_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm1")];
+        let seed = eng.acquire(seed_req).await.unwrap();
+        assert_eq!(seed.selected_node.node_key, "codex_vm:vm1");
+        eng.commit(CommitRequest {
+            lease_id: seed.lease_id.clone(),
+        });
+        release_ok(&eng, &seed.lease_id);
+
+        // Saturate both vm1 and vm2 with unrelated sessions.
+        let mut b1_req = make_req(&format!("b1-{sid}"), &format!("blk1-{sid}"));
+        b1_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm1")];
+        let b1 = eng.acquire(b1_req).await.unwrap();
+        assert_eq!(b1.selected_node.node_key, "codex_vm:vm1");
+        let mut b2_req = make_req(&format!("b2-{sid}"), &format!("blk2-{sid}"));
+        b2_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("codex_vm:vm2")];
+        let b2 = eng.acquire(b2_req).await.unwrap();
+        assert_eq!(b2.selected_node.node_key, "codex_vm:vm2");
+
+        // Enqueue `sid` into `wait_joint_pool_queues`.
+        let eng_w = Arc::clone(&eng);
+        let sid_owned = sid.to_owned();
+        let h = tokio::spawn(async move {
+            eng_w
+                .acquire(make_req(&format!("w-{sid_owned}"), &sid_owned))
+                .await
+        });
+        while eng.live_snapshot().global_queue_depth == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        if release_home_first {
+            release_ok(&eng, &b1.lease_id);
+        } else {
+            release_ok(&eng, &b2.lease_id);
+        }
+        let woken = tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(woken.selected_node.node_key, expected_node, "{sid}");
+        assert_eq!(
+            woken.explain.affinity.why,
+            Some(AffinityWhy::PoolFullQueueWake),
+            "{sid}"
+        );
+        assert_eq!(woken.stood_in, expected_stood_in, "{sid}");
+        eng.commit(CommitRequest {
+            lease_id: woken.lease_id.clone(),
+        });
+        release_ok(&eng, &woken.lease_id);
+        if release_home_first {
+            release_ok(&eng, &b2.lease_id);
+        } else {
+            release_ok(&eng, &b1.lease_id);
+        }
+    }
+
+    // 3. A session whose existing sticky binding already had `stood_in = true` keeps `stood_in = true`
+    //    across `SessionHitAfterWait` (matching immediate `SessionHit`).
+    let pool_s = PoolConfig {
+        id: CompactString::const_new("p_already_stood_in"),
+        provider_scope: ProviderScope::Openai,
+        session_overflow_policy: SessionOverflowPolicy::Strict,
+        session_busy_wait_ms: 2_000,
+        queue_wait_ms: 2_000,
+        queue_max: 8,
+        members: vec![member("codex_vm:vm1", "vm1", MemberRole::Active, 1)],
+        ..Default::default()
+    };
+    let mut n1 = node_cfg("codex_vm:vm1", "vm1", 9, 10, 1, 8);
+    n1.node_type = NodeType::CodexVm;
+    n1.provider = Provider::Openai;
+    let now = scheduler_core::now_ms();
+    let eng_s = Arc::new(scheduler_core::SchedulerEngine::new(
+        EngineOptions::default(),
+    ));
+    eng_s.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-stood"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool_s],
+            nodes: vec![n1],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![StickyBindingDto {
+            scope_kind: StickyScopeKind::Session,
+            pool_id: CompactString::const_new("p_already_stood_in"),
+            model_family: ModelFamily::Openai,
+            identity_id: CompactString::const_new("s_stood"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("codex_vm:vm1"),
+            machine_id: None,
+            stood_in: true,
+            bound_at_ms: now,
+            last_seen_ms: now,
+            expires_at_ms: now + 3_600_000,
+            hits: 1,
+            generation: 1,
+        }],
+        ..Default::default()
+    });
+    let make_s = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_already_stood_in", "gpt-5.4", sid);
+        r.model_family = ModelFamily::Openai;
+        r.protocol = CompactString::const_new("openai_responses");
+        r
+    };
+    let hold = eng_s.acquire(make_s("hold", "s_other")).await.unwrap();
+    let eng_sw = Arc::clone(&eng_s);
+    let h = tokio::spawn(async move { eng_sw.acquire(make_s("wait", "s_stood")).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release_ok(&eng_s, &hold.lease_id);
+    let woken = tokio::time::timeout(Duration::from_secs(2), h)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        woken.explain.affinity.why,
+        Some(AffinityWhy::SessionHitAfterWait)
+    );
+    assert!(
+        woken.stood_in,
+        "pre-existing stood_in=true binding must remain stood_in=true after wait"
+    );
+    release_ok(&eng_s, &woken.lease_id);
+}
