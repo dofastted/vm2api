@@ -2585,6 +2585,24 @@ async fn spawn_siwc_responses_proxy(
                 .lock()
                 .unwrap()
                 .push((uri, authorization, body.to_vec()));
+            let request_json = serde_json::from_slice::<Value>(&body).ok();
+            if request_json
+                .as_ref()
+                .and_then(|body| body.get("store"))
+                != Some(&Value::Bool(false))
+                || request_json
+                    .as_ref()
+                    .and_then(|body| body.get("stream"))
+                    != Some(&Value::Bool(true))
+            {
+                return http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"error":{"code":"invalid_request"}}"#,
+                    )))
+                    .unwrap();
+            }
             let (status, content_type, response_body) = queue
                 .lock()
                 .unwrap()
@@ -2649,8 +2667,8 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
         (StatusCode::OK, "text/event-stream", stream_body),
         (
             StatusCode::OK,
-            "application/json",
-            "{\"id\":\"resp-siwc-json\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}",
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc-json\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
         ),
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -2742,7 +2760,16 @@ async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_
     let first_body: Value = serde_json::from_slice(&captured[0].2).unwrap();
     assert_eq!(first_body["stream"], true);
     assert_eq!(first_body["store"], false);
-    assert_eq!(first_body["tools"][0]["name"], "lookup");
+    assert!(first_body.get("tools").is_none());
+    assert_eq!(
+        first_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "additional_tools")
+            .unwrap()["tools"][0]["name"],
+        "lookup"
+    );
     assert_eq!(first_body.get("previous_response_id"), None);
     drop(captured);
 

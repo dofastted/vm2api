@@ -1257,6 +1257,26 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .push((uri, authorization, body.to_vec()));
+                            let request_json = serde_json::from_slice::<Value>(&body).ok();
+                            if request_json
+                                .as_ref()
+                                .and_then(|body| body.get("store"))
+                                != Some(&Value::Bool(false))
+                                || request_json
+                                    .as_ref()
+                                    .and_then(|body| body.get("stream"))
+                                    != Some(&Value::Bool(true))
+                            {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from_static(
+                                            br#"{"error":{"code":"invalid_request"}}"#,
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
                             let (status, content_type, response_body) = queue
                                 .lock()
                                 .unwrap()
@@ -1305,6 +1325,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_siwc_service_rejects_non_stream_requests() {
+        let (proxy_url, _captured, server) = spawn_fake_siwc_responses_service(vec![(
+            StatusCode::OK,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"status\":\"completed\"}}\n\n",
+        )])
+        .await;
+
+        let response = ApiDirectClient::default()
+            .dispatch_siwc_http_at(
+                "http://siwc.test/v1/responses",
+                &proxy_url,
+                "fixture-access-credential",
+                "gpt-6.3-astra".to_owned(),
+                Bytes::from_static(
+                    br#"{"model":"gpt-6.3-astra","input":[],"store":false,"stream":false}"#,
+                ),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn siwc_http_uses_the_slot_proxy_and_decodes_fake_responses_lifecycle() {
         let (proxy_url, captured, server) = spawn_fake_siwc_responses_service(vec![
             (
@@ -1314,8 +1362,8 @@ mod tests {
             ),
             (
                 StatusCode::OK,
-                "application/json",
-                "{\"id\":\"resp-json\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}",
+                "text/event-stream",
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-json\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-json\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}}\n\n",
             ),
             (
                 StatusCode::OK,
@@ -1357,28 +1405,25 @@ mod tests {
         decode_sse_body(&stream_body, &mut decoder);
         assert!(decoder.has_emitted_stop());
 
-        let mut json_response = client
+        let mut aggregated_response = client
             .dispatch_siwc_http_at(
                 endpoint,
                 &proxy_url,
                 credential,
                 "gpt-6.3-astra".to_owned(),
                 Bytes::from_static(
-                    br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"full history"}],"store":false,"stream":false}"#,
+                    br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"full history"}],"store":false,"stream":true}"#,
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
             )
             .await
             .unwrap();
-        let json_body = json_response.body.collect_bounded(4096).await.unwrap();
-        let mut json_decoder =
+        let aggregated_body = aggregated_response.body.collect_bounded(4096).await.unwrap();
+        let mut aggregated_decoder =
             gateway_platform::codex_oauth::ResponsesUpstreamEventDecoder::for_codex("siwc-test");
-        let collected = json_decoder
-            .decode_json(&serde_json::from_slice(&json_body).unwrap())
-            .unwrap();
-        assert_eq!(collected.usage.input_tokens, Some(4));
-        assert_eq!(collected.usage.output_tokens, Some(1));
+        decode_sse_body(&aggregated_body, &mut aggregated_decoder);
+        assert!(aggregated_decoder.has_emitted_stop());
 
         let mut cut_response = client
             .dispatch_siwc_http_at(
@@ -1410,7 +1455,7 @@ mod tests {
                 credential,
                 "gpt-6.3-astra".to_owned(),
                 Bytes::from_static(
-                    br#"{"model":"gpt-6.3-astra","input":[],"store":false,"stream":false}"#,
+                    br#"{"model":"gpt-6.3-astra","input":[],"store":false,"stream":true}"#,
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -1437,7 +1482,7 @@ mod tests {
         assert_eq!(first_body["tools"][0]["type"], "function");
         assert_eq!(first_body["stream"], true);
         let second_body: Value = serde_json::from_slice(&captured[1].2).unwrap();
-        assert_eq!(second_body["stream"], false);
+        assert_eq!(second_body["stream"], true);
         server.abort();
     }
 

@@ -6,7 +6,7 @@ use super::{
     ClaudeUpstreamEventDecoder, ClientOrigin, CodexKernelEnvelopeConfig, CodexOAuthBuilder,
     CompactString, CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_MESSAGES_PATH,
     DebugOutboundCapture, DispatchedAttemptMeta, Duration, FailoverConfig, FailoverRunner,
-    GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
+    FlatBlock, GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
     GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
     HeaderMap, Instant, OfficialCcOriginTier, OpenAiApiDirectBuilder, OpenAiApiDirectPayload,
     OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound,
@@ -38,7 +38,7 @@ pub(super) fn uses_caller_body(ep: &ApiEndpointRecord) -> bool {
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"))
 }
 
-const SIWC_UNSUPPORTED_FIELDS: [&str; 21] = [
+const SIWC_UNSUPPORTED_FIELDS: [&str; 22] = [
     "background",
     "conversation",
     "max_output_tokens",
@@ -58,18 +58,71 @@ const SIWC_UNSUPPORTED_FIELDS: [&str; 21] = [
     "video",
     "computer_use_preview",
     "file_search",
+    "programmatic_tool_calling",
     // OpenAI Chat-compatible aliases are converted before Responses serialization. Reject them
     // here so a translation cannot silently change the caller's requested behavior.
     "max_tokens",
     "max_completion_tokens",
 ];
 
-fn siwc_unsupported_capability(inbound: Option<&Value>, draft: &AttemptDraft) -> Option<String> {
-    if draft.facts().has_media || draft.facts().has_remote_images {
-        return Some("input.media".to_owned());
+fn siwc_unsupported_media(draft: &AttemptDraft) -> Option<String> {
+    for item in draft.items() {
+        match &item.block {
+            FlatBlock::Media(media) => match media.kind {
+                gateway_ir::MediaKind::Audio => return Some("input.audio".to_owned()),
+                gateway_ir::MediaKind::Video => return Some("input.video".to_owned()),
+                gateway_ir::MediaKind::Image | gateway_ir::MediaKind::Document => {}
+            },
+            FlatBlock::ToolResult { attachments, .. } => {
+                for media in attachments {
+                    match media.kind {
+                        gateway_ir::MediaKind::Audio => {
+                            return Some("input.audio".to_owned());
+                        }
+                        gateway_ir::MediaKind::Video => {
+                            return Some("input.video".to_owned());
+                        }
+                        gateway_ir::MediaKind::Image | gateway_ir::MediaKind::Document => {}
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    if draft.tools().iter().any(|tool| tool.custom_tool) {
-        return Some("tools.custom".to_owned());
+    None
+}
+
+fn siwc_unsupported_tool_type(tool: &Value) -> Option<String> {
+    let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    if tool_type == "namespace" {
+        return tool
+            .get("tools")
+            .and_then(Value::as_array)
+            .and_then(|tools| tools.iter().find_map(siwc_unsupported_tool_type));
+    }
+    if matches!(tool_type, "function" | "custom" | "web_search")
+        || tool_type.starts_with("web_search_")
+    {
+        return None;
+    }
+    matches!(
+        tool_type,
+        "image_generation"
+            | "file_search"
+            | "code_interpreter"
+            | "computer_use_preview"
+            | "computer_use"
+            | "mcp"
+            | "hosted_mcp"
+            | "tool_search"
+            | "programmatic_tool_calling"
+    )
+    .then(|| format!("tools.{tool_type}"))
+}
+
+fn siwc_unsupported_capability(inbound: Option<&Value>, draft: &AttemptDraft) -> Option<String> {
+    if let Some(media) = siwc_unsupported_media(draft) {
+        return Some(media);
     }
     if !draft.passthrough().responses_prev_expanded
         && inbound.is_some_and(|body| body.get("previous_response_id").is_some())
@@ -88,13 +141,68 @@ fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
         .or_else(|| {
             body.get("tools")
                 .and_then(Value::as_array)
-                .and_then(|tools| {
-                    tools.iter().find_map(|tool| {
-                        let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
-                        (tool_type != "function").then(|| "tools.hosted".to_owned())
+                .and_then(|tools| tools.iter().find_map(siwc_unsupported_tool_type))
+        })
+        .or_else(|| {
+            body.get("input")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        (item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+                            .then(|| {
+                                item.get("tools")
+                                    .and_then(Value::as_array)
+                                    .and_then(|tools| {
+                                        tools.iter().find_map(siwc_unsupported_tool_type)
+                                    })
+                            })
+                            .flatten()
                     })
                 })
         })
+}
+
+fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
+    if !body.is_object() {
+        return Err("SIWC request must be a JSON object".to_owned());
+    }
+    if let Some(field) = siwc_unsupported_body_field(body) {
+        return Err(format!("siwc_unsupported_capability:{field}"));
+    }
+    let Some(body_object) = body.as_object_mut() else {
+        return Err("SIWC request must be a JSON object".to_owned());
+    };
+    let mut additional_tools = Vec::new();
+    if let Some(tools) = body_object.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            let move_to_additional = matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            );
+            if move_to_additional {
+                additional_tools.push(tool.clone());
+            }
+            !move_to_additional
+        });
+    }
+    if body_object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        body_object.remove("tools");
+    }
+    if !additional_tools.is_empty() {
+        let input = body_object
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| "SIWC request input must be an array".to_owned())?;
+        input.push(serde_json::json!({
+            "type": "additional_tools",
+            "tools": additional_tools,
+        }));
+    }
+    Ok(())
 }
 
 // Only relay fields actually present on this request. The admission verdict, scheduler
@@ -1232,13 +1340,9 @@ impl FailoverRunner {
                         "SIWC request serialization failed: {error}"
                     )))
                 })?;
-                if let Some(field) = siwc_unsupported_body_field(&body) {
-                    return Err(GatewayError::Proto(
-                        gateway_proto::ProtoError::InvalidRequest(format!(
-                            "siwc_unsupported_capability:{field}"
-                        )),
-                    ));
-                }
+                normalize_siwc_tool_transport(&mut body).map_err(|message| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(message))
+                })?;
                 let Some(body_object) = body.as_object_mut() else {
                     return Err(GatewayError::Proto(
                         gateway_proto::ProtoError::InvalidRequest(
@@ -1250,7 +1354,9 @@ impl FailoverRunner {
                 body_object.remove("conversation_id");
                 body_object.remove("session_id");
                 body_object.insert("store".to_owned(), Value::Bool(false));
-                body_object.insert("stream".to_owned(), Value::Bool(draft.facts().stream));
+                // SIWC's HTTP contract is SSE for every request. The gateway still honors the
+                // caller's non-streaming preference while aggregating this upstream stream.
+                body_object.insert("stream".to_owned(), Value::Bool(true));
                 let upstream_model = body_object
                     .get("model")
                     .and_then(Value::as_str)
@@ -1958,7 +2064,7 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod siwc_capability_tests {
-    use super::siwc_unsupported_body_field;
+    use super::{normalize_siwc_tool_transport, siwc_unsupported_body_field};
     use serde_json::json;
 
     #[test]
@@ -1992,7 +2098,7 @@ mod siwc_capability_tests {
             siwc_unsupported_body_field(&json!({
                 "tools": [{ "type": "file_search" }]
             })),
-            Some("tools.hosted".to_owned())
+            Some("tools.file_search".to_owned())
         );
         assert_eq!(
             siwc_unsupported_body_field(&json!({
@@ -2004,7 +2110,68 @@ mod siwc_capability_tests {
             siwc_unsupported_body_field(&json!({
                 "tools": [{ "type": "custom", "name": "shell" }]
             })),
-            Some("tools.hosted".to_owned())
+            None
         );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "namespace", "name": "local", "tools": [] }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "tools": [{ "type": "web_search" }]
+            })),
+            None
+        );
+        assert_eq!(
+            siwc_unsupported_body_field(&json!({
+                "input": [{
+                    "type": "additional_tools",
+                    "tools": [{ "type": "function", "name": "ok" }]
+                }]
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn moves_top_level_function_and_custom_tools_into_additional_tools() {
+        let mut body = json!({
+            "input": [{ "type": "message", "role": "user", "content": [] }],
+            "tools": [
+                { "type": "function", "name": "lookup", "parameters": { "type": "object" } },
+                { "type": "custom", "name": "shell" },
+                { "type": "web_search" }
+            ]
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        assert_eq!(body["tools"], json!([{ "type": "web_search" }]));
+        assert_eq!(body["input"][1]["type"], "additional_tools");
+        assert_eq!(body["input"][1]["tools"][0]["name"], "lookup");
+        assert_eq!(body["input"][1]["tools"][1]["name"], "shell");
+    }
+
+    #[test]
+    fn rejects_only_the_documented_hosted_and_media_tool_types() {
+        for tool_type in [
+            "image_generation",
+            "file_search",
+            "code_interpreter",
+            "computer_use_preview",
+            "mcp",
+            "tool_search",
+            "programmatic_tool_calling",
+        ] {
+            assert_eq!(
+                siwc_unsupported_body_field(&json!({
+                    "tools": [{ "type": tool_type }]
+                })),
+                Some(format!("tools.{tool_type}")),
+                "tool type {tool_type}"
+            );
+        }
     }
 }
