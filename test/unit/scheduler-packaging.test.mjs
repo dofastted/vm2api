@@ -508,6 +508,7 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   writeRel('crates/gateway/gateway-bin/tests/e2e_gateway_integration.rs', '')
   writeRel('crates/gateway/gateway-bin/assets/extensions/ext.json', '{}\n')
   writeRel('migrations/001_init.sql', 'SELECT 1;\n')
+  writeRel('migrations/compat/proxy_history.sql', 'SELECT 0;\n')
 
   git('init', '-q')
   git('config', 'user.email', 'test@localhost')
@@ -552,6 +553,13 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   assert.ok(!fs.existsSync(path.join(dir, 'target/debug/deps/e2e_gateway_integration-0123456789abcdef')))
   assert.ok(!fs.existsSync(path.join(dir, 'target/debug/.fingerprint/gateway-bin-0123456789abcdef')))
 
+  // First verify unchanged watched dirs (including nested migrations/compat subdir) get FIXED_EPOCH.
+  const allUnchanged = restoreMtimes({ root: dir, manifestPath, nowSec: 1_800_000_102 })
+  assert.equal(allUnchanged.active, true)
+  assert.equal(allUnchanged.watchedUnchanged, 2)
+  assert.equal(Math.floor(fs.statSync(path.join(dir, 'migrations')).mtimeMs / 1000), FIXED_EPOCH)
+  assert.equal(Math.floor(fs.statSync(path.join(dir, 'migrations/compat')).mtimeMs / 1000), FIXED_EPOCH)
+
   // Mutate crates/b/src/lib.rs and add a new migration; leave crates/a untouched.
   writeRel('crates/b/src/lib.rs', 'pub fn b() -> u32 { 3 }\n')
   writeRel('migrations/002_next.sql', 'SELECT 2;\n')
@@ -564,6 +572,7 @@ test('rust-workspace-cache restores unchanged mtimes, marks edits and watched di
   assert.equal(Math.floor(fs.statSync(path.join(dir, 'crates/a/src/lib.rs')).mtimeMs / 1000), FIXED_EPOCH)
   assert.ok(Math.floor(fs.statSync(path.join(dir, 'crates/b/src/lib.rs')).mtimeMs / 1000) >= 1_800_000_110)
   assert.ok(Math.floor(fs.statSync(path.join(dir, 'migrations')).mtimeMs / 1000) >= 1_800_000_110)
+  assert.ok(Math.floor(fs.statSync(path.join(dir, 'migrations/compat')).mtimeMs / 1000) >= 1_800_000_110)
   assert.ok(
     Math.floor(fs.statSync(path.join(dir, 'crates/control-plane/vm2-store/build.rs')).mtimeMs / 1000) >= 1_800_000_110,
   )

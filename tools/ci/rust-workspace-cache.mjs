@@ -124,6 +124,22 @@ function safeSetMtime(fullPath, epochSec) {
   }
 }
 
+function safeSetDirTreeMtime(absDir, epochSec) {
+  let st
+  try {
+    st = fs.lstatSync(absDir)
+  } catch {
+    return
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return
+  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      safeSetDirTreeMtime(path.join(absDir, entry.name), epochSec)
+    }
+  }
+  safeSetMtime(absDir, epochSec)
+}
+
 export function restoreMtimes({
   root = REPO_ROOT,
   manifestPath = DEFAULT_MANIFEST_PATH,
@@ -174,10 +190,10 @@ export function restoreMtimes({
     const dirDirty = [...dirty].some((d) => d === dir || d.startsWith(`${dir}/`))
     const same = !dirDirty && prev !== null && prev.length === cur.length && prev.every((v, idx) => v === cur[idx])
     if (same) {
-      safeSetMtime(path.join(root, dir), FIXED_EPOCH)
+      safeSetDirTreeMtime(path.join(root, dir), FIXED_EPOCH)
       watchedUnchanged++
     } else {
-      safeSetMtime(path.join(root, dir), dirtySec)
+      safeSetDirTreeMtime(path.join(root, dir), dirtySec)
       safeSetMtime(path.join(root, buildScript), dirtySec)
     }
   }
