@@ -279,7 +279,8 @@
     "codex_slot_revision",
     "codex_slot_runtime",
     "credential_lifecycle_events",
-    "credential_lifecycles"
+    "credential_lifecycles",
+    "credential_window_summaries"
    ],
    "rust_crates": [
     "vm2-oauth"

@@ -18,6 +18,7 @@
 //! execution layer is [`port::SlotCredRuntime`]. Credential files are written only by vm2-oauth's
 //! [`vm2_oauth::refresh::RefreshCoordinator`] (single writer, host lock + Go file lock).
 
+pub mod account_import;
 pub mod authlink;
 pub mod batch;
 pub mod clear;

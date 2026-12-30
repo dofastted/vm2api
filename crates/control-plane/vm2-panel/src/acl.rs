@@ -203,6 +203,7 @@ fn is_siwc_terms_route(method: &str, path: &str) -> bool {
 }
 
 const USER_VM_DENIED: &[&str] = &[
+    "account-import",
     "fleet-status",
     "fleet-update",
     "create-options",
@@ -288,7 +289,10 @@ fn is_request_log_path(path: &str) -> bool {
 }
 
 fn is_super_vm_read(path: &str) -> bool {
-    if path == "/api/panel/vms/fleet-status" || path == "/api/panel/vms/create-options" {
+    if path == "/api/panel/vms/fleet-status"
+        || path == "/api/panel/vms/create-options"
+        || path == "/api/panel/vms/account-import"
+    {
         return false;
     }
     RE_VM_ONE.is_match(path)
@@ -669,6 +673,20 @@ mod tests {
         assert!(can_view_page(PanelRole::Admin, "machines"));
         assert!(!can_view_page(PanelRole::User, "machines"));
         assert!(!can_view_page(PanelRole::Super, "machines"));
+    }
+
+    #[test]
+    fn account_import_routes_are_admin_only() {
+        for (m, p) in [
+            ("GET", "/api/panel/vms/account-import"),
+            ("POST", "/api/panel/vms/account-import/auth-url"),
+            ("POST", "/api/panel/vms/account-import/exchange"),
+            ("POST", "/api/panel/vms/account-import/commit"),
+        ] {
+            assert!(allowed(m, p, "admin"), "admin {m} {p}");
+            assert!(!allowed(m, p, "user"), "user {m} {p}");
+            assert!(!allowed(m, p, "super"), "super {m} {p}");
+        }
     }
 
     #[test]

@@ -154,7 +154,7 @@ pub fn subscription_profile_update(
     {
         return None;
     }
-    let saved = json!({
+    let mut saved = json!({
         "account_uuid": account,
         "org_uuid": organization,
         "subscription_type": sub,
@@ -162,6 +162,14 @@ pub fn subscription_profile_update(
         "seat_tier": profile.get("seat_tier").cloned().unwrap_or(Value::Null),
         "observed_at": js::num(observed),
     });
+    if let Some(role) = profile
+        .get("organization_role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        saved["organization_role"] = json!(role);
+    }
     let claude = claude_mut(vm);
     claude.insert(
         "subscription_type".into(),

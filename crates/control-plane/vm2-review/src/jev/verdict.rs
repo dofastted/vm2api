@@ -119,6 +119,10 @@ pub struct Verdict {
     pub scores: Vec<(JsString, f64)>,
     /// Set for the population-guard block (`populationError` is built by the caller).
     pub population: Option<crate::sensitive::population::PopulationScan>,
+    /// Upstream judge `X-Request-Id` response header (excluded from `fields` for parity).
+    pub judge_request_id: Option<String>,
+    /// Provider preset that produced this decided verdict (e.g. `"safe_jev"`).
+    pub judge_provider: Option<&'static str>,
 }
 
 fn s(text: &str) -> Value {
@@ -131,6 +135,8 @@ impl Verdict {
             fields,
             scores: Vec::new(),
             population: None,
+            judge_request_id: None,
+            judge_provider: None,
         }
     }
 

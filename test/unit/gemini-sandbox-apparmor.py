@@ -286,6 +286,155 @@ class SandboxProbeTests(unittest.TestCase):
                 self.host.ensure_oauth_runtime()
             self.assertEqual(len(calls), 3)
 
+    def test_probe_mounts_real_crag_host_dir_and_distinguishes_permission_denied_missing_and_apparmor(self):
+        data_dir = self.host_root / "opt/vm2api/data"
+        sub_dir = data_dir / "crag-gemini-subscription"
+        pub_dir = sub_dir / "public"
+        pub_dir.mkdir(parents=True)
+        (pub_dir / "entitlement.code").write_text("CRAGH2.demo\n", encoding="utf-8")
+        self.host.crag_host_dir = pub_dir
+        self.host.directory = self.host_root / "var/lib/vm2api-gemini"
+        self.host.directory.mkdir(parents=True)
+
+        # 1. Base probe passes, real crag_host_dir mount returns Permission denied -> distinct code.
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.host, "_resolve_sandbox_crag_host_dir", return_value=pub_dir),
+            patch.object(
+                self.mod,
+                "_run_bounded_probe",
+                side_effect=[
+                    (0, b""),
+                    (
+                        1,
+                        f"bwrap: Can't find source path {pub_dir}: Permission denied\n".encode(),
+                    ),
+                ],
+            ) as run_probe,
+        ):
+            self.assertEqual(
+                self.host.probe_sandbox(force=True),
+                "gemini_crag_host_dir_permission_denied",
+            )
+            self.assertEqual(run_probe.call_count, 2)
+            mount_argv = run_probe.call_args_list[1].args[0]
+            self.assertIn("--ro-bind", mount_argv)
+            self.assertIn(str(pub_dir), mount_argv)
+            self.assertIn("/run/kin/crag-host", mount_argv)
+
+        # 2. Base probe passes, mount succeeds, but inside sandbox test -r/-x fails (e.g. public 0700 or file 0600).
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.host, "_resolve_sandbox_crag_host_dir", return_value=pub_dir),
+            patch.object(
+                self.mod,
+                "_run_bounded_probe",
+                side_effect=[(0, b""), (1, b"")],
+            ),
+        ):
+            self.assertEqual(
+                self.host.probe_sandbox(force=True),
+                "gemini_crag_host_dir_permission_denied",
+            )
+
+        # 3. Base probe passes, public dir missing under existing crag-gemini-subscription -> missing code.
+        pub_dir_missing = sub_dir / "public-missing"
+        self.host.crag_host_dir = pub_dir_missing
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.mod, "_run_bounded_probe", return_value=(0, b"")),
+        ):
+            self.assertEqual(
+                self.host.probe_sandbox(force=True),
+                "gemini_crag_host_dir_missing",
+            )
+
+        # 4. Base probe passes AND real crag_host_dir mount probe passes -> None (ok: true).
+        self.host.crag_host_dir = pub_dir
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.host, "_resolve_sandbox_crag_host_dir", return_value=pub_dir),
+            patch.object(self.mod, "_run_bounded_probe", side_effect=[(0, b""), (0, b"")]),
+        ):
+            self.assertIsNone(self.host.probe_sandbox(force=True))
+
+    def test_resolve_sandbox_crag_host_dir_private_data_uses_ro_bind_mount_without_loosening_data(self):
+        import stat
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="gemini-host-perm-") as base:
+            base_root = Path(base)
+            base_root.chmod(0o755)
+            data_dir = base_root / "opt/vm2api/data"
+            sub_dir = data_dir / "crag-gemini-subscription"
+            pub_dir = sub_dir / "public"
+            priv_dir = sub_dir / "private"
+            pub_dir.mkdir(parents=True)
+            priv_dir.mkdir(parents=True)
+            (base_root / "opt").chmod(0o755)
+            (base_root / "opt/vm2api").chmod(0o755)
+            sub_dir.chmod(0o755)
+            pub_dir.chmod(0o755)
+            priv_dir.chmod(0o700)
+            data_dir.chmod(0o700)
+
+            run_dir = base_root / "run/vm2api-gemini"
+            run_dir.mkdir(parents=True)
+            (base_root / "run").chmod(0o755)
+            run_dir.chmod(0o755)
+            self.host.socket_path = run_dir / "control.sock"
+            self.host.directory = base_root / "var/lib/vm2api-gemini"
+            self.host.directory.mkdir(parents=True)
+            (base_root / "var").chmod(0o755)
+            (base_root / "var/lib").chmod(0o755)
+            self.host.directory.chmod(0o711)
+            self.host.crag_host_dir = pub_dir
+
+            mount_target = run_dir / "crag-host-mount" / "public"
+            mount_cmds = []
+
+            def fake_ensure_bind(src, *, uid=None):
+                mount_cmds.append(src)
+                mount_target.parent.mkdir(parents=True, mode=0o711, exist_ok=True)
+                mount_target.parent.chmod(0o711)
+                mount_target.mkdir(mode=0o755, exist_ok=True)
+                return mount_target
+
+            # With 0700 data dir: must request ro-bind mount and NEVER loosen data or private permissions!
+            with (
+                patch.object(self.mod.os, "geteuid", return_value=0),
+                patch.object(self.mod.sys, "platform", "linux"),
+                patch.object(self.host, "_ensure_crag_host_bind_mount", side_effect=fake_ensure_bind),
+            ):
+                resolved = self.host._resolve_sandbox_crag_host_dir(strict=True)
+            self.assertEqual(resolved, mount_target)
+            self.assertEqual(mount_cmds, [pub_dir])
+            self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+
+            # With 0755 data dir: direct path is already traversable, no bind mount needed!
+            data_dir.chmod(0o755)
+            mount_cmds.clear()
+            with (
+                patch.object(self.mod.os, "geteuid", return_value=0),
+                patch.object(self.mod.sys, "platform", "linux"),
+                patch.object(self.host, "_ensure_crag_host_bind_mount", side_effect=fake_ensure_bind),
+            ):
+                resolved_direct = self.host._resolve_sandbox_crag_host_dir(strict=True)
+            self.assertEqual(resolved_direct, pub_dir)
+            self.assertEqual(mount_cmds, [])
+
+            # Symlink crag_host_dir is rejected fail-closed!
+            link_pub = sub_dir / "public-link"
+            link_pub.symlink_to(pub_dir)
+            self.host.crag_host_dir = link_pub
+            with self.assertRaises(self.mod.Failure) as failure:
+                self.host._resolve_sandbox_crag_host_dir(strict=True)
+            self.assertEqual(failure.exception.code, "gemini_crag_host_dir_missing")
+
 
 class AgyAndLoginExitClassificationTests(unittest.TestCase):
     def setUp(self):

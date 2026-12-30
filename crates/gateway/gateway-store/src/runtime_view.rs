@@ -1664,7 +1664,7 @@ pub fn parse_gemini_env_host_profile(raw_env: &serde_json::Value) -> GeminiEnvHo
                 if b.len() >= 9
                     && b[0].is_ascii_alphabetic()
                     && b[1] == b':'
-                    && fwd[2..9].eq_ignore_ascii_case("/users/")
+                    && b[2..9].eq_ignore_ascii_case(b"/users/")
                 {
                     let drive = (b[0] as char).to_ascii_uppercase();
                     let user = fwd[9..].split('/').next().filter(|u| valid_username(u))?;
@@ -3283,6 +3283,19 @@ mod tests {
         let p_mshared = parse_gemini_env_host_profile(&mac_shared);
         assert_eq!(p_mshared.slot_os_family.as_deref(), Some("darwin"));
         assert_eq!(p_mshared.slot_guest_home, None);
+    }
+
+    #[test]
+    fn parse_gemini_env_host_profile_win32_utf8_multibyte_does_not_panic() {
+        let win_multibyte = serde_json::json!({
+            "id": "gemini-win-utf8",
+            "slot_os_family": "win32",
+            "work_root": r"D:\work项目"
+        });
+        let parsed = parse_gemini_env_host_profile(&win_multibyte);
+        assert_eq!(parsed.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(parsed.slot_guest_home, None);
+        assert_eq!(parsed.slot_work_root.as_deref(), Some(r"D:\work项目"));
     }
 
     const CRED_V1: &str = r#"{"t":"v1"}"#;

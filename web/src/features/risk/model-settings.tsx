@@ -5,6 +5,7 @@ import type {
   JevInterceptConfig,
   JevPrescreenConfig,
   PolicyQuestion,
+  SafeJevConfig,
 } from '@/types/panel-routing'
 import { ChevronDown, Plus } from 'lucide-react'
 import { toast } from 'sonner'
@@ -12,7 +13,9 @@ import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Collapsible,
   CollapsibleContent,
@@ -34,6 +37,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import {
   ActionConfirm,
@@ -50,16 +54,32 @@ import {
   ToggleList,
   TrashButton,
 } from './blocks'
-import { jevKeyStatusTone } from './model'
+import {
+  buildSafeJevSavePayload,
+  hasValidSafeJevConsent,
+  jevKeyStatusTone,
+  jevProviderLabel,
+} from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 import { formatDurationMinutes } from './upstream-400'
 
 const KEY_MAX = 999
+const SAFE_JEV_BASE_URL = 'https://jevtest.tersemind.cn'
+const SAFE_JEV_DEFAULT_MODEL = 'M84'
+const SAFE_JEV_MAX_QUESTIONS = 16
+const SAFE_JEV_DEFAULT_CONSENT_VERSION = 'safe-jev-test-v1'
+const SAFE_JEV_DEFAULT_CONSENT_TEXT =
+  'Safe-JEV 为第三方测试判定服务，启用前请确认：\n' +
+  '1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n' +
+  '2. 开启回传后，Safe-JEV 判定放行但被上游因内容策略拒绝的请求，会将脱敏后的完整对话、系统提示、工具内容与上游报错发送给对方，对方会保存并用于模型训练。\n' +
+  '3. 已发送的数据无法撤回。'
+
 const EXAMPLES = [
   { id: 'typesafe', label: 'TypeSafe', base_url: 'https://api.typesafe.ai' },
   { id: 'laya', label: 'Laya', base_url: 'http://127.0.0.1:8000' },
   { id: 'modernbert', label: 'ModernBERT', base_url: 'http://127.0.0.1:8000' },
+  { id: 'safe_jev', label: 'Safe-JEV（测试用）', base_url: SAFE_JEV_BASE_URL },
 ] as const
 
 /** Fields this stage owns. Hard-regex fields on the same config stay untouched. */
@@ -77,6 +97,7 @@ const OWNED = [
   'typesafe_long_context',
   'max_state_chars',
   'prescreen',
+  'safe_jev',
 ] as const
 
 const PRESCREEN_TONE = {
@@ -97,6 +118,34 @@ function prescreenOf(data: JevInterceptConfig): JevPrescreenConfig {
   return {
     ...DEFAULT_PRESCREEN,
     ...data.prescreen,
+  }
+}
+
+function safeJevOf(data: JevInterceptConfig): SafeJevConfig {
+  const raw = data.safe_jev
+  const ids = raw?.feedback_api_key_ids ?? []
+  return {
+    consent_accepted: Boolean(raw?.consent_accepted),
+    consent_version: raw?.consent_version ?? '',
+    consent_required_version:
+      raw?.consent_required_version || SAFE_JEV_DEFAULT_CONSENT_VERSION,
+    consent_text: raw?.consent_text || SAFE_JEV_DEFAULT_CONSENT_TEXT,
+    feedback_enabled: Boolean(raw?.feedback_enabled),
+    feedback_api_key_ids: ids,
+    feedback_api_key_count: raw?.feedback_api_key_count ?? ids.length,
+    stats: raw?.stats ?? { sent: 0, failed: 0, dropped: 0, queued: 0 },
+  }
+}
+
+function isSafeJevHost(base: string) {
+  try {
+    const url = new URL(base.trim())
+    return (
+      (url.protocol === 'https:' || url.protocol === 'http:') &&
+      url.hostname.toLowerCase() === 'jevtest.tersemind.cn'
+    )
+  } catch {
+    return false
   }
 }
 
@@ -132,8 +181,17 @@ type QuotaRow = {
 type CheckState = { ok: boolean; text: string }
 
 function ownedOf(data: JevInterceptConfig) {
+  const sj = safeJevOf(data)
   return JSON.stringify([
-    ...OWNED.map((key) => data[key] ?? null),
+    ...OWNED.filter((key) => key !== 'safe_jev').map(
+      (key) => data[key] ?? null
+    ),
+    {
+      consent_accepted: sj.consent_accepted,
+      consent_version: sj.consent_version,
+      feedback_enabled: sj.feedback_enabled,
+      feedback_api_key_ids: sj.feedback_api_key_ids,
+    },
     data.question_bank || [],
   ])
 }
@@ -187,6 +245,7 @@ function providerFor(
   model: string,
   previous: JevInterceptConfig['provider']
 ): JevInterceptConfig['provider'] {
+  if (isSafeJevHost(base)) return 'safe_jev'
   if (isTypeSafe(base)) return 'jev'
   if (model.trim() === 'english') return 'modernbert'
   if (
@@ -194,7 +253,7 @@ function providerFor(
     /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(base.trim())
   )
     return 'laya'
-  return previous || 'jev'
+  return previous === 'safe_jev' ? 'jev' : previous || 'jev'
 }
 
 function savedBases(data: JevInterceptConfig) {
@@ -260,6 +319,7 @@ export function ModelSettings({
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
   const guards = useQuery(refusalGuardsQueryOptions())
+  const apiKeys = useQuery(apiKeysQueryOptions())
   // 只同步本块字段：别的块保存会改写同一份缓存，本块有未保存改动时保留草稿。
   const [draftState, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
   const draft = draftState ?? q.data ?? null
@@ -345,6 +405,27 @@ export function ModelSettings({
         max_state_chars: Number(stateChars),
         questions: draft.question_bank || [],
       }
+      const nextProvider = !filled.length
+        ? 'jev'
+        : providerFor(filled[0].base_url, draft.model, draft.provider || 'jev')
+      const targetsSafeJev = filled.some(
+        (form) =>
+          isSafeJevHost(form.base_url) ||
+          form.keys.some((line) =>
+            isSafeJevHost(line.trim().split(/\s+/, 1)[0] || '')
+          )
+      )
+      const usesSafeJev = nextProvider === 'safe_jev' || targetsSafeJev
+      const sj = safeJevOf(draft)
+      const consentValid = hasValidSafeJevConsent(sj)
+      if (
+        usesSafeJev &&
+        (draft.enabled || sj.feedback_enabled) &&
+        !consentValid
+      ) {
+        throw new Error('启用 Safe-JEV 或开启回传前，请先阅读并勾选确认说明')
+      }
+      body.safe_jev = buildSafeJevSavePayload(sj, targetsSafeJev)
       const prescreen = prescreenOf(draft)
       const prescreenPayload: Record<string, unknown> = {
         enabled: Boolean(prescreen.enabled),
@@ -367,11 +448,7 @@ export function ModelSettings({
         body.provider = 'jev'
       } else {
         body.base_url = filled[0].base_url.trim()
-        body.provider = providerFor(
-          filled[0].base_url,
-          draft.model,
-          draft.provider || 'jev'
-        )
+        body.provider = nextProvider
         body.endpoints = filled.map((form) => {
           const typed = form.keys.map((key) => key.trim()).filter(Boolean)
           const row: Record<string, unknown> = {
@@ -538,7 +615,7 @@ export function ModelSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const addExample = (base: string) => {
+  const addExample = (base: string, exampleId?: string) => {
     setForms((prev) => {
       if (!prev) return prev
       const key = decisionKey(base)
@@ -554,6 +631,20 @@ export function ModelSettings({
         return [{ ...prev[0], base_url: base }]
       return [...prev, blankForm(base)]
     })
+    if (exampleId === 'safe_jev') {
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              provider: 'safe_jev',
+              model:
+                !prev.model.trim() || prev.model.trim() === 'jev-latest'
+                  ? SAFE_JEV_DEFAULT_MODEL
+                  : prev.model,
+            }
+          : prev
+      )
+    }
   }
 
   if (q.error) return <LoadError error={q.error} />
@@ -575,27 +666,111 @@ export function ModelSettings({
   const setQuestions = (rows: PolicyQuestion[]) =>
     setDraft({ ...draft, question_bank: rows })
   const enabledQuestions = questions.filter((row) => row.enabled).length
+  const askedQuestionsCount =
+    enabledQuestions + ((draft.safety_instruction || '').trim() ? 1 : 0)
   const prescreen = prescreenOf(draft)
   const setPrescreen = (patch: Partial<JevPrescreenConfig>) =>
     setDraft({
       ...draft,
       prescreen: { ...prescreenOf(draft), ...patch },
     })
+  const safeJev = safeJevOf(draft)
+  const setSafeJev = (patch: Partial<SafeJevConfig>) =>
+    setDraft({
+      ...draft,
+      safe_jev: { ...safeJevOf(draft), ...patch },
+    })
+  const effectiveProvider = !filled.length
+    ? draft.provider || 'jev'
+    : providerFor(filled[0].base_url, draft.model, draft.provider || 'jev')
+  const usesSafeJev =
+    effectiveProvider === 'safe_jev' ||
+    filled.some(
+      (form) =>
+        isSafeJevHost(form.base_url) ||
+        form.keys.some((line) =>
+          isSafeJevHost(line.trim().split(/\s+/, 1)[0] || '')
+        )
+    )
+  const savedSafeJev = q.data ? safeJevOf(q.data) : safeJev
+  const savedStats = savedSafeJev.stats ?? {
+    sent: 0,
+    failed: 0,
+    dropped: 0,
+    queued: 0,
+  }
+  const savedProviderLabel = jevProviderLabel(q.data?.provider)
   const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
   const defaultPrescreenPrompt =
     q.data?.defaults?.prescreen?.system_prompt ?? ''
   const models = onlyTypeSafe
     ? [...new Set(['jev-latest', 'jev-1.16.0', ...listed])]
-    : listed
+    : usesSafeJev
+      ? [...new Set([SAFE_JEV_DEFAULT_MODEL, 'jev-latest', ...listed])]
+      : listed
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
     ? 'jev-latest'
-    : '留空则由上游路由'
+    : usesSafeJev
+      ? SAFE_JEV_DEFAULT_MODEL
+      : '留空则由上游路由'
   const sessionBlockLabel = formatDurationMinutes(
     guards.data?.risk_audit?.session_block_minutes
   )
 
+  const toggleFeedbackKey = (keyId: string) => {
+    const exists = safeJev.feedback_api_key_ids.includes(keyId)
+    const next = exists
+      ? safeJev.feedback_api_key_ids.filter((id) => id !== keyId)
+      : [...safeJev.feedback_api_key_ids, keyId]
+    setSafeJev({
+      feedback_api_key_ids: next,
+      feedback_api_key_count: next.length,
+    })
+  }
+
   return (
     <div className='space-y-8 p-4'>
+      <div
+        className='grid gap-3 rounded-xl border bg-muted/20 p-3.5 text-xs sm:grid-cols-4'
+        data-testid='jev-provider-telemetry-summary'
+      >
+        <div className='space-y-1'>
+          <div className='text-muted-foreground'>当前判定服务商</div>
+          <div className='flex items-center gap-1.5 font-medium text-foreground'>
+            <span>{savedProviderLabel}</span>
+            {q.data?.provider === 'safe_jev' ? (
+              <Badge variant='secondary' className='px-1.5 py-0 text-[10px]'>
+                测试用
+              </Badge>
+            ) : null}
+          </div>
+        </div>
+        <div className='space-y-1'>
+          <div className='text-muted-foreground'>遥测回传</div>
+          <div className='font-medium text-foreground'>
+            {savedSafeJev.feedback_enabled ? '已开启' : '已关闭'}
+          </div>
+        </div>
+        <div className='space-y-1'>
+          <div className='text-muted-foreground'>回传生效 Key 数</div>
+          <div className='font-medium text-foreground tabular-nums'>
+            {savedSafeJev.feedback_api_key_count} 把
+            {savedSafeJev.feedback_enabled &&
+            savedSafeJev.feedback_api_key_count === 0 ? (
+              <span className='ml-1 text-amber-600 dark:text-amber-400'>
+                （未选 Key，不回传）
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div className='space-y-1'>
+          <div className='text-muted-foreground'>回传统计</div>
+          <div className='font-medium text-foreground tabular-nums'>
+            成功 {savedStats.sent} · 失败 {savedStats.failed} · 丢弃{' '}
+            {savedStats.dropped}
+          </div>
+        </div>
+      </div>
       <Group
         title='何时拦截'
         hint='前三关都没拦的正文才会送到这里。没配地址时这一关跳过。'
@@ -1076,7 +1251,7 @@ export function ModelSettings({
                 variant='outline'
                 size='sm'
                 className='cursor-pointer'
-                onClick={() => addExample(example.base_url)}
+                onClick={() => addExample(example.base_url, example.id)}
               >
                 添加 {example.label}
               </Button>
@@ -1096,9 +1271,123 @@ export function ModelSettings({
           <p className='text-xs text-muted-foreground'>
             Laya 和 ModernBERT
             的示例地址相同，已在列表里就不会再加一行。TypeSafe 常用
-            jev-latest，ModernBERT 常用 english，Laya 可以留空。
+            jev-latest，ModernBERT 常用 english，Laya
+            可以留空，Safe-JEV（测试用） 默认使用 M84（单次最多 16 题）。
           </p>
         </div>
+        {usesSafeJev ? (
+          <div
+            className='space-y-4 rounded-xl border border-amber-500/40 bg-amber-500/5 p-4'
+            data-testid='safe-jev-section'
+          >
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <div className='flex items-center gap-2'>
+                <span className='text-sm font-medium'>
+                  Safe-JEV 接入确认与漏判回传
+                </span>
+                <Badge variant='secondary'>测试用</Badge>
+              </div>
+              <span className='text-xs text-muted-foreground'>
+                默认不切换，需手动确认后才可启用
+              </span>
+            </div>
+            <div className='rounded-lg border bg-background/80 p-3 text-xs leading-5 whitespace-pre-line text-foreground'>
+              {safeJev.consent_text}
+            </div>
+            <label className='flex cursor-pointer items-start gap-2.5 text-xs leading-5'>
+              <Checkbox
+                id='safe-jev-consent'
+                checked={hasValidSafeJevConsent(safeJev)}
+                onCheckedChange={(checked) => {
+                  const accepted = checked === true
+                  setSafeJev({
+                    consent_accepted: accepted,
+                    consent_version: accepted
+                      ? safeJev.consent_required_version
+                      : '',
+                    feedback_enabled: accepted
+                      ? safeJev.feedback_enabled
+                      : false,
+                  })
+                }}
+              />
+              <span>
+                我已阅读上述说明，确认允许按上述规则使用 Safe-JEV（测试用）
+              </span>
+            </label>
+            {draft.enabled && !hasValidSafeJevConsent(safeJev) ? (
+              <p className='text-xs text-destructive' role='alert'>
+                未勾选确认说明前，后端将拒绝启用 Safe-JEV。
+              </p>
+            ) : null}
+            {askedQuestionsCount > SAFE_JEV_MAX_QUESTIONS ? (
+              <p className='text-xs text-destructive' role='alert'>
+                当前启用 {askedQuestionsCount} 题，超出 Safe-JEV 单次最多{' '}
+                {SAFE_JEV_MAX_QUESTIONS} 题限制，请减少启用题目。
+              </p>
+            ) : null}
+            <div className='space-y-3 border-t pt-3'>
+              <ToggleList>
+                <ToggleItem
+                  label='开启上游内容策略拒绝回传（/v1/feedbacks）'
+                  desc='默认关闭。仅在 Safe-JEV 判定放行、随后上游因内容策略拒绝时异步脱敏 gzip 回传；关闭后立即停止并丢弃队列中未发送数据。'
+                >
+                  <Switch
+                    aria-label='开启 Safe-JEV 漏判回传'
+                    checked={safeJev.feedback_enabled}
+                    disabled={!hasValidSafeJevConsent(safeJev)}
+                    onCheckedChange={(checked) =>
+                      setSafeJev({ feedback_enabled: checked })
+                    }
+                  />
+                </ToggleItem>
+              </ToggleList>
+              <div className='space-y-2'>
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='text-xs font-medium'>
+                    允许回传的 API Key（仅对勾选的 Key 生效，未选则不回传）
+                  </span>
+                  <span className='text-xs text-muted-foreground tabular-nums'>
+                    已选 {safeJev.feedback_api_key_ids.length} 把
+                  </span>
+                </div>
+                {(apiKeys.data?.keys || []).length === 0 ? (
+                  <p className='text-xs text-muted-foreground'>
+                    暂无可选 API Key。未选择任何 Key 时不会发送回传。
+                  </p>
+                ) : (
+                  <div className='grid max-h-40 gap-1.5 overflow-y-auto rounded-lg border bg-background p-2.5 sm:grid-cols-2'>
+                    {(apiKeys.data?.keys || []).map((key) => {
+                      const checked = safeJev.feedback_api_key_ids.includes(
+                        key.id
+                      )
+                      return (
+                        <label
+                          key={key.id}
+                          className='flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-muted/50'
+                        >
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={() => toggleFeedbackKey(key.id)}
+                          />
+                          <span className='truncate font-mono'>
+                            {key.name || key.id}
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                )}
+                {safeJev.feedback_enabled &&
+                safeJev.feedback_api_key_ids.length === 0 ? (
+                  <p className='text-xs text-amber-600 dark:text-amber-400'>
+                    当前未选择任何 API Key，不会发送回传数据。
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : null}
         <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
           <FieldLine label='模型' htmlFor='jev-model'>
             <div className='flex gap-2'>

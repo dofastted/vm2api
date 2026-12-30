@@ -2107,6 +2107,27 @@
   },
   {
    "method": "POST",
+   "path": "/api/panel/vms/account-import/auth-url",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/account-import/exchange",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/account-import/commit",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
    "path": "/api/panel/probe",
    "aliases": [],
    "group": "vm_cluster",

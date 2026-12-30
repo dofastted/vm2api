@@ -179,10 +179,12 @@ fn parse_imf(s: &str) -> Option<f64> {
         return None;
     }
     let day: i64 = parts[0].parse().ok()?;
-    let month = MONTHS
-        .iter()
-        .position(|m| parts[1].len() >= 3 && parts[1][..3].eq_ignore_ascii_case(m))?
-        as i64
+    let month = MONTHS.iter().position(|m| {
+        parts[1]
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(m.as_bytes()))
+    })? as i64
         + 1;
     let year: i64 = parts[2].parse().ok()?;
     let hms: Vec<&str> = parts[3].split(':').collect();
@@ -217,4 +219,15 @@ pub fn now_millis() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_parse_imf_utf8_multibyte_does_not_panic() {
+        assert_eq!(date_parse("Mon, 1 a中 2026 10:00:00 GMT"), None);
+        assert!(date_parse("Mon, 1 Jan 2026 10:00:00 GMT").is_some());
+    }
 }
