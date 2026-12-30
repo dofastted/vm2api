@@ -1953,8 +1953,6 @@ impl FailoverRunner {
         {
             for vm in self.fleet_store().list_vms() {
                 if vm.siwc_present
-                    && vm.siwc_enabled
-                    && vm.siwc_global_enabled.unwrap_or(true)
                     && !vm.codex_credential_present
                     && !excluded.contains(&vm.node_key)
                 {
