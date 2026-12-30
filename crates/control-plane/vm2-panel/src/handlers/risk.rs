@@ -2448,7 +2448,7 @@ fn configured_jev_endpoints(
             key_fingerprint: fp,
             retired,
             paused_reason,
-            seconds_left: None,
+            seconds_left: snap.and_then(|s| s.seconds_left),
         });
     }
     groups
@@ -2686,6 +2686,26 @@ async fn stored_jev(d: &P5Deps) -> vm2_store::Result<Option<vm2_jscompat::json::
         .map(|v| to_js(&v)))
 }
 
+/// Attach live Safe-JEV feedback counters to `safe_jev` in the panel payload.
+fn with_safe_jev_stats(d: &P5Deps, out: &mut Map<String, Value>) {
+    let stats = d
+        .jev
+        .as_ref()
+        .map(|j| j.safe_jev_feedback_stats())
+        .unwrap_or_default();
+    if let Some(Value::Object(sj)) = out.get_mut("safe_jev") {
+        sj.insert(
+            "stats".into(),
+            json!({
+                "sent": stats.sent,
+                "failed": stats.failed,
+                "dropped": stats.dropped,
+                "queued": stats.queued,
+            }),
+        );
+    }
+}
+
 /// `jevInterceptSnapshot()`.
 pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let stored = stored_jev(d).await?;
@@ -2695,6 +2715,7 @@ pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    with_safe_jev_stats(d, &mut out);
     with_jev_endpoints(d, &cfg, &mut out).await;
     let selected = out
         .get("account_platform_plans")
@@ -2801,6 +2822,7 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
+            with_safe_jev_stats(&d, &mut out);
             with_jev_endpoints(&d, &stored, &mut out).await;
             let selected = out
                 .get("account_platform_plans")
@@ -3825,7 +3847,7 @@ async fn protocol_entry_events(
 mod jev_usage_key_tests {
     use super::*;
     use vm2_review::jev::builtins::JevBuiltins;
-    use vm2_review::jev::health::WindowStats;
+    use vm2_review::jev::health::JudgeHealth;
     use vm2_store::repos::jev_usage::{JevKeyLatest, JevKeyTotals, JevKeyUsageStats};
 
     #[test]
@@ -3852,19 +3874,11 @@ mod jev_usage_key_tests {
             url: "https://judge-2.example/v1/systemone".into(),
             api_key: "demo-key-beta-2222".into(),
         };
-        let health = vec![TargetSnapshot {
-            label: t_beta.label(),
-            fingerprint: t_beta.fingerprint(),
-            state: TargetState::Retired,
-            retired_reason: Some(529),
-            retired_at_ms: Some(1_700_000_000_000),
-            last_success_at_ms: None,
-            last_error_at_ms: Some(1_700_000_000_000),
-            last_error_class: Some("http_529".into()),
-            window_15m: WindowStats::default(),
-            window_60m: WindowStats::default(),
-            inflight: 0,
-        }];
+        let live = JudgeHealth::new();
+        live.configure(std::slice::from_ref(&t_beta), true);
+        let start = 1_700_000_000_000;
+        live.mark_retired(&t_beta, 529, start);
+        let health = live.snapshot_at(start + 1_001);
         let keys = configured_jev_keys(&cfg, &health);
         // Primary endpoint keys come first (numbers 1 and 3), then judge-2 (number 2); keyless URL omitted.
         assert_eq!(keys.len(), 3);
@@ -3888,6 +3902,7 @@ mod jev_usage_key_tests {
         assert_eq!(endpoints[1]["base_url"], "https://judge-2.example");
         assert_eq!(endpoints[1]["keys"][0]["paused_reason"], "overloaded");
         assert_eq!(endpoints[1]["keys"][0]["status"], "cooling");
+        assert_eq!(endpoints[1]["keys"][0]["seconds_left"], 29);
         assert_eq!(endpoints[2]["base_url"], "https://keyless.example");
         assert_eq!(endpoints[2]["keys"], json!([]));
 
@@ -3915,6 +3930,18 @@ mod jev_usage_key_tests {
         assert_eq!(merged[0]["last_http_status"], 402);
         assert_eq!(merged[1]["status"], "unrequested");
         assert_eq!(merged[2]["status"], "cooling");
+        assert_eq!(merged[2]["seconds_left"], 29);
+        assert!(merged[0]["seconds_left"].is_null());
+
+        let at = |ms| configured_jev_keys(&cfg, &live.snapshot_at(start + ms)).remove(2);
+        assert_eq!(at(29_999).seconds_left, Some(1));
+        assert_eq!(at(30_000).seconds_left, None);
+        assert!(!at(30_000).retired);
+        live.mark_retired(&t_beta, 429, start + 30_000);
+        assert_eq!(at(30_000).seconds_left, Some(60));
+        live.mark_retired(&t_beta, 401, start + 30_001);
+        assert_eq!(at(30_001).paused_reason, Some("auth"));
+        assert_eq!(at(30_001).seconds_left, None);
     }
 }
 

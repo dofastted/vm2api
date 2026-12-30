@@ -286,6 +286,155 @@ class SandboxProbeTests(unittest.TestCase):
                 self.host.ensure_oauth_runtime()
             self.assertEqual(len(calls), 3)
 
+    def test_probe_mounts_real_crag_host_dir_and_distinguishes_permission_denied_missing_and_apparmor(self):
+        data_dir = self.host_root / "opt/vm2api/data"
+        sub_dir = data_dir / "crag-gemini-subscription"
+        pub_dir = sub_dir / "public"
+        pub_dir.mkdir(parents=True)
+        (pub_dir / "entitlement.code").write_text("CRAGH2.demo\n", encoding="utf-8")
+        self.host.crag_host_dir = pub_dir
+        self.host.directory = self.host_root / "var/lib/vm2api-gemini"
+        self.host.directory.mkdir(parents=True)
+
+        # 1. Base probe passes, real crag_host_dir mount returns Permission denied -> distinct code.
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.host, "_resolve_sandbox_crag_host_dir", return_value=pub_dir),
+            patch.object(
+                self.mod,
+                "_run_bounded_probe",
+                side_effect=[
+                    (0, b""),
+                    (
+                        1,
+                        f"bwrap: Can't find source path {pub_dir}: Permission denied\n".encode(),
+                    ),
+                ],
+            ) as run_probe,
+        ):
+            self.assertEqual(
+                self.host.probe_sandbox(force=True),
+                "gemini_crag_host_dir_permission_denied",
+            )
+            self.assertEqual(run_probe.call_count, 2)
+            mount_argv = run_probe.call_args_list[1].args[0]
+            self.assertIn("--ro-bind", mount_argv)
+            self.assertIn(str(pub_dir), mount_argv)
+            self.assertIn("/run/kin/crag-host", mount_argv)
+
+        # 2. Base probe passes, mount succeeds, but inside sandbox test -r/-x fails (e.g. public 0700 or file 0600).
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.host, "_resolve_sandbox_crag_host_dir", return_value=pub_dir),
+            patch.object(
+                self.mod,
+                "_run_bounded_probe",
+                side_effect=[(0, b""), (1, b"")],
+            ),
+        ):
+            self.assertEqual(
+                self.host.probe_sandbox(force=True),
+                "gemini_crag_host_dir_permission_denied",
+            )
+
+        # 3. Base probe passes, public dir missing under existing crag-gemini-subscription -> missing code.
+        pub_dir_missing = sub_dir / "public-missing"
+        self.host.crag_host_dir = pub_dir_missing
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.mod, "_run_bounded_probe", return_value=(0, b"")),
+        ):
+            self.assertEqual(
+                self.host.probe_sandbox(force=True),
+                "gemini_crag_host_dir_missing",
+            )
+
+        # 4. Base probe passes AND real crag_host_dir mount probe passes -> None (ok: true).
+        self.host.crag_host_dir = pub_dir
+        with (
+            patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
+            patch.object(self.host, "_resolve_sandbox_crag_host_dir", return_value=pub_dir),
+            patch.object(self.mod, "_run_bounded_probe", side_effect=[(0, b""), (0, b"")]),
+        ):
+            self.assertIsNone(self.host.probe_sandbox(force=True))
+
+    def test_resolve_sandbox_crag_host_dir_private_data_uses_ro_bind_mount_without_loosening_data(self):
+        import stat
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="gemini-host-perm-") as base:
+            base_root = Path(base)
+            base_root.chmod(0o755)
+            data_dir = base_root / "opt/vm2api/data"
+            sub_dir = data_dir / "crag-gemini-subscription"
+            pub_dir = sub_dir / "public"
+            priv_dir = sub_dir / "private"
+            pub_dir.mkdir(parents=True)
+            priv_dir.mkdir(parents=True)
+            (base_root / "opt").chmod(0o755)
+            (base_root / "opt/vm2api").chmod(0o755)
+            sub_dir.chmod(0o755)
+            pub_dir.chmod(0o755)
+            priv_dir.chmod(0o700)
+            data_dir.chmod(0o700)
+
+            run_dir = base_root / "run/vm2api-gemini"
+            run_dir.mkdir(parents=True)
+            (base_root / "run").chmod(0o755)
+            run_dir.chmod(0o755)
+            self.host.socket_path = run_dir / "control.sock"
+            self.host.directory = base_root / "var/lib/vm2api-gemini"
+            self.host.directory.mkdir(parents=True)
+            (base_root / "var").chmod(0o755)
+            (base_root / "var/lib").chmod(0o755)
+            self.host.directory.chmod(0o711)
+            self.host.crag_host_dir = pub_dir
+
+            mount_target = run_dir / "crag-host-mount" / "public"
+            mount_cmds = []
+
+            def fake_ensure_bind(src, *, uid=None):
+                mount_cmds.append(src)
+                mount_target.parent.mkdir(parents=True, mode=0o711, exist_ok=True)
+                mount_target.parent.chmod(0o711)
+                mount_target.mkdir(mode=0o755, exist_ok=True)
+                return mount_target
+
+            # With 0700 data dir: must request ro-bind mount and NEVER loosen data or private permissions!
+            with (
+                patch.object(self.mod.os, "geteuid", return_value=0),
+                patch.object(self.mod.sys, "platform", "linux"),
+                patch.object(self.host, "_ensure_crag_host_bind_mount", side_effect=fake_ensure_bind),
+            ):
+                resolved = self.host._resolve_sandbox_crag_host_dir(strict=True)
+            self.assertEqual(resolved, mount_target)
+            self.assertEqual(mount_cmds, [pub_dir])
+            self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+
+            # With 0755 data dir: direct path is already traversable, no bind mount needed!
+            data_dir.chmod(0o755)
+            mount_cmds.clear()
+            with (
+                patch.object(self.mod.os, "geteuid", return_value=0),
+                patch.object(self.mod.sys, "platform", "linux"),
+                patch.object(self.host, "_ensure_crag_host_bind_mount", side_effect=fake_ensure_bind),
+            ):
+                resolved_direct = self.host._resolve_sandbox_crag_host_dir(strict=True)
+            self.assertEqual(resolved_direct, pub_dir)
+            self.assertEqual(mount_cmds, [])
+
+            # Symlink crag_host_dir is rejected fail-closed!
+            link_pub = sub_dir / "public-link"
+            link_pub.symlink_to(pub_dir)
+            self.host.crag_host_dir = link_pub
+            with self.assertRaises(self.mod.Failure) as failure:
+                self.host._resolve_sandbox_crag_host_dir(strict=True)
+            self.assertEqual(failure.exception.code, "gemini_crag_host_dir_missing")
+
 
 class AgyAndLoginExitClassificationTests(unittest.TestCase):
     def setUp(self):
@@ -366,8 +515,10 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.use_terminal_exec = True
         terminal.login_committed = False
         terminal._token_seen_at = None
+        terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
+        terminal._auth_error = None
         terminal._eof = False
         terminal.display = self.mod.Display()
         terminal.input = bytearray()
@@ -529,6 +680,59 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal._maybe_select_oauth_menu(b"> 1. Google OAuth\r\n")
         self.assertEqual(bytes(terminal.input), b"\r")
 
+    def test_login_auto_selects_agy_160_google_menu(self):
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+
+        terminal._maybe_select_oauth_menu(
+            b"Select login method:\r\n> 1. Continue with Google\r\n"
+        )
+
+        self.assertEqual(bytes(terminal.input), b"\r")
+
+    def test_login_auto_selection_stops_after_user_input_and_unknown_page(self):
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal.alive = lambda: True
+        terminal.live_profile = lambda: True
+
+        terminal.relay(b"\x1b[A", None, user_input=True)
+        terminal._maybe_select_oauth_menu(
+            b"Select login method:\r\n> 1. Continue with Google\r\n"
+        )
+        self.assertEqual(bytes(terminal.input), b"\x1b[A")
+
+        terminal.input.clear()
+        terminal._oauth_auto_enabled = True
+        terminal._oauth_menu_selected = False
+        terminal._plain_tail = ""
+        terminal._maybe_select_oauth_menu(b"> 1. Continue with Google\r\n")
+        self.assertEqual(bytes(terminal.input), b"")
+
+    def test_login_relay_keeps_terminal_queries_automatic_and_classifies_auth_outcomes(self):
+        terminal, slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal.alive = lambda: True
+        terminal.live_profile = lambda: True
+
+        os.write(slave, b"terminal query response\r\n")
+        terminal.relay(b"\x1b[?2026;1$y", None, user_input=False)
+        self.assertTrue(terminal._oauth_auto_enabled)
+        self.assertIsNone(terminal._auth_error)
+
+        os.write(slave, b"Authentication succeeded\r\n")
+        terminal.relay(b"code\r", None, user_input=True)
+        self.assertIsNone(terminal._auth_error)
+
+        for rendered, expected in (
+            (b"Authentication failed: invalid_grant\r\n", "\u6388\u6743\u7801\u65e0\u6548\u6216\u5df2\u5931\u6548\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u6388\u6743\u94fe\u63a5\u540e\u518d\u8bd5"),
+            (b"Authorization code expired\r\n", "\u6388\u6743\u7801\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u6388\u6743\u94fe\u63a5\u540e\u518d\u8bd5"),
+        ):
+            terminal._auth_error = None
+            os.write(slave, rendered)
+            terminal.relay(b"code\r", None, user_input=True)
+            self.assertEqual(terminal._auth_error, expected)
+
     def test_login_terminal_relay_drains_final_pty_output_after_process_exit_before_409(self):
         master, slave = pty.openpty()
         tty.setraw(slave)
@@ -543,6 +747,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.use_terminal_exec = True
         terminal.login_committed = False
         terminal._token_seen_at = None
+        terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
         terminal._eof = False

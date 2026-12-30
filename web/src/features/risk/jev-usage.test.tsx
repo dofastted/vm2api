@@ -668,4 +668,70 @@ describe('JEV prescreen advanced collapsible settings', () => {
       client.clear()
     }
   })
+
+  it('renders Safe-JEV testing preset, consent notice, feedback key count, and telemetry stats in ModelSettings', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    const prevJev = jevInterceptState.data
+    jevInterceptState.isLoading = false
+    jevInterceptState.isError = false
+    jevInterceptState.error = null
+    jevInterceptState.data = {
+      enabled: true,
+      hard_regex_enabled: true,
+      provider: 'safe_jev',
+      base_url: 'https://jevtest.tersemind.cn',
+      model: 'M84',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.5,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 16000,
+      expand_base64: true,
+      strip_reminders: true,
+      openai_platform_enabled: false,
+      account_platform_plans: [],
+      account_types: [],
+      account_plan_types: [],
+      account_ids: [],
+      api_key_set: true,
+      api_key_count: 1,
+      question_ids: ['safety'],
+      categories: [],
+      patterns: [],
+      safe_jev: {
+        consent_accepted: true,
+        consent_version: 'safe-jev-test-v1',
+        consent_required_version: 'safe-jev-test-v1',
+        consent_text:
+          'Safe-JEV 为第三方测试判定服务：待审核文本将发送至 jevtest.tersemind.cn，开启回传后完整对话、系统提示、工具内容与上游报错将发送给对方用于训练，已发送数据无法撤回。',
+        feedback_enabled: true,
+        feedback_api_key_ids: ['ak-1', 'ak-2'],
+        feedback_api_key_count: 2,
+        stats: { sent: 7, failed: 1, dropped: 2, queued: 0 },
+      },
+    }
+
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('Safe-JEV（测试用）')
+      expect(html).toContain('测试用')
+      expect(html).toContain('jevtest.tersemind.cn')
+      expect(html).toContain('无法撤回')
+      expect(html).toContain('已开启')
+      expect(html).toContain('2 把')
+      expect(html).toContain('成功 7 · 失败 1 · 丢弃 2')
+      expect(html).toContain('添加 Safe-JEV（测试用）')
+    } finally {
+      jevInterceptState.data = prevJev
+      client.clear()
+    }
+  })
 })

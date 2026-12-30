@@ -5,6 +5,84 @@ use gateway_ir::{
 };
 use std::sync::Arc;
 
+#[test]
+fn gemini_native_keeps_pdf_inside_function_response_parts() {
+    use crate::api_direct::GeminiApiDirectBuilder;
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::gemini::GeminiWireParser;
+
+    let pdf = "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKJSVFT0YK";
+    let req = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), false)
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [
+                    {"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}]},
+                    {"role": "model", "parts": [{"functionCall": {
+                        "id": "call-1", "name": "lookup", "args": {}
+                    }}]},
+                    {"role": "model", "parts": [{"functionResponse": {
+                        "id": "call-1",
+                        "name": "lookup", "response": {"ok": true},
+                        "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}]
+                    }}]}
+                ]
+            }))
+            .unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+
+    for target in [TargetChannel::GeminiCrag, TargetChannel::GoogleAiPlan] {
+        let mut slot = SlotContext::new(target, "slot-pdf");
+        slot.account_id = CompactString::const_new("acct-pdf");
+        let built = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+        let contents = &built.payload.contents;
+        let top = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(top[0]["inlineData"]["mimeType"], "application/pdf");
+        assert_eq!(top[0]["inlineData"]["data"], pdf);
+
+        let function_response = contents
+            .iter()
+            .filter_map(|content| content["parts"].as_array())
+            .flatten()
+            .find_map(|part| part.get("functionResponse"))
+            .expect("functionResponse must remain in the user turn");
+        assert_eq!(
+            function_response["parts"][0]["inlineData"]["mimeType"],
+            "application/pdf"
+        );
+        assert_eq!(function_response["parts"][0]["inlineData"]["data"], pdf);
+        assert_eq!(
+            contents
+                .iter()
+                .filter_map(|content| content["parts"].as_array())
+                .flatten()
+                .filter(|part| part.get("functionResponse").is_some())
+                .count(),
+            1
+        );
+    }
+
+    let direct = GeminiApiDirectBuilder::default()
+        .fill(
+            &draft,
+            &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "slot-pdf"),
+        )
+        .unwrap();
+    let direct_contents = &direct.payload.contents;
+    let direct_function_response = direct_contents
+        .iter()
+        .filter_map(|content| content["parts"].as_array())
+        .flatten()
+        .find_map(|part| part.get("functionResponse"))
+        .expect("direct functionResponse must remain in the user turn");
+    assert_eq!(
+        direct_function_response["parts"][0]["inlineData"]["data"],
+        pdf
+    );
+}
+
 /// Production entry (Gemini / OpenAI Chat / OpenAI Responses wire -> `GeminiNativeBuilder`):
 /// audio/video MIME aliases fold onto the Gemini set, Part-level `videoMetadata` /
 /// `mediaResolution` survive, CRAG keeps `audio/*` + `video/*` `inlineData`, and CRAG turns a

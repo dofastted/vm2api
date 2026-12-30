@@ -32,7 +32,7 @@ use crate::wire::error_localize::{is_context_length_exceeded_message, write_erro
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
@@ -1676,6 +1676,7 @@ fn parse_responses_input_items(
             }
             "input_image" | "output_image" | "input_file" | "input_audio" | "output_audio"
             | "audio_url" | "video_url" | "input_video" => {
+                validate_responses_media_part(itype, iobj)?;
                 if let Some(media) = parse_responses_media_part(itype, iobj) {
                     req.items.push(FlatItem {
                         turn_index: 0,
@@ -2015,6 +2016,39 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
     }
 }
 
+fn validate_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Result<(), WireError> {
+    if ptype != "input_file" {
+        return Ok(());
+    }
+    let filename = pobj.get("filename").and_then(Value::as_str);
+    let raw = pobj
+        .get("file_url")
+        .or_else(|| pobj.get("file_data"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    if !gateway_ir::is_local_file_reference(raw) {
+        return Ok(());
+    }
+    let looks_like_pdf = |value: &str| {
+        value
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+    };
+    if filename.is_some_and(looks_like_pdf) || looks_like_pdf(raw) {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local PDF input_file references are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_responses_message_content(
     role: FlatRole,
     content: Option<&Value>,
@@ -2097,7 +2131,22 @@ fn parse_responses_message_content(
                     }
                     "input_image" | "output_image" | "input_file" | "input_audio"
                     | "output_audio" | "audio_url" | "video_url" | "input_video" => {
+                        validate_responses_media_part(ptype, pobj)?;
                         if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
+                    "resource" | "resource_link" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role,
@@ -2194,8 +2243,15 @@ fn extract_responses_tool_output(
                     if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                         texts.push(t.to_owned());
                     }
-                } else if let Some(media) = parse_responses_media_part(ptype, pobj) {
-                    attachments.push(media);
+                } else {
+                    validate_responses_media_part(ptype, pobj)?;
+                    if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                        attachments.push(media);
+                    } else if matches!(ptype, "resource" | "resource_link") {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            attachments.push(media);
+                        }
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))
@@ -2946,6 +3002,14 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
+        if matches!(
+            event_type,
+            "response.completed" | "response.incomplete" | "response.failed"
+        ) && let Some(image) = self.usage.image_tool
+            && let Some(response) = fields.get_mut("response")
+        {
+            response["tool_usage"] = json!({"image_gen":image});
+        }
         let seq = self.seq;
         self.seq += 1;
         fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
@@ -4179,6 +4243,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         }
                     }),
                 );
+                if self.usage.openai_write.is_some()
+                    && let Some(response) = fields.get_mut("response")
+                {
+                    response["usage"] = build_responses_usage_json(&self.usage);
+                }
                 self.emit_event(out, "response.failed", fields);
                 self.saw_error = true;
             }
@@ -4249,13 +4318,19 @@ fn responses_error_code(err: &CanonicalStreamError) -> &str {
 
 fn build_responses_usage_json(u: &FlatUsage) -> Value {
     let input = u.input_tokens.unwrap_or(0);
-    let cached =
-        u.cache_read_input_tokens.unwrap_or(0) + u.cache_creation_input_tokens.unwrap_or(0);
-    let prompt = input + cached;
+    let read = u.cache_read_input_tokens.unwrap_or(0);
+    let write = u.cache_creation_input_tokens.unwrap_or(0);
+    let cached = if u.openai_write.is_some() {
+        read
+    } else {
+        read + write
+    };
+    let prompt = input + read + write;
     let output = u.output_tokens.unwrap_or(0);
     let reasoning = u.reasoning_tokens.unwrap_or(0);
     let mut input_details = Map::new();
     input_details.insert("cached_tokens".to_owned(), Value::Number(cached.into()));
+    u.write_openai_cache(&mut input_details);
     if let Some(img_in) = u.image_input_tokens {
         input_details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
     }
@@ -4683,6 +4758,9 @@ impl OpenAiResponsesResponseRenderer {
             "usage".to_owned(),
             build_responses_usage_json(&response.usage),
         );
+        if let Some(image) = response.usage.image_tool {
+            body_map.insert("tool_usage".into(), json!({"image_gen":image}));
+        }
         if let Some(inc_reason) = incomplete_reason {
             body_map.insert(
                 "incomplete_details".to_owned(),

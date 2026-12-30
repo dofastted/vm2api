@@ -185,6 +185,7 @@ struct AccountEntry {
 pub struct AccountQuotaBook {
     entries: Mutex<HashMap<String, Arc<Mutex<AccountEntry>>>>,
     flusher: Option<QuotaFlusher>,
+    store: Option<vm2_store::Store>,
 }
 
 impl AccountQuotaBook {
@@ -192,6 +193,17 @@ impl AccountQuotaBook {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
             flusher,
+            store: None,
+        })
+    }
+
+    /// Production constructor with PG store attached for best-effort async window summary sealing
+    /// whenever a 5H or 7D quota cycle rolls over into `prev`.
+    pub fn with_store(flusher: Option<QuotaFlusher>, store: vm2_store::Store) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(HashMap::new()),
+            flusher,
+            store: Some(store),
         })
     }
 
@@ -299,11 +311,32 @@ impl AccountQuotaBook {
         wall: f64,
     ) -> Option<(Map<String, Value>, OauthIngestOutcome)> {
         let entry = self.slot_lock(id)?;
-        let mut g = entry.lock();
-        let outcome = apply_oauth_usage(&mut g.acc, probe, opts, wall);
-        let saved = g.acc.clone();
-        if let Some(f) = &self.flusher {
-            f.account(saved.clone());
+        let (saved, outcome, rolled) = {
+            let mut g = entry.lock();
+            let before_hist = g.acc.get("window_history").cloned();
+            let outcome = apply_oauth_usage(&mut g.acc, probe, opts, wall);
+            let saved = g.acc.clone();
+            if let Some(f) = &self.flusher {
+                f.account(saved.clone());
+            }
+            let rolled =
+                !window::rolled_prev_windows(before_hist.as_ref(), saved.get("window_history"))
+                    .is_empty();
+            (saved, outcome, rolled)
+        };
+        if rolled && let Some(store) = &self.store {
+            let seal_now = window::parse_timestamp_ms(
+                opts.now
+                    .as_ref()
+                    .filter(|v| !v.is_null())
+                    .or_else(|| probe.get("now")),
+            )
+            .unwrap_or(wall);
+            vm2_panel::slot_usage::spawn_seal_claude_account(
+                store.clone(),
+                saved.clone(),
+                seal_now.trunc() as i64,
+            );
         }
         Some((saved, outcome))
     }
@@ -318,13 +351,27 @@ impl AccountQuotaBook {
         now: f64,
     ) -> Option<Map<String, Value>> {
         let entry = self.slot_lock(&ev.account_id)?;
-        let mut g = entry.lock();
-        if !apply_passive_headers(&mut g.acc, ev, now) {
-            return None;
-        }
-        let saved = g.acc.clone();
-        if let Some(f) = &self.flusher {
-            f.account(saved.clone());
+        let (saved, rolled) = {
+            let mut g = entry.lock();
+            let before_hist = g.acc.get("window_history").cloned();
+            if !apply_passive_headers(&mut g.acc, ev, now) {
+                return None;
+            }
+            let saved = g.acc.clone();
+            if let Some(f) = &self.flusher {
+                f.account(saved.clone());
+            }
+            let rolled =
+                !window::rolled_prev_windows(before_hist.as_ref(), saved.get("window_history"))
+                    .is_empty();
+            (saved, rolled)
+        };
+        if rolled && let Some(store) = &self.store {
+            vm2_panel::slot_usage::spawn_seal_claude_account(
+                store.clone(),
+                saved.clone(),
+                now.trunc() as i64,
+            );
         }
         Some(saved)
     }
@@ -2036,6 +2083,73 @@ impl PoolProxies {
             ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true))
         })
         .unwrap_or(false)
+    }
+
+    /// Picks the best eligible platform exit proxy for pre-slot account import when the operator
+    /// chose "auto-allocate": prefers healthy, enabled, unblocked non-local proxies with spare
+    /// binding capacity (least-loaded first), and only falls back to an explicitly enabled local
+    /// egress row when no non-local proxy has capacity. Never returns a disabled/dead/blocked row.
+    fn auto_import_proxy_row(&self, ipv6: bool) -> Option<JsObject> {
+        let svc = self.0.clone();
+        block(async move {
+            let ctl = svc.ctl.lock().await;
+            let limit = vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config).max(1.0) as usize;
+            let mut remote: Vec<(usize, String, JsObject)> = Vec::new();
+            let mut local: Vec<(String, JsObject)> = Vec::new();
+            for row in ctl.pool.rows() {
+                let id = row
+                    .get("id")
+                    .and_then(JsValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                // Platform-level auto-selection never borrows a tenant-owned proxy.
+                let has_owner = row
+                    .get("owner_user_id")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_owner {
+                    continue;
+                }
+                let rv = JsValue::Object(row.clone());
+                if vm2_slot::socks::proxy_blocked_reason(Some(&rv), ipv6).is_some() {
+                    continue;
+                }
+                let is_local = vm2_slot::naming::is_local_egress_proxy(Some(&rv));
+                if is_local {
+                    if row.get("enabled") != Some(&JsValue::Bool(false)) {
+                        local.push((id, row.clone()));
+                    }
+                    continue;
+                }
+                let enabled = row.get("enabled").is_some_and(JsValue::truthy);
+                let dead = matches!(
+                    row.get("status").map(JsValue::to_js_string).as_deref(),
+                    Some("dead" | "fail")
+                );
+                if !enabled || dead {
+                    continue;
+                }
+                let bound_count = match row.get("bound_vm_ids") {
+                    Some(JsValue::Array(arr)) => arr.len(),
+                    _ => usize::from(row.get("bound_vm_id").is_some_and(JsValue::truthy)),
+                };
+                if bound_count >= limit {
+                    continue;
+                }
+                remote.push((bound_count, id, row.clone()));
+            }
+            remote.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if let Some((_, _, best)) = remote.into_iter().next() {
+                return Some(best);
+            }
+            local.sort_by(|a, b| a.0.cmp(&b.0));
+            local.into_iter().next().map(|(_, row)| row)
+        })
+        .flatten()
     }
 }
 
@@ -5378,6 +5492,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_exchange_auth_code(vm, session_id, code, proxy_url, body, actor)
             .await?;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }
@@ -5395,8 +5510,6 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_import_credential(vm, body, proxy_url, actor)
             .await?;
-        // `vm` is the record before the import, the last place that names the account a row the
-        // gateway auto-opened was counting for.
         crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
@@ -5414,6 +5527,7 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_edit_credential(vm, body, actor)
             .await?;
+        crate::cp_wire::owner_change::name_auto_opened(&self.store, vm).await;
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }
@@ -5426,6 +5540,210 @@ impl SlotCredRuntime for P6Runtime {
             b.invalidate_slot_bindings();
         }
         Ok(res)
+    }
+
+    fn resolve_import_proxy_by_id(
+        &self,
+        proxy_id: Option<&str>,
+    ) -> Result<vm2_panel::handlers::slots::credw::port::ResolvedImportProxy, ProxyRefusal> {
+        use vm2_panel::handlers::slots::credw::port::ResolvedImportProxy;
+        let ipv6 = self.proxies_view.ipv6_enabled();
+        let pid = proxy_id.map(str::trim).filter(|s| !s.is_empty());
+        let (pid, row) = match pid {
+            Some(id) => {
+                let Some(row) = self.proxies_view.row(id) else {
+                    return Err(ProxyRefusal {
+                        status: 404,
+                        message: format!("未找到代理 {id}"),
+                        reason: Some("proxy_not_found".into()),
+                    });
+                };
+                (id.to_owned(), row)
+            }
+            None => match self.proxies_view.auto_import_proxy_row(ipv6) {
+                Some(row) => {
+                    let id = row
+                        .get("id")
+                        .and_then(JsValue::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned();
+                    (id, row)
+                }
+                None if self.crs_mock => {
+                    return Ok(ResolvedImportProxy {
+                        proxy_id: None,
+                        proxy_url: String::new(),
+                        proxy_hint: Some("local".into()),
+                    });
+                }
+                None => {
+                    return Err(ProxyRefusal {
+                        status: 409,
+                        message: "当前没有可用的出口代理，请先添加并启用 SOCKS5 代理或手动选择出口"
+                            .into(),
+                        reason: Some("proxy_required".into()),
+                    });
+                }
+            },
+        };
+        let rv = JsValue::Object(row.clone());
+        if let Some(reason) = vm2_slot::socks::proxy_blocked_reason(Some(&rv), ipv6) {
+            return Err(ProxyRefusal {
+                status: 409,
+                message: format!("所选代理不可用 ({reason})"),
+                reason: Some(reason.to_owned()),
+            });
+        }
+        let is_local = vm2_slot::naming::is_local_egress_proxy(Some(&rv));
+        let unavailable = if is_local {
+            row.get("enabled") == Some(&JsValue::Bool(false))
+        } else {
+            !row.get("enabled").is_some_and(JsValue::truthy)
+                || matches!(
+                    row.get("status").map(JsValue::to_js_string).as_deref(),
+                    Some("dead" | "fail")
+                )
+        };
+        if unavailable {
+            return Err(ProxyRefusal {
+                status: 409,
+                message: "所选代理已禁用或不可用，请更换健康的代理".into(),
+                reason: Some("proxy_unavailable".into()),
+            });
+        }
+        let label = row
+            .get("label")
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let host = row
+            .get("host")
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let port = row
+            .get("port")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        let endpoint = match (host, port) {
+            (Some(h), Some(p)) => Some(format!("{h}:{p}")),
+            (Some(h), None) => Some(h.to_owned()),
+            _ => None,
+        };
+        let hint = match (label, endpoint) {
+            (Some(l), Some(e)) => Some(format!("{l} · {e}")),
+            (Some(l), None) => Some(l.to_owned()),
+            (None, Some(e)) => Some(e),
+            (None, None) => Some(if is_local {
+                "local".into()
+            } else {
+                pid.clone()
+            }),
+        };
+        if is_local {
+            return Ok(ResolvedImportProxy {
+                proxy_id: (!pid.is_empty()).then_some(pid),
+                proxy_url: String::new(),
+                proxy_hint: hint,
+            });
+        }
+        let with_auth = vm2_slot::exit_control::with_auth(&row);
+        let url = with_auth
+            .get("url")
+            .map(JsValue::to_js_string)
+            .unwrap_or_default();
+        let bound = vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(with_auth)), ipv6)
+            .unwrap_or(url);
+        if bound.trim().is_empty() {
+            return Err(ProxyRefusal {
+                status: 409,
+                message: "所选代理缺少有效的出口地址".into(),
+                reason: Some("proxy_unavailable".into()),
+            });
+        }
+        Ok(ResolvedImportProxy {
+            proxy_id: (!pid.is_empty()).then_some(pid),
+            proxy_url: bound,
+            proxy_hint: hint,
+        })
+    }
+
+    async fn draft_exchange_claude(
+        &self,
+        draft_scope_id: &str,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+        _flavor: &str,
+    ) -> Result<Grant, HelperError> {
+        let raw = code.trim();
+        if raw.is_empty() {
+            return Err(HelperError::new(
+                "code_required",
+                "请粘贴授权码，或直接粘贴一年期 sk-ant-oat01-…",
+            ));
+        }
+        if vm2_oauth::setup_token::looks_like_official_setup_token(raw) {
+            let oauth = vm2_oauth::setup_token::official_setup_token_to_oauth(raw, None, now_ms())
+                .map_err(|e| HelperError::new(&e.code, &e.message))?;
+            return Ok(Grant {
+                oauth,
+                on_controller: true,
+                attempt: None,
+            });
+        }
+        let he = |e: vm2_oauth::mode::CodedError| HelperError::new(&e.code, &e.message);
+        let (session, input) = AUTH_SESSIONS
+            .begin_exchange(
+                session_id,
+                raw,
+                Some(draft_scope_id),
+                Some(draft_scope_id),
+                now_ms(),
+            )
+            .map_err(he)?;
+        let payload = vm2_oauth::oauth_auth::exchange_code_payload(
+            &input.code,
+            &input.code_verifier,
+            &input.state,
+            Some(&input.redirect_uri),
+            input.runtime_mode,
+            vm2_oauth::contract::OAUTH_REQUEST_TIMEOUT_MS,
+        );
+        let runner = vm2_oauth::oauth_auth::OauthAuthRunner {
+            controller_bin: vm2_oauth::oauth_auth::resolve_oauth_auth_bin(self.project_root()),
+            guest: None,
+            telemetry: Arc::new(vm2_oauth::worker::NoTelemetry),
+        };
+        let ctx = vm2_oauth::oauth_auth::AuthContext::Controller {
+            proxy_url: proxy_url.to_owned(),
+        };
+        let (token, _) = runner.run(&ctx, &payload).await.map_err(he)?;
+        AUTH_SESSIONS.finish(session_id);
+        let oauth = vm2_oauth::auth_url::link_credential_from_token(
+            &token,
+            session.flavor,
+            &session.scope,
+            now_ms(),
+        );
+        Ok(Grant {
+            oauth,
+            on_controller: true,
+            attempt: None,
+        })
+    }
+
+    async fn draft_exchange_codex(
+        &self,
+        draft_scope_id: &str,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+    ) -> Result<Value, CodexCredError> {
+        self.codex_cred
+            .draft_exchange_codex(draft_scope_id, session_id, code, proxy_url)
+            .await
     }
 }
 

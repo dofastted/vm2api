@@ -22,7 +22,7 @@ import { Fold, Group, Panel, ToggleItem, ToggleList } from './blocks'
 import { DistillSettings } from './distill-settings'
 import { HardRegexSettings } from './hard-regex-settings'
 import { JevUsagePanel } from './jev-usage'
-import type { PolicySection } from './model'
+import { type PolicySection, jevProviderLabel } from './model'
 import { ModelSettings } from './model-settings'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { RiskPolicyForm } from './risk-policy-form'
@@ -1173,6 +1173,29 @@ function Tier3Section({
                 />
               </ToggleItem>
             </ToggleList>
+
+            <div className='flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border bg-muted/20 px-3 py-2 text-xs'>
+              <span>
+                当前服务商：
+                <strong className='font-medium text-foreground'>
+                  {jevProviderLabel(jev.data?.provider)}
+                </strong>
+              </span>
+              <span>
+                遥测回传：
+                <strong className='font-medium text-foreground'>
+                  {jev.data?.safe_jev?.feedback_enabled ? '已开启' : '已关闭'}
+                </strong>
+              </span>
+              <span className='tabular-nums'>
+                生效 Key：{jev.data?.safe_jev?.feedback_api_key_count ?? 0} 把
+              </span>
+              <span className='tabular-nums'>
+                统计：成功 {jev.data?.safe_jev?.stats?.sent ?? 0} / 失败{' '}
+                {jev.data?.safe_jev?.stats?.failed ?? 0} / 丢弃{' '}
+                {jev.data?.safe_jev?.stats?.dropped ?? 0}
+              </span>
+            </div>
 
             <p className='flex items-start gap-2 rounded-lg border border-select-border/40 bg-select-surface/60 px-3 py-2 text-xs text-foreground'>
               <Info

@@ -554,6 +554,18 @@ export function VmListPage({
               <Button asChild size='sm' variant='outline'>
                 <Link
                   to='/import'
+                  search={{ tab: 'account' }}
+                  aria-label='导入账号'
+                >
+                  <Import />
+                  <span className='tx'>导入账号</span>
+                </Link>
+              </Button>
+            ) : null}
+            {isAdmin ? (
+              <Button asChild size='sm' variant='outline'>
+                <Link
+                  to='/import'
                   search={{ tab: 'gemini' }}
                   aria-label='导入 Gemini'
                 >

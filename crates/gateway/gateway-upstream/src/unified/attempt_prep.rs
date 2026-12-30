@@ -38,6 +38,16 @@ pub(super) fn is_model_only_from_overlay(
         || gap_canonical_model.is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
 }
 
+pub(super) fn gemini_model_supports_native_pdf(model: &str) -> bool {
+    let bare = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model.trim())
+        .to_ascii_lowercase();
+    bare.starts_with("gemini-") && !bare.contains("image") && !bare.contains("nano-banana")
+}
+
 // Only inline text history can move without resolving response, tool or file ownership.
 fn self_contained_responses_history(body: &Value) -> bool {
     body.get("store") == Some(&Value::Bool(false))
@@ -535,6 +545,12 @@ pub(super) struct PendingHomePathCommit {
     pub(super) state: Arc<gateway_ir::HomePathSessionState>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingBrandCommit {
+    pub(super) session_key: Option<String>,
+    pub(super) state: Arc<gateway_ir::BrandSessionState>,
+}
+
 pub(super) struct PreparedAttemptDraft {
     pub(super) history: Option<crate::tool_history::Pending>,
     pub(super) draft: AttemptDraft,
@@ -543,6 +559,7 @@ pub(super) struct PreparedAttemptDraft {
     pub(super) session_acp: Option<GeminiSessionAcp>,
     pub(super) pending_sanitizer_commit: Option<(SanitizerChannel, SanitizerPrefixCommit)>,
     pub(super) pending_home_path_commit: Option<PendingHomePathCommit>,
+    pub(super) pending_brand_commit: Option<PendingBrandCommit>,
     pub(super) attempt_continuation_call_ids: Vec<String>,
     pub(super) attempt_base_gemini_conv_id: Option<String>,
     pub(super) attempt_routed_gemini_conv_id: Option<String>,
@@ -598,6 +615,9 @@ impl FailoverRunner {
         // Step 3: Fresh Copy-on-Write `AttemptDraft` + Pool Prompt Policy +
         // `#3106` `SanitizerPrefixCache` + Platform Pre-Sanitizer + Fail-Closed Redactor.
         let mut draft = AttemptDraft::from_shared(Arc::clone(shared_flat));
+        let has_inline_pdf = gateway_proto::wire::request_has_inline_pdf(shared_flat);
+        let has_pdf_media = gateway_proto::wire::request_has_pdf_media(shared_flat);
+        let has_non_inline_pdf = gateway_proto::wire::request_has_non_inline_pdf(shared_flat);
         let compat = &routing_snap.raw["compatibility"];
         let passthrough = slot_ctx.official_passthrough
             || (facts.client_origin.is_verified_official_cc()
@@ -933,8 +953,26 @@ impl FailoverRunner {
         // CRAGGemini worker (`/infer-target` capabilities or TTL-cached worker
         // `/internal/health`) BEFORE the WAF classifies `custom_agent_profile` and the
         // builder emits the envelope. Explicit `routing.json` flags keep precedence.
+        if has_pdf_media
+            && matches!(
+                target_channel,
+                TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+            )
+            && !gemini_model_supports_native_pdf(facts.requested_model.as_str())
+        {
+            return Err((
+                "unsupported_media_type",
+                CanonicalStreamError {
+                    code: "unsupported_media_type".into(),
+                    message: "unsupported_media_type: native PDF is unavailable for the requested Gemini model family".to_owned(),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+            ));
+        }
         if target_channel == TargetChannel::GeminiCrag
-            && gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
+            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg) || has_pdf_media)
         {
             let caps_path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
@@ -977,6 +1015,44 @@ impl FailoverRunner {
                     }
                 }
             };
+            if has_non_inline_pdf {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: CRAGGemini requires inline PDF data and does not accept fileData or file_id PDF references".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_pdf
+                && worker_caps.and_then(|caps| caps.native_pdf_runtime_ready) == Some(false)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker reports native_pdf_runtime_ready=false".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_pdf && worker_caps.and_then(|caps| caps.native_pdf_v1) != Some(true) {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: native PDF requires a CRAGGemini worker advertising native_pdf_v1; target worker is too old or unavailable".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
             session_acp = Some(GeminiSessionAcp {
                 account_id: slot_ctx.account_id.clone(),
                 caps: worker_caps,
@@ -1111,6 +1187,31 @@ impl FailoverRunner {
                     })
                 });
         }
+        let brand_session_active = (anthropic_sanitizer_cfg.enabled
+            || anthropic_sanitizer_cfg.scrub_third_party_agent_headers)
+            && matches!(
+                target_channel,
+                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+            );
+        let brand_lookup_key = brand_session_active
+            .then(|| {
+                home_path_seed_id.map(|seed| {
+                    format!(
+                        "{home_path_key_scope}:{}:{}:{seed}",
+                        slot_ctx.slot_id, slot_ctx.reset_generation
+                    )
+                })
+            })
+            .flatten();
+        let brand_session_key = brand_lookup_key.clone().filter(|_| {
+            !is_auxiliary_or_side_call
+                && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+        });
+        if brand_session_active {
+            draft.brand_seed = brand_lookup_key
+                .as_deref()
+                .and_then(|k| self.session_brands().lookup(k));
+        }
 
         let pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
             self.sanitizer_prefix_cache(),
@@ -1144,6 +1245,10 @@ impl FailoverRunner {
                     resp_key_prefix: home_path_resp_key_prefix,
                     state: Arc::new(state),
                 });
+        let pending_brand_commit = draft.brand_result.take().map(|state| PendingBrandCommit {
+            session_key: brand_session_key,
+            state: Arc::new(state),
+        });
 
         // CRAG can echo retained history. Never let an old numbered token resolve
         // against this attempt's secrets. Other channels own their replay policy.
@@ -1262,6 +1367,7 @@ impl FailoverRunner {
             session_acp,
             pending_sanitizer_commit,
             pending_home_path_commit,
+            pending_brand_commit,
             attempt_continuation_call_ids,
             attempt_base_gemini_conv_id,
             attempt_routed_gemini_conv_id,
@@ -1546,6 +1652,7 @@ impl FailoverRunner {
     pub(super) async fn normalize_and_materialize_request(
         &self,
         parsed_inbound: &ParsedInbound,
+        target_channel: TargetChannel,
         headers: &HeaderMap,
         previous_metadata: Option<&super::session_stores::ResponseMetadata>,
         materialize_images_cfg: bool,
@@ -1567,6 +1674,15 @@ impl FailoverRunner {
             .expand_if(&mut parsed, |metadata| Some(metadata) == previous_metadata)
         {
             parsed.after_parse();
+        }
+        if matches!(
+            target_channel,
+            TargetChannel::GeminiCrag
+                | TargetChannel::GoogleAiPlan
+                | TargetChannel::ApiDirect(WireProtocol::Gemini)
+        ) {
+            gateway_proto::wire::validate_inline_pdf_request(&mut parsed)
+                .map_err(Step2NormalizeAbort::ParseError)?;
         }
         // Step 2b: the `claude-translation` plugin may rewrite the current user turn. It runs before
         // the image fetch so neither waits on the other, and inside the gateway's own deadline.

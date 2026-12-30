@@ -3560,6 +3560,67 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!(lc_deltas[0].input_tokens, 1_000);
     assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
 
+    // An unsplit cache write on the cancellation path uses the same outbound TTL
+    // decision as a completed request.
+    let mut unsplit_ctx = ctx.clone();
+    unsplit_ctx.request_id = CompactString::const_new("req-499-unsplit");
+    let unsplit = FlatUsage {
+        cache_creation_input_tokens: Some(1_000),
+        ..Default::default()
+    };
+    let (unsplit_delta, unsplit_staged) = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &unsplit_ctx,
+        "claude-sonnet-4-6",
+        Some("claude-sonnet-4-6"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-cancel-unsplit"),
+        Some("acct-cancel-unsplit"),
+        Some("claude:acct-cancel-unsplit"),
+        Some("api-direct"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            observed_usage: Some(&unsplit),
+            extra_billing: None,
+            persona_hide: None,
+            cache_ttl: Some(ProtoCacheTtl::OneHour),
+            fast_mode: false,
+            service_tier: None,
+            upstream_service_tier: None,
+        }),
+    )
+    .expect("unsplit cancellation with observed usage must emit billing delta");
+    auth_store_dyn
+        .record_billing_delta_with_stage(unsplit_delta, unsplit_staged)
+        .await
+        .unwrap();
+    let unsplit_rows = log_sink.take_usage_rows();
+    assert_eq!(unsplit_rows.len(), 1);
+    assert_eq!(unsplit_rows[0].cache_creation_tokens, Some(1_000));
+    assert_eq!(unsplit_rows[0].cache_creation_5m_tokens, 0);
+    assert_eq!(unsplit_rows[0].cache_creation_1h_tokens, 1_000);
+    assert!((unsplit_rows[0].cache_creation_cost.unwrap() - 0.006).abs() < 1e-12);
+    let unsplit_billed = auth_store.take_deltas();
+    assert_eq!(unsplit_billed.len(), 1);
+    assert!((unsplit_billed[0].cost_usd - 0.009).abs() < 1e-12);
+
     // A Gemini prefix hit is already excluded from uncached input by the decoder.
     let observed_google = FlatUsage {
         input_tokens: Some(12),
@@ -3729,7 +3790,8 @@ pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_o
 pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
-    let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+    let billing = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store: Arc<dyn gateway_store::AuthStore> = billing.clone();
     let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
 
     let inbound = json!({
@@ -3766,14 +3828,46 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
                     "output_tokens": 4160,
                     "total_tokens": 4280,
                     "input_tokens_details": {
-                        "text_tokens": 120,
-                        "image_tokens": 0,
-                        "cached_tokens": 0
+                        "text_tokens": 40, "image_tokens": 80
+                    },
+                    "cached_tokens":30, "cached_tokens_details": {
+                        "cached_text_tokens":10,"cached_image_tokens":20
                     }
                 }
             }
         }
     }));
+    for terminal in ["response.completed", "response.failed"] {
+        let mut partial = ExtraBillingUsage::default();
+        let mut aggregate = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}});
+        for (cache, expected, incomplete) in [
+            (None, 0.00665, true),
+            (Some(0), 0.00665, false),
+            (Some(20), 0.006, true),
+        ] {
+            if let Some(n) = cache {
+                aggregate["cached_tokens"] = json!(n);
+            }
+            partial.merge_from_json(
+                &json!({"type":terminal,"response":{"tool_usage":{"image_gen":aggregate}}}),
+            );
+            assert_eq!(
+                partial
+                    .image_usage_json
+                    .as_deref()
+                    .unwrap()
+                    .contains("image_usage_incomplete"),
+                incomplete
+            );
+            assert_eq!(
+                price_catalog
+                    .image_cost_from_usage(partial.image.as_ref().unwrap(), 0)
+                    .image_cost,
+                Some(expected),
+                "{terminal}"
+            );
+        }
+    }
     let usage = FlatUsage {
         input_tokens: Some(1_000),
         output_tokens: Some(250),
@@ -3814,7 +3908,10 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
     assert_eq!(row.image_input_tokens, 120);
     assert_eq!(row.image_output_tokens, 4_160);
     assert!(row.image_usage.is_some());
-    assert!(row.image_cost.unwrap_or(0.0) > 0.0);
+    assert_eq!(row.image_cost, Some(0.1254825));
+    let debits = billing.take_deltas();
+    assert_eq!(debits.len(), 1);
+    assert_eq!(row.actual_cost, Some(debits[0].cost_usd));
     assert_eq!(row.service_tier.as_deref(), Some("fast"));
     assert_eq!(row.upstream_service_tier.as_deref(), Some("priority"));
 }
@@ -3923,6 +4020,58 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].tokens_in, 1_000);
     assert_eq!(deltas[0].cache_read, 400);
+
+    // An observed Responses snapshot must settle once even if the downstream disappears.
+    {
+        let mut g = ClientCancelDropGuard::new(
+            Arc::clone(&engine),
+            Arc::clone(&log_sink_dyn),
+            None,
+            &ctx,
+            Instant::now(),
+        )
+        .with_billing(
+            Arc::clone(&auth_store_dyn),
+            Arc::clone(&price_catalog),
+            None,
+        );
+        let st = g.state_mut();
+        st.dispatched = true;
+        st.requested_model = "gpt-6.3-astra".into();
+        st.upstream_model = Some(st.requested_model.clone());
+        st.target_channel = Some(TargetChannel::CodexOAuth);
+        let mut tel = RawAttemptTelemetry::default();
+        let mut diag = AttemptDiagnostics::default();
+        let event = json!({"type":"response.incomplete","response":{"usage":{"input_tokens":90,"output_tokens":12,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":15}}}}});
+        tel.observe(format!("data: {event}\n\n").as_bytes(), &mut diag);
+        tel.finish(&mut diag);
+        st.observe_usage(&tel.observed_usage);
+        st.observe_usage(&tel.observed_usage);
+    }
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, Some(499));
+    assert_eq!(rows[0].actual_cost, Some(0.000934));
+    assert!(
+        rows[0]
+            .intercept
+            .as_deref()
+            .unwrap()
+            .contains("ttl_12h_tokens")
+    );
+    let debits = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let d = auth_store.take_deltas();
+            if !d.is_empty() {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(debits.len(), 1);
+    assert_eq!(Some(debits[0].cost_usd), rows[0].actual_cost);
 
     // 2. reset_attempt_observed_billing clears stale usage after retry/failover -> 0 billed.
     {

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { readPackageFacts } from '@/features/vm/vm-package-view'
+import {
+  INITIAL_ACCOUNT_IMPORT_FORM,
+  applyAuthExchangeToForm,
+  buildAccountImportCommitPayload,
+  validateAccountImportForm,
+} from './account-import-model'
 import { applyPackageRuntimeOverride, progressOf } from './vm-package-card'
 
 describe('import rename wording', () => {
@@ -279,5 +285,220 @@ describe('Stateless v2 and Gemini package facts & progress', () => {
       expect(anthWithCodexAlias.isCodex).toBe(false)
       expect(anthWithCodexAlias.credential).toBe('Codex 凭证')
     }
+  })
+})
+
+describe('Account-first unified import model (OAuth auto-fill & manual config)', () => {
+  const NOW = Date.parse('2026-12-30T10:00:00Z')
+
+  it('auto-fills empty form fields from OAuth exchange while preserving operator edits', () => {
+    const preset = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      name: 'custom-operator-name',
+      maxConcurrency: '8',
+    }
+    const filled = applyAuthExchangeToForm(preset, {
+      draft_id: 'draft_abc123',
+      expires_at: NOW + 15 * 60_000,
+      platform: 'anthropic',
+      credential_kind: 'oauth',
+      profile: {
+        email: 'edward@example.com',
+        suggested_name: 'edward',
+        tier: 'max',
+        subscription_expires_at: '2027-01-30T00:00:00Z',
+        has_refresh: true,
+        proxy_id: 'px-jp-01',
+        auth_scheme: 'authorization_bearer',
+      },
+    })
+    // Operator's manually entered name and concurrency are preserved
+    expect(filled.name).toBe('custom-operator-name')
+    expect(filled.maxConcurrency).toBe('8')
+    // Unset fields are auto-filled from non-secret OAuth metadata
+    expect(filled.subscriptionExpiresAt).toBe('2027-01-30')
+    expect(filled.proxyId).toBe('px-jp-01')
+    expect(filled.authScheme).toBe('authorization_bearer')
+    expect(filled.manualEmail).toBe('edward@example.com')
+    expect(filled.draft?.draft_id).toBe('draft_abc123')
+
+    // When name is empty, suggested_name is applied
+    const emptyFilled = applyAuthExchangeToForm(INITIAL_ACCOUNT_IMPORT_FORM, {
+      draft_id: 'draft_def456',
+      expires_at: NOW + 15 * 60_000,
+      platform: 'openai',
+      credential_kind: 'codex',
+      profile: {
+        email: 'codex@example.com',
+        suggested_name: 'codex',
+        plan_type: 'pro',
+      },
+    })
+    expect(emptyFilled.name).toBe('codex')
+    expect(emptyFilled.platform).toBe('openai')
+  })
+
+  it('validates draft expiry, active hours, guardrails, and manual JSON upfront', () => {
+    // Missing OAuth draft in oauth mode
+    expect(validateAccountImportForm(INITIAL_ACCOUNT_IMPORT_FORM, NOW).ok).toBe(
+      false
+    )
+
+    // Expired draft rejected
+    const expired = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      draft: {
+        draft_id: 'draft_old',
+        expires_at: NOW - 1000,
+        platform: 'anthropic' as const,
+        credential_kind: 'oauth',
+        profile: {},
+      },
+    }
+    expect(validateAccountImportForm(expired, NOW)).toEqual({
+      ok: false,
+      error: 'OAuth 授权草稿已过期，请重新生成链接并认证',
+    })
+
+    // Invalid active hours (same start & end)
+    const badHours = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      entryMode: 'manual' as const,
+      claudeManualKind: 'none' as const,
+      activeHoursEnabled: true,
+      activeHoursStart: '09:00',
+      activeHoursEnd: '09:00',
+    }
+    expect(validateAccountImportForm(badHours, NOW).ok).toBe(false)
+
+    // Invalid Codex auth.json syntax
+    const badJson = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      platform: 'openai' as const,
+      entryMode: 'manual' as const,
+      codexManualKind: 'auth_json' as const,
+      manualSecret: '{broken',
+    }
+    expect(validateAccountImportForm(badJson, NOW).ok).toBe(false)
+
+    // Out-of-range concurrency
+    const badConc = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      entryMode: 'manual' as const,
+      claudeManualKind: 'none' as const,
+      maxConcurrency: '999',
+    }
+    expect(validateAccountImportForm(badConc, NOW).ok).toBe(false)
+  })
+
+  it('builds atomic commit payloads for both OAuth draft and manual configuration modes', () => {
+    const oauthState = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      platform: 'anthropic' as const,
+      entryMode: 'oauth' as const,
+      name: 'jp-pro-01',
+      proxyId: 'px-1',
+      subscriptionExpiresAt: '2027-02-01',
+      supplierName: '自营',
+      note: '主力槽',
+      activeHoursEnabled: true,
+      activeHoursStart: '08:30',
+      activeHoursEnd: '23:00',
+      activeHoursTimezone: 'Asia/Tokyo',
+      activeHoursDays: [1, 2, 3, 4, 5],
+      maxConcurrency: '6',
+      maxRpm: '30',
+      sessionSlots: '4',
+      limit5h: '92',
+      limit7d: '95',
+      dailySessionLimit: '42',
+      scheduleLevel: '5',
+      weight: '20',
+      draft: {
+        draft_id: 'draft_ready',
+        expires_at: NOW + 60_000,
+        platform: 'anthropic' as const,
+        credential_kind: 'oauth',
+        profile: { email: 'a@example.com' },
+      },
+    }
+    expect(validateAccountImportForm(oauthState, NOW)).toEqual({ ok: true })
+    const payload = buildAccountImportCommitPayload(oauthState)
+    expect(payload).toEqual({
+      platform: 'anthropic',
+      draft_id: 'draft_ready',
+      create: {
+        platform: 'anthropic',
+        start: true,
+        name: 'jp-pro-01',
+        proxy_id: 'px-1',
+      },
+      config: {
+        schedulable: true,
+        name: 'jp-pro-01',
+        subscription_expires_at: '2027-02-01',
+        supplier_name: '自营',
+        note: '主力槽',
+        active_hours: {
+          start: '08:30',
+          end: '23:00',
+          timezone: 'Asia/Tokyo',
+          days: [1, 2, 3, 4, 5],
+        },
+        max_concurrency: 6,
+        max_rpm: 30,
+        session_slots: 4,
+        schedule_level: 5,
+        weight: 20,
+        quota_override: {
+          limit_5h: 0.92,
+          limit_7d: 0.95,
+          daily_session_limit: 42,
+        },
+      },
+    })
+
+    // Out-of-range quota gate (< 30% rejected upfront to match backend 0.3..=1.0)
+    const lowGate = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      entryMode: 'manual' as const,
+      claudeManualKind: 'none' as const,
+      limit5h: '20',
+    }
+    expect(validateAccountImportForm(lowGate, NOW)).toEqual({
+      ok: false,
+      error: '5H 配额闸门 必须在 30 到 100 之间',
+    })
+
+    // Manual Codex auth.json targeting existing slot with explicit proxy rebind
+    const manualCodex = {
+      ...INITIAL_ACCOUNT_IMPORT_FORM,
+      platform: 'openai' as const,
+      entryMode: 'manual' as const,
+      targetMode: 'existing' as const,
+      targetVmId: 'vm-cx-02',
+      proxyId: 'px-us-09',
+      codexManualKind: 'auth_json' as const,
+      manualSecret: '{"tokens":{"access_token":"at","refresh_token":"rt"}}',
+      maxSessions: '10',
+      dailyImageLimit: '5',
+      schedulable: false,
+    }
+    expect(validateAccountImportForm(manualCodex, NOW)).toEqual({ ok: true })
+    const cxPayload = buildAccountImportCommitPayload(manualCodex)
+    expect(cxPayload.target_vm_id).toBe('vm-cx-02')
+    expect(cxPayload.create).toBeUndefined()
+    expect(cxPayload.draft_id).toBeUndefined()
+    expect(cxPayload.manual_credential).toEqual({
+      type: 'codex',
+      mode: 'json',
+      auth_json: { tokens: { access_token: 'at', refresh_token: 'rt' } },
+    })
+    expect(cxPayload.config).toEqual({
+      schedulable: false,
+      proxy_id: 'px-us-09',
+      max_sessions: 10,
+      quota_override: { daily_image_limit: 5 },
+    })
   })
 })

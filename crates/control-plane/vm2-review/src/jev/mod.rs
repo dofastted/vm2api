@@ -12,6 +12,7 @@ pub mod errors;
 pub mod fallback;
 pub mod health;
 pub mod http;
+pub mod safe_jev_feedback;
 pub mod scope;
 pub mod strike;
 pub mod usage;

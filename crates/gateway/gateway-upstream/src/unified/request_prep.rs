@@ -1943,8 +1943,9 @@ pub(super) fn make_pool_custom_directive(text: &str) -> SystemDirective {
     }
 }
 
-/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` /
-/// `target_protocol_capabilities` into `AttemptDraft.passthrough().extra_fields` for
+/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` / `native_pdf_v1` /
+/// `native_pdf_runtime_ready` / `target_protocol_capabilities` into
+/// `AttemptDraft.passthrough().extra_fields` for
 /// `GeminiCrag` / WAF.
 ///
 /// Precedence per flag: explicit `routing.json` value (including an explicit `false`) wins,
@@ -2074,6 +2075,44 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_custom_agent.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
 
+    let cap_list_has_native_pdf = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_pdf_v1")
+        });
+    let native_pdf = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_pdf_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| routing_raw.get("native_pdf_v1").and_then(Value::as_bool))
+        .or_else(|| cap_list_has_native_pdf.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_pdf_v1));
+
+    let cap_list_has_native_pdf_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_pdf_runtime_ready")
+        });
+    let native_pdf_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_pdf_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_pdf_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_pdf_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_pdf_runtime_ready));
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2084,6 +2123,16 @@ pub(super) fn populate_acp_extra_fields(
         extra.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(supported) = native_pdf {
+        extra.insert("native_pdf_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_pdf_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(ready) = native_pdf_runtime_ready {
+        extra.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
     }
     if let Some(caps) = merged_caps {
         extra.insert(
@@ -2268,10 +2317,7 @@ pub(super) fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value)
     }
 }
 
-pub(super) fn effective_api_direct_cache_ttl(
-    payload: &gateway_platform::api_direct::AnthropicApiDirectPayload,
-    fallback: ProtoCacheTtl,
-) -> ProtoCacheTtl {
+pub(super) fn effective_api_direct_cache_ttl(payload: &Value) -> ProtoCacheTtl {
     let mut saw_1h = false;
     let mut saw_5m = false;
     let mut inspect = |cc: Option<&Value>| {
@@ -2280,35 +2326,36 @@ pub(super) fn effective_api_direct_cache_ttl(
         };
         match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
             Some("1h") => saw_1h = true,
-            Some("5m") => saw_5m = true,
-            _ => {}
+            _ => saw_5m = true,
         }
     };
-    if let Some(tools) = &payload.tools {
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
         for t in tools {
             inspect(t.get("cache_control"));
         }
     }
-    if let Some(system) = &payload.system {
+    if let Some(system) = payload.get("system").and_then(Value::as_array) {
         for s in system {
             inspect(s.get("cache_control"));
         }
     }
-    for msg in &payload.messages {
-        inspect(msg.get("cache_control"));
-        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                inspect(b.get("cache_control"));
+    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            inspect(msg.get("cache_control"));
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    inspect(b.get("cache_control"));
+                }
             }
         }
     }
-    inspect(payload.cache_control.as_ref());
-    if saw_1h {
+    inspect(payload.get("cache_control"));
+    if saw_1h && !saw_5m {
         ProtoCacheTtl::OneHour
-    } else if saw_5m {
-        ProtoCacheTtl::FiveMin
     } else {
-        fallback
+        // A missing or mixed TTL cannot be charged as 1h when upstream only returns
+        // aggregate cache-creation tokens. Anthropic's documented default is 5m.
+        ProtoCacheTtl::FiveMin
     }
 }
 
@@ -2420,7 +2467,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                 let brand_scrub_eligible =
                     gateway_sanitize::anthropic::is_anthropic_managed_slot(slot_ctx)
                         && gateway_sanitize::anthropic::draft_targets_anthropic_model(draft)
-                        && !draft.facts().client_origin.is_verified_official_cc();
+                        && !slot_ctx.is_exempt_official_cc_passthrough();
                 obj.insert(
                     "anthropic_brand_scrub_eligible".to_owned(),
                     Value::Bool(brand_scrub_eligible),
@@ -2521,7 +2568,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     };
 
     // Snapshot raw segments before sanitization when eligible for `#3106` prefix caching.
-    let raw_snapshot: Option<(
+    let mut raw_snapshot: Option<(
         SanitizerChannel,
         Option<Value>,
         Option<String>,
@@ -2638,6 +2685,260 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         )
         && anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
 
+    let brand_reversible_active = matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && (anthropic_cfg.enabled
+        || anthropic_cfg.scrub_third_party_agent_headers)
+        && anthropic_cfg.replacement_mode
+            == gateway_sanitize::anthropic::BrandReplacementMode::Claude
+        && !slot_ctx.is_exempt_official_cc_passthrough();
+    let shareable_prefix = !slot_ctx.home_path_unify && !brand_reversible_active;
+
+    // Fast incremental prefix-cache path for Anthropic managed slots (`O(delta)` per turn):
+    // When `SanitizerPrefixCache` already holds confirmed `system` / `tools` / `0..reused` turns
+    // AND the session stores (`home_path_seed` / `brand_seed`) are present to mount reverse
+    // mappings into `draft.id_map`, materialize the cached prefix upfront and run the sanitizer
+    // ONLY on the newly appended tail turn(s) instead of re-scanning the entire conversation.
+    if let Some((
+        ch,
+        raw_sys,
+        sys_digest,
+        raw_tools,
+        tools_digest,
+        raw_turns,
+        turn_digests,
+        mut prepared,
+    )) = raw_snapshot.take()
+    {
+        let fast_skip_eligible = matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+        ) && slot_ctx.home_path_unify
+            && draft.home_path_seed.is_some()
+            && !slot_ctx.slot_switched
+            && !slot_ctx.session_purified
+            && !slot_ctx.slot_rewrite_required
+            && slot_ctx.tool_id_seed.is_none()
+            && (!brand_reversible_active || draft.brand_seed.is_some())
+            && draft
+                .directives()
+                .iter()
+                .all(|d| matches!(d.position, DirectivePos::Leading));
+
+        let fast_skip_plan =
+            if fast_skip_eligible {
+                let pre_turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
+                let pre_reused = pre_turn_match.matched_turn_count.min(raw_turns.len());
+                let pre_frozen_sys: Option<(Vec<SystemDirective>, Vec<usize>)> =
+                    if let (Some(raw_s), Some(hit)) =
+                        (raw_sys.as_ref(), prepared.system_hit.as_ref())
+                    {
+                        let mat = materialize_cached_segment(Some(hit), raw_s);
+                        serde_json::from_value::<Vec<SystemDirective>>(mat)
+                            .ok()
+                            .map(|dirs| (dirs, hit.gateway_injected_system_indices.to_vec()))
+                    } else {
+                        None
+                    };
+                let pre_frozen_tools: Option<Vec<FlatToolDef>> = if let (Some(raw_t), Some(hit)) =
+                    (raw_tools.as_ref(), prepared.tools_hit.as_ref())
+                {
+                    let mat = materialize_cached_segment(Some(hit), raw_t);
+                    serde_json::from_value::<Vec<FlatToolDef>>(mat).ok()
+                } else {
+                    None
+                };
+                let mut pre_frozen_prefix_items: Vec<FlatItem> = Vec::new();
+                let mut prefix_items_ok = true;
+                let mut prefix_raw_item_count = 0usize;
+                for (hit, raw_turn) in pre_turn_match
+                    .matched_turns
+                    .iter()
+                    .zip(raw_turns.iter())
+                    .take(pre_reused)
+                {
+                    let mat = materialize_cached_segment(Some(hit), &raw_turn.1);
+                    match serde_json::from_value::<Vec<FlatItem>>(mat) {
+                        Ok(mut frozen_turn) => {
+                            for (it, ttl) in frozen_turn.iter_mut().zip(raw_turn.2.iter()) {
+                                it.cache_ttl = *ttl;
+                            }
+                            prefix_raw_item_count += raw_turn.2.len();
+                            pre_frozen_prefix_items.append(&mut frozen_turn);
+                        }
+                        Err(_) => {
+                            prefix_items_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if prefix_items_ok
+                    && prefix_raw_item_count <= draft.items().len()
+                    && (pre_frozen_sys.is_some() || pre_frozen_tools.is_some() || pre_reused > 0)
+                {
+                    Some((
+                        pre_turn_match,
+                        pre_reused,
+                        pre_frozen_sys,
+                        pre_frozen_tools,
+                        pre_frozen_prefix_items,
+                        prefix_raw_item_count,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        if let Some((
+            pre_turn_match,
+            pre_reused,
+            pre_frozen_sys,
+            pre_frozen_tools,
+            mut pre_frozen_prefix_items,
+            prefix_raw_item_count,
+        )) = fast_skip_plan
+        {
+            // Capture caller CWD and `# Memory` dir from the full draft BEFORE temporarily parking cached system/turns.
+            if draft.detected_caller_cwd.is_none() {
+                draft.detected_caller_cwd = gateway_ir::extract_caller_cwd_from_draft(draft);
+            }
+            if draft.detected_client_memory_dir.is_none() {
+                draft.detected_client_memory_dir =
+                    gateway_sanitize::anthropic::detect_client_memory_dir(draft);
+            }
+            let tool_name_pairs: Vec<(String, String)> = pre_frozen_tools
+                .as_ref()
+                .map(|frozen| {
+                    draft
+                        .tools()
+                        .iter()
+                        .zip(frozen.iter())
+                        .filter(|(orig, cached)| orig.name != cached.name)
+                        .map(|(orig, cached)| (orig.name.clone(), cached.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if pre_frozen_sys.is_some() {
+                draft.directives_mut().clear();
+            }
+            if pre_frozen_tools.is_some() {
+                draft.tools_mut().clear();
+            }
+            if pre_reused > 0 {
+                draft.items_mut().drain(0..prefix_raw_item_count);
+            }
+
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
+            gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
+
+            // Reattach cached prefix segments and mount tool-name reverse mappings.
+            let mut cache = cache_mutex.lock().unwrap();
+            if let Some((frozen_dirs, origins)) = pre_frozen_sys {
+                *draft.directives_mut() = frozen_dirs;
+                draft.gateway_injected_system_indices = origins;
+            } else if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref())
+                && let Ok(san_sys) = serde_json::to_value(draft.directives())
+            {
+                let mut input = BuildSegmentRecordInput::new(s_dig, &san_sys);
+                input.raw_value = Some(raw_s);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record_with_origins(
+                    input,
+                    &draft.gateway_injected_system_indices,
+                );
+                prepared.commit_builder.set_system(rec, shareable_prefix);
+            }
+
+            if let Some(frozen_tools) = pre_frozen_tools {
+                *draft.tools_mut() = frozen_tools;
+                for (orig_name, cached_name) in tool_name_pairs {
+                    draft.id_map.record_tool_name(orig_name, cached_name);
+                }
+            } else if let (Some(raw_t), Some(t_dig)) = (raw_tools.as_ref(), tools_digest.as_deref())
+                && let Ok(san_tools) = serde_json::to_value(draft.tools())
+            {
+                let mut input = BuildSegmentRecordInput::new(t_dig, &san_tools);
+                input.raw_value = Some(raw_t);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record(input);
+                prepared.commit_builder.set_tools(rec, shareable_prefix);
+            }
+
+            let san_tail_turns = group_draft_items_by_turn(draft.items());
+            let expected_tail_count = raw_turns.len().saturating_sub(pre_reused);
+            if san_tail_turns.len() == expected_tail_count {
+                for i in 0..pre_reused {
+                    prepared
+                        .commit_builder
+                        .add_turn(Some(Arc::clone(&pre_turn_match.matched_turns[i])));
+                }
+                for (offset, (_, san_val, _)) in san_tail_turns.iter().enumerate() {
+                    let turn_idx = pre_reused + offset;
+                    let mut input = BuildSegmentRecordInput::new(&turn_digests[turn_idx], san_val);
+                    input.raw_value = Some(&raw_turns[turn_idx].1);
+                    input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                    let rec = cache.build_segment_record(input);
+                    prepared.commit_builder.add_turn(rec);
+                }
+                prepared.commit_builder.record_turn_metrics(
+                    &mut cache,
+                    pre_reused,
+                    expected_tail_count,
+                );
+            } else {
+                prepared.commit_builder.stop_turns();
+            }
+
+            if pre_reused > 0 {
+                let mut combined =
+                    Vec::with_capacity(pre_frozen_prefix_items.len() + draft.items().len());
+                combined.append(&mut pre_frozen_prefix_items);
+                combined.append(draft.items_mut());
+                *draft.items_mut() = combined;
+            }
+
+            let commit = prepared.commit_builder.build();
+            drop(cache);
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+                    draft,
+                    slot_ctx,
+                    &anthropic_cfg.thinking_signature_pool,
+                );
+            }
+            return Ok(Some((ch, commit)));
+        }
+
+        // Not eligible for fast skip: restore `raw_snapshot` for the full sanitize path below.
+        raw_snapshot = Some((
+            ch,
+            raw_sys,
+            sys_digest,
+            raw_tools,
+            tools_digest,
+            raw_turns,
+            turn_digests,
+            prepared,
+        ));
+    }
+
     // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
     match target_channel {
         TargetChannel::CcNativeCrag
@@ -2692,8 +2993,6 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     };
 
     let mut cache = cache_mutex.lock().unwrap();
-
-    let shareable_prefix = !slot_ctx.home_path_unify;
 
     // 1. System segment: lock confirmed prefix (`system_hit`) or stage newly sanitized directives.
     if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref()) {
@@ -3100,5 +3399,60 @@ pub(super) fn resolve_continuing_node_keys_for_family(
         )
     } else {
         lookup(session_id)
+    }
+}
+
+#[cfg(test)]
+mod effective_api_direct_cache_ttl_tests {
+    use super::{ProtoCacheTtl, Value, effective_api_direct_cache_ttl};
+
+    fn payload(cache_control: Value) -> Value {
+        serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 128,
+            "stream": false,
+            "cache_control": cache_control,
+        })
+    }
+
+    #[test]
+    fn final_payload_ttl_overrides_routing_fallback_and_missing_ttl_uses_five_minutes() {
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(serde_json::json!({"type": "ephemeral"}))),
+            ProtoCacheTtl::FiveMin,
+            "an outbound breakpoint without ttl uses Anthropic's 5-minute default"
+        );
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            )),
+            ProtoCacheTtl::OneHour,
+        );
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(
+                serde_json::json!({"type": "ephemeral", "ttl": "5m"})
+            )),
+            ProtoCacheTtl::FiveMin,
+        );
+    }
+
+    #[test]
+    fn mixed_outbound_breakpoint_ttls_use_the_conservative_five_minute_bucket() {
+        let payload = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "five", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                {"type": "text", "text": "one", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ]}],
+            "max_tokens": 128,
+            "stream": false,
+        });
+
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload),
+            ProtoCacheTtl::FiveMin,
+            "aggregate-only upstream usage cannot attribute mixed TTLs, so it must not overcharge"
+        );
     }
 }

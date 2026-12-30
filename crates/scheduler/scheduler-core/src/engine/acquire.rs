@@ -2059,6 +2059,7 @@ impl SchedulerEngine {
                 );
             }
             let own_continuing_node = own_stick.as_ref().map(|s| s.pinned_node.clone());
+            let own_stick_stood_in = own_stick.as_ref().is_some_and(|s| s.stood_in);
             let parent_key = self.verified_parent(req, cur_pool, now);
             let parent_stick = if own_continuing_node.is_none() && cur_pool.session_sticky_enabled {
                 parent_key.as_ref().and_then(|key| {
@@ -2633,6 +2634,7 @@ impl SchedulerEngine {
                                                     &s_key,
                                                     continuing_node.clone(),
                                                     own_continuing_node.clone(),
+                                                    stick.stood_in,
                                                     true,
                                                     wait_ms,
                                                     req_deadline,
@@ -2695,6 +2697,7 @@ impl SchedulerEngine {
                                                     &s_key,
                                                     continuing_node.clone(),
                                                     own_continuing_node.clone(),
+                                                    stick.stood_in,
                                                     true,
                                                     wait_ms,
                                                     req_deadline,
@@ -3227,6 +3230,7 @@ impl SchedulerEngine {
                         s_key,
                         continuing_node,
                         own_continuing_node,
+                        own_stick_stood_in,
                         preserve_machine_home,
                         machine_home_key: machine_home_node_key,
                         borrow_session_pin,
@@ -3299,6 +3303,7 @@ impl SchedulerEngine {
                         s_key,
                         continuing_node,
                         own_continuing_node,
+                        own_stick_stood_in,
                         preserve_machine_home: is_downgraded
                             || session_gate_overflow_node.is_some(),
                         machine_home_key: None,

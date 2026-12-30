@@ -1012,6 +1012,16 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         let up_id = draft.id_map.to_upstream_tool_id(clean_call_id);
                         fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
                     }
+                    if !is_compact {
+                        let pdf_parts = attachments
+                            .iter()
+                            .filter(|media| is_pdf_document(media))
+                            .filter_map(|media| media_to_gemini_part(media, is_crag))
+                            .collect::<Vec<_>>();
+                        if !pdf_parts.is_empty() {
+                            fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                        }
+                    }
                     push_part(
                         &mut raw_turns,
                         "user",
@@ -1022,7 +1032,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Sibling media parts in the same `user` turn (downgraded on compact)
+                    // Compact history omits attachment payloads. PDF attachments use the native
+                    // functionResponse.parts shape, while legacy media keeps its sibling shape.
                     if is_compact {
                         if !attachments.is_empty() {
                             push_part(
@@ -1033,8 +1044,10 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     } else {
                         for media in attachments {
-                            if let Some(mpart) = media_to_gemini_part(media, is_crag) {
-                                push_part(&mut raw_turns, "user", mpart);
+                            if !is_pdf_document(media) {
+                                if let Some(mpart) = media_to_gemini_part(media, is_crag) {
+                                    push_part(&mut raw_turns, "user", mpart);
+                                }
                             }
                         }
                     }
@@ -1996,6 +2009,15 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
         }
     }
     Some(part)
+}
+
+fn is_pdf_document(media: &FlatMedia) -> bool {
+    media.kind == MediaKind::Document
+        && media
+            .media_type
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
 }
 
 fn ensure_thought_parts_first(parts: &mut Vec<Value>) {
@@ -3562,6 +3584,7 @@ pub struct GeminiUpstreamEventDecoder {
     saw_finish_reason: bool,
     saw_terminal_error: bool,
     pending_finish_reason: Option<String>,
+    last_raw_finish_reason: Option<String>,
     emitted_stop: bool,
     cum_prompt_tokens: u64,
     cum_candidates_tokens: u64,
@@ -3650,6 +3673,10 @@ impl GeminiUpstreamEventDecoder {
 
     pub fn last_error_json(&self) -> Option<&str> {
         self.last_error_json.as_deref()
+    }
+
+    pub fn last_raw_finish_reason(&self) -> Option<&str> {
+        self.last_raw_finish_reason.as_deref()
     }
 
     pub fn observed_tool_calls(&self) -> &[GeminiObservedToolCall] {
@@ -4054,6 +4081,7 @@ impl GeminiUpstreamEventDecoder {
         //    so any trailing usage-only `usageMetadata` frame precedes `Stop` for downstream encoders.
         if let Some(fr) = frame_finish_reason {
             self.saw_finish_reason = true;
+            self.last_raw_finish_reason = Some(fr.clone());
             if !self.emitted_stop {
                 self.pending_finish_reason = Some(fr);
             }

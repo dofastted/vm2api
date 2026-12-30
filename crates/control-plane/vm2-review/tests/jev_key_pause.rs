@@ -52,6 +52,7 @@ impl JudgeTransport for Judge {
             Ok(JudgeReply::Ok {
                 status: 200,
                 body: serde_json::to_vec(&serde_json::json!({ "answers": answers })).unwrap(),
+                request_id: None,
             })
         })
     }

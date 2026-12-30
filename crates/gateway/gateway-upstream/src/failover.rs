@@ -489,6 +489,7 @@ pub struct FailoverRunner {
     gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     session_home_paths: Arc<crate::unified::SessionHomePathStore>,
+    session_brands: Arc<crate::unified::SessionBrandStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
@@ -718,6 +719,7 @@ impl FailoverRunner {
             ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
+            session_brands: Arc::new(crate::unified::SessionBrandStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
@@ -1205,6 +1207,10 @@ impl FailoverRunner {
         &self.session_home_paths
     }
 
+    pub fn session_brands(&self) -> &Arc<crate::unified::SessionBrandStore> {
+        &self.session_brands
+    }
+
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
         &self.gemini_session_presets
     }
@@ -1530,9 +1536,11 @@ pub fn emit_sideband_observability(
                 error_class: error_class.map(str::to_owned),
                 summary_json,
                 inbound_body_json: if session_key.is_some_and(|s| s.starts_with("audio-probe-")) {
-                    crate::codex_degraded::redact_probe_audio(body)
+                    crate::debug_log::redact_pdf_payloads(
+                        &crate::codex_degraded::redact_probe_audio(body),
+                    )
                 } else {
-                    body.clone()
+                    crate::debug_log::redact_pdf_payloads(body)
                 },
                 created_at: row.created_at.clone(),
             });

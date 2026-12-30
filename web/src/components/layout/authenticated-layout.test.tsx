@@ -238,6 +238,7 @@ describe('authenticated console navigation', () => {
     const html = renderToStaticMarkup(<AuthenticatedLayout />)
     expect(html).toContain('AFO 协同后端模式')
     expect(html).toContain('crag-debian13')
+    expect(html).toContain('max-md:hidden')
   })
 
   it('configures SidebarInset with min-w-0, pt-safe, and dvh viewport sizing', () => {

@@ -15,6 +15,8 @@ use super::{
     target_channel_auth_method, target_channel_via,
 };
 
+use super::billing_and_logging::cache_ttl_for_pricing;
+
 /// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
 /// `vm2api:live:req:{id}`), mirroring Node `RequestLogger` + legacy `failover::InflightGuard`.
 /// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
@@ -915,6 +917,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         Option<String>,
     );
     let mut billed_snapshot: Option<BilledSnapshot> = None;
+    let mut cache_metadata = None;
     let mut billing_pending: Option<(BillingDelta, bool)> = None;
 
     if let Some(b) = billing {
@@ -962,7 +965,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 cache_creation_tokens: cache_total,
                 cache_creation_5m_tokens: cache_5m,
                 cache_creation_1h_tokens: cache_1h,
-                cache_ttl: b.cache_ttl,
+                cache_ttl: cache_ttl_for_pricing(b.cache_ttl, cache_5m, cache_1h),
                 web_search_requests: extra.web_search_requests,
                 speed: b.fast_mode.then(|| "fast".to_owned()),
                 service_tier: effective_service_tier.map(str::to_owned),
@@ -972,7 +975,9 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                     via: Some(channel_via.to_owned()),
                     auth_method: target_channel_auth_method(b.target_channel).map(str::to_owned),
                 },
+                openai_write: usage.openai_write,
             };
+            cache_metadata = super::billing_and_logging::with_openai_cache(None, &usage);
             let mut cost = b.price_catalog.calculate_cost(
                 up_model_str,
                 &pricing_in,
@@ -1091,6 +1096,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
     {
         row.input_tokens = in_tok as i64;
         row.output_tokens = out_tok as i64;
+        row.intercept = cache_metadata;
         row.cache_read_tokens = cache_read as i64;
         row.cache_creation_tokens = Some(cache_total as i64);
         row.cache_creation_5m_tokens = cost.cache_creation_5m_tokens as i64;

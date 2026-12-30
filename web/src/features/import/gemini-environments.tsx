@@ -440,6 +440,8 @@ export type GeminiInventory = {
 const CRAG_LICENSE_SANDBOX_CODES = new Set([
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
+  'gemini_crag_host_dir_permission_denied',
+  'gemini_crag_host_dir_missing',
 ])
 
 /** Host FD exhaustion (EMFILE/ENFILE) — not a seat/license binding problem. */
@@ -463,6 +465,10 @@ const OAUTH_ISSUES = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
+  gemini_crag_host_dir_permission_denied:
+    '宿主机沙箱无权访问 CRAGGemini 公共授权目录，请保持 data/private 私有权限并同步最新 Gemini 宿主脚本后重试。',
+  gemini_crag_host_dir_missing:
+    '宿主机 CRAGGemini 公共授权目录缺失或无效，请前往「设置 › Google › 宿主」诊断修复。',
 }
 
 export function GeminiStartupStatus({
@@ -1605,6 +1611,7 @@ export function GeminiLogin({
   const [connected, setConnected] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [loggedIn, setLoggedIn] = useState(false)
+  const [credentialStepStarted, setCredentialStepStarted] = useState(false)
   // After the login frame the panel shows the onboarding progress instead of the terminal.
   const [onboarding, setOnboarding] = useState<{
     initial: GeminiOnboarding | null
@@ -1617,6 +1624,7 @@ export function GeminiLogin({
     if (!authUrl) return
     if (await copyText(authUrl)) {
       setCopyState('copied')
+      setCredentialStepStarted(true)
       toast.success('已复制授权链接')
     } else {
       setCopyState('failed')
@@ -1627,7 +1635,9 @@ export function GeminiLogin({
   const handleSubmitCode = () => {
     const parsed = loginAuthCode(codeInput, 'gemini')
     if (!parsed) {
-      setCodeError('请输入有效的 Google 授权码或完整回调链接')
+      setCodeError(
+        '授权码格式不正确，请粘贴 Google 回调链接中的 code，或粘贴完整回调链接'
+      )
       return
     }
     if (!terminalRef.current?.paste(parsed)) {
@@ -1636,6 +1646,7 @@ export function GeminiLogin({
     }
     setCodeError(null)
     setCodeInput('')
+    setCredentialStepStarted(true)
     setSubmitted(true)
     toast.success('授权码已回填到 agy CLI 终端，等待登录完成')
   }
@@ -1647,7 +1658,22 @@ export function GeminiLogin({
     setCopyState(null)
     setSubmitted(false)
     setLoggedIn(false)
+    setCredentialStepStarted(false)
   }
+
+  const loginStep = loggedIn
+    ? 4
+    : credentialStepStarted || submitted || codeInput.trim()
+      ? 3
+      : authUrl
+        ? 2
+        : 1
+  const loginStepLabels = [
+    '准备中',
+    '打开链接登录',
+    '粘贴回调链接或授权码',
+    '完成',
+  ]
 
   if (onboarding) {
     return (
@@ -1672,9 +1698,29 @@ export function GeminiLogin({
     <div data-gemini-cli-login='' className='space-y-3'>
       <p className='text-xs text-muted-foreground'>
         在隔离沙箱中运行 <span className='font-mono'>agy</span> CLI 终端完成
-        Google OAuth
-        授权：终端输出授权链接后在浏览器打开登录，再把回调链接或授权码回填回终端。
+        Google OAuth 授权。系统会自动选择 Google
+        登录并生成链接，遇到无法识别的页面会停下等待你的操作。
       </p>
+      <ol
+        aria-label='Google 授权进度'
+        data-gemini-login-step={loginStep}
+        className='grid grid-cols-2 gap-2 text-xs sm:grid-cols-4'
+      >
+        {loginStepLabels.map((label, index) => {
+          const step = index + 1
+          const active = step === loginStep
+          const complete = step < loginStep
+          return (
+            <li
+              key={label}
+              className={`rounded-md border px-2 py-1.5 ${active ? 'border-primary bg-primary/10 text-foreground' : complete ? 'border-border/80 text-muted-foreground' : 'border-border/50 text-muted-foreground/70'}`}
+              aria-current={active ? 'step' : undefined}
+            >
+              {step}. {label}
+            </li>
+          )
+        })}
+      </ol>
       {oauthBlockedReason ? (
         <p role='alert' className='text-xs text-destructive'>
           {oauthBlockedReason}
@@ -1687,7 +1733,7 @@ export function GeminiLogin({
       ) : null}
 
       {authUrl ? (
-        <div className='space-y-2 rounded-md border border-border/80 bg-background/80 p-3'>
+        <div className='space-y-2 rounded-md border border-primary/50 bg-primary/5 p-3'>
           <Label htmlFor={`gemini-auth-url-${environmentId}`}>
             Google 授权链接
           </Label>
@@ -1713,7 +1759,12 @@ export function GeminiLogin({
               {copyState === 'copied' ? '已复制链接' : '复制链接'}
             </Button>
             <Button asChild size='sm' variant='outline'>
-              <a href={authUrl} target='_blank' rel='noreferrer'>
+              <a
+                href={authUrl}
+                target='_blank'
+                rel='noreferrer'
+                onClick={() => setCredentialStepStarted(true)}
+              >
                 <ExternalLink className='size-4' aria-hidden='true' />
                 打开 Google 授权页
               </a>
@@ -1727,7 +1778,11 @@ export function GeminiLogin({
             <p role='alert' className='text-xs text-destructive'>
               复制失败，请选中上方输入框中的链接手动复制。
             </p>
-          ) : null}
+          ) : (
+            <p role='status' className='text-xs text-muted-foreground'>
+              请在使用此环境绑定代理的浏览器中打开链接。登录完成后回到此页面，粘贴回调链接或授权码。
+            </p>
+          )}
         </div>
       ) : canStart ? (
         <p role='status' className='text-xs text-muted-foreground'>
@@ -1760,6 +1815,7 @@ export function GeminiLogin({
             className='min-w-0 flex-1 font-mono text-xs'
             onChange={(event) => {
               setCodeInput(event.target.value)
+              if (event.target.value.trim()) setCredentialStepStarted(true)
               setCodeError(null)
             }}
           />
@@ -1814,12 +1870,25 @@ export function GeminiLogin({
             onAuthUrl={(url) => {
               if (url) {
                 setAuthUrl(url)
+                setCredentialStepStarted(false)
                 setSubmitted(false)
               }
             }}
+            onAuthError={(message) => {
+              setSubmitted(false)
+              setCodeError(message)
+            }}
             onConnectionChange={(next) => {
               setConnected(next)
-              if (!next) setSubmitted(false)
+              if (!next) {
+                if (connected && !loggedIn)
+                  setCodeError(
+                    (previous) =>
+                      previous ||
+                      '授权终端已断开，当前链接可能已过期。请点击“重启终端”生成新链接后再试'
+                  )
+                setSubmitted(false)
+              }
             }}
             onLogin={(result) => {
               setSubmitted(false)

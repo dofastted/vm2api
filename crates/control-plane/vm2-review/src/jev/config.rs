@@ -44,9 +44,22 @@ const RULE_MAX: usize = 60;
 pub(crate) const SCOPE_LIST_MAX: usize = 200;
 const KEY_MAX: usize = 999;
 const QUESTION_MAX: usize = 24;
+const SAFE_JEV_FEEDBACK_KEY_MAX: usize = 200;
+
+pub const SAFE_JEV_PROVIDER: &str = "safe_jev";
+pub const SAFE_JEV_HOST: &str = "jevtest.tersemind.cn";
+pub const SAFE_JEV_DEFAULT_BASE_URL: &str = "https://jevtest.tersemind.cn";
+pub const SAFE_JEV_FEEDBACK_ENDPOINT: &str = "https://jevtest.tersemind.cn/v1/feedbacks";
+pub const SAFE_JEV_DEFAULT_MODEL: &str = "M84";
+pub const SAFE_JEV_MAX_QUESTIONS: usize = 16;
+pub const SAFE_JEV_CONSENT_VERSION: &str = "safe-jev-test-v1";
+pub const SAFE_JEV_CONSENT_TEXT: &str = "Safe-JEV 为第三方测试判定服务，启用前请确认：\n\
+1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n\
+2. 开启回传后，Safe-JEV 判定放行但被上游因内容策略拒绝的请求，会将脱敏后的完整对话、系统提示、工具内容与上游报错发送给对方，对方会保存并用于模型训练。\n\
+3. 已发送的数据无法撤回。";
 
 /// `POLICY_PROVIDERS` (id, label, default_model, default_base_url).
-pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 3] = [
+pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 4] = [
     ("jev", "Jev", "jev-latest", "https://api.typesafe.ai"),
     ("laya", "Laya", "", "http://127.0.0.1:8000"),
     (
@@ -55,7 +68,173 @@ pub const POLICY_PROVIDERS: [(&str, &str, &str, &str); 3] = [
         "english",
         "http://127.0.0.1:8000",
     ),
+    (
+        SAFE_JEV_PROVIDER,
+        "Safe-JEV（测试用）",
+        SAFE_JEV_DEFAULT_MODEL,
+        SAFE_JEV_DEFAULT_BASE_URL,
+    ),
 ];
+
+/// Safe-JEV consent & upstream-rejection feedback settings (stored inside `jev_intercept`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafeJevConfig {
+    pub consent_accepted: bool,
+    pub consent_version: JsString,
+    pub feedback_enabled: bool,
+    pub feedback_api_key_ids: Vec<JsString>,
+}
+
+impl SafeJevConfig {
+    pub fn is_default(&self) -> bool {
+        !self.consent_accepted
+            && self.consent_version.is_empty()
+            && !self.feedback_enabled
+            && self.feedback_api_key_ids.is_empty()
+    }
+
+    pub fn has_valid_consent(&self) -> bool {
+        self.consent_accepted && eq_str(&self.consent_version, SAFE_JEV_CONSENT_VERSION)
+    }
+
+    pub fn to_stored_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("consent_accepted", Value::Bool(self.consent_accepted));
+        o.set(
+            "consent_version",
+            Value::String(self.consent_version.clone()),
+        );
+        o.set("feedback_enabled", Value::Bool(self.feedback_enabled));
+        o.set("feedback_api_key_ids", str_arr(&self.feedback_api_key_ids));
+        Value::Object(o)
+    }
+
+    pub fn to_public_value(&self) -> Value {
+        let mut o = Object::new();
+        o.set("consent_accepted", Value::Bool(self.consent_accepted));
+        o.set(
+            "consent_version",
+            Value::String(self.consent_version.clone()),
+        );
+        o.set("consent_required_version", s(SAFE_JEV_CONSENT_VERSION));
+        o.set("consent_text", s(SAFE_JEV_CONSENT_TEXT));
+        o.set("feedback_enabled", Value::Bool(self.feedback_enabled));
+        o.set("feedback_api_key_ids", str_arr(&self.feedback_api_key_ids));
+        o.set(
+            "feedback_api_key_count",
+            Value::Number(self.feedback_api_key_ids.len() as f64),
+        );
+        Value::Object(o)
+    }
+}
+
+/// Returns `true` if `url` points at the Safe-JEV test host (`jevtest.tersemind.cn`).
+/// Used for consent and question-limit enforcement (catches both `http` and `https`).
+pub fn is_safe_jev_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(SAFE_JEV_HOST))
+}
+
+/// Strict host check for attributing a judge verdict as a Safe-JEV pass and enabling feedback:
+/// requires `https://jevtest.tersemind.cn` (default port, no userinfo).
+pub fn is_safe_jev_verdict_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(SAFE_JEV_HOST))
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+fn is_safe_jev_key_line(line: &str) -> bool {
+    let (base, _) = split_key_line(&w(line));
+    !base.is_empty() && is_safe_jev_url(&lossy(&base))
+}
+
+fn targets_use_safe_jev(base: Option<&Value>, keys: &Value, endpoints: Option<&Value>) -> bool {
+    let url_is_safe = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|u| is_safe_jev_url(&lossy(u)))
+    };
+    let keys_use_safe = |row: &Value| match row.get("api_keys") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .any(|k| k.as_str().is_some_and(|s| is_safe_jev_key_line(&lossy(s)))),
+        _ => row
+            .get("api_key")
+            .and_then(Value::as_str)
+            .is_some_and(|s| is_safe_jev_key_line(&lossy(s))),
+    };
+    url_is_safe(base)
+        || keys_use_safe(keys)
+        || endpoints.and_then(Value::as_array).is_some_and(|rows| {
+            rows.iter()
+                .any(|row| url_is_safe(row.get("base_url")) || keys_use_safe(row))
+        })
+}
+
+fn normalize_safe_jev_config(raw: Option<&Value>) -> SafeJevConfig {
+    let Some(Value::Object(o)) = raw else {
+        return SafeJevConfig::default();
+    };
+    let consent_accepted = is_true(o.get("consent_accepted"));
+    let raw_version = slice_head(trim(&string_or_empty(o.get("consent_version"))), 64).to_vec();
+    let consent_version = if !consent_accepted {
+        Vec::new()
+    } else {
+        raw_version
+    };
+    let mut feedback_api_key_ids: Vec<JsString> = Vec::new();
+    if let Some(list) = o.get("feedback_api_key_ids").and_then(Value::as_array) {
+        for item in list {
+            let id = slice_head(trim(&string_or_empty(Some(item))), 128).to_vec();
+            if id.is_empty()
+                || feedback_api_key_ids.contains(&id)
+                || feedback_api_key_ids.len() >= SAFE_JEV_FEEDBACK_KEY_MAX
+            {
+                continue;
+            }
+            feedback_api_key_ids.push(id);
+        }
+    }
+    let feedback_enabled = consent_accepted
+        && eq_str(&consent_version, SAFE_JEV_CONSENT_VERSION)
+        && is_true(o.get("feedback_enabled"));
+    SafeJevConfig {
+        consent_accepted,
+        consent_version,
+        feedback_enabled,
+        feedback_api_key_ids,
+    }
+}
+
+fn merge_safe_jev_patch(current: Option<&Value>, patch: Option<&Value>) -> Value {
+    let mut base = match current {
+        Some(Value::Object(o)) => o.clone(),
+        _ => Object::new(),
+    };
+    if let Some(Value::Object(p)) = patch {
+        for (k, v) in p.iter() {
+            base.set_units(k.clone(), v.clone());
+        }
+        if matches!(p.get("consent_accepted"), Some(Value::Bool(false))) {
+            base.set("consent_version", s(""));
+            if !p.has("feedback_enabled") {
+                base.set("feedback_enabled", Value::Bool(false));
+            }
+        }
+    }
+    Value::Object(base)
+}
 
 /// `JEV_ACCOUNT_TYPES`.
 const ACCOUNT_TYPES: [(&str, &str); 5] = [
@@ -580,6 +759,10 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     if let Some(fb) = normalize_fallback_value(get(raw, "fallback")) {
         o.set("fallback", fb);
     }
+    let safe_jev = normalize_safe_jev_config(get(raw, "safe_jev"));
+    if !safe_jev.is_default() {
+        o.set("safe_jev", safe_jev.to_stored_value());
+    }
     Value::Object(o)
 }
 
@@ -619,6 +802,7 @@ pub struct JevConfig {
     pub patterns: Vec<JsString>,
     pub rules: Option<Vec<HardRule>>,
     pub fallback: Option<JevFallbackConfig>,
+    pub safe_jev: SafeJevConfig,
 }
 
 fn strs_of(v: Option<&Value>) -> Vec<JsString> {
@@ -700,6 +884,7 @@ impl JevConfig {
             patterns: strs_of(v.get("patterns")),
             rules,
             fallback: parse_fallback_config(v),
+            safe_jev: normalize_safe_jev_config(v.get("safe_jev")),
         }
     }
 
@@ -826,6 +1011,16 @@ pub fn policy_models_url(base_url: &[u16]) -> JsString {
     }
     base.extend(w("/v1/models"));
     base
+}
+
+/// Returns the fixed HTTPS Safe-JEV `/v1/feedbacks` endpoint only when `base_url` strictly
+/// targets `https://jevtest.tersemind.cn`; never derives a feedback URL for any other host.
+pub fn safe_jev_feedback_url(base_url: &[u16]) -> JsString {
+    if is_safe_jev_verdict_url(&lossy(base_url)) {
+        w(SAFE_JEV_FEEDBACK_ENDPOINT)
+    } else {
+        Vec::new()
+    }
 }
 
 /// `parsePolicyModels(payload)`.
@@ -959,6 +1154,10 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     if let Some(fb) = public_fallback_value(&c) {
         o.set("fallback", fb);
     }
+    o.set(
+        "safe_jev",
+        normalize_safe_jev_config(c.get("safe_jev")).to_public_value(),
+    );
     let mut defaults = Object::new();
     defaults.set("safety_instruction", s(""));
     defaults.set("question_ids", str_arr(&b.question_ids()));
@@ -1068,7 +1267,7 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
                 .is_some_and(|s| eq_str(s, p.0))
         })
     {
-        problems.push(w("provider 只能是 jev、laya、modernbert"));
+        problems.push(w("provider 只能是 jev、laya、modernbert、safe_jev"));
     }
     let base = o.get("base_url");
     if has(o, "base_url") && !matches!(base, Some(Value::Null | Value::String(_))) {
@@ -1248,7 +1447,139 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     if has(o, "fallback") {
         validate_fallback_patch(o.get("fallback"), &mut problems);
     }
+    if has(o, "safe_jev") {
+        validate_safe_jev_patch(
+            o.get("safe_jev"),
+            current.and_then(|c| c.get("safe_jev")),
+            &mut problems,
+        );
+    }
+    // Safe-JEV consent & 16-question limit validation over the effective config.
+    let effective_keys = if has(o, "api_keys") || has(o, "api_key") {
+        body
+    } else {
+        current.unwrap_or(body)
+    };
+    let effective_targets_safe_jev = targets_use_safe_jev(
+        effective("base_url"),
+        effective_keys,
+        effective("endpoints"),
+    );
+    let effective_uses_safe_jev =
+        provider_of(effective("provider")).0 == SAFE_JEV_PROVIDER || effective_targets_safe_jev;
+    let merged_safe_jev_val =
+        merge_safe_jev_patch(current.and_then(|c| c.get("safe_jev")), o.get("safe_jev"));
+    let effective_safe_jev = normalize_safe_jev_config(Some(&merged_safe_jev_val));
+    let requested_feedback = match merged_safe_jev_val.get("feedback_enabled") {
+        Some(Value::Bool(v)) => *v,
+        _ => false,
+    };
+    if is_true(effective("enabled"))
+        && effective_uses_safe_jev
+        && !effective_safe_jev.has_valid_consent()
+    {
+        problems.push(w(
+            "启用 Safe-JEV 前必须阅读说明并确认同意数据外发与遥测条款",
+        ));
+    }
+    if requested_feedback
+        && (!effective_targets_safe_jev || !effective_safe_jev.has_valid_consent())
+    {
+        problems.push(w(
+            "开启 Safe-JEV 回传前必须配置 Safe-JEV 地址并确认同意说明",
+        ));
+    }
+    if effective_uses_safe_jev {
+        let mut q_holder = Object::new();
+        if let Some(qs) = effective("questions") {
+            q_holder.set("questions", qs.clone());
+        }
+        if let Some(qids) = effective("question_ids") {
+            q_holder.set("question_ids", qids.clone());
+        }
+        let eff_questions = normalize_questions(b, &Value::Object(q_holder));
+        let asked = questions_for(b, &eff_questions, effective("safety_instruction"));
+        if asked.len() > SAFE_JEV_MAX_QUESTIONS {
+            problems.push(fmt(format!(
+                "Safe-JEV 单次最多支持 {SAFE_JEV_MAX_QUESTIONS} 题，请减少启用题目数"
+            )));
+        }
+    }
     problems
+}
+
+fn validate_safe_jev_patch(
+    val: Option<&Value>,
+    current: Option<&Value>,
+    problems: &mut Vec<JsString>,
+) {
+    let Some(v) = val else {
+        return;
+    };
+    if matches!(v, Value::Null) {
+        return;
+    }
+    let Value::Object(o) = v else {
+        problems.push(w("safe_jev 必须是对象"));
+        return;
+    };
+    for key in ["consent_accepted", "feedback_enabled"] {
+        if has(o, key) && !matches!(o.get(key), Some(Value::Bool(_))) {
+            problems.push(fmt(format!("safe_jev.{key} 必须是布尔")));
+        }
+    }
+    let mut version_problem = false;
+    if has(o, "consent_version") {
+        match o.get("consent_version") {
+            Some(Value::String(ver)) => {
+                let trimmed = trim(ver);
+                if trimmed.len() > 64 {
+                    problems.push(w("safe_jev.consent_version 过长"));
+                    version_problem = true;
+                } else if !trimmed.is_empty() && !eq_str(trimmed, SAFE_JEV_CONSENT_VERSION) {
+                    problems.push(w(
+                        "safe_jev.consent_version 版本不匹配，请重新阅读并确认说明",
+                    ));
+                    version_problem = true;
+                }
+            }
+            Some(Value::Null) => {}
+            _ => {
+                problems.push(w("safe_jev.consent_version 必须是字符串"));
+                version_problem = true;
+            }
+        }
+    }
+    if matches!(o.get("consent_accepted"), Some(Value::Bool(true))) && !version_problem {
+        let effective_ver = if has(o, "consent_version") {
+            o.get("consent_version")
+        } else {
+            current.and_then(|c| c.get("consent_version"))
+        };
+        let valid_ver = matches!(
+            effective_ver,
+            Some(Value::String(ver)) if eq_str(trim(ver), SAFE_JEV_CONSENT_VERSION)
+        );
+        if !valid_ver {
+            problems.push(w(
+                "safe_jev.consent_version 缺失或版本不匹配，请重新阅读并确认说明",
+            ));
+        }
+    }
+    if has(o, "feedback_api_key_ids") {
+        match o.get("feedback_api_key_ids") {
+            Some(Value::Array(list)) if list.len() <= SAFE_JEV_FEEDBACK_KEY_MAX => {
+                if list.iter().any(|item| {
+                    !matches!(item, Value::String(id) if !trim(id).is_empty() && trim(id).len() <= 128)
+                }) {
+                    problems.push(w("safe_jev.feedback_api_key_ids 只能是非空 Key ID 字符串"));
+                }
+            }
+            _ => problems.push(fmt(format!(
+                "safe_jev.feedback_api_key_ids 最多 {SAFE_JEV_FEEDBACK_KEY_MAX} 项"
+            ))),
+        }
+    }
 }
 
 /// The `endpoints` part of `validateJevPatch`. An empty list is accepted: the policy page sends
@@ -1507,6 +1838,22 @@ pub fn apply_jev_patch(
     } else if let Some(cur_fb) = cur.get("fallback") {
         if let Some(fb) = normalize_fallback_value(Some(cur_fb)) {
             merged.set("fallback", fb);
+        }
+    }
+    if patch.has("safe_jev") {
+        let merged_sj = merge_safe_jev_patch(cur.get("safe_jev"), patch.get("safe_jev"));
+        let norm_sj = normalize_safe_jev_config(Some(&merged_sj));
+        if norm_sj.is_default() {
+            merged.remove("safe_jev");
+        } else {
+            merged.set("safe_jev", norm_sj.to_stored_value());
+        }
+    } else if let Some(cur_sj) = cur.get("safe_jev") {
+        let norm_sj = normalize_safe_jev_config(Some(cur_sj));
+        if norm_sj.is_default() {
+            merged.remove("safe_jev");
+        } else {
+            merged.set("safe_jev", norm_sj.to_stored_value());
         }
     }
     let next = normalize_jev_config(b, Some(&Value::Object(merged)));

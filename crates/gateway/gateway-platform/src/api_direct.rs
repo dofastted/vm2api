@@ -24,7 +24,7 @@ use gateway_ir::{
     AttemptDraft, CacheTtl, CanonicalStreamError, DirectiveOrigin, DirectivePos, DirectiveRole,
     FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, InlineToolOp,
     MediaKind, MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective,
-    ThinkingMode, ToolChoice, VendorProto, VendorSignature,
+    ThinkingMode, ToolChoice, VendorProto, VendorSignature, WireProtocol,
 };
 use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
@@ -1715,6 +1715,17 @@ pub enum OpenAiDirectWireMode {
     Responses,
 }
 
+fn prompt_cache_key_for_slot(draft: &AttemptDraft, ctx: &SlotContext) -> Option<String> {
+    let key = draft.passthrough().prompt_cache_key.as_ref()?;
+    if (ctx.slot_switched || ctx.session_purified)
+        && !ctx.slot_id.is_empty()
+        && !key.starts_with(ctx.slot_id.as_str())
+    {
+        return Some(format!("{}:{key}", ctx.slot_id));
+    }
+    Some(key.clone())
+}
+
 /// Extended standard OpenAI `/v1/responses` payload carrying `store`, structured output `text`,
 /// and session fields while preserving full C2 parameter fidelity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1778,6 +1789,10 @@ pub enum OpenAiApiDirectPayload {
         response_format: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        store: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_key: Option<String>,
         stream: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         stream_options: Option<Value>,
@@ -1877,6 +1892,12 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     || draft
                         .passthrough()
                         .extra_fields
+                        .get("x_max_tokens_field")
+                        .and_then(Value::as_str)
+                        == Some("max_completion_tokens")
+                    || draft
+                        .passthrough()
+                        .extra_fields
                         .contains_key("max_completion_tokens");
                 let (max_tokens, max_completion_tokens) = if prefer_max_completion_tokens {
                     let mct = draft
@@ -1910,6 +1931,19 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 let service_tier = crate::sanitize_openai_direct_service_tier(
                     draft.params().service_tier.as_deref(),
                 );
+                let chat_inbound = draft.facts().inbound_proto == WireProtocol::OpenAiChat;
+                let store = chat_inbound
+                    .then(|| {
+                        draft
+                            .passthrough()
+                            .extra_fields
+                            .get("store")
+                            .and_then(Value::as_bool)
+                    })
+                    .flatten();
+                let prompt_cache_key = chat_inbound
+                    .then(|| prompt_cache_key_for_slot(draft, ctx))
+                    .flatten();
 
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
@@ -1928,6 +1962,8 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                         .as_ref()
                         .and_then(normalize_openai_chat_response_format),
                     service_tier,
+                    store,
+                    prompt_cache_key,
                     stream,
                     stream_options,
                 };
@@ -1974,17 +2010,7 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 } else {
                     draft.passthrough().previous_response_id.clone()
                 };
-                let prompt_cache_key = if switched_or_purified {
-                    draft.passthrough().prompt_cache_key.as_ref().map(|k| {
-                        if !ctx.slot_id.is_empty() && !k.starts_with(ctx.slot_id.as_str()) {
-                            format!("{}:{k}", ctx.slot_id)
-                        } else {
-                            k.clone()
-                        }
-                    })
-                } else {
-                    draft.passthrough().prompt_cache_key.clone()
-                };
+                let prompt_cache_key = prompt_cache_key_for_slot(draft, ctx);
 
                 let has_extended_fields = text.is_some()
                     || store.is_some()
@@ -3639,6 +3665,8 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
         .and_then(Value::as_u64)
         .or_else(|| usage.get("cache_write_tokens").and_then(Value::as_u64))
         .or_else(|| usage.get("cache_creation_tokens").and_then(Value::as_u64));
+    let openai_write = gateway_ir::OpenAiCacheWrite::from_details(p_details, open_write);
+    let open_write = open_write.or_else(|| openai_write.and_then(|w| w.sum()));
 
     let anthropic_disjoint_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
     let anthropic_disjoint_write = usage
@@ -3686,6 +3714,7 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
         input_tokens: uncached_input,
         output_tokens: completion_tokens,
         cache_read_input_tokens: cache_read,
+        openai_write,
         cache_creation_input_tokens: cache_write,
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,

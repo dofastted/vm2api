@@ -359,7 +359,7 @@ pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     CodexResponseOwner, GeminiConversationLineageStore, GeminiSessionAcp, GeminiSessionPresetStore,
     GeminiSystemPrefixAffinityStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
-    NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata,
+    NonResumableToolContinuationStore, PreviousResponseStore, ResponseMetadata, SessionBrandStore,
     SessionHomePathStore, ToolContinuationBlockReason,
 };
 pub(crate) use session_stores::{
@@ -1794,6 +1794,7 @@ impl FailoverRunner {
                 match self
                     .normalize_and_materialize_request(
                         &parsed_inbound,
+                        target_channel,
                         &ctx.headers,
                         previous_metadata.as_ref(),
                         materialize_images_cfg,
@@ -1844,10 +1845,13 @@ impl FailoverRunner {
                             let _ =
                                 guard.release_aborted(Some("prompt_translation_rejected".into()));
                         }
-                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                            inbound_proto,
-                            &err,
-                        )));
+                        let rendered = write_error_as(inbound_proto, &err);
+                        let rendered = if err.status == 400 && !err.retryable {
+                            with_no_retry_header(rendered)
+                        } else {
+                            rendered
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                     Err(attempt_prep::Step2NormalizeAbort::PreDeadline(err)) => {
                         if let Some(hb) = lease_heartbeat_guard.as_mut() {
@@ -2197,6 +2201,7 @@ impl FailoverRunner {
                     session_acp,
                     mut pending_sanitizer_commit,
                     mut pending_home_path_commit,
+                    mut pending_brand_commit,
                     attempt_continuation_call_ids,
                     attempt_base_gemini_conv_id,
                     attempt_routed_gemini_conv_id,
@@ -2275,10 +2280,13 @@ impl FailoverRunner {
                         if let Some((guard, _)) = active_lease.take() {
                             let _ = guard.release_aborted(Some(abort_reason.into()));
                         }
-                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                            inbound_proto,
-                            &err,
-                        )));
+                        let rendered = write_error_as(inbound_proto, &err);
+                        let rendered = if err.status == 400 && !err.retryable {
+                            with_no_retry_header(rendered)
+                        } else {
+                            rendered
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                 };
 
@@ -2415,6 +2423,18 @@ impl FailoverRunner {
                                     guard.release_aborted(Some("client_invalid_request".into()));
                             }
                             let msg = proto_err.to_string();
+                            tracing::warn!(
+                                request_id = %ctx.request_id,
+                                node_key = %node.node_key,
+                                account_id = %slot_ctx.account_id,
+                                channel = ?target_channel,
+                                slot_switched = sticky_switched,
+                                session_purified,
+                                stood_in = acquired.stood_in,
+                                sticky_generation = acquired.sticky_generation,
+                                error = %msg,
+                                "pre-dispatch protocol/draft rejection (400)"
+                            );
                             let err = CanonicalStreamError {
                                 is_context_length_exceeded: is_context_length_exceeded_message(
                                     &msg,
@@ -4073,6 +4093,35 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                     }
 
+                    if !canonical.retryable
+                        && !image_blocked
+                        && !audio_unsupported
+                        && !crag_local_validation
+                        && refusal::is_safe_jev_non_2xx_policy_rejection(
+                            up_status.as_u16(),
+                            Some(canonical.code.as_str()),
+                            &err_text,
+                            class.refusal,
+                            canonical.is_context_length_exceeded,
+                        )
+                    {
+                        refusal::report_safe_jev_policy_rejection(
+                            self.pre_dispatch().as_ref(),
+                            &ctx,
+                            inbound_proto,
+                            risk_platform,
+                            target_channel,
+                            up_status.as_u16(),
+                            inbound_body_json_arc.as_ref(),
+                            &ctx.raw_body,
+                            gateway_risk::FeedbackJsonInput::RawErrorText {
+                                code: canonical.code.to_string(),
+                                text: err_text.clone(),
+                            },
+                            err_text.len(),
+                        );
+                    }
+
                     if up_status == StatusCode::BAD_REQUEST
                         && !image_blocked
                         && !audio_unsupported
@@ -4456,6 +4505,12 @@ impl FailoverRunner {
                                     self.session_home_paths()
                                         .record_shared(sk.clone(), Arc::clone(&hp.state));
                                 }
+                                if let Some(br) = pending_brand_commit.take()
+                                    && let Some(ref sk) = br.session_key
+                                {
+                                    self.session_brands()
+                                        .record_shared(sk.clone(), Arc::clone(&br.state));
+                                }
                                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                     hb.stop();
                                 }
@@ -4715,6 +4770,12 @@ impl FailoverRunner {
                             {
                                 self.session_home_paths()
                                     .record_shared(sk.clone(), Arc::clone(&hp.state));
+                            }
+                            if let Some(br) = pending_brand_commit.take()
+                                && let Some(ref sk) = br.session_key
+                            {
+                                self.session_brands()
+                                    .record_shared(sk.clone(), Arc::clone(&br.state));
                             }
                             if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                 hb.stop();
@@ -5734,6 +5795,12 @@ impl FailoverRunner {
                             self.session_home_paths()
                                 .record_shared(sk.clone(), Arc::clone(&hp.state));
                         }
+                        if let Some(br) = pending_brand_commit.take()
+                            && let Some(ref sk) = br.session_key
+                        {
+                            self.session_brands()
+                                .record_shared(sk.clone(), Arc::clone(&br.state));
+                        }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         if let Some(ticket) = &session_confirmation {
                             ticket.commit(self.auth_store().as_ref()).await;
@@ -5877,6 +5944,9 @@ impl FailoverRunner {
                                 pending_read,
                                 raw_persona_hide,
                                 guard_400,
+                                pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
+                                inbound_proto,
+                                risk_platform,
                                 inbound_json,
                                 resume_session_key_clone,
                                 slot_id_str,
@@ -6341,6 +6411,12 @@ impl FailoverRunner {
                         self.session_home_paths()
                             .record_shared(sk.clone(), Arc::clone(&hp.state));
                     }
+                    if let Some(br) = pending_brand_commit.take()
+                        && let Some(ref sk) = br.session_key
+                    {
+                        self.session_brands()
+                            .record_shared(sk.clone(), Arc::clone(&br.state));
+                    }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     if let Some(ticket) = &session_confirmation {
                         ticket.commit(self.auth_store().as_ref()).await;
@@ -6598,6 +6674,9 @@ impl FailoverRunner {
                             base_dirs,
                             base_tools,
                             guard_400,
+                            pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
+                            inbound_proto,
+                            risk_platform,
                             inbound_json,
                             quota_hdrs,
                             resume_session_key_clone,

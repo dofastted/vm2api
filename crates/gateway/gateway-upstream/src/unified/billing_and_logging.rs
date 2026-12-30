@@ -78,6 +78,26 @@ pub(super) fn enrich_intercept_stop_category(
     }
 }
 
+pub(super) fn with_openai_cache(intercept: Option<String>, usage: &FlatUsage) -> Option<String> {
+    let Some(w) = usage.openai_write else {
+        return intercept;
+    };
+    let mut obj = match intercept.as_deref() {
+        None => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(o)) => o,
+            _ => return intercept,
+        },
+    };
+    let total = usage.cache_creation_input_tokens.unwrap_or(0);
+    usage.write_openai_cache(&mut obj);
+    let (_, _, unsplit) = w.split(total);
+    if unsplit > 0 {
+        obj.insert("cache_write_unsplit_tokens".into(), unsplit.into());
+    }
+    Some(Value::Object(obj).to_string())
+}
+
 impl ExtraBillingUsage {
     pub(super) fn has_billable(&self) -> bool {
         self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
@@ -150,8 +170,40 @@ impl ExtraBillingUsage {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            self.image_usage_json = serde_json::to_string(ig).ok();
-            self.image = Some(ImageUsageInput::from_usage_json(ig, ig_model, false));
+            let image = ImageUsageInput::from_usage_json(ig, ig_model, false);
+            let verified = image.checked_inputs().is_some();
+            self.image_usage_json = if !verified || ImageUsageInput::cache_count_omitted(ig) {
+                let mut evidence = ig.as_object().cloned().unwrap_or_default();
+                evidence.insert("image_usage_incomplete".into(), Value::Bool(true));
+                Some(Value::Object(evidence).to_string())
+            } else {
+                serde_json::to_string(ig).ok()
+            };
+            if verified {
+                self.image = Some(image);
+            } else {
+                // A missing tool split must not erase independently measured base-model
+                // charges. Preserve the evidence and only price verified image output.
+                self.image = None;
+                if let Some(out) = ig
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    && ig.get("output_tokens_details").is_none_or(|d| {
+                        d["image_tokens"].as_u64() == Some(out)
+                            && d.get("text_tokens").is_none_or(|v| v.as_u64() == Some(0))
+                    })
+                {
+                    self.image = Some(ImageUsageInput {
+                        model: image.model,
+                        output_tokens: out,
+                        text_input_tokens: Some(0),
+                        image_input_tokens: Some(0),
+                        cached_input_tokens: Some(0),
+                        ..Default::default()
+                    });
+                }
+            }
         }
     }
 }
@@ -240,6 +292,23 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
         return Some("priority");
     }
     service_tier
+}
+
+/// Resolve the cache TTL used by pricing from the final outbound request.
+///
+/// Anthropic's unsplit `cache_creation_input_tokens` does not identify its write
+/// TTL. The dispatch path records the TTL from the final outbound payload or
+/// envelope. When upstream already split the usage, its two token fields are the
+/// source of truth and this fallback must stay unused.
+pub(super) fn cache_ttl_for_pricing(
+    effective_outbound_ttl: Option<ProtoCacheTtl>,
+    cache_5m: u64,
+    cache_1h: u64,
+) -> Option<ProtoCacheTtl> {
+    if cache_5m > 0 || cache_1h > 0 {
+        return None;
+    }
+    effective_outbound_ttl
 }
 
 pub(super) struct DispatchedAttemptMeta {
@@ -469,6 +538,7 @@ pub(super) async fn record_usage_and_billing_impl(
     let cache_total = usage
         .cache_creation_input_tokens
         .unwrap_or(cache_5m + cache_1h);
+    let pricing_cache_ttl = cache_ttl_for_pricing(cache_ttl, cache_5m, cache_1h);
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -496,7 +566,7 @@ pub(super) async fn record_usage_and_billing_impl(
         cache_creation_tokens: cache_total,
         cache_creation_5m_tokens: cache_5m,
         cache_creation_1h_tokens: cache_1h,
-        cache_ttl,
+        cache_ttl: pricing_cache_ttl,
         web_search_requests: extra_billing.web_search_requests,
         speed: fast_mode.then(|| "fast".to_owned()),
         service_tier: effective_service_tier.map(str::to_owned),
@@ -506,6 +576,7 @@ pub(super) async fn record_usage_and_billing_impl(
             via: Some(via_str.to_owned()),
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
         },
+        openai_write: usage.openai_write,
     };
     let mut cost = price_catalog.calculate_cost(
         up_model,
@@ -740,7 +811,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
                 intercept: enrich_intercept_stop_category(
-                    meta.intercept,
+                    with_openai_cache(meta.intercept, usage),
                     extra_billing.stop_details_category.as_deref(),
                 ),
                 ..UsageLogRow::default()
@@ -2152,7 +2223,43 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod stop_category_tests {
-    use super::enrich_intercept_stop_category;
+    use super::{ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category};
+
+    #[test]
+    fn split_cache_pricing_ignores_fallback_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 10, 0),
+            None,
+            "explicit upstream 5m/1h split makes the fallback TTL irrelevant"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_filled_outbound_one_hour_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::OneHour), 0, 0),
+            Some(ProtoCacheTtl::OneHour),
+            "the outbound payload was filled to 1h, even though the inbound body omitted ttl"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_capped_outbound_five_minute_ttl() {
+        assert_eq!(
+            cache_ttl_for_pricing(Some(ProtoCacheTtl::FiveMin), 0, 0),
+            Some(ProtoCacheTtl::FiveMin),
+            "the outbound payload was capped to 5m, even though the inbound body requested 1h"
+        );
+    }
+
+    #[test]
+    fn unsplit_cache_pricing_uses_upstream_default_for_preserved_caller_body() {
+        assert_eq!(
+            cache_ttl_for_pricing(None, 0, 0),
+            None,
+            "preserve-caller-body leaves the breakpoint at the upstream default 5m"
+        );
+    }
 
     #[test]
     fn enriches_existing_and_missing_intercept_with_stop_category() {

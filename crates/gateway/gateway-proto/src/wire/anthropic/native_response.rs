@@ -157,6 +157,7 @@ fn restore_json_strings_in_place(val: &mut Value, id_map: &gateway_ir::AttemptId
         Value::String(s) => {
             let restored = id_map.restore_virtual_paths_in_text(s);
             let restored = id_map.restore_git_shas_in_text(&restored);
+            let restored = id_map.restore_brand_aliases_in_text(&restored);
             if restored != *s {
                 *s = restored;
                 true
@@ -201,6 +202,7 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
                 if let Some(Value::String(s)) = obj.get_mut("text") {
                     let restored = id_map.restore_virtual_paths_in_text(s);
                     let restored = id_map.restore_git_shas_in_text(&restored);
+                    let restored = id_map.restore_brand_aliases_in_text(&restored);
                     if restored != *s {
                         *s = restored;
                         changed = true;
@@ -211,6 +213,7 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
                 if let Some(Value::String(s)) = obj.get_mut("thinking") {
                     let restored = id_map.restore_virtual_paths_in_text(s);
                     let restored = id_map.restore_git_shas_in_text(&restored);
+                    let restored = id_map.restore_brand_aliases_in_text(&restored);
                     if restored != *s {
                         *s = restored;
                         changed = true;

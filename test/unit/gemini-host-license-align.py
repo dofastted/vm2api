@@ -96,6 +96,18 @@ with patch.object(impl, "_apparmor_sandbox_evidence", return_value=False):
         "", "bwrap: failed to setup new user namespace: Operation not permitted"
     ) == (503, "gemini_sandbox_unavailable")
 
+# 1b. bwrap failures on crag_host_dir distinguish permission denied vs missing path.
+assert impl.classify_craggemini_license_cli_error(
+    "",
+    "bwrap: Can't find source path /opt/vm2api/data/crag-gemini-subscription/public: Permission denied",
+    crag_host_dir="/opt/vm2api/data/crag-gemini-subscription/public",
+) == (503, "gemini_crag_host_dir_permission_denied")
+assert impl.classify_craggemini_license_cli_error(
+    "",
+    "bwrap: Can't find source path /opt/vm2api/data/crag-gemini-subscription/public: No such file or directory",
+    crag_host_dir="/opt/vm2api/data/crag-gemini-subscription/public",
+) == (503, "gemini_crag_host_dir_missing")
+
 # 2. Permit payload_key_id extraction & status reconciliation (including v0.4.10 and v0.6.0 v2 permit compatibility).
 assert impl.extract_permit_payload_key_id(make_permit(KEY_A, version=1)) == KEY_A
 assert impl.extract_permit_payload_key_id(make_permit(KEY_B, version=2)) == KEY_B

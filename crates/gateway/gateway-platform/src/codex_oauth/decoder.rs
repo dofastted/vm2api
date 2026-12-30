@@ -586,6 +586,15 @@ impl ResponsesUpstreamEventDecoder {
             if let Some(sealed) = item["encrypted_content"].as_str() {
                 record_codex_encrypted_content_owner(sealed, account);
             }
+            for sealed in [&item["content"], &item["output"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter(|part| part["type"] == "encrypted_content")
+                .filter_map(|part| part["encrypted_content"].as_str())
+            {
+                record_codex_encrypted_content_owner(sealed, account);
+            }
             for sealed in codex_sealed_function_args(item) {
                 record_codex_encrypted_content_owner(&sealed, account);
             }
@@ -1239,6 +1248,27 @@ impl ResponsesUpstreamEventDecoder {
             .filter(|s| !s.is_empty())
             .map(|id| format!("id:{id}"));
 
+        let resp = val.get("response").unwrap_or(val);
+        let failed_terminal = matches!(
+            ev_type,
+            "response.completed" | "response.done" | "response.incomplete"
+        ) && (resp.get("status").and_then(Value::as_str) == Some("failed")
+            || resp.get("error").is_some_and(|e| !e.is_null()));
+        if matches!(ev_type, "response.failed" | "response.error" | "error") || failed_terminal {
+            if let Some(open_idx) = self.open_tool_slot {
+                self.close_tool_slot(open_idx, out);
+            }
+            // A failure can still report billable partial work. Do not synthesize
+            // a successful Stop or let accounting mark the stream as started.
+            if let Some(usage) = extract_responses_usage(resp, val) {
+                out.push(FlatStreamEvent::Usage(usage));
+            }
+            let err = extract_responses_stream_error(val, self.codex_oauth);
+            self.terminated = true;
+            out.push(FlatStreamEvent::Error(err));
+            return Ok(());
+        }
+
         match ev_type {
             "response.created" | "response.in_progress" => {
                 self.ensure_message_started(out);
@@ -1451,28 +1481,7 @@ impl ResponsesUpstreamEventDecoder {
                 };
                 self.reconcile_tool_done_args(slot_idx, full_args, true, out);
             }
-            "response.failed" | "error" => {
-                if let Some(open_idx) = self.open_tool_slot {
-                    self.close_tool_slot(open_idx, out);
-                }
-                let err = extract_responses_stream_error(val, self.codex_oauth);
-                self.terminated = true;
-                out.push(FlatStreamEvent::Error(err));
-                return Ok(());
-            }
             "response.completed" | "response.done" | "response.incomplete" => {
-                let resp = val.get("response").unwrap_or(val);
-                let status_str = resp.get("status").and_then(Value::as_str).unwrap_or("");
-                if status_str == "failed" || resp.get("error").is_some_and(|e| !e.is_null()) {
-                    if let Some(open_idx) = self.open_tool_slot {
-                        self.close_tool_slot(open_idx, out);
-                    }
-                    let err = extract_responses_stream_error(val, self.codex_oauth);
-                    self.terminated = true;
-                    out.push(FlatStreamEvent::Error(err));
-                    return Ok(());
-                }
-
                 self.ensure_message_started(out);
 
                 // Reconcile any output items present only on the terminal response envelope.
@@ -1491,9 +1500,7 @@ impl ResponsesUpstreamEventDecoder {
                 }
                 self.flush_waiting_tools(true, out);
 
-                if let Some(usage) =
-                    extract_responses_flat_usage(resp.get("usage").or_else(|| val.get("usage")))
-                {
+                if let Some(usage) = extract_responses_usage(resp, val) {
                     out.push(FlatStreamEvent::Usage(usage));
                 }
 
@@ -1557,6 +1564,19 @@ fn escape_json_string_inner(raw: &str) -> String {
     }
 }
 
+fn extract_responses_usage(resp: &Value, event: &Value) -> Option<FlatUsage> {
+    let mut usage = extract_responses_flat_usage(resp.get("usage").or_else(|| event.get("usage")));
+    if let Some(image) = resp
+        .get("tool_usage")
+        .or_else(|| event.get("tool_usage"))
+        .and_then(|v| v.get("image_gen"))
+        && let Ok(tool) = <gateway_ir::OpenAiImageTool as serde::Deserialize>::deserialize(image)
+    {
+        usage.get_or_insert_default().image_tool = Some(tool);
+    }
+    usage
+}
+
 fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
     let usage = usage_val?.as_object()?;
     let raw_input = usage
@@ -1593,6 +1613,8 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
                 .or_else(|| usage.get("cache_creation_tokens"))
                 .and_then(Value::as_u64)
         });
+    let openai_write = gateway_ir::OpenAiCacheWrite::from_details(in_details, cache_write);
+    let cache_write = cache_write.or_else(|| openai_write.and_then(|w| w.sum()));
     let reasoning_tokens = out_details
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
@@ -1627,6 +1649,7 @@ fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> 
         input_tokens: uncached_input,
         output_tokens,
         cache_read_input_tokens: cached_read,
+        openai_write,
         cache_creation_input_tokens: cache_write,
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,
