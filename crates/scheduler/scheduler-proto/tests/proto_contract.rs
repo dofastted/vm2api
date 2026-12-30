@@ -83,6 +83,8 @@ fn backend_node_weight_tier_clamping_and_auto_mode() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     assert_eq!(n.effective_base_weight_tier(), 1);
     n.weight_tier = 99;
@@ -119,6 +121,8 @@ fn backend_node_anthropic_prompt_eligibility() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     assert!(make(NodeType::ClaudeVm, Provider::Anthropic, None).is_anthropic_prompt_eligible());
     assert!(!make(NodeType::CodexVm, Provider::Openai, None).is_anthropic_prompt_eligible());
@@ -193,6 +197,11 @@ fn error_code_http_status_mappings_are_exact() {
     assert_eq!(ErrorCode::ConfigVersionTimeout.http_status_code(), 503);
     assert_eq!(ErrorCode::NodeBusy.http_status_code(), 503);
     assert_eq!(ErrorCode::PoolExhausted.http_status_code(), 503);
+    assert_eq!(ErrorCode::PrefillBudgetExceeded.http_status_code(), 503);
+    assert_eq!(
+        ErrorCode::PrefillBudgetExceeded.as_str(),
+        "prefill_budget_exceeded"
+    );
     assert_eq!(ErrorCode::InternalError.http_status_code(), 500);
 }
 
@@ -1332,6 +1341,8 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
 
     // Live reset overrides stale static auto_weight_tier=1

@@ -488,6 +488,8 @@ async fn wrap_short_lived_sse_429_with_allowed_5h_reset_uses_retry_after_not_5h_
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let snap = ConfigSnapshot {
         config_version: 1,
@@ -994,6 +996,8 @@ async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_und
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_claude__"),
@@ -1165,6 +1169,8 @@ async fn wrap_cold_slot_rejected_fable_7d_oi_without_reset_recovers_after_retry_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),

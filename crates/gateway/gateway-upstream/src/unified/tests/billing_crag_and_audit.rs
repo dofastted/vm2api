@@ -44,6 +44,8 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     };
     test_engine.bootstrap(scheduler_proto::BootstrapRequest {
@@ -1112,6 +1114,8 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![
                 PoolConfig {
@@ -2328,6 +2332,8 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -4298,6 +4304,8 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -4826,6 +4834,8 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 gemini_turn_bindings: bindings,
                 pools: vec![PoolConfig {
@@ -5300,6 +5310,8 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),

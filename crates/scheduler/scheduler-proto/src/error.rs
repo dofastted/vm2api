@@ -22,6 +22,7 @@ pub enum ErrorCode {
     SessionNodeBusy,
     PoolQueueFull,
     PoolExhausted,
+    PrefillBudgetExceeded,
     PoisonAbort,
     SnapshotRequired,
     InternalError,
@@ -47,6 +48,7 @@ impl ErrorCode {
             Self::SessionNodeBusy => "session_node_busy",
             Self::PoolQueueFull => "pool_queue_full",
             Self::PoolExhausted => "pool_exhausted",
+            Self::PrefillBudgetExceeded => "prefill_budget_exceeded",
             Self::PoisonAbort => "poison_abort",
             Self::SnapshotRequired => "snapshot_required",
             Self::InternalError => "internal_error",
@@ -72,7 +74,8 @@ impl ErrorCode {
             Self::SchedulerNotBootstrapped
             | Self::ConfigVersionTimeout
             | Self::NodeBusy
-            | Self::PoolExhausted => 503,
+            | Self::PoolExhausted
+            | Self::PrefillBudgetExceeded => 503,
             Self::InternalError => 500,
         }
     }
@@ -131,6 +134,10 @@ pub enum ScheduleError {
         retry_after_sec: Option<u64>,
         explain: Box<DecisionExplain>,
     },
+    PrefillBudgetExceeded {
+        retry_after_sec: Option<u64>,
+        explain: Box<DecisionExplain>,
+    },
     PoisonAbort {
         reason: String,
     },
@@ -161,6 +168,7 @@ impl ScheduleError {
             Self::SessionNodeBusy { .. } => ErrorCode::SessionNodeBusy,
             Self::PoolQueueFull { .. } => ErrorCode::PoolQueueFull,
             Self::PoolExhausted { .. } => ErrorCode::PoolExhausted,
+            Self::PrefillBudgetExceeded { .. } => ErrorCode::PrefillBudgetExceeded,
             Self::PoisonAbort { .. } => ErrorCode::PoisonAbort,
             Self::SnapshotRequired { .. } => ErrorCode::SnapshotRequired,
         }
@@ -176,6 +184,9 @@ impl ScheduleError {
                 retry_after_sec, ..
             } => Some(*retry_after_sec),
             Self::PoolExhausted {
+                retry_after_sec, ..
+            }
+            | Self::PrefillBudgetExceeded {
                 retry_after_sec, ..
             } => Some(retry_after_sec.unwrap_or(1).max(1)),
             Self::SessionInFlight
@@ -194,7 +205,8 @@ impl ScheduleError {
             Self::NodeBusy { explain, .. }
             | Self::SessionNodeBusy { explain, .. }
             | Self::PoolQueueFull { explain }
-            | Self::PoolExhausted { explain, .. } => Some(explain),
+            | Self::PoolExhausted { explain, .. }
+            | Self::PrefillBudgetExceeded { explain, .. } => Some(explain),
             _ => None,
         }
     }
@@ -205,7 +217,10 @@ impl ScheduleError {
             Self::NodeBusy { explain, .. }
             | Self::SessionNodeBusy { explain, .. }
             | Self::PoolQueueFull { explain }
-            | Self::PoolExhausted { explain, .. } => (Some(explain.clone()), None, None, None),
+            | Self::PoolExhausted { explain, .. }
+            | Self::PrefillBudgetExceeded { explain, .. } => {
+                (Some(explain.clone()), None, None, None)
+            }
             Self::SnapshotRequired {
                 current_epoch,
                 oldest_seq,
@@ -261,6 +276,9 @@ impl fmt::Display for ScheduleError {
             }
             Self::PoolQueueFull { .. } => write!(f, "pool full-load queue is full"),
             Self::PoolExhausted { .. } => write!(f, "no eligible available node in pool"),
+            Self::PrefillBudgetExceeded { .. } => {
+                write!(f, "codex prefill budget exceeded")
+            }
             Self::PoisonAbort { reason } => write!(f, "poison request aborted: {reason}"),
             Self::SnapshotRequired { message, .. } => write!(f, "{message}"),
         }

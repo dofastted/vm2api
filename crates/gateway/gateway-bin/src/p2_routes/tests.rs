@@ -300,6 +300,8 @@ fn user_usage_pool_family_selection_and_allowed_node_keys_respect_gemini_and_api
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let gem_pool = PoolConfig {
         id: CompactString::const_new("pool_gemini_api"),
@@ -474,6 +476,8 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let anth_node = BackendNodeConfig {
         node_key: CompactString::const_new("api_endpoint:anth-001"),
@@ -499,6 +503,8 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let virtual_api_pool = PoolConfig {
         id: CompactString::const_new("__virtual_api__"),
@@ -1614,6 +1620,8 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }
     };
 

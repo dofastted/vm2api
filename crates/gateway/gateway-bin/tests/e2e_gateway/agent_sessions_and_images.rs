@@ -202,6 +202,8 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let member = PoolMemberConfig {
             node_key: nk,
@@ -1047,6 +1049,8 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let member = PoolMemberConfig {
             node_key: nk,
@@ -2459,6 +2463,8 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-2"),
@@ -2487,6 +2493,8 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             pools: vec![PoolConfig {
@@ -2726,6 +2734,8 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -2993,6 +3003,8 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),

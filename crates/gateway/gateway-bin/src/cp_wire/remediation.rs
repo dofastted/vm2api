@@ -1299,7 +1299,7 @@ impl RemediationRuntime {
                                 let pref = self.gemini_plane.prefs.resolved(&open.node_id);
                                 let sched_ok = pref["schedulable"] != false;
                                 let onboarding_failed =
-                                    ev.pointer("/onboarding/state").and_then(Value::as_str)
+                                    ev.pointer("/onboarding/status").and_then(Value::as_str)
                                         == Some("failed");
                                 auth_ok && sched_ok && !onboarding_failed
                             }

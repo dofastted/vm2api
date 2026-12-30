@@ -201,6 +201,136 @@ async fn codex_sideband_frames_do_not_commit_before_overloaded_failure() {
     assert_eq!(err.code.as_str(), "server_is_overloaded");
 }
 
+#[tokio::test]
+async fn codex_preamble_commit_grace_commits_after_message_start_and_retries_early_overload() {
+    use super::super::response_stream::hold_until_first_stream_commit_with_cancel;
+
+    // 1. response.created followed by long silence commits after grace window (~40ms).
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Bytes::from_static(
+                b"event: response\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_g1\",\"model\":\"gpt-5.4\"}}\n\n",
+            )))
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Channel(rx));
+    let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+    let started = Instant::now();
+    let (events, eof, _, _, _) = hold_until_first_stream_commit_with_cancel(
+        &mut AttemptDiagnostics::default(),
+        &mut stream,
+        &mut decoder,
+        true,
+        "gpt-5.4",
+        Instant::now() + Duration::from_secs(5),
+        None,
+        None,
+        Some(Duration::from_millis(40)),
+    )
+    .await
+    .expect("grace window must commit MessageStart instead of hanging");
+    assert!(!eof);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, FlatStreamEvent::MessageStart { .. }))
+    );
+
+    // 2. response.failed arriving inside grace window stays retryable.
+    let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let _ = tx2
+            .send(Ok(Bytes::from_static(
+                b"event: response\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_g2\",\"model\":\"gpt-5.4\"}}\n\n",
+            )))
+            .await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = tx2
+            .send(Ok(Bytes::from_static(
+                b"event: response\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}}\n\n",
+            )))
+            .await;
+    });
+    let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Channel(rx2));
+    let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+    let err = hold_until_first_stream_commit_with_cancel(
+        &mut AttemptDiagnostics::default(),
+        &mut stream,
+        &mut decoder,
+        true,
+        "gpt-5.4",
+        Instant::now() + Duration::from_secs(5),
+        None,
+        None,
+        Some(Duration::from_millis(200)),
+    )
+    .await
+    .expect_err("overload inside grace window must remain retryable");
+    assert!(err.retryable);
+    assert_eq!(err.code.as_str(), "server_is_overloaded");
+}
+
+#[tokio::test]
+async fn gemini_opening_frames_are_held_only_for_the_grace_window() {
+    use super::super::response_stream::{
+        UPSTREAM_EMPTY_REPLY, hold_until_first_stream_commit_with_cancel,
+    };
+    const OPENING: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]}}],\"usageMetadata\":{\"promptTokenCount\":9}}\n\n";
+    const TEXT: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n";
+    const STOP: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n";
+    let grace = Some(Duration::from_millis(200));
+    for (grace, gap_ms, second, expected) in [
+        (grace, 10, Some(TEXT), Ok(true)),
+        // Slow content: HTTP 200 goes out after the grace window, as it did before.
+        (grace, 1_500, Some(TEXT), Ok(false)),
+        // The model ended the turn itself: a valid, if empty, answer.
+        (grace, 10, Some(STOP), Ok(false)),
+        (grace, 10, None, Err(UPSTREAM_EMPTY_REPLY)),
+        (None, 10, None, Ok(false)),
+    ] {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Bytes::from_static(OPENING))).await;
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            if let Some(frame) = second {
+                let _ = tx.send(Ok(Bytes::from_static(frame))).await;
+            }
+        });
+        let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Channel(rx));
+        let mut decoder = AnyUpstreamDecoder::Gemini(Box::new(GeminiUpstreamEventDecoder::new(
+            None,
+            "gemini-4-neon",
+        )));
+        let started = Instant::now();
+        let got = hold_until_first_stream_commit_with_cancel(
+            &mut AttemptDiagnostics::default(),
+            &mut stream,
+            &mut decoder,
+            true,
+            "gemini-4-neon",
+            Instant::now() + Duration::from_secs(5),
+            None,
+            None,
+            grace,
+        )
+        .await
+        .map(|(events, ..)| {
+            events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::TextDelta { .. }))
+        })
+        .map_err(|err| {
+            assert!(err.retryable);
+            err.code.to_string()
+        });
+        assert_eq!(got, expected.map_err(str::to_owned), "gap={gap_ms}");
+        assert!(started.elapsed() < Duration::from_secs(1), "gap={gap_ms}");
+    }
+}
+
 /// The conversion encoder is the path a Responses stream actually takes today (the raw
 /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
 /// the HTTP SSE and the WebSocket flavour.
@@ -1493,6 +1623,8 @@ pub(super) async fn anthropic_raw_sse_pre_commit_ping_then_error_silently_fails_
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     eng.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
@@ -1761,6 +1893,8 @@ pub(super) async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),

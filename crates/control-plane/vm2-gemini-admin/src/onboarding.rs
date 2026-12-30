@@ -9,12 +9,37 @@ use crate::request::PanelRequest;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 pub const STEPS: &[&str] = &["token_exchange", "init", "probe_models", "smoke_chat"];
 const RUNNABLE: &[&str] = &["init", "probe_models", "smoke_chat"];
 const STATUSES: &[&str] = &["pending", "running", "completed", "failed"];
+/// Transient onboarding step errors that automatically resume with exponential backoff.
+pub const RETRYABLE_ERRORS: &[&str] = &[
+    "gemini_onboarding_interrupted",
+    "gemini_host_unavailable",
+    "gemini_host_timeout",
+    "gemini_upstream_unavailable",
+    "gemini_proxy_error",
+    "gemini_inference_timeout",
+    "gemini_operation_busy",
+    "gemini_onboarding_seat_unavailable",
+    "gemini_egress_setup_failed",
+    "gemini_proxy_pool_busy",
+];
+
+/// Whether a failed step may pass on its own. `gemini_inference_failed` is Google's verdict when
+/// it carries a reason (`PERMISSION_DENIED`); without one the request never got an answer.
+fn transient(step: &Value) -> bool {
+    match step["error_code"].as_str() {
+        Some("gemini_inference_failed") => step["upstream_reason"].is_null(),
+        Some(code) => RETRYABLE_ERRORS.contains(&code),
+        None => false,
+    }
+}
+/// Backoff delays (ms) for transient onboarding retries, capped at 10 minutes.
+pub const RETRY_BACKOFF_MS: &[i64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
 
 fn str_or_null(v: Option<&Value>, max: usize) -> Value {
     match v.and_then(Value::as_str) {
@@ -253,14 +278,45 @@ pub(crate) fn resumable(ob: &Value) -> bool {
     ob["single_step"] != true
         && ob["steps"]["token_exchange"]["status"] == "completed"
         && (ob["status"] == "pending"
-            || (ob["status"] == "failed"
-                && ob["steps"][step]["error_code"] == "gemini_onboarding_interrupted"))
+            || (ob["status"] == "failed" && transient(&ob["steps"][step])))
 }
 
-/// Per-environment single runner (no re-entry).
+/// The first model test only met a spent quota: the credential and the models are good. The
+/// probe the scheduler plans for the quota's return finishes the onboarding.
+pub(crate) fn waits_for_quota(ob: &Value) -> bool {
+    ob["single_step"] != true
+        && ob["status"] == "failed"
+        && ob["current_step"] == "smoke_chat"
+        && ob["steps"]["smoke_chat"]["error_code"] == "gemini_quota_exhausted"
+}
+
+fn retry_key(ob: &Value) -> Option<(Option<String>, String)> {
+    let step = ob["current_step"].as_str()?.to_owned();
+    let run_id = ob["run_id"].as_str().map(str::to_owned);
+    Some((run_id, step))
+}
+
+fn retry_timestamp_ms(ob: &Value, step: &str) -> Option<i64> {
+    ob["updated_at"]
+        .as_str()
+        .or_else(|| ob["steps"][step]["finished_at"].as_str())
+        .and_then(crate::jsv::date_parse)
+        .map(|t| t as i64)
+}
+
+#[derive(Clone, Debug)]
+struct RetryBackoff {
+    run_id: Option<String>,
+    step: String,
+    attempts: usize,
+    next_at_ms: i64,
+}
+
+/// Per-environment single runner (no re-entry) plus in-memory backoff for transient retries.
 #[derive(Default)]
 pub struct OnboardingRuns {
     running: Mutex<HashSet<String>>,
+    retry_backoff: Mutex<HashMap<String, RetryBackoff>>,
 }
 
 impl OnboardingRuns {
@@ -277,6 +333,56 @@ impl OnboardingRuns {
 
     pub fn is_running(&self, id: &str) -> bool {
         self.running.lock().contains(id)
+    }
+
+    pub(crate) fn retry_due(&self, id: &str, ob: &Value, now_ms: i64) -> bool {
+        let Some((run_id, step)) = retry_key(ob) else {
+            return false;
+        };
+        if let Some(state) = self.retry_backoff.lock().get(id)
+            && state.run_id == run_id
+            && state.step == step
+        {
+            return now_ms >= state.next_at_ms;
+        }
+        if ob["status"] == "pending" {
+            return true;
+        }
+        let err = ob["steps"][&step]["error_code"].as_str();
+        if err == Some("gemini_onboarding_interrupted") {
+            return true;
+        }
+        match retry_timestamp_ms(ob, &step) {
+            Some(at) => now_ms >= at.saturating_add(RETRY_BACKOFF_MS[0]),
+            None => true,
+        }
+    }
+
+    fn note_retry_failure(&self, id: &str, ob: &Value, now_ms: i64) {
+        let Some((run_id, step)) = retry_key(ob) else {
+            return;
+        };
+        let mut map = self.retry_backoff.lock();
+        let attempts = match map.get(id) {
+            Some(prev) if prev.run_id == run_id && prev.step == step => {
+                prev.attempts.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let delay = RETRY_BACKOFF_MS[(attempts - 1).min(RETRY_BACKOFF_MS.len() - 1)];
+        map.insert(
+            id.to_owned(),
+            RetryBackoff {
+                run_id,
+                step,
+                attempts,
+                next_at_ms: now_ms.saturating_add(delay),
+            },
+        );
+    }
+
+    fn clear_retry_backoff(&self, id: &str) {
+        self.retry_backoff.lock().remove(id);
     }
 }
 
@@ -354,7 +460,7 @@ impl GeminiPanel {
         if !single_step && ob["single_step"] == true {
             return Ok(last);
         }
-        if !single_step && ob["status"] == "failed" && resumable(ob) {
+        if !single_step && ob["status"] == "failed" && (resumable(ob) || waits_for_quota(ob)) {
             let mut target = self.onboarding_target(&last["environment"], id)?;
             target.insert("run_id".into(), ob["run_id"].clone());
             target.insert("from_failed".into(), Value::Bool(true));
@@ -365,6 +471,7 @@ impl GeminiPanel {
                 .await?;
         }
         let limit = if single_step { 1 } else { RUNNABLE.len() };
+        let mut cached_target: Option<(String, Map<String, Value>)> = None;
         for _ in 0..limit {
             let ob = last.get("onboarding").cloned().unwrap_or(Value::Null);
             let status = ob.get("status").and_then(Value::as_str);
@@ -378,21 +485,40 @@ impl GeminiPanel {
             if !matches!(status, Some("pending")) {
                 break;
             }
-            let raw = self.deps.host.call("get", id_payload(id)).await;
-            // The host's read-only snapshot still identifies the bound proxy if the
-            // license read failed. Persist a failed init rather than skipping the seat.
-            let env = match &raw {
-                Ok(env) => env,
-                Err(_) if step == "init" => &last["environment"],
-                Err(e) => return Err(PanelError::host(e.code(), 503)),
+            // `init` refreshes the host snapshot for latest payload_mode / CRAG seat state.
+            // Subsequent steps (`probe_models` / `smoke_chat`) reuse `last["environment"]`,
+            // eliminating redundant `host.call("get")` lock waits between steps.
+            let fetched = if step == "init" {
+                Some(self.deps.host.call("get", id_payload(id)).await)
+            } else {
+                None
             };
-            let mut payload = self.onboarding_target(env, id)?;
+            let env_get_failed = fetched.as_ref().is_some_and(Result::is_err);
+            let env = match fetched.as_ref() {
+                Some(Ok(env)) => env,
+                Some(Err(_)) if step == "init" => &last["environment"],
+                Some(Err(e)) => return Err(PanelError::host(e.code(), 503)),
+                None => &last["environment"],
+            };
+            let env_proxy_id = env["proxy_id"].as_str().unwrap_or("").to_owned();
+            let mut payload = match cached_target.as_ref() {
+                Some((pid, target)) if !env_proxy_id.is_empty() && pid == &env_proxy_id => {
+                    target.clone()
+                }
+                _ => {
+                    let target = self.onboarding_target(env, id)?;
+                    if !env_proxy_id.is_empty() {
+                        cached_target = Some((env_proxy_id, target.clone()));
+                    }
+                    target
+                }
+            };
             if let Some(run) = ob.get("run_id") {
                 payload.insert("run_id".into(), run.clone());
             }
             payload.insert("step".into(), Value::from(step));
             if step == "init" {
-                let seat = if raw.is_err() || env["payload_mode"].as_str().is_none() {
+                let seat = if env_get_failed || env["payload_mode"].as_str().is_none() {
                     Some(obj([
                         ("bound", Value::Bool(false)),
                         (
@@ -412,7 +538,7 @@ impl GeminiPanel {
                     .scheduler
                     .sync_config_now("gemini_test_model")
                     .await;
-                let outcome = match self.retest(id, None, None).await {
+                let outcome = match self.retest_with_env(id, env.clone(), None, None).await {
                     Ok(run) => serde_json::json!({
                         "ok":run.state=="completed", "error_code":run.error.as_ref().and_then(|e|e.get("code")),
                         "upstream_reason":run.evidence.as_ref().and_then(|e|e.get("upstream_reason")),
@@ -514,29 +640,51 @@ impl GeminiPanel {
     }
 
     pub(crate) fn start_onboarding(self: &Arc<Self>, id: &str) {
+        self.onboarding.clear_retry_backoff(id);
         if let Some(claim) = self.onboarding.claim(id) {
-            self.spawn_onboarding(claim, false);
+            self.spawn_onboarding(claim, false, None);
         }
     }
 
     /// Starts the driver in the background unless one already runs for `id`.
-    fn spawn_onboarding(self: &Arc<Self>, claim: Claim, single_step: bool) {
+    fn spawn_onboarding(
+        self: &Arc<Self>,
+        claim: Claim,
+        single_step: bool,
+        fallback_ob: Option<Value>,
+    ) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            me.run_onboarding(claim, single_step).await;
+            me.run_onboarding(claim, single_step, fallback_ob).await;
         });
     }
 
-    pub(crate) async fn resume_onboarding(&self, id: &str) {
+    pub(crate) async fn resume_onboarding(&self, id: &str, fallback_ob: Value) {
         if let Some(claim) = self.onboarding.claim(id) {
-            self.run_onboarding(claim, false).await;
+            self.run_onboarding(claim, false, Some(fallback_ob)).await;
         }
     }
 
-    async fn run_onboarding(&self, claim: Claim, single_step: bool) {
+    async fn run_onboarding(&self, claim: Claim, single_step: bool, fallback_ob: Option<Value>) {
         let id = &claim.id;
-        if let Err(e) = self.drive_onboarding(id, single_step).await {
-            tracing::warn!(env = %id, code = %redact(e.code()), "[gemini] onboarding stopped");
+        let now = self.now();
+        match self.drive_onboarding(id, single_step).await {
+            Ok(last) => {
+                let ob = &last["onboarding"];
+                if ob["status"] == "failed" && resumable(ob) {
+                    self.onboarding.note_retry_failure(id, ob, now);
+                } else {
+                    self.onboarding.clear_retry_backoff(id);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(env = %id, code = %redact(e.code()), "[gemini] onboarding stopped");
+                if e.code() != "gemini_proxy_unavailable"
+                    && let Some(ob) = fallback_ob.as_ref().filter(|o| o.is_object())
+                {
+                    self.onboarding.note_retry_failure(id, ob, now);
+                }
+            }
         }
         self.invalidate_inventory_cache(Some(id));
         self.deps.scheduler.invalidate_catalog_cache();
@@ -621,10 +769,12 @@ impl GeminiPanel {
         let started = if status == Some("completed") {
             // A reset with no remaining steps merely echoes the old completion.
             // Only a completed onboarding-step can release credential restrictions.
+            self.onboarding.clear_retry_backoff(id);
             false
         } else {
+            self.onboarding.clear_retry_backoff(id);
             self.sync_onboarding(id).await;
-            self.spawn_onboarding(claim, single_step);
+            self.spawn_onboarding(claim, single_step, reset.get("onboarding").cloned());
             true
         };
         let env = reset.get("environment").cloned().unwrap_or(Value::Null);

@@ -872,7 +872,7 @@ impl FailoverRunner {
                 slot_ctx.account_id.as_str(),
                 base_cid,
                 &shared_flat.items,
-                pre_tool_validation.is_self_consistent(),
+                pre_tool_validation.allows_stateful_branch_recovery(inbound_proto),
                 base_has_unmatched_pending_tools,
                 continuation_call_ids,
                 trailing_tool_result_count,
@@ -1937,6 +1937,14 @@ impl FailoverRunner {
             .anthropic_prompt_risk
             .map(|risk| risk.for_attempt(attempt_no))
             .unwrap_or((false, None));
+        let (codex_text_bytes, codex_prefix_hash) =
+            if acq.model_family == ModelFamily::Openai && !acq.is_ephemeral_probe {
+                scheduler_core::codex_prefill::extract_codex_text_bytes_and_prefix_hash(
+                    acq.inbound_body_json,
+                )
+            } else {
+                (0, 0)
+            };
         let mut req = AcquireRequest {
             request_id: acq.scheduler_request_id.clone(),
             attempt_no,
@@ -2014,6 +2022,8 @@ impl FailoverRunner {
                     .as_millis()
                     .min(u64::MAX as u128) as u64,
             ),
+            codex_text_bytes,
+            codex_prefix_hash,
             requested_image_count: 0,
         };
         let overlay = self

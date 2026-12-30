@@ -1,7 +1,7 @@
 //! `environmentView(value, opts)` (routes.mjs:1201-1700) and the proxy resolution it uses
 //! (`proxyRecordFor` / `proxyFor` / `inventoryProxyUrl`, :1726-1888).
 
-use crate::collab::{EnvCatalog, ProfileSanitizer, ProxyPoolView, SchedulerView};
+use crate::collab::{EnvCatalog, ProfileSanitizer, ProxyLookup, ProxyPoolView, SchedulerView};
 use crate::error::PanelError;
 use crate::inventory::normalize_owner_id;
 use crate::jsv::{self, num_or0, number, safe_int, to_js_string, trim, truthy};
@@ -105,6 +105,32 @@ mod tests {
         assert_eq!(view_loc["unschedulable_reason"], "location_unsupported");
         assert_eq!(view_loc["google_account_status"], "location_unsupported");
         assert_eq!(view_loc["recommended_action"], "rebind_proxy");
+    }
+
+    #[test]
+    fn environment_without_models_or_oauth_grant_asks_for_a_new_login() {
+        let opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 0);
+        let shell = json!({
+            "id": "env-shell", "auth_state": "disabled", "proxy_id": null, "models_discovered": false,
+            "account": { "usage_probe_error": { "code": "gemini_oauth_required" } }
+        });
+        let reason =
+            |env: &Value| environment_view(env, &opts).unwrap()["unschedulable_reason"].clone();
+        assert_eq!(reason(&shell), "reauth_required");
+        for (pointer, value) in [
+            ("/models_discovered", json!(true)),
+            (
+                "/account/usage_probe_error/code",
+                json!("gemini_host_timeout"),
+            ),
+        ] {
+            let mut other = shell.clone();
+            *other.pointer_mut(pointer).unwrap() = value;
+            assert_ne!(reason(&other), "reauth_required", "{pointer}");
+        }
+        let mut onboarding = shell.clone();
+        onboarding["onboarding"] = json!({ "status": "running" });
+        assert_ne!(reason(&onboarding), "reauth_required");
     }
 
     #[test]
@@ -896,6 +922,31 @@ fn proxy_unavailable() -> PanelError {
     PanelError::host("gemini_proxy_unavailable", 409)
 }
 
+fn proxy_busy() -> PanelError {
+    PanelError::host("gemini_proxy_pool_busy", 503)
+}
+
+fn try_proxy_record_for(
+    pool: &dyn ProxyPoolView,
+    proxy_id: &str,
+    owner: Option<&str>,
+) -> Result<Option<Value>, PanelError> {
+    if !valid_id(proxy_id) {
+        return Ok(None);
+    }
+    let target = normalize_owner_id(owner);
+    match pool.try_proxy_row(target.as_deref(), proxy_id) {
+        ProxyLookup::Found(row) => Ok(Some(row)),
+        ProxyLookup::Busy => Err(proxy_busy()),
+        ProxyLookup::Missing if target.is_some() => match pool.try_proxy_row(None, proxy_id) {
+            ProxyLookup::Found(row) => Ok(Some(row)),
+            ProxyLookup::Busy => Err(proxy_busy()),
+            ProxyLookup::Missing => Ok(None),
+        },
+        ProxyLookup::Missing => Ok(None),
+    }
+}
+
 /// Options of `proxyFor`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProxyForOpts<'a> {
@@ -918,7 +969,7 @@ pub fn proxy_for(
         return Err(proxy_unavailable());
     };
     let target = normalize_owner_id(opts.owner);
-    let proxy = proxy_record_for(pool, proxy_id, target.as_deref());
+    let proxy = try_proxy_record_for(pool, proxy_id, target.as_deref())?;
     let p_owner = owner_of(proxy.as_ref().and_then(|p| p.get("owner_user_id")));
     let owner_allowed = match &target {
         Some(t) => p_owner.is_none() || p_owner.as_ref() == Some(t),
@@ -936,10 +987,15 @@ pub fn proxy_for(
     {
         return Err(proxy_unavailable());
     }
-    let raw = pool
-        .with_auth(proxy_id)
-        .and_then(|w| w.get("url").and_then(Value::as_str).map(str::to_owned))
-        .ok_or_else(proxy_unavailable)?;
+    let raw = match pool.try_with_auth(proxy_id) {
+        ProxyLookup::Found(w) => w
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(proxy_unavailable)?,
+        ProxyLookup::Busy => return Err(proxy_busy()),
+        ProxyLookup::Missing => return Err(proxy_unavailable()),
+    };
     let raw = if p_owner.is_some() {
         raw
     } else {
@@ -1432,6 +1488,9 @@ fn resolve_unschedulable_reason(
             candidates.push("account_ineligible".to_owned());
         }
     }
+    if oauth_shell(value) {
+        candidates.push("reauth_required".to_owned());
+    }
     for key in [
         "disabled_reason",
         "unschedulable_reason",
@@ -1466,6 +1525,21 @@ fn resolve_unschedulable_reason(
         _ if operator_off => "manual_off".to_owned(),
         _ => "model_test_pending".to_owned(),
     }
+}
+
+/// An environment that never listed a model because Google has no usable OAuth grant for it: only
+/// a new login helps, so waiting for a model test would never end. A running onboarding has not
+/// reached its verdict yet.
+fn oauth_shell(value: &Value) -> bool {
+    value["models_discovered"] == false
+        && value
+            .pointer("/account/usage_probe_error/code")
+            .and_then(Value::as_str)
+            == Some("gemini_oauth_required")
+        && !matches!(
+            value.pointer("/onboarding/status").and_then(Value::as_str),
+            Some("pending" | "running")
+        )
 }
 
 /// Compute the set of active (non-disabled) environment IDs whose bound proxy shares an IPv4 `/24`

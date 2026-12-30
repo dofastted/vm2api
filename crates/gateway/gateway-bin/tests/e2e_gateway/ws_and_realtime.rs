@@ -256,6 +256,8 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -958,6 +960,8 @@ pub(crate) async fn codex_files_and_realtime_abi2_security_isolation_stickiness_
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-cxfr-e2e"),
@@ -2190,6 +2194,8 @@ pub(crate) async fn responses_ws_contract_binary_1003_queue_32_interrupt_and_rep
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -2778,6 +2784,8 @@ pub(crate) async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bil
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -3193,6 +3201,8 @@ pub(crate) async fn codex_media_rows_charges_and_request_holds_e2e() {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),

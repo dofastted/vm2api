@@ -722,6 +722,13 @@ impl SchedulerEngine {
         let mut reimports = Vec::new();
         let current = self.config.load();
         for node in &indexed.raw.nodes {
+            if node.node_type == NodeType::CodexVm {
+                self.codex_prefill.set_node_prior(
+                    node.node_key.as_str(),
+                    node.codex_trust_theta.unwrap_or(1.0),
+                    node.codex_plan_kappa.unwrap_or(1.0),
+                );
+            }
             if node.node_type == NodeType::GeminiEnv {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 let rt = self.get_or_ensure_node_state(&node.node_key);
@@ -1312,9 +1319,12 @@ impl SchedulerEngine {
             };
 
             let rt = self.get_or_ensure_node_state(&upd.node_key);
-            let was_hard_unavail = {
+            let (was_hard_unavail, was_codex_degraded) = {
                 let st = rt.inner.lock();
-                admission::is_node_state_hard_unavailable(&st, node_cfg, now)
+                (
+                    admission::is_node_state_hard_unavailable(&st, node_cfg, now),
+                    node_type == Some(NodeType::CodexVm) && st.openai_degraded_restricted,
+                )
             };
             let Some(mut became_freer) = rt.apply_telemetry_checked(
                 effective_upd,
@@ -1355,13 +1365,23 @@ impl SchedulerEngine {
                     }
                 }
             }
-            let now_hard_unavail = {
+            let (now_hard_unavail, now_codex_degraded) = {
                 let mut st = rt.inner.lock();
                 if let Some(node) = node_cfg {
                     st.log_overflow_limit(node);
                 }
-                admission::is_node_state_hard_unavailable(&st, node_cfg, now)
+                (
+                    admission::is_node_state_hard_unavailable(&st, node_cfg, now),
+                    node_type == Some(NodeType::CodexVm) && st.openai_degraded_restricted,
+                )
             };
+            if was_codex_degraded && !now_codex_degraded {
+                self.codex_prefill
+                    .mark_recovered(upd.node_key.as_str(), now);
+            } else if !was_codex_degraded && now_codex_degraded {
+                self.codex_prefill
+                    .record_degradation_event(upd.node_key.as_str());
+            }
             if now_hard_unavail
                 && (!was_hard_unavail
                     || effective_upd.schedulable == Some(false)

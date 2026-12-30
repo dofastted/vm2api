@@ -275,6 +275,27 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         ..slot_ctx
     };
     let mut codex_grant_versions = Map::new();
+    // Precompute email domain cluster sizes across all Codex VMs for trust prior calculation.
+    let mut codex_domain_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for vm in &input.vms {
+        if !codex::is_codex_vm(vm) {
+            continue;
+        }
+        let id = vm
+            .get("id")
+            .filter(|v| crate::js::truthy(Some(v)))
+            .map(|v| crate::js::to_js_string(Some(v)))
+            .unwrap_or_default();
+        let acct = claude::find_account_for_vm(vm, &input.accounts);
+        let runtime = input.codex_runtime.get(&id);
+        let merged = codex::merge_codex_runtime_into_vm(vm, runtime, now);
+        if let Some(email) = codex::codex_vm_email(&merged, acct)
+            && let Some(domain) = codex::extract_codex_email_domain(Some(&email))
+        {
+            *codex_domain_counts.entry(domain).or_insert(0) += 1;
+        }
+    }
     // One loop over `listVms` like Node (:3223): `member_order` is the index in the full list.
     for (i, vm) in input.vms.iter().enumerate() {
         let acct = claude::find_account_for_vm(vm, &input.accounts);
@@ -302,7 +323,12 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
                 vm
             };
             let proxy_latency_ms = input.proxy_latency_ms_by_vm.get(&id).copied();
-            if let Some(out) = codex::build_codex_node_with_proxy_latency(
+            let merged_email =
+                codex::codex_vm_email(&codex::merge_codex_runtime_into_vm(vm, runtime, now), acct);
+            let domain_cluster_size = codex::extract_codex_email_domain(merged_email.as_deref())
+                .and_then(|d| codex_domain_counts.get(&d).copied())
+                .unwrap_or(1);
+            if let Some(out) = codex::build_codex_node_with_hints(
                 vm,
                 runtime,
                 i,
@@ -310,6 +336,7 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
                 live_reset,
                 &codex_ctx,
                 proxy_latency_ms,
+                domain_cluster_size,
             ) {
                 if let Some(version) = codex::grant_version(vm) {
                     codex_grant_versions

@@ -559,6 +559,25 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
     if let Some(ing) = ingress_limits {
         out.insert("ingress_limits".into(), Value::Object(ing));
     }
+    if let Some(ms) = g("preamble_commit_grace_ms").and_then(|v| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        })
+    }) {
+        out.insert("preamble_commit_grace_ms".into(), json!(ms.min(10_000)));
+    }
+    if let Some(ms) = g("transport_header_timeout_ms").and_then(|v| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        })
+    }) && (ms == 0 || (1_000..=120_000).contains(&ms))
+    {
+        out.insert("transport_header_timeout_ms".into(), json!(ms));
+    }
     Value::Object(out)
 }
 
@@ -1082,6 +1101,9 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
         .get("new_session_ratio")
         .cloned()
         .unwrap_or_else(|| json!(defaults.new_session_ratio));
+    if let Some(pg) = codex.get("prefill_guard").filter(|v| v.is_object()) {
+        data["codex"]["quota"]["prefill_guard"] = pg.clone();
+    }
     data["gemini"]["default_google_search"] =
         json!(gateway_platform::gemini_native::resolve_gemini_default_google_search(routing));
     for (block, field) in [

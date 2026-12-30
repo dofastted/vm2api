@@ -1566,6 +1566,8 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let make_member = |id: &str, order: i32| PoolMemberConfig {
         node_key: NodeKey::from(format!("api_endpoint:{id}")),
@@ -2017,6 +2019,8 @@ pub(super) async fn execute_unified_excludes_thinking_and_tool_result_from_gate_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -2422,6 +2426,8 @@ fn codex_two_slot_runner_with_stores(
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let eng = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
     eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
@@ -3977,6 +3983,8 @@ pub(super) async fn p2_007_failover_switch_keeps_stable_outbound_epoch_and_sessi
                     account_session_key: None,
                     has_spendable_credits: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                     codex_credits_expires_at_ms: None,
                 })
                 .collect(),
@@ -4707,6 +4715,8 @@ pub(super) async fn execute_unified_prev_response_preserves_custom_tool_result_a
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -5040,6 +5050,8 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -5364,6 +5376,8 @@ pub(super) fn resolve_continuing_node_keys_includes_openai_scoped_session_digest
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             ..Default::default()
         },

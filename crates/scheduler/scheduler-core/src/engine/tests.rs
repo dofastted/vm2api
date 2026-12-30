@@ -106,6 +106,119 @@ async fn gemini_requires_model_test_and_business_errors_do_not_replace_it() {
 }
 
 #[tokio::test]
+async fn gemini_ttft_shadow_is_recorded_for_new_sessions_without_changing_the_selection() {
+    let ids = ["g1", "g2", "g3", "g4", "g5", "g6"];
+    let key = |id: &str| NodeKey::from(format!("gemini_env:{id}"));
+    let build = || {
+        let engine = SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::new(crate::ManualClock::new(1_790_000_000_000)),
+        );
+        let nodes: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"node_key": key(id), "node_type": "gemini_env", "node_id": id, "provider": "google"}))
+            .collect();
+        let bindings: serde_json::Map<_, _> = ids
+            .iter()
+            .map(|id| {
+                (
+                    key(id).to_string(),
+                    serde_json::json!({"resources": [], "api_key": false}),
+                )
+            })
+            .collect();
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep-1".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: serde_json::from_value(serde_json::json!({
+                "gemini_turn_bindings": bindings,
+                "pools": [{
+                    "id": "google", "provider_scope": "google", "main_pool": "google",
+                    "members": ids.iter().map(|id| serde_json::json!({"node_key": key(id), "node_type": "gemini_env", "node_id": id})).collect::<Vec<_>>()
+                }],
+                "nodes": nodes
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+        for id in ids {
+            engine.observe_health(scheduler_proto::HealthObserveRequest {
+                node_key: key(id),
+                source: "model_test".into(),
+                http_status: Some(200),
+                ..Default::default()
+            });
+        }
+        engine
+    };
+    let plain = build();
+    let sampled = build();
+    for id in ids {
+        // Slow, yet below `sticky_escape_ttft_ms`, so bound sessions stay put.
+        let ms = if id == "g1" || id == "g2" {
+            12_000
+        } else {
+            5_000
+        };
+        for _ in 0..2 {
+            sampled.record_quality(&key(id), true, Some(ms));
+        }
+    }
+
+    let mut disagreed = 0;
+    for turn in 0..6 {
+        let mut req = minimal_acquire_req("google", "gemini-2.5-pro");
+        req.model_family = ModelFamily::Gemini;
+        req.protocol = "gemini".into();
+        req.request_id = format!("r{turn}").into();
+        req.session_id = format!("s{turn}").into();
+        let without = plain.acquire(req.clone()).await.unwrap();
+        let with = sampled.acquire(req.clone()).await.unwrap();
+        assert!(
+            without.explain.ttft_shadow.is_none(),
+            "no samples, nothing to record"
+        );
+        let selected = with.selected_node.node_key.clone();
+        assert_eq!(
+            without.selected_node.node_key, selected,
+            "samples must not change the route"
+        );
+        if let Some(shadow) = &with.explain.ttft_shadow {
+            let slow = selected == key("g1") || selected == key("g2");
+            assert_eq!(shadow.node != selected, slow);
+            assert!(shadow.node != key("g1") && shadow.node != key("g2"));
+            disagreed += u32::from(slow);
+        }
+        for (engine, lease) in [(&plain, without), (&sampled, with)] {
+            engine.commit(scheduler_proto::CommitRequest {
+                lease_id: lease.lease_id.clone(),
+            });
+            engine.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+        }
+        req.request_id = format!("r{turn}-again").into();
+        for engine in [&plain, &sampled] {
+            let again = engine.acquire(req.clone()).await.unwrap();
+            assert_eq!(again.selected_node.node_key, selected);
+            assert!(
+                again.explain.ttft_shadow.is_none(),
+                "a bound session is not a new choice"
+            );
+            engine.release(ReleaseRequest {
+                lease_id: again.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            });
+        }
+    }
+    assert!(disagreed > 0, "the slow nodes were selected at least once");
+}
+
+#[tokio::test]
 async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bootstrap() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     assert!(!engine.health().bootstrapped);
@@ -158,6 +271,8 @@ async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bo
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         ..Default::default()
     };
@@ -372,6 +487,8 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         codex_quota: scheduler_proto::CodexQuotaPolicy {
             daily_session_limit: 10,
@@ -531,6 +648,8 @@ async fn codex_live_snapshot_does_not_double_count_stand_in_session() {
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let snap = ConfigSnapshot {
         config_version: 1,
@@ -720,6 +839,8 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         ..Default::default()
     };
@@ -839,6 +960,8 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         ..Default::default()
     };
@@ -1038,6 +1161,8 @@ fn seat_test_node(
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
@@ -1091,6 +1216,8 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             })
             .collect();
         let members = ["vm-a", "vm-b", "vm-c"]

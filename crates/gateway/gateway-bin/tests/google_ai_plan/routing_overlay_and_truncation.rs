@@ -238,6 +238,8 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     let shared_member = PoolMemberConfig {
         node_key: CompactString::const_new("gemini_env:env-shared"),

@@ -678,6 +678,9 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_image_limit"] = n(value);
     }
+    if let Some(pg) = prop(src, "prefill_guard").and_then(Value::as_object) {
+        result["prefill_guard"] = Value::Object(pg.clone());
+    }
     // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
     // Absent / invalid = off, which keeps the snapshot byte-identical to before.
     if let Some(value) = prop(src, "account_max_concurrency")

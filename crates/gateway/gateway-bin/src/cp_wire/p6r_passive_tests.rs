@@ -319,6 +319,8 @@ fn engine_with_node(account: &str) -> SchedulerEngine {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             ..Default::default()
         },
@@ -630,6 +632,8 @@ fn engine_with_node_clock_and_quota(
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![scheduler_proto::PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),

@@ -428,6 +428,8 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1506,6 +1508,8 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: NodeKey::from("gemini_env:genv-hpu"),
@@ -1534,6 +1538,8 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: NodeKey::from("api_endpoint:ep-direct-hpu"),
@@ -1562,6 +1568,8 @@ pub(super) async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             gemini_turn_bindings: gem_bindings,
@@ -2804,6 +2812,8 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
                 BackendNodeConfig {
                     node_key: NodeKey::from("gemini_env:genv-6b"),
@@ -2832,6 +2842,8 @@ pub(super) async fn home_path_unify_e2e_six_bug_regressions() {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 },
             ],
             gemini_turn_bindings: gem_bindings,

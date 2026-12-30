@@ -265,6 +265,8 @@ pub(super) fn codex_uds_runner_for_slots(
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 })
                 .collect(),
             pools: vec![PoolConfig {

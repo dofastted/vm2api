@@ -379,6 +379,16 @@ impl FailoverRunner {
                 FailoverConfig::weight_gemini_first_byte_ms(adaptive_fb, draft_has_video(draft)),
                 idle,
             )
+        } else if slot_ctx.channel == TargetChannel::CodexOAuth && draft.facts().stream {
+            // Bound only the streaming transport header wait so blackholed proxies fail over
+            // in ~10s instead of stalling 25s. Non-streaming responses still keep the full budget.
+            let fb_cap = routing_raw
+                .pointer("/codex/transport_header_timeout_ms")
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms >= 1_000)
+                .map(|ms| eff_cfg.first_byte_timeout_ms.min(ms))
+                .unwrap_or(eff_cfg.first_byte_timeout_ms);
+            (fb_cap, eff_cfg.stream_idle_timeout_ms)
         } else {
             (
                 eff_cfg.first_byte_timeout_ms,

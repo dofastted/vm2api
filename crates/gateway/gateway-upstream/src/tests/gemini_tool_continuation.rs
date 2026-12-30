@@ -108,6 +108,8 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         has_spendable_credits: None,
         codex_credits_expires_at_ms: None,
         codex_credits_balance: None,
+        codex_trust_theta: None,
+        codex_plan_kappa: None,
     };
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-cont"),
@@ -784,6 +786,8 @@ pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() 
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -1050,6 +1054,8 @@ pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -1444,6 +1450,8 @@ pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards()
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -1827,6 +1835,8 @@ pub(super) async fn gemini_lineage_isolates_concurrent_branches_and_preserves_mu
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -2250,6 +2260,8 @@ pub(super) async fn gemini_cold_start_400_self_heals_once_on_same_slot_without_r
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
@@ -2611,6 +2623,8 @@ pub(super) async fn gemini_validator_rejects_broken_histories_without_reactive_r
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -3014,6 +3028,8 @@ pub(super) async fn gemini_lineage_isolates_concurrent_inflight_requests_before_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -3470,6 +3486,8 @@ fn build_single_gemini_runner(
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -5079,6 +5097,8 @@ pub(super) async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -5336,4 +5356,96 @@ pub(super) async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_cont
             .is_none()
     );
     server.abort();
+}
+
+#[test]
+fn gemini_idless_tool_history_strict_name_pairing_and_mismatch_classifier() {
+    use crate::{
+        DraftToolHistoryValidation, unified::classify_craggemini_stateful_tool_mismatch_400,
+        validate_gemini_tool_history_strictly_paired,
+    };
+    use gateway_ir::{AttemptDraft, WireProtocol};
+
+    assert_eq!(
+        classify_craggemini_stateful_tool_mismatch_400(
+            400,
+            None,
+            "a tool batch requires one result for each pending tool call",
+            None,
+        ),
+        Some("tool_batch_count_mismatch")
+    );
+    assert_eq!(
+        classify_craggemini_stateful_tool_mismatch_400(
+            400,
+            None,
+            "tool results do not match the suspended session",
+            None,
+        ),
+        Some("suspended_session_mismatch")
+    );
+
+    let parse_and_validate = |body: serde_json::Value| {
+        let endpoint = InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+        };
+        let raw = Bytes::from(serde_json::to_vec(&body).unwrap());
+        let flat =
+            gateway_proto::convert::parse_inbound_normalized(&endpoint, &raw, &HeaderMap::new())
+                .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(flat));
+        validate_gemini_tool_history_strictly_paired(WireProtocol::Gemini, Some(&body), &draft)
+    };
+
+    // Properly paired id-less Gemini parallel tool calls (including duplicate names)
+    let paired = parse_and_validate(serde_json::json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "inspect repo"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "exec_command", "args": {"cmd": "ls"}}},
+                {"functionCall": {"name": "exec_command", "args": {"cmd": "pwd"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "exec_command", "response": {"out": "a"}}},
+                {"functionResponse": {"name": "exec_command", "response": {"out": "b"}}}
+            ]}
+        ]
+    }));
+    assert_eq!(
+        paired,
+        DraftToolHistoryValidation::ContainsIdlessOrSyntheticToolIds
+    );
+    assert!(paired.allows_stateful_branch_recovery(WireProtocol::Gemini));
+    assert!(!paired.allows_stateful_branch_recovery(WireProtocol::Anthropic));
+
+    // Missing 1 of 2 id-less functionResponse => BrokenToolPairing (never allow recovery)
+    let missing = parse_and_validate(serde_json::json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "inspect repo"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "exec_command", "args": {"cmd": "ls"}}},
+                {"functionCall": {"name": "exec_command", "args": {"cmd": "pwd"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "exec_command", "response": {"out": "a"}}}
+            ]}
+        ]
+    }));
+    assert_eq!(missing, DraftToolHistoryValidation::BrokenToolPairing);
+    assert!(!missing.allows_stateful_branch_recovery(WireProtocol::Gemini));
+
+    // Name mismatch in id-less functionResponse => BrokenToolPairing
+    let wrong_name = parse_and_validate(serde_json::json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "inspect repo"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "exec_command", "args": {"cmd": "ls"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "apply_patch", "response": {"out": "a"}}}
+            ]}
+        ]
+    }));
+    assert_eq!(wrong_name, DraftToolHistoryValidation::BrokenToolPairing);
+    assert!(!wrong_name.allows_stateful_branch_recovery(WireProtocol::Gemini));
 }

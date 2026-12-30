@@ -213,6 +213,23 @@ pub struct QualityExplain {
     pub samples: u64,
 }
 
+/// Record only: the node a "skip the slow nodes" rule would have picked for a new Gemini session.
+/// `node` equals the selected node when the rule agrees with the ranking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtftShadowExplain {
+    pub node: NodeKey,
+    /// TTFT EWMAs at decision time; absent while a node has too few samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_ttft_ms: Option<u64>,
+    pub median_ttft_ms: u64,
+    /// Nodes of the selected priority group that were free to take the session.
+    pub peers: u32,
+    /// How many of them the rule skipped.
+    pub slow: u32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DecisionExplain {
     pub request_id: RequestId,
@@ -256,6 +273,9 @@ pub struct DecisionExplain {
     /// Selected node's quality EWMA; absent when it has no sample (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityExplain>,
+    /// Present only for a new Gemini session placed by the ranking, once enough nodes have samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_shadow: Option<TtftShadowExplain>,
     /// Distinct nodes probed by this decision, out of `SELECTION_PROBE_LIMIT` (R8, R9).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub probe_budget_used: u32,
@@ -325,6 +345,7 @@ impl DecisionExplain {
             queue_kind: None,
             pool_queue_wait_ms: None,
             quality: None,
+            ttft_shadow: None,
             probe_budget_used: 0,
         }
     }

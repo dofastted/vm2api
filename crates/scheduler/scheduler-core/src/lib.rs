@@ -2,6 +2,7 @@ pub mod account_cap;
 pub mod admission;
 pub mod affinity;
 pub mod clock;
+pub mod codex_prefill;
 pub mod daily_gate;
 pub mod daily_image_gate;
 pub mod delta;
@@ -20,6 +21,7 @@ pub mod session_gate;
 pub mod snapshot;
 pub mod tier_rank;
 pub mod transient_ban;
+pub mod ttft_shadow;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{

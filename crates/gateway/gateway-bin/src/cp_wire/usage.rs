@@ -1631,6 +1631,8 @@ mod official_admission_push_tests {
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![scheduler_proto::PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),

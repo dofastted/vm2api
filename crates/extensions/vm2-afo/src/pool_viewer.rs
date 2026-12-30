@@ -94,6 +94,8 @@ pub fn verify_pool_viewer_token(
     if not_before_ms > 0 && iat_ms <= not_before_ms {
         return None;
     }
+    // Reject tokens with malformed restriction claims at verification time (fail closed).
+    parse_claims_restrictions(obj).ok()?;
     let user_id = obj
         .get("uid")
         .filter(|v| !v.is_null())
@@ -109,6 +111,76 @@ pub fn verify_pool_viewer_token(
         exp: exp_ms,
         user_id,
     })
+}
+
+/// Verified scope restrictions carried inside a stateless `kin-panel-pv.<b64u>.<sig>` token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolViewerRestrictions {
+    pub platforms: Option<HashSet<String>>,
+    pub hide_logs: bool,
+}
+
+fn parse_claims_restrictions(
+    obj: &Map<String, Value>,
+) -> Result<PoolViewerRestrictions, &'static str> {
+    let hide_logs = match obj.get("nl") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("invalid_pool_viewer_nl"),
+    };
+    let platforms = match obj.get("pl") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Array(_)) => {
+            // Normalize platform aliases (e.g. codex -> openai, anthropic -> claude, google -> gemini).
+            // When `pl` is explicitly present as an array, an empty or unrecognized list stays
+            // `Some(empty)` (deny all platforms, fail closed) rather than `None` (unrestricted).
+            let norm = crate::pool_share::normalize_platforms(Some(v)).unwrap_or_default();
+            Some(norm.into_iter().collect::<HashSet<String>>())
+        }
+        Some(_) => return Err("invalid_pool_viewer_pl"),
+    };
+    Ok(PoolViewerRestrictions {
+        platforms,
+        hide_logs,
+    })
+}
+
+/// Parse optional scope restrictions `(platforms, hide_logs)` from the exact token that passed
+/// panel authentication.
+///
+/// Non-stateless tokens (e.g., stored `kin-panel-ro-...` sessions) have no embedded claims and
+/// return unrestricted defaults. Any malformed `kin-panel-pv.` token fails closed (`Err`).
+pub fn parse_pool_viewer_restrictions(token: &str) -> Result<PoolViewerRestrictions, &'static str> {
+    let token = token.trim();
+    let Some(rest) = token.strip_prefix(POOL_VIEWER_TOKEN_PREFIX) else {
+        return Ok(PoolViewerRestrictions::default());
+    };
+    let Some(dot) = rest.find('.') else {
+        return Err("malformed_pool_viewer_token");
+    };
+    if dot == 0 || dot + 1 >= rest.len() {
+        return Err("malformed_pool_viewer_token");
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(&rest[..dot])
+        .map_err(|_| "malformed_pool_viewer_token")?;
+    let claims =
+        serde_json::from_slice::<Value>(&decoded).map_err(|_| "malformed_pool_viewer_token")?;
+    let obj = claims.as_object().ok_or("malformed_pool_viewer_token")?;
+    parse_claims_restrictions(obj)
+}
+
+/// Extract optional scope restrictions `(platforms, hide_logs)` from request headers using the
+/// exact same token precedence as panel authentication (`vm2_panel::security::extract_panel_token`:
+/// `Bearer kin-panel-*` -> `x-panel-token` -> `kin_panel_token` / `kin_console_token` cookie).
+///
+/// Malformed `kin-panel-pv.` tokens fail closed (`Err`) instead of being treated as unrestricted.
+pub fn extract_pool_viewer_restrictions(
+    headers: &vm2_panel::node_headers::NodeHeaders,
+) -> Result<(Option<HashSet<String>>, bool), &'static str> {
+    let token = vm2_panel::security::extract_panel_token(headers);
+    let r = parse_pool_viewer_restrictions(&token)?;
+    Ok((r.platforms, r.hide_logs))
 }
 
 /// `poolViewerRouteAllowed(method, path)`.
@@ -127,12 +199,25 @@ static SECRET_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 const INFRA_KEYS: &[&str] = &[
     "proxy",
+    "proxy_id",
     "ip",
     "container",
     "machine",
     "ssh",
     "host_ip",
     "public_ip",
+    "computer_profile",
+    "codex_kernel",
+    "physical_features",
+    "fingerprint",
+    "account_uuid",
+    "org_uuid",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "owner_user_id",
+    "node_id",
+    "openai_degradation",
 ];
 
 fn strip_secrets_deep(value: Value, infra: bool, depth: usize) -> Value {
@@ -376,5 +461,124 @@ mod tests {
         assert!(items[0].get("access_token").is_none());
         assert!(items[0].get("supplier_id").is_none());
         assert!(items[0].get("estimate_5h").is_none());
+    }
+
+    #[test]
+    fn extract_pool_viewer_restrictions_parses_platforms_and_hide_logs() {
+        let key = derive_pool_viewer_key("placeholder-secret-at-least-32-chars-long");
+        let claims = json!({
+            "u": "demo-viewer",
+            "uid": "user-demo-1",
+            "iat": 1_700_000_000_i64,
+            "exp": 1_700_003_600_i64,
+            "pl": ["Anthropic", " codex ", "Google"],
+            "nl": true,
+        });
+        let tok = sign_pool_viewer_token(&claims, &key);
+        let headers =
+            vm2_panel::node_headers::NodeHeaders::from_pairs([("x-panel-token", tok.as_str())]);
+        let (platforms, hide_logs) = extract_pool_viewer_restrictions(&headers).unwrap();
+        assert!(hide_logs);
+        let platforms = platforms.expect("expected platform set");
+        assert!(platforms.contains("claude"));
+        assert!(platforms.contains("openai"));
+        assert!(platforms.contains("gemini"));
+
+        // Single token via Bearer header and via official panel session cookie.
+        let auth_hdr = format!("Bearer {tok}");
+        let hdrs_bearer = vm2_panel::node_headers::NodeHeaders::from_pairs([(
+            "authorization",
+            auth_hdr.as_str(),
+        )]);
+        assert_eq!(
+            extract_pool_viewer_restrictions(&hdrs_bearer).unwrap(),
+            (Some(platforms.clone()), true)
+        );
+        let cookie_hdr = format!("kin_panel_token={tok}");
+        let hdrs_cookie =
+            vm2_panel::node_headers::NodeHeaders::from_pairs([("cookie", cookie_hdr.as_str())]);
+        assert_eq!(
+            extract_pool_viewer_restrictions(&hdrs_cookie).unwrap(),
+            (Some(platforms), true)
+        );
+
+        let empty = vm2_panel::node_headers::NodeHeaders::default();
+        assert_eq!(
+            extract_pool_viewer_restrictions(&empty).unwrap(),
+            (None, false)
+        );
+
+        // Fail closed on malformed kin-panel-pv token and on empty/unknown pl arrays.
+        let bad_hdrs = vm2_panel::node_headers::NodeHeaders::from_pairs([(
+            "x-panel-token",
+            "kin-panel-pv.!!!invalid!!!.sig",
+        )]);
+        assert!(extract_pool_viewer_restrictions(&bad_hdrs).is_err());
+
+        let unknown_pl_tok = sign_pool_viewer_token(
+            &json!({
+                "u": "demo-viewer",
+                "iat": 1_700_000_000_i64,
+                "exp": 1_700_003_600_i64,
+                "pl": ["unknown_vendor"],
+            }),
+            &key,
+        );
+        let unknown_pl = parse_pool_viewer_restrictions(&unknown_pl_tok).unwrap();
+        assert_eq!(unknown_pl.platforms, Some(HashSet::new()));
+    }
+
+    #[test]
+    fn extract_pool_viewer_restrictions_cannot_be_bypassed_by_forged_header_or_cookie() {
+        let key = derive_pool_viewer_key("placeholder-secret-at-least-32-chars-long");
+        let real_tok = sign_pool_viewer_token(
+            &json!({
+                "u": "demo-viewer",
+                "uid": "user-demo-1",
+                "iat": 1_700_000_000_i64,
+                "exp": 1_700_003_600_i64,
+                "pl": ["claude"],
+                "nl": true,
+            }),
+            &key,
+        );
+        // Forged unrestricted token (no pl/nl, bogus signature).
+        let forged_body = URL_SAFE_NO_PAD.encode(r#"{"u":"demo-viewer","iat":1,"exp":9999999999}"#);
+        let forged_tok = format!("{POOL_VIEWER_TOKEN_PREFIX}{forged_body}.forged");
+
+        // Bypass vector 1: real restricted token in Authorization: Bearer + forged x-panel-token.
+        // Panel auth takes Bearer first, so restrictions must come from Bearer too.
+        let auth_header = format!("Bearer {real_tok}");
+        let hdrs_bearer_plus_forged = vm2_panel::node_headers::NodeHeaders::from_pairs([
+            ("authorization", auth_header.as_str()),
+            ("x-panel-token", forged_tok.as_str()),
+        ]);
+        let (pl1, nl1) = extract_pool_viewer_restrictions(&hdrs_bearer_plus_forged).unwrap();
+        assert!(nl1, "forged x-panel-token must not bypass nl=true");
+        let pl1 = pl1.expect("forged x-panel-token must not bypass pl restriction");
+        assert!(pl1.contains("claude"));
+        assert!(!pl1.contains("openai"));
+
+        // Bypass vector 2: real restricted token in official panel cookie + forged arbitrary cookie.
+        let cookie_header = format!("evil={forged_tok}; kin_panel_token={real_tok}");
+        let hdrs_cookie_plus_forged =
+            vm2_panel::node_headers::NodeHeaders::from_pairs([("cookie", cookie_header.as_str())]);
+        let (pl2, nl2) = extract_pool_viewer_restrictions(&hdrs_cookie_plus_forged).unwrap();
+        assert!(nl2, "forged arbitrary cookie must not bypass nl=true");
+        let pl2 = pl2.expect("forged arbitrary cookie must not bypass pl restriction");
+        assert!(pl2.contains("claude"));
+        assert!(!pl2.contains("openai"));
+
+        // Bypass vector 3: real restricted token in Bearer + forged arbitrary cookie.
+        let evil_cookie = format!("evil={forged_tok}");
+        let hdrs_bearer_plus_cookie = vm2_panel::node_headers::NodeHeaders::from_pairs([
+            ("authorization", auth_header.as_str()),
+            ("cookie", evil_cookie.as_str()),
+        ]);
+        let (pl3, nl3) = extract_pool_viewer_restrictions(&hdrs_bearer_plus_cookie).unwrap();
+        assert!(nl3);
+        let pl3 = pl3.expect("forged cookie must not bypass Bearer pl restriction");
+        assert!(pl3.contains("claude"));
+        assert!(!pl3.contains("openai"));
     }
 }

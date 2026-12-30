@@ -1651,16 +1651,142 @@ pub fn codex_session_limits(vm: &Value, max_conc: f64) -> (f64, Option<f64>) {
     (max_sessions, max_primary)
 }
 
+/// Extract lowercase domain part of an email address (after `@`).
+pub fn extract_codex_email_domain(email: Option<&str>) -> Option<String> {
+    let raw = email?.trim();
+    let (_, domain) = raw.rsplit_once('@')?;
+    let domain = domain.trim().to_ascii_lowercase();
+    (!domain.is_empty()).then_some(domain)
+}
+
+fn is_mainstream_email_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        "gmail.com"
+            | "googlemail.com"
+            | "outlook.com"
+            | "hotmail.com"
+            | "live.com"
+            | "msn.com"
+            | "icloud.com"
+            | "me.com"
+            | "mac.com"
+            | "yahoo.com"
+            | "yahoo.co.jp"
+            | "proton.me"
+            | "protonmail.com"
+            | "qq.com"
+            | "163.com"
+            | "126.com"
+            | "foxmail.com"
+            | "sina.com"
+            | "yeah.net"
+            | "aol.com"
+            | "zoho.com"
+            | "gmx.com"
+            | "yandex.com"
+            | "mail.ru"
+            | "fastmail.com"
+    ) || domain.starts_with("outlook.")
+        || domain.starts_with("hotmail.")
+        || domain.starts_with("yahoo.")
+        || domain.starts_with("live.")
+}
+
+/// Compute Codex prior trust parameter `(codex_trust_theta, codex_plan_kappa)` from slot
+/// attributes.
+///
+/// Hard invariant (C0): differences in proxy ISP, email domain cluster, or plan tier NEVER
+/// reject or disable a slot; they are strictly mapped into `(theta, kappa)` where
+/// `theta in (0, 1]` and `kappa > 0`.
+pub fn compute_codex_trust_prior(
+    geo_isp: Option<&str>,
+    email: Option<&str>,
+    domain_cluster_size: usize,
+    plan_type: Option<&str>,
+) -> (f64, f64) {
+    let is_gcp = geo_isp
+        .map(|s| s.to_ascii_lowercase().contains("google"))
+        .unwrap_or(false);
+
+    let domain_theta = match extract_codex_email_domain(email) {
+        Some(ref domain) if !is_mainstream_email_domain(domain) => {
+            if domain_cluster_size >= 5 {
+                0.06
+            } else {
+                0.22
+            }
+        }
+        _ => 1.0,
+    };
+
+    let theta = if is_gcp {
+        0.08_f64.min(domain_theta)
+    } else {
+        domain_theta
+    };
+
+    let plan_lower = plan_type.unwrap_or("").trim().to_ascii_lowercase();
+    let kappa =
+        if plan_lower == "promax" || plan_lower == "pro_max" || plan_lower.contains("promax") {
+            1.6
+        } else if plan_lower == "prolite"
+            || plan_lower == "pro_lite"
+            || plan_lower == "self_serve_business_prolite"
+            || plan_lower.contains("prolite")
+        {
+            1.0
+        } else if plan_lower == "pro" {
+            1.25
+        } else if plan_lower == "team" || plan_lower.contains("team") {
+            0.9
+        } else if plan_lower == "plus" {
+            0.75
+        } else {
+            0.9
+        };
+
+    (theta, kappa)
+}
+
+/// Extract the best-available email string from a merged Codex VM record and optional account.
+pub fn codex_vm_email(vm: &Value, acct: Option<&Value>) -> Option<String> {
+    let v = Some(vm);
+    [
+        path(v, &["codex", "email"]),
+        prop(v, "email"),
+        prop(acct, "email"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    .map(str::to_owned)
+}
+
+fn codex_vm_geo_isp(vm: &Value) -> Option<String> {
+    let v = Some(vm);
+    [
+        path(v, &["proxy", "geo_isp"]),
+        path(v, &["proxy_geo", "isp"]),
+        prop(v, "proxy_geo_isp"),
+        prop(v, "geo_isp"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    .map(str::to_owned)
+}
+
 /// Map a probed proxy RTT (`proxies.latency_ms`) to the default Codex `sub_weight`
 /// when a slot has no explicit manual `policy.weight` / `weight`.
 pub fn codex_proxy_latency_default_weight(latency_ms: u32) -> f64 {
     match latency_ms {
         0 => 10.0,
-        1..=60 => 40.0,
-        61..=150 => 22.0,
-        151..=300 => 10.0,
-        301..=500 => 4.0,
-        _ => 2.0,
+        1..=60 => 60.0,
+        61..=150 => 28.0,
+        151..=250 => 10.0,
+        251..=400 => 3.0,
+        _ => 1.0,
     }
 }
 
@@ -1720,7 +1846,7 @@ pub fn build_codex_node(
     live_reset_7d_ms: Option<f64>,
     ctx: &SlotCtx<'_>,
 ) -> Option<CodexOut> {
-    build_codex_node_with_proxy_latency(raw_vm, runtime, i, acct, live_reset_7d_ms, ctx, None)
+    build_codex_node_with_hints(raw_vm, runtime, i, acct, live_reset_7d_ms, ctx, None, 1)
 }
 
 pub fn build_codex_node_with_proxy_latency(
@@ -1731,6 +1857,50 @@ pub fn build_codex_node_with_proxy_latency(
     live_reset_7d_ms: Option<f64>,
     ctx: &SlotCtx<'_>,
     proxy_latency_ms: Option<u32>,
+) -> Option<CodexOut> {
+    build_codex_node_with_hints(
+        raw_vm,
+        runtime,
+        i,
+        acct,
+        live_reset_7d_ms,
+        ctx,
+        proxy_latency_ms,
+        1,
+    )
+}
+
+pub fn build_codex_node_with_domain_cluster(
+    raw_vm: &Value,
+    runtime: Option<&Value>,
+    i: usize,
+    acct: Option<&Value>,
+    live_reset_7d_ms: Option<f64>,
+    ctx: &SlotCtx<'_>,
+    domain_cluster_size: usize,
+) -> Option<CodexOut> {
+    build_codex_node_with_hints(
+        raw_vm,
+        runtime,
+        i,
+        acct,
+        live_reset_7d_ms,
+        ctx,
+        None,
+        domain_cluster_size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_codex_node_with_hints(
+    raw_vm: &Value,
+    runtime: Option<&Value>,
+    i: usize,
+    acct: Option<&Value>,
+    live_reset_7d_ms: Option<f64>,
+    ctx: &SlotCtx<'_>,
+    proxy_latency_ms: Option<u32>,
+    domain_cluster_size: usize,
 ) -> Option<CodexOut> {
     if !truthy(prop(Some(raw_vm), "id")) || !is_codex_vm(raw_vm) {
         return None;
@@ -1781,11 +1951,15 @@ pub fn build_codex_node_with_proxy_latency(
         optional_positive_int(rpm_src)
     };
     let explicit_weight = coalesce(&[prop(policy, "weight"), prop(v, "weight")]);
+    let weight_pinned = truthy(prop(policy, "weight_pinned")) || truthy(prop(v, "weight_pinned"));
     let latency_weight_enabled = crate::js::path(
         Some(ctx.routing),
         &["vendors", "openai", "scheduler", "proxy_latency_weighting"],
     ) != Some(&Value::Bool(false));
-    let default_weight = if is_nullish(explicit_weight) && latency_weight_enabled {
+    let use_latency_default = latency_weight_enabled
+        && !weight_pinned
+        && (is_nullish(explicit_weight) || to_number(explicit_weight) == 10.0);
+    let default_weight = if use_latency_default {
         proxy_latency_ms
             .filter(|&ms| ms > 0)
             .map(codex_proxy_latency_default_weight)
@@ -1793,7 +1967,11 @@ pub fn build_codex_node_with_proxy_latency(
     } else {
         10.0
     };
-    let sub_weight = clamp_int(explicit_weight, 1.0, 1000.0, default_weight);
+    let sub_weight = if use_latency_default {
+        default_weight
+    } else {
+        clamp_int(explicit_weight, 1.0, 1000.0, default_weight)
+    };
     let status_lower = if truthy(prop(v, "status")) {
         to_js_string(prop(v, "status")).trim().to_lowercase()
     } else {
@@ -1803,6 +1981,16 @@ pub fn build_codex_node_with_proxy_latency(
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
 
+    let plan_tier_val = codex_plan_tier(vm);
+    let email = codex_vm_email(vm, acct);
+    let geo_isp = codex_vm_geo_isp(vm);
+    let (codex_trust_theta, codex_plan_kappa) = compute_codex_trust_prior(
+        geo_isp.as_deref(),
+        email.as_deref(),
+        domain_cluster_size.max(1),
+        plan_tier_val.as_str(),
+    );
+
     let auto_reset = auto;
     let mut node = Map::new();
     node.insert("node_key".into(), json!(node_key));
@@ -1811,7 +1999,7 @@ pub fn build_codex_node_with_proxy_latency(
     node.insert("provider".into(), json!("openai"));
     node.insert("protocol".into(), json!("openai"));
     node.insert("owner_id".into(), json!(owner));
-    node.insert("plan_tier".into(), codex_plan_tier(vm));
+    node.insert("plan_tier".into(), plan_tier_val);
     // Always keyed, like the readers (`resolve_codex_account_session_key`): the DataPlane quota
     // ordering and the passive sample cache are per account, and a keyless node has neither. The
     // per-slot `codex_vm:<id>` fallback never aggregates (`AccountConcurrency::shared_key`) and is
@@ -1853,6 +2041,8 @@ pub fn build_codex_node_with_proxy_latency(
             node.insert("codex_credits_balance".into(), json!(bal));
         }
     }
+    node.insert("codex_trust_theta".into(), json!(codex_trust_theta));
+    node.insert("codex_plan_kappa".into(), json!(codex_plan_kappa));
     if !allowlist.is_empty() {
         node.insert("model_allowlist".into(), json!(allowlist));
     }
@@ -2593,12 +2783,14 @@ mod codex_credits_tests {
             default_subagents: None,
         };
         for (rtt, expected) in [
-            (Some(25), 40.0),
-            (Some(60), 40.0),
-            (Some(120), 22.0),
+            (Some(25), 60.0),
+            (Some(60), 60.0),
+            (Some(120), 28.0),
             (Some(250), 10.0),
-            (Some(420), 4.0),
-            (Some(900), 2.0),
+            (Some(350), 3.0),
+            (Some(420), 1.0),
+            (Some(900), 1.0),
+            (Some(60_000), 1.0),
             (Some(0), 10.0),
             (None, 10.0),
         ] {
@@ -2618,6 +2810,19 @@ mod codex_credits_tests {
             build_codex_node_with_proxy_latency(&pinned_vm, None, 0, None, None, &ctx, Some(900))
                 .expect("pinned codex node");
         assert_eq!(out.node["sub_weight"].as_f64(), Some(77.0));
+
+        // Factory default policy.weight=10 still gets RTT-derived weighting unless weight_pinned=true.
+        let mut factory_vm = base_vm.clone();
+        factory_vm["policy"] = json!({ "weight": 10 });
+        let out =
+            build_codex_node_with_proxy_latency(&factory_vm, None, 0, None, None, &ctx, Some(30))
+                .expect("factory default codex node");
+        assert_eq!(out.node["sub_weight"].as_f64(), Some(60.0));
+        factory_vm["policy"] = json!({ "weight": 10, "weight_pinned": true });
+        let out =
+            build_codex_node_with_proxy_latency(&factory_vm, None, 0, None, None, &ctx, Some(30))
+                .expect("pinned default codex node");
+        assert_eq!(out.node["sub_weight"].as_f64(), Some(10.0));
 
         // Kill-switch disables latency weighting cleanly.
         let disabled_routing = json!({
@@ -2932,5 +3137,92 @@ mod codex_credits_tests {
         assert_eq!(custom_wins[0]["id"], json!("24h"));
         assert_eq!(custom_wins[0]["used_percent"], json!(7));
         assert_eq!(custom_wins[0]["window_minutes"], json!(1440));
+    }
+
+    #[test]
+    fn compute_codex_trust_prior_covers_gcp_domains_and_plans() {
+        // Mainstream email + non-GCP -> theta = 1.0, plus -> kappa = 0.75
+        let (theta, kappa) = compute_codex_trust_prior(
+            Some("AT&T Residential"),
+            Some("alice@gmail.com"),
+            1,
+            Some("plus"),
+        );
+        assert_eq!(theta, 1.0);
+        assert_eq!(kappa, 0.75);
+
+        // GCP proxy -> theta = 0.08 (never rejected, just low trust prior), promax -> 1.6
+        let (theta, kappa) = compute_codex_trust_prior(
+            Some("Google LLC"),
+            Some("bob@outlook.com"),
+            1,
+            Some("promax"),
+        );
+        assert_eq!(theta, 0.08);
+        assert_eq!(kappa, 1.6);
+
+        // Batch custom domain (>= 5 slots) -> theta = 0.06, pro -> 1.25
+        let (theta, kappa) = compute_codex_trust_prior(
+            Some("Comcast Cable"),
+            Some("user1@my-custom-pool.xyz"),
+            5,
+            Some("pro"),
+        );
+        assert_eq!(theta, 0.06);
+        assert_eq!(kappa, 1.25);
+
+        // Single / small custom domain (< 5 slots) -> theta = 0.22, prolite / self_serve_business_prolite -> 1.0
+        let (theta, kappa) = compute_codex_trust_prior(
+            Some("Comcast Cable"),
+            Some("solo@boutique-dev.io"),
+            2,
+            Some("self_serve_business_prolite"),
+        );
+        assert_eq!(theta, 0.22);
+        assert_eq!(kappa, 1.0);
+
+        // Team and unknown plans -> 0.9
+        let (_, k_team) = compute_codex_trust_prior(None, Some("a@qq.com"), 1, Some("team"));
+        let (_, k_other) = compute_codex_trust_prior(None, Some("a@163.com"), 1, Some("free"));
+        assert_eq!(k_team, 0.9);
+        assert_eq!(k_other, 0.9);
+    }
+
+    #[test]
+    fn build_codex_node_injects_trust_prior_without_disabling_gcp_or_batch_custom() {
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now: 1_700_000_000_000.0,
+            reset_priority: true,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let vm = json!({
+            "id": "cx-gcp-batch",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true,
+            "proxy": { "geo_isp": "Google Cloud" },
+            "codex": {
+                "email": "slot1@custom-farm.org",
+                "plan_type": "pro"
+            }
+        });
+        let out = build_codex_node_with_domain_cluster(&vm, None, 0, None, None, &ctx, 6)
+            .expect("codex node");
+        // C0 invariant: never disabled/rejected.
+        assert_eq!(out.node["enabled"], json!(true));
+        assert_eq!(out.node["codex_trust_theta"], json!(0.06));
+        assert_eq!(out.node["codex_plan_kappa"], json!(1.25));
     }
 }

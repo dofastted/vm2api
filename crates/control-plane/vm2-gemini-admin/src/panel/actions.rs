@@ -90,6 +90,19 @@ impl GeminiPanel {
         Ok(m)
     }
 
+    pub(crate) fn has_usable_proxy(&self, id: &str, raw: &Value) -> bool {
+        let owner = normalize_owner_id(self.env_owner_of(id).as_deref());
+        self.bound_proxy(
+            raw["proxy_id"].as_str().unwrap_or(""),
+            ProxyForOpts {
+                for_binding: true,
+                owner: owner.as_deref(),
+                ..ProxyForOpts::default()
+            },
+        )
+        .is_ok()
+    }
+
     pub(crate) fn model_test_proxy(
         &self,
         id: &str,
@@ -940,6 +953,16 @@ impl GeminiPanel {
         group: Option<&str>,
     ) -> Result<crate::testchat::Run, PanelError> {
         let env = self.deps.host.call("get", id_payload(id)).await?;
+        self.retest_with_env(id, env, requested, group).await
+    }
+
+    pub(crate) async fn retest_with_env(
+        &self,
+        id: &str,
+        env: Value,
+        requested: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<crate::testchat::Run, PanelError> {
         let mut candidates = self.test_model_candidates(&env, requested, None, |model| {
             group.is_none_or(|g| self.deps.scheduler.quota_group(model).as_deref() == Some(g))
         });
@@ -956,7 +979,7 @@ impl GeminiPanel {
         let mut started_run_id: Option<String> = None;
         for model in candidates {
             match self
-                .start_model_test(id, &model, "Reply OK", &Value::Null)
+                .start_model_test_with_env(id, &env, &model, "Reply OK", &Value::Null)
                 .await
             {
                 Ok(run_id) => {
@@ -999,6 +1022,19 @@ impl GeminiPanel {
         prompt: &str,
         body: &Value,
     ) -> Result<String, PanelError> {
+        let raw = self.deps.host.call("get", id_payload(id)).await?;
+        self.start_model_test_with_env(id, &raw, model, prompt, body)
+            .await
+    }
+
+    async fn start_model_test_with_env(
+        &self,
+        id: &str,
+        raw: &Value,
+        model: &str,
+        prompt: &str,
+        body: &Value,
+    ) -> Result<String, PanelError> {
         let (raw_effort, thinking_disabled) = crate::testchat::effort_of(body);
         let models = self.deps.test_chat_models.clone();
         let requested = if thinking_disabled || raw_effort == "auto" {
@@ -1008,7 +1044,6 @@ impl GeminiPanel {
                 .as_ref()
                 .and_then(|m| m.normalize_effort(&raw_effort))
         };
-        let raw = self.deps.host.call("get", id_payload(id)).await?;
         if raw.get("auth_method").and_then(Value::as_str) == Some("api_key") {
             return Err(PanelError::host("gemini_api_key_retired", 400));
         }
@@ -1020,11 +1055,11 @@ impl GeminiPanel {
                 self.now(),
             )
         };
-        let env = crate::envview::environment_view(&raw, &bare)?;
-        let mut refresh = self.model_test_proxy(id, &raw)?;
+        let env = crate::envview::environment_view(raw, &bare)?;
+        let mut refresh = self.model_test_proxy(id, raw)?;
         let resolved = models
             .as_ref()
-            .and_then(|m| m.resolve(model, requested.as_deref(), thinking_disabled, &raw, &env));
+            .and_then(|m| m.resolve(model, requested.as_deref(), thinking_disabled, raw, &env));
         let (Some(target), Some(post)) =
             (self.deps.loopback.clone(), self.deps.loopback_post.clone())
         else {

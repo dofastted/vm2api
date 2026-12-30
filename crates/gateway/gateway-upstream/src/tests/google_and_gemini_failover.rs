@@ -194,6 +194,8 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             },
             BackendNodeConfig {
                 node_key: CompactString::const_new("gemini_env:genv-b"),
@@ -222,6 +224,8 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             },
             BackendNodeConfig {
                 node_key: CompactString::const_new("claude_vm:cvm-a"),
@@ -250,6 +254,8 @@ pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
                 has_spendable_credits: None,
                 codex_credits_expires_at_ms: None,
                 codex_credits_balance: None,
+                codex_trust_theta: None,
+                codex_plan_kappa: None,
             },
         ],
         pools: vec![
@@ -843,6 +849,8 @@ pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemin
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         }],
         pools: vec![PoolConfig {
             id: CompactString::const_new("__virtual_gemini__"),
@@ -1393,6 +1401,8 @@ pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let snap = ConfigSnapshot {
             config_version: 1,
@@ -1795,6 +1805,8 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
@@ -2085,6 +2097,8 @@ pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),

@@ -31,6 +31,8 @@ fn sha(text: &str) -> String {
 struct World {
     envs: Mutex<Vec<Value>>,
     offline: Mutex<bool>,
+    /// Requests to leave unanswered before the Authority answers again.
+    drops: Mutex<usize>,
     /// `(slot_limit, revision)`; no rights while the limit is 0.
     rights: Mutex<(i64, i64)>,
     roster: Mutex<Vec<String>>,
@@ -124,7 +126,13 @@ impl Fetch for World {
     > {
         Box::pin(async move {
             let body: Value = serde_json::from_slice(&request.body.unwrap()).unwrap();
-            let (status, reply) = if *self.offline.lock() {
+            let dropped = {
+                let mut drops = self.drops.lock();
+                let dropped = *drops > 0;
+                *drops = drops.saturating_sub(1);
+                dropped
+            };
+            let (status, reply) = if dropped || *self.offline.lock() {
                 (503, json!({}))
             } else if request.url.ends_with("/bind") {
                 match self.bind(&body) {
@@ -263,5 +271,30 @@ async fn background_pass_seats_the_oldest_oauth_environments_and_no_api_key_one(
     background.reconcile_seats().await.unwrap();
     background.reconcile_seats().await.unwrap();
     assert_eq!(*world.binds.lock(), ["old", "mid", "new"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_bind_reopens_the_host_and_binds_without_a_maintenance_pass() {
+    let (world, sub, dir) = open(
+        "unanswered",
+        vec![env("a", "oauth", "authorized", "2026-01-01T00:00:00.000Z")],
+    );
+    world.credit(2);
+    sub.sync_credit().await.unwrap();
+    // The bind and the first rights check both go unanswered.
+    *world.drops.lock() = 2;
+    sub.bind_environment("a").await.unwrap();
+    assert!(!sub.has_sync_pending());
+    assert_eq!(*world.binds.lock(), ["a"]);
+
+    // The rights stay blocked while the Authority is away, until it confirms them.
+    *world.offline.lock() = true;
+    let e = sub.bind_environment("a").await.unwrap_err();
+    assert_eq!(e.code(), "gemini_subscription_authority_unavailable");
+    assert!(sub.has_sync_pending());
+    *world.offline.lock() = false;
+    sub.recover().await.unwrap();
+    assert!(!sub.has_sync_pending());
     std::fs::remove_dir_all(dir).unwrap();
 }

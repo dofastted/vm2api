@@ -3895,6 +3895,8 @@ mod tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
         };
         let n97 = mk_node("anth-097");
         let n98 = mk_node("anth-098");

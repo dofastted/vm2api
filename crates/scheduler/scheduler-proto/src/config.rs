@@ -115,6 +115,155 @@ fn default_prompt_preset() -> CompactString {
     CompactString::const_new("official_full")
 }
 
+/// Enforcement mode for Codex prefill pressure guard.
+/// Defaults to `Observe` so rollout is safe and non-breaking.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexPrefillGuardMode {
+    Off,
+    #[default]
+    Observe,
+    Enforce,
+    Rct,
+}
+
+fn default_prefill_eta_drain() -> f64 {
+    0.65
+}
+fn default_prefill_eta_hard() -> f64 {
+    1.0
+}
+fn default_prefill_tau_short_sec() -> f64 {
+    900.0
+}
+fn default_prefill_tau_mid_sec() -> f64 {
+    5400.0
+}
+fn default_prefill_tau_long_sec() -> f64 {
+    18000.0
+}
+fn default_prefill_alpha2() -> f64 {
+    0.8
+}
+fn default_prefill_u0_tokens() -> f64 {
+    100_000.0
+}
+fn default_prefill_alpha_c() -> f64 {
+    0.02
+}
+fn default_prefill_alpha_y() -> f64 {
+    0.15
+}
+fn default_prefill_beta_short() -> f64 {
+    0.55
+}
+fn default_prefill_beta_mid() -> f64 {
+    0.30
+}
+fn default_prefill_beta_long() -> f64 {
+    0.15
+}
+fn default_prefill_scale_short() -> f64 {
+    2_500_000.0
+}
+fn default_prefill_scale_mid() -> f64 {
+    7_500_000.0
+}
+fn default_prefill_scale_long() -> f64 {
+    20_000_000.0
+}
+fn default_prefill_headroom_gamma() -> f64 {
+    1.5
+}
+fn default_prefill_ramp_rho0() -> f64 {
+    0.15
+}
+fn default_prefill_ramp_tau_sec() -> f64 {
+    5400.0
+}
+fn default_prefill_ramp_min_u_tokens() -> u64 {
+    10_000
+}
+fn default_prefill_rct_e1_cap_tokens() -> u64 {
+    30_000
+}
+
+/// Three-scale continuous-time prefill pressure control and post-recovery ramp envelope
+/// configuration for Codex slots.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodexPrefillGuardConfig {
+    #[serde(default)]
+    pub mode: CodexPrefillGuardMode,
+    #[serde(default = "default_prefill_eta_drain")]
+    pub eta_drain: f64,
+    #[serde(default = "default_prefill_eta_hard")]
+    pub eta_hard: f64,
+    #[serde(default = "default_prefill_tau_short_sec")]
+    pub tau_short_sec: f64,
+    #[serde(default = "default_prefill_tau_mid_sec")]
+    pub tau_mid_sec: f64,
+    #[serde(default = "default_prefill_tau_long_sec")]
+    pub tau_long_sec: f64,
+    #[serde(default = "default_prefill_alpha2")]
+    pub alpha2: f64,
+    #[serde(default = "default_prefill_u0_tokens")]
+    pub u0_tokens: f64,
+    #[serde(default = "default_prefill_alpha_c")]
+    pub alpha_c: f64,
+    #[serde(default = "default_prefill_alpha_y")]
+    pub alpha_y: f64,
+    #[serde(default = "default_prefill_beta_short")]
+    pub beta_short: f64,
+    #[serde(default = "default_prefill_beta_mid")]
+    pub beta_mid: f64,
+    #[serde(default = "default_prefill_beta_long")]
+    pub beta_long: f64,
+    #[serde(default = "default_prefill_scale_short")]
+    pub scale_short: f64,
+    #[serde(default = "default_prefill_scale_mid")]
+    pub scale_mid: f64,
+    #[serde(default = "default_prefill_scale_long")]
+    pub scale_long: f64,
+    #[serde(default = "default_prefill_headroom_gamma")]
+    pub headroom_gamma: f64,
+    #[serde(default = "default_prefill_ramp_rho0")]
+    pub ramp_rho0: f64,
+    #[serde(default = "default_prefill_ramp_tau_sec")]
+    pub ramp_tau_sec: f64,
+    #[serde(default = "default_prefill_ramp_min_u_tokens")]
+    pub ramp_min_u_tokens: u64,
+    #[serde(default = "default_prefill_rct_e1_cap_tokens")]
+    pub rct_e1_uncached_cap_tokens: u64,
+}
+
+impl Default for CodexPrefillGuardConfig {
+    fn default() -> Self {
+        Self {
+            mode: CodexPrefillGuardMode::Observe,
+            eta_drain: default_prefill_eta_drain(),
+            eta_hard: default_prefill_eta_hard(),
+            tau_short_sec: default_prefill_tau_short_sec(),
+            tau_mid_sec: default_prefill_tau_mid_sec(),
+            tau_long_sec: default_prefill_tau_long_sec(),
+            alpha2: default_prefill_alpha2(),
+            u0_tokens: default_prefill_u0_tokens(),
+            alpha_c: default_prefill_alpha_c(),
+            alpha_y: default_prefill_alpha_y(),
+            beta_short: default_prefill_beta_short(),
+            beta_mid: default_prefill_beta_mid(),
+            beta_long: default_prefill_beta_long(),
+            scale_short: default_prefill_scale_short(),
+            scale_mid: default_prefill_scale_mid(),
+            scale_long: default_prefill_scale_long(),
+            headroom_gamma: default_prefill_headroom_gamma(),
+            ramp_rho0: default_prefill_ramp_rho0(),
+            ramp_tau_sec: default_prefill_ramp_tau_sec(),
+            ramp_min_u_tokens: default_prefill_ramp_min_u_tokens(),
+            rct_e1_uncached_cap_tokens: default_prefill_rct_e1_cap_tokens(),
+        }
+    }
+}
+
 /// Global Codex soft utilization gates (`routing.codex.quota.limit_*` fractions).
 /// Serde field defaults (0.95) preserve legacy Rust admission when JSON omits the object.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +286,9 @@ pub struct CodexQuotaPolicy {
     /// cap off, so per-node capacity alone governs exactly as before.
     #[serde(default)]
     pub account_max_concurrency: u32,
+    /// Three-scale prefill pressure guard & recovery ramp configuration.
+    #[serde(default)]
+    pub prefill_guard: CodexPrefillGuardConfig,
 }
 
 fn default_codex_quota_limit_5h() -> f64 {
@@ -156,6 +308,7 @@ impl Default for CodexQuotaPolicy {
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
             account_max_concurrency: 0,
+            prefill_guard: CodexPrefillGuardConfig::default(),
         }
     }
 }
@@ -949,6 +1102,12 @@ pub struct BackendNodeConfig {
     /// Optional raw decimal credit balance string reported by Codex (`x-codex-credits-balance`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_credits_balance: Option<CompactString>,
+    /// Prior trust parameter θ_i ∈ (0, 1] for Codex prefill pressure control (C0: never rejects admission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_trust_theta: Option<f64>,
+    /// Plan capacity multiplier κ_i for Codex prefill pressure control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_plan_kappa: Option<f64>,
 }
 
 /// TTL for a Codex credits reading waiving 5h/7d quota windows (matches `CODEX_CREDITS_TTL_MS`).

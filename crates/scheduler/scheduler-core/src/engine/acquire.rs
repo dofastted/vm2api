@@ -2164,6 +2164,93 @@ impl SchedulerEngine {
                 explain.excluded.extend(excluded);
             }
             explain.admitted_before_rank |= !admitted.is_empty();
+
+            // Codex three-scale prefill pressure guard & 2x2 RCT arm enforcement.
+            // Never blocks skydive/transcribe/image/audio or diagnostic probes.
+            {
+                let prefill_cfg = &snap.raw.codex_quota.prefill_guard;
+                let lower_m = req.model.to_ascii_lowercase();
+                let prefill_applies = req.model_family == ModelFamily::Openai
+                    && prefill_cfg.mode != scheduler_proto::CodexPrefillGuardMode::Off
+                    && !req.is_ephemeral_probe
+                    && !req.is_admin_diagnostic
+                    && req.requested_image_count == 0
+                    && !req.input_audio
+                    && !lower_m.contains("skydive")
+                    && !lower_m.contains("transcribe")
+                    && !lower_m.contains("image")
+                    && admitted
+                        .iter()
+                        .any(|c| c.node_cfg.node_type == NodeType::CodexVm);
+                if prefill_applies {
+                    let mut prefill_rejected_any = false;
+                    let mut kept = Vec::with_capacity(admitted.len());
+                    for mut cand in admitted {
+                        if cand.node_cfg.node_type != NodeType::CodexVm {
+                            kept.push(cand);
+                            continue;
+                        }
+                        let is_sticky_hit = continuing_node.as_ref() == Some(&cand.node_key);
+                        let est_u = if req.codex_text_bytes > 0 {
+                            self.codex_prefill.estimate_uncached_input(
+                                Some(req.session_id.as_str()),
+                                cand.node_key.as_str(),
+                                req.codex_text_bytes,
+                                req.codex_prefix_hash,
+                                now,
+                            )
+                        } else {
+                            req.estimated_uncached_tokens.unwrap_or(0)
+                        };
+                        let dec = self.codex_prefill.evaluate_admission_with_inflight(
+                            cand.node_key.as_str(),
+                            est_u,
+                            is_sticky_hit,
+                            cand.metrics.in_flight,
+                            prefill_cfg,
+                            now,
+                        );
+                        if !dec.admitted {
+                            prefill_rejected_any = true;
+                            explain.excluded.push(scheduler_proto::ExcludedEntry {
+                                node: cand.node_key.clone(),
+                                pool_id: cur_pool.id.clone(),
+                                reason: ExcludeReason::QuotaExhausted,
+                                detail: "codex_prefill_guard".to_owned(),
+                                transient_ban: None,
+                            });
+                            continue;
+                        }
+                        let scale_weight = match prefill_cfg.mode {
+                            scheduler_proto::CodexPrefillGuardMode::Enforce => true,
+                            scheduler_proto::CodexPrefillGuardMode::Rct => {
+                                crate::codex_prefill::codex_rct_arm_bits(cand.node_key.as_str()).0
+                            }
+                            _ => false,
+                        };
+                        if scale_weight {
+                            let hw =
+                                crate::codex_prefill::CodexPrefillPressureTracker::headroom_weight(
+                                    dec.pressure_before,
+                                    prefill_cfg,
+                                );
+                            if hw > 0.0 && hw < 1.0 {
+                                cand.sub_weight =
+                                    ((cand.sub_weight as f64) * hw).round().max(1.0) as u32;
+                            }
+                        }
+                        kept.push(cand);
+                    }
+                    admitted = kept;
+                    if admitted.is_empty() && prefill_rejected_any {
+                        explain.decide_us = t_total.elapsed().as_micros() as u64;
+                        return Err(ScheduleError::PrefillBudgetExceeded {
+                            retry_after_sec: Some(1),
+                            explain: Box::new(explain),
+                        });
+                    }
+                }
+            }
             // With no live binding (e.g. after a restart), an audio exclusion cannot
             // establish that a different slot owns the continuation.
             if req.input_audio
@@ -3213,6 +3300,13 @@ impl SchedulerEngine {
                                     AffinityWhy::TierRanked
                                 };
                                 explain.set_affinity(why, &cand.node_key);
+                                if !dry_run
+                                    && why == AffinityWhy::TierRanked
+                                    && cand.node_type == NodeType::GeminiEnv
+                                    && !cand.is_ban_probe
+                                {
+                                    explain.ttft_shadow = self.ttft_shadow(cand, &ranked);
+                                }
                                 if !dry_run {
                                     if is_machine_home_hit {
                                         tier_rank::compensate_swrr_for_sticky(
@@ -3612,6 +3706,30 @@ fn sticky_escape_route_exists(
     })
 }
 
+impl SchedulerEngine {
+    /// What `ttft_shadow` would have picked instead of `selected`. Record only.
+    fn ttft_shadow(
+        &self,
+        selected: &AdmittedCandidate<'_>,
+        ranked: &[&AdmittedCandidate<'_>],
+    ) -> Option<scheduler_proto::TtftShadowExplain> {
+        let group = priority_group_key(selected);
+        let peers: Vec<_> = ranked
+            .iter()
+            .filter(|c| {
+                c.node_key == selected.node_key
+                    || (priority_group_key(c) == group
+                        && !c.is_probe_one
+                        && !c.is_ban_probe
+                        && c.metrics.sink_seq == 0
+                        && c.metrics.has_free_seat())
+            })
+            .map(|c| (&c.node_key, self.quality.snapshot(&c.node_key)))
+            .collect();
+        crate::ttft_shadow::evaluate(&selected.node_key, &peers)
+    }
+}
+
 fn sticky_escape_explain(
     node_key: &NodeKey,
     reason: StickyEscapeReason,
@@ -3737,6 +3855,8 @@ mod headroom_tests {
             has_spendable_credits: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
+            codex_trust_theta: None,
+            codex_plan_kappa: None,
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,

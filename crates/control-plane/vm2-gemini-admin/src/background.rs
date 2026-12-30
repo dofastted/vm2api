@@ -600,7 +600,7 @@ impl Background {
     pub async fn check_models(&self) -> Result<(), PanelError> {
         use futures_util::{StreamExt, stream};
         enum Job {
-            Resume,
+            Resume(Value),
             Test {
                 model: Option<String>,
                 group: Option<String>,
@@ -658,19 +658,38 @@ impl Background {
                 continue;
             }
             let ob = &env["onboarding"];
+            let mut proxy_restored_sent = false;
+            if health["runtime_fault"] == "gemini_proxy_unavailable"
+                && self.panel.test_runs.is_leader()
+                && self.panel.has_usable_proxy(id, env)
+            {
+                self.scheduler().model_result(
+                    id,
+                    "",
+                    &serde_json::json!({
+                        "error_code": "gemini_proxy_restored",
+                        "credential_generation": env["credential_generation"],
+                    }),
+                );
+                proxy_restored_sent = true;
+            }
             if crate::onboarding::resumable(ob) {
-                if health["runtime_fault"] == "gemini_proxy_unavailable"
+                if !proxy_restored_sent
+                    && health["runtime_fault"] == "gemini_proxy_unavailable"
                     && health["next_probe_at_ms"]
                         .as_i64()
                         .is_some_and(|at| at > now)
                 {
                     continue;
                 }
+                if !self.panel.onboarding.retry_due(id, ob, now) {
+                    continue;
+                }
                 let since = ob["updated_at"]
                     .as_str()
                     .and_then(jsv::date_parse)
                     .map_or(now, |t| t as i64);
-                jobs.push((since, id.to_owned(), Job::Resume));
+                jobs.push((since, id.to_owned(), Job::Resume(ob.clone())));
                 continue;
             }
             if !health.is_object()
@@ -708,8 +727,9 @@ impl Background {
                     // All visible groups may still be waiting. Check the binding
                     // locally without using a quota-limited model as a probe.
                     if proxy_retry
+                        && !proxy_restored_sent
                         && self.panel.test_runs.is_leader()
-                        && self.panel.model_test_proxy(id, env).is_ok()
+                        && self.panel.has_usable_proxy(id, env)
                     {
                         self.scheduler().model_result(
                             id,
@@ -741,7 +761,7 @@ impl Background {
             }
             let account_probe = (health["status"] == "restricted" && !initial_limit)
                 || health["status"] == "ban_suspected"
-                || !health["runtime_fault"].is_null();
+                || (!health["runtime_fault"].is_null() && !proxy_restored_sent);
             if account_probe && !due {
                 continue;
             }
@@ -777,20 +797,36 @@ impl Background {
             jobs.push((
                 health["next_probe_at_ms"].as_i64().unwrap_or(now).min(now),
                 id.to_owned(),
-                Job::Test {
-                    model: requested,
-                    group,
+                if crate::onboarding::waits_for_quota(ob) {
+                    Job::Resume(ob.clone())
+                } else {
+                    Job::Test {
+                        model: requested,
+                        group,
+                    }
                 },
             ));
         }
         jobs.sort_by_key(|(due, _, _)| *due);
         stream::iter(jobs)
-            .for_each_concurrent(4, |(_, id, job)| async move {
-                match job {
-                    Job::Resume => self.panel.resume_onboarding(&id).await,
-                    Job::Test { model, group } => {
-                        self.run_model_test(&id, model.as_deref(), group.as_deref())
-                            .await
+            .for_each_concurrent(4, |(_, id, job)| {
+                let me = self.clone();
+                async move {
+                    // Its own task: proxy and store lookups block the task they run on, and a
+                    // blocked sibling lets the host drop a request it has not received yet.
+                    // Dropping the set still cancels the job.
+                    let mut task = tokio::task::JoinSet::new();
+                    task.spawn(async move {
+                        match job {
+                            Job::Resume(ob) => me.panel.resume_onboarding(&id, ob).await,
+                            Job::Test { model, group } => {
+                                me.run_model_test(&id, model.as_deref(), group.as_deref())
+                                    .await
+                            }
+                        }
+                    });
+                    if let Some(Err(error)) = task.join_next().await {
+                        tracing::error!(%error, "[gemini] account check task failed");
                     }
                 }
             })
@@ -950,6 +986,31 @@ pub trait SubscriptionMaintenance: Send + Sync {
     async fn reconcile_seats(&self) -> Result<(), PanelError>;
 }
 
+/// `sync-pending` blocks every seat of this host, so a failed recovery is retried within the pass.
+/// An Authority call may take 10s: the attempts stay inside the job's 120s timeout.
+const RECOVER_ATTEMPTS: usize = 5;
+
+async fn recover_subscription(sub: &dyn SubscriptionMaintenance) {
+    for attempt in 1..=RECOVER_ATTEMPTS {
+        if !sub.has_sync_pending() && !sub.has_deferred_releases() {
+            return;
+        }
+        let Err(e) = sub.recover().await else {
+            return;
+        };
+        let pending = sub.has_sync_pending();
+        tracing::warn!(
+            target: "crag-gemini-subscription",
+            code = e.code(), attempt, pending,
+            "background sync-pending recovery deferred"
+        );
+        if !pending || attempt == RECOVER_ATTEMPTS {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Prewarm's startup retry state (`runStartupGeminiWarm`'s bounded retries).
 #[derive(Default)]
 struct StartupWarm {
@@ -976,9 +1037,7 @@ pub fn register(
             move |_ctx: JobCtx| -> JobFuture {
                 let sub = sub.clone();
                 Box::pin(async move {
-                    if (sub.has_sync_pending() || sub.has_deferred_releases()) && sub.recover().await.is_err() {
-                        tracing::warn!(target: "crag-gemini-subscription", "background sync-pending recovery deferred");
-                    }
+                    recover_subscription(sub.as_ref()).await;
                     if sub.refresh_expired_entitlement().await.is_err() {
                         tracing::warn!(target: "crag-gemini-subscription", "expired quota refresh deferred");
                     }
