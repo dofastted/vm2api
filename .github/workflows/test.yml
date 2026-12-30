@@ -25,6 +25,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 jobs:
   changes:
@@ -32,10 +33,18 @@ jobs:
     outputs:
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
       local_video: ${{ inputs.full || steps.filter.outputs.local_video == 'true' }}
-      rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
+      rust_scheduler: ${{ inputs.full || steps.rust_fp.outputs.rust_required == 'true' }}
       # PR caches are scoped to one merge ref. Only seed them for workflow changes
       # so a rerun can measure warm caches without writing three copies per PR.
       rust_cache_write: ${{ github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
+      base_sha: ${{ steps.base.outputs.sha }}
+      can_stamp: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      rust_core_fp: ${{ steps.rust_fp.outputs.rust_core_fp }}
+      rust_gateway_fp: ${{ steps.rust_fp.outputs.rust_gateway_fp }}
+      rust_lint_reuse_run: ${{ steps.rust_fp.outputs.rust_lint_reuse_run }}
+      rust_test_reuse_run: ${{ steps.rust_fp.outputs.rust_test_reuse_run }}
+      rust_test_quota_reuse_run: ${{ steps.rust_fp.outputs.rust_test_quota_reuse_run }}
+      rust_gateway_reuse_run: ${{ steps.rust_fp.outputs.rust_gateway_reuse_run }}
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
       wrap_reader: ${{ inputs.full || steps.filter.outputs.wrap_reader == 'true' }}
@@ -83,13 +92,20 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'mise.toml'
+              - 'VERSION'
               - 'crates/**'
               - 'config/**'
               - 'migrations/**'
-              # vm2-crag tests the CRAG pin in this file against its catalogue.
+              # vm2-crag & gateway-bin read the CRAG/Gemini pins in this file.
               - 'deploy/payload.json'
+              # gateway-bin embeds kin-kvm-entry and tests docker-entrypoint.sh; vm2-monitors reads dubias worker.
+              - 'docker/kin-kvm/kin-kvm-entry'
+              - 'scripts/docker-entrypoint.sh'
+              - 'tools/dubias/worker.py'
+              - 'test/fixtures/**'
               - 'contracts/**'
               - 'tools/ci/**'
+              - '.cargo/**'
               - '.github/workflows/test.yml'
             web:
               - 'web/**'
@@ -128,6 +144,29 @@ jobs:
             web_src:
               - added|modified: 'web/src/**/*.ts'
               - added|modified: 'web/src/**/*.tsx'
+      - name: merge current base
+        id: base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+      - name: rust fingerprint and verified pass reuse
+        id: rust_fp
+        if: inputs.full || steps.filter.outputs.rust_scheduler == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_SCHEDULER_FILES: ${{ steps.filter.outputs.rust_scheduler_files }}
+        run: |
+          args=(--check-reuse --github-output "$GITHUB_OUTPUT")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            args+=(--no-reuse)
+          else
+            args+=(--changed-files-env RUST_SCHEDULER_FILES)
+          fi
+          node tools/ci/rust-fingerprint.mjs "${args[@]}"
 
   backend:
     needs: changes
@@ -193,7 +232,7 @@ jobs:
 
   rust-lint:
     needs: changes
-    if: &rust-required ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_lint_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -206,9 +245,13 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ needs.changes.outputs.base_sha }}
         run: |
           git fetch --no-tags origin "$BASE_REF"
-          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+          if [ -n "$BASE_SHA" ] && ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BASE_SHA"
+          fi
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit "${BASE_SHA:-FETCH_HEAD}"
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
@@ -224,10 +267,28 @@ jobs:
         env: *rust-env
       - run: cargo clippy --workspace --all-targets -- -D warnings
         env: *rust-env
+      - name: write rust-lint pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        env:
+          FP: ${{ needs.changes.outputs.rust_core_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-lint","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-lint pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-lint-${{ needs.changes.outputs.rust_core_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
 
   rust-test:
+    name: rust-test (${{ matrix.shard }})
     needs: changes
-    if: *rust-required
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_test_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -303,7 +364,7 @@ jobs:
 
   rust-test-quota:
     needs: changes
-    if: *rust-required
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_test_quota_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -362,10 +423,27 @@ jobs:
           test -x "$QUOTA_TEST_BIN"
           export QUOTA_TEST_BIN
           bash tools/ci/quota-pg.sh
+      - name: write rust-test-quota pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        env:
+          FP: ${{ needs.changes.outputs.rust_core_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-test-quota","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-test-quota pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_core_fp != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-test-quota-${{ needs.changes.outputs.rust_core_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
 
   rust-gateway:
     needs: changes
-    if: *rust-required
+    if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) && (needs.changes.outputs.rust_gateway_reuse_run == '' || inputs.full) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -397,6 +475,23 @@ jobs:
           node tools/ci/check-data-ownership.mjs
           node tools/ci/check-surfaces.mjs
           bash tools/ci/route-ownership/ci.sh
+      - name: write rust-gateway pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_gateway_fp != ''
+        env:
+          FP: ${{ needs.changes.outputs.rust_gateway_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-gateway","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-gateway pass receipt
+        if: success() && needs.changes.outputs.can_stamp == 'true' && needs.changes.outputs.rust_gateway_fp != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-gateway-${{ needs.changes.outputs.rust_gateway_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
 
   # Thin LTO and the debug test suite have independent build graphs. A cold
   # full run can exceed the job budget when the two run sequentially.
@@ -480,27 +575,79 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: write rust-test pass receipt
+        if: >-
+          needs.changes.result == 'success' &&
+          needs.changes.outputs.can_stamp == 'true' &&
+          needs.changes.outputs.rust_core_fp != '' &&
+          needs.changes.outputs.rust_test_reuse_run == '' &&
+          needs.rust-test.result == 'success'
+        env:
+          FP: ${{ needs.changes.outputs.rust_core_fp }}
+        run: |
+          mkdir -p /tmp/rust-pass
+          printf '{"job":"rust-test","fp":"%s","run_id":"%s","sha":"%s"}\n' \
+            "$FP" "$GITHUB_RUN_ID" "$GITHUB_SHA" > /tmp/rust-pass/receipt.json
+      - name: upload rust-test pass receipt
+        if: >-
+          needs.changes.result == 'success' &&
+          needs.changes.outputs.can_stamp == 'true' &&
+          needs.changes.outputs.rust_core_fp != '' &&
+          needs.changes.outputs.rust_test_reuse_run == '' &&
+          needs.rust-test.result == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-pass-v1-rust-test-${{ needs.changes.outputs.rust_core_fp }}
+          path: /tmp/rust-pass/receipt.json
+          retention-days: 30
+          if-no-files-found: error
       - name: verify required jobs
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
           RUST_REQUIRED: ${{ needs.changes.outputs.rust_scheduler }}
+          RUST_CORE_FP: ${{ needs.changes.outputs.rust_core_fp }}
+          RUST_GATEWAY_FP: ${{ needs.changes.outputs.rust_gateway_fp }}
           RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_LINT_REUSE: ${{ needs.changes.outputs.rust_lint_reuse_run }}
           RUST_TEST_RESULT: ${{ needs.rust-test.result }}
+          RUST_TEST_REUSE: ${{ needs.changes.outputs.rust_test_reuse_run }}
           RUST_TEST_QUOTA_RESULT: ${{ needs.rust-test-quota.result }}
+          RUST_TEST_QUOTA_REUSE: ${{ needs.changes.outputs.rust_test_quota_reuse_run }}
           RUST_GATEWAY_RESULT: ${{ needs.rust-gateway.result }}
+          RUST_GATEWAY_REUSE: ${{ needs.changes.outputs.rust_gateway_reuse_run }}
           RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           WEB_RESULT: ${{ needs.web.result }}
+          REPO: ${{ github.repository }}
         run: |
           test "$CHANGES_RESULT" = success
           case "$RUST_REQUIRED" in
-            true) expected=success ;;
-            false) expected=skipped ;;
+            true|false) ;;
             *) echo "Invalid rust_scheduler output: $RUST_REQUIRED"; exit 1 ;;
           esac
-          for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_TEST_QUOTA_RESULT" "$RUST_GATEWAY_RESULT"; do
-            test "$r" = "$expected"
-          done
+          check_rust_job() {
+            name="$1"
+            result="$2"
+            reuse="$3"
+            fp="$4"
+            if [ "$RUST_REQUIRED" = "false" ]; then
+              test "$result" = skipped
+              echo "[ci] $name: skipped (no Rust inputs changed)"
+              return
+            fi
+            if [ -n "$reuse" ]; then
+              test "$result" = skipped
+              echo "[ci] $name: PASS (reused verified run #$reuse: https://github.com/$REPO/actions/runs/$reuse fp=$fp)"
+            else
+              test "$result" = success
+              echo "[ci] $name: PASS (executed fresh fp=$fp)"
+            fi
+          }
+          check_rust_job rust-lint "$RUST_LINT_RESULT" "$RUST_LINT_REUSE" "$RUST_CORE_FP"
+          check_rust_job rust-test "$RUST_TEST_RESULT" "$RUST_TEST_REUSE" "$RUST_CORE_FP"
+          check_rust_job rust-test-quota "$RUST_TEST_QUOTA_RESULT" "$RUST_TEST_QUOTA_REUSE" "$RUST_CORE_FP"
+          check_rust_job rust-gateway "$RUST_GATEWAY_RESULT" "$RUST_GATEWAY_REUSE" "$RUST_GATEWAY_FP"
           for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$WEB_RESULT"; do
             test "$r" = success -o "$r" = skipped
           done

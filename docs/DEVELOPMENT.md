@@ -61,7 +61,7 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 
 本地只跑改动涉及的检查：
 
-- Rust（`crates/`，主线）：`npm run test:rust`，或只跑改动的包 `cargo test --locked -p <包名>`（用 `mise` 时自动复用共享缓存，勿设 `CARGO_TARGET_DIR`）。
+- Rust（`crates/`，主线）：改动前的基线直接用 `node tools/ci/rust-fingerprint.mjs --check-reuse` 核对已有 CI 通过记录，不必本地重跑全量基线；自己的改动只跑受影响的包 `cargo test --locked -p <包名>`（用 `mise` 时自动复用共享缓存，勿设 `CARGO_TARGET_DIR`），全量回归交给 CI。
 - 脚本、契约、镜像与 Python 宿主：`npm run test:repo`（跑 `test/unit/` 整个目录）和 `npm run test:contracts`（契约与归属门禁）；单个文件用 `node tools/test/run-isolated-tests.mjs test/unit .test.mjs <名称>`。
 - 前端：`pnpm -C web test:ci`（5 文件核心集），加上改动的测试文件；改了类型或构建配置时跑 `pnpm -C web build`。
 - 只改文档时不跑业务测试。格式化只处理改过的文件，见 [FORMAT.md](FORMAT.md)。
@@ -72,7 +72,7 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 
 | 工作流 | 触发 | 跑什么 |
 |---|---|---|
-| `ci` | PR → `dev`/`main`；push `dev`；手动 | `changes` 按目录选择：只跑受影响组件的核心集与改动测试；纯文档或 `VERSION` 改动只做收尾 |
+| `ci` | PR → `dev`/`main`；push `dev`；手动 | `changes` 按目录选择：只跑受影响组件的核心集与改动测试；Rust 输入算内容指纹（含 `VERSION`、迁移、工具链与工作流本身），同一指纹在本仓库 CI 已全部通过时跳过重跑并注明复用运行；手动 `full=true` 不复用 |
 | `pr-rerun` | `dev` 的 `ci` 由红转绿 | 重跑因基线坏掉而失败的 PR |
 | `release` | push `v*` tag；手动 | 校验 tag 在 `main` 上且等于 `VERSION`，再发附件与镜像 |
 | `guest-images` | push `main` 且改动 `docker/kin-os`、`docker/kin-kvm` | 构建 guest 镜像 |
