@@ -387,11 +387,11 @@ impl AttemptIdMap {
         if !self.virtual_paths.upstream_to_client.is_empty() {
             let table = self.get_or_compile_virtual_paths_ac();
             let replaced = if detect_embedded_json {
-                apply_compiled_path_ac_with_json_state("", &cur, &table, false, false, true)
+                self.restore_virtual_paths_in_response_text(&cur)
             } else {
-                apply_compiled_path_ac(&cur, &table, false)
+                apply_compiled_path_ac(&cur, &table, false).unwrap_or_else(|| cur.to_string())
             };
-            if let Some(replaced) = replaced {
+            if replaced != cur {
                 cur = Cow::Owned(replaced);
             }
         }
@@ -701,41 +701,21 @@ impl AttemptIdMap {
         cur
     }
 
-    /// Same as [`Self::restore_virtual_paths_in_text_with_prefix`], preserving JSON backslash
-    /// escaping when the fragment starts inside a JSON string value split across stream deltas.
-    pub fn restore_virtual_paths_in_text_with_prefix_and_json_state(
-        &self,
-        prev_context: &str,
-        text: &str,
-        starts_in_json_string_value: bool,
-    ) -> String {
-        if (self.virtual_paths.upstream_to_client.is_empty()
-            && self.tool_dir_aliases.upstream_to_client.is_empty())
-            || text.is_empty()
-        {
-            return text.to_owned();
-        }
-        let mut cur = if !self.virtual_paths.upstream_to_client.is_empty() {
-            let table = self.get_or_compile_virtual_paths_ac();
-            apply_compiled_path_ac_with_json_state(
-                prev_context,
-                text,
-                &table,
-                false,
-                starts_in_json_string_value,
-                true,
-            )
-            .unwrap_or_else(|| text.to_owned())
-        } else {
-            text.to_owned()
-        };
-        if !self.tool_dir_aliases.upstream_to_client.is_empty() {
-            let table = self.get_or_compile_tool_dirs_ac();
-            if let Some(replaced) = apply_compiled_tool_dir_ac(&cur, &table, false) {
-                cur = replaced;
+    /// Restores model response text while treating only complete JSON values outside fenced code
+    /// blocks as serialized JSON. Incomplete or malformed JSON remains ordinary model text.
+    fn restore_virtual_paths_in_response_text(&self, text: &str) -> String {
+        let mut scanner = EmbeddedJsonSegmentScanner::default();
+        let mut segments = scanner.push(text);
+        segments.extend(scanner.finish());
+        let mut restored = String::with_capacity(text.len());
+        for (segment, is_json) in segments {
+            if is_json {
+                restored.push_str(&self.restore_virtual_paths_in_json(&segment));
+            } else {
+                restored.push_str(&self.restore_virtual_paths_in_text(&segment));
             }
         }
-        cur
+        restored
     }
 
     /// Replaces any slot virtual path occurrences inside raw JSON fragments (e.g. tool call
@@ -1985,66 +1965,127 @@ fn resolve_path_ac_match_with_prefix(
     None
 }
 
-/// Tracks the JSON structure needed to distinguish a path in an embedded JSON string value from
-/// the same path in surrounding prose.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EmbeddedJsonTextState {
-    object_depth: usize,
-    in_string: bool,
-    string_is_value: bool,
-    escaped: bool,
-    previous_non_whitespace: Option<u8>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EmbeddedJsonCandidate {
+    Complete(usize),
+    Incomplete,
+    Invalid,
 }
 
-impl EmbeddedJsonTextState {
-    pub fn with_string_value(in_string_value: bool) -> Self {
-        Self {
-            object_depth: usize::from(in_string_value),
-            in_string: in_string_value,
-            string_is_value: in_string_value,
-            ..Self::default()
-        }
+/// Finds complete JSON values embedded in model prose. The parser is deliberately strict so a
+/// malformed or truncated code-like fragment never changes ordinary path escaping.
+#[derive(Clone, Debug, Default)]
+struct EmbeddedJsonSegmentScanner {
+    pending: String,
+    in_fenced_code: bool,
+}
+
+impl EmbeddedJsonSegmentScanner {
+    fn push(&mut self, text: &str) -> Vec<(String, bool)> {
+        self.pending.push_str(text);
+        self.drain(false)
     }
 
-    pub fn in_string_value(self) -> bool {
-        self.in_string && self.string_is_value
+    fn finish(&mut self) -> Vec<(String, bool)> {
+        self.drain(true)
     }
 
-    pub fn advance(&mut self, text: &str) {
-        for byte in text.bytes() {
-            if self.in_string {
-                if self.escaped {
-                    self.escaped = false;
-                    continue;
+    fn drain(&mut self, final_chunk: bool) -> Vec<(String, bool)> {
+        let mut segments = Vec::new();
+        loop {
+            let Some((start, candidate)) = self.find_candidate() else {
+                if !self.pending.is_empty() {
+                    let keep = if final_chunk {
+                        0
+                    } else {
+                        self.pending
+                            .as_bytes()
+                            .iter()
+                            .rev()
+                            .take_while(|byte| **byte == b'`')
+                            .count()
+                            .min(3)
+                    };
+                    let split = self.pending.len().saturating_sub(keep);
+                    let plain = self.pending[..split].to_owned();
+                    self.pending.drain(..split);
+                    self.advance_fence_state(&plain);
+                    if !plain.is_empty() {
+                        segments.push((plain, false));
+                    }
                 }
-                if byte == b'\\' {
-                    self.escaped = true;
-                    continue;
-                }
-                if byte == b'"' {
-                    self.in_string = false;
-                    self.string_is_value = false;
-                    self.previous_non_whitespace = Some(byte);
-                }
+                break;
+            };
+
+            if start > 0 {
+                let plain = self.pending[..start].to_owned();
+                self.pending.drain(..start);
+                self.advance_fence_state(&plain);
+                segments.push((plain, false));
                 continue;
             }
 
-            if byte == b'"' {
-                if self.object_depth > 0 {
-                    self.in_string = true;
-                    self.string_is_value = self.previous_non_whitespace == Some(b':');
+            match candidate {
+                EmbeddedJsonCandidate::Complete(end) => {
+                    let json = self.pending[..end].to_owned();
+                    self.pending.drain(..end);
+                    segments.push((json, true));
                 }
-                self.previous_non_whitespace = Some(byte);
+                EmbeddedJsonCandidate::Invalid => {
+                    let plain = self.pending.drain(..1).collect::<String>();
+                    self.advance_fence_state(&plain);
+                    segments.push((plain, false));
+                }
+                EmbeddedJsonCandidate::Incomplete if final_chunk => {
+                    let plain = std::mem::take(&mut self.pending);
+                    self.advance_fence_state(&plain);
+                    segments.push((plain, false));
+                    break;
+                }
+                EmbeddedJsonCandidate::Incomplete => break,
+            }
+        }
+        segments
+    }
+
+    fn find_candidate(&self) -> Option<(usize, EmbeddedJsonCandidate)> {
+        let bytes = self.pending.as_bytes();
+        let mut in_fenced_code = self.in_fenced_code;
+        let mut idx = 0;
+        while idx < bytes.len() {
+            if bytes[idx..].starts_with(b"```") {
+                in_fenced_code = !in_fenced_code;
+                idx += 3;
                 continue;
             }
-            match byte {
-                b'{' | b'[' => self.object_depth = self.object_depth.saturating_add(1),
-                b'}' | b']' => self.object_depth = self.object_depth.saturating_sub(1),
-                b' ' | b'\t' | b'\r' | b'\n' => continue,
-                _ => {}
+            if !in_fenced_code && matches!(bytes[idx], b'{' | b'[') {
+                return Some((idx, parse_embedded_json_candidate(&self.pending[idx..])));
             }
-            self.previous_non_whitespace = Some(byte);
+            idx += 1;
         }
+        None
+    }
+
+    fn advance_fence_state(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            if bytes[idx..].starts_with(b"```") {
+                self.in_fenced_code = !self.in_fenced_code;
+                idx += 3;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn parse_embedded_json_candidate(text: &str) -> EmbeddedJsonCandidate {
+    let mut stream = serde_json::de::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+    match stream.next() {
+        Some(Ok(_)) => EmbeddedJsonCandidate::Complete(stream.byte_offset()),
+        Some(Err(err)) if err.is_eof() => EmbeddedJsonCandidate::Incomplete,
+        Some(Err(_)) | None => EmbeddedJsonCandidate::Invalid,
     }
 }
 
@@ -2062,33 +2103,17 @@ fn apply_compiled_path_ac_with_prefix(
     table: &CompiledPathAcTable,
     is_json: bool,
 ) -> Option<String> {
-    apply_compiled_path_ac_with_json_state(prev_context, text, table, is_json, false, false)
-}
-
-fn apply_compiled_path_ac_with_json_state(
-    prev_context: &str,
-    text: &str,
-    table: &CompiledPathAcTable,
-    is_json: bool,
-    starts_in_json_string_value: bool,
-    detect_embedded_json: bool,
-) -> Option<String> {
     if table.replacements.is_empty() || text.is_empty() {
         return None;
     }
     let mut out: Option<String> = None;
     let mut last = 0usize;
-    let mut scanned = 0usize;
-    let mut json_state = EmbeddedJsonTextState::with_string_value(starts_in_json_string_value);
     for m in table.ac.find_iter(text) {
         let start = m.start();
         let end = m.end();
         if start < last {
             continue;
         }
-        json_state.advance(&text[scanned..start]);
-        let embedded_json_value = detect_embedded_json && !is_json && json_state.in_string_value();
-        let match_is_json = is_json || embedded_json_value;
         let Some((chosen_pat, chosen_end)) = resolve_path_ac_match_with_prefix(
             prev_context,
             text,
@@ -2096,30 +2121,21 @@ fn apply_compiled_path_ac_with_json_state(
             start,
             end,
             m.pattern().as_usize(),
-            match_is_json,
+            is_json,
         ) else {
-            scanned = end;
             continue;
         };
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[last..start]);
         let pattern_is_json = table.pattern_is_json_escaped[chosen_pat];
-        let effective_is_json = is_json || pattern_is_json || embedded_json_value;
-        if embedded_json_value && !pattern_is_json {
-            buf.push_str(&escape_json_string_fragment(
-                &table.replacements[chosen_pat],
-            ));
-        } else {
-            buf.push_str(&table.replacements[chosen_pat]);
-        }
+        buf.push_str(&table.replacements[chosen_pat]);
         let consumed = append_normalized_path_tail(
             &text[chosen_end..],
             table.tail_modes[chosen_pat],
-            effective_is_json,
+            is_json || pattern_is_json,
             buf,
         );
         last = chosen_end + consumed;
-        scanned = last;
     }
     if let Some(mut buf) = out {
         buf.push_str(&text[last..]);
@@ -2436,6 +2452,109 @@ impl AttemptDraft {
     }
 }
 
+/// Incremental response-text path restorer shared by the regular SSE and redaction paths.
+#[derive(Clone, Debug, Default)]
+pub struct ResponseTextPathRestorer {
+    scanner: EmbeddedJsonSegmentScanner,
+    buf: String,
+    prev_context: String,
+}
+
+impl ResponseTextPathRestorer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.scanner.pending.is_empty() && self.buf.is_empty()
+    }
+
+    pub fn push(&mut self, chunk: &str, id_map: &AttemptIdMap) -> String {
+        let segments = self.scanner.push(chunk);
+        self.restore_segments(segments, id_map)
+    }
+
+    pub fn flush(&mut self, id_map: &AttemptIdMap) -> String {
+        let segments = self.scanner.finish();
+        let mut restored = self.restore_segments(segments, id_map);
+        restored.push_str(&self.flush_path_buffer(id_map));
+        restored
+    }
+
+    fn restore_segments(&mut self, segments: Vec<(String, bool)>, id_map: &AttemptIdMap) -> String {
+        let mut restored = String::new();
+        for (segment, is_json) in segments {
+            if is_json {
+                self.buf.push('{');
+                let mut prefix = self.drain_path_buffer(id_map);
+                if prefix.ends_with('{') {
+                    prefix.pop();
+                }
+                restored.push_str(&prefix);
+                let json = id_map.restore_virtual_paths_in_json(&segment);
+                advance_stream_boundary_context(&mut self.prev_context, &json, false);
+                restored.push_str(&json);
+            } else {
+                self.buf.push_str(&segment);
+                restored.push_str(&self.drain_path_buffer(id_map));
+            }
+        }
+        restored
+    }
+
+    fn drain_path_buffer(&mut self, id_map: &AttemptIdMap) -> String {
+        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
+        if max_vp_hold == 0 {
+            let raw = std::mem::take(&mut self.buf);
+            if raw.is_empty() {
+                return String::new();
+            }
+            let restored =
+                id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &raw);
+            advance_stream_boundary_context(&mut self.prev_context, &restored, false);
+            return restored;
+        }
+        let vp_hold = id_map
+            .find_trailing_incomplete_virtual_path_start(&self.buf, max_vp_hold)
+            .into_iter()
+            .chain(
+                id_map.find_trailing_unterminated_cross_os_virtual_path_with_prefix(
+                    &self.prev_context,
+                    &self.buf,
+                    false,
+                ),
+            )
+            .min();
+        let ready_raw = match vp_hold {
+            Some(0) => String::new(),
+            Some(pos) => {
+                let head = self.buf[..pos].to_owned();
+                let tail = self.buf[pos..].to_owned();
+                self.buf = tail;
+                head
+            }
+            None => std::mem::take(&mut self.buf),
+        };
+        if ready_raw.is_empty() {
+            return String::new();
+        }
+        let restored =
+            id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &ready_raw);
+        advance_stream_boundary_context(&mut self.prev_context, &restored, false);
+        restored
+    }
+
+    fn flush_path_buffer(&mut self, id_map: &AttemptIdMap) -> String {
+        let raw = std::mem::take(&mut self.buf);
+        if raw.is_empty() {
+            return String::new();
+        }
+        let restored = id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &raw);
+        advance_stream_boundary_context(&mut self.prev_context, &restored, false);
+        restored
+    }
+}
+
 /// Incremental streaming restorer for virtual slot paths, tool directories, masked Git SHAs,
 /// and reversible brand aliases across arbitrary SSE delta chunk boundaries (including fragmented
 /// `input_json_delta` tool arguments and cross-OS separator normalization).
@@ -2445,8 +2564,7 @@ pub struct StreamingPathAndShaRestorer {
     sha_buf: String,
     brand_buf: String,
     prev_context: String,
-    json_state: EmbeddedJsonTextState,
-    vp_json_state: Option<EmbeddedJsonTextState>,
+    response_paths: ResponseTextPathRestorer,
 }
 
 impl StreamingPathAndShaRestorer {
@@ -2455,7 +2573,10 @@ impl StreamingPathAndShaRestorer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty() && self.sha_buf.is_empty() && self.brand_buf.is_empty()
+        self.buf.is_empty()
+            && self.sha_buf.is_empty()
+            && self.brand_buf.is_empty()
+            && self.response_paths.is_empty()
     }
 
     pub fn push(&mut self, chunk: &str, id_map: &AttemptIdMap, is_json_args: bool) -> String {
@@ -2463,72 +2584,19 @@ impl StreamingPathAndShaRestorer {
             && self.buf.is_empty()
             && self.sha_buf.is_empty()
             && self.brand_buf.is_empty()
+            && self.response_paths.is_empty()
         {
             return String::new();
         }
-        self.buf.push_str(chunk);
-        if !is_json_args && !chunk.is_empty() {
-            if self.buf.len() == chunk.len() && self.vp_json_state.is_none() {
-                self.vp_json_state = Some(self.json_state);
-            }
-            self.json_state.advance(chunk);
-        }
-
         // Stage 1 (virtual paths & tool dirs): split off any trailing incomplete prefix or
         // unterminated cross-OS path BEFORE restoring so already-restored client paths are NEVER
         // re-scanned or double-rewritten by later chunks even if a client path collides with
         // another slot key.
-        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
-        let vp_restored = if max_vp_hold > 0 {
-            let vp_hold = id_map
-                .find_trailing_incomplete_virtual_path_start(&self.buf, max_vp_hold)
-                .into_iter()
-                .chain(
-                    id_map.find_trailing_unterminated_cross_os_virtual_path_with_prefix(
-                        &self.prev_context,
-                        &self.buf,
-                        is_json_args,
-                    ),
-                )
-                .min();
-            let ready_raw = match vp_hold {
-                Some(0) => String::new(),
-                Some(pos) => {
-                    let head = self.buf[..pos].to_owned();
-                    let tail = self.buf[pos..].to_owned();
-                    self.buf = tail;
-                    head
-                }
-                None => std::mem::take(&mut self.buf),
-            };
-            if ready_raw.is_empty() {
-                String::new()
-            } else {
-                let restored = if is_json_args {
-                    id_map.restore_virtual_paths_in_json_with_prefix(&self.prev_context, &ready_raw)
-                } else {
-                    id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
-                        &self.prev_context,
-                        &ready_raw,
-                        self.vp_json_state.unwrap_or_default().in_string_value(),
-                    )
-                };
-                if self.buf.is_empty() {
-                    self.vp_json_state = None;
-                } else {
-                    let mut tail_state = self.vp_json_state.unwrap_or_default();
-                    tail_state.advance(&ready_raw);
-                    self.vp_json_state = Some(tail_state);
-                }
-                advance_stream_boundary_context(&mut self.prev_context, &restored, is_json_args);
-                restored
-            }
+        let vp_restored = if is_json_args {
+            self.buf.push_str(chunk);
+            self.drain_path_buffer(id_map, true)
         } else {
-            let raw = std::mem::take(&mut self.buf);
-            if !raw.is_empty() {
-                advance_stream_boundary_context(&mut self.prev_context, &raw, is_json_args);
-            }
-            raw
+            self.push_response_paths(chunk, id_map)
         };
 
         // Stage 2 (Git SHAs): strictly downstream of virtual paths in its own `sha_buf`.
@@ -2597,26 +2665,69 @@ impl StreamingPathAndShaRestorer {
         }
     }
 
+    fn push_response_paths(&mut self, chunk: &str, id_map: &AttemptIdMap) -> String {
+        self.response_paths.push(chunk, id_map)
+    }
+
+    fn drain_path_buffer(&mut self, id_map: &AttemptIdMap, is_json_args: bool) -> String {
+        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
+        if max_vp_hold == 0 {
+            let raw = std::mem::take(&mut self.buf);
+            if raw.is_empty() {
+                return String::new();
+            }
+            let restored = if is_json_args {
+                id_map.restore_virtual_paths_in_json_with_prefix(&self.prev_context, &raw)
+            } else {
+                id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &raw)
+            };
+            advance_stream_boundary_context(&mut self.prev_context, &restored, is_json_args);
+            return restored;
+        }
+        let vp_hold = id_map
+            .find_trailing_incomplete_virtual_path_start(&self.buf, max_vp_hold)
+            .into_iter()
+            .chain(
+                id_map.find_trailing_unterminated_cross_os_virtual_path_with_prefix(
+                    &self.prev_context,
+                    &self.buf,
+                    is_json_args,
+                ),
+            )
+            .min();
+        let ready_raw = match vp_hold {
+            Some(0) => String::new(),
+            Some(pos) => {
+                let head = self.buf[..pos].to_owned();
+                let tail = self.buf[pos..].to_owned();
+                self.buf = tail;
+                head
+            }
+            None => std::mem::take(&mut self.buf),
+        };
+        if ready_raw.is_empty() {
+            return String::new();
+        }
+        let restored = if is_json_args {
+            id_map.restore_virtual_paths_in_json_with_prefix(&self.prev_context, &ready_raw)
+        } else {
+            id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &ready_raw)
+        };
+        advance_stream_boundary_context(&mut self.prev_context, &restored, is_json_args);
+        restored
+    }
+
     pub fn flush(&mut self, id_map: &AttemptIdMap, is_json_args: bool) -> String {
-        if self.buf.is_empty() && self.sha_buf.is_empty() && self.brand_buf.is_empty() {
+        if self.is_empty() {
             self.prev_context.clear();
             return String::new();
         }
-        let raw = std::mem::take(&mut self.buf);
-        let prev = std::mem::take(&mut self.prev_context);
-        let restored = if raw.is_empty() {
-            String::new()
-        } else if is_json_args {
-            id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw)
+        let vp_restored = if is_json_args {
+            self.flush_path_buffer(id_map, true)
         } else {
-            id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
-                &prev,
-                &raw,
-                self.vp_json_state.unwrap_or_default().in_string_value(),
-            )
+            self.response_paths.flush(id_map)
         };
-        self.vp_json_state = None;
-        self.sha_buf.push_str(&restored);
+        self.sha_buf.push_str(&vp_restored);
         let final_sha_in = std::mem::take(&mut self.sha_buf);
         let final_sha = id_map.restore_git_shas_in_text(&final_sha_in);
         self.brand_buf.push_str(&final_sha);
@@ -2626,5 +2737,19 @@ impl StreamingPathAndShaRestorer {
         } else {
             id_map.restore_brand_aliases_in_text(&final_brand)
         }
+    }
+
+    fn flush_path_buffer(&mut self, id_map: &AttemptIdMap, is_json_args: bool) -> String {
+        let raw = std::mem::take(&mut self.buf);
+        if raw.is_empty() {
+            return String::new();
+        }
+        let restored = if is_json_args {
+            id_map.restore_virtual_paths_in_json_with_prefix(&self.prev_context, &raw)
+        } else {
+            id_map.restore_virtual_paths_in_text_with_prefix(&self.prev_context, &raw)
+        };
+        advance_stream_boundary_context(&mut self.prev_context, &restored, is_json_args);
+        restored
     }
 }

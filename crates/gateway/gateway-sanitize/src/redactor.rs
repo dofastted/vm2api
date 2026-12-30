@@ -15,8 +15,8 @@
 
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
-    AttemptDraft, AttemptIdMap, CodexFileScope, EmbeddedJsonTextState, FenceProtectionMode,
-    FlatStreamEvent, FlatTextVisitor, SlotContext, TextSlotKind, TextVisitorScope,
+    AttemptDraft, AttemptIdMap, CodexFileScope, FenceProtectionMode, FlatStreamEvent,
+    FlatTextVisitor, ResponseTextPathRestorer, SlotContext, TextSlotKind, TextVisitorScope,
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -1269,8 +1269,7 @@ struct StreamChunkBuf {
     sha_buf: String,
     brand_buf: String,
     prev_context: String,
-    json_state: EmbeddedJsonTextState,
-    vp_json_state: Option<EmbeddedJsonTextState>,
+    response_paths: ResponseTextPathRestorer,
 }
 
 impl StreamChunkBuf {
@@ -1279,6 +1278,7 @@ impl StreamChunkBuf {
             && self.vp_buf.is_empty()
             && self.sha_buf.is_empty()
             && self.brand_buf.is_empty()
+            && self.response_paths.is_empty()
     }
 }
 
@@ -1568,19 +1568,14 @@ impl SseRedactionRestorer {
             chunk.to_owned()
         };
 
-        if !is_json_args && !unmasked.is_empty() {
-            if state.vp_buf.is_empty() && state.vp_json_state.is_none() {
-                state.vp_json_state = Some(state.json_state);
-            }
-            state.json_state.advance(&unmasked);
-        }
-
         // Stage 2: Virtual-path restoration in its own `vp_buf`. Splitting off incomplete
         // prefixes and unterminated cross-OS tails BEFORE restoring ensures restored client
         // paths are NEVER re-scanned or double-rewritten even when they collide with another
         // slot key in `id_map`.
         let max_vp_hold = id_map.max_virtual_path_hold_bytes();
-        let vp_restored = if max_vp_hold > 0 || !state.vp_buf.is_empty() {
+        let vp_restored = if !is_json_args {
+            state.response_paths.push(&unmasked, id_map)
+        } else if max_vp_hold > 0 || !state.vp_buf.is_empty() {
             state.vp_buf.push_str(&unmasked);
             let vp_hold = if max_vp_hold > 0 {
                 id_map
@@ -1610,22 +1605,8 @@ impl SseRedactionRestorer {
             if ready.is_empty() {
                 String::new()
             } else {
-                let restored = if is_json_args {
-                    id_map.restore_virtual_paths_in_json_with_prefix(&state.prev_context, &ready)
-                } else {
-                    id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
-                        &state.prev_context,
-                        &ready,
-                        state.vp_json_state.unwrap_or_default().in_string_value(),
-                    )
-                };
-                if state.vp_buf.is_empty() {
-                    state.vp_json_state = None;
-                } else {
-                    let mut tail_state = state.vp_json_state.unwrap_or_default();
-                    tail_state.advance(&ready);
-                    state.vp_json_state = Some(tail_state);
-                }
+                let restored =
+                    id_map.restore_virtual_paths_in_json_with_prefix(&state.prev_context, &ready);
                 gateway_ir::advance_stream_boundary_context(
                     &mut state.prev_context,
                     &restored,
@@ -1716,31 +1697,28 @@ impl SseRedactionRestorer {
             return String::new();
         }
         let raw_redact = std::mem::take(&mut state.redact_buf);
+        let mut vp_restored = String::new();
         if !raw_redact.is_empty() {
             let unmasked = Self::unmask_fragment(id_map, is_json_args, &raw_redact);
-            if !is_json_args {
-                if state.vp_buf.is_empty() && state.vp_json_state.is_none() {
-                    state.vp_json_state = Some(state.json_state);
-                }
-                state.json_state.advance(&unmasked);
-            }
-            state.vp_buf.push_str(&unmasked);
-        }
-        let raw_vp = std::mem::take(&mut state.vp_buf);
-        let prev = std::mem::take(&mut state.prev_context);
-        if !raw_vp.is_empty() {
-            let restored = if is_json_args {
-                id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw_vp)
+            if is_json_args {
+                state.vp_buf.push_str(&unmasked);
             } else {
-                id_map.restore_virtual_paths_in_text_with_prefix_and_json_state(
-                    &prev,
-                    &raw_vp,
-                    state.vp_json_state.unwrap_or_default().in_string_value(),
-                )
-            };
-            state.sha_buf.push_str(&restored);
+                vp_restored.push_str(&state.response_paths.push(&unmasked, id_map));
+            }
         }
-        state.vp_json_state = None;
+        if is_json_args {
+            let raw_vp = std::mem::take(&mut state.vp_buf);
+            let prev = std::mem::take(&mut state.prev_context);
+            if !raw_vp.is_empty() {
+                vp_restored
+                    .push_str(&id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw_vp));
+            }
+        } else {
+            vp_restored.push_str(&state.response_paths.flush(id_map));
+        }
+        if !vp_restored.is_empty() {
+            state.sha_buf.push_str(&vp_restored);
+        }
         let raw_sha = std::mem::take(&mut state.sha_buf);
         if !raw_sha.is_empty() {
             state

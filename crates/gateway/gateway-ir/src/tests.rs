@@ -18,6 +18,36 @@ fn routing_facts_truncates_tail_text_to_8kb_on_utf8_boundary() {
 }
 
 #[test]
+fn response_path_restore_only_json_escapes_complete_values_and_arrays() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+
+    let response = concat!(
+        r#"ordinary /home/techacc/中文/项目/main.py | "#,
+        r#"object {"path":"/home/techacc/中文/项目/main.py","/home/techacc/中文/key":"/home/techacc/中文/value"} | "#,
+        r#"array ["/home/techacc/中文/项目/a.py","/home/techacc/中文/项目/b.py"] | "#,
+        r#"nested {"paths":[{"path":"/home/techacc/中文/nested.py"}]} | "#,
+        r#"top ["/home/techacc/中文/top.py"] | "#,
+        "```json\n{\"path\":\"/home/techacc/中文/code.py\"}\n``` | ",
+        r#"broken {a: "b /home/techacc/中文/broken.py"#,
+    );
+    let expected = concat!(
+        r#"ordinary C:\Users\alice\中文\项目\main.py | "#,
+        r#"object {"path":"C:\\Users\\alice\\中文\\项目\\main.py","C:\\Users\\alice\\中文\\key":"C:\\Users\\alice\\中文\\value"} | "#,
+        r#"array ["C:\\Users\\alice\\中文\\项目\\a.py","C:\\Users\\alice\\中文\\项目\\b.py"] | "#,
+        r#"nested {"paths":[{"path":"C:\\Users\\alice\\中文\\nested.py"}]} | "#,
+        r#"top ["C:\\Users\\alice\\中文\\top.py"] | "#,
+        "```json\n{\"path\":\"C:\\Users\\alice\\中文\\code.py\"}\n``` | ",
+        r#"broken {a: "b C:\Users\alice\中文\broken.py"#,
+    );
+
+    let restored = id_map
+        .restore_mapped_text_cow_for_response(response)
+        .into_owned();
+    assert_eq!(restored, expected);
+}
+
+#[test]
 fn slot_context_c1_raw_fast_path_requires_every_single_gate() {
     let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
     let mut base_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
