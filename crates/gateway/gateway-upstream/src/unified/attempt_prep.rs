@@ -48,6 +48,10 @@ pub(super) fn gemini_model_supports_native_pdf(model: &str) -> bool {
     bare.starts_with("gemini-") && !bare.contains("image") && !bare.contains("nano-banana")
 }
 
+pub(super) fn gemini_model_supports_native_office_documents(model: &str) -> bool {
+    gemini_model_supports_native_pdf(model)
+}
+
 // Only inline text history can move without resolving response, tool or file ownership.
 fn self_contained_responses_history(body: &Value) -> bool {
     body.get("store") == Some(&Value::Bool(false))
@@ -618,6 +622,11 @@ impl FailoverRunner {
         let has_inline_pdf = gateway_proto::wire::request_has_inline_pdf(shared_flat);
         let has_pdf_media = gateway_proto::wire::request_has_pdf_media(shared_flat);
         let has_non_inline_pdf = gateway_proto::wire::request_has_non_inline_pdf(shared_flat);
+        let has_inline_office_documents =
+            gateway_proto::wire::request_has_inline_office_documents(shared_flat);
+        let has_office_documents = gateway_proto::wire::request_has_office_documents(shared_flat);
+        let has_non_inline_office_documents =
+            gateway_proto::wire::request_has_non_inline_office_documents(shared_flat);
         let compat = &routing_snap.raw["compatibility"];
         let passthrough = slot_ctx.official_passthrough
             || (facts.client_origin.is_verified_official_cc()
@@ -971,8 +980,28 @@ impl FailoverRunner {
                 },
             ));
         }
+        if has_office_documents
+            && matches!(
+                target_channel,
+                TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+            )
+            && !gemini_model_supports_native_office_documents(facts.requested_model.as_str())
+        {
+            return Err((
+                "unsupported_media_type",
+                CanonicalStreamError {
+                    code: "unsupported_media_type".into(),
+                    message: "unsupported_media_type: native Office/OpenDocument files are unavailable for the requested Gemini model family".to_owned(),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+            ));
+        }
         if target_channel == TargetChannel::GeminiCrag
-            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg) || has_pdf_media)
+            && (gemini_attempt_is_zero_mode(slot_ctx, &draft, gemini_waf_cfg)
+                || has_pdf_media
+                || has_office_documents)
         {
             let caps_path = if slot_ctx.account_id.is_empty() {
                 "/internal/v1/messages".to_owned()
@@ -1047,6 +1076,47 @@ impl FailoverRunner {
                     CanonicalStreamError {
                         code: "unsupported_media_type".into(),
                         message: "unsupported_media_type: native PDF requires a CRAGGemini worker advertising native_pdf_v1; target worker is too old or unavailable".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_non_inline_office_documents {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: CRAGGemini requires inline Office/OpenDocument data and does not accept fileData or file_id Office references".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_office_documents
+                && worker_caps.and_then(|caps| caps.native_office_documents_runtime_ready)
+                    != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: target CRAGGemini worker lacks verified native_office_documents_runtime_ready=true".to_owned(),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                ));
+            }
+            if has_inline_office_documents
+                && worker_caps.and_then(|caps| caps.native_office_documents_v1) != Some(true)
+            {
+                return Err((
+                    "unsupported_media_type",
+                    CanonicalStreamError {
+                        code: "unsupported_media_type".into(),
+                        message: "unsupported_media_type: native Office/OpenDocument files require a CRAGGemini worker advertising native_office_documents_v1; target worker is too old or unavailable".to_owned(),
                         status: 400,
                         retryable: false,
                         is_context_length_exceeded: false,

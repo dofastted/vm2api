@@ -83,6 +83,118 @@ fn gemini_native_keeps_pdf_inside_function_response_parts() {
     );
 }
 
+#[test]
+fn gemini_native_keeps_office_inside_function_response_parts() {
+    let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let data = "UEsDBOFFICE-bytes-日本語😀";
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-2.5-pro",
+        false,
+    ));
+    req.items.push(FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::Media(FlatMedia {
+            kind: MediaKind::Document,
+            media_type: CompactString::const_new(mime),
+            source: MediaSource::Base64 {
+                data: data.to_owned(),
+            },
+            detail: None,
+            filename: Some("报告-日本語😀.docx".to_owned()),
+            context: None,
+            citations: None,
+            video_metadata: None,
+            media_resolution: None,
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "call-office".to_owned(),
+            name: "lookup".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "call-office".to_owned(),
+            tool_name: Some("lookup".to_owned()),
+            output_text: "办公数据 日本語 😀".to_owned(),
+            attachments: vec![FlatMedia {
+                kind: MediaKind::Document,
+                media_type: CompactString::const_new(mime),
+                source: MediaSource::Base64 {
+                    data: data.to_owned(),
+                },
+                detail: None,
+                filename: Some("报告-日本語😀.docx".to_owned()),
+                context: None,
+                citations: None,
+                video_metadata: None,
+                media_resolution: None,
+            }],
+            is_error: false,
+            loaded_tools: Vec::new(),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.after_parse();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+
+    for target in [TargetChannel::GeminiCrag, TargetChannel::GoogleAiPlan] {
+        let mut slot = SlotContext::new(target, "slot-office");
+        slot.account_id = CompactString::const_new("acct-office");
+        let built = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+        let all_parts = built
+            .payload
+            .contents
+            .iter()
+            .filter_map(|content| content["parts"].as_array())
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(all_parts.iter().any(|part| {
+            part["inlineData"]["mimeType"] == mime && part["inlineData"]["data"] == data
+        }));
+        let function_response = all_parts
+            .iter()
+            .find_map(|part| part.get("functionResponse"))
+            .expect("Office tool result must remain in functionResponse");
+        assert_eq!(
+            function_response["parts"][0]["inlineData"]["mimeType"],
+            mime
+        );
+        assert_eq!(function_response["parts"][0]["inlineData"]["data"], data);
+        assert_eq!(
+            all_parts
+                .iter()
+                .filter(|part| part["inlineData"]["mimeType"] == mime)
+                .count(),
+            1,
+            "tool-result Office must not be emitted as a sibling part"
+        );
+    }
+}
+
 /// Production entry (Gemini / OpenAI Chat / OpenAI Responses wire -> `GeminiNativeBuilder`):
 /// audio/video MIME aliases fold onto the Gemini set, Part-level `videoMetadata` /
 /// `mediaResolution` survive, CRAG keeps `audio/*` + `video/*` `inlineData`, and CRAG turns a

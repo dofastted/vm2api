@@ -16,6 +16,170 @@ fn native_pdf_fixture() -> String {
         .encode(b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
 }
 
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for (name, body) in entries {
+        let name = name.as_bytes();
+        let crc = crc32(body);
+        let offset = zip.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(body);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let central_offset = zip.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&central_offset.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
+fn deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for (name, body) in entries {
+        let name = name.as_bytes();
+        let crc = crc32(body);
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(body).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let offset = zip.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&compressed);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let central_offset = zip.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&central_offset.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
+fn native_office_fixture(mime: &str, body: &[u8]) -> Vec<u8> {
+    if mime.starts_with("application/vnd.oasis.opendocument.") {
+        return stored_zip(&[
+            ("mimetype", mime.as_bytes()),
+            (
+                "META-INF/manifest.xml",
+                br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:media-type="application/vnd.oasis.opendocument.text" manifest:full-path="/"/></manifest:manifest>"#,
+            ),
+            ("content.xml", body),
+        ]);
+    }
+    let (name, content_types) = match mime {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => (
+            "word/document.xml",
+            br#"<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.as_slice(),
+        ),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => (
+            "xl/workbook.xml",
+            br#"<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#.as_slice(),
+        ),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => (
+            "ppt/presentation.xml",
+            br#"<Types><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#.as_slice(),
+        ),
+        other => panic!("unexpected Office MIME in test fixture: {other}"),
+    };
+    stored_zip(&[("[Content_Types].xml", content_types), (name, body)])
+}
+
+fn all_native_office_mimes() -> [&'static str; 6] {
+    [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+    ]
+}
+
 fn assert_inline_pdf_items(req: &gateway_ir::NormalizedFlatRequest, expected: &str) {
     let mut media = Vec::new();
     for item in &req.items {
@@ -255,6 +419,234 @@ fn native_pdf_rejects_invalid_or_local_references_and_enforces_limits() {
         two_pdfs.is_err(),
         "the 30 MiB per-turn limit must be enforced"
     );
+}
+
+fn assert_native_office_media(
+    req: &gateway_ir::NormalizedFlatRequest,
+    expected_mime: &str,
+    expected_data: &str,
+) {
+    let media = req
+        .items
+        .iter()
+        .flat_map(|item| match &item.block {
+            gateway_ir::FlatBlock::Media(media) => std::slice::from_ref(media),
+            gateway_ir::FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => &[] as &[gateway_ir::FlatMedia],
+        })
+        .collect::<Vec<_>>();
+    assert!(!media.is_empty(), "normalized Office media: {req:?}");
+    assert!(media.iter().any(|attached| {
+        attached.kind == gateway_ir::MediaKind::Document
+            && attached.media_type == expected_mime
+            && attached.filename.as_deref() == Some("报告-日本語😀.docx")
+            && matches!(&attached.source, gateway_ir::MediaSource::Base64 { data } if data == expected_data)
+    }));
+}
+
+#[test]
+fn native_office_documents_are_preserved_across_wires_and_tool_results() {
+    use base64::Engine;
+
+    let headers = HeaderMap::new();
+    let body = "办公数据 日本語 😀".as_bytes();
+    let filename = "报告-日本語😀.docx";
+    for mime in all_native_office_mimes() {
+        let bytes = native_office_fixture(mime, body);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let resource = json!({
+            "type": "resource",
+            "resource": {
+                "uri": "file:///资料/报告-日本語😀.docx",
+                "mimeType": mime,
+                "blob": encoded,
+                "filename": filename
+            }
+        });
+
+        let gemini = wire::gemini::GeminiWireParser::default()
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "contents": [{"role": "user", "parts": [resource.clone()]}, {"role": "model", "parts": [{"functionResponse": {
+                        "name": "lookup", "response": {"ok": true}, "parts": [resource.clone()]
+                    }}]}]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        assert_native_office_media(&gemini, mime, &encoded);
+
+        let anthropic = wire::anthropic::AnthropicWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "model": "claude-sonnet-4-6", "max_tokens": 32,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "document", "title": filename, "source": {"type": "base64", "media_type": mime, "data": encoded}},
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": [resource.clone()]}
+                    ]}]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        assert_native_office_media(&anthropic, mime, &encoded);
+
+        let data_url = format!("data:{mime};base64,{encoded}");
+        let chat = wire::openai_chat::OpenAiChatWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "model": "gpt-5",
+                    "messages": [
+                        {"role": "user", "content": [{"type": "file", "file": {"file_data": data_url, "filename": filename}}]},
+                        {"role": "tool", "tool_call_id": "call-1", "content": [resource.clone()]}
+                    ]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        assert_native_office_media(&chat, mime, &encoded);
+
+        let responses = wire::openai_responses::OpenAiResponsesWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "model": "gpt-5",
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_file", "filename": filename, "file_data": data_url}]},
+                        {"type": "function_call_output", "call_id": "call-1", "output": [resource]}
+                    ]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        assert_native_office_media(&responses, mime, &encoded);
+    }
+}
+
+#[test]
+fn native_office_documents_reject_unsafe_entries_and_legacy_formats() {
+    use base64::Engine;
+
+    let headers = HeaderMap::new();
+    let parse = |mime: &str, data: String| {
+        wire::gemini::GeminiWireParser::default().parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [{
+                    "inlineData": {"mimeType": mime, "data": data}
+                }]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+    };
+    let mime = all_native_office_mimes()[0];
+    let valid = native_office_fixture(mime, b"OFFICE-VALID-MARKER");
+    let valid_encoded = base64::engine::general_purpose::STANDARD.encode(&valid);
+    assert!(parse(mime, valid_encoded.clone()).is_ok());
+
+    let deflated_body = "Office deflate payload with Chinese 文本, Japanese 日本語, and emoji 😀";
+    let deflated = deflated_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types><Override ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        ),
+        ("word/document.xml", deflated_body.as_bytes()),
+    ]);
+    let deflated_result = parse(
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(deflated),
+    );
+    assert!(
+        deflated_result.is_ok(),
+        "deflated Office: {deflated_result:?}"
+    );
+
+    let bomb_body = vec![b'a'; 50_000];
+    let bomb = deflated_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", bomb_body.as_slice()),
+    ]);
+    let bomb_error = parse(mime, base64::engine::general_purpose::STANDARD.encode(bomb))
+        .expect_err("high-ratio deflate must be rejected");
+    assert!(format!("{bomb_error:?}").contains("expansion"));
+
+    let mut corrupt = valid.clone();
+    let body_offset = corrupt
+        .windows(b"OFFICE-VALID-MARKER".len())
+        .position(|window| window == b"OFFICE-VALID-MARKER")
+        .expect("fixture marker must exist");
+    corrupt[body_offset] ^= 1;
+    let corrupt_error = parse(
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(corrupt),
+    )
+    .expect_err("CRC mismatch must be rejected");
+    assert!(format!("{corrupt_error:?}").contains("CRC"));
+
+    let macro_zip = stored_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types><Override ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>"#,
+        ),
+        ("word/vbaProject.bin", b"macro-bytes"),
+    ]);
+    let macro_error = parse(
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(macro_zip),
+    )
+    .expect_err("macro-enabled Office must be rejected");
+    assert!(format!("{macro_error:?}").contains("macro"));
+
+    let encrypted_odf = stored_zip(&[
+        ("mimetype", all_native_office_mimes()[3].as_bytes()),
+        (
+            "META-INF/manifest.xml",
+            br#"<manifest:manifest><manifest:encryption-data/></manifest:manifest>"#,
+        ),
+        ("content.xml", b"encrypted"),
+    ]);
+    let encryption_error = parse(
+        all_native_office_mimes()[3],
+        base64::engine::general_purpose::STANDARD.encode(encrypted_odf),
+    )
+    .expect_err("encrypted OpenDocument must be rejected");
+    assert!(format!("{encryption_error:?}").contains("encrypted"));
+
+    let traversal = stored_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("../秘密.txt", b"path traversal"),
+    ]);
+    let traversal_error = parse(
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(traversal),
+    )
+    .expect_err("path traversal must be rejected");
+    assert!(format!("{traversal_error:?}").contains("path"));
+
+    let old_format = parse(
+        "application/msword",
+        base64::engine::general_purpose::STANDARD.encode(valid),
+    )
+    .expect_err("legacy Office formats must be rejected");
+    assert!(format!("{old_format:?}").contains("legacy Office"));
+
+    let encrypted_or_legacy_container = parse(
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+    )
+    .expect_err("OLE2 Office containers must be rejected with a clear reason");
+    assert!(format!("{encrypted_or_legacy_container:?}").contains("encrypted or legacy"));
+
+    let invalid_base64 = parse(mime, "%%%".to_owned()).expect_err("bad base64 must be rejected");
+    assert!(format!("{invalid_base64:?}").contains("base64"));
+
+    let oversized =
+        base64::engine::general_purpose::STANDARD.encode(vec![0u8; 20 * 1024 * 1024 + 1]);
+    let oversized_error = parse(mime, oversized).expect_err("oversized Office must be rejected");
+    assert!(format!("{oversized_error:?}").contains("20 MiB"));
+    assert!(!format!("{corrupt_error:?}").contains("OFFICE-VALID-MARKER"));
 }
 
 #[test]

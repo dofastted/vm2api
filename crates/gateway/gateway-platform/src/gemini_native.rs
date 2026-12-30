@@ -1013,13 +1013,13 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
                     }
                     if !is_compact {
-                        let pdf_parts = attachments
+                        let native_document_parts = attachments
                             .iter()
-                            .filter(|media| is_pdf_document(media))
+                            .filter(|media| is_native_document(media))
                             .filter_map(|media| media_to_gemini_part(media, is_crag))
                             .collect::<Vec<_>>();
-                        if !pdf_parts.is_empty() {
-                            fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                        if !native_document_parts.is_empty() {
+                            fr.insert("parts".to_owned(), Value::Array(native_document_parts));
                         }
                     }
                     push_part(
@@ -1032,8 +1032,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Compact history omits attachment payloads. PDF attachments use the native
-                    // functionResponse.parts shape, while legacy media keeps its sibling shape.
+                    // Compact history omits attachment payloads. Native document attachments use
+                    // the functionResponse.parts shape, while other media keeps its sibling shape.
                     if is_compact {
                         if !attachments.is_empty() {
                             push_part(
@@ -1044,7 +1044,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     } else {
                         for media in attachments {
-                            if !is_pdf_document(media) {
+                            if !is_native_document(media) {
                                 if let Some(mpart) = media_to_gemini_part(media, is_crag) {
                                     push_part(&mut raw_turns, "user", mpart);
                                 }
@@ -2011,13 +2011,14 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
     Some(part)
 }
 
-fn is_pdf_document(media: &FlatMedia) -> bool {
+fn is_native_document(media: &FlatMedia) -> bool {
     media.kind == MediaKind::Document
-        && media
+        && (media
             .media_type
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+            || gateway_proto::wire::is_native_office_document_mime(media.media_type.as_str()))
 }
 
 fn ensure_thought_parts_first(parts: &mut Vec<Value>) {

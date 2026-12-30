@@ -195,13 +195,13 @@ fn build_gemini_direct_contents(
                     }
                     fr.insert("name".to_owned(), Value::String(resolved_name));
                     fr.insert("response".to_owned(), response_obj);
-                    let pdf_parts = attachments
+                    let native_document_parts = attachments
                         .iter()
-                        .filter(|media| is_pdf_document(media))
+                        .filter(|media| is_native_document(media))
                         .map(flat_media_to_gemini_part)
                         .collect::<Vec<_>>();
-                    if !pdf_parts.is_empty() {
-                        fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                    if !native_document_parts.is_empty() {
+                        fr.insert("parts".to_owned(), Value::Array(native_document_parts));
                     }
                     push_part(
                         &mut turns,
@@ -209,7 +209,7 @@ fn build_gemini_direct_contents(
                         json!({ "functionResponse": Value::Object(fr) }),
                     );
                     for att in attachments {
-                        if !is_pdf_document(att) {
+                        if !is_native_document(att) {
                             push_part(&mut turns, "user", flat_media_to_gemini_part(att));
                         }
                     }
@@ -494,13 +494,14 @@ fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
     part
 }
 
-fn is_pdf_document(media: &FlatMedia) -> bool {
+fn is_native_document(media: &FlatMedia) -> bool {
     media.kind == MediaKind::Document
-        && media
+        && (media
             .media_type
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+            || gateway_proto::wire::is_native_office_document_mime(media.media_type.as_str()))
 }
 
 fn build_gemini_direct_tools_and_config(
