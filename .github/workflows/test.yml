@@ -314,12 +314,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exhaustive disjoint 5-shard partition of workspace tests (paired with the
+        # Exhaustive disjoint 6-shard partition of workspace tests (paired with the
         # remaining gateway-bin bin/integration tests and workspace doc-tests in
         # rust-gateway). Each shard runs on its own PostgreSQL 18; panel-cp groups
         # vm2-panel with its 7 dependent crates so workspace-rest never compiles
-        # vm2-panel, and pg-stores hosts proxy-daemon to keep socket2/all out of
-        # workspace-rest.
+        # vm2-panel, pg-stores hosts proxy-daemon to keep socket2/all out of
+        # workspace-rest, and workspace-core isolates gateway-upstream + scheduler-core
+        # under cargo test (preserving in-process execution for tight-deadline tests).
         include:
           - shard: gateway-bin-unit
             cmd: 'cargo nextest run --locked -p gateway-bin --lib --no-fail-fast --retries 0 --test-threads 6'
@@ -333,8 +334,11 @@ jobs:
           - shard: pg-stores
             cmd: 'cargo nextest run --locked -p gateway-store -p vm2-store -p proxy-daemon --no-fail-fast --retries 0 --test-threads 6'
             save_cache: 'false'
+          - shard: workspace-core
+            cmd: 'cargo test --locked -p gateway-upstream -p scheduler-core --lib --bins --tests --no-fail-fast'
+            save_cache: 'false'
           - shard: workspace-rest
-            cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude vm2-gemini-admin --exclude vm2-hostports --exclude vm2-jobports --exclude vm2-kernelops --exclude vm2-monitors --exclude vm2-notify --exclude vm2-proxyprobe --exclude gateway-store --exclude vm2-store --exclude proxy-daemon --lib --bins --tests --locked --no-fail-fast'
+            cmd: 'cargo test --workspace --exclude gateway-bin --exclude vm2-panel --exclude vm2-gemini-admin --exclude vm2-hostports --exclude vm2-jobports --exclude vm2-kernelops --exclude vm2-monitors --exclude vm2-notify --exclude vm2-proxyprobe --exclude gateway-store --exclude vm2-store --exclude proxy-daemon --exclude gateway-upstream --exclude scheduler-core --lib --bins --tests --locked --no-fail-fast'
             save_cache: 'false'
     services:
       postgres:

@@ -73,6 +73,7 @@ export const REQUIRED_JOB_SHARDS = {
       'rust-test (gateway-bin-e2e)',
       'rust-test (panel-cp)',
       'rust-test (pg-stores)',
+      'rust-test (workspace-core)',
       'rust-test (workspace-rest)',
     ],
     prefix: 'rust-test (',

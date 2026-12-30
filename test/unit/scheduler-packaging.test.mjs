@@ -237,6 +237,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
     { name: 'rust-test (gateway-bin-e2e)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (panel-cp)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'success' },
+    { name: 'rust-test (workspace-core)', status: 'completed', conclusion: 'success' },
     { name: 'rust-test (workspace-rest)', status: 'completed', conclusion: 'success' },
   ]
   const sameRepoRun = (id, pathOverride = WORKFLOW_PATH) => ({
@@ -283,6 +284,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
           allShards[2],
           { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'failure' },
           allShards[4],
+          allShards[5],
         ],
       },
     },
@@ -297,6 +299,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
           allShards[2],
           { name: 'rust-test (pg-stores)', status: 'completed', conclusion: 'cancelled' },
           allShards[4],
+          allShards[5],
         ],
       },
     },
@@ -304,7 +307,7 @@ test('findVerifiedPass reuses only complete same-repo successes and rejects fail
       label: 'partial (missing shard)',
       artifacts: [makeArt(203)],
       runs: { 203: sameRepoRun(203) },
-      jobsByRun: { 203: allShards.slice(0, 4) },
+      jobsByRun: { 203: allShards.slice(0, 5) },
     },
     {
       label: 'fork PR at artifact level',
@@ -483,10 +486,13 @@ test('dev push cache-warming jobs share rolling workspace cache keys, skip non-R
   const pgPkgs = [...rustTest.match(/shard: pg-stores\n\s+cmd: '([^']+)'/)[1].matchAll(/-p ([a-z0-9-]+)/g)].map(
     (m) => m[1],
   )
+  const corePkgs = [...rustTest.match(/shard: workspace-core\n\s+cmd: '([^']+)'/)[1].matchAll(/-p ([a-z0-9-]+)/g)].map(
+    (m) => m[1],
+  )
   const restExcludes = [
     ...rustTest.match(/shard: workspace-rest\n\s+cmd: '([^']+)'/)[1].matchAll(/--exclude ([a-z0-9-]+)/g),
   ].map((m) => m[1])
-  const explicitSharded = ['gateway-bin', ...panelPkgs, ...pgPkgs].sort()
+  const explicitSharded = ['gateway-bin', ...panelPkgs, ...pgPkgs, ...corePkgs].sort()
   assert.equal(new Set(explicitSharded).size, explicitSharded.length, 'explicitly sharded crates must be disjoint')
   assert.deepEqual(
     [...restExcludes].sort(),
