@@ -2560,6 +2560,27 @@ mod codex_credits_tests {
             routing_js: &routing_js_off,
             ..ctx
         };
+        vm["codex"]["has_access"] = json!(false);
+        vm["codex"]["siwc"]["enabled"] = json!(true);
+        let pure_global_disabled = build_codex_node(&vm, None, 0, None, None, &ctx_off).unwrap();
+        assert_eq!(pure_global_disabled.node["enabled"], json!(false));
+        assert_eq!(
+            codex_telemetry_update(
+                &vm,
+                None,
+                None,
+                ctx_off.now,
+                false,
+                false,
+                0.0,
+                true,
+                &ctx_off,
+                None,
+            )
+            .unwrap()["schedulable"],
+            json!(false)
+        );
+        vm["codex"]["has_access"] = json!(true);
         let global_off = build_codex_node(&vm, None, 0, None, None, &ctx_off).unwrap();
         assert_eq!(global_off.node["enabled"], json!(true));
         let telemetry_off = codex_telemetry_update(
