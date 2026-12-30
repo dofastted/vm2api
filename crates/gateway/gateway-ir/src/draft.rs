@@ -1,3 +1,6 @@
+//! Per-attempt Copy-on-Write (`AttemptDraft`) state and bidirectional reverse-mapping table
+//! (`AttemptIdMap`) ensuring 100% zero-pollution rollback across slot or platform failovers.
+
 use crate::facts::RoutingFacts;
 use crate::model::{
     FlatItem, FlatToolDef, GenerationParams, NormalizedFlatRequest, PlatformPassthrough,
@@ -64,6 +67,9 @@ impl BidirectionalMap {
     }
 }
 
+/// Bidirectional per-attempt mapping table recording all outbound rewrites so response
+/// decoders / stream middlewares can deterministically restore client-facing identifiers
+/// and redacted secrets without cross-attempt leakage.
 struct CompiledAcTable {
     ac: AhoCorasick,
     replacements: Vec<String>,
@@ -71,8 +77,11 @@ struct CompiledAcTable {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TailSepMode {
+    /// Same OS family, `file://` URI, or `.claude/projects/<slug>` — leave trailing separators intact.
     None,
+    /// Normalize trailing separators (`\` / JSON `\\`) to `/` (Win32 slot -> Linux/Darwin caller).
     ToPosixSlash,
+    /// Normalize trailing separators (`/` / `\`) to `\` (prose) or `\\` (JSON) (Linux/Darwin slot -> Win32 caller).
     ToWinBackslash,
 }
 
@@ -99,15 +108,24 @@ struct TextRewriteAcCache {
 pub struct AttemptIdMap {
     tool_ids: BidirectionalMap,
     tool_names: BidirectionalMap,
+    /// Keyed by `(upstream_tool_name_or_wildcard, param_name)`.
     tool_params_to_upstream: HashMap<(String, String), String>,
     tool_params_to_client: HashMap<(String, String), String>,
     virtual_paths: BidirectionalMap,
+    /// Slot virtual paths whose client-side separator style is explicitly forward-slash
+    /// (e.g. `D:/work` or Git Bash `Shell: bash` Windows drives where `client_path` is bare `D:`).
     virtual_path_forward_slash_slots: HashSet<String>,
+    /// Reversible third-party tool directory segment mappings (e.g. `.claude/ext/d1` <-> `.cursor`),
+    /// applied right after home/drive/WSL path restoration so cross-OS tails are also restored.
     tool_dir_aliases: BidirectionalMap,
+    /// Session-scoped reversible brand aliases (e.g. `Claude Code Profile-1` <-> `DeepSeek`).
     brand_aliases: BidirectionalMap,
     git_shas: BidirectionalMap,
+    /// `placeholder -> raw_sensitive_secret` (never printed in `Debug` output).
     redaction_placeholder_to_secret: HashMap<String, String>,
     redaction_secret_to_placeholder: HashMap<String, String>,
+    /// Active per-slot Feistel tool-ID seed (never printed in `Debug` output), used as fallback
+    /// when unmapping brand-new Turn-1 upstream `toolu_01*`/`srvtoolu_01*`/`mcptoolu_01*` IDs.
     tool_id_seed: Option<String>,
     ac_cache: Mutex<TextRewriteAcCache>,
 }
@@ -202,6 +220,8 @@ impl AttemptIdMap {
         self.tool_id_seed.as_deref()
     }
 
+    // --- Tool Call IDs (e.g. Feistel `toolu_*` / cross-protocol sanitized IDs) ---
+
     pub fn record_tool_id(&mut self, client_id: impl Into<String>, upstream_id: impl Into<String>) {
         self.tool_ids.insert(client_id, upstream_id);
     }
@@ -221,6 +241,8 @@ impl AttemptIdMap {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
+
+    // --- Tool Names (e.g. `mcp__*` flattening / namespace prefixing) ---
 
     pub fn record_tool_name(
         &mut self,
@@ -259,6 +281,8 @@ impl AttemptIdMap {
             || !self.brand_aliases.upstream_to_client.is_empty()
             || !self.git_shas.is_empty()
     }
+
+    // --- Tool Parameter Names (e.g. Gemini agy bridge `toolSummary` collision avoidance) ---
 
     #[cfg(test)]
     pub fn record_tool_param_name(
@@ -316,6 +340,11 @@ impl AttemptIdMap {
             .unwrap_or(upstream_param)
     }
 
+    // --- Virtual CWD / Path Mappings ---
+
+    /// Fast O(1) check whether any text-level rewrite (virtual paths, tool dirs, brand aliases,
+    /// Git SHAs, or redactions) is registered. Tool-ID / tool-name mappings and `tool_id_seed` do
+    /// NOT trigger text scans.
     #[inline]
     pub fn has_text_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
@@ -328,6 +357,8 @@ impl AttemptIdMap {
             || !self.redaction_placeholder_to_secret.is_empty()
     }
 
+    /// Zero-copy text restoration for streaming deltas. Returns `Cow::Borrowed(text)` when no
+    /// text rewrites are registered or no pattern matches in `text`.
     pub fn restore_mapped_text_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if text.is_empty() || !self.has_text_rewrites() {
             return Cow::Borrowed(text);
@@ -434,6 +465,9 @@ impl AttemptIdMap {
         compiled
     }
 
+    /// Records a bidirectional third-party tool directory segment mapping (e.g. `.cursor` <->
+    /// `.claude/ext/d1`, `.gemini/antigravity` <-> `.claude/ext/d2`), automatically registering
+    /// POSIX, Windows backslash, and JSON double-backslash reverse aliases.
     pub fn record_tool_dir_mapping(
         &mut self,
         client_dir: impl Into<String>,
@@ -469,6 +503,8 @@ impl AttemptIdMap {
     pub fn has_tool_dir_aliases(&self) -> bool {
         !self.tool_dir_aliases.upstream_to_client.is_empty()
     }
+
+    // --- Reversible Brand Aliases ---
 
     pub fn record_brand_alias(
         &mut self,
@@ -527,6 +563,9 @@ impl AttemptIdMap {
             .unwrap_or(0)
     }
 
+    /// Finds the earliest byte offset in `text` starting a trailing candidate brand alias
+    /// (prefix or exact match at chunk end, so longer aliases like `Claude Code Profile-1`
+    /// or trailing word characters are resolved cleanly before emitting).
     pub fn find_trailing_incomplete_brand_alias_start(&self, text: &str) -> Option<usize> {
         let max_hold = self.max_brand_alias_hold_bytes();
         if text.is_empty() || max_hold == 0 {
@@ -565,6 +604,9 @@ impl AttemptIdMap {
         cache.virtual_paths_json = None;
     }
 
+    /// Records an additional upstream-to-client reverse path alias (e.g. JSON-escaped or
+    /// forward-slash variants of a virtual Windows slot path) without clobbering the
+    /// authoritative forward `client_to_upstream` mapping.
     pub fn record_reverse_path_alias(
         &mut self,
         slot_virtual_alias: impl Into<String>,
@@ -581,6 +623,9 @@ impl AttemptIdMap {
         cache.virtual_paths_json = None;
     }
 
+    /// Marks `slot_virtual_path` as restoring to forward-slash separators even when its mapped
+    /// client root is a bare 2-character Windows drive (`D:`), preserving forward-slash / Git Bash
+    /// paths like `D:/work/repo`.
     pub fn mark_virtual_path_forward_slash(&mut self, slot_virtual_path: impl Into<String>) {
         let u = slot_virtual_path.into();
         if u.is_empty() {
@@ -601,10 +646,15 @@ impl AttemptIdMap {
         self.virtual_paths.to_client(slot_path)
     }
 
+    /// Replaces any slot virtual path occurrences in `text` back to client paths, normalizing
+    /// path suffix separators (`\` <-> `/`) whenever restoring across different OS families.
     pub fn restore_virtual_paths_in_text(&self, text: &str) -> String {
         self.restore_virtual_paths_in_text_with_prefix("", text)
     }
 
+    /// Same as [`Self::restore_virtual_paths_in_text`], supplying any unterminated trailing
+    /// token context already emitted in earlier streaming chunks so URL and prefix boundary
+    /// guards stay exact across arbitrary chunk splits.
     pub fn restore_virtual_paths_in_text_with_prefix(
         &self,
         prev_context: &str,
@@ -632,10 +682,15 @@ impl AttemptIdMap {
         cur
     }
 
+    /// Replaces any slot virtual path occurrences inside raw JSON fragments (e.g. tool call
+    /// `partial_json`), properly JSON-escaping restored client paths (including UNC paths and
+    /// quotes) and normalizing cross-OS suffix separators (`\\` <-> `/`).
     pub fn restore_virtual_paths_in_json(&self, json_text: &str) -> String {
         self.restore_virtual_paths_in_json_with_prefix("", json_text)
     }
 
+    /// Same as [`Self::restore_virtual_paths_in_json`], supplying any unterminated trailing
+    /// token context already emitted in earlier streaming chunks.
     pub fn restore_virtual_paths_in_json_with_prefix(
         &self,
         prev_context: &str,
@@ -663,6 +718,10 @@ impl AttemptIdMap {
         cur
     }
 
+    /// When streaming chunks across a cross-OS virtual path boundary, returns the byte offset of
+    /// a trailing cross-OS virtual path match whose path suffix has not yet hit a terminator
+    /// (capped at 512 bytes beyond the matched prefix), so the stream restorer can wait for the
+    /// remainder of the path before normalizing separators.
     pub fn find_trailing_unterminated_cross_os_virtual_path(
         &self,
         text: &str,
@@ -671,6 +730,8 @@ impl AttemptIdMap {
         self.find_trailing_unterminated_cross_os_virtual_path_with_prefix("", text, is_json)
     }
 
+    /// Same as [`Self::find_trailing_unterminated_cross_os_virtual_path`], honoring any
+    /// unterminated trailing token context already emitted in earlier streaming chunks.
     pub fn find_trailing_unterminated_cross_os_virtual_path_with_prefix(
         &self,
         prev_context: &str,
@@ -725,6 +786,8 @@ impl AttemptIdMap {
         candidate
     }
 
+    // --- Git SHA Mappings ---
+
     pub fn record_git_sha(&mut self, client_sha: impl Into<String>, slot_sha: impl Into<String>) {
         self.git_shas.insert(client_sha, slot_sha);
         self.ac_cache.get_mut().git_shas = None;
@@ -738,6 +801,9 @@ impl AttemptIdMap {
         !self.git_shas.is_empty()
     }
 
+    /// Replaces any slot-mapped Git SHA occurrences in `text` back to client Git SHAs,
+    /// sorted longest-first and guarded by strict hex word boundaries so short `7..=12` SHAs
+    /// never match inside longer 16/40/64-char hex strings.
     pub fn restore_git_shas_in_text(&self, text: &str) -> String {
         if self.git_shas.upstream_to_client.is_empty() || text.is_empty() {
             return text.to_owned();
@@ -747,7 +813,13 @@ impl AttemptIdMap {
             .unwrap_or_else(|| text.to_owned())
     }
 
-    /// Never splits inside an earlier complete match; backs up to the enclosing match start.
+    /// Finds the earliest byte offset in `text` that begins a trailing incomplete virtual-path
+    /// prefix (or exact match followed by `.`), bounded by `max_hold`.
+    ///
+    /// Never returns a split offset strictly inside an earlier complete virtual-path match (for
+    /// example splitting `"file:///home/techacc/"` at `"/home/techacc/"` when a longer
+    /// `"/home/techacc/.claude/..."` key exists without a matching `"file://"` alias); instead it
+    /// backs up to the enclosing match's start so the full match stays intact until resolved.
     pub fn find_trailing_incomplete_virtual_path_start(
         &self,
         text: &str,
@@ -791,6 +863,8 @@ impl AttemptIdMap {
         Some(pos)
     }
 
+    /// Finds the byte offset of a trailing hex run that could be a prefix or exact match of a
+    /// recorded slot Git SHA.
     pub fn find_trailing_candidate_git_sha_start(&self, text: &str) -> Option<usize> {
         let bytes = text.as_bytes();
         let mut hex_len = 0usize;
@@ -811,6 +885,7 @@ impl AttemptIdMap {
         }
     }
 
+    /// Maximum byte length of any recorded slot-side `virtual_path` or `tool_dir` token.
     pub fn max_virtual_path_hold_bytes(&self) -> usize {
         let vp = self
             .virtual_paths
@@ -829,6 +904,9 @@ impl AttemptIdMap {
         vp.max(td)
     }
 
+    /// True if `tail` equals or is a non-empty prefix of any recorded slot `virtual_path`
+    /// or `tool_dir` alias (or an exact `virtual_path` followed by a lone `.`, whose boundary
+    /// depends on the next byte).
     pub fn is_incomplete_virtual_path_prefix(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
@@ -844,6 +922,7 @@ impl AttemptIdMap {
             .any(|k| k.len() >= tail.len() && k.starts_with(tail))
     }
 
+    /// True if `tail` (a non-empty trailing hex run) equals or is a prefix of any recorded slot `git_sha`.
     pub fn is_candidate_git_sha_prefix_or_exact(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
@@ -854,6 +933,7 @@ impl AttemptIdMap {
             .any(|k| k.len() >= tail.len() && k.starts_with(tail))
     }
 
+    /// Maximum byte length of any recorded redaction placeholder token.
     pub fn max_redaction_hold_bytes(&self) -> usize {
         self.redaction_placeholder_to_secret
             .keys()
@@ -862,6 +942,7 @@ impl AttemptIdMap {
             .unwrap_or(0)
     }
 
+    /// True if `tail` is a non-empty strict prefix of any recorded redaction placeholder.
     pub fn is_incomplete_redaction_prefix(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
@@ -871,6 +952,8 @@ impl AttemptIdMap {
             .any(|k| k.len() > tail.len() && k.starts_with(tail))
     }
 
+    /// Maximum byte length of any recorded slot-side `virtual_path`, `tool_dir`, `git_sha`, or
+    /// `brand_alias` token.
     pub fn max_slot_token_hold_bytes(&self) -> usize {
         let max_vp = self.max_virtual_path_hold_bytes();
         let max_sha = self
@@ -883,6 +966,8 @@ impl AttemptIdMap {
         let max_brand = self.max_brand_alias_hold_bytes();
         max_vp.max(max_sha).max(max_brand)
     }
+
+    // --- Fail-Closed Redaction Placeholder Mappings ---
 
     pub fn record_redaction(
         &mut self,
@@ -935,6 +1020,8 @@ impl AttemptIdMap {
         !self.redaction_placeholder_to_secret.is_empty()
     }
 
+    /// Tool argument deltas are embedded JSON fragments. Restore replacements
+    /// escaped for that inner JSON string, before the event is serialized.
     pub fn json_redactions(&self) -> Self {
         let mut escaped = Self::new();
         for (placeholder, secret) in &self.redaction_placeholder_to_secret {
@@ -943,6 +1030,7 @@ impl AttemptIdMap {
         escaped
     }
 
+    /// Restore tokens in a streamed JSON string without escaping surrounding syntax.
     pub fn unmask_redacted_json_fragment(&self, text: &str) -> String {
         if !self.has_redactions() || text.is_empty() {
             return text.to_owned();
@@ -952,6 +1040,7 @@ impl AttemptIdMap {
             .unwrap_or_else(|| text.to_owned())
     }
 
+    /// Restores all recorded redaction placeholders inside a completed text chunk.
     pub fn unmask_redacted_text(&self, text: &str) -> String {
         if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
             return text.to_owned();
@@ -961,7 +1050,10 @@ impl AttemptIdMap {
     }
 }
 
-/// Single-pass leftmost-longest AC: never rescans replacements, preventing cyclic double-rewrites.
+/// Single-pass leftmost-longest replacement over `haystack`.
+///
+/// Never re-scans emitted replacement bytes, preventing cyclic or cascading double-rewrites
+/// when one entry's client value collides with another entry's upstream token or placeholder.
 fn compile_ac_table(map: &HashMap<String, String>) -> CompiledAcTable {
     let mut pairs: Vec<(&str, &str)> = map
         .iter()
@@ -1171,6 +1263,9 @@ fn apply_compiled_tool_dir_ac(
     }
 }
 
+/// True iff `before` ends with a JSON/HTML Unicode escape for a delimiter character
+/// (`\u003c` `<`, `\u003e` `>`, `\u0022` `"`, `\u0027` `'`, `\u0026` `&`, `\u0028` `(`,
+/// `\u0029` `)`, `\u0060` `` ` ``, `\u0020` ` `, `\u000a` `\n`, `\u000d` `\r`, `\u0009` `\t`).
 #[inline]
 fn is_unicode_delimiter_escape_bytes(bytes: &[u8]) -> bool {
     if bytes.len() != 6 || bytes[0] != b'\\' || !matches!(bytes[1], b'u' | b'U') {
@@ -1207,6 +1302,7 @@ pub fn ends_with_unicode_delimiter_escape(before: &str) -> bool {
     is_unicode_delimiter_escape_bytes(&b[b.len() - 6..])
 }
 
+/// True iff `s` starts with a JSON/HTML Unicode escape for a delimiter character.
 pub fn starts_with_unicode_delimiter_escape(s: &str) -> bool {
     let b = s.as_bytes();
     b.get(..6).is_some_and(is_unicode_delimiter_escape_bytes)
@@ -1247,6 +1343,9 @@ fn ends_with_json_newline_escape(before: &str) -> bool {
     bs % 2 == 1
 }
 
+/// True iff `before` ends with a lone unified-diff deletion marker `-` at column 0 of a line
+/// (start of string, immediately after `\n`/`\r`, or in JSON immediately after `"` or `\n`/`\r`).
+/// Compound identifiers (`my-app-`), flags (`--`), and mid-line ` -` all return `false`.
 fn ends_with_line_start_diff_minus(before: &str, is_json: bool) -> bool {
     let Some(prefix) = before.strip_suffix('-') else {
         return false;
@@ -1366,7 +1465,9 @@ fn is_cjk_path_terminator(c: char) -> bool {
     )
 }
 
-/// Matches literal `\n`/`\r`/`\t` before a path root so Windows dirs like `\notes` are not treated as escapes.
+/// True iff `bytes` begins with a literal `\n`/`\r`/`\t` escape immediately followed by another
+/// path root (`/` or `<drive>:\` / `<drive>:/`), e.g. `r"/home/techacc/a.rs\n/home/techacc/b.rs"`.
+/// Real Windows directory names like `\notes\a.rs` or `\new\b.rs` return `false`.
 #[inline]
 fn starts_with_literal_ws_escape_before_path_bytes(bytes: &[u8]) -> bool {
     if bytes.len() < 3 || bytes[0] != b'\\' || !matches!(bytes[1], b'n' | b'r' | b't') {
@@ -1384,6 +1485,8 @@ fn is_unterminated_path_tail(tail: &str, is_json: bool) -> bool {
         return true;
     }
     let bytes = tail.as_bytes();
+    // Only hold if the tail immediately continues a path segment (starts with a path separator,
+    // or a lone trailing `\` in JSON that might become `\\` in the next chunk).
     let starts_path = if is_json {
         bytes[0] == b'/' || (bytes[0] == b'\\' && (bytes.len() == 1 || bytes[1] == b'\\'))
     } else {
@@ -1408,12 +1511,14 @@ fn is_unterminated_path_tail(tail: &str, is_json: bool) -> bool {
         }
         if is_json && b == b'\\' {
             if i + 1 == bytes.len() {
+                // Lone trailing `\` could be first byte of `\\` in the next chunk.
                 return true;
             }
             if bytes[i + 1] == b'\\' {
                 i += 2;
                 continue;
             }
+            // JSON escape sequence like `\n`, `\t`, `\"` terminates the path.
             return false;
         }
         if !is_json && b == b'\\' && starts_with_literal_ws_escape_before_path_bytes(&bytes[i..]) {
@@ -1468,6 +1573,7 @@ fn append_normalized_path_tail(
                     i += 2;
                     continue;
                 }
+                // Non-`\\` JSON escape (e.g. `\n`, `\t`, `\"`) ends the path tail.
                 break;
             }
             if b == b'/' {
@@ -1689,6 +1795,8 @@ fn slice_has_token_delimiter(s: &str, _is_json: bool) -> bool {
     false
 }
 
+/// Updates the bounded preceding-token context carried across streaming chunks so URL and
+/// prefix boundary guards stay exact across arbitrary chunk splits.
 pub fn advance_stream_boundary_context(ctx: &mut String, emitted: &str, _is_json: bool) {
     if emitted.is_empty() {
         return;
@@ -1877,13 +1985,19 @@ fn apply_compiled_path_ac_with_prefix(
     }
 }
 
+/// Kind of unified path root carried across incremental turns on a VM/KVM slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HomePathBindingKind {
+    /// Two-layer user home directory (`C:\Users\admin`, `/Users/admin`, `/home/admin`,
+    /// `/mnt/c/Users/admin`, `\\wsl.localhost\<distro>\home\admin`, etc.).
     Home,
+    /// Non-Users Windows drive root (`D:`, `X:`) or WSL single-letter mount (`/mnt/x`).
     Drive,
+    /// Non-home WSL UNC distro root (`\\wsl.localhost\<distro>`, `\\wsl$\<distro>`).
     WslRoot,
 }
 
+/// One deterministic caller-to-slot root path binding carried across turns of a session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HomePathBindingRecord {
     pub kind: HomePathBindingKind,
@@ -1894,7 +2008,9 @@ pub struct HomePathBindingRecord {
     pub file_uri_pair: Option<(String, String)>,
 }
 
-/// Cache-only slot; excluded from `PartialEq`/`Debug` so session state stays comparable.
+/// Opaque handle to a session-cached compiled forward `AhoCorasick` automaton owned by
+/// `gateway-sanitize::home_path_unify`, kept outside `PartialEq` / `Debug` so `HomePathSessionState`
+/// remains cheaply cloneable and comparable across turns.
 #[derive(Clone, Default)]
 pub struct CachedForwardAcSlot {
     inner: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
@@ -1928,6 +2044,8 @@ impl PartialEq for CachedForwardAcSlot {
 
 impl Eq for CachedForwardAcSlot {}
 
+/// Session-scoped home-path unification state for incremental / multi-turn requests on a
+/// specific VM/KVM slot.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HomePathSessionState {
     pub target_slot_home: String,
@@ -1935,10 +2053,20 @@ pub struct HomePathSessionState {
     pub slug_pairs: Vec<(String, String)>,
     pub tool_dir_pairs: Vec<(String, String)>,
     pub forward_ac_cache: CachedForwardAcSlot,
+    /// Locked session-level decision for recognizing bare single-letter Windows drive roots
+    /// (`D:\...`, `D:/...`): `Some(true)` for Windows/WSL/Git Bash sessions, `Some(false)` for
+    /// confirmed non-Windows sessions, `None` when not yet determined.
     pub bare_win_drives_policy: Option<bool>,
+    /// True when the Windows caller runs in a POSIX shell (e.g. Git Bash `Shell: bash` or
+    /// MSYS/Cygwin cwd), so restored Windows drive-letter paths use `/` instead of `\`.
     pub prefer_win_forward_slash: bool,
 }
 
+/// Session-scoped reversible brand aliasing state carried across turns on a VM/KVM slot.
+///
+/// - Every distinct third-party brand maps to a numbered `"Claude Code Profile-<N>"` alias.
+/// - The `claude_code_reserved` field remains for compatibility with existing in-memory session
+///   state and records whether the inbound session contained the native `"Claude Code"` phrase.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrandSessionState {
     pub claude_code_reserved: bool,
@@ -1946,6 +2074,11 @@ pub struct BrandSessionState {
     pub next_profile_index: usize,
 }
 
+/// Copy-on-Write per-attempt draft derived in O(1) from `Arc<NormalizedFlatRequest>`.
+///
+/// Any mutation in `PlatformPreSanitizer`, `NativeRedactor`, or `Downgrade` model override
+/// clones only the touched section into this draft, leaving the shared `Arc<NormalizedFlatRequest>`
+/// 100% untouched for clean failover retries onto another slot or another platform.
 #[derive(Clone, Debug)]
 pub struct AttemptDraft {
     base: Arc<NormalizedFlatRequest>,
@@ -1958,24 +2091,50 @@ pub struct AttemptDraft {
     semantics_override: Option<ProtocolSemantics>,
     passthrough_override: Option<PlatformPassthrough>,
     pub preserve_thinking_signatures: bool,
+    /// Optional minimum applied after the paid Anthropic API resolves its thinking budget.
     pub anthropic_output_floor: Option<u32>,
+    /// Validated caller working directory detected from the inbound request BEFORE `# Environment`
+    /// or `system[]` is stripped by downstream builders.
     pub detected_caller_cwd: Option<String>,
+    /// Client `# Memory` directory detected from the inbound directives BEFORE prefix-cache
+    /// fast-skip temporarily parks cached directives.
     pub detected_client_memory_dir: Option<String>,
+    /// Final outbound `caller_cwd` to pass to CRAG (`Some(virtual_cwd)` when bidirectional path
+    /// virtualization rewrote a caller-supplied path, `Some(detected_caller_cwd)` when
+    /// virtualization is inactive, or `None` when the caller did not supply a valid `pwd`).
     pub outbound_caller_cwd: Option<String>,
+    /// True once the sanitizer has resolved `detected_caller_cwd` / `outbound_caller_cwd` for
+    /// this attempt (distinguishing "resolved to None" from "sanitizer not yet run").
     pub caller_cwd_resolved: bool,
+    /// True when `outbound_caller_cwd` was virtualized (either via explicit `ctx.virtual_cwd`
+    /// or automatic cross-OS derivation `<effective_work_root>/<project_slug>`).
     pub caller_cwd_virtualized: bool,
+    /// Client `# Memory` directory forwarded verbatim to a CRAG worker that reports
+    /// `caller_paths_verbatim_v1` (vm2api#4806), which writes `# Memory` from it instead of a
+    /// slot-derived path, so no reverse alias is needed. `None` for every other target.
     pub outbound_client_memory_dir: Option<String>,
+    /// Optional session-scoped home-path unification bindings seeded from prior turns on the
+    /// same `(api_key, slot_id, reset_generation, session)` for incremental turn consistency.
     pub home_path_seed: Option<Arc<HomePathSessionState>>,
+    /// Updated session-scoped home-path unification bindings produced by this attempt's
+    /// sanitizer (committed to `SessionHomePathStore` only after upstream acceptance).
     pub home_path_result: Option<HomePathSessionState>,
+    /// True when `home_path_unify` mutated at least one text slice in this attempt draft
+    /// (including `# Environment` `Platform:` alignment without path bindings).
     pub home_path_rewrote_text: bool,
+    /// Optional session-scoped reversible brand aliasing state seeded from prior turns.
     pub brand_seed: Option<Arc<BrandSessionState>>,
+    /// Updated session-scoped brand aliasing state produced by this attempt's sanitizer
+    /// (committed to `SessionBrandStore` only after upstream acceptance).
     pub brand_result: Option<BrandSessionState>,
     pub id_map: AttemptIdMap,
-    /// Internal provenance indices into `directives`; never serialized on the wire.
+    /// Operator positions in the current directives. Read their text only after prefix
+    /// replay and redaction. Internal provenance, never part of a wire payload.
     pub gateway_injected_system_indices: Vec<usize>,
 }
 
 impl AttemptDraft {
+    /// Constructs a fresh, zero-allocation COW view over `base`.
     pub fn from_shared(base: Arc<NormalizedFlatRequest>) -> Self {
         Self {
             base,
@@ -2005,10 +2164,12 @@ impl AttemptDraft {
         }
     }
 
+    /// Returns the underlying immutable `Arc<NormalizedFlatRequest>`.
     pub fn shared_base(&self) -> &Arc<NormalizedFlatRequest> {
         &self.base
     }
 
+    /// True if no section has been Copy-on-Write cloned and `id_map` is empty.
     pub fn is_unmodified(&self) -> bool {
         self.effective_model_override.is_none()
             && self.directives_override.is_none()
@@ -2050,6 +2211,7 @@ impl AttemptDraft {
             .get_or_insert_with(|| self.base.directives.clone())
     }
 
+    /// Keep operator provenance aligned when placement or pruning removes a directive.
     pub fn retain_directives_mut(&mut self, mut keep: impl FnMut(&mut SystemDirective) -> bool) {
         let mut indices = std::mem::take(&mut self.gateway_injected_system_indices);
         let mut old = 0;
@@ -2122,6 +2284,7 @@ impl AttemptDraft {
             .get_or_insert_with(|| self.base.passthrough.clone())
     }
 
+    /// Index of the first `FlatRole::Assistant` item in the current draft view.
     pub fn first_assistant_index(&self) -> Option<usize> {
         self.items()
             .iter()
@@ -2129,6 +2292,9 @@ impl AttemptDraft {
     }
 }
 
+/// Incremental streaming restorer for virtual slot paths, tool directories, masked Git SHAs,
+/// and reversible brand aliases across arbitrary SSE delta chunk boundaries (including fragmented
+/// `input_json_delta` tool arguments and cross-OS separator normalization).
 #[derive(Clone, Debug, Default)]
 pub struct StreamingPathAndShaRestorer {
     buf: String,
@@ -2156,7 +2322,10 @@ impl StreamingPathAndShaRestorer {
         }
         self.buf.push_str(chunk);
 
-        // Hold trailing incomplete prefixes BEFORE restoring so restored client paths are never re-scanned.
+        // Stage 1 (virtual paths & tool dirs): split off any trailing incomplete prefix or
+        // unterminated cross-OS path BEFORE restoring so already-restored client paths are NEVER
+        // re-scanned or double-rewritten by later chunks even if a client path collides with
+        // another slot key.
         let max_vp_hold = id_map.max_virtual_path_hold_bytes();
         let vp_restored = if max_vp_hold > 0 {
             let vp_hold = id_map
@@ -2199,6 +2368,7 @@ impl StreamingPathAndShaRestorer {
             raw
         };
 
+        // Stage 2 (Git SHAs): strictly downstream of virtual paths in its own `sha_buf`.
         let sha_restored = if !id_map.has_git_shas() && self.sha_buf.is_empty() {
             vp_restored
         } else {
@@ -2234,6 +2404,7 @@ impl StreamingPathAndShaRestorer {
             }
         };
 
+        // Stage 3 (Reversible brand aliases): strictly downstream in its own `brand_buf`.
         if !id_map.has_brand_aliases() && self.brand_buf.is_empty() {
             return sha_restored;
         }

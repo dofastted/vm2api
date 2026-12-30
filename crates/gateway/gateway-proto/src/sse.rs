@@ -1,3 +1,8 @@
+//! Single-pass streaming SSE state machine with UTF-8-safe incremental `Bytes`
+//! framing, bounded `tokio::sync::mpsc` backpressure, `native_handoff_v1` /
+//! `provider_result_v2`, Raw-SSE zero-parse fast path, `realtime` vs `verified`
+//! delivery modes, tool/persona transforms, and `stream-truncation` recovery.
+
 use crate::body_prep::restore_tool_names_in_event;
 use crate::error::ProtoError;
 use crate::headers::extract_official_response_headers_from_json;
@@ -21,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::mpsc;
+
+// --- Frozen public DTOs (preserved verbatim from Wave 1 contract #13) ---
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,29 +78,41 @@ pub struct StreamOutcome {
     pub error_class: Option<ErrorClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_status: Option<u16>,
+    /// Captured `error.type` (or `error.code`) from a committed mid-stream `event: error` frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_type: Option<CompactString>,
+    /// Captured `error.message` from a committed mid-stream `event: error` frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_iterations: Option<Vec<Value>>,
+    /// Captured `usage.server_tool_use.web_search_requests` for billing on raw SSE passthrough.
     #[serde(default)]
     pub web_search_requests: u32,
+    /// Captured `usage.cache_creation.ephemeral_5m_input_tokens` for accurate billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_5m_tokens: Option<u64>,
+    /// Captured `usage.cache_creation.ephemeral_1h_input_tokens` for accurate billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_1h_tokens: Option<u64>,
+    /// Captured `usage.service_tier` for accurate billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<CompactString>,
+    /// Captured `kin_outbound_headers` event emitted by CRAG/CLI (debug mode observability).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_headers: Option<Value>,
+    /// Captured downstream-emitted SSE response bytes when `SseProcessorConfig::max_response_capture_bytes > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_response: Option<CapturedSseResponse>,
     #[serde(skip)]
     pub pre_commit_error: Option<PreCommitSseError>,
+    /// Captured `message.id` (`msg_...`) from `message_start` for `--resume` `diagnostics.previous_message_id` chaining.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
 }
+
+// --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
 
 #[derive(Clone, Debug, Default)]
 pub struct SseProcessorConfig {
@@ -106,7 +125,11 @@ pub struct SseProcessorConfig {
     pub persona_mask: Option<PersonaResponseMaskConfig>,
     pub max_buffer_bytes: Option<usize>,
     pub timed_out: bool,
+    /// When > 0 (debug mode only), captures up to this many bytes of client-facing SSE output.
     pub max_response_capture_bytes: usize,
+    /// When true in `SseMode::Realtime`, stages pre-commit non-substantive frames (`ping`,
+    /// `message_start`) until the first substantive content/terminal frame arrives, and captures
+    /// pre-commit `event: error` frames instead of emitting them to the downstream channel.
     pub defer_pre_commit_frames: bool,
 }
 
@@ -121,6 +144,10 @@ pub struct PreCommitSseError {
     pub retry_veto: bool,
 }
 
+/// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
+/// Splits frames strictly on blank lines (`\n\n` or `\r\n\r\n`) at the byte level so
+/// multi-byte UTF-8 sequences split across arbitrary chunk boundaries are NEVER
+/// corrupted or truncated.
 #[derive(Debug, Default)]
 pub struct Utf8SseFrameDecoder {
     buf: BytesMut,
@@ -135,6 +162,7 @@ impl Utf8SseFrameDecoder {
         }
     }
 
+    /// Push raw bytes and drain all complete SSE frames (each ending with its blank-line delimiter).
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Bytes>, ProtoError> {
         if chunk.is_empty() {
             return Ok(Vec::new());
@@ -142,7 +170,8 @@ impl Utf8SseFrameDecoder {
         if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
             return Err(ProtoError::BufferLimitExceeded(self.max_buffer_bytes));
         }
-        // Only the last 2 buffered bytes can start a delimiter (\n\n or \n\r\n) completing in this chunk.
+        // The buffered prefix contains no complete delimiter. Only the final two
+        // bytes can still start a delimiter (\n\n or \n\r\n) that ends in this chunk.
         let mut scan_from = self.buf.len().saturating_sub(2);
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
@@ -154,10 +183,12 @@ impl Utf8SseFrameDecoder {
         Ok(frames)
     }
 
+    /// Whether everything pushed so far ended with a complete frame.
     pub fn at_frame_boundary(&self) -> bool {
         self.buf.is_empty()
     }
 
+    /// Flush any trailing incomplete frame at EOF.
     pub fn finish(&mut self) -> Option<Bytes> {
         if self.buf.is_empty() {
             None
@@ -166,6 +197,8 @@ impl Utf8SseFrameDecoder {
         }
     }
 
+    /// Push raw bytes and drain every complete SSE event as an `(event, data)` pair.
+    /// Frames without any `data:` line (comments, bare `event:` lines) are skipped.
     pub fn push_events(&mut self, chunk: &[u8]) -> Result<Vec<SseEventData>, ProtoError> {
         Ok(self
             .push(chunk)?
@@ -174,14 +207,18 @@ impl Utf8SseFrameDecoder {
             .collect())
     }
 
+    /// Flush the trailing (unterminated) frame at EOF as an `(event, data)` pair.
     pub fn finish_events(&mut self) -> Option<SseEventData> {
         self.finish()
             .and_then(|frame| parse_sse_frame_event(&frame))
     }
 }
 
+/// One dispatched SSE event: optional `event:` name plus the `\n`-joined `data:` payload.
 pub type SseEventData = (Option<String>, String);
 
+/// Parses one raw SSE frame (as produced by [`Utf8SseFrameDecoder`]) into `(event, data)`.
+/// Returns `None` when the frame carries no `data:` line. Invalid UTF-8 is replaced lossily.
 pub fn parse_sse_frame_event(frame: &[u8]) -> Option<SseEventData> {
     let text = String::from_utf8_lossy(frame);
     let meta = inspect_frame_text(&text);
@@ -189,8 +226,13 @@ pub fn parse_sse_frame_event(frame: &[u8]) -> Option<SseEventData> {
     Some((meta.event_name.map(str::to_owned), data))
 }
 
-/// Repairs `kin-codex-kernel` multiline JSON frames where `data:` only prefixes the first line;
-/// spec-conformant frames have no bare lines and are unaffected.
+/// A `kin-codex-kernel` defect can emit a multiline JSON payload with the `data:`
+/// prefix only on the first line (#4355): the spec-conformant aggregation then
+/// hands the decoder `{` and the real event (e.g. a `response.failed` carrying
+/// the upstream error) turns into a 502 decode failure. Recognize exactly that
+/// shape — bare continuation lines inside an otherwise well-formed frame — and
+/// reassemble them in order. Compliant frames never contain bare payload lines,
+/// so this cannot alter any spec-conformant stream.
 fn looks_like_prefixed_multiline_json(data: &str, bare_lines: &[&str]) -> Option<String> {
     if bare_lines.is_empty() || !data.trim_start().starts_with('{') {
         return None;
@@ -206,7 +248,9 @@ fn looks_like_prefixed_multiline_json(data: &str, bare_lines: &[&str]) -> Option
     Some(candidate)
 }
 
-/// Byte-level scan is UTF-8 safe because 0x0A/0x0D never occur in multi-byte sequences.
+/// Locate the byte offset immediately after the first SSE blank-line delimiter (`\n\n` or `\r\n\r\n`).
+/// Because `0x0A` and `0x0D` never appear in UTF-8 multi-byte continuation bytes (`0x80..=0xBF`),
+/// scanning raw bytes is 100% UTF-8 safe.
 fn find_frame_delimiter(buf: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     while let Some(rel) = memchr::memchr(b'\n', &buf[i..]) {
@@ -249,6 +293,8 @@ fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             data_lines.push(payload);
         } else {
+            // Spec-conformant frames only carry event/data/comment lines; a bare
+            // payload line is the kernel's missing-prefix defect (#4355).
             bare_lines.push(line);
         }
     }
@@ -260,6 +306,7 @@ fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
     } else {
         Some(data_lines.join("\n"))
     };
+    // Repair the kernel's prefix-less multiline shape before returning.
     let data_payload = data_payload
         .and_then(|data| looks_like_prefixed_multiline_json(&data, &bare_lines).or(Some(data)));
 
@@ -303,6 +350,8 @@ fn check_caller_frame(frame: &str, meta: &ParsedFrameMeta<'_>) -> Result<(), Pro
         && data.trim_start().starts_with('{')
         && (data.contains(r"\u") || data.match_indices(r#""type""#).nth(1).is_some())
     {
+        // Inspect just the discriminator. Nested content blocks commonly
+        // have a type of their own and remain valid.
         #[derive(Deserialize)]
         struct Envelope {
             #[serde(rename = "type")]
@@ -358,6 +407,8 @@ fn is_business_commit_event_name(name: &str) -> bool {
     BUSINESS_EVENTS.contains(&name)
 }
 
+// A single line ending inside the first type string, with the entire
+// public event family present and no payload bytes.
 fn is_public_type_prefix(raw: &[u8]) -> bool {
     let Ok(mut rest) = std::str::from_utf8(raw) else {
         return false;
@@ -379,7 +430,8 @@ fn is_public_type_prefix(raw: &[u8]) -> bool {
     })
 }
 
-// Check every event line so a later unknown name cannot hide a control, lifecycle, or error event.
+// Check every event line on malformed frames. A later unknown name must not
+// hide a control, lifecycle or error event. Unnamed data remains eligible.
 fn only_unknown_public_events(frame: &str) -> bool {
     frame
         .lines()
@@ -398,6 +450,7 @@ pub fn anthropic_retry_veto(event: &Value) -> bool {
     event.get("error").unwrap_or(event)["details"]["retryable"] == false
 }
 
+/// A wrap slot can carry the provider's headers inside an already open SSE response.
 pub fn anthropic_response_headers_veto(event: &Value) -> bool {
     event["headers"].as_object().is_some_and(|headers| {
         headers.iter().any(|(name, value)| {
@@ -410,7 +463,8 @@ pub fn anthropic_response_headers_veto(event: &Value) -> bool {
     })
 }
 
-/// Explicit frame status wins over generic Anthropic type; only typed bad requests imply 400.
+/// An explicit frame status wins over the generic Anthropic type (including 403/422).
+/// Only a typed bad request can imply 400 in the absence of a status.
 pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
     let err = event.get("error").unwrap_or(event);
     let ty = err
@@ -450,6 +504,7 @@ pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("upstream Anthropic stream error");
+    // Preserve specific provider codes (including guard exemptions) under the generic type.
     let raw = if kind == "invalid_request_error" {
         code.unwrap_or(raw)
     } else {
@@ -476,6 +531,7 @@ pub fn anthropic_sse_error(event: &Value) -> CanonicalStreamError {
 
 fn pre_commit_sse_error(err: CanonicalStreamError, retry_veto: bool) -> PreCommitSseError {
     let error_class = sse_error_class(&err);
+    // The scheduler distinguishes CRAG's exact first-output timeout marker.
     let timeout = err.code.trim() == "timeout_error";
     PreCommitSseError {
         error_class,
@@ -509,7 +565,8 @@ fn is_policy_refusal_code(code_lower: &str) -> bool {
     )
 }
 
-/// Account faults (e.g. `authentication_error`) can quote usage policy and must not become refusals.
+/// Whether an SSE error of this `type`/`code` may be a policy refusal at all. Account faults such
+/// as `authentication_error` can quote the usage policy too and must keep their own class.
 pub fn sse_error_type_allows_policy_refusal(error_type: &str) -> bool {
     let ty = error_type.trim().to_ascii_lowercase();
     matches!(
@@ -621,6 +678,7 @@ type BadRequestMapper = Box<
         + Sync,
 >;
 
+/// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
     preserve_public_fields: bool,
     warned_invalid_data: bool,
@@ -717,6 +775,8 @@ impl SseStreamProcessor {
         }
     }
 
+    /// Native API endpoints can send comments, id/retry fields and empty events.
+    /// Keep them behind the same commit and verification barriers as public data.
     pub fn with_public_sse_fields(mut self, enabled: bool) -> Self {
         self.preserve_public_fields = enabled;
         self
@@ -814,6 +874,8 @@ impl SseStreamProcessor {
         self.outcome.committed
     }
 
+    /// Map the first committed bad request before emission, keeping its original
+    /// provider fields for accounting. Pre-commit errors go to the retry loop.
     pub fn set_bad_request_mapper<F, Fut>(&mut self, mapper: F)
     where
         F: FnOnce(CanonicalStreamError) -> Fut + Send + Sync + 'static,
@@ -834,14 +896,17 @@ impl SseStreamProcessor {
         self.recovered_thinking_only
     }
 
+    /// Number of JSON parses performed across the entire stream (0 for RawFastPath deltas!).
     pub fn json_parse_count(&self) -> usize {
         self.json_parse_count
     }
 
+    /// Number of downstream SSE chunks actually delivered through `tx`.
     pub fn downstream_chunks_sent(&self) -> u64 {
         self.downstream_chunks_sent
     }
 
+    /// Emit a keepalive chunk directly through the bounded channel if not in-frame and not done.
     pub async fn emit_keepalive(
         &mut self,
         protocol: &str,
@@ -857,6 +922,7 @@ impl SseStreamProcessor {
         Ok(true)
     }
 
+    /// Process an incoming raw byte chunk from upstream (arbitrary chunk boundaries, UTF-8 safe).
     pub async fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), ProtoError> {
         let frames = self.decoder.push(chunk)?;
         for frame in frames {
@@ -887,17 +953,21 @@ impl SseStreamProcessor {
         Ok(())
     }
 
+    /// Finalize the stream, flush any trailing frame, verify `native_handoff_v1` / `provider_result_v2`,
+    /// run `recoverThinkingOnlyMaxTokens` or `stream-truncation` recovery if needed, and return `StreamOutcome`.
     pub async fn finish(mut self) -> Result<StreamOutcome, ProtoError> {
         if let Some(trailing) = self.decoder.finish() {
             self.process_frame(trailing).await?;
         }
-        // An untyped forwarded fragment is not completion; preserve incomplete-stream accounting.
+        // Forwarding an untyped fragment is not evidence of completion. Preserve
+        // incomplete-stream accounting instead of synthesizing success at EOF.
         if self.warned_invalid_data && !self.saw_message_stop && !self.saw_error {
             return Err(ProtoError::MalformedSse(
                 "stream ended after invalid data without a terminal event".to_owned(),
             ));
         }
 
+        // Flush any buffered virtual-path / persona-mask tails if stream didn't emit message_stop/error.
         if !self.saw_message_stop && !self.saw_error {
             if !self.path_restorers.is_empty() {
                 let tail_frames = self.flush_all_path_restorers();
@@ -913,6 +983,7 @@ impl SseStreamProcessor {
             }
         }
 
+        // Check `recoverThinkingOnlyMaxTokens` before native handoff failure or truncation.
         let recoverable_thinking_only = !self.config.strict_passthrough
             && self
                 .handoff
@@ -957,6 +1028,7 @@ impl SseStreamProcessor {
             }
         }
 
+        // Native handoff validation.
         if self.config.native_handoff {
             let all_tool_inputs_valid = self.tool_json.values().all(|raw| {
                 if raw.is_empty() {
@@ -1013,6 +1085,7 @@ impl SseStreamProcessor {
             self.outcome.terminal_verified = self.saw_message_stop && !self.saw_error;
         }
 
+        // Verified mode: flush buffered frames ONLY when terminal_verified succeeded.
         if self.mode == SseMode::Verified {
             if self.outcome.terminal_verified && !self.saw_error {
                 let buffered = std::mem::take(&mut self.pending_verified);
@@ -1022,6 +1095,7 @@ impl SseStreamProcessor {
                 }
                 self.outcome.committed = true;
             } else {
+                // Drop buffered output cleanly so caller can failover without corrupting client.
                 self.pending_verified.clear();
                 self.pending_verified_bytes = 0;
             }
@@ -1039,6 +1113,9 @@ impl SseStreamProcessor {
             self.pre_commit_staging.clear();
             self.pre_commit_staging_bytes = 0;
         } else if self.outcome.committed && !self.saw_message_stop && !self.saw_error {
+            // Realtime stream-truncation recovery:
+            // - Non-native-handoff, non-timeout, closable block (None | text | tool_use) -> max_tokens
+            // - Open thinking block or timeout -> retryable rate_limit_error
             let recoverable = !self.config.native_handoff && !self.config.timed_out;
             if recoverable {
                 if let Some(closing) = self.tracker.closing_events() {
@@ -1057,6 +1134,7 @@ impl SseStreamProcessor {
             }
         }
 
+        // Populate authoritative usage & stop_reason from native handoff or observed events.
         let auth_usage = self.handoff.authoritative_usage();
         if auth_usage != TokenUsage::default() {
             if auth_usage.input_tokens > 0 || self.outcome.usage.input_tokens == 0 {
@@ -1133,6 +1211,7 @@ impl SseStreamProcessor {
         }
 
         if meta.is_comment_only {
+            // Comment / keepalive line: pass through in Realtime if already committed, never commit.
             if self.mode == SseMode::Realtime && self.outcome.committed {
                 self.send_downstream(raw_frame).await?;
             }
@@ -1147,7 +1226,9 @@ impl SseStreamProcessor {
             return Ok(());
         }
 
-        // Public event names alone cannot rule out internal/error payloads on caller endpoints.
+        // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
+        // A public-looking event name alone cannot rule out an internal or error
+        // payload on a caller endpoint. Inspect its JSON before releasing it.
         if !self.preserve_public_fields && !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
                 return self.emit_public_frame(raw_frame, false, true).await;
@@ -1162,13 +1243,15 @@ impl SseStreamProcessor {
             }
         }
 
+        // --- SINGLE-PASS JSON PARSE (at most 1 parse per frame!) ---
         self.json_parse_count += 1;
         let mut event: Value = match serde_json::from_str(trimmed_data) {
             Ok(event) => event,
             Err(_)
                 if self.can_forward_public_fragment()
                 && only_unknown_public_events(frame_str)
-                // Reject malformed frames with escaped or raw type/error keys that could hide control envelopes.
+                // Malformed typed envelopes cannot be classified safely. Escaped
+                // JSON keys may conceal a reserved type or an error.
                 && !trimmed_data.contains(r#""type""#)
                 && !trimmed_data.contains(r#""error""#)
                 && !trimmed_data.contains(r"\u") =>
@@ -1180,6 +1263,8 @@ impl SseStreamProcessor {
                         "unparseable public SSE data after commit"
                     );
                 }
+                // No lifecycle or accounting transition. Later frames still go
+                // through the normal usage, refusal and terminal checks.
                 return self.send_downstream(raw_frame).await;
             }
             Err(e) => return Err(ProtoError::MalformedSse(format!("malformed SSE JSON: {e}"))),
@@ -1192,6 +1277,7 @@ impl SseStreamProcessor {
             .unwrap_or("")
             .to_owned();
 
+        // 1. Intercept and strip internal frames (NEVER forwarded downstream).
         if meta.event_name.is_some_and(is_internal_event_name)
             || is_internal_event_name(&event_type)
         {
@@ -1232,6 +1318,7 @@ impl SseStreamProcessor {
         }
 
         let mut mapped_bad_request = false;
+        // 2. Observe lifecycle, usage, tool accumulation, and native handoff facts.
         match event_type.as_str() {
             "message_start" => {
                 if let Some(msg) = event.get("message") {
@@ -1446,6 +1533,7 @@ impl SseStreamProcessor {
             _ => {}
         }
 
+        // 3. Apply single-pass stateful output transforms in-place.
         let mut modified = mapped_bad_request;
         let mut extra_prefix_frames: Vec<Bytes> = Vec::new();
         let mut suppress_frame = false;
@@ -1505,9 +1593,11 @@ impl SseStreamProcessor {
             modified |= identity.restore_event(&event_type, &mut event);
         }
 
+        // 4. Update stream tracker & keepalive state.
         self.tracker.observe_event(&event);
         self.keepalive.observe_event(&event);
 
+        // 5. Emit any flushed persona tail frames before the current frame.
         for extra in extra_prefix_frames {
             self.emit_public_frame(extra, true, false).await?;
         }
@@ -1515,6 +1605,7 @@ impl SseStreamProcessor {
             return Ok(());
         }
 
+        // 6. Emit the frame (re-serialize ONCE only if modified; otherwise forward raw bytes!).
         let commit_eligible = is_business_commit_event_name(&event_type);
         let evictable = !commit_eligible && event_type == "ping";
         let out_bytes = if modified {
@@ -1678,7 +1769,8 @@ impl SseStreamProcessor {
                     "text_delta" => (PathRestoreBlockKind::Text, "text", false),
                     "thinking_delta" => (PathRestoreBlockKind::Thinking, "thinking", false),
                     "input_json_delta" => (PathRestoreBlockKind::ToolUse, "partial_json", true),
-                    // Flush held thinking tail before `signature_delta` so `thinking_delta` never reorders after it.
+                    // Flush any held thinking tail BEFORE emitting `signature_delta` so a
+                    // `thinking_delta` can never be reordered after `signature_delta`.
                     "signature_delta" => {
                         let extras = self.flush_path_restorer(idx).into_iter().collect();
                         return (false, false, extras);
@@ -1728,7 +1820,8 @@ impl SseStreamProcessor {
         if tail.is_empty() {
             return None;
         }
-        // Feed flushed path-restored tail through persona masker so masked phrases cannot split across flush.
+        // If persona masking is also active on text/thinking blocks, feed the flushed path-restored
+        // tail through the block's persona masker so masked phrases cannot split across the flush.
         let tail = if let Some(cfg) = self.config.persona_mask.clone() {
             match kind {
                 PathRestoreBlockKind::Text | PathRestoreBlockKind::Thinking => {
@@ -1930,7 +2023,8 @@ impl SseStreamProcessor {
         out
     }
 
-    /// Coalesce buffered frames into one send so large counts never deadlock an unpolled receiver.
+    /// Coalesce buffered pre-commit / verified frames into a single bounded channel
+    /// send so large frame counts never deadlock an un-polled downstream `mpsc::Receiver`.
     async fn flush_coalesced_frames(
         &mut self,
         frames: Vec<Bytes>,
@@ -2130,6 +2224,7 @@ mod tests {
         );
 
         proc.push_chunk(upstream_stream.as_bytes()).await.unwrap();
+        // Nothing emitted before `finish()` in `SseMode::Verified`.
         assert!(rx.try_recv().is_err());
 
         let outcome = proc.finish().await.unwrap();
@@ -2407,6 +2502,7 @@ mod tests {
         let raw_cb_delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
         let raw_stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
+        // 1. Non-evictable staged frames must never be evicted by >= 4 subsequent pre-commit pings.
         for ping_count in [6usize, 100usize] {
             let (tx, mut rx) = mpsc::channel(32);
             let mut proc = SseStreamProcessor::with_config(
@@ -2459,6 +2555,7 @@ mod tests {
             assert!(start_pos > 0);
         }
 
+        // 2. Real Anthropic sequence: message_start -> 6 pings -> content_block_start preserves message_start.
         let (tx, mut rx) = mpsc::channel(32);
         let mut proc = SseStreamProcessor::with_config(
             SseMode::Realtime,
@@ -2493,6 +2590,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_commit_staging_coalesces_many_non_ping_frames_without_channel_deadlock() {
+        // Channel capacity = 2 while 16 non-evictable pre-commit frames arrive before `message_start`
+        // without polling `rx`: coalesced flush uses 1 channel slot instead of deadlocking.
         let (tx, mut rx) = mpsc::channel(2);
         let mut proc = SseStreamProcessor::with_config(
             SseMode::Realtime,
@@ -2559,6 +2658,7 @@ mod tests {
         proc.emit_public_frame(init_frame.clone(), false, false)
             .await
             .unwrap();
+        // Required frames fill the exact budget; incoming evictable ping must be discarded cleanly (Ok).
         proc.emit_public_frame(ping_frame, false, true)
             .await
             .unwrap();
@@ -2604,6 +2704,7 @@ mod tests {
                 .is_some_and(|m| m.contains("Usage Policy"))
         );
 
+        // Ordinary invalid_request_error and third-party billing errors must not be misclassified as Refusal.
         let ordinary = serde_json::json!({
             "type": "error",
             "error": { "type": "invalid_request_error", "message": "max_tokens must be positive" }
