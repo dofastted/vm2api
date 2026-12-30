@@ -225,15 +225,127 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
         env: *rust-env
 
-  rust-test:
+  rust-test-build:
     needs: changes
     if: *rust-required
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - *rust-checkout
+      - *rust-merge
+      - name: record merged base sha
+        id: base
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,mold
+      - uses: Swatinem/rust-cache@v2
+        env: &rust-build-env
+          RUSTUP_TOOLCHAIN: '1.98.0'
+          CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
+          CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+          RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+        with:
+          workspaces: .
+          key: line-tables-mold
+          save-if: ${{ needs.changes.outputs.rust_cache_write }}
+      - name: build workspace test archive
+        env: *rust-build-env
+        run: |
+          cargo nextest archive --workspace --locked --archive-file /tmp/nextest-archive.tar.zst
+          ls -lh /tmp/nextest-archive.tar.zst
+          cargo nextest list --archive-file /tmp/nextest-archive.tar.zst --workspace-remap . --list-type binaries-only
+      - name: workspace doc-tests
+        env: *rust-build-env
+        run: cargo test --workspace --locked --doc --no-fail-fast
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-nextest-archive
+          path: /tmp/nextest-archive.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  rust-test:
+    needs: [changes, rust-test-build]
+    if: *rust-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Exhaustive disjoint partition of all workspace tests; each shard gets its own PG 18.
+        include:
+          - shard: gateway-bin-lib
+            filter: 'package(gateway-bin) & (kind(lib) | kind(bin))'
+          - shard: gateway-bin-e2e
+            filter: 'package(gateway-bin) & not (kind(lib) | kind(bin))'
+          - shard: pg-stores
+            filter: 'package(vm2-panel) | package(gateway-store) | package(vm2-store)'
+          - shard: workspace-rest
+            filter: 'not (package(gateway-bin) | package(vm2-panel) | package(gateway-store) | package(vm2-store))'
     services:
       postgres:
         image: postgres:18-alpine
         # Every test builds its own migrated schema; the default 64 runs out of shared memory.
+        command: -c max_locks_per_transaction=512
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - *rust-checkout
+      - name: merge recorded base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ needs.rust-test-build.outputs.base_sha }}
+        run: |
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit "$BASE_SHA"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-nextest-archive
+          path: /tmp
+      - name: workspace shard tests with PostgreSQL 18 (${{ matrix.shard }})
+        env:
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          NEXTEST_FILTER: ${{ matrix.filter }}
+        run: |
+          locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
+          echo "max_locks_per_transaction=$locks"
+          test "$locks" = 512
+          cargo-nextest nextest run \
+            --archive-file /tmp/nextest-archive.tar.zst \
+            --workspace-remap . \
+            --no-fail-fast \
+            --retries 0 \
+            -E "$NEXTEST_FILTER"
+          psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
+            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
+
+  rust-test-quota:
+    needs: [changes, rust-test-build]
+    if: *rust-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
         command: -c max_locks_per_transaction=512
         env:
           POSTGRES_USER: vm2api
@@ -257,31 +369,47 @@ jobs:
           - 6380:6379
     steps:
       - *rust-checkout
-      - *rust-merge
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - *rust-cache
-      # One run for the whole workspace: tests that need PostgreSQL panic in CI without the address.
-      - name: workspace tests with PostgreSQL 18
+      - name: merge recorded base
+        if: github.event_name == 'pull_request'
         env:
-          RUSTUP_TOOLCHAIN: '1.98.0'
-          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          BASE_SHA: ${{ needs.rust-test-build.outputs.base_sha }}
         run: |
-          locks=$(psql "${VM2API_TEST_PG_URL:?}" -X -tAc 'SHOW max_locks_per_transaction')
-          echo "max_locks_per_transaction=$locks"
-          test "$locks" = 512
-          cargo test --workspace --locked --no-fail-fast
-          psql "$VM2API_TEST_PG_URL" -X -c "SELECT n_tup_ins AS schemas_created, n_tup_del AS schemas_dropped
-            FROM pg_stat_sys_tables WHERE relname = 'pg_namespace'"
-      # The step above has no Redis and skips ignored tests. This one adds them and
-      # repeats only the four fault cases, serially and with their passes counted.
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit "$BASE_SHA"
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-nextest-archive
+          path: /tmp
+      # Runs in parallel with the workspace shards using the prebuilt gateway-store
+      # test binary; covers fault injection, ignored recovery/permit suites, and Redis.
       - name: Quota faults, recovery and permits on PostgreSQL 18 and Redis
         env:
-          RUSTUP_TOOLCHAIN: '1.98.0'
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           VM2API_TEST_REDIS_STATE_URL: redis://127.0.0.1:6380/0
           QUOTA_AFTER_WORKSPACE: '1'
-        run: bash tools/ci/quota-pg.sh
+        run: |
+          mkdir -p /tmp/nextest-extract
+          tar --zstd -xf /tmp/nextest-archive.tar.zst -C /tmp/nextest-extract
+          QUOTA_TEST_BIN=$(python3 - <<'PY'
+          import json, os
+          meta = json.load(open('/tmp/nextest-extract/target/nextest/binaries-metadata.json'))
+          matches = []
+          for bid, info in meta.get('rust-binaries', {}).items():
+              if info.get('kind') == 'lib' and info.get('binary-name') in ('gateway-store', 'gateway_store'):
+                  p = info['binary-path']
+                  for base in ('/tmp/nextest-extract', '/tmp/nextest-extract/target'):
+                      cand = p if os.path.isabs(p) else os.path.join(base, p)
+                      if os.path.isfile(cand):
+                          matches.append(cand)
+                          break
+          assert len(matches) == 1, f"expected 1 gateway-store lib binary, got {matches}"
+          print(matches[0])
+          PY
+          )
+          test -x "$QUOTA_TEST_BIN"
+          export QUOTA_TEST_BIN
+          bash tools/ci/quota-pg.sh
 
   rust-gateway:
     needs: changes
@@ -292,9 +420,17 @@ jobs:
       - *rust-checkout
       - *rust-merge
       - uses: dtolnay/rust-toolchain@1.98.0
-      - *rust-cache
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@v2
+        env: *rust-build-env
+        with:
+          workspaces: .
+          key: line-tables-mold
+          save-if: ${{ needs.changes.outputs.rust_cache_write }}
       - run: cargo build --locked --bin kin-gateway
-        env: *rust-env
+        env: *rust-build-env
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -387,7 +523,7 @@ jobs:
           fi
 
   ci:
-    needs: [changes, backend, rust-lint, rust-test, rust-gateway, rust-release, web]
+    needs: [changes, backend, rust-lint, rust-test-build, rust-test, rust-test-quota, rust-gateway, rust-release, web]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -398,7 +534,9 @@ jobs:
           BACKEND_RESULT: ${{ needs.backend.result }}
           RUST_REQUIRED: ${{ needs.changes.outputs.rust_scheduler }}
           RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_TEST_BUILD_RESULT: ${{ needs.rust-test-build.result }}
           RUST_TEST_RESULT: ${{ needs.rust-test.result }}
+          RUST_TEST_QUOTA_RESULT: ${{ needs.rust-test-quota.result }}
           RUST_GATEWAY_RESULT: ${{ needs.rust-gateway.result }}
           RUST_RELEASE_RESULT: ${{ needs.rust-release.result }}
           WEB_RESULT: ${{ needs.web.result }}
@@ -409,7 +547,7 @@ jobs:
             false) expected=skipped ;;
             *) echo "Invalid rust_scheduler output: $RUST_REQUIRED"; exit 1 ;;
           esac
-          for r in "$RUST_LINT_RESULT" "$RUST_TEST_RESULT" "$RUST_GATEWAY_RESULT"; do
+          for r in "$RUST_LINT_RESULT" "$RUST_TEST_BUILD_RESULT" "$RUST_TEST_RESULT" "$RUST_TEST_QUOTA_RESULT" "$RUST_GATEWAY_RESULT"; do
             test "$r" = "$expected"
           done
           for r in "$BACKEND_RESULT" "$RUST_RELEASE_RESULT" "$WEB_RESULT"; do
