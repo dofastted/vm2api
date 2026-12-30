@@ -3435,7 +3435,7 @@ mod p0_keys_cache_tests {
         assert_eq!(loaded.allowed_pool_ids, ["pool-strict-1"]);
         let cache_key = format!("apikey:auth:v2:{digest}");
         let cached = cache.get_l1_raw(&cache_key).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&cached).unwrap()["v"], 3);
+        assert_eq!(serde_json::from_str::<Value>(&cached).unwrap()["v"], 4);
         assert_eq!(
             auth.authenticate_api_key(token)
                 .await
