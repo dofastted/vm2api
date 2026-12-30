@@ -1996,6 +1996,16 @@ pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() 
                                                 "native_media_options_runtime_ready": false
                                             }
                                         }),
+                                        3 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": null
+                                            }
+                                        }),
+                                        4 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {}
+                                        }),
                                         _ => json!({"capabilities": ["streaming"]}),
                                     };
                                     (
@@ -2004,16 +2014,36 @@ pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() 
                                         Bytes::from(health.to_string()),
                                     )
                                 } else {
-                                    envs.lock().unwrap().push(
-                                        serde_json::from_slice(&raw).unwrap_or(Value::Null),
+                                    let envelope =
+                                        serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                                    let unready = matches!(
+                                        mode.load(Ordering::SeqCst),
+                                        1 | 3 | 4
                                     );
-                                    (
-                                        StatusCode::OK,
-                                        "text/event-stream",
-                                        Bytes::from_static(
-                                            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"MEDIA_OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}\n\n",
-                                        ),
-                                    )
+                                    let has_unready_media_options = envelope
+                                        .pointer("/body/contents/0/parts/0")
+                                        .is_some_and(|part| {
+                                            part.get("audioMetadata").is_some()
+                                                || part.get("mediaProcessing").is_some()
+                                        });
+                                    envs.lock().unwrap().push(envelope);
+                                    if unready && has_unready_media_options {
+                                        (
+                                            StatusCode::BAD_REQUEST,
+                                            "application/json",
+                                            Bytes::from_static(
+                                                br#"{"error":"audio and processing media options require agy 1.6.1"}"#,
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            StatusCode::OK,
+                                            "text/event-stream",
+                                            Bytes::from_static(
+                                                b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"MEDIA_OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}\n\n",
+                                            ),
+                                        )
+                                    }
                                 };
                                 Ok::<_, Infallible>(
                                     Response::builder()
@@ -2186,10 +2216,12 @@ pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() 
         assert_eq!(part.get("mediaProcessing").is_some(), expected_all_fields);
     };
 
-    for (mode, id) in [
-        (0, "media_new_ready"),
-        (1, "media_new_runtime_off"),
-        (2, "media_old"),
+    for (mode, id, expected_all_fields) in [
+        (0, "media_new_ready", true),
+        (1, "media_new_runtime_off", false),
+        (2, "media_old", false),
+        (3, "media_new_runtime_null", false),
+        (4, "media_new_runtime_missing", false),
     ] {
         let before = envelopes.lock().unwrap().len();
         let out = send(mode, id, make_body(false)).await;
@@ -2198,7 +2230,7 @@ pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() 
         };
         let _ = collect_rx_bytes(stream.body_rx).await;
         assert_eq!(envelopes.lock().unwrap().len(), before + 1, "{id}");
-        assert_success_fields(mode != 2);
+        assert_success_fields(expected_all_fields);
     }
 
     for (mode, id) in [(1, "document_runtime_off"), (2, "document_old")] {

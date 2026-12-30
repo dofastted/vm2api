@@ -733,12 +733,27 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
         // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
-        let crag_supports_media_options = draft
+        let crag_supports_media_options_v1 = draft
             .passthrough()
             .extra_fields
             .get("native_media_options_v1")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let crag_media_options_runtime_ready = draft
+            .passthrough()
+            .extra_fields
+            .get("native_media_options_runtime_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let crag_supports_media_options =
+            crag_supports_media_options_v1 && crag_media_options_runtime_ready;
+        let crag_media_options_filter_reason = if !crag_supports_media_options_v1 {
+            "kernel_capability_legacy_or_missing"
+        } else if !crag_media_options_runtime_ready {
+            "runtime_not_ready"
+        } else {
+            "none"
+        };
         let part_keys = if is_crag && !crag_supports_media_options {
             ALLOWED_PART_KEYS_CRAG_LEGACY
         } else {
@@ -759,7 +774,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     tracing::info!(
                         target: "gateway_platform::gemini_media_options",
                         dropped_fields = ?dropped_fields,
-                        "legacy CRAGGemini filtered unsupported part media options"
+                        reason = crag_media_options_filter_reason,
+                        "CRAGGemini filtered unsupported part media options"
                     );
                 }
             }
