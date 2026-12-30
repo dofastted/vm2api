@@ -2951,37 +2951,37 @@ mod tests {
             estimate_request_context_tokens(body, ModelFamily::Claude, limit).lower_bound
         };
 
-        // 1. Valid 200k and 900k ASCII prompts must NOT be false-rejected.
+        // 1. Valid 200k and ~900k prompts must NOT be false-rejected.
         let ok_200k = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "a".repeat(800_000) }]
+            "messages": [{ "role": "user", "content": "hello world ".repeat(100_000) }]
         });
         assert!(est(&ok_200k) <= limit);
 
         let ok_900k = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "b".repeat(3_600_000) }]
+            "messages": [{ "role": "user", "content": "The quick brown fox jumps over the lazy dog. ".repeat(90_000) }]
         });
         let est_900k = est(&ok_900k);
         assert!(
-            (750_000..=limit).contains(&est_900k),
-            "900k ASCII prompt should estimate safely below limit without false rejection, got {est_900k}"
+            est_900k <= limit && est_900k > 250_000,
+            "~900k English prompt should estimate safely below limit without false rejection, got {est_900k}"
         );
 
-        // 2. >1M ASCII prompt is rejected locally.
+        // 2. Clearly over-1M multi-word ASCII prompt is rejected locally.
         let over_1m_ascii = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "x".repeat(4_800_000) }]
+            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(360_000) }]
         });
         assert!(
             est(&over_1m_ascii) > limit,
             ">1M ASCII prompt must exceed 1,000,000 token threshold"
         );
 
-        // 3. >1M CJK prompt is rejected locally (each CJK char ~1 token, NOT bytes/4).
+        // 3. Clearly over-1M CJK prompt is rejected locally (not bytes/4).
         let over_1m_cjk = json!({
             "model": "claude-sonnet-5-5",
-            "messages": [{ "role": "user", "content": "中".repeat(1_050_000) }]
+            "messages": [{ "role": "user", "content": "中文测试".repeat(700_000) }]
         });
         assert!(
             est(&over_1m_cjk) > limit,
@@ -3019,8 +3019,8 @@ mod tests {
         );
 
         // 5. Large tool definitions + tool_result text combined over 1M triggers rejection.
-        let large_tool_desc = "t".repeat(2_500_000);
-        let large_tool_result = "r".repeat(2_500_000);
+        let large_tool_desc = "tool param spec 12345 ".repeat(220_000);
+        let large_tool_result = "result line ok 67890 ".repeat(220_000);
         let over_1m_tools = json!({
             "model": "claude-sonnet-5-5",
             "tools": [{
@@ -3043,7 +3043,7 @@ mod tests {
         //    as base64 blobs, while `data:*;base64,...` data URIs and `b64_json` fields ARE capped.
         let minified_over_1m = json!({
             "model": "claude-sonnet-5-5",
-            "instructions": "A".repeat(4_800_000),
+            "instructions": "a1b2c3d4e5f6g7h8".repeat(400_000),
             "messages": [{ "role": "user", "content": "ok" }]
         });
         assert!(

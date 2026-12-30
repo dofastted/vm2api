@@ -891,6 +891,16 @@ async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_compact_rec
 }
 
 #[tokio::test]
+async fn pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline().await;
+}
+
+#[tokio::test]
+async fn pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning() {
+    inbound_gates_and_count_tokens::pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning().await;
+}
+
+#[tokio::test]
 async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
  {
     inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;

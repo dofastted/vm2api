@@ -889,7 +889,7 @@ pub(super) async fn anthropic_over_1m_context_rejected_locally_before_dispatch_w
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-sonnet-5-5",
             "max_tokens": 1024,
-            "messages": [{ "role": "user", "content": "x".repeat(4_800_000) }]
+            "messages": [{ "role": "user", "content": "alpha beta gamma delta 12345 ".repeat(360_000) }]
         }))
         .unwrap(),
     );
@@ -1036,11 +1036,11 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
         ..ApiKeyAuthRecord::default()
     };
 
-    // ~300k tokens of realistic mixed code/JSON text: exceeds 200k (Haiku 4.5 / anti-claude-opus-4-6)
-    // but well below 1,000,000 (Opus 5.6).
+    // Mixed code/JSON text whose conservative lower bound exceeds 200k (Haiku 4.5)
+    // while remaining well below 1,000,000 (Opus 5.6).
     let medium_300k_text =
         "fn check_token_budget(idx: usize, val: u64) -> bool { val > 200_000 } // 检查\n"
-            .repeat(18_000);
+            .repeat(32_000);
 
     // 1. Anthropic `claude-haiku-4-5-20251001` (200k window) AND alias `haiku` are rejected locally.
     for model in ["claude-haiku-4-5-20251001", "haiku"] {
@@ -1135,9 +1135,9 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
     assert_eq!(ok_resp.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // 3. Unknown model with >1.5M tokens MUST NOT be blocked locally.
+    // 3. Unknown model with clearly >1M lower-bound tokens MUST NOT be blocked locally.
     let over_1m_text =
-        "fn overflow_payload(k: u64) -> u64 { k + 123456 } // 超长文本\n".repeat(90_000);
+        "fn overflow_payload(k: u64) -> u64 { k + 123456 } // 超长文本\n".repeat(175_000);
     let unknown_body = Bytes::from(
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-unknown-future-9",
@@ -1311,41 +1311,10 @@ pub(super) async fn pre_dispatch_context_limit_uses_per_model_window_and_formats
     let ws_v: serde_json::Value = serde_json::from_slice(&ws_resp.body).unwrap();
     assert_eq!(ws_v["error"]["code"], "context_length_exceeded");
 
-    // 8. Gemini endpoint (`anti-claude-opus-4-6`, 200k window) -> HTTP 400 Gemini `INVALID_ARGUMENT`.
-    let gemini_body = Bytes::from(
-        serde_json::to_vec(&serde_json::json!({
-            "contents": [{ "role": "user", "parts": [{ "text": &medium_300k_text }] }]
-        }))
-        .unwrap(),
-    );
-    let out = runner
-        .execute_unified(UnifiedRequestContext {
-            request_id: CompactString::const_new("req_gemini_over_200k"),
-            endpoint_kind: InboundEndpointKind::Gemini {
-                path_and_query: "/v1beta/models/anti-claude-opus-4-6:generateContent".to_owned(),
-            },
-            method: "POST".to_owned(),
-            path: "/v1beta/models/anti-claude-opus-4-6:generateContent".to_owned(),
-            headers: HeaderMap::new(),
-            raw_body: gemini_body,
-            api_key: key.clone(),
-            client_ip: None,
-            device_id: None,
-        })
-        .await
-        .unwrap();
-    let UnifiedExecutionOutcome::Immediate(gem_resp) = out else {
-        panic!("expected immediate 400 for Gemini >200k");
-    };
-    assert_eq!(gem_resp.status, StatusCode::BAD_REQUEST);
-    let gem_v: serde_json::Value = serde_json::from_slice(&gem_resp.body).unwrap();
-    assert_eq!(gem_v["error"]["code"], 400);
-    assert_eq!(gem_v["error"]["status"], "INVALID_ARGUMENT");
-    let gem_msg = gem_v["error"]["message"].as_str().unwrap_or("");
-    assert!(
-        gem_msg.contains("200000") && gem_msg.contains("estimated"),
-        "unexpected Gemini error message: {gem_msg}"
-    );
+    // 8. Gemini single-turn uncalibrated request does NOT reject via lower_bound
+    //    (Gemini protocol error formatting + prior_turn_delta interception are verified in
+    //     `context_limit::tests::estimator_calibration_boundary_media_pdf_thinking_and_compaction`).
+    //    Skip dispatching to a non-existent Gemini VM here and proceed to Case 9 (`claude-haiku-5-5`).
 
     // 9. `claude-haiku-5-5` with ~250k tokens MUST pass (100k in seed is pricing tier; upstream accepts >368k).
     let haiku55_body = Bytes::from(
@@ -1559,8 +1528,8 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // Turn 2: SAME prefix (even with cache_control moved!) + ~15,000 lower-bound tokens of new user text.
-    // Total lower bound alone is STILL < 1M (~735k), but prior real 998k + 15k delta > 1M -> MUST reject locally!
-    let delta_15k = "let value_alpha: u64 = 12345; // 追加内容\n".repeat(1_800);
+    // Total lower bound alone is STILL < 1M, but prior real 998k + 15k delta > 1M -> MUST reject locally!
+    let delta_15k = "let value_alpha: u64 = 12345; // 追加内容\n".repeat(3_500);
     let turn2_body = Bytes::from(
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-opus-5-6",
@@ -1637,8 +1606,8 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
     assert_eq!(r3.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    // Turn 4: Anthropic history containing >1.2M tokens BEFORE a `compaction` block and only 1k after MUST pass!
-    let giant_old = "fn old_history(x: u64) -> u64 { x * 2 } // 历史\n".repeat(90_000);
+    // Turn 4: Anthropic history containing >1M lower-bound tokens BEFORE a `compaction` block and only 1k after MUST pass!
+    let giant_old = "fn old_history(x: u64) -> u64 { x * 2 } // 历史\n".repeat(200_000);
     let turn4_compacted = Bytes::from(
         serde_json::to_vec(&serde_json::json!({
             "model": "claude-opus-5-6",
@@ -1670,6 +1639,522 @@ pub(super) async fn pre_dispatch_context_limit_middle_zone_prior_turn_delta_and_
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(r4) = out4 else {
         panic!("expected post-compaction-block request to pass");
+    };
+    assert_eq!(r4.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    srv.abort();
+}
+
+pub(super) async fn pre_dispatch_context_limit_bypasses_shrinking_context_management_and_skips_baseline()
+ {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let resp_bytes = Bytes::from_static(
+                                    br#"{"id":"msg_ctx_mgmt","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":199000,"output_tokens":32}}"#,
+                                );
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(resp_bytes))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs,
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_ctx_mgmt"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_static("sess-ctx-mgmt"));
+
+    // Huge payload whose raw text easily exceeds 200k lower bound on `claude-haiku-4-5-20251001`.
+    let huge_over_200k = "alpha beta gamma delta 1234567890 中文测试 ".repeat(50_000);
+
+    // 1. With `clear_tool_uses_20250919`, upstream trims tool uses before counting -> MUST NOT reject locally!
+    let clear_tools_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "context_management": {
+                "edits": [{ "type": "clear_tool_uses_20250919" }]
+            },
+            "messages": [{ "role": "user", "content": &huge_over_200k }]
+        }))
+        .unwrap(),
+    );
+    let out1 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cm_clear_tools"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: clear_tools_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r1) = out1 else {
+        panic!("expected 200 OK when context_management has clear_tool_uses");
+    };
+    assert_eq!(r1.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. With `compact_20260112`, upstream compacts before counting -> MUST NOT reject locally!
+    let compact_edit_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "context_management": {
+                "edits": [{ "type": "compact_20260112" }]
+            },
+            "messages": [{ "role": "user", "content": &huge_over_200k }]
+        }))
+        .unwrap(),
+    );
+    let out2 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cm_compact"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: compact_edit_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r2) = out2 else {
+        panic!("expected 200 OK when context_management has compact edit");
+    };
+    assert_eq!(r2.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 3. A shrinking-edit turn MUST NOT record its returned usage (199,000) as a session baseline:
+    //    Send a middle-zone turn WITH `clear_tool_uses_20250919`, then follow with same prefix + 15k delta
+    //    WITHOUT `context_management` -> since no baseline was recorded on the shrinking turn, Turn 3b MUST pass!
+    let mid_text = "alpha beta gamma delta 1234567890 ".repeat(9_000);
+    let turn3a_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "context_management": {
+                "edits": [{ "type": "clear_tool_uses_20250919" }]
+            },
+            "messages": [{ "role": "user", "content": &mid_text }]
+        }))
+        .unwrap(),
+    );
+    let out3a = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cm_no_baseline_a"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: turn3a_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r3a) = out3a else {
+        panic!("expected 200 OK on shrinking-edit turn 3a");
+    };
+    assert_eq!(r3a.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    let delta_text = "alpha beta gamma delta 1234567890 ".repeat(2_500);
+    let turn3b_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": &mid_text },
+                { "role": "assistant", "content": "ok" },
+                { "role": "user", "content": &delta_text }
+            ]
+        }))
+        .unwrap(),
+    );
+    let out3b = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cm_no_baseline_b"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: turn3b_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r3b) = out3b else {
+        panic!("expected 200 OK on turn 3b because shrinking-edit turn 3a must not seed baseline");
+    };
+    assert_eq!(r3b.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    // 4. Non-shrinking default `clear_thinking_20251015` with `keep: "all"` STILL intercepts truly over-limit payloads,
+    //    whereas `clear_thinking_20251015` with shrinking `keep` (`thinking_turns`) bypasses local reject!
+    let keep_turns_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "context_management": {
+                "edits": [{ "type": "clear_thinking_20251015", "keep": { "type": "thinking_turns", "value": 1 } }]
+            },
+            "messages": [{ "role": "user", "content": &huge_over_200k }]
+        }))
+        .unwrap(),
+    );
+    let out4a = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cm_keep_turns"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: headers.clone(),
+            raw_body: keep_turns_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r4a) = out4a else {
+        panic!("expected 200 OK when clear_thinking has shrinking keep");
+    };
+    assert_eq!(r4a.status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+    let keep_all_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1024,
+            "context_management": {
+                "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }]
+            },
+            "messages": [{ "role": "user", "content": &huge_over_200k }]
+        }))
+        .unwrap(),
+    );
+    let out4 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_cm_keep_all"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body: keep_all_body,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r4) = out4 else {
+        panic!("expected 400 local reject when edit is non-shrinking keep=all");
+    };
+    assert_eq!(r4.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    srv.abort();
+}
+
+pub(super) async fn pre_dispatch_context_limit_prior_response_delta_no_double_count_and_ignores_reasoning()
+ {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                                // Turn 1 reports 170k input_tokens (which ALREADY includes large instructions+tools)
+                                // and 50k output_tokens (e.g. mostly reasoning tokens that may NOT carry into Turn 2).
+                                let resp_body = format!(
+                                    r#"{{"id":"resp_turn_{n}","type":"message","role":"assistant","model":"claude-haiku-4-5-20251001","content":[{{"type":"text","text":"ok"}}],"stop_reason":"end_turn","usage":{{"input_tokens":170000,"output_tokens":50000}}}}"#
+                                );
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(Bytes::from(
+                                                    resp_body,
+                                                )))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = sample_engine_with_claude_vm();
+    let mut fleet = MockFleetStore::default();
+    fleet.vms.insert(
+        "vm1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::const_new("acct-vm1")),
+            proxy_url: Some(format!("http://{addr}")),
+            schedulable: true,
+            ..VmRuntimeRecord::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        logs,
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("k_prev_resp"),
+        role: CompactString::const_new("user"),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+
+    // Large instructions + tools (~80k lower-bound tokens on a 200k model).
+    let big_instructions = "alpha beta gamma delta 1234567890 ".repeat(12_000);
+    let big_tools = serde_json::json!([
+        {
+            "type": "function",
+            "name": "workspace_tool",
+            "description": "alpha beta gamma delta 1234567890 ".repeat(10_000),
+            "parameters": { "type": "object", "properties": { "q": { "type": "string" } } }
+        }
+    ]);
+
+    // Turn 1: fresh OpenAI Responses request with large instructions + tools (200k window).
+    // Upstream returns id="resp_turn_1", input_tokens=170_000, output_tokens=50_000 (reasoning).
+    let turn1_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "stream": false,
+            "instructions": &big_instructions,
+            "tools": &big_tools,
+            "input": "Initial question"
+        }))
+        .unwrap(),
+    );
+    let out1 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_prev_t1"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: turn1_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r1) = out1 else {
+        panic!("expected turn 1 200 OK");
+    };
+    assert_eq!(r1.status, StatusCode::OK);
+    let r1_v: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+    let resp_id_1 = r1_v["id"].as_str().expect("response id").to_owned();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Turn 2: Resends SAME big instructions + tools + `previous_response_id` + tiny new `input`.
+    // Real usage is ~170k + tiny delta <= 200k! Must NOT double-count instructions/tools or reasoning output_tokens!
+    let turn2_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "stream": false,
+            "previous_response_id": &resp_id_1,
+            "instructions": &big_instructions,
+            "tools": &big_tools,
+            "input": "Short follow-up"
+        }))
+        .unwrap(),
+    );
+    let out2 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_prev_t2_ok"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: turn2_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r2) = out2 else {
+        panic!("expected turn 2 200 OK (no double-counting of instructions/tools/reasoning)");
+    };
+    assert_eq!(
+        r2.status,
+        StatusCode::OK,
+        "Turn 2 must NOT false-reject when instructions/tools are resent: {}",
+        String::from_utf8_lossy(&r2.body)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Turn 3: SAME big instructions + tools + `previous_response_id` + HUGE new `input` (>45k lower-bound tokens).
+    // 170k + 45k > 200k -> genuinely over limit, MUST reject locally with 0 upstream hits!
+    let big_new_input = "alpha beta gamma delta 1234567890 中文追加 ".repeat(11_000);
+    let turn3_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "stream": false,
+            "previous_response_id": &resp_id_1,
+            "instructions": &big_instructions,
+            "tools": &big_tools,
+            "input": &big_new_input
+        }))
+        .unwrap(),
+    );
+    let out3 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_prev_t3_over"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: turn3_body,
+            api_key: key.clone(),
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r3) = out3 else {
+        panic!("expected turn 3 local 400 rejection");
+    };
+    assert_eq!(r3.status, StatusCode::BAD_REQUEST);
+    let r3_v: serde_json::Value = serde_json::from_slice(&r3.body).unwrap();
+    assert_eq!(r3_v["error"]["code"], "context_length_exceeded");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "Turn 3 over-limit must NOT hit upstream"
+    );
+
+    // Turn 4: If caller drops `tools` on `previous_response_id` (shrinking header vs Turn 1),
+    // prior_response_delta must NOT assume Turn 1's 170k still applies -> MUST allow!
+    let turn4_body = Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "stream": false,
+            "previous_response_id": &resp_id_1,
+            "instructions": "Short instructions",
+            "input": &big_new_input
+        }))
+        .unwrap(),
+    );
+    let out4 = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_prev_t4_shrunk_tools"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: turn4_body,
+            api_key: key,
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(r4) = out4 else {
+        panic!("expected turn 4 200 OK when instructions/tools shrank");
     };
     assert_eq!(r4.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 3);

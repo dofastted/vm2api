@@ -555,9 +555,14 @@ fn is_damped_repeat_byte(b: u8) -> bool {
 
 /// Dual-bound token estimate `(lower_bound, calibrated)` for a text string.
 ///
-/// Uses integer arithmetic scaled by 100 to avoid floating-point overhead while remaining
-/// strictly conservative on `lower_bound` (never exceeding real BPE across English prose,
-/// indented code, JSON, CJK, or repetitive whitespace/dividers).
+/// Uses pure integer arithmetic scaled by 100:
+/// - `lower_bound` is a word-run / character-class lower bound calibrated offline against
+///   `tiktoken o200k_base` (OpenAI, 12+ frozen sample classes) and PH24 real HTTP 200 usage
+///   (Claude, unclamped samples up to ~97k tokens). Whitespace and repeated punctuation
+///   contribute 0 to `lower_bound` because BPE merges long runs of spaces/dividers and glues
+///   leading spaces onto words.
+/// - `calibrated` estimates typical BPE token counts solely to gate whether to compute prefix
+///   fingerprints and check same-session prior-turn usage (never used for direct rejection).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TextTokenBounds {
     pub lower_bound: u64,
@@ -569,98 +574,171 @@ pub fn estimate_text_token_bounds(s: &str, family: ModelFamily) -> TextTokenBoun
         return TextTokenBounds::default();
     }
 
-    // Scaled by 100 to keep pure integer arithmetic.
+    // Lower-bound weights (scaled by 100):
+    // - OpenAI: calibrated against `o200k_base` across 12 frozen + adversarial sample classes (max ratio <= 0.87).
+    // - Claude: calibrated against PH24 real HTTP 200 usage up to ~97k tokens (pure_text max <= 0.69, all <= 0.94 even unstripped).
+    // - Gemini: ultra-conservative weights used ONLY for `prior_turn_delta` (single-turn lower_bound rejection is disabled for Gemini).
+    let (w_word, w_digit, w_punct, w_cjk, w_sym, w_u4): (u64, u64, u64, u64, u64, u64) =
+        match family {
+            ModelFamily::Openai => (60, 20, 12, 40, 18, 70),
+            ModelFamily::Claude | ModelFamily::Other => (50, 18, 10, 38, 16, 70),
+            ModelFamily::Gemini => (40, 15, 8, 30, 12, 60),
+        };
+    let cjk_cal: u64 = match family {
+        ModelFamily::Gemini => 120,
+        ModelFamily::Openai => 145,
+        ModelFamily::Claude | ModelFamily::Other => 150,
+    };
+
     let mut lower_x100: u64 = 0;
     let mut cal_x100: u64 = 0;
 
     if s.is_ascii() {
         let mut prev: u8 = 0;
         let mut run_len: usize = 0;
+        let mut in_alpha = false;
+        let mut alpha_len: usize = 0;
         for &b in s.as_bytes() {
             if b == prev {
                 run_len += 1;
             } else {
-                prev = b;
                 run_len = 1;
             }
-            if run_len > 4 && is_damped_repeat_byte(b) {
-                // Consecutive whitespace or ASCII dividers compress heavily in BPE (~8-16 chars/tok).
-                lower_x100 = lower_x100.saturating_add(12);
-                cal_x100 = cal_x100.saturating_add(17);
-            } else if b.is_ascii_alphabetic() || b == b' ' {
-                // English prose averages ~4.0-4.4 chars/tok; 4.6 chars/tok (21.7/100) stays safely below.
-                lower_x100 = lower_x100.saturating_add(22);
-                cal_x100 = cal_x100.saturating_add(26);
-            } else if b.is_ascii_digit() {
-                // BPE groups 1-3 digits per token (~2.0-3.0 chars/tok).
-                lower_x100 = lower_x100.saturating_add(29);
-                cal_x100 = cal_x100.saturating_add(43);
-            } else if b.is_ascii_whitespace() {
-                lower_x100 = lower_x100.saturating_add(22);
-                cal_x100 = cal_x100.saturating_add(28);
-            } else {
-                // JSON/code punctuation & operators tokenize densely (~1.5-2.5 chars/tok).
-                lower_x100 = lower_x100.saturating_add(38);
-                cal_x100 = cal_x100.saturating_add(52);
-            }
-        }
-    } else {
-        let (cjk_low, cjk_cal): (u64, u64) = match family {
-            ModelFamily::Gemini => (85, 120),
-            ModelFamily::Openai => (85, 145),
-            ModelFamily::Claude | ModelFamily::Other => (100, 150),
-        };
-        let mut prev: u8 = 0;
-        let mut run_len: usize = 0;
-        for ch in s.chars() {
-            if ch.is_ascii() {
-                let b = ch as u8;
-                if b == prev {
-                    run_len += 1;
+
+            // Lower bound: word-run + digits + non-repeated punctuation (whitespace = 0).
+            if b.is_ascii_alphabetic() {
+                if !in_alpha {
+                    if prev != b'\'' {
+                        lower_x100 = lower_x100.saturating_add(w_word);
+                    }
+                    in_alpha = true;
+                    alpha_len = 1;
                 } else {
-                    prev = b;
-                    run_len = 1;
-                }
-                if run_len > 4 && is_damped_repeat_byte(b) {
-                    lower_x100 = lower_x100.saturating_add(12);
-                    cal_x100 = cal_x100.saturating_add(17);
-                } else if b.is_ascii_alphabetic() || b == b' ' {
-                    lower_x100 = lower_x100.saturating_add(22);
-                    cal_x100 = cal_x100.saturating_add(26);
-                } else if b.is_ascii_digit() {
-                    lower_x100 = lower_x100.saturating_add(29);
-                    cal_x100 = cal_x100.saturating_add(43);
-                } else if b.is_ascii_whitespace() {
-                    lower_x100 = lower_x100.saturating_add(22);
-                    cal_x100 = cal_x100.saturating_add(28);
-                } else {
-                    lower_x100 = lower_x100.saturating_add(38);
-                    cal_x100 = cal_x100.saturating_add(52);
-                }
-            } else {
-                prev = 0;
-                run_len = 0;
-                if is_cjk_char(ch) {
-                    lower_x100 = lower_x100.saturating_add(cjk_low);
-                    cal_x100 = cal_x100.saturating_add(cjk_cal);
-                } else {
-                    match ch.len_utf8() {
-                        2 => {
-                            lower_x100 = lower_x100.saturating_add(70);
-                            cal_x100 = cal_x100.saturating_add(120);
-                        }
-                        3 => {
-                            lower_x100 = lower_x100.saturating_add(80);
-                            cal_x100 = cal_x100.saturating_add(150);
-                        }
-                        _ => {
-                            // 4-byte UTF-8 (emoji, supplementary planes)
-                            lower_x100 = lower_x100.saturating_add(150);
-                            cal_x100 = cal_x100.saturating_add(250);
-                        }
+                    alpha_len += 1;
+                    if alpha_len == 21 {
+                        lower_x100 = lower_x100.saturating_add(w_word);
+                        alpha_len = 1;
                     }
                 }
+            } else {
+                in_alpha = false;
+                alpha_len = 0;
+                if b.is_ascii_digit() {
+                    lower_x100 = lower_x100.saturating_add(w_digit);
+                } else if !b.is_ascii_whitespace() && run_len <= 1 {
+                    lower_x100 = lower_x100.saturating_add(w_punct);
+                }
             }
+
+            // Calibrated estimate for middle-zone gating.
+            if run_len > 4 && is_damped_repeat_byte(b) {
+                cal_x100 = cal_x100.saturating_add(17);
+            } else if b.is_ascii_alphabetic() || b == b' ' {
+                cal_x100 = cal_x100.saturating_add(26);
+            } else if b.is_ascii_digit() {
+                cal_x100 = cal_x100.saturating_add(43);
+            } else if b.is_ascii_whitespace() {
+                cal_x100 = cal_x100.saturating_add(28);
+            } else {
+                cal_x100 = cal_x100.saturating_add(52);
+            }
+
+            prev = b;
+        }
+    } else {
+        let mut prev_ch: char = '\0';
+        let mut run_len: usize = 0;
+        let mut in_alpha = false;
+        let mut alpha_len: usize = 0;
+        for ch in s.chars() {
+            if ch == prev_ch {
+                run_len += 1;
+            } else {
+                run_len = 1;
+            }
+
+            if ch.is_ascii() {
+                let b = ch as u8;
+                if b.is_ascii_alphabetic() {
+                    if !in_alpha {
+                        if prev_ch != '\'' {
+                            lower_x100 = lower_x100.saturating_add(w_word);
+                        }
+                        in_alpha = true;
+                        alpha_len = 1;
+                    } else {
+                        alpha_len += 1;
+                        if alpha_len == 21 {
+                            lower_x100 = lower_x100.saturating_add(w_word);
+                            alpha_len = 1;
+                        }
+                    }
+                } else {
+                    in_alpha = false;
+                    alpha_len = 0;
+                    if b.is_ascii_digit() {
+                        lower_x100 = lower_x100.saturating_add(w_digit);
+                    } else if !b.is_ascii_whitespace() && run_len <= 1 {
+                        lower_x100 = lower_x100.saturating_add(w_punct);
+                    }
+                }
+
+                if run_len > 4 && is_damped_repeat_byte(b) {
+                    cal_x100 = cal_x100.saturating_add(17);
+                } else if b.is_ascii_alphabetic() || b == b' ' {
+                    cal_x100 = cal_x100.saturating_add(26);
+                } else if b.is_ascii_digit() {
+                    cal_x100 = cal_x100.saturating_add(43);
+                } else if b.is_ascii_whitespace() {
+                    cal_x100 = cal_x100.saturating_add(28);
+                } else {
+                    cal_x100 = cal_x100.saturating_add(52);
+                }
+            } else if is_cjk_char(ch) {
+                in_alpha = false;
+                alpha_len = 0;
+                lower_x100 = lower_x100.saturating_add(w_cjk);
+                cal_x100 = cal_x100.saturating_add(cjk_cal);
+            } else if ch.is_alphabetic() {
+                // Non-CJK alphabetic scripts (Cyrillic, Greek, Latin-ext, Arabic, Hebrew)
+                // form multi-character word tokens in BPE just like ASCII words.
+                if !in_alpha {
+                    if prev_ch != '\'' {
+                        lower_x100 = lower_x100.saturating_add(w_word);
+                    }
+                    in_alpha = true;
+                    alpha_len = 1;
+                } else {
+                    alpha_len += 1;
+                    if alpha_len == 21 {
+                        lower_x100 = lower_x100.saturating_add(w_word);
+                        alpha_len = 1;
+                    }
+                }
+                cal_x100 = cal_x100.saturating_add(match ch.len_utf8() {
+                    2 => 120,
+                    3 => 150,
+                    _ => 250,
+                });
+            } else {
+                in_alpha = false;
+                alpha_len = 0;
+                let utf8_len = ch.len_utf8();
+                if !ch.is_whitespace() {
+                    if utf8_len >= 4 {
+                        lower_x100 = lower_x100.saturating_add(w_u4);
+                    } else if run_len <= 1 {
+                        lower_x100 = lower_x100.saturating_add(w_sym);
+                    }
+                }
+                cal_x100 = cal_x100.saturating_add(match utf8_len {
+                    2 => 120,
+                    3 => 150,
+                    _ => 250,
+                });
+            }
+
+            prev_ch = ch;
         }
     }
 
@@ -1037,8 +1115,7 @@ impl TokenAcc {
     }
 
     #[inline]
-    fn add_fixed(&mut self, n: u64) {
-        self.lower = self.lower.saturating_add(n);
+    fn add_cal_only(&mut self, n: u64) {
         self.cal = self.cal.saturating_add(n);
     }
 }
@@ -1060,7 +1137,7 @@ fn run_estimator_stack(
 
         match item {
             EstimateWorkItem::ToolDef(val) => {
-                acc.add_fixed(16);
+                acc.add_cal_only(16);
                 stack.push(EstimateWorkItem::Generic(val));
             }
             EstimateWorkItem::Message {
@@ -1070,7 +1147,7 @@ fn run_estimator_stack(
             } => match val {
                 Value::String(s) => acc.add_bounds(estimate_text_token_bounds(s, family)),
                 Value::Object(obj) => {
-                    acc.add_fixed(4);
+                    acc.add_cal_only(4);
                     if let Some(ty) = obj.get("type").and_then(Value::as_str) {
                         match ty {
                             "thinking" | "redacted_thinking" => {
@@ -1101,7 +1178,7 @@ fn run_estimator_stack(
                                 continue;
                             }
                             "function_call" | "custom_tool_call" => {
-                                acc.add_fixed(16);
+                                acc.add_cal_only(16);
                                 if let Some(name) = obj.get("name").and_then(Value::as_str) {
                                     acc.add_bounds(estimate_text_token_bounds(name, family));
                                 }
@@ -1113,7 +1190,7 @@ fn run_estimator_stack(
                                 continue;
                             }
                             "function_call_output" | "custom_tool_call_output" => {
-                                acc.add_fixed(12);
+                                acc.add_cal_only(12);
                                 if let Some(output) = obj.get("output") {
                                     match output {
                                         Value::Array(parts) => {
@@ -1169,7 +1246,7 @@ fn run_estimator_stack(
                     }
                     if let Some(tool_calls) = obj.get("tool_calls").and_then(Value::as_array) {
                         for tc in tool_calls {
-                            acc.add_fixed(16);
+                            acc.add_cal_only(16);
                             stack.push(EstimateWorkItem::Generic(tc));
                         }
                     }
@@ -1245,7 +1322,7 @@ fn run_estimator_stack(
                             continue;
                         }
                         "tool_use" | "server_tool_use" | "mcp_tool_use" => {
-                            acc.add_fixed(16);
+                            acc.add_cal_only(16);
                             if let Some(name) = obj.get("name").and_then(Value::as_str) {
                                 acc.add_bounds(estimate_text_token_bounds(name, family));
                             }
@@ -1255,7 +1332,7 @@ fn run_estimator_stack(
                             continue;
                         }
                         "tool_result" => {
-                            acc.add_fixed(12);
+                            acc.add_cal_only(12);
                             if let Some(content) = obj.get("content") {
                                 match content {
                                     Value::String(s) => {
@@ -1275,7 +1352,7 @@ fn run_estimator_stack(
                             continue;
                         }
                         ty if ty.ends_with("_tool_result") || ty == "advisor_redacted_result" => {
-                            acc.add_fixed(12);
+                            acc.add_cal_only(12);
                             if let Some(content) = obj.get("content") {
                                 stack.push(EstimateWorkItem::Generic(content));
                             }
@@ -1346,13 +1423,13 @@ fn run_estimator_stack(
                         }
                         let kb = estimate_text_token_bounds(k, family);
                         acc.add_bounds(TextTokenBounds {
-                            lower_bound: kb.lower_bound.saturating_add(1),
+                            lower_bound: kb.lower_bound,
                             calibrated: kb.calibrated.saturating_add(1),
                         });
                         stack.push(EstimateWorkItem::Generic(v));
                     }
                 }
-                Value::Number(_) | Value::Bool(_) => acc.add_fixed(1),
+                Value::Number(_) | Value::Bool(_) => acc.add_cal_only(1),
                 Value::Null => {}
             },
         }
@@ -1445,6 +1522,41 @@ pub fn estimate_request_context_tokens(
     }
 }
 
+/// Returns true when the Anthropic request includes `context_management.edits` that can shrink
+/// input tokens on the upstream side before context-window counting (e.g. `clear_tool_uses_*`,
+/// `compact_*`, `clear_thinking_*` with `keep != "all"`, or unknown future edit types).
+/// The default Claude Code `clear_thinking_*` with `keep: "all"` is non-shrinking and returns false.
+pub(crate) fn has_shrinking_context_management_edits(body: &Value) -> bool {
+    let Some(edits) = body
+        .get("context_management")
+        .and_then(|cm| cm.get("edits"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    edits.iter().any(|edit| {
+        let Some(ty) = edit.get("type").and_then(Value::as_str) else {
+            return true;
+        };
+        if ty.starts_with("clear_thinking_") {
+            !edit
+                .get("keep")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("all"))
+        } else {
+            // `clear_tool_uses_*`, `compact_*`, or any unknown edit may shrink input before counting.
+            true
+        }
+    })
+}
+
+/// Returns true when an OpenAI Responses request asks upstream to auto-truncate (`truncation: "auto"`).
+fn has_auto_truncation(body: &Value) -> bool {
+    body.get("truncation")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+}
+
 /// Estimates the lower-bound token count of ONLY newly appended messages (`messages[start_idx..]`).
 pub fn estimate_tail_lower_bound(body: &Value, family: ModelFamily, start_idx: usize) -> u64 {
     let Some(root) = body.as_object() else {
@@ -1467,6 +1579,62 @@ pub fn estimate_tail_lower_bound(body: &Value, family: ModelFamily, start_idx: u
     }
     let (lower, _, _) = run_estimator_stack(stack, family, u64::MAX);
     lower
+}
+
+/// Estimates the lower-bound token count of ONLY the `input` field of an OpenAI Responses request
+/// (excluding `instructions`, `tools`, `functions`, and `system`, which are already included in
+/// `prev_input_tokens` when chaining via `previous_response_id`).
+pub fn estimate_responses_input_only_lower_bound(body: &Value, family: ModelFamily) -> u64 {
+    let Some(root) = body.as_object() else {
+        return 0;
+    };
+    let Some(input_val) = root.get("input") else {
+        return 0;
+    };
+    let mut stack: Vec<EstimateWorkItem<'_>> = Vec::with_capacity(16);
+    match input_val {
+        Value::String(_) => stack.push(EstimateWorkItem::Generic(input_val)),
+        Value::Array(arr) => {
+            let cut_idx = find_compaction_cut_index(arr);
+            let start_idx = cut_idx.unwrap_or(0);
+            let trailing_asst_idx = find_trailing_active_assistant_index(arr, start_idx);
+            for (idx, msg) in arr.iter().enumerate().skip(start_idx) {
+                stack.push(EstimateWorkItem::Message {
+                    val: msg,
+                    count_thinking: trailing_asst_idx == Some(idx),
+                    after_compaction_block: cut_idx == Some(idx),
+                });
+            }
+        }
+        other => stack.push(EstimateWorkItem::Generic(other)),
+    }
+    let (lower, _, _) = run_estimator_stack(stack, family, u64::MAX);
+    lower
+}
+
+/// Computes a SHA-256 fingerprint of the Responses header fields (`instructions`, `tools`,
+/// `functions`, `system`) so `prior_response_delta` only fires when Turn N+1 resends the same
+/// header payload and cannot false-reject if tools or instructions shrank between turns.
+fn compute_responses_header_fingerprint(body: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vm2-ctx-resp-hdr-v1:");
+    if let Some(root) = body.as_object() {
+        for header_key in [
+            "instructions",
+            "tools",
+            "functions",
+            "system",
+            "systemInstruction",
+            "system_instruction",
+        ] {
+            if let Some(v) = root.get(header_key) {
+                hasher.update(b"|H:");
+                hasher.update(header_key.as_bytes());
+                hash_canonical_value(&mut hasher, v);
+            }
+        }
+    }
+    hasher.finalize().into()
 }
 
 // ============================================================================
@@ -1563,10 +1731,10 @@ pub fn compute_prefix_fingerprint(body: &Value, prefix_len: usize) -> Option<[u8
 #[derive(Clone, Debug)]
 struct SessionContextBaseline {
     prev_input_tokens: u64,
-    prev_output_tokens: u64,
     prev_message_count: usize,
     trailing_thinking_upper_bound: u64,
     prefix_fingerprint: Option<[u8; 32]>,
+    responses_header_fingerprint: Option<[u8; 32]>,
     updated_at: Instant,
 }
 
@@ -1705,6 +1873,7 @@ pub(crate) struct PendingContextBaseline {
     message_count: usize,
     trailing_thinking_upper_bound: u64,
     prefix_fingerprint: Option<[u8; 32]>,
+    responses_header_fingerprint: Option<[u8; 32]>,
 }
 
 impl PendingContextBaseline {
@@ -1728,10 +1897,10 @@ impl PendingContextBaseline {
         }
         let entry = SessionContextBaseline {
             prev_input_tokens: total_input,
-            prev_output_tokens: usage.output_tokens.unwrap_or_default(),
             prev_message_count: self.message_count,
             trailing_thinking_upper_bound: self.trailing_thinking_upper_bound,
             prefix_fingerprint: self.prefix_fingerprint,
+            responses_header_fingerprint: self.responses_header_fingerprint,
             updated_at: Instant::now(),
         };
         if let Some(sid) = self.session_id.as_deref()
@@ -1805,6 +1974,16 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
         };
     };
 
+    // When the caller passes shrinking `context_management.edits` (e.g. `clear_tool_uses_*`,
+    // `compact_*`) or OpenAI Responses `truncation: "auto"`, upstream trims input BEFORE counting
+    // tokens. Do NOT reject locally based on raw body size and do NOT seed next turn's baseline
+    // from this trimmed turn's usage.
+    if has_shrinking_context_management_edits(input.body) || has_auto_truncation(input.body) {
+        return ContextLimitDecision::Allow {
+            pending_baseline: None,
+        };
+    }
+
     let limit = win.limit;
     let has_prev_resp_id = input
         .previous_response_id
@@ -1821,8 +2000,11 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
 
     let est = estimate_request_context_tokens(input.body, input.family, limit);
 
-    // Zone 2: Even the conservative error lower bound exceeds the model limit -> reject locally.
-    if est.lower_bound > limit {
+    // Zone 2: Even the calibrated lower bound exceeds the model limit -> reject locally.
+    // Skip single-turn lower-bound rejection for Gemini because we have no offline Gemini
+    // tokenizer or production usage calibration data yet; Gemini still benefits from
+    // `prior_turn_delta` backed by real upstream `promptTokenCount`.
+    if input.family != ModelFamily::Gemini && est.lower_bound > limit {
         return ContextLimitDecision::Reject(ContextLimitRejection {
             reported_tokens: est.lower_bound,
             lower_bound_tokens: est.lower_bound,
@@ -1841,16 +2023,26 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
     let middle_zone_floor = (limit.saturating_mul(70)) / 100;
 
     // Zone 3: Middle zone — check exact previous-turn upstream usage + newly appended delta.
+    // For OpenAI Responses `previous_response_id`:
+    // - `prev_input_tokens` ALREADY includes Turn N-1's `instructions` and `tools`, so add ONLY
+    //   the newly sent `input` lower bound (never double-count `instructions`/`tools`).
+    // - Require matching `instructions + tools + functions` fingerprint so shrinking tools/instructions
+    //   between turns never causes a false rejection.
+    // - Never add `prev_output_tokens`, because reasoning tokens in `output_tokens` may not carry
+    //   forward into the next turn's input context.
+    let cur_resp_hdr_fp = (has_prev_resp_id || input.track_response_id)
+        .then(|| compute_responses_header_fingerprint(input.body));
     if has_prev_resp_id
         && let Some(prev_id) = input.previous_response_id
         && let Some(baseline) = input.usage_store.lookup_response(input.api_key_id, prev_id)
+        && baseline.responses_header_fingerprint == cur_resp_hdr_fp
     {
+        let delta_lower = estimate_responses_input_only_lower_bound(input.body, input.family);
         let guaranteed = baseline
             .prev_input_tokens
-            .saturating_add(baseline.prev_output_tokens)
             .saturating_sub(baseline.trailing_thinking_upper_bound)
             .saturating_sub(margin)
-            .saturating_add(est.lower_bound);
+            .saturating_add(delta_lower);
         if guaranteed > limit {
             return ContextLimitDecision::Reject(ContextLimitRejection {
                 reported_tokens: guaranteed,
@@ -1861,7 +2053,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
                 limit_source: win.source,
                 decision_method: "prior_response_delta",
                 prior_turn_input_tokens: Some(baseline.prev_input_tokens),
-                delta_lower_bound: Some(est.lower_bound),
+                delta_lower_bound: Some(delta_lower),
             });
         }
     }
@@ -1909,10 +2101,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
         && input.session_id.is_some_and(|s| !s.trim().is_empty())
         && est.calibrated >= baseline_record_floor;
 
-    let pending_baseline = if should_track_session
-        || has_prev_resp_id
-        || (input.track_response_id && est.calibrated >= baseline_record_floor)
-    {
+    let pending_baseline = if should_track_session || has_prev_resp_id || input.track_response_id {
         let prefix_fingerprint = should_track_session
             .then(|| compute_prefix_fingerprint(input.body, est.message_count))
             .flatten();
@@ -1925,6 +2114,7 @@ pub(crate) fn evaluate_pre_dispatch_context_limit(
             message_count: est.message_count,
             trailing_thinking_upper_bound: est.trailing_thinking_upper_bound,
             prefix_fingerprint,
+            responses_header_fingerprint: cur_resp_hdr_fp,
         })
     } else {
         None
@@ -2337,11 +2527,11 @@ mod tests {
         });
         let est_active =
             estimate_request_context_tokens(&active_thinking_body, ModelFamily::Claude, limit);
-        assert!(est_active.lower_bound > 10_000);
+        assert!(est_active.lower_bound >= 5_000);
         assert!(est_active.trailing_thinking_upper_bound > 20_000);
 
         // 5. Anthropic `compaction` block ignores messages before the cut!
-        let huge_pre = "fn old() { let x = 12345; }\n".repeat(150_000);
+        let huge_pre = "fn old() { let x = 12345; }\n".repeat(250_000);
         let compacted = json!({
             "model": "claude-opus-5-6",
             "messages": [
@@ -2354,23 +2544,111 @@ mod tests {
         assert!(est_cmp.had_compaction_cut);
         assert!(est_cmp.lower_bound < 100, "got {est_cmp:?}");
 
-        // 6. CJK >1M & mixed code/JSON >1M are caught cleanly by lower_bound!
+        // 6. CJK & mixed code/JSON whose true lower_bound exceeds 1M are caught cleanly!
         let cjk_over = json!({
             "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": "中文测试内容".repeat(180_000) }]
+            "messages": [{ "role": "user", "content": "中文测试内容".repeat(450_000) }]
         });
         let est_cjk = estimate_request_context_tokens(&cjk_over, ModelFamily::Claude, u64::MAX);
-        assert!(est_cjk.lower_bound > limit);
+        assert!(
+            est_cjk.lower_bound > limit,
+            "cjk lower={}",
+            est_cjk.lower_bound
+        );
 
         let code_over = json!({
             "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": r#"{"id":"toolu_01","line":42,"fn":"run(a,b)"} "#.repeat(95_000) }]
+            "messages": [{ "role": "user", "content": r#"{"id":"toolu_01","line":42,"fn":"run(a,b)"} "#.repeat(180_000) }]
         });
         let est_code = estimate_request_context_tokens(&code_over, ModelFamily::Claude, u64::MAX);
-        assert!(est_code.lower_bound > limit);
+        assert!(
+            est_code.lower_bound > limit,
+            "code lower={}",
+            est_code.lower_bound
+        );
+
+        // 7. Gemini skips single-turn lower_bound rejection (no Gemini tokenizer calibration),
+        //    but STILL intercepts via `prior_turn_delta` backed by real upstream usage and formats `INVALID_ARGUMENT`.
+        let gem_store = std::sync::Arc::new(SessionContextUsageStore::new());
+        let gem_hdrs = HeaderMap::new();
+        let gem_routing = json!({});
+        let gem_t1_text = "alpha beta gamma delta 1234567890 ".repeat(40_000);
+        let gem_t1 = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": &gem_t1_text }] }]
+        });
+        let gem_t1_bytes = serde_json::to_vec(&gem_t1).unwrap().len();
+        let gem_d1 = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            family: ModelFamily::Gemini,
+            raw_model: "anti-claude-opus-4-6",
+            headers: &gem_hdrs,
+            raw_body_len: gem_t1_bytes,
+            body: &gem_t1,
+            api_key_id: "k_gem",
+            session_id: Some("s_gem"),
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &gem_routing,
+            usage_store: &gem_store,
+        });
+        let ContextLimitDecision::Allow { pending_baseline } = gem_d1 else {
+            panic!("Gemini single-turn request must NOT be rejected via uncalibrated lower_bound");
+        };
+        pending_baseline.expect("baseline").commit(
+            FlatUsage {
+                input_tokens: Some(198_000),
+                output_tokens: Some(100),
+                ..FlatUsage::default()
+            },
+            None,
+            false,
+            false,
+        );
+        let gem_t2 = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": &gem_t1_text }] },
+                { "role": "model", "parts": [{ "text": "ok" }] },
+                { "role": "user", "parts": [{ "text": "alpha beta gamma delta 1234567890 ".repeat(2_000) }] }
+            ]
+        });
+        let gem_t2_bytes = serde_json::to_vec(&gem_t2).unwrap().len();
+        let gem_d2 = evaluate_pre_dispatch_context_limit(ContextLimitEvalInput {
+            family: ModelFamily::Gemini,
+            raw_model: "anti-claude-opus-4-6",
+            headers: &gem_hdrs,
+            raw_body_len: gem_t2_bytes,
+            body: &gem_t2,
+            api_key_id: "k_gem",
+            session_id: Some("s_gem"),
+            previous_response_id: None,
+            track_response_id: false,
+            live_resolver: None,
+            routing_raw: &gem_routing,
+            usage_store: &gem_store,
+        });
+        let ContextLimitDecision::Reject(gem_rej) = gem_d2 else {
+            panic!("Gemini Turn 2 must reject via prior_turn_delta");
+        };
+        let (gem_rendered, _) = render_context_limit_error(
+            &InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/anti-claude-opus-4-6:generateContent".to_owned(),
+            },
+            false,
+            "",
+            &gem_rej,
+        );
+        assert_eq!(gem_rendered.status, StatusCode::BAD_REQUEST);
+        let gem_v: Value = serde_json::from_slice(&gem_rendered.body).unwrap();
+        assert_eq!(gem_v["error"]["status"], "INVALID_ARGUMENT");
+        assert!(
+            gem_v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("200000")
+        );
 
         eprintln!(
-            "[context_limit_calibration] prose_950k(bytes={})=(lower={},cal={}) ws_wall(bytes={})=(lower={},cal={}) media_pdf_think=(lower={},cal={}) cjk_1.08m_chars=(lower={},cal={}) code_json_4.2m=(lower={},cal={}) compacted=(lower={},cal={})",
+            "[context_limit_calibration] prose_950k(bytes={})=(lower={},cal={}) ws_wall(bytes={})=(lower={},cal={}) media_pdf_think=(lower={},cal={}) cjk_over=(lower={},cal={}) code_over=(lower={},cal={}) compacted=(lower={},cal={})",
             prose_950k.len(),
             est_prose.lower_bound,
             est_prose.calibrated,
@@ -2462,10 +2740,10 @@ mod tests {
         }
         let small_us_per_req = t0.elapsed().as_secs_f64() * 1_000_000.0 / 1_000.0;
 
-        // Large 4.2 MB request: single pass should complete quickly.
+        // Large request whose lower_bound exceeds 1M: single pass should complete quickly.
         let large = json!({
             "model": "claude-opus-5-6",
-            "messages": [{ "role": "user", "content": "fn f(x: u64) -> u64 { x + 1 } // 测试\n".repeat(95_000) }]
+            "messages": [{ "role": "user", "content": "fn f(x: u64) -> u64 { x + 1 } // 测试\n".repeat(200_000) }]
         });
         let large_bytes = serde_json::to_vec(&large).unwrap().len();
         let t1 = Instant::now();
@@ -2488,5 +2766,107 @@ mod tests {
         eprintln!(
             "[context_limit_bench] small_2kb={small_us_per_req:.2}us/req large_over_1m={large_ms:.2}ms"
         );
+    }
+
+    #[test]
+    fn openai_lower_bound_never_exceeds_o200k_base_across_frozen_samples() {
+        // Exact token counts measured offline with `tiktoken.get_encoding("o200k_base")`
+        // across 12 content categories (zero runtime dependency added to production code).
+        let deep_indent: String = (0..60)
+            .map(|i| {
+                format!(
+                    "{}if let Some(entry_{i}) = cache.get(\"key_{i}\") {{ process_entry(entry_{i}); }}\n",
+                    " ".repeat(4 * ((i % 8) + 1))
+                )
+            })
+            .collect();
+        let structured_logs: String = (0..50)
+            .map(|i| {
+                format!(
+                    "2026-12-30T05:12:{:02}.123Z INFO gateway_upstream::unified request_id=\"req_{:06x}\" model=\"claude-opus-5-6\" status=200 latency_ms={} slot=\"acc-{}\" input_tokens={}\n",
+                    i % 60,
+                    i,
+                    100 + (i % 500),
+                    i % 12,
+                    50_000 + i * 17
+                )
+            })
+            .collect();
+        let long_identifiers: String = (0..35)
+            .map(|i| {
+                format!(
+                    "pub struct SuperLongEnterpriseConfigurationFactoryBuilderServiceImplementation_{i:04} {{ internal_configuration_metadata_provider_registry: HashMap<String, Value> }}\n"
+                )
+            })
+            .collect();
+        let repeated_text = format!(
+            "{}\n{}\n{}\n{}",
+            "    ".repeat(500),
+            "----".repeat(500),
+            "internationalization administration configuration ".repeat(60),
+            "支持配置模型请求错误限制处理上下文".repeat(60)
+        );
+
+        let samples: Vec<(&str, String, u64)> = vec![
+            (
+                "english_prose",
+                "The international telecommunications infrastructure provides reliable connectivity across modern distributed systems and enterprise workloads. Furthermore, administrative documentation clarifies operational responsibilities for every engineering organization. ".repeat(20),
+                561,
+            ),
+            (
+                "rust_code",
+                "pub async fn execute_unified(&self, req: InboundRequest) -> Result<RenderedResponse, GatewayError> {\n    let Some(window) = resolve_effective_context_window(req.family, &req.model, &req.headers) else {\n        return Ok(self.dispatch_upstream(req).await?);\n    };\n    if est.lower_bound > window.limit {\n        return Err(GatewayError::ContextLengthExceeded { estimated: est.lower_bound, limit: window.limit });\n    }\n    self.dispatch_upstream(req).await\n}\n".repeat(15),
+                1_590,
+            ),
+            (
+                "ts_code",
+                "export async function fetchSessionUsage(apiKeyId: string, sessionId: string): Promise<SessionUsage | null> {\n  const response = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/usage`, {\n    headers: { 'x-api-key': apiKeyId, 'content-type': 'application/json' },\n  });\n  if (!response.ok) return null;\n  return (await response.json()) as SessionUsage;\n}\n".repeat(15),
+                1_380,
+            ),
+            (
+                "python_code",
+                "def evaluate_context_window(payload: dict, limit: int) -> tuple[bool, int]:\n    messages = payload.get('messages', [])\n    if not isinstance(messages, list) or limit <= 0:\n        return True, 0\n    total_est = sum(len(str(m.get('content', ''))) // 8 for m in messages)\n    return total_est <= limit, total_est\n".repeat(15),
+                1_215,
+            ),
+            ("deep_indent_code", deep_indent, 1_440),
+            (
+                "json_payload",
+                r#"{"model":"claude-opus-5-6","max_tokens":8192,"stream":true,"tools":[{"name":"bash","description":"Execute shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}],"messages":[{"role":"user","content":"Check status of gateway-upstream tests"}]}"#.repeat(15),
+                1_245,
+            ),
+            ("structured_logs", structured_logs, 3_018),
+            (
+                "pure_chinese",
+                "本次更新修复了前置上下文长度拦截在长英文与深缩进代码场景下高估分词数量的问题，增加了对上下文管理裁剪参数与多轮会话真实用量的协同校验，并在未知模型上限时保持放行以避免误拦正常请求。".repeat(25),
+                1_776,
+            ),
+            (
+                "mixed_zh_en",
+                "在 `crates/gateway/gateway-upstream/src/context_limit.rs` 中，按模型解析 `context_window` 并结合 `anthropic-beta: context-1m-2025-08-07` 与 `[1m]` 后缀判定上限；若命中 `clear_tool_uses_20250919` 或 `compact_20260112` 则放行交由上游裁剪后再计数。\n".repeat(20),
+                1_880,
+            ),
+            ("long_identifiers", long_identifiers, 945),
+            ("repeated_text", repeated_text, 830),
+            (
+                "multilingual_contractions",
+                "I don't think we're going to say they've done what you'll see; Привет мир это тест ограничения длины контекста; 안녕하세요 컨텍스트 제한 테스트; これは日本語のテストです。😀🚀👍\n".repeat(20),
+                940,
+            ),
+        ];
+
+        for (name, text, real_o200k) in samples {
+            let b = estimate_text_token_bounds(&text, ModelFamily::Openai);
+            let ratio = b.lower_bound as f64 / real_o200k as f64;
+            eprintln!(
+                "[o200k_frozen] {name:26} lower={} real={} ratio={ratio:.3}",
+                b.lower_bound, real_o200k
+            );
+            assert!(
+                b.lower_bound <= real_o200k,
+                "OpenAI lower_bound MUST NOT exceed o200k_base on {name}: lower={} > real={} (ratio={ratio:.3})",
+                b.lower_bound,
+                real_o200k
+            );
+        }
     }
 }
