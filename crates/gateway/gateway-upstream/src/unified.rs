@@ -312,7 +312,8 @@ fn siwc_request_has_current_candidate(
                         || (!vm.siwc_present && vm.account_id.is_some());
                     let siwc_available = vm.siwc_present
                         && vm.siwc_enabled
-                        && vm.siwc_global_enabled.unwrap_or(true);
+                        && vm.siwc_global_enabled.unwrap_or(true)
+                        && vm.siwc_available.unwrap_or(true);
                     if (want_siwc && siwc_available) || (!want_siwc && has_ordinary_credential) {
                         return true;
                     }
@@ -1147,7 +1148,10 @@ impl FailoverRunner {
                 .list_vms()
                 .into_iter()
                 .filter(|vm| {
-                    vm.siwc_present && vm.siwc_enabled && vm.siwc_global_enabled.unwrap_or(true)
+                    vm.siwc_present
+                        && vm.siwc_enabled
+                        && vm.siwc_global_enabled.unwrap_or(true)
+                        && vm.siwc_available.unwrap_or(true)
                 })
                 .map(|vm| vm.node_key.clone())
                 .collect();

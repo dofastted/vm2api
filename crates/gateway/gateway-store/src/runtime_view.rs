@@ -1453,6 +1453,12 @@ pub fn parse_vm_runtime_record(
             .and_then(Value::as_bool)
             != Some(false),
     );
+    let siwc_available = siwc.map(|metadata| {
+        !matches!(
+            metadata.get("refresh_error").and_then(Value::as_str),
+            Some("reauth_required" | "subscription_sharing_user_not_eligible")
+        )
+    });
     let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
     let format_home_for_os = |user: &str, os: &str| -> String {
         match os {
@@ -1594,6 +1600,7 @@ pub fn parse_vm_runtime_record(
         siwc_enabled,
         siwc_global_enabled,
         codex_credential_present,
+        siwc_available,
         proxy_id,
         proxy_url,
         proxy_ready,

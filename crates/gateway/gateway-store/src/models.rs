@@ -805,6 +805,10 @@ pub struct VmRuntimeRecord {
     /// This is kept separate from `account_id`, which is also populated for SIWC-only slots.
     #[serde(default)]
     pub codex_credential_present: bool,
+    /// Whether the SIWC credential can currently be used. `None` preserves legacy records whose
+    /// metadata did not carry an inference failure marker.
+    #[serde(default)]
+    pub siwc_available: Option<bool>,
     #[serde(default)]
     pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,

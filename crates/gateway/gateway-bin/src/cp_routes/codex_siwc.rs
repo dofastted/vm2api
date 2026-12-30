@@ -16,6 +16,7 @@ use super::CpRoutesState;
 use super::codex_cred_runtime::{
     credential_proxy, normalize_proxy_url, random_b64url_32, sha256_b64url, topology_resync,
 };
+use super::vm_codex::has_codex_credential;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gateway_upstream::{SiwcCredentialError, SiwcCredentialProvider, SiwcRequestCredential};
@@ -742,13 +743,20 @@ impl SiwcRuntime {
                 Some(JsValue::Object(value)) => value.clone(),
                 _ => JsObject::new(),
             };
+            let has_ordinary_codex_credential = has_codex_credential(
+                &self.project_root,
+                &to_serde(&JsValue::Object(record.clone())),
+            );
             siwc.set("refresh_error", refresh_error);
             if let Some(detail) = detail.filter(|detail| !detail.trim().is_empty()) {
                 siwc.set("eligibility_reason", detail);
             }
             codex.set("siwc", siwc);
             record.set("codex", codex);
-            let _ = vm2_slot::schedule_state::apply_unschedulable(record, stop_reason, None, now);
+            if !has_ordinary_codex_credential {
+                let _ =
+                    vm2_slot::schedule_state::apply_unschedulable(record, stop_reason, None, now);
+            }
             record.set("updated_at", vm2_store::jscompat_local::iso_from_ms(now));
             Patch::Mutated
         });
@@ -1172,12 +1180,17 @@ impl SiwcRuntime {
         let vm = self
             .vm_store
             .patch(vm_id, |record| {
-                let revoked = record
+                let stop_reason = record
                     .get("unschedulable")
                     .and_then(|value| value.get("reason"))
                     .and_then(JsValue::as_str)
-                    == Some("oauth_revoked");
-                if !revoked {
+                    .filter(|reason| {
+                        matches!(
+                            *reason,
+                            "oauth_revoked" | "subscription_sharing_user_not_eligible"
+                        )
+                    });
+                if stop_reason.is_none() {
                     return Patch::Skip;
                 }
                 let _ = vm2_slot::schedule_state::apply_clear_unschedulable(

@@ -3429,7 +3429,10 @@ pub(super) fn resolve_target_channel(
         }
         NodeType::CodexVm => {
             if vm.is_some_and(|v| {
-                v.siwc_present && v.siwc_enabled && v.siwc_global_enabled.unwrap_or(true)
+                v.siwc_present
+                    && v.siwc_enabled
+                    && v.siwc_global_enabled.unwrap_or(true)
+                    && v.siwc_available.unwrap_or(true)
             }) {
                 TargetChannel::Siwc
             } else {
