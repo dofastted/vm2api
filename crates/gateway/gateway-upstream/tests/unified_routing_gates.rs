@@ -4713,15 +4713,50 @@ mod pre_first_frame_failure_exits {
             make_runner_with_gate(Arc::clone(&engine), fleet, Arc::new(HeaderDowngradeGate));
         let mut policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
         for row in &mut policy.rows {
-            if row.id == "gemini-3.8-flash" {
+            if row.id == "gemini-nano-banana-3" {
                 row.enabled = false;
-                row.aliases = vec!["gemini-flash-now".to_owned(), "my-flash".to_owned()];
-            } else if row.id == "anti-claude-opus-4-6" {
-                row.enabled = false;
-            } else if row.id == "anti-claude-sonnet-4-6" {
-                row.effort_overrides = vec![("medium".to_owned(), false, vec![])];
             }
         }
+        let mut upsert_row = |row: vm2_catalog::gemini_policy::policy::PolicyRow| {
+            if let Some(existing) = policy.rows.iter_mut().find(|r| r.id == row.id) {
+                *existing = row;
+            } else {
+                policy.rows.push(row);
+            }
+        };
+        upsert_row(vm2_catalog::gemini_policy::policy::PolicyRow {
+            id: "gemini-3.8-flash".to_owned(),
+            enabled: false,
+            aliases: vec!["gemini-flash-now".to_owned(), "my-flash".to_owned()],
+            supports_thinking: true,
+            supports_effort: true,
+            thinking_mode: "level".to_owned(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: "medium".to_owned(),
+            effort_overrides: Vec::new(),
+        });
+        upsert_row(vm2_catalog::gemini_policy::policy::PolicyRow {
+            id: "anti-claude-opus-4-6".to_owned(),
+            enabled: false,
+            aliases: Vec::new(),
+            supports_thinking: true,
+            supports_effort: true,
+            thinking_mode: "adaptive_or_enabled".to_owned(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            default_effort: "medium".to_owned(),
+            effort_overrides: Vec::new(),
+        });
+        upsert_row(vm2_catalog::gemini_policy::policy::PolicyRow {
+            id: "anti-claude-sonnet-4-6".to_owned(),
+            enabled: true,
+            aliases: Vec::new(),
+            supports_thinking: true,
+            supports_effort: true,
+            thinking_mode: "adaptive_or_enabled".to_owned(),
+            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            default_effort: "medium".to_owned(),
+            effort_overrides: vec![("medium".to_owned(), false, vec![])],
+        });
         let set = runner.gemini_model_disabled.set(Arc::new(move |model| {
             vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
                 == Some(false)

@@ -1985,6 +1985,27 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         let fallback = list(key, v1()).await;
         assert!(fallback.contains("gemini-4-neon"), "{key}: {fallback:?}");
         assert!(
+            fallback.contains("gemini-nano-banana-3"),
+            "{key}: {fallback:?}"
+        );
+        assert!(
+            fallback.contains("anti-claude-opus-5-5"),
+            "{key}: {fallback:?}"
+        );
+        assert!(
+            fallback.contains("gemini-pro-orchestrator"),
+            "{key}: {fallback:?}"
+        );
+        assert!(!fallback.contains("gemini-4-argon"), "{key}: {fallback:?}");
+        assert!(
+            !fallback.contains("gemini-3.8-flash"),
+            "{key}: {fallback:?}"
+        );
+        assert!(
+            !fallback.contains("anti-claude-opus-4-6"),
+            "{key}: {fallback:?}"
+        );
+        assert!(
             !fallback.contains("gemini-2.5-flash"),
             "{key}: {fallback:?}"
         );
