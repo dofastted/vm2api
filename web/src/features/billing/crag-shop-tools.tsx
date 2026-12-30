@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { RefreshCw } from 'lucide-react'
+import { ChevronDown, RefreshCw } from 'lucide-react'
 import { api, isApiError } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -14,17 +14,19 @@ import {
   cragHostStatusVariant,
 } from '@/features/vm/crag-runtime-counts'
 import {
+  classifyRecoveryInput,
   cragCredentialRecoveryFaults,
-  cragOrderClaimErrors,
   cragSubscriptionErrors,
-  describeClaimOrRedeemAuthForbidden,
-  describeRebuildIdentityFailure,
-  extractCredentialRecovery,
+  describeRebuildIdentityFailureDetail,
+  describeRecoveryError,
+  type FriendlyErrorDetail,
 } from '@/features/vm/crag-subscription-errors'
 import {
+  cragHostOrdersQueryOptions,
   cragHostStatusQueryOptions,
   geminiCragOrdersQueryOptions,
   geminiCragSubscriptionQueryOptions,
+  type CragCloudOrdersResponse,
   type CragHostStatus,
   type GeminiHostStatus,
 } from '@/features/vm/queries'
@@ -32,9 +34,9 @@ import { ArtifactDownload } from '@/features/wrap/artifact-download'
 import { CragCloudOrdersPanel } from './crag-cloud-orders'
 import { join } from './crag-layout'
 import { SubscriptionTime } from './crag-order-item'
+import type { ShopOrder } from './crag-order-model'
 import {
   geminiHostRoot,
-  hostRedemptionError,
   hostRoot,
   quotaLabel,
   type ShopContext,
@@ -42,43 +44,70 @@ import {
   type ShopTool,
 } from './crag-shop'
 
-const toolGroups: ReadonlyArray<
-  readonly [string, ReadonlyArray<readonly [ShopTool, string, string]>]
+type AdvancedTool = Exclude<ShopTool, 'voucher' | 'claim'>
+
+const advancedToolGroups: ReadonlyArray<
+  readonly [string, ReadonlyArray<readonly [AdvancedTool, string, string]>]
 > = [
   [
-    '续费与兑换',
+    '续费与迁移',
     [
       ['renew', '原价续费', '沿用原订单价格'],
-      ['voucher', '兑换码', 'CRAGR1. 或 CGG1-'],
-      ['claim', '凭订单号取回', '换了机器或丢了数据'],
-    ],
-  ],
-  [
-    '换机器',
-    [
       ['migrate', '整机迁移', '额度和订单整体搬过来'],
       ['device', '免登录订单', '并入本机，或导出凭据'],
-      ['unbind', '整机解绑', '释放这台机器的全部槽位'],
     ],
   ],
   [
-    '本机与内核',
+    '本机与维护',
     [
       ['status', '授权与内核文件', '状态、下载、诊断信息'],
       ['reclaim', '旧内核升级回收', '让删除的槽让出槽位'],
-      ['identity', '重建本机标识', '克隆系统后标识冲突时使用'],
+      ['identity', '重建本机标识', '手动更换本机设备标识'],
+      ['unbind', '整机解绑', '释放这台机器的全部槽位'],
     ],
   ],
 ]
 
-const toolName = (tool: ShopTool) =>
-  toolGroups.flatMap(([, items]) => items).find(([key]) => key === tool)?.[1] ??
-  ''
+const isAdvancedTool = (tool?: ShopTool): tool is AdvancedTool =>
+  Boolean(tool && tool !== 'voucher' && tool !== 'claim')
+
+const advancedToolName = (tool: AdvancedTool) =>
+  advancedToolGroups
+    .flatMap(([, items]) => items)
+    .find(([key]) => key === tool)?.[1] ?? ''
 
 type Notice = {
   text: string
   error?: true
+  details?: FriendlyErrorDetail
   action?: { label: string; onClick: () => void }
+}
+
+function ErrorTechDetails({ details }: { details?: FriendlyErrorDetail }) {
+  if (
+    !details ||
+    (!details.code && !details.status && !details.requestId && !details.detail)
+  ) {
+    return null
+  }
+  return (
+    <details className='mt-2 text-xs text-muted-foreground'>
+      <summary className='cursor-pointer select-none hover:text-foreground'>
+        查看错误详情
+      </summary>
+      <dl className='mt-1.5 grid gap-0.5 rounded bg-muted/60 px-2.5 py-2 font-mono break-all text-foreground/80'>
+        {details.code ? (
+          <div>
+            错误码：{details.code}
+            {details.recovery ? ` (${details.recovery})` : ''}
+          </div>
+        ) : null}
+        {details.status ? <div>状态码：HTTP {details.status}</div> : null}
+        {details.requestId ? <div>请求编号：{details.requestId}</div> : null}
+        {details.detail ? <div>技术信息：{details.detail}</div> : null}
+      </dl>
+    </details>
+  )
 }
 
 function ToolNotice({ notice }: { notice?: Notice }) {
@@ -88,89 +117,155 @@ function ToolNotice({ notice }: { notice?: Notice }) {
       role={notice.error ? 'alert' : 'status'}
       className={
         notice.error
-          ? 'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive'
-          : 'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ok-2 bg-ok-1 px-3 py-2 text-sm text-ok-3'
+          ? 'rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-sm text-destructive'
+          : 'rounded-lg border border-ok-2 bg-ok-1 px-3 py-2.5 text-sm text-ok-3'
       }
     >
-      <p className='min-w-0 flex-1'>{notice.text}</p>
-      {notice.action ? (
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          onClick={notice.action.onClick}
-        >
-          {notice.action.label}
-        </Button>
-      ) : null}
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <p className='min-w-0 flex-1 break-words'>{notice.text}</p>
+        {notice.action ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='min-h-9 shrink-0 pointer-coarse:min-h-11'
+            onClick={notice.action.onClick}
+          >
+            {notice.action.label}
+          </Button>
+        ) : null}
+      </div>
+      {notice.error ? <ErrorTechDetails details={notice.details} /> : null}
     </div>
   )
 }
 
-/** 一个输入框加一个提交按钮，兑换和取回共用。 */
-function ToolForm({
-  label,
-  inputId,
-  field,
-  hint,
-  secret = false,
-  placeholder,
-  value,
-  disabled,
-  submitText,
-  onChange,
-  onSubmit,
+type ClaimImpact = {
+  orderId: string
+  movingSlots?: number | 'unlimited'
+  sourceRemainingSlots?: number | 'unlimited'
+}
+
+/**
+ * 尽量根据当前页已加载的订单或缓存云端订单估算本次挪动的槽位影响；
+ * 绝不展示原机器的完整 host_id / device_uuid。
+ */
+function computeClaimImpact(
+  orderId: string,
+  shopOrders: readonly ShopOrder[] | undefined,
+  cloudOrders: CragCloudOrdersResponse | undefined
+): ClaimImpact {
+  const cloudOrder = cloudOrders?.orders?.find((o) => o.order_id === orderId)
+  const shopOrder = shopOrders?.find((o) => o.order_id === orderId)
+  const movingSlots =
+    cloudOrder?.slot_limit ?? shopOrder?.slot_limit ?? undefined
+  let sourceRemainingSlots: number | 'unlimited' | undefined
+  if (cloudOrder && cloudOrders?.orders?.length) {
+    const siblings = cloudOrders.orders.filter(
+      (o) =>
+        o.order_id !== orderId &&
+        o.current_host_id === cloudOrder.current_host_id &&
+        o.active !== false
+    )
+    if (siblings.length > 0) {
+      if (siblings.some((o) => o.slot_limit === 'unlimited')) {
+        sourceRemainingSlots = 'unlimited'
+      } else {
+        sourceRemainingSlots = siblings.reduce(
+          (sum, o) =>
+            sum + (typeof o.slot_limit === 'number' ? o.slot_limit : 0),
+          0
+        )
+      }
+    }
+  }
+  return { orderId, movingSlots, sourceRemainingSlots }
+}
+
+function ClaimImpactDialog({
+  impact,
+  product,
+  hasQuota,
+  hasConflict,
+  busy,
+  onClose,
+  onConfirm,
 }: {
-  label: string
-  inputId: string
-  field: string
-  hint: string
-  secret?: boolean
-  placeholder: string
-  value: string
-  disabled: boolean
-  submitText: string
-  onChange: (value: string) => void
-  onSubmit: () => void
+  impact?: ClaimImpact
+  product: ShopProduct
+  hasQuota: boolean
+  hasConflict: boolean
+  busy: boolean
+  onClose: () => void
+  onConfirm: () => void
 }) {
+  const productName = product === 'craggemini' ? 'CRAG Gemini' : 'CRAG'
+  const movingText =
+    impact?.movingSlots === 'unlimited'
+      ? '不限槽位'
+      : typeof impact?.movingSlots === 'number'
+        ? `${impact.movingSlots} 个槽位`
+        : undefined
+  const remainingText =
+    impact?.sourceRemainingSlots === 'unlimited'
+      ? '不限槽位'
+      : typeof impact?.sourceRemainingSlots === 'number'
+        ? `${impact.sourceRemainingSlots} 个槽位`
+        : undefined
   return (
-    <form
-      autoComplete='off'
-      aria-label={label}
-      className='grid gap-1.5'
-      onSubmit={(event: FormEvent) => {
-        event.preventDefault()
-        onSubmit()
+    <ConfirmDialog
+      open={!!impact}
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose()
       }}
-    >
-      <label htmlFor={inputId} className='text-sm font-medium'>
-        {field}
-      </label>
-      <div className='flex flex-col gap-2 sm:flex-row'>
-        <Input
-          id={inputId}
-          type={secret ? 'password' : undefined}
-          autoComplete='off'
-          spellCheck={false}
-          className='min-w-0 flex-1 font-mono text-sm'
-          placeholder={placeholder}
-          value={value}
-          disabled={disabled}
-          aria-describedby={`${inputId}-help`}
-          onChange={(event) => onChange(event.target.value)}
-        />
-        <Button
-          type='submit'
-          className='shrink-0'
-          disabled={!value.trim() || disabled}
-        >
-          {submitText}
-        </Button>
-      </div>
-      <p id={`${inputId}-help`} className='text-[13px] text-muted-foreground'>
-        {hint}
-      </p>
-    </form>
+      title='确认取回这笔订单？'
+      desc={
+        impact ? (
+          <div className='space-y-2.5 text-sm'>
+            <p className='break-words'>
+              {movingText
+                ? remainingText
+                  ? `将从原机器挪走 ${movingText} 到本机（原机器预计剩余 ${remainingText}）。`
+                  : `将从原机器移走这笔 ${productName} 订单的 ${movingText} 并转入本机（暂无法提前读取原机器剩余槽位数）。`
+                : `将把这笔 ${productName} 订单对应的槽位从原机器移走并转入本机，原机器上的这一份会立即解绑（暂无法提前读取挪走的槽位数和原机器剩余槽位数）。`}
+            </p>
+            <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 rounded-md border bg-muted/30 p-3 text-sm tabular-nums'>
+              <dt className='text-muted-foreground'>订单号</dt>
+              <dd className='font-mono break-all'>{impact.orderId}</dd>
+              {movingText ? (
+                <>
+                  <dt className='text-muted-foreground'>本次挪入</dt>
+                  <dd className='font-medium'>{movingText}</dd>
+                </>
+              ) : null}
+              {remainingText ? (
+                <>
+                  <dt className='text-muted-foreground'>原机器预计剩余</dt>
+                  <dd className='font-medium'>{remainingText}</dd>
+                </>
+              ) : null}
+              <dt className='text-muted-foreground'>原机器状态</dt>
+              <dd>该份额度立即解绑，剩余时长照旧，无需原机器在线</dd>
+            </dl>
+            {!hasQuota && hasConflict ? (
+              <p className='text-[13px] text-muted-foreground'>
+                检测到本机尚未激活且存在标识冲突，确认后系统会自动为本机更换新标识，再完成取回。
+              </p>
+            ) : hasQuota ? (
+              <p className='text-[13px] text-muted-foreground'>
+                本机已有本地授权，取回的额度会叠加到本机，不会改动本机标识。
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          ''
+        )
+      }
+      confirmText='确认取回到本机'
+      cancelBtnText='取消'
+      isLoading={busy}
+      handleConfirm={onConfirm}
+    />
   )
 }
 
@@ -180,7 +275,7 @@ function Facts({
   items: ReadonlyArray<readonly [string, ReactNode]>
 }) {
   return (
-    <dl className='grid grid-cols-2 gap-x-4 gap-y-2.5 text-sm tabular-nums sm:grid-cols-3'>
+    <dl className='grid grid-cols-1 gap-x-4 gap-y-2.5 text-sm tabular-nums sm:grid-cols-2 md:grid-cols-3'>
       {items.map(([label, value]) => (
         <div key={label} className='min-w-0'>
           <dt className='text-[13px] text-muted-foreground'>{label}</dt>
@@ -210,10 +305,8 @@ function Diagnostics({ status }: { status: unknown }) {
 const expiryFact = (seconds?: number | null): ReactNode =>
   seconds == null ? '—' : <SubscriptionTime seconds={seconds} />
 
-const bodyText = 'min-w-0 text-sm'
-const mutedText = 'text-[13px] text-muted-foreground'
-
-type HostTool = Exclude<ShopTool, 'renew' | 'migrate' | 'device'>
+const bodyText = 'min-w-0 text-sm break-words'
+const mutedText = 'text-[13px] text-muted-foreground break-words'
 
 function RebuildIdentityDialog({
   open,
@@ -228,7 +321,7 @@ function RebuildIdentityDialog({
   title: string
   desc: string
   busy: boolean
-  error: string
+  error?: FriendlyErrorDetail
   onClose: () => void
   onConfirm: () => void
 }) {
@@ -247,9 +340,10 @@ function RebuildIdentityDialog({
       handleConfirm={onConfirm}
     >
       {error ? (
-        <p role='alert' className='text-sm text-destructive'>
-          {error}
-        </p>
+        <div role='alert' className='space-y-1 text-sm text-destructive'>
+          <p className='break-words'>{error.message}</p>
+          <ErrorTechDetails details={error} />
+        </div>
       ) : null}
     </ConfirmDialog>
   )
@@ -271,6 +365,7 @@ type GeminiSubscriptionRedeemResult = {
   slot_limit: number | 'unlimited'
   available_slots?: number | null
   quota_grants?: Array<{ expires_at: number; slot_limit?: number | null }>
+  identity_rebuilt?: boolean
 }
 
 const GEMINI_FALLBACK_DISPLAYABLE_ERRORS = new Set([
@@ -315,7 +410,10 @@ function formatGeminiRedeemSuccess(result: GeminiSubscriptionRedeemResult) {
     result.quota_grants && result.quota_grants.length > 1
       ? `，当前已叠加 ${result.quota_grants.length} 张有效兑换码`
       : ''
-  return `已自动识别为 CRAG Gemini 兑换码：订阅已激活（共 ${limitLabel} 个槽位，空闲 ${availableLabel} 个${stackedSuffix}），不占用 CRAG 的槽位。后台会自动给已授权的 Google OAuth 环境占座。`
+  const rebuiltPrefix = result.identity_rebuilt
+    ? '检测到本机标识冲突，已自动更换 CRAG Gemini 设备标识。'
+    : ''
+  return `${rebuiltPrefix}已自动识别为 CRAG Gemini 兑换码：订阅已激活（共 ${limitLabel} 个槽位，空闲 ${availableLabel} 个${stackedSuffix}），不占用 CRAG 的槽位。后台会自动给已授权的 Google OAuth 环境占座。`
 }
 
 const GEMINI_FALLBACK_TRIGGERS = new Set([
@@ -335,45 +433,338 @@ async function redeemLegacyGemini(redemptionCode: string) {
   })
 }
 
-function CragHostTool({
-  tool,
-  host,
-  onUpdated,
-  onTool,
+function recoveryInputHint(raw: string): { text: string; invalid?: true } {
+  switch (classifyRecoveryInput(raw)) {
+    case 'empty':
+      return {
+        text: '支持付款订单号、CRAG / CRAG Gemini 兑换码（CRAGR1.…）或旧版内核码（CGG1-…），系统会自动识别。',
+      }
+    case 'order':
+      return {
+        text: '已识别为订单号：点击后会先确认对原机器的影响，再把槽位额度取回到本机。',
+      }
+    case 'voucher':
+      return {
+        text: '已识别为兑换码（CRAGR1.…）：提交后把额度充入本机；新机器如遇标识冲突会自动处理。',
+      }
+    case 'legacy_gemini':
+      return {
+        text: '已识别为旧版 CRAG Gemini 授权码（CGG1-…）：提交后将激活内核。',
+      }
+    case 'invalid':
+      return {
+        text: '格式不正确：请粘贴完整的付款订单号（字母、数字、-、_）或以 CRAGR1. / CGG1- 开头的兑换码。',
+        invalid: true,
+      }
+  }
+}
+
+/** 唯一取回入口表单：订单号与兑换码共用一个输入框，自动识别。 */
+function UnifiedRecoveryForm({
+  inputId,
+  value,
+  disabled,
+  busyLabel,
+  onChange,
+  onSubmit,
 }: {
-  tool: HostTool
+  inputId: string
+  value: string
+  disabled: boolean
+  busyLabel?: string
+  onChange: (value: string) => void
+  onSubmit: () => void
+}) {
+  const kind = classifyRecoveryInput(value)
+  const hint = recoveryInputHint(value)
+  const canSubmit = !disabled && kind !== 'empty' && kind !== 'invalid'
+  return (
+    <form
+      autoComplete='off'
+      aria-label='取回或恢复订阅'
+      className='grid gap-2'
+      onSubmit={(event: FormEvent) => {
+        event.preventDefault()
+        if (canSubmit) onSubmit()
+      }}
+    >
+      <label htmlFor={inputId} className='text-sm font-medium'>
+        订单号或兑换码
+      </label>
+      <div className='flex flex-col gap-2 sm:flex-row'>
+        <Input
+          id={inputId}
+          type={
+            kind === 'voucher' || kind === 'legacy_gemini' ? 'password' : 'text'
+          }
+          autoComplete='off'
+          spellCheck={false}
+          className='min-h-11 min-w-0 flex-1 font-mono text-sm'
+          placeholder='输入付款订单号、CRAGR1.… 或 CGG1-…'
+          value={value}
+          disabled={disabled}
+          aria-invalid={hint.invalid || undefined}
+          aria-describedby={`${inputId}-help`}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <Button
+          type='submit'
+          className='min-h-11 w-full shrink-0 sm:w-auto'
+          disabled={!canSubmit}
+        >
+          {busyLabel ?? '取回到本机'}
+        </Button>
+      </div>
+      <p
+        id={`${inputId}-help`}
+        className={
+          hint.invalid
+            ? 'text-[13px] break-words text-destructive'
+            : 'text-[13px] break-words text-muted-foreground'
+        }
+      >
+        {hint.text}
+      </p>
+    </form>
+  )
+}
+
+function IdentityTool({
+  fault,
+  canRebuild,
+  disabled,
+  onRebuild,
+}: {
+  fault?: string
+  canRebuild: boolean
+  disabled: boolean
+  onRebuild: () => void
+}) {
+  return (
+    <>
+      <p className={bodyText}>
+        多台机器从同一个镜像克隆出来时会共用一个标识，授权服务分不清是哪一台。未激活的新机器直接用上方「取回或恢复订阅」即可自动换标识；如需手动处理，重建后再回到上方输入原订单号或兑换码。请先记下订单号。
+      </p>
+      {fault ? (
+        <p role='alert' className='text-sm break-words text-destructive'>
+          {fault}
+        </p>
+      ) : (
+        <p className={mutedText}>现在没有检测到标识冲突，不需要重建。</p>
+      )}
+      <div>
+        <Button
+          type='button'
+          size='sm'
+          variant='destructive-outline'
+          className='min-h-10 pointer-coarse:min-h-11'
+          disabled={disabled || !canRebuild}
+          onClick={onRebuild}
+        >
+          重建本机标识…
+        </Button>
+      </div>
+    </>
+  )
+}
+
+function DeviceOrdersTool() {
+  return (
+    <>
+      <p className={bodyText}>
+        没登录时买的订单保存在当时的浏览器里。用同一个浏览器打开「免登录购买」，就能把订单应用到这台机器，或导出迁移凭据带去别的机器。
+      </p>
+      <p className={bodyText}>
+        换了浏览器或清过 Cookie，在那个页面点「找回订单」，输入订单号即可。
+      </p>
+      <div>
+        <Button
+          size='sm'
+          variant='outline'
+          className='min-h-10 pointer-coarse:min-h-11'
+          asChild
+        >
+          <Link to='/crag-purchase'>打开免登录订单</Link>
+        </Button>
+      </div>
+    </>
+  )
+}
+
+function AdvancedToolNav({
+  activeTool,
+  open,
+  onToggle,
+  onSelect,
+  children,
+}: {
+  activeTool?: AdvancedTool
+  open: boolean
+  onToggle: () => void
+  onSelect: (tool: AdvancedTool) => void
+  children?: ReactNode
+}) {
+  return (
+    <section
+      aria-label='高级工具'
+      className='min-w-0 rounded-lg border bg-muted/15'
+    >
+      <button
+        type='button'
+        aria-expanded={open}
+        className='flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-start text-sm font-medium transition-colors outline-none hover:bg-foreground/4 focus-visible:ring-[3px] focus-visible:ring-ring/50'
+        onClick={onToggle}
+      >
+        <span className='min-w-0 flex-1'>
+          <span>高级</span>
+          <span className='ms-2 text-[13px] font-normal text-muted-foreground'>
+            原价续费、整机迁移、授权与内核、重建标识、解绑
+          </span>
+        </span>
+        <ChevronDown
+          aria-hidden
+          className={join(
+            'size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none',
+            open ? 'rotate-180' : ''
+          )}
+        />
+      </button>
+      {open ? (
+        <div className='grid min-w-0 gap-3 border-t p-3.5'>
+          <nav aria-label='高级维护功能' className='grid gap-3 sm:grid-cols-2'>
+            {advancedToolGroups.map(([group, items]) => (
+              <div key={group} className='min-w-0'>
+                <h4 className='mb-1.5 text-[13px] text-muted-foreground'>
+                  {group}
+                </h4>
+                <ul className='grid gap-1.5'>
+                  {items.map(([key, name, note]) => (
+                    <li key={key}>
+                      <button
+                        type='button'
+                        data-tool={key}
+                        aria-current={key === activeTool ? 'true' : undefined}
+                        className={join(
+                          'flex min-h-11 w-full cursor-pointer flex-wrap items-baseline gap-x-2 rounded-lg border px-3 py-2 text-start text-sm transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
+                          key === activeTool
+                            ? 'border-select-border bg-select-surface text-select-fg'
+                            : 'bg-background hover:bg-foreground/4'
+                        )}
+                        onClick={() => onSelect(key)}
+                      >
+                        <span className='font-medium'>{name}</span>
+                        <span
+                          className={
+                            key === activeTool
+                              ? 'text-[13px]'
+                              : 'text-[13px] text-muted-foreground'
+                          }
+                        >
+                          {note}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </nav>
+          {activeTool ? (
+            <div
+              id='crag-tool'
+              tabIndex={-1}
+              role='group'
+              aria-label={advancedToolName(activeTool)}
+              className='grid min-w-0 scroll-mt-20 gap-3 rounded-lg border bg-background p-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
+            >
+              {children}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+function CragToolsBody({
+  host,
+  ctx,
+  onHostChanged,
+}: {
   host: UseQueryResult<CragHostStatus>
-  onUpdated: () => void
-  onTool: (tool: ShopTool) => void
+  ctx: ShopContext
+  onHostChanged: () => void
 }) {
   const qc = useQueryClient()
-  const [confirmUpgrade, setConfirmUpgrade] = useState(false)
-  const [upgradeFailed, setUpgradeFailed] = useState(false)
-  const [code, setCode] = useState('')
+  const { tool, onTool } = ctx
+  const [input, setInput] = useState('')
   const [notice, setNotice] = useState<Notice>()
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [action, setAction] = useState<
     'redeem' | 'recover' | 'upgrade' | 'rebuild-identity' | 'claim' | 'unbind'
   >()
+  const [pendingClaim, setPendingClaim] = useState<ClaimImpact>()
+  const [confirmUpgrade, setConfirmUpgrade] = useState(false)
+  const [upgradeFailed, setUpgradeFailed] = useState(false)
   const [packageChanged, setPackageChanged] = useState(false)
   const [confirmRecovery, setConfirmRecovery] = useState(false)
   const [confirmRebuild, setConfirmRebuild] = useState(false)
-  const [rebuildError, setRebuildError] = useState('')
-  const [claimOrderId, setClaimOrderId] = useState('')
+  const [rebuildError, setRebuildError] = useState<FriendlyErrorDetail>()
   const [confirmUnbind, setConfirmUnbind] = useState(false)
   const [ordersNoted, setOrdersNoted] = useState(false)
   const operating = useRef(false)
+
   const status = host.isError ? undefined : host.data
   const syncPending = host.data?.state === 'sync_pending'
   const reclaimPending = (status?.reclaim_pending_count ?? 0) > 0
   const canRecover =
     syncPending || (status?.reclaim_supported && reclaimPending)
+  const hasQuota = status?.state === 'active' || status?.state === 'expired'
+  const fault = status?.credential_recovery
+  const canRebuild = fault === 'host_id_collision' || fault === 'not_activated'
   const upgrading = action === 'upgrade'
+  const activeAdvanced = isAdvancedTool(tool) ? tool : undefined
+  const showAdvanced = advancedOpen || Boolean(activeAdvanced)
 
-  async function updateHost(
+  function openAdvancedTool(next: AdvancedTool) {
+    setAdvancedOpen(true)
+    onTool(next)
+  }
+
+  function actionForError(
+    code?: string
+  ): { label: string; onClick: () => void } | undefined {
+    if (code === 'auth_forbidden') {
+      return {
+        label: '去重建本机标识',
+        onClick: () => openAdvancedTool('identity'),
+      }
+    }
+    if (code === 'redeem_unavailable' || code === 'host_redeem_conflict') {
+      return {
+        label: '打开整机迁移',
+        onClick: () => openAdvancedTool('migrate'),
+      }
+    }
+    if (
+      code === 'crag_subscription_host_package_unready' ||
+      code === 'issuer_mismatch' ||
+      code === 'payload_key_unknown' ||
+      code === 'payload_key_conflict'
+    ) {
+      return {
+        label: '查看授权与内核',
+        onClick: () => openAdvancedTool('status'),
+      }
+    }
+    return undefined
+  }
+
+  async function redeemOrRecover(
     operation: 'redeem' | 'recover',
     useCurrentPackage = false
   ) {
-    const redemptionCode = code.trim()
+    const redemptionCode = input.trim()
     if (operating.current) return
     if (operation === 'redeem' && redemptionCode.startsWith('CGG1-')) {
       operating.current = true
@@ -381,17 +772,23 @@ function CragHostTool({
       setNotice(undefined)
       try {
         const result = await redeemLegacyGemini(redemptionCode)
-        setCode('')
+        setInput('')
         setNotice({
           text: `CRAG Gemini ${result.kernel_version} 已激活。Google 账号仍需单独授权。`,
         })
         await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       } catch (error) {
+        const detail = describeRecoveryError(error, {
+          action: 'redeem',
+          product: 'craggemini',
+          hasQuota,
+        })
         setNotice({
           text:
             isApiError(error) && error.code?.startsWith('gemini_')
               ? error.message
-              : '无法确认 CRAG Gemini 兑换结果，请重试。',
+              : detail.message,
+          details: detail,
           error: true,
         })
       } finally {
@@ -421,19 +818,21 @@ function CragHostTool({
       if (next.state === 'active' || next.state === 'expired') {
         setPackageChanged(false)
         setConfirmRecovery(false)
-        onUpdated()
-        setCode('')
+        onHostChanged()
+        setInput('')
         setNotice({
           text:
             operation === 'redeem'
-              ? '额度已充入本机。后台会自动匹配缺许可的 CRAG 槽，cli-node 槽不会动。'
+              ? next.identity_rebuilt
+                ? '检测到本机标识与其他机器冲突，已自动更换本机标识，并把兑换码额度充入本机。后台会自动匹配缺许可的 CRAG 槽，cli-node 槽不会动。'
+                : '额度已充入本机。后台会自动匹配缺许可的 CRAG 槽，cli-node 槽不会动。'
               : (next.reclaim_pending_count ?? 0) > 0
                 ? '仍有绑定待回收确认'
                 : '订阅状态已同步',
         })
       } else if (next.state !== 'sync_pending') {
         setNotice({
-          text: '授权结果尚未安装，请刷新本机订阅并核对状态。',
+          text: '授权结果尚未安装，请点击「刷新本机订阅」核对状态。',
           error: true,
         })
       }
@@ -457,7 +856,7 @@ function CragHostTool({
             handledByGemini = true
             setPackageChanged(false)
             setConfirmRecovery(false)
-            setCode('')
+            setInput('')
             setNotice({ text: formatGeminiRedeemSuccess(geminiResult) })
             await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
           }
@@ -470,7 +869,17 @@ function CragHostTool({
             handledByGemini = true
             setPackageChanged(false)
             setConfirmRecovery(false)
-            setNotice({ text: geminiError.message, error: true })
+            const detail = describeRecoveryError(geminiError, {
+              action: 'redeem',
+              product: 'craggemini',
+              hasQuota: false,
+            })
+            setNotice({
+              text: detail.message,
+              details: detail,
+              error: true,
+              action: actionForError(geminiError.code),
+            })
           }
         }
       }
@@ -480,33 +889,116 @@ function CragHostTool({
             error.code === 'crag_subscription_host_package_changed'
         )
         setConfirmRecovery(false)
-        const recovery = extractCredentialRecovery(error)
-        if (
-          operation === 'redeem' &&
-          isApiError(error) &&
-          error.code === 'auth_forbidden' &&
-          (recovery === 'host_id_collision' || recovery === 'not_activated')
-        ) {
-          setNotice({
-            text: describeClaimOrRedeemAuthForbidden(
-              error,
-              'redeem',
-              'crag-v2'
-            ),
-            error: true,
-            action: {
-              label: '去重建本机标识',
-              onClick: () => onTool('identity'),
-            },
-          })
-        } else {
-          setNotice({ text: hostRedemptionError(error), error: true })
-        }
+        const detail = describeRecoveryError(error, {
+          action: 'redeem',
+          product: 'crag-v2',
+          hasQuota,
+        })
+        setNotice({
+          text: detail.message,
+          details: detail,
+          error: true,
+          action: actionForError(isApiError(error) ? error.code : undefined),
+        })
       }
     } finally {
       if (!handledByGemini) {
         await qc.invalidateQueries({ queryKey })
       }
+      operating.current = false
+      setAction(undefined)
+    }
+  }
+
+  async function executeClaim(orderId: string) {
+    if (operating.current || !orderId) return
+    operating.current = true
+    setAction('claim')
+    setNotice(undefined)
+    const { queryKey } = cragHostStatusQueryOptions()
+    try {
+      const next = await api<CragHostStatus>(`${hostRoot}/claim-by-order`, {
+        method: 'POST',
+        body: JSON.stringify({ order_id: orderId }),
+      })
+      qc.setQueryData(queryKey, next)
+      setPendingClaim(undefined)
+      setInput('')
+      setNotice({
+        text: next.identity_rebuilt
+          ? '检测到本机标识与其他机器冲突，已自动更换本机标识，并把这笔订单的槽位额度取回到本机（剩余时长照旧，原机器上的这一份已同时解绑）。'
+          : '已把这笔订单的额度取回到本机，剩余时长照旧。原机器上的这一份已同时解绑。',
+      })
+      onHostChanged()
+    } catch (error) {
+      setPendingClaim(undefined)
+      const detail = describeRecoveryError(error, {
+        action: 'claim',
+        product: 'crag-v2',
+        hasQuota,
+      })
+      setNotice({
+        text: detail.message,
+        details: detail,
+        error: true,
+        action: actionForError(isApiError(error) ? error.code : undefined),
+      })
+    } finally {
+      await qc.invalidateQueries({ queryKey })
+      operating.current = false
+      setAction(undefined)
+    }
+  }
+
+  function submitRecovery() {
+    if (operating.current || action) return
+    const trimmed = input.trim()
+    const kind = classifyRecoveryInput(trimmed)
+    if (kind === 'voucher' || kind === 'legacy_gemini') {
+      void redeemOrRecover('redeem')
+      return
+    }
+    if (kind === 'order') {
+      const cloudOrders = qc.getQueryData<CragCloudOrdersResponse>(
+        cragHostOrdersQueryOptions().queryKey
+      )
+      setPendingClaim(computeClaimImpact(trimmed, ctx.orders, cloudOrders))
+    }
+  }
+
+  async function unbindHost() {
+    if (operating.current) return
+    operating.current = true
+    setAction('unbind')
+    setNotice(undefined)
+    const { queryKey } = cragHostStatusQueryOptions()
+    try {
+      const next = await api<
+        CragHostStatus & { released?: { released_codes?: string[] } }
+      >(`${hostRoot}/unbind`, { method: 'POST', body: '{}' })
+      qc.setQueryData(queryKey, next)
+      const count = next.released?.released_codes?.length ?? 0
+      setNotice({
+        text: count
+          ? `本机已解绑，${count} 份额度带着剩余时间释放。在新机器上直接填入订单号或原兑换码就能取回。`
+          : '本机已解绑。没有仍在有效期内的额度可以转移。',
+      })
+      onHostChanged()
+    } catch (error) {
+      const detail = describeRecoveryError(error, {
+        action: 'claim',
+        product: 'crag-v2',
+        hasQuota,
+      })
+      setNotice({
+        text: detail.message,
+        details: detail,
+        error: true,
+      })
+    } finally {
+      setConfirmUnbind(false)
+      setOrdersNoted(false)
+      await qc.invalidateQueries({ queryKey })
       operating.current = false
       setAction(undefined)
     }
@@ -518,10 +1010,7 @@ function CragHostTool({
     setAction('upgrade')
     setUpgradeFailed(false)
     try {
-      await api(`${hostRoot}/upgrade`, {
-        method: 'POST',
-        body: '{}',
-      })
+      await api(`${hostRoot}/upgrade`, { method: 'POST', body: '{}' })
       setConfirmUpgrade(false)
     } catch {
       setUpgradeFailed(true)
@@ -536,7 +1025,7 @@ function CragHostTool({
     if (operating.current) return
     operating.current = true
     setAction('rebuild-identity')
-    setRebuildError('')
+    setRebuildError(undefined)
     setNotice(undefined)
     const { queryKey } = cragHostStatusQueryOptions()
     try {
@@ -546,14 +1035,13 @@ function CragHostTool({
       })
       qc.setQueryData(queryKey, next)
       setConfirmRebuild(false)
-      setRebuildError('')
+      setRebuildError(undefined)
       setNotice({
-        text: '已为本机重建设备标识。请前往「凭订单号取回」输入原订单号恢复订阅，或前往「兑换码」重新提交原兑换码。',
-        action: { label: '去凭订单号取回', onClick: () => onTool('claim') },
+        text: '已为本机重建设备标识。现在可以直接在上方「取回或恢复订阅」输入原订单号或兑换码恢复订阅。',
       })
-      onUpdated()
+      onHostChanged()
     } catch (error) {
-      setRebuildError(describeRebuildIdentityFailure(error, 'crag-v2'))
+      setRebuildError(describeRebuildIdentityFailureDetail(error, 'crag-v2'))
     } finally {
       await qc.invalidateQueries({ queryKey })
       operating.current = false
@@ -561,74 +1049,6 @@ function CragHostTool({
     }
   }
 
-  /** 取回一份兑换券，或把整机订阅释放掉。 */
-  async function moveSubscription(operation: 'claim' | 'unbind') {
-    const orderId = claimOrderId.trim()
-    if (operating.current || (operation === 'claim' && !orderId)) return
-    operating.current = true
-    setAction(operation)
-    setNotice(undefined)
-    const { queryKey } = cragHostStatusQueryOptions()
-    try {
-      const next = await api<
-        CragHostStatus & { released?: { released_codes?: string[] } }
-      >(`${hostRoot}/${operation === 'claim' ? 'claim-by-order' : 'unbind'}`, {
-        method: 'POST',
-        body: JSON.stringify(
-          operation === 'claim' ? { order_id: orderId } : {}
-        ),
-      })
-      qc.setQueryData(queryKey, next)
-      if (operation === 'claim') {
-        setClaimOrderId('')
-        setNotice({
-          text: '已把这笔订单的额度取回到本机，剩余时间照旧。原机器上的这一份已同时解绑。',
-        })
-      } else {
-        const count = next.released?.released_codes?.length ?? 0
-        setNotice({
-          text: count
-            ? `本机已解绑，${count} 份额度带着剩余时间释放。在新机器上用订单号或原兑换码就能取回。`
-            : '本机已解绑。没有仍在有效期内的额度可以转移。',
-        })
-      }
-      onUpdated()
-    } catch (error) {
-      if (
-        operation === 'claim' &&
-        isApiError(error) &&
-        error.code === 'auth_forbidden'
-      ) {
-        setNotice({
-          text: describeClaimOrRedeemAuthForbidden(error, 'claim', 'crag-v2'),
-          error: true,
-          action: {
-            label: '去重建本机标识',
-            onClick: () => onTool('identity'),
-          },
-        })
-      } else {
-        setNotice({
-          text:
-            (isApiError(error) &&
-              ((operation === 'claim' && cragOrderClaimErrors[error.code]) ||
-                cragSubscriptionErrors[error.code])) ||
-            '没有确认操作结果，请前往「授权与内核文件」刷新本机订阅后核对，不要重复操作。',
-          error: true,
-        })
-      }
-    } finally {
-      setConfirmUnbind(false)
-      setOrdersNoted(false)
-      await qc.invalidateQueries({ queryKey })
-      operating.current = false
-      setAction(undefined)
-    }
-  }
-
-  const fault = status?.credential_recovery
-  const canRebuild = fault === 'host_id_collision' || fault === 'not_activated'
-  const hasQuota = status?.state === 'active' || status?.state === 'expired'
   const recoverButtons = (
     <>
       {canRecover ? (
@@ -636,8 +1056,9 @@ function CragHostTool({
           type='button'
           size='sm'
           variant='outline'
+          className='min-h-9 pointer-coarse:min-h-11'
           disabled={!!action}
-          onClick={() => void updateHost('recover')}
+          onClick={() => void redeemOrRecover('recover')}
         >
           {action === 'recover' ? '正在同步…' : '继续同步'}
         </Button>
@@ -647,6 +1068,7 @@ function CragHostTool({
           type='button'
           size='sm'
           variant='outline'
+          className='min-h-9 pointer-coarse:min-h-11'
           disabled={!!action}
           onClick={() => setConfirmRecovery(true)}
         >
@@ -657,6 +1079,7 @@ function CragHostTool({
         type='button'
         size='sm'
         variant='ghost'
+        className='min-h-9 pointer-coarse:min-h-11'
         disabled={!!action}
         loading={host.isFetching}
         onClick={() => void host.refetch()}
@@ -666,68 +1089,42 @@ function CragHostTool({
       </Button>
     </>
   )
-  let body: ReactNode
-  if (tool === 'voucher')
-    body = (
-      <>
-        <p className={bodyText}>
-          新订单会直接充入本机，不需要兑换码。这里只用来兑换以前拿到的码。
-        </p>
-        {syncPending ? (
-          <p className={mutedText}>
-            上一笔兑换还没同步完。继续同步会核对原码；新码请等它完成后再提交。
-          </p>
-        ) : (
-          <ToolForm
-            label='兑换订阅使用券'
-            inputId='crag-host-redeem-code'
-            field='兑换码'
-            secret
-            placeholder='CRAGR1.… 或 CGG1-…'
-            hint='自动识别 CRAG 和 CRAG Gemini 两种码。每张码从兑换时起独立计时，没到期的额度相加。'
-            value={code}
-            disabled={!!action}
-            submitText={action === 'redeem' ? '正在兑换…' : '兑换到本机'}
-            onChange={(value) => {
-              setCode(value)
-              setNotice(undefined)
-            }}
-            onSubmit={() => void updateHost('redeem')}
-          />
-        )}
-        <div className='flex flex-wrap gap-2'>{recoverButtons}</div>
-      </>
-    )
-  else if (tool === 'claim')
-    body = (
-      <ToolForm
-        label='用订单号取回 CRAG 额度'
-        inputId='crag-host-claim-order-id'
-        field='订单号'
-        placeholder='付款时的订单号'
-        hint='剩余时间会转到这台机器，不重新起算；原机器上的这一份同时解绑，不需要原机器在线。'
-        value={claimOrderId}
-        disabled={!!action}
-        submitText={action === 'claim' ? '正在取回…' : '取回到本机'}
-        onChange={(value) => {
-          setClaimOrderId(value)
-          setNotice(undefined)
-        }}
-        onSubmit={() => void moveSubscription('claim')}
+
+  let advancedBody: ReactNode = null
+  if (activeAdvanced === 'renew' || activeAdvanced === 'migrate') {
+    advancedBody = (
+      <CragCloudOrdersPanel
+        key={`crag-v2:${activeAdvanced}`}
+        view={activeAdvanced}
+        product='crag-v2'
+        host={host.data}
+        channels={ctx.channels}
+        busy={ctx.busy}
+        onRenewOrder={ctx.onRenewOrder}
+        onHostChanged={onHostChanged}
       />
     )
-  else if (tool === 'unbind')
-    body = (
+  } else if (activeAdvanced === 'device') {
+    advancedBody = (
       <>
+        <h4 className='text-sm font-semibold'>免登录订单</h4>
+        <DeviceOrdersTool />
+      </>
+    )
+  } else if (activeAdvanced === 'unbind') {
+    advancedBody = (
+      <>
+        <h4 className='text-sm font-semibold'>整机解绑</h4>
         <p className={bodyText}>
           解绑后，本机全部 CRAG
-          槽会停止使用这份订阅。剩余时间会保留，之后可以用订单号在任意机器取回。只是换机器的话，直接在新机器上做「整机迁移」就行，不必先解绑。
+          槽会停止使用这份订阅。剩余时间会保留，之后可以在新机器的「取回或恢复订阅」直接填入订单号或兑换码取回。只是换机器的话，直接在新机器上取回或做「整机迁移」就行，不必先解绑。
         </p>
         <div className='flex flex-wrap items-center gap-2'>
           <Button
             type='button'
             size='sm'
             variant='destructive-outline'
+            className='min-h-10 pointer-coarse:min-h-11'
             disabled={!!action || !hasQuota}
             onClick={() => setConfirmUnbind(true)}
           >
@@ -739,9 +1136,10 @@ function CragHostTool({
         </div>
       </>
     )
-  else if (tool === 'reclaim')
-    body = (
+  } else if (activeAdvanced === 'reclaim') {
+    advancedBody = (
       <>
+        <h4 className='text-sm font-semibold'>旧内核升级回收</h4>
         <p className={bodyText}>
           {!status
             ? '暂时读不到本机订阅，请刷新后再看。'
@@ -758,6 +1156,7 @@ function CragHostTool({
             <Button
               type='button'
               size='sm'
+              className='min-h-10 pointer-coarse:min-h-11'
               disabled={!!action}
               onClick={() => setConfirmUpgrade(true)}
             >
@@ -768,26 +1167,30 @@ function CragHostTool({
         </div>
       </>
     )
-  else if (tool === 'identity')
-    body = (
-      <IdentityTool
-        fault={
-          fault
-            ? (cragCredentialRecoveryFaults[fault] ??
-              cragSubscriptionErrors.auth_forbidden)
-            : undefined
-        }
-        canRebuild={canRebuild}
-        disabled={host.isFetching || !!action}
-        onRebuild={() => {
-          setRebuildError('')
-          setConfirmRebuild(true)
-        }}
-      />
-    )
-  else
-    body = (
+  } else if (activeAdvanced === 'identity') {
+    advancedBody = (
       <>
+        <h4 className='text-sm font-semibold'>重建本机标识</h4>
+        <IdentityTool
+          fault={
+            fault
+              ? (cragCredentialRecoveryFaults[fault] ??
+                cragSubscriptionErrors.auth_forbidden)
+              : undefined
+          }
+          canRebuild={canRebuild}
+          disabled={host.isFetching || !!action}
+          onRebuild={() => {
+            setRebuildError(undefined)
+            setConfirmRebuild(true)
+          }}
+        />
+      </>
+    )
+  } else if (activeAdvanced === 'status') {
+    advancedBody = (
+      <>
+        <h4 className='text-sm font-semibold'>授权与内核文件</h4>
         {status ? (
           <>
             <Facts
@@ -847,11 +1250,74 @@ function CragHostTool({
         {status ? <Diagnostics status={status} /> : null}
       </>
     )
+  }
 
   return (
-    <>
-      {body}
-      <ToolNotice notice={notice} />
+    <div className='grid min-w-0 gap-4'>
+      <section
+        id={
+          tool === 'voucher' || tool === 'claim' ? 'crag-tool' : 'crag-recovery'
+        }
+        tabIndex={-1}
+        className='grid min-w-0 scroll-mt-20 gap-3 rounded-lg border p-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
+      >
+        <div className='space-y-1'>
+          <h3 className='text-sm font-semibold'>取回或恢复订阅</h3>
+          <p className={mutedText}>
+            换机器、重装系统、丢了数据，或拿到旧兑换码，都直接填在这里；系统自动识别，未激活的新机器如遇标识冲突也会自动处理。
+          </p>
+        </div>
+        {syncPending ? (
+          <p className={mutedText}>
+            上一笔兑换还没同步完。请先点「继续同步」核对原码，完成后再提交新内容。
+          </p>
+        ) : (
+          <UnifiedRecoveryForm
+            inputId='crag-host-redeem-code'
+            value={input}
+            disabled={!!action}
+            busyLabel={
+              action === 'claim'
+                ? '正在取回…'
+                : action === 'redeem'
+                  ? '正在兑换…'
+                  : undefined
+            }
+            onChange={(value) => {
+              setInput(value)
+              setNotice(undefined)
+            }}
+            onSubmit={submitRecovery}
+          />
+        )}
+        {canRecover || (syncPending && packageChanged) ? (
+          <div className='flex flex-wrap gap-2'>{recoverButtons}</div>
+        ) : null}
+        <ToolNotice notice={notice} />
+      </section>
+
+      <AdvancedToolNav
+        activeTool={activeAdvanced}
+        open={showAdvanced}
+        onToggle={() => setAdvancedOpen((prev) => !prev)}
+        onSelect={(next) => openAdvancedTool(next)}
+      >
+        {advancedBody}
+      </AdvancedToolNav>
+
+      <ClaimImpactDialog
+        impact={pendingClaim}
+        product='crag-v2'
+        hasQuota={hasQuota}
+        hasConflict={canRebuild}
+        busy={action === 'claim'}
+        onClose={() => {
+          if (!action) setPendingClaim(undefined)
+        }}
+        onConfirm={() => {
+          if (pendingClaim) void executeClaim(pendingClaim.orderId)
+        }}
+      />
       <ConfirmDialog
         open={confirmUpgrade}
         onOpenChange={(open) => {
@@ -881,7 +1347,7 @@ function CragHostTool({
         confirmText='确认恢复原兑换'
         cancelBtnText='取消'
         isLoading={action === 'recover'}
-        handleConfirm={() => void updateHost('recover', true)}
+        handleConfirm={() => void redeemOrRecover('recover', true)}
       />
       <ConfirmDialog
         open={confirmUnbind}
@@ -898,7 +1364,7 @@ function CragHostTool({
         destructive
         disabled={!ordersNoted}
         isLoading={action === 'unbind'}
-        handleConfirm={() => void moveSubscription('unbind')}
+        handleConfirm={() => void unbindHost()}
       >
         <label
           htmlFor='crag-unbind-noted'
@@ -916,81 +1382,86 @@ function CragHostTool({
       <RebuildIdentityDialog
         open={confirmRebuild}
         title='重建本机设备标识？'
-        desc='将重新生成本机标识并刷新授权凭证。重建后需要重新提交原兑换码或使用原订单号恢复订阅。'
+        desc='将重新生成本机标识并刷新授权凭证。重建后在上方「取回或恢复订阅」输入原订单号或兑换码即可恢复订阅。'
         busy={action === 'rebuild-identity'}
         error={rebuildError}
         onClose={() => {
           if (!action) {
             setConfirmRebuild(false)
-            setRebuildError('')
+            setRebuildError(undefined)
           }
         }}
         onConfirm={() => void rebuildIdentity()}
       />
-    </>
+    </div>
   )
 }
 
-function IdentityTool({
-  fault,
-  canRebuild,
-  disabled,
-  onRebuild,
-}: {
-  fault?: string
-  canRebuild: boolean
-  disabled: boolean
-  onRebuild: () => void
-}) {
-  return (
-    <>
-      <p className={bodyText}>
-        多台机器从同一个镜像克隆出来时会共用一个标识，授权服务分不清是哪一台。重建后，本机得到新的标识，再前往「凭订单号取回」输入原订单号恢复订阅，或前往「兑换码」重新提交原兑换码。请先记下订单号。
-      </p>
-      {fault ? (
-        <p role='alert' className='text-sm text-destructive'>
-          {fault}
-        </p>
-      ) : (
-        <p className={mutedText}>现在没有检测到标识冲突，不需要重建。</p>
-      )}
-      <div>
-        <Button
-          type='button'
-          size='sm'
-          variant='destructive-outline'
-          disabled={disabled || !canRebuild}
-          onClick={onRebuild}
-        >
-          重建本机标识…
-        </Button>
-      </div>
-    </>
-  )
-}
-
-function GeminiHostTool({
-  tool,
+function GeminiToolsBody({
   host,
-  onUpdated,
-  onTool,
+  ctx,
+  onHostChanged,
 }: {
-  tool: HostTool
   host: UseQueryResult<GeminiHostStatus>
-  onUpdated: () => void
-  onTool: (tool: ShopTool) => void
+  ctx: ShopContext
+  onHostChanged: () => void
 }) {
   const qc = useQueryClient()
-  const [code, setCode] = useState('')
-  const [claimOrderId, setClaimOrderId] = useState('')
+  const { tool, onTool } = ctx
+  const [input, setInput] = useState('')
   const [notice, setNotice] = useState<Notice & { collision?: true }>()
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [action, setAction] = useState<
     'sync' | 'redeem' | 'claim' | 'rebuild-identity'
   >()
+  const [pendingClaim, setPendingClaim] = useState<ClaimImpact>()
   const [confirmRebuild, setConfirmRebuild] = useState(false)
-  const [rebuildError, setRebuildError] = useState('')
+  const [rebuildError, setRebuildError] = useState<FriendlyErrorDetail>()
   const operating = useRef(false)
+
   const status = host.isError ? undefined : host.data
+  const hasQuota = Boolean(status?.active || status?.revision != null)
+  const fault = status?.credential_recovery
+  const canRebuild =
+    fault === 'host_id_collision' ||
+    fault === 'not_activated' ||
+    !!notice?.collision
+  const activeAdvanced = isAdvancedTool(tool) ? tool : undefined
+  const showAdvanced = advancedOpen || Boolean(activeAdvanced)
+
+  function openAdvancedTool(next: AdvancedTool) {
+    setAdvancedOpen(true)
+    onTool(next)
+  }
+
+  function actionForError(
+    code?: string
+  ): { label: string; onClick: () => void } | undefined {
+    if (code === 'auth_forbidden') {
+      return {
+        label: '去重建本机标识',
+        onClick: () => openAdvancedTool('identity'),
+      }
+    }
+    if (code === 'redeem_unavailable' || code === 'host_redeem_conflict') {
+      return {
+        label: '打开整机迁移',
+        onClick: () => openAdvancedTool('migrate'),
+      }
+    }
+    if (
+      code === 'gemini_subscription_package_unready' ||
+      code === 'issuer_mismatch' ||
+      code === 'payload_key_unknown' ||
+      code === 'payload_key_conflict'
+    ) {
+      return {
+        label: '查看授权与内核',
+        onClick: () => openAdvancedTool('status'),
+      }
+    }
+    return undefined
+  }
 
   async function syncHost() {
     if (operating.current) return
@@ -1004,13 +1475,17 @@ function GeminiHostTool({
       })
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await invalidateGeminiOrders(qc)
-      onUpdated()
+      onHostChanged()
       setNotice({ text: 'CRAG Gemini 本机订阅状态已同步。' })
     } catch (error) {
+      const detail = describeRecoveryError(error, {
+        action: 'redeem',
+        product: 'craggemini',
+        hasQuota,
+      })
       setNotice({
-        text: isApiError(error)
-          ? error.message
-          : '无法同步 CRAG Gemini 本机订阅，请稍后重试。',
+        text: detail.message,
+        details: detail,
         error: true,
       })
     } finally {
@@ -1023,7 +1498,7 @@ function GeminiHostTool({
     if (operating.current) return
     operating.current = true
     setAction('rebuild-identity')
-    setRebuildError('')
+    setRebuildError(undefined)
     setNotice(undefined)
     try {
       const next = await api<GeminiHostStatus>(
@@ -1036,22 +1511,20 @@ function GeminiHostTool({
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await invalidateGeminiOrders(qc)
       setConfirmRebuild(false)
-      setRebuildError('')
-      onUpdated()
+      setRebuildError(undefined)
+      onHostChanged()
       setNotice({
-        text: '已为本机重建 CRAG Gemini 设备标识。请前往「凭订单号取回」输入原订单号取回订阅，或前往「兑换码」重新提交原兑换码。',
-        action: { label: '去凭订单号取回', onClick: () => onTool('claim') },
+        text: '已为本机重建 CRAG Gemini 设备标识。现在可以直接在上方「取回或恢复订阅」输入原订单号或兑换码恢复订阅。',
       })
     } catch (error) {
-      setRebuildError(describeRebuildIdentityFailure(error, 'craggemini'))
+      setRebuildError(describeRebuildIdentityFailureDetail(error, 'craggemini'))
     } finally {
       operating.current = false
       setAction(undefined)
     }
   }
 
-  async function redeemVoucher() {
-    const trimmed = code.trim()
+  async function redeemVoucher(trimmed: string) {
     if (operating.current || !trimmed) return
     operating.current = true
     setAction('redeem')
@@ -1059,7 +1532,7 @@ function GeminiHostTool({
     try {
       if (trimmed.startsWith('CGG1-')) {
         const result = await redeemLegacyGemini(trimmed)
-        setCode('')
+        setInput('')
         setNotice({
           text: `CRAG Gemini ${result.kernel_version} 已激活。Google 账号仍需单独授权。`,
         })
@@ -1069,47 +1542,32 @@ function GeminiHostTool({
           body: JSON.stringify({ redemption_code: trimmed }),
         })
         qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, result)
-        setCode('')
+        setInput('')
         const limitLabel =
           result.slot_limit === 'unlimited' ? '不限' : String(result.slot_limit)
         const availLabel =
           result.available_slots != null ? String(result.available_slots) : '—'
         setNotice({
-          text: `CRAG Gemini 兑换成功（共 ${limitLabel} 个槽位，空闲 ${availLabel} 个）。`,
+          text: result.identity_rebuilt
+            ? `检测到本机标识与其他机器冲突，已自动更换 CRAG Gemini 设备标识，并完成兑换（共 ${limitLabel} 个槽位，空闲 ${availLabel} 个）。`
+            : `CRAG Gemini 兑换成功（共 ${limitLabel} 个槽位，空闲 ${availLabel} 个）。`,
         })
       }
       await invalidateGeminiOrders(qc)
-      onUpdated()
+      onHostChanged()
     } catch (error) {
-      const details = isApiError(error)
-        ? (error.details as
-            { recovery?: unknown; authority_request_id?: unknown } | undefined)
-        : undefined
       const authForbidden = isApiError(error) && error.code === 'auth_forbidden'
-      const collision =
-        authForbidden &&
-        (details?.recovery === 'host_id_collision' ||
-          details?.recovery === 'not_activated')
-      const requestId =
-        typeof details?.authority_request_id === 'string'
-          ? `（请求 ID：${details.authority_request_id}）`
-          : ''
+      const detail = describeRecoveryError(error, {
+        action: 'redeem',
+        product: 'craggemini',
+        hasQuota,
+      })
       setNotice({
-        text: authForbidden
-          ? describeClaimOrRedeemAuthForbidden(error, 'redeem', 'craggemini')
-          : isApiError(error)
-            ? `${error.message}${requestId}`
-            : 'CRAG Gemini 兑换失败，请检查兑换码后重试。',
+        text: detail.message,
+        details: detail,
         error: true,
-        ...(authForbidden
-          ? {
-              action: {
-                label: '去重建本机标识',
-                onClick: () => onTool('identity'),
-              },
-            }
-          : {}),
-        ...(collision ? { collision: true as const } : {}),
+        action: actionForError(isApiError(error) ? error.code : undefined),
+        ...(authForbidden ? { collision: true as const } : {}),
       })
     } finally {
       await qc.invalidateQueries({
@@ -1120,9 +1578,8 @@ function GeminiHostTool({
     }
   }
 
-  async function claimOrder() {
-    const trimmed = claimOrderId.trim()
-    if (operating.current || !trimmed) return
+  async function executeClaim(orderId: string) {
+    if (operating.current || !orderId) return
     operating.current = true
     setAction('claim')
     setNotice(undefined)
@@ -1131,37 +1588,34 @@ function GeminiHostTool({
         `${geminiHostRoot}/claim-by-order`,
         {
           method: 'POST',
-          body: JSON.stringify({ order_id: trimmed }),
+          body: JSON.stringify({ order_id: orderId }),
         }
       )
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await invalidateGeminiOrders(qc)
-      setClaimOrderId('')
-      onUpdated()
-      setNotice({ text: '已通过订单号将 CRAG Gemini 订阅取回到当前宿主机。' })
+      setPendingClaim(undefined)
+      setInput('')
+      onHostChanged()
+      setNotice({
+        text: next.identity_rebuilt
+          ? '检测到本机标识与其他机器冲突，已自动更换 CRAG Gemini 设备标识，并把这笔订单的订阅取回到本机。'
+          : '已把这笔订单的 CRAG Gemini 订阅取回到本机，剩余时长照旧。',
+      })
     } catch (error) {
-      if (isApiError(error) && error.code === 'auth_forbidden') {
-        setNotice({
-          text: describeClaimOrRedeemAuthForbidden(
-            error,
-            'claim',
-            'craggemini'
-          ),
-          error: true,
-          collision: true,
-          action: {
-            label: '去重建本机标识',
-            onClick: () => onTool('identity'),
-          },
-        })
-      } else {
-        setNotice({
-          text: isApiError(error)
-            ? error.message
-            : '无法通过该订单号取回 CRAG Gemini 订阅，请核对订单号后重试。',
-          error: true,
-        })
-      }
+      setPendingClaim(undefined)
+      const authForbidden = isApiError(error) && error.code === 'auth_forbidden'
+      const detail = describeRecoveryError(error, {
+        action: 'claim',
+        product: 'craggemini',
+        hasQuota,
+      })
+      setNotice({
+        text: detail.message,
+        details: detail,
+        error: true,
+        action: actionForError(isApiError(error) ? error.code : undefined),
+        ...(authForbidden ? { collision: true as const } : {}),
+      })
     } finally {
       await qc.invalidateQueries({
         queryKey: geminiCragSubscriptionQueryOptions().queryKey,
@@ -1171,71 +1625,67 @@ function GeminiHostTool({
     }
   }
 
-  const fault = status?.credential_recovery
-  const canRebuild =
-    fault === 'host_id_collision' ||
-    fault === 'not_activated' ||
-    !!notice?.collision
-  let body: ReactNode
-  if (tool === 'voucher')
-    body = (
-      <>
-        <p className={bodyText}>
-          新订单会直接充入本机，不需要兑换码。这里只用来兑换以前拿到的码。
-        </p>
-        <ToolForm
-          label='兑换 CRAG Gemini 订阅码'
-          inputId='gemini-host-redeem-code'
-          field='兑换码'
-          secret
-          placeholder='CRAGR1.… 或 CGG1-…'
-          hint='支持一次性使用权券、按月槽位券（CRAGR1.…，可多码叠加）和旧版内核码（CGG1-…）。'
-          value={code}
-          disabled={!!action}
-          submitText={action === 'redeem' ? '正在兑换…' : '兑换到本机'}
-          onChange={(value) => {
-            setCode(value)
-            setNotice(undefined)
-          }}
-          onSubmit={() => void redeemVoucher()}
-        />
-      </>
-    )
-  else if (tool === 'claim')
-    body = (
-      <ToolForm
-        label='用订单号取回 CRAG Gemini 订阅'
-        inputId='gemini-host-claim-order-id'
-        field='订单号'
-        placeholder='付款时的订单号'
-        hint='旧机器重装或损毁时，凭原订单号就能取回剩余时间和槽位。'
-        value={claimOrderId}
-        disabled={!!action}
-        submitText={action === 'claim' ? '正在取回…' : '取回到本机'}
-        onChange={(value) => {
-          setClaimOrderId(value)
-          setNotice(undefined)
-        }}
-        onSubmit={() => void claimOrder()}
+  function submitRecovery() {
+    if (operating.current || action) return
+    const trimmed = input.trim()
+    const kind = classifyRecoveryInput(trimmed)
+    if (kind === 'voucher' || kind === 'legacy_gemini') {
+      void redeemVoucher(trimmed)
+      return
+    }
+    if (kind === 'order') {
+      const cloudOrders = qc.getQueryData<CragCloudOrdersResponse>(
+        geminiCragOrdersQueryOptions().queryKey
+      )
+      setPendingClaim(computeClaimImpact(trimmed, ctx.orders, cloudOrders))
+    }
+  }
+
+  let advancedBody: ReactNode = null
+  if (activeAdvanced === 'renew' || activeAdvanced === 'migrate') {
+    advancedBody = (
+      <CragCloudOrdersPanel
+        key={`craggemini:${activeAdvanced}`}
+        view={activeAdvanced}
+        product='craggemini'
+        hostIdOverride={host.data?.host_id}
+        channels={ctx.channels}
+        busy={ctx.busy}
+        onRenewOrder={ctx.onRenewOrder}
+        onHostChanged={onHostChanged}
       />
     )
-  else if (tool === 'unbind')
-    body = (
+  } else if (activeAdvanced === 'device') {
+    advancedBody = (
       <>
+        <h4 className='text-sm font-semibold'>免登录订单</h4>
+        <DeviceOrdersTool />
+      </>
+    )
+  } else if (activeAdvanced === 'unbind') {
+    advancedBody = (
+      <>
+        <h4 className='text-sm font-semibold'>整机解绑</h4>
         <p className={bodyText}>
           CRAG Gemini
-          目前没有整机解绑。要换机器，请用「整机迁移」；要腾出单个槽位，在环境列表里释放即可。
+          目前没有整机解绑。要换机器，直接在上方输入原订单号取回，或用「整机迁移」；要腾出单个槽位，在环境列表里释放即可。
         </p>
         <div className='flex flex-wrap gap-2'>
           <Button
             type='button'
             size='sm'
             variant='outline'
-            onClick={() => onTool('migrate')}
+            className='min-h-10 pointer-coarse:min-h-11'
+            onClick={() => openAdvancedTool('migrate')}
           >
             去整机迁移
           </Button>
-          <Button size='sm' variant='ghost' asChild>
+          <Button
+            size='sm'
+            variant='ghost'
+            className='min-h-10 pointer-coarse:min-h-11'
+            asChild
+          >
             <Link to='/import' search={{ tab: 'gemini' }}>
               管理环境
             </Link>
@@ -1243,38 +1693,45 @@ function GeminiHostTool({
         </div>
       </>
     )
-  else if (tool === 'reclaim')
-    body = (
-      <p className={bodyText}>
-        {!status
-          ? '暂时读不到本机订阅，请刷新后再看。'
-          : status.reclaim_supported
-            ? '已启用。释放或删除的环境会立即让出槽位，不需要手动处理。'
-            : '当前内核文件还不支持自动让出槽位，请在「授权与内核文件」里更新。'}
-      </p>
-    )
-  else if (tool === 'identity')
-    body = (
-      <IdentityTool
-        fault={
-          fault
-            ? (cragCredentialRecoveryFaults[fault] ??
-              cragSubscriptionErrors.auth_forbidden)
-            : notice?.collision
-              ? cragCredentialRecoveryFaults.host_id_collision
-              : undefined
-        }
-        canRebuild={canRebuild}
-        disabled={host.isFetching || !!action}
-        onRebuild={() => {
-          setRebuildError('')
-          setConfirmRebuild(true)
-        }}
-      />
-    )
-  else
-    body = (
+  } else if (activeAdvanced === 'reclaim') {
+    advancedBody = (
       <>
+        <h4 className='text-sm font-semibold'>旧内核升级回收</h4>
+        <p className={bodyText}>
+          {!status
+            ? '暂时读不到本机订阅，请刷新后再看。'
+            : status.reclaim_supported
+              ? '已启用。释放或删除的环境会立即让出槽位，不需要手动处理。'
+              : '当前内核文件还不支持自动让出槽位，请在「授权与内核文件」里更新。'}
+        </p>
+      </>
+    )
+  } else if (activeAdvanced === 'identity') {
+    advancedBody = (
+      <>
+        <h4 className='text-sm font-semibold'>重建本机标识</h4>
+        <IdentityTool
+          fault={
+            fault
+              ? (cragCredentialRecoveryFaults[fault] ??
+                cragSubscriptionErrors.auth_forbidden)
+              : notice?.collision
+                ? cragCredentialRecoveryFaults.host_id_collision
+                : undefined
+          }
+          canRebuild={canRebuild}
+          disabled={host.isFetching || !!action}
+          onRebuild={() => {
+            setRebuildError(undefined)
+            setConfirmRebuild(true)
+          }}
+        />
+      </>
+    )
+  } else if (activeAdvanced === 'status') {
+    advancedBody = (
+      <>
+        <h4 className='text-sm font-semibold'>授权与内核文件</h4>
         {status ? (
           <Facts
             items={[
@@ -1309,6 +1766,7 @@ function GeminiHostTool({
             type='button'
             size='sm'
             variant='outline'
+            className='min-h-10 pointer-coarse:min-h-11'
             disabled={!!action && action !== 'sync'}
             loading={host.isFetching || action === 'sync'}
             onClick={() => void syncHost()}
@@ -1331,48 +1789,84 @@ function GeminiHostTool({
         {status ? <Diagnostics status={status} /> : null}
       </>
     )
+  }
 
   return (
-    <>
-      {body}
-      <ToolNotice notice={notice} />
+    <div className='grid min-w-0 gap-4'>
+      <section
+        id={
+          tool === 'voucher' || tool === 'claim' ? 'crag-tool' : 'crag-recovery'
+        }
+        tabIndex={-1}
+        className='grid min-w-0 scroll-mt-20 gap-3 rounded-lg border p-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
+      >
+        <div className='space-y-1'>
+          <h3 className='text-sm font-semibold'>取回或恢复订阅</h3>
+          <p className={mutedText}>
+            换机器、重装系统、丢了数据，或拿到旧兑换码，都直接填在这里；系统自动识别，未激活的新机器如遇标识冲突也会自动处理。
+          </p>
+        </div>
+        <UnifiedRecoveryForm
+          inputId='gemini-host-redeem-code'
+          value={input}
+          disabled={!!action}
+          busyLabel={
+            action === 'claim'
+              ? '正在取回…'
+              : action === 'redeem'
+                ? '正在兑换…'
+                : undefined
+          }
+          onChange={(value) => {
+            setInput(value)
+            setNotice(undefined)
+          }}
+          onSubmit={submitRecovery}
+        />
+        <ToolNotice notice={notice} />
+      </section>
+
+      <AdvancedToolNav
+        activeTool={activeAdvanced}
+        open={showAdvanced}
+        onToggle={() => setAdvancedOpen((prev) => !prev)}
+        onSelect={(next) => openAdvancedTool(next)}
+      >
+        {advancedBody}
+      </AdvancedToolNav>
+
+      <ClaimImpactDialog
+        impact={pendingClaim}
+        product='craggemini'
+        hasQuota={hasQuota}
+        hasConflict={canRebuild}
+        busy={action === 'claim'}
+        onClose={() => {
+          if (!action) setPendingClaim(undefined)
+        }}
+        onConfirm={() => {
+          if (pendingClaim) void executeClaim(pendingClaim.orderId)
+        }}
+      />
       <RebuildIdentityDialog
         open={confirmRebuild}
         title='重建 CRAG Gemini 设备标识？'
-        desc='将重新生成本机 CRAG Gemini 设备标识并刷新凭证。重建后请重新提交原兑换码或凭原订单号取回订阅。'
+        desc='将重新生成本机 CRAG Gemini 设备标识并刷新凭证。重建后在上方「取回或恢复订阅」输入原订单号或兑换码即可恢复订阅。'
         busy={action === 'rebuild-identity'}
         error={rebuildError}
         onClose={() => {
           if (!action) {
             setConfirmRebuild(false)
-            setRebuildError('')
+            setRebuildError(undefined)
           }
         }}
         onConfirm={() => void rebuildIdentity()}
       />
-    </>
+    </div>
   )
 }
 
-function DeviceOrdersTool() {
-  return (
-    <>
-      <p className={bodyText}>
-        没登录时买的订单保存在当时的浏览器里。用同一个浏览器打开「免登录购买」，就能把订单应用到这台机器，或导出迁移凭据带去别的机器。
-      </p>
-      <p className={bodyText}>
-        换了浏览器或清过 Cookie，在那个页面点「找回订单」，输入订单号即可。
-      </p>
-      <div>
-        <Button size='sm' variant='outline' asChild>
-          <Link to='/crag-purchase'>打开免登录订单</Link>
-        </Button>
-      </div>
-    </>
-  )
-}
-
-/** 「高级工具」：先选一项再显示内容，没选时不发任何请求。 */
+/** 统一取回入口 + 可折叠「高级」维护工具（CRAG 与 CRAG Gemini 共用一致结构）。 */
 export default function CragShopTools({
   product,
   host,
@@ -1386,93 +1880,22 @@ export default function CragShopTools({
   ctx: ShopContext
   onHostChanged: () => void
 }) {
-  const { tool, onTool } = ctx
-  const isGemini = product === 'craggemini'
+  if (product === 'craggemini') {
+    return (
+      <GeminiToolsBody
+        key='craggemini'
+        host={geminiHost}
+        ctx={ctx}
+        onHostChanged={onHostChanged}
+      />
+    )
+  }
   return (
-    <section className='min-w-0 space-y-3'>
-      <h3 className='text-sm font-semibold'>高级工具</h3>
-      <nav aria-label='高级工具' className='grid gap-3 md:grid-cols-3'>
-        {toolGroups.map(([group, items]) => (
-          <div key={group} className='min-w-0'>
-            <h4 className='mb-1 text-[13px] text-muted-foreground'>{group}</h4>
-            <ul className='grid gap-1'>
-              {items.map(([key, name, note]) => (
-                <li key={key}>
-                  <button
-                    type='button'
-                    data-tool={key}
-                    aria-current={key === tool ? 'true' : undefined}
-                    className={join(
-                      'flex min-h-11 w-full cursor-pointer flex-wrap items-baseline gap-x-2 rounded-lg border px-3 py-2 text-start text-sm transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
-                      key === tool
-                        ? 'border-select-border bg-select-surface text-select-fg'
-                        : 'hover:bg-foreground/4'
-                    )}
-                    onClick={() => onTool(key)}
-                  >
-                    <span className='font-medium'>{name}</span>
-                    <span
-                      className={
-                        key === tool
-                          ? 'text-[13px]'
-                          : 'text-[13px] text-muted-foreground'
-                      }
-                    >
-                      {note}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
-      </nav>
-      {tool ? (
-        <div
-          id='crag-tool'
-          tabIndex={-1}
-          role='group'
-          aria-label={toolName(tool)}
-          className='grid min-w-0 scroll-mt-20 gap-3 rounded-lg border p-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50'
-        >
-          {tool === 'renew' || tool === 'migrate' ? (
-            <CragCloudOrdersPanel
-              key={`${product}:${tool}`}
-              view={tool}
-              product={product}
-              host={isGemini ? undefined : host.data}
-              hostIdOverride={isGemini ? geminiHost.data?.host_id : undefined}
-              channels={ctx.channels}
-              busy={ctx.busy}
-              onRenewOrder={ctx.onRenewOrder}
-              onHostChanged={onHostChanged}
-            />
-          ) : (
-            <>
-              <h4 className='text-sm font-semibold'>{toolName(tool)}</h4>
-              {tool === 'device' ? (
-                <DeviceOrdersTool />
-              ) : isGemini ? (
-                <GeminiHostTool
-                  key={tool}
-                  tool={tool}
-                  host={geminiHost}
-                  onUpdated={onHostChanged}
-                  onTool={onTool}
-                />
-              ) : (
-                <CragHostTool
-                  key={tool}
-                  tool={tool}
-                  host={host}
-                  onUpdated={onHostChanged}
-                  onTool={onTool}
-                />
-              )}
-            </>
-          )}
-        </div>
-      ) : null}
-    </section>
+    <CragToolsBody
+      key='crag-v2'
+      host={host}
+      ctx={ctx}
+      onHostChanged={onHostChanged}
+    />
   )
 }

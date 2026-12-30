@@ -380,6 +380,30 @@ async fn gemini_redeem_and_claim_auto_rebuild_once_only_when_unactivated_and_on_
     let new_host_id = out["host_id"].as_str().unwrap().to_owned();
     assert_ne!(new_host_id, old_host_id);
     assert_eq!(out["active"], true);
+    assert_eq!(out["identity_rebuilt"], true);
+
+    // 1b. Unactivated Gemini host + 403 on claim_by_order -> auto-rebuilds once and reports identity_rebuilt.
+    let (world_claim, sub_claim, dir_claim) = open("claim-403", vec![]);
+    let old_claim_id = sub_claim.purchase_device_id().unwrap();
+    let claim_priv = dir_claim.join("crag-gemini-subscription").join("private");
+    std::fs::create_dir_all(&claim_priv).unwrap();
+    std::fs::write(
+        claim_priv.join("credential"),
+        format!("{}\n", b64(&[8; 32])),
+    )
+    .unwrap();
+    world_claim
+        .forbidden_hosts
+        .lock()
+        .insert(old_claim_id.clone());
+    let claim_out = sub_claim
+        .claim_by_order(Some(&Value::String("ord_gemini_403_1".into())))
+        .await
+        .expect("unactivated Gemini host claim_by_order should auto-rebuild once and succeed");
+    assert_ne!(claim_out["host_id"].as_str(), Some(old_claim_id.as_str()));
+    assert_eq!(claim_out["active"], true);
+    assert_eq!(claim_out["identity_rebuilt"], true);
+    std::fs::remove_dir_all(dir_claim).unwrap();
     let redeem_calls: Vec<_> = world
         .call_hosts
         .lock()

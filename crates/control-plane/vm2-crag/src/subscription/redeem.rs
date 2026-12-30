@@ -443,7 +443,7 @@ impl HostSubscription {
                     {
                         return Err(host_package_changed());
                     }
-                    let confirmed = self
+                    let (confirmed, identity_rebuilt) = self
                         .redeem_with_collision_rebuild(
                             &host_id,
                             saved,
@@ -457,7 +457,13 @@ impl HostSubscription {
                     return Ok(if expected_host.is_some() {
                         None
                     } else {
-                        Some(self.status_with(Some(confirmed), true).await)
+                        let mut status = self.status_with(Some(confirmed), true).await;
+                        if identity_rebuilt {
+                            if let Some(o) = status.as_object_mut() {
+                                o.insert("identity_rebuilt".into(), Value::Bool(true));
+                            }
+                        }
+                        Some(status)
                     });
                 }
                 if expected_host.is_some() {
@@ -509,7 +515,7 @@ impl HostSubscription {
                 0o600,
                 true,
             )?;
-            let confirmed = self
+            let (confirmed, identity_rebuilt) = self
                 .redeem_with_collision_rebuild(
                     &host_id,
                     intent,
@@ -523,7 +529,13 @@ impl HostSubscription {
             Ok(if expected_host.is_some() {
                 None
             } else {
-                Some(self.status_with(Some(confirmed), true).await)
+                let mut status = self.status_with(Some(confirmed), true).await;
+                if identity_rebuilt {
+                    if let Some(o) = status.as_object_mut() {
+                        o.insert("identity_rebuilt".into(), Value::Bool(true));
+                    }
+                }
+                Some(status)
             })
         })
         .await
@@ -571,12 +583,12 @@ impl HostSubscription {
         replay: bool,
         renewal: bool,
         expected_host: bool,
-    ) -> CragResult<Confirmed> {
+    ) -> CragResult<(Confirmed, bool)> {
         match self
             .finish(host_id, &intent, previous, asserted.clone(), replay)
             .await
         {
-            Ok(c) => Ok(c),
+            Ok(c) => Ok((c, false)),
             Err(e) => {
                 if renewal
                     || expected_host
@@ -596,8 +608,10 @@ impl HostSubscription {
                     0o600,
                     true,
                 )?;
-                self.finish(&rebuilt.host_id, &next, None, asserted, false)
-                    .await
+                let confirmed = self
+                    .finish(&rebuilt.host_id, &next, None, asserted, false)
+                    .await?;
+                Ok((confirmed, true))
             }
         }
     }
@@ -1024,6 +1038,7 @@ impl HostSubscription {
                 body.insert(k.clone(), v.clone());
             }
             let key = self.credential(&host_id, false)?;
+            let mut identity_rebuilt = false;
             let data = match self
                 .authority("claim-by-order", &host_id, Some(&key), Some(&body), true)
                 .await
@@ -1036,6 +1051,7 @@ impl HostSubscription {
                     let rebuilt = self.rebuild_device_identity("host_id_collision")?;
                     host_id = rebuilt.host_id;
                     previous = None;
+                    identity_rebuilt = true;
                     self.credential(&host_id, true)?;
                     let key = self.credential(&host_id, false)?;
                     self.authority("claim-by-order", &host_id, Some(&key), Some(&body), true)
@@ -1050,7 +1066,13 @@ impl HostSubscription {
                 0o644,
                 false,
             )?;
-            Ok(self.status_with(Some(confirmed), true).await)
+            let mut status = self.status_with(Some(confirmed), true).await;
+            if identity_rebuilt {
+                if let Some(o) = status.as_object_mut() {
+                    o.insert("identity_rebuilt".into(), Value::Bool(true));
+                }
+            }
+            Ok(status)
         })
         .await
     }
@@ -1574,6 +1596,7 @@ mod tests {
         assert_ne!(new_host_id, old_host_id);
         assert_eq!(out["state"], "active");
         assert_eq!(out["host_id"], new_host_id);
+        assert_eq!(out["identity_rebuilt"], true);
 
         let claim_calls: Vec<(String, String)> = world
             .call_hosts()
@@ -1623,6 +1646,7 @@ mod tests {
         assert_ne!(new_host_id, old_host_id);
         assert_eq!(out["state"], "active");
         assert_eq!(out["host_id"], new_host_id);
+        assert_eq!(out["identity_rebuilt"], true);
 
         let redeem_calls: Vec<(String, String)> = world
             .call_hosts()
@@ -1646,7 +1670,11 @@ mod tests {
             let host_id = sub.identity().unwrap();
             world.credit(2);
             world.set_expires_s(expires_s);
-            sub.claim_by_order("ord_initial_1").await.unwrap();
+            let initial = sub.claim_by_order("ord_initial_1").await.unwrap();
+            assert!(
+                initial.get("identity_rebuilt").is_none(),
+                "normal claim without collision must not report identity_rebuilt"
+            );
             let entitlement_before =
                 std::fs::read_to_string(&sub.paths().entitlement_file).unwrap();
             let cred_before = std::fs::read_to_string(&sub.paths().key_file).unwrap();

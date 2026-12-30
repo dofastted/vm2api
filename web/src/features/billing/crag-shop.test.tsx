@@ -41,11 +41,11 @@ const state = vi.hoisted(() => ({
   upgradeConfirm: undefined as ConfirmProps | undefined,
   recoveryConfirm: undefined as ConfirmProps | undefined,
   setQueryData: vi.fn(),
+  getQueryData: vi.fn(),
   invalidateQueries: vi.fn(),
   hostForm: undefined as FormHTMLAttributes<HTMLFormElement> | undefined,
   hostInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
-  claimForm: undefined as FormHTMLAttributes<HTMLFormElement> | undefined,
-  claimInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
+  claimConfirm: undefined as ConfirmProps | undefined,
   confirmCancel: undefined as (() => void) | undefined,
   cancelConfirm: undefined as ConfirmProps | undefined,
   rebuildConfirm: undefined as ConfirmProps | undefined,
@@ -69,9 +69,7 @@ function captureHostControls<Rest extends unknown[], Result>(
   return (type: ElementType, props: unknown, ...rest: Rest) => {
     if (type === 'form') {
       const form = props as FormHTMLAttributes<HTMLFormElement>
-      if (form['aria-label'] === '兑换订阅使用券') state.hostForm = form
-      if (form['aria-label'] === '用订单号取回 CRAG 额度')
-        state.claimForm = form
+      if (form['aria-label'] === '取回或恢复订阅') state.hostForm = form
     } else if (type === 'button') {
       // 分段选择、产品卡、折叠行和工具列表用的是原生按钮；下面 mock 的 Button 不带
       // onClick，不会重复记录。
@@ -79,10 +77,11 @@ function captureHostControls<Rest extends unknown[], Result>(
       if (button.onClick) state.buttons.push(button)
     } else if (type === 'input') {
       const input = props as InputHTMLAttributes<HTMLInputElement>
-      if (input['aria-describedby'] === 'crag-host-redeem-code-help')
+      if (
+        input['aria-describedby'] === 'crag-host-redeem-code-help' ||
+        input['aria-describedby'] === 'gemini-host-redeem-code-help'
+      )
         state.hostInput = input
-      if (input['aria-describedby'] === 'crag-host-claim-order-id-help')
-        state.claimInput = input
     }
     return jsx(type, props, ...rest)
   }
@@ -116,7 +115,15 @@ vi.mock('react', async (importOriginal) => {
     },
     useState: (initial: unknown) => {
       const index = state.cursor++
-      if (index >= state.values.length) state.values[index] = initial
+      const existing = state.values[index]
+      const incompatible =
+        index >= 30 &&
+        initial !== undefined &&
+        existing !== undefined &&
+        (Array.isArray(initial) !== Array.isArray(existing) ||
+          typeof existing !== typeof initial)
+      if (index >= state.values.length || incompatible)
+        state.values[index] = initial
       return [
         state.values[index],
         (next: unknown) => {
@@ -137,6 +144,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
   useQueryClient: () => ({
     setQueryData: state.setQueryData,
+    getQueryData: state.getQueryData,
     invalidateQueries: state.invalidateQueries,
   }),
   useQuery: (options: {
@@ -209,6 +217,7 @@ vi.mock('@/components/confirm-dialog', () => ({
       state.rebuildConfirm = props
     if (props.title === '用订单号找回订单') state.recoverConfirm = props
     if (props.title === '确认购买订阅') state.purchaseConfirm = props
+    if (props.title === '确认取回这笔订单？') state.claimConfirm = props
     return null
   },
 }))
@@ -264,8 +273,7 @@ function render(device = false) {
   state.commerce = undefined
   state.hostForm = undefined
   state.hostInput = undefined
-  state.claimForm = undefined
-  state.claimInput = undefined
+  state.claimConfirm = undefined
   state.upgradeConfirm = undefined
   state.recoveryConfirm = undefined
   state.confirmCancel = undefined
@@ -399,6 +407,7 @@ beforeEach(async () => {
   state.setQueryData.mockImplementation((_key, data: CragHostStatus) => {
     state.hostStatus = data
   })
+  state.getQueryData.mockReset()
   state.invalidateQueries.mockReset()
   state.targetResult = {
     data: { targets: [{ vm_id: 'vm-a' }] },
@@ -450,8 +459,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     const html = render()
     expect(html).toContain('暂时读不到可售套餐')
     expect(html).toContain('已有订阅不受影响')
-    expect(html).toContain('aria-label="兑换订阅使用券"')
-    expect(html).toContain('兑换到本机')
+    expect(html).toContain('aria-label="取回或恢复订阅"')
+    expect(html).toContain('取回到本机')
     expect(html).not.toContain('手动激活')
     expect(html).not.toContain('CRAG 激活码')
     expect(api).not.toHaveBeenCalled()
@@ -898,24 +907,24 @@ describe('CRAG buyer presentation and activation wire', () => {
     openTool('voucher')
     const html = render()
     expect(html).toContain('还没有执行位（槽位）')
-    expect(html).toContain('每张码从兑换时起独立计时，没到期的额度相加。')
-    expect(state.hostInput?.type).toBe('text')
-    expect((state.hostInput as Record<string, unknown>)['data-masked']).toBe(
-      'true'
-    )
-    expect(state.hostInput?.className).toContain('masked-input')
-    expect(state.hostInput?.autoComplete).toBe('chrome-off')
+    expect(html).toContain('支持付款订单号')
     fillHostCode('   ')
     expect(
-      state.buttons.find((button) => button.children === '兑换到本机')?.disabled
+      state.buttons.find((button) => button.children === '取回到本机')?.disabled
     ).toBe(true)
     submitHostCode()
     expect(api).not.toHaveBeenCalled()
 
     const code = `CRAGR1.${'a'.repeat(43)}`
     fillHostCode(` ${code} `)
+    expect(state.hostInput?.type).toBe('text')
+    expect((state.hostInput as Record<string, unknown>)['data-masked']).toBe(
+      'true'
+    )
+    expect(state.hostInput?.className).toContain('masked-input')
+    expect(state.hostInput?.autoComplete).toBe('chrome-off')
     expect(
-      state.buttons.find((button) => button.children === '兑换到本机')?.disabled
+      state.buttons.find((button) => button.children === '取回到本机')?.disabled
     ).toBe(false)
     submitHostCode()
     submitHostCode()
@@ -1042,18 +1051,12 @@ describe('CRAG buyer presentation and activation wire', () => {
   })
 
   it.each([
-    ['crag_subscription_invalid_request', '请输入有效的订阅使用券'],
-    [
-      'crag_subscription_origin_denied',
-      '当前页面来源校验未通过，请刷新面板或检查反向代理 Host 头配置后重试。',
-    ],
-    ['redeem_unavailable', '此码不可用于本机订阅或已失效'],
-    ['host_redeem_conflict', '此码与当前宿主机或订阅不匹配'],
-    [
-      'crag_subscription_host_package_unready',
-      '请先在内核页拉取可信 CRAG 发行包',
-    ],
-    ['unknown', '兑换尚未确认，请刷新或继续同步'],
+    ['crag_subscription_invalid_request', '输入格式不正确'],
+    ['crag_subscription_origin_denied', '当前页面来源校验未通过'],
+    ['redeem_unavailable', '这张兑换码无效、已过期或已被使用'],
+    ['host_redeem_conflict', '这张兑换码已经绑定在另一台机器上了'],
+    ['crag_subscription_host_package_unready', '本机还没有安装可用的'],
+    ['unknown', '暂时未能确认取回结果，你的订单和额度都没有丢'],
   ])(
     'keeps the code for retry and reports a safe error for %s',
     async (error, message) => {
@@ -1068,7 +1071,8 @@ describe('CRAG buyer presentation and activation wire', () => {
       await settle()
       const html = render()
       expect(html).toMatch(/role="alert"[^>]*>/)
-      expect(html).toContain(`${message}</p>`)
+      expect(html).toContain(message)
+      expect(html).toContain('查看错误详情')
       expect(html).not.toContain('private response')
       expect(state.hostInput?.value).toBe(code)
       expect(state.hostInput?.disabled).toBe(false)
@@ -1177,7 +1181,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
 
     const html = render()
-    expect(html).toContain('该 CRAGR1 兑换码已绑定到其他宿主机。')
+    expect(html).toContain('这张兑换码已经绑定在另一台机器上了')
     expect(state.hostInput?.value).toBe(code)
   })
 
@@ -1202,7 +1206,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
 
     const html = render()
-    expect(html).toContain('CRAGGemini 加密载荷或发行公钥未通过校验')
+    expect(html).toContain('本机还没有安装可用的 CRAG Gemini 内核发行包')
     expect(html).not.toContain('此码不可用于本机订阅或已失效')
     expect(state.hostInput?.value).toBe(code)
   })
@@ -1220,7 +1224,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
 
     expect(api).toHaveBeenCalledTimes(1)
-    expect(render()).toContain('此码与当前宿主机或订阅不匹配')
+    expect(render()).toContain('这张兑换码已经绑定在另一台机器上了')
   })
 
   it('falls back to CRAG Gemini redemption when Claude rejects with auth_forbidden', async () => {
@@ -1263,13 +1267,13 @@ describe('CRAG buyer presentation and activation wire', () => {
     openTool('voucher')
     const buyer = render()
     expect(buyer).not.toContain('高级工具')
-    expect(buyer).not.toContain('兑换到本机')
+    expect(buyer).not.toContain('取回到本机')
     expect(buyer).not.toContain('继续同步')
     expect(api).not.toHaveBeenCalled()
 
     state.role = 'admin'
     vi.mocked(api).mockResolvedValueOnce(pending)
-    expect(render()).not.toContain('兑换到本机')
+    expect(render()).not.toContain('取回到本机')
     click('继续同步')
     await settle()
     const waiting = render()
@@ -1286,7 +1290,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     const recovered = render()
     expect(recovered).toContain('订阅状态已同步')
     expect(recovered).not.toContain('继续同步')
-    expect(recovered).toContain('兑换到本机')
+    expect(recovered).toContain('取回到本机')
     expect(state.setQueryData).toHaveBeenLastCalledWith(
       ['crag-host-subscription'],
       active
@@ -2378,7 +2382,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
 
       state.values[FOLDS] = { orders: true }
       openTool('claim')
-      expect(render()).toContain('aria-label="用订单号取回 CRAG Gemini 订阅"')
+      expect(render()).toContain('aria-label="取回或恢复订阅"')
     } finally {
       chooseProduct('crag-v2')
     }
@@ -2446,32 +2450,151 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     expect(storageErrHtml).toContain('重建本机标识')
   })
 
-  it('guides operators to rebuild identity when claim-by-order returns auth_forbidden', async () => {
-    openTool('claim')
+  it('guides operators through unified order claim impact confirmation, auto-rebuild notice, errors, and duplicate-click guard', async () => {
+    // 1. Cloned unactivated host: enter order id -> impact dialog shows slot counts without exposing other host id -> auto-rebuild notice on success.
+    const otherHostId = 'deadbeef'.repeat(8)
+    state.hostStatus = {
+      state: 'unredeemed',
+      ready: false,
+      credential_recovery: 'not_activated',
+    }
+    state.getQueryData.mockReturnValue({
+      host_id: '0'.repeat(64),
+      product: 'crag-v2',
+      orders: [
+        {
+          order_id: 'ord_move_1',
+          slot_limit: 2,
+          current_host_id: otherHostId,
+          active: true,
+        },
+        {
+          order_id: 'ord_stay_2',
+          slot_limit: 3,
+          current_host_id: otherHostId,
+          active: true,
+        },
+      ],
+      vouchers: [],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    })
     render()
-    state.claimInput?.onChange?.({
-      target: { value: 'ord_collision_ui_1' },
-    } as never)
+    fillHostCode('ord_move_1')
+    submitHostCode()
     render()
+    expect(state.claimConfirm?.open).toBe(true)
+    const impactHtml = renderToStaticMarkup(state.claimConfirm?.desc)
+    expect(impactHtml).toContain('2 个槽位')
+    expect(impactHtml).toContain('3 个槽位')
+    expect(impactHtml).toContain('自动为本机更换新标识')
+    expect(impactHtml).not.toContain(otherHostId)
 
+    // Duplicate-click guard: calling handleConfirm twice while request is in flight sends only 1 API call.
+    let resolveClaim!: (value: unknown) => void
+    vi.mocked(api).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveClaim = resolve
+        })
+    )
+    state.claimConfirm?.handleConfirm?.()
+    state.claimConfirm?.handleConfirm?.()
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api).toHaveBeenCalledWith(
+      '/api/panel/crag-subscription/claim-by-order',
+      {
+        method: 'POST',
+        body: JSON.stringify({ order_id: 'ord_move_1' }),
+      }
+    )
+
+    resolveClaim({
+      state: 'active',
+      ready: true,
+      slot_limit: 2,
+      identity_rebuilt: true,
+    })
+    await settle()
+    const successHtml = render()
+    expect(successHtml).toContain('已自动更换本机标识')
+    expect(successHtml).toContain('取回到本机')
+
+    // 2. Normal new host without cached order details: explicitly warns slots will move from original host.
+    state.getQueryData.mockReturnValue(undefined)
+    state.hostStatus = { state: 'unredeemed', ready: false }
+    render()
+    fillHostCode('ord_unknown_details')
+    submitHostCode()
+    render()
+    const fallbackImpact = renderToStaticMarkup(state.claimConfirm?.desc)
+    expect(fallbackImpact).toContain('从原机器移走')
+    expect(fallbackImpact).toContain('暂无法提前读取')
+
+    // 3. Order not found -> plain language, error code only inside expandable details.
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('not_found', 404, { code: 'not_found' })
+    )
+    state.claimConfirm?.handleConfirm?.()
+    await settle()
+    const notFoundHtml = render()
+    expect(notFoundHtml).toContain('没有找到这笔订单')
+    expect(notFoundHtml).toContain('查看错误详情')
+    expect(notFoundHtml).toContain('错误码：not_found')
+
+    // 4. Shared combined quota window on original host -> plain language guiding to 「整机迁移」.
+    fillHostCode('ord_shared_quota')
+    submitHostCode()
+    render()
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('redeem_unavailable', 404, { code: 'redeem_unavailable' })
+    )
+    state.claimConfirm?.handleConfirm?.()
+    await settle()
+    const sharedHtml = render()
+    expect(sharedHtml).toContain('合并额度')
+    expect(sharedHtml).toContain('打开整机迁移')
+
+    // 5. Network failure -> reassuring message + retry guidance.
+    fillHostCode('ord_net_fail')
+    submitHostCode()
+    render()
+    vi.mocked(api).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    state.claimConfirm?.handleConfirm?.()
+    await settle()
+    const netHtml = render()
+    expect(netHtml).toContain('暂时连不上服务')
+    expect(netHtml).toContain('订单和额度都没有丢')
+
+    // 6. Activated host hitting auth_forbidden -> explains why identity is not auto-rebuilt + shortcut to rebuild.
+    const reqId = '6945109e-80be-4d23-9793-68ba195765ce'
+    state.hostStatus = { state: 'active', ready: true, slot_limit: 2 }
+    render()
+    fillHostCode('ord_active_collision')
+    submitHostCode()
+    render()
+    expect(renderToStaticMarkup(state.claimConfirm?.desc)).toContain(
+      '不会改动本机标识'
+    )
     vi.mocked(api).mockRejectedValueOnce(
       new ApiError('auth_forbidden', 403, {
         code: 'auth_forbidden',
-        details: { recovery: 'not_activated' },
+        details: { recovery: 'host_id_collision', authority_request_id: reqId },
       })
     )
-    state.claimForm?.onSubmit?.({ preventDefault: vi.fn() } as never)
+    state.claimConfirm?.handleConfirm?.()
     await settle()
-
-    const html = render()
-    expect(html).toContain('重建本机标识')
-    expect(html).toContain('凭订单号取回')
-    expect(html).toContain('去重建本机标识')
+    const activeErrHtml = render()
+    expect(activeErrHtml).toContain('不会自动更换标识')
+    expect(activeErrHtml).toContain('去重建本机标识')
+    expect(activeErrHtml).toContain('查看错误详情')
+    expect(activeErrHtml).toContain(reqId)
     click('去重建本机标识')
     expect(state.values[TOOL]).toBe('identity')
   })
 
-  it('enables Gemini identity rebuild on host_id_collision and reports specific rebuild errors', async () => {
+  it('enables Gemini identity rebuild on host_id_collision and supports unified Gemini order recovery', async () => {
     state.geminiHostStatus = {
       configured: true,
       active: false,
@@ -2494,8 +2617,33 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     state.values[FOLDS] = { detail: true, orders: true }
     const html = render()
     expect(html).toContain('/etc/machine-id')
-    expect(html).toContain('凭订单号取回')
-    click('去处理')
+    expect(html).toContain('去取回订阅')
+    expect(html).toContain('手动重建标识')
+
+    // Unified Gemini order recovery with impact confirmation and auto-rebuild notice.
+    fillHostCode('ord_gemini_move_1')
+    submitHostCode()
+    render()
+    expect(state.claimConfirm?.open).toBe(true)
+    vi.mocked(api).mockResolvedValueOnce({
+      ...state.geminiHostStatus,
+      active: true,
+      slot_limit: 10,
+      credential_recovery: undefined,
+      identity_rebuilt: true,
+    })
+    state.claimConfirm?.handleConfirm?.()
+    await settle()
+    expect(api).toHaveBeenCalledWith(
+      '/api/panel/gemini/crag-subscription/claim-by-order',
+      {
+        method: 'POST',
+        body: JSON.stringify({ order_id: 'ord_gemini_move_1' }),
+      }
+    )
+    expect(render()).toContain('已自动更换 CRAG Gemini 设备标识')
+
+    click('手动重建标识')
     const toolHtml = render()
     expect(toolHtml).not.toContain('现在没有检测到标识冲突，不需要重建')
     expect(

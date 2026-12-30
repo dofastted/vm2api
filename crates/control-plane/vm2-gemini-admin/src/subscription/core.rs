@@ -1520,6 +1520,7 @@ impl GeminiCragSubscription {
             m
         };
         let res: GResult<Value> = async {
+            let mut identity_rebuilt = false;
             let data = match self
                 .call_authority_recovering(
                     "redeem",
@@ -1534,6 +1535,7 @@ impl GeminiCragSubscription {
                 Err(e) if self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) => {
                     host = self.rebuild_local_identity()?;
                     previous = None;
+                    identity_rebuilt = true;
                     cred = self.resolve_credential(&host, true)?;
                     publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
                     self.call_authority("redeem", &host, Some(&cred), body(&authority), false)
@@ -1575,7 +1577,12 @@ impl GeminiCragSubscription {
                 code: ent.to_owned(),
                 claims,
             };
-            Ok(self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None))
+            let mut status =
+                self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None);
+            if identity_rebuilt && let Some(o) = status.as_object_mut() {
+                o.insert("identity_rebuilt".into(), Value::Bool(true));
+            }
+            Ok(status)
         }
         .await;
         if let Err(e) = &res
@@ -2256,6 +2263,7 @@ impl GeminiCragSubscription {
             m
         };
         let res: GResult<Value> = async {
+            let mut identity_rebuilt = false;
             let data = match self
                 .call_authority_recovering(
                     "claim-by-order",
@@ -2270,6 +2278,7 @@ impl GeminiCragSubscription {
                 Err(e) if self.can_auto_rebuild_for_auth_rejection(previous.as_ref(), &e) => {
                     host = self.rebuild_local_identity()?;
                     previous = None;
+                    identity_rebuilt = true;
                     cred = self.resolve_credential(&host, true)?;
                     publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
                     self.call_authority(
@@ -2318,7 +2327,12 @@ impl GeminiCragSubscription {
                 code: ent,
                 claims,
             };
-            Ok(self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None))
+            let mut status =
+                self.format_status(Some(&host), Some(&authority), Some(&l), Some(&data), None);
+            if identity_rebuilt && let Some(o) = status.as_object_mut() {
+                o.insert("identity_rebuilt".into(), Value::Bool(true));
+            }
+            Ok(status)
         }
         .await;
         if let Err(e) = &res
