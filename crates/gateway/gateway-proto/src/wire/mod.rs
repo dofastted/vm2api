@@ -113,6 +113,7 @@ const INLINE_PDF_ITEM_LIMIT: usize = 20 * 1024 * 1024;
 const INLINE_PDF_TURN_LIMIT: usize = 30 * 1024 * 1024;
 const OFFICE_ZIP_EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
 const OFFICE_ZIP_COMPRESSION_RATIO_LIMIT: usize = 100;
+const OFFICE_ZIP_RATIO_MIN_UNCOMPRESSED_SIZE: usize = 64 * 1024;
 
 const NATIVE_OFFICE_MIMES: &[&str] = &[
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -206,7 +207,7 @@ pub(crate) fn parse_inline_document_resource(
                 })
             })
         });
-    Ok(Some(FlatMedia {
+    let mut media = FlatMedia {
         kind: MediaKind::Document,
         media_type: normalized_mime(mime).into(),
         source: MediaSource::Base64 {
@@ -218,7 +219,11 @@ pub(crate) fn parse_inline_document_resource(
         citations: None,
         video_metadata: None,
         media_resolution: None,
-    }))
+        media_options: None,
+    };
+    crate::wire::gemini::apply_part_media_options(&mut media, obj);
+    crate::wire::gemini::apply_part_media_options(&mut media, resource);
+    Ok(Some(media))
 }
 
 fn resource_link_points_to_native_document(obj: &Map<String, Value>) -> bool {
@@ -242,6 +247,8 @@ fn resource_link_points_to_native_document(obj: &Map<String, Value>) -> bool {
             let uri = uri.to_ascii_lowercase();
             [
                 ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".doc", ".xls", ".ppt",
+                ".docm", ".xlsm", ".pptm", ".dotx", ".dotm", ".xltx", ".xltm", ".potx", ".potm",
+                ".ppsx", ".ppsm", ".odg", ".odf", ".odm", ".ott", ".ots", ".otp", ".otg",
             ]
             .iter()
             .any(|suffix| uri.ends_with(suffix))
@@ -300,6 +307,14 @@ pub(crate) fn parse_gemini_inline_document_resource(
             if is_macro_enabled_office_mime(mime) {
                 return Err(WireError::InvalidRequest(
                     "unsupported_media_type: macro-enabled Office formats are not supported"
+                        .to_owned(),
+                ));
+            }
+            if !mime.eq_ignore_ascii_case("application/pdf")
+                && !is_native_office_document_mime(mime)
+            {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: this Office/OpenDocument MIME is not supported by the native document path; use DOCX, XLSX, PPTX, ODT, ODS, or ODP"
                         .to_owned(),
                 ));
             }
@@ -502,6 +517,7 @@ fn validate_office_zip(bytes: &[u8], mime: &str) -> Result<(), WireError> {
         if uncompressed_size > OFFICE_ZIP_EXPANSION_LIMIT
             || (compressed_size == 0 && uncompressed_size > 0)
             || (compressed_size > 0
+                && uncompressed_size >= OFFICE_ZIP_RATIO_MIN_UNCOMPRESSED_SIZE
                 && uncompressed_size
                     > compressed_size.saturating_mul(OFFICE_ZIP_COMPRESSION_RATIO_LIMIT))
             || expanded_total.saturating_add(uncompressed_size) > OFFICE_ZIP_EXPANSION_LIMIT
@@ -840,6 +856,23 @@ pub fn request_has_non_inline_office_documents(req: &NormalizedFlatRequest) -> b
         };
         attachments.iter().any(|media| {
             is_native_office_media(media) && !matches!(&media.source, MediaSource::Base64 { .. })
+        })
+    })
+}
+
+/// Returns whether a request uses the agy 1.6.1 document or spreadsheet metadata fields.
+/// The audio/video fields remain on the agy 1.6.0 compatibility path.
+pub fn request_has_native_media_options(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            media.media_options.as_ref().is_some_and(|options| {
+                options.document_metadata.is_some() || options.spreadsheet_metadata.is_some()
+            })
         })
     })
 }

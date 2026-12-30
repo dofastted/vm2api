@@ -563,7 +563,7 @@ fn native_office_documents_reject_unsafe_entries_and_legacy_formats() {
         "deflated Office: {deflated_result:?}"
     );
 
-    let bomb_body = vec![b'a'; 50_000];
+    let bomb_body = vec![b'a'; 2 * 1024 * 1024];
     let bomb = deflated_zip(&[
         ("[Content_Types].xml", b"<Types/>"),
         ("word/document.xml", bomb_body.as_slice()),
@@ -647,6 +647,214 @@ fn native_office_documents_reject_unsafe_entries_and_legacy_formats() {
     let oversized_error = parse(mime, oversized).expect_err("oversized Office must be rejected");
     assert!(format!("{oversized_error:?}").contains("20 MiB"));
     assert!(!format!("{corrupt_error:?}").contains("OFFICE-VALID-MARKER"));
+}
+
+#[test]
+fn office_zip_ratio_gate_allows_small_repetitive_entries_but_rejects_large_bombs() {
+    use base64::Engine;
+
+    let headers = HeaderMap::new();
+    let parse = |data: Vec<u8>| {
+        wire::gemini::GeminiWireParser::default().parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [{
+                    "inlineData": {
+                        "mimeType": all_native_office_mimes()[1],
+                        "data": base64::engine::general_purpose::STANDARD.encode(data)
+                    }
+                }]}]
+            }))
+            .unwrap(),
+            &headers,
+        )
+    };
+
+    let normal_repetitive_xlsx = deflated_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("xl/worksheets/sheet1.xml", vec![b'a'; 48 * 1024].as_slice()),
+    ]);
+    assert!(
+        parse(normal_repetitive_xlsx).is_ok(),
+        "small repetitive XLSX entries should not be rejected only for compression ratio"
+    );
+
+    let compression_bomb = deflated_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        (
+            "xl/worksheets/sheet1.xml",
+            vec![b'a'; 2 * 1024 * 1024].as_slice(),
+        ),
+    ]);
+    let error = parse(compression_bomb).expect_err("large compression bombs must be rejected");
+    assert!(format!("{error:?}").contains("expansion"));
+}
+
+#[test]
+fn gemini_rejects_unsupported_office_family_resources_and_resource_links() {
+    let headers = HeaderMap::new();
+    for mime in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.oasis.opendocument.graphics",
+    ] {
+        let error = wire::gemini::GeminiWireParser::default()
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "contents": [{"role": "user", "parts": [{
+                        "type": "resource",
+                        "resource": {
+                            "uri": "mcp://docs/unsupported",
+                            "mimeType": mime,
+                            "blob": "AAAA"
+                        }
+                    }]}]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .expect_err("unsupported Office/OpenDocument families must return HTTP 400");
+        assert!(format!("{error:?}").contains("Office/OpenDocument"));
+    }
+
+    for suffix in [".docm", ".xlsm", ".pptm", ".dotx", ".odg"] {
+        let error = wire::gemini::GeminiWireParser::default()
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "contents": [{"role": "user", "parts": [{
+                        "type": "resource_link",
+                        "uri": format!("mcp://docs/report{suffix}")
+                    }]}]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .expect_err("Office/OpenDocument resource links must return HTTP 400");
+        assert!(format!("{error:?}").contains("resource_link"));
+    }
+}
+
+#[test]
+fn explicit_media_options_survive_all_supported_protocol_entries() {
+    use crate::wire::InboundParser;
+    use base64::Engine;
+    use gateway_ir::FlatBlock;
+
+    let headers = HeaderMap::new();
+    let bytes = native_office_fixture(
+        all_native_office_mimes()[0],
+        "Office options 中文 日本語 😀".as_bytes(),
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let document = json!({"startPage": 2, "endPage": 3, "contentLayers": ["PAGE_TEXT"]});
+    let spreadsheet = json!({"sheetIndex": 1, "visibleCells": "A1:B2", "contentLayers": ["DATA"]});
+    let video =
+        json!({"startOffset": "1s", "endOffset": "2s", "fps": 2.0, "contentLayers": ["AUDIO"]});
+    let audio = json!({"startOffset": "1s", "endOffset": "2s"});
+    let resolution = json!({"level": "MEDIA_RESOLUTION_HIGH"});
+    let processing = json!("STATIC");
+
+    let assert_options = |media: &gateway_ir::FlatMedia| {
+        let options = media.media_options.as_ref().expect("media options");
+        assert_eq!(options.document_metadata, Some(document.clone()));
+        assert_eq!(options.spreadsheet_metadata, Some(spreadsheet.clone()));
+        assert_eq!(options.audio_metadata, Some(audio.clone()));
+        assert_eq!(options.media_processing, Some(processing.clone()));
+        assert_eq!(media.media_resolution, Some(resolution.clone()));
+        let video_metadata = media.video_metadata.as_ref().expect("video metadata");
+        assert_eq!(video_metadata.start_offset.as_deref(), Some("1s"));
+        assert_eq!(video_metadata.end_offset.as_deref(), Some("2s"));
+        assert_eq!(
+            video_metadata.content_layers.as_deref(),
+            Some(["AUDIO".into()].as_slice())
+        );
+    };
+
+    let gemini = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [{
+                "inlineData": {"mimeType": all_native_office_mimes()[0], "data": encoded},
+                "documentMetadata": document,
+                "spreadsheetMetadata": spreadsheet,
+                "videoMetadata": video,
+                "audioMetadata": audio,
+                "mediaResolution": resolution,
+                "mediaProcessing": processing
+            }]}]}))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    let media = gemini
+        .items
+        .iter()
+        .find_map(|item| match &item.block {
+            FlatBlock::Media(media) => Some(media),
+            _ => None,
+        })
+        .expect("Gemini media");
+    assert_options(media);
+    assert!(wire::request_has_native_media_options(&gemini));
+
+    for (name, raw) in [
+        (
+            "anthropic",
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 32, "messages": [{"role": "user", "content": [{
+                "type": "document", "title": "report.docx", "source": {"type": "base64", "media_type": all_native_office_mimes()[0], "data": encoded},
+                "documentMetadata": document, "spreadsheetMetadata": spreadsheet, "videoMetadata": video,
+                "audioMetadata": audio, "mediaResolution": resolution, "mediaProcessing": processing
+            }]}]}),
+        ),
+        (
+            "chat",
+            json!({"model": "gpt-5", "messages": [{"role": "user", "content": [{
+                "type": "file", "file": {"file_data": format!("data:{};base64,{}", all_native_office_mimes()[0], encoded), "filename": "report.docx"},
+                "documentMetadata": document, "spreadsheetMetadata": spreadsheet, "videoMetadata": video,
+                "audioMetadata": audio, "mediaResolution": resolution, "mediaProcessing": processing
+            }]}]}),
+        ),
+        (
+            "responses",
+            json!({"model": "gpt-5", "input": [{"type": "message", "role": "user", "content": [{
+                "type": "input_file", "filename": "report.docx", "file_data": format!("data:{};base64,{}", all_native_office_mimes()[0], encoded),
+                "documentMetadata": document, "spreadsheetMetadata": spreadsheet, "videoMetadata": video,
+                "audioMetadata": audio, "mediaResolution": resolution, "mediaProcessing": processing
+            }]}]}),
+        ),
+    ] {
+        let parsed = match name {
+            "anthropic" => wire::anthropic::AnthropicWireParser
+                .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &headers),
+            "chat" => wire::openai_chat::OpenAiChatWireParser
+                .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &headers),
+            "responses" => wire::openai_responses::OpenAiResponsesWireParser
+                .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &headers),
+            _ => unreachable!(),
+        }
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let media = parsed
+            .items
+            .iter()
+            .find_map(|item| match &item.block {
+                FlatBlock::Media(media) => Some(media),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: media missing"));
+        assert_options(media);
+    }
+
+    let legacy_audio_video = wire::gemini::GeminiWireParser::default()
+        .parse_normalized(
+            &serde_json::to_vec(&json!({"contents": [{"role": "user", "parts": [{
+                "inlineData": {"mimeType": "video/mp4", "data": encoded},
+                "videoMetadata": video,
+                "audioMetadata": audio,
+                "mediaResolution": resolution,
+                "mediaProcessing": processing
+            }]}]}))
+            .unwrap(),
+            &headers,
+        )
+        .unwrap();
+    assert!(!wire::request_has_native_media_options(&legacy_audio_video));
 }
 
 #[test]

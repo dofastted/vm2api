@@ -5,6 +5,8 @@ use gateway_ir::{
 };
 use std::sync::Arc;
 
+mod media_options;
+
 #[test]
 fn gemini_native_keeps_pdf_inside_function_response_parts() {
     use crate::api_direct::GeminiApiDirectBuilder;
@@ -107,6 +109,7 @@ fn gemini_native_keeps_office_inside_function_response_parts() {
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -148,6 +151,7 @@ fn gemini_native_keeps_office_inside_function_response_parts() {
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }],
             is_error: false,
             loaded_tools: Vec::new(),
@@ -417,6 +421,7 @@ fn builder_fills_craggemini_envelope_tool_response_object_thinking_and_none_tool
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }],
             is_error: false,
             loaded_tools: Vec::new(),
@@ -3039,6 +3044,7 @@ fn compact_builder_strips_thinking_media_and_thinking_config_and_trims_oversized
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -3410,6 +3416,7 @@ fn gemini_crag_zero_mode_preserves_inline_image_and_image_generation_bridge() {
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }),
             block_boundary: true,
             cache_ttl: None,

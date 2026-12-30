@@ -67,6 +67,8 @@ pub struct WorkerAcpCapabilities {
     pub native_pdf_runtime_ready: Option<bool>,
     pub native_office_documents_v1: Option<bool>,
     pub native_office_documents_runtime_ready: Option<bool>,
+    pub native_media_options_v1: Option<bool>,
+    pub native_media_options_runtime_ready: Option<bool>,
 }
 
 impl WorkerAcpCapabilities {
@@ -94,6 +96,9 @@ impl WorkerAcpCapabilities {
             native_office_documents_v1: flag("native_office_documents_v1")
                 .or_else(|| flag("supports_office_documents")),
             native_office_documents_runtime_ready: flag("native_office_documents_runtime_ready"),
+            native_media_options_v1: flag("native_media_options_v1")
+                .or_else(|| flag("supports_media_options")),
+            native_media_options_runtime_ready: flag("native_media_options_runtime_ready"),
         }
     }
 
@@ -104,6 +109,8 @@ impl WorkerAcpCapabilities {
             && self.native_pdf_runtime_ready.is_none()
             && self.native_office_documents_v1.is_none()
             && self.native_office_documents_runtime_ready.is_none()
+            && self.native_media_options_v1.is_none()
+            && self.native_media_options_runtime_ready.is_none()
     }
 }
 
@@ -4508,6 +4515,18 @@ mod tests {
             native_office.native_office_documents_runtime_ready,
             Some(true)
         );
+        let native_media_options = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["supports_media_options"])),
+            Some(&serde_json::json!({
+                "native_media_options_runtime_ready": true,
+                "native_media_options_v1": true
+            })),
+        );
+        assert_eq!(native_media_options.native_media_options_v1, Some(true));
+        assert_eq!(
+            native_media_options.native_media_options_runtime_ready,
+            Some(true)
+        );
         let office_disabled = WorkerAcpCapabilities::from_worker_json(
             None,
             Some(&serde_json::json!({"native_office_documents_v1": false})),
@@ -4552,6 +4571,8 @@ mod tests {
                 native_pdf_runtime_ready: None,
                 native_office_documents_v1: None,
                 native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
     }
@@ -4636,6 +4657,8 @@ mod tests {
                 native_pdf_runtime_ready: None,
                 native_office_documents_v1: None,
                 native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
@@ -4714,6 +4737,8 @@ mod tests {
                 native_pdf_runtime_ready: None,
                 native_office_documents_v1: None,
                 native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
         // TTL cache: the second resolution does not re-probe the worker.
@@ -4828,6 +4853,8 @@ mod tests {
                 native_pdf_runtime_ready: None,
                 native_office_documents_v1: None,
                 native_office_documents_runtime_ready: None,
+                native_media_options_v1: None,
+                native_media_options_runtime_ready: None,
             })
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);

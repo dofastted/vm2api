@@ -466,8 +466,9 @@ const ALLOWED_PART_KEYS: &[&str] = &[
     "codeExecutionResult",
 ];
 
-/// Native Gemini / Google AI Plan additionally accept Part-level media hints. CRAGGemini rejects
-/// any part key outside [`ALLOWED_PART_KEYS`] with a 400, so these stay off the CRAG channel.
+/// Native Gemini / Google AI Plan and agy 1.6.1-capable CRAGGemini accept these Part-level media
+/// hints. An older CRAGGemini worker still uses [`ALLOWED_PART_KEYS`] and receives the historical
+/// filtered payload.
 const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
     "text",
     "inlineData",
@@ -480,7 +481,13 @@ const ALLOWED_PART_KEYS_NATIVE: &[&str] = &[
     "codeExecutionResult",
     "videoMetadata",
     "mediaResolution",
+    "documentMetadata",
+    "spreadsheetMetadata",
+    "audioMetadata",
+    "mediaProcessing",
 ];
+
+const ALLOWED_PART_KEYS_MEDIA_OPTIONS: &[&str] = ALLOWED_PART_KEYS_NATIVE;
 
 const ALLOWED_TOOL_KEYS: &[&str] = &[
     "functionDeclarations",
@@ -712,10 +719,16 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
         // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
-        let part_keys = if is_crag {
+        let crag_supports_media_options = draft
+            .passthrough()
+            .extra_fields
+            .get("native_media_options_v1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let part_keys = if is_crag && !crag_supports_media_options {
             ALLOWED_PART_KEYS
         } else {
-            ALLOWED_PART_KEYS_NATIVE
+            ALLOWED_PART_KEYS_MEDIA_OPTIONS
         };
         let push_part = |turns: &mut Vec<(String, Vec<Value>)>, role: &str, part: Value| {
             let clean_part = filter_allowed_keys(part, part_keys);
@@ -2002,10 +2015,35 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
             if let Some(fps) = &vm.fps {
                 out.insert("fps".to_owned(), Value::Number(fps.clone()));
             }
+            if let Some(layers) = &vm.content_layers {
+                out.insert(
+                    "contentLayers".to_owned(),
+                    Value::Array(
+                        layers
+                            .iter()
+                            .map(|layer| Value::String(layer.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
             obj.insert("videoMetadata".to_owned(), Value::Object(out));
         }
         if let Some(res) = &media.media_resolution {
             obj.insert("mediaResolution".to_owned(), res.clone());
+        }
+        if let Some(options) = &media.media_options {
+            if let Some(value) = &options.document_metadata {
+                obj.insert("documentMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.spreadsheet_metadata {
+                obj.insert("spreadsheetMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.audio_metadata {
+                obj.insert("audioMetadata".to_owned(), value.clone());
+            }
+            if let Some(value) = &options.media_processing {
+                obj.insert("mediaProcessing".to_owned(), value.clone());
+            }
         }
     }
     Some(part)
@@ -4269,6 +4307,7 @@ impl GeminiUpstreamEventDecoder {
                             citations: None,
                             video_metadata: None,
                             media_resolution: None,
+                            media_options: None,
                         },
                     });
                 }

@@ -122,6 +122,7 @@
     "native_av_min_agy_version": "1.5.27",
     "native_pdf_min_agy_version": "1.5.27",
     "native_office_documents_min_agy_version": "1.6.1",
+    "native_media_options_min_agy_version": "1.6.1",
     "allowed_inline_audio_mimes": [
       "audio/wav",
       "audio/mp3",

@@ -989,6 +989,7 @@ impl ResponsesUpstreamEventDecoder {
                         citations: None,
                         video_metadata: None,
                         media_resolution: None,
+                        media_options: None,
                     },
                 });
             }
