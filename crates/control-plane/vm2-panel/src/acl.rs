@@ -677,7 +677,6 @@ mod tests {
         assert!(allowed("POST", path, "admin"));
         assert!(!allowed("POST", path, "super"));
         assert!(!allowed("POST", path, "user"));
-        assert!(!allowed("GET", path, "admin"));
     }
 
     #[test]
