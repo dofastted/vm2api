@@ -1062,6 +1062,7 @@ impl FailoverRunner {
             gemini_transport_override,
             inbound_body_json,
             has_previous_response_id,
+            previous_response_expanded: previous_metadata.is_some(),
             input_audio,
             is_ephemeral_probe,
             has_stable_scheduler_session,
@@ -1111,7 +1112,11 @@ impl FailoverRunner {
             )
         };
         if model_family == ModelFamily::Openai
-            && let Some(field) = dispatch::siwc_request_capability_error(input_body, input_audio)
+            && let Some(field) = dispatch::siwc_request_capability_error(
+                input_body,
+                input_audio,
+                previous_metadata.is_some(),
+            )
         {
             let preview_req = build_acq_req(
                 &acq_req_ctx,

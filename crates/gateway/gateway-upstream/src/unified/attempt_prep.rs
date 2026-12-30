@@ -487,6 +487,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
     pub(super) inbound_body_json: &'a Value,
     pub(super) has_previous_response_id: bool,
+    pub(super) previous_response_expanded: bool,
     pub(super) input_audio: bool,
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_scheduler_session: bool,
@@ -1944,7 +1945,11 @@ impl FailoverRunner {
         let lower_model = acq.facts.requested_model.to_ascii_lowercase();
         let now_ms = self.engine().now_ms();
         if acq.model_family == ModelFamily::Openai
-            && siwc_request_requires_ordinary_codex(acq.inbound_body_json, acq.input_audio)
+            && siwc_request_requires_ordinary_codex(
+                acq.inbound_body_json,
+                acq.input_audio,
+                acq.previous_response_expanded,
+            )
         {
             for vm in self.fleet_store().list_vms() {
                 if vm.siwc_present

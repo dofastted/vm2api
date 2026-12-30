@@ -124,12 +124,22 @@ fn siwc_unsupported_capability(inbound: Option<&Value>, draft: &AttemptDraft) ->
     if let Some(media) = siwc_unsupported_media(draft) {
         return Some(media);
     }
-    if !draft.passthrough().responses_prev_expanded
-        && inbound.is_some_and(|body| body.get("previous_response_id").is_some())
-    {
-        return Some("previous_response_id".to_owned());
+    siwc_request_capability_error(inbound?, false, draft.passthrough().responses_prev_expanded)
+}
+
+fn siwc_input_contains_video(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(siwc_input_contains_video),
+        Value::Object(object) => {
+            object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "input_video" | "video" | "video_url"))
+                || object.contains_key("video_url")
+                || object.values().any(siwc_input_contains_video)
+        }
+        _ => false,
     }
-    siwc_unsupported_body_field(inbound?)
 }
 
 fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
@@ -160,15 +170,33 @@ fn siwc_unsupported_body_field(body: &Value) -> Option<String> {
                     })
                 })
         })
+        .or_else(|| {
+            body.get("input")
+                .is_some_and(siwc_input_contains_video)
+                .then(|| "input.video".to_owned())
+        })
 }
 
-pub(super) fn siwc_request_requires_ordinary_codex(body: &Value, input_audio: bool) -> bool {
-    input_audio || siwc_unsupported_body_field(body).is_some()
+pub(super) fn siwc_request_requires_ordinary_codex(
+    body: &Value,
+    input_audio: bool,
+    previous_response_expanded: bool,
+) -> bool {
+    input_audio
+        || (!previous_response_expanded && body.get("previous_response_id").is_some())
+        || siwc_unsupported_body_field(body).is_some()
 }
 
-pub(super) fn siwc_request_capability_error(body: &Value, input_audio: bool) -> Option<String> {
+pub(super) fn siwc_request_capability_error(
+    body: &Value,
+    input_audio: bool,
+    previous_response_expanded: bool,
+) -> Option<String> {
     if input_audio {
         return Some("input.audio".to_owned());
+    }
+    if !previous_response_expanded && body.get("previous_response_id").is_some() {
+        return Some("previous_response_id".to_owned());
     }
     siwc_unsupported_body_field(body)
 }
@@ -2184,10 +2212,16 @@ mod siwc_capability_tests {
                 "content": [{"type": "input_video", "video_url": "https://example.test/v.mp4"}]
             }]
         });
-        assert!(siwc_request_requires_ordinary_codex(&video, false));
+        assert!(siwc_request_requires_ordinary_codex(&video, false, false));
         assert!(siwc_request_requires_ordinary_codex(
             &json!({"previous_response_id":"resp_123"}),
-            false
+            false,
+            false,
+        ));
+        assert!(!siwc_request_requires_ordinary_codex(
+            &json!({"previous_response_id":"resp_123"}),
+            false,
+            true,
         ));
     }
 
