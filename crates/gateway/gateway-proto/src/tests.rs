@@ -6079,6 +6079,25 @@ fn normalize_claude_dotted_model_alias_maps_versions_and_preserves_non_claude() 
 }
 
 #[test]
+fn normalize_claude_dotted_model_alias_utf8_multibyte_does_not_panic() {
+    for input in ["claude/中文模型", "中文模型", "anthropic.中文模型名称"] {
+        assert_eq!(
+            normalize_claude_dotted_model_alias(input).as_ref(),
+            input,
+            "input={input}"
+        );
+    }
+    assert_eq!(
+        normalize_claude_dotted_model_alias("claude-opus-5.5").as_ref(),
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        normalize_claude_dotted_model_alias("anthropic.claude-opus-5.5").as_ref(),
+        "anthropic.claude-opus-5-5"
+    );
+}
+
+#[test]
 fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgical_env() {
     use crate::body_prep::{
         is_near_official_cc_section, strip_near_cc_prompts_and_identities,
