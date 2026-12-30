@@ -2407,6 +2407,45 @@ mod tests {
     }
 
     #[test]
+    fn sse_redactor_streams_large_incomplete_json_prefix_with_bounded_hold() {
+        const MAX_UNEMITTED_BYTES: usize = 16 * 1024;
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let input = format!(r#"{{"text":"{}"#, "x".repeat(200 * 1024));
+        let mut restorer = SseRedactionRestorer::new();
+        let mut received = 0;
+        let mut emitted = 0;
+        let mut assembled = String::new();
+
+        for chunk in input.as_bytes().chunks(4096) {
+            let chunk = std::str::from_utf8(chunk).expect("test chunks stay UTF-8");
+            received += chunk.len();
+            let piece = restorer.push_chunk(chunk, &id_map);
+            emitted += piece.len();
+            assembled.push_str(&piece);
+            assert!(
+                received.saturating_sub(emitted) <= MAX_UNEMITTED_BYTES,
+                "held {} bytes after delta, limit {MAX_UNEMITTED_BYTES}",
+                received.saturating_sub(emitted)
+            );
+        }
+
+        assembled.push_str(&restorer.flush(&id_map));
+        assert_eq!(assembled, input);
+    }
+
+    #[test]
+    fn sse_redactor_without_mapping_passes_each_delta_immediately() {
+        let id_map = AttemptIdMap::default();
+        let mut restorer = SseRedactionRestorer::new();
+        for chunk in [r#"{"path":"/tmp/part"#, r#"ial"}"#, " tail"] {
+            assert_eq!(restorer.push_chunk(chunk, &id_map), chunk);
+        }
+        assert!(restorer.flush(&id_map).is_empty());
+    }
+
+    #[test]
     fn p2_json_value_redaction_roundtrip_and_fail_closed() {
         let mut id_map = AttemptIdMap::new();
         let mut val = serde_json::json!({
