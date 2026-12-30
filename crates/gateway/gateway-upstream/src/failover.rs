@@ -1536,9 +1536,11 @@ pub fn emit_sideband_observability(
                 error_class: error_class.map(str::to_owned),
                 summary_json,
                 inbound_body_json: if session_key.is_some_and(|s| s.starts_with("audio-probe-")) {
-                    crate::codex_degraded::redact_probe_audio(body)
+                    crate::debug_log::redact_pdf_payloads(
+                        &crate::codex_degraded::redact_probe_audio(body),
+                    )
                 } else {
-                    body.clone()
+                    crate::debug_log::redact_pdf_payloads(body)
                 },
                 created_at: row.created_at.clone(),
             });

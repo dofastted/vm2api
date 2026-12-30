@@ -9,10 +9,11 @@ pub mod openai_responses;
 
 use bytes::{Bytes, BytesMut};
 use gateway_ir::{
-    CollectedFlatResponse, FlatStreamEvent, IrError, NormalizedFlatRequest, RoutingFacts,
-    WireProtocol,
+    CollectedFlatResponse, FlatBlock, FlatMedia, FlatStreamEvent, IrError, MediaKind, MediaSource,
+    NormalizedFlatRequest, RoutingFacts, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
+use serde_json::{Map, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -99,8 +100,310 @@ pub trait InboundParser: Send + Sync {
     ) -> Result<NormalizedFlatRequest, WireError> {
         let mut req = self.parse(raw, headers)?;
         req.after_parse();
+        if self.wire_protocol() == WireProtocol::Gemini {
+            validate_inline_pdf_request(&mut req)?;
+        }
         Ok(req)
     }
+}
+
+const INLINE_PDF_ITEM_LIMIT: usize = 20 * 1024 * 1024;
+const INLINE_PDF_TURN_LIMIT: usize = 30 * 1024 * 1024;
+
+/// Converts a complete ACP/MCP resource block carrying an inline PDF into the canonical media form.
+/// Unknown or incomplete resource blocks remain available to the caller's protocol parser.
+pub(crate) fn parse_inline_document_resource(
+    obj: &Map<String, Value>,
+) -> Result<Option<FlatMedia>, WireError> {
+    if obj.get("type").and_then(Value::as_str) != Some("resource") {
+        return Ok(None);
+    }
+    let Some(resource) = obj.get("resource").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let mime = resource
+        .get("mimeType")
+        .or_else(|| resource.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(mime) = mime else {
+        return Ok(None);
+    };
+    if !mime.eq_ignore_ascii_case("application/pdf") {
+        return Ok(None);
+    }
+    let Some(blob) = resource.get("blob").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let uri = resource
+        .get("uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let filename = resource
+        .get("filename")
+        .or_else(|| obj.get("filename"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            uri.as_deref().and_then(|raw| {
+                raw.rsplit('/').next().and_then(|name| {
+                    let name = name.split(['?', '#']).next().unwrap_or(name).trim();
+                    (!name.is_empty()).then(|| name.to_owned())
+                })
+            })
+        });
+    Ok(Some(FlatMedia {
+        kind: MediaKind::Document,
+        media_type: "application/pdf".into(),
+        source: MediaSource::Base64 {
+            data: blob.to_owned(),
+        },
+        detail: None,
+        filename,
+        context: uri,
+        citations: None,
+        video_metadata: None,
+        media_resolution: None,
+    }))
+}
+
+fn resource_link_points_to_pdf(obj: &Map<String, Value>) -> bool {
+    let mime = obj
+        .get("mimeType")
+        .or_else(|| obj.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if mime.is_some_and(|value| value.eq_ignore_ascii_case("application/pdf")) {
+        return true;
+    }
+    obj.get("uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|uri| uri.split(['?', '#']).next())
+        .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".pdf"))
+}
+
+/// Applies the strict inline-PDF rejection rules only to Gemini's native media path.
+pub(crate) fn parse_gemini_inline_document_resource(
+    obj: &Map<String, Value>,
+) -> Result<Option<FlatMedia>, WireError> {
+    match obj.get("type").and_then(Value::as_str) {
+        Some("resource_link") => {
+            if resource_link_points_to_pdf(obj) {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF resource_link references are not supported"
+                        .to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+        Some("resource") => {
+            let Some(resource) = obj.get("resource").and_then(Value::as_object) else {
+                return Ok(None);
+            };
+            let mime = resource
+                .get("mimeType")
+                .or_else(|| resource.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let Some(mime) = mime else {
+                if resource.contains_key("blob") {
+                    return Err(WireError::InvalidRequest(
+                        "unsupported_media_type: inline PDF resource must declare mimeType"
+                            .to_owned(),
+                    ));
+                }
+                return Ok(None);
+            };
+            if !mime.eq_ignore_ascii_case("application/pdf") {
+                return Ok(None);
+            }
+            if resource.get("blob").and_then(Value::as_str).is_none() {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: inline PDF resource must include blob".to_owned(),
+                ));
+            }
+            parse_inline_document_resource(obj)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn is_pdf_media(media: &FlatMedia) -> bool {
+    media.kind == MediaKind::Document
+        && media
+            .media_type
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+}
+
+fn has_exact_pdf_encrypt_token(bytes: &[u8]) -> bool {
+    const TOKEN: &[u8] = b"/Encrypt";
+    bytes.windows(TOKEN.len()).enumerate().any(|(idx, window)| {
+        window == TOKEN
+            && bytes
+                .get(idx + TOKEN.len())
+                .is_none_or(|next| !is_pdf_name_char(*next))
+    })
+}
+
+fn is_pdf_name_char(byte: u8) -> bool {
+    !matches!(
+        byte,
+        0 | 9
+            | 10
+            | 12
+            | 13
+            | 32
+            | b'('
+            | b')'
+            | b'<'
+            | b'>'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'/'
+            | b'%'
+    )
+}
+
+/// Validates and compacts every inline Gemini PDF after protocol parsing, including attachments
+/// nested in tool results. The compacted base64 remains byte-identical after decoding upstream.
+pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<(), WireError> {
+    use base64::Engine;
+
+    const MAX_ENCODED_ITEM_LEN: usize = INLINE_PDF_ITEM_LIMIT.div_ceil(3) * 4;
+    let mut total = 0usize;
+    for item in &mut req.items {
+        let attachments = match &mut item.block {
+            FlatBlock::Media(media) => std::slice::from_mut(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_mut_slice(),
+            _ => continue,
+        };
+        for media in attachments {
+            if !is_pdf_media(media) {
+                continue;
+            }
+            let MediaSource::Base64 { data } = &mut media.source else {
+                continue;
+            };
+            let has_ascii_whitespace = data.bytes().any(|byte| byte.is_ascii_whitespace());
+            let compact = has_ascii_whitespace.then(|| {
+                data.bytes()
+                    .filter(|byte| !byte.is_ascii_whitespace())
+                    .map(char::from)
+                    .collect::<String>()
+            });
+            let encoded = compact.as_deref().unwrap_or(data.as_str());
+            if encoded.len() > MAX_ENCODED_ITEM_LEN {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF exceeds the 20 MiB per-item limit".to_owned(),
+                ));
+            }
+            if encoded.is_empty()
+                || encoded.len() % 4 != 0
+                || encoded.bytes().any(|byte| {
+                    !matches!(
+                        byte,
+                        b'A'..=b'Z'
+                            | b'a'..=b'z'
+                            | b'0'..=b'9'
+                            | b'+'
+                            | b'/'
+                            | b'='
+                    )
+                })
+            {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF data must be standard base64".to_owned(),
+                ));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| {
+                    WireError::InvalidRequest(
+                        "unsupported_media_type: PDF data must be standard base64".to_owned(),
+                    )
+                })?;
+            if decoded.len() > INLINE_PDF_ITEM_LIMIT {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF exceeds the 20 MiB per-item limit".to_owned(),
+                ));
+            }
+            total = total.saturating_add(decoded.len());
+            if total > INLINE_PDF_TURN_LIMIT {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDFs exceed the 30 MiB per-turn limit".to_owned(),
+                ));
+            }
+            let trimmed_end = decoded
+                .iter()
+                .rposition(|byte| !byte.is_ascii_whitespace())
+                .map_or(0, |idx| idx + 1);
+            if !decoded.starts_with(b"%PDF-") || !decoded[..trimmed_end].ends_with(b"%%EOF") {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: PDF must have a %PDF- header and %%EOF trailer"
+                        .to_owned(),
+                ));
+            }
+            if has_exact_pdf_encrypt_token(&decoded) {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: encrypted PDF documents are not supported".to_owned(),
+                ));
+            }
+            if let Some(compact) = compact {
+                *data = compact;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether a normalized request contains an inline PDF that must use the native path.
+pub fn request_has_inline_pdf(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments
+            .iter()
+            .any(|media| is_pdf_media(media) && matches!(&media.source, MediaSource::Base64 { .. }))
+    })
+}
+
+/// Returns whether any canonical media item is a PDF, including remote and file-ID references.
+pub fn request_has_pdf_media(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(is_pdf_media)
+    })
+}
+
+pub fn request_has_non_inline_pdf(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            is_pdf_media(media) && !matches!(&media.source, MediaSource::Base64 { .. })
+        })
+    })
 }
 
 /// Step 5 streaming SSE/chunk encoder (converts canonical `FlatStreamEvent` into client wire frames).
