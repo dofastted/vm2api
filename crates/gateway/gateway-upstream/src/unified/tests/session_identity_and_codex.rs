@@ -2844,6 +2844,73 @@ async fn mixed_pool_routes_siwc_unsupported_fields_to_ordinary_codex_without_coo
 }
 
 #[tokio::test]
+async fn sticky_siwc_session_excludes_bound_slot_for_unsupported_fields() {
+    let siwc_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sticky-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let ordinary_body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sticky-ordinary\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n";
+    let (siwc_url, siwc_captured, siwc_server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::OK,
+        "text/event-stream",
+        siwc_body,
+    )])
+    .await;
+    let (ordinary_url, ordinary_captured, ordinary_server) = spawn_siwc_responses_proxy(vec![(
+        StatusCode::OK,
+        "text/event-stream",
+        ordinary_body,
+    )])
+    .await;
+    let logs = Arc::new(super::support::CaptureLogSink::new());
+    let (runner, api_key, _) = codex_mixed_slot_runner_with_stores(
+        siwc_url.clone(),
+        ordinary_url.clone(),
+        Arc::new(scheduler_core::SystemClock),
+        json!({
+            "failover": {"max_account_switches": 0, "max_total_attempts": 1},
+            "pool": {"session_affinity_first": true},
+            "codex": {"upstream_transport": "http"}
+        }),
+        Arc::new(QaTestAuthStore),
+        logs,
+    );
+    let provider = Arc::new(FakeSiwcProvider {
+        proxy_url: siwc_url,
+        reports: Arc::new(Mutex::new(Vec::new())),
+    });
+    let runner = runner.with_siwc_provider(provider);
+    runner
+        .api_direct_client()
+        .set_siwc_endpoint_override(format!("{ordinary_url}/v1/responses"));
+    prefer_codex_slot_a(runner.engine());
+
+    let mut first = siwc_unified_request(&api_key, "sticky-siwc-first", true, false);
+    let mut first_body: Value = serde_json::from_slice(&first.raw_body).unwrap();
+    first_body["prompt_cache_key"] = json!("sticky-siwc-session");
+    first.raw_body = Bytes::from(serde_json::to_vec(&first_body).unwrap());
+    let first = runner.execute_unified(first).await.unwrap();
+    let first_response = match first {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected first SIWC stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&first_response).contains("resp-sticky-siwc"));
+
+    let mut second = siwc_unified_request(&api_key, "sticky-siwc-second", true, false);
+    let mut second_body: Value = serde_json::from_slice(&second.raw_body).unwrap();
+    second_body["prompt_cache_key"] = json!("sticky-siwc-session");
+    second_body["temperature"] = json!(0.2);
+    second.raw_body = Bytes::from(serde_json::to_vec(&second_body).unwrap());
+    let second = runner.execute_unified(second).await.unwrap();
+    let second_response = match second {
+        UnifiedExecutionOutcome::Stream(response) => collect_siwc_stream(response).await,
+        other => panic!("expected ordinary Codex stream, got {other:?}"),
+    };
+    assert!(String::from_utf8_lossy(&second_response).contains("resp-sticky-ordinary"));
+    assert_eq!(siwc_captured.lock().unwrap().len(), 1);
+    assert_eq!(ordinary_captured.lock().unwrap().len(), 1);
+    siwc_server.abort();
+    ordinary_server.abort();
+}
+
+#[tokio::test]
 async fn siwc_only_pool_returns_capability_error_without_attempting_a_slot() {
     let (proxy_url, captured, server) = spawn_siwc_responses_proxy(Vec::new()).await;
     let logs = Arc::new(super::support::CaptureLogSink::new());
