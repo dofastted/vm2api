@@ -2101,7 +2101,10 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod siwc_capability_tests {
-    use super::{normalize_siwc_tool_transport, siwc_unsupported_body_field};
+    use super::{
+        normalize_siwc_tool_transport, siwc_request_requires_ordinary_codex,
+        siwc_unsupported_body_field,
+    };
     use serde_json::json;
 
     #[test]
@@ -2170,6 +2173,22 @@ mod siwc_capability_tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn requires_ordinary_codex_for_video_input_and_unexpanded_previous_response() {
+        let video = json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_video", "video_url": "https://example.test/v.mp4"}]
+            }]
+        });
+        assert!(siwc_request_requires_ordinary_codex(&video, false));
+        assert!(siwc_request_requires_ordinary_codex(
+            &json!({"previous_response_id":"resp_123"}),
+            false
+        ));
     }
 
     #[test]
