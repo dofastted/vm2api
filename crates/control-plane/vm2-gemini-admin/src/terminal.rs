@@ -133,6 +133,8 @@ pub const OAUTH_ISSUES: &[&str] = &[
     "gemini_ipv4_forwarding_unavailable",
     "gemini_sandbox_apparmor_restricted",
     "gemini_sandbox_unavailable",
+    "gemini_crag_host_dir_permission_denied",
+    "gemini_crag_host_dir_missing",
 ];
 
 /// The panel's resolver (`createGeminiTerminal({ proxyPool, geminiOwnersRepo, callHost })`).

@@ -388,6 +388,15 @@ impl SlotSync for NoSlotSync {}
 pub trait GeminiSubscriptionApi: Send + Sync {
     /// `ensureEnvironmentSeat(id, { env }).catch(() => ({ bound: false })).bound`.
     async fn ensure_environment_seat(&self, env_id: &str, env: &Value) -> bool;
+    /// Like `ensure_environment_seat`, returning `(bound, optional_error_code)` so callers
+    /// (such as onboarding) can distinguish host/sandbox/mount failures from seat exhaustion.
+    async fn ensure_environment_seat_detail(
+        &self,
+        env_id: &str,
+        env: &Value,
+    ) -> (bool, Option<String>) {
+        (self.ensure_environment_seat(env_id, env).await, None)
+    }
     /// `releaseEnvironment(id, { ignoreMissing, deferOnFailure })`.
     async fn release_environment(
         &self,

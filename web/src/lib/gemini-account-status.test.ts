@@ -216,6 +216,22 @@ describe('Gemini account presentation', () => {
     expect(geminiInferenceErrorAction('gemini_sandbox_unavailable')).toContain(
       'bubblewrap'
     )
+    expect(
+      geminiHostBlocker(candidate, {
+        available: true,
+        payload_state: 'installed',
+        oauth_runtime_issue: 'gemini_crag_host_dir_permission_denied',
+      })
+    ).toBe('宿主沙箱无权访问 CRAGGemini 公共授权目录')
+    expect(
+      geminiInferenceErrorLabel('gemini_crag_host_dir_permission_denied')
+    ).toBe('宿主沙箱无权访问 CRAGGemini 公共授权目录')
+    expect(
+      geminiInferenceErrorAction('gemini_crag_host_dir_permission_denied')
+    ).toContain('0700')
+    expect(geminiInferenceErrorLabel('gemini_crag_host_dir_missing')).toBe(
+      '宿主 CRAGGemini 公共授权目录缺失'
+    )
   })
 
   it('keeps the persisted model result when host inference expires', () => {

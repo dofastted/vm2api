@@ -818,6 +818,28 @@ def test_seat_unavailable_and_empty_models_fail_without_touching_credential():
             assert res["onboarding"]["steps"]["init"]["error_code"] == "gemini_onboarding_seat_unavailable"
             assert host.environments[ENV_ID]["profile"] == PROFILE_A
 
+            # Non-seat host/mount errors supplied by control plane must NOT be overwritten
+            # with gemini_onboarding_seat_unavailable even in crag_subscription mode.
+            host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            with patch.object(host_mod, "read_account") as read:
+                res_perm = host.request(
+                    "onboarding-step",
+                    step_body(
+                        "init",
+                        seat={
+                            "bound": False,
+                            "error_code": "gemini_crag_host_dir_permission_denied",
+                            "error_message": "host public license dir unreadable",
+                        },
+                    ),
+                )
+                read.assert_not_called()
+            assert res_perm["onboarding"]["steps"]["init"]["error_code"] == "gemini_crag_host_dir_permission_denied"
+            assert res_perm["onboarding"]["steps"]["init"]["error_message"] == "host public license dir unreadable"
+
             # Skip to probe_models via a successful init, then an empty model list.
             host.request(
                 "onboarding-reset",

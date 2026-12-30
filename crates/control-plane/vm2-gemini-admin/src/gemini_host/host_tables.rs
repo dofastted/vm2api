@@ -348,6 +348,16 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         "宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程；请前往「设置 → Gemini 维护」诊断宿主并检查宿主服务日志",
     ),
     (
+        "gemini_crag_host_dir_permission_denied",
+        503,
+        "宿主机 Gemini 沙箱无法访问 CRAGGemini 公共授权目录（权限不足或上级目录不可遍历）；请保持 data 与 private 目录私有权限，同步新版 Gemini 宿主脚本或前往「设置 → Gemini 维护」诊断修复",
+    ),
+    (
+        "gemini_crag_host_dir_missing",
+        503,
+        "宿主机 CRAGGemini 公共授权目录缺失或路径无效；请检查 Gemini 宿主配置与订阅存储目录，或前往「设置 → Gemini 维护」诊断修复",
+    ),
+    (
         "gemini_host_resource_exhausted",
         503,
         "宿主机文件描述符耗尽（EMFILE/ENFILE），Gemini 许可进程无法启动；请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。",
@@ -616,6 +626,8 @@ pub const AUTH_STAGE_CODES: &[&str] = &[
     "gemini_egress_setup_failed",
     "gemini_sandbox_apparmor_restricted",
     "gemini_sandbox_unavailable",
+    "gemini_crag_host_dir_permission_denied",
+    "gemini_crag_host_dir_missing",
 ];
 
 pub fn host_error(code: &str) -> Option<(u16, &'static str)> {
