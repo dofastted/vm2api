@@ -476,6 +476,7 @@ fn extract_or_fold_user_data_urls<'a>(
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
                 buf.push_str(&format!(
                     "[inline {mime} data attached as media #{media_num}]"
