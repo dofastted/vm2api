@@ -701,6 +701,11 @@ impl CragGeminiClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_local_lease_loss_after_for_test(&self, after: Option<Duration>) {
+        self.turns.set_local_lease_loss_after_for_test(after);
+    }
+
     pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
         self.direct_dialer.as_ref()
     }

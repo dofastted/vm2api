@@ -2509,8 +2509,8 @@ impl FailoverRunner {
                             let gemini_session_busy_info = gemini_turn_meta.session_turn_busy;
                             let gemini_session_turn_busy = gemini_session_busy_info.is_some();
                             let gemini_abort_outcome = gemini_turn_meta.abort_outcome;
-                            let gemini_session_lock_retained =
-                                gemini_abort_outcome.is_some_and(|o| o.lease_retained);
+                            let gemini_abort_stops_failover =
+                                gemini_abort_outcome.is_some_and(|o| o.must_stop_failover());
                             if target_channel == TargetChannel::GeminiCrag {
                                 if let Some(busy) = gemini_session_busy_info {
                                     diagnostics.error_details.insert(
@@ -2586,7 +2586,7 @@ impl FailoverRunner {
                                                 code: orig.code.clone(),
                                                 message: orig.message.clone(),
                                                 status: orig.http_status,
-                                                retryable: !gemini_session_lock_retained,
+                                                retryable: !gemini_abort_stops_failover,
                                                 is_context_length_exceeded: false,
                                             },
                                             if orig.is_timeout {
@@ -2604,7 +2604,7 @@ impl FailoverRunner {
                                                 code: code.clone(),
                                                 message: message.clone(),
                                                 status: http_status,
-                                                retryable: !gemini_session_lock_retained,
+                                                retryable: !gemini_abort_stops_failover,
                                                 is_context_length_exceeded: false,
                                             },
                                             base_error_class,
@@ -2625,7 +2625,7 @@ impl FailoverRunner {
                                             code: code.clone(),
                                             message: message.clone(),
                                             status: http_status,
-                                            retryable: !gemini_session_lock_retained,
+                                            retryable: !gemini_abort_stops_failover,
                                             is_context_length_exceeded: false,
                                         },
                                         base_error_class,
@@ -5247,8 +5247,8 @@ impl FailoverRunner {
                             } else {
                                 None
                             };
-                            let gemini_lock_retained =
-                                gemini_abort_outcome.is_some_and(|o| o.lease_retained);
+                            let gemini_abort_stops_failover =
+                                gemini_abort_outcome.is_some_and(|o| o.must_stop_failover());
                             if let Some(outcome) = gemini_abort_outcome {
                                 diagnostics.error_details.insert(
                                     "gemini_cancel_confirmed".to_owned(),
@@ -5269,16 +5269,18 @@ impl FailoverRunner {
                                             Value::from(reason),
                                         );
                                     }
-                                    diagnostics.error_details.insert(
-                                        "gemini_submission_uncertain".to_owned(),
-                                        Value::Bool(true),
-                                    );
                                     if let Some(sec) = outcome.retry_after_sec() {
                                         diagnostics.error_details.insert(
                                             "gemini_retry_after_sec".to_owned(),
                                             Value::from(sec),
                                         );
                                     }
+                                }
+                                if outcome.must_stop_failover() {
+                                    diagnostics.error_details.insert(
+                                        "gemini_submission_uncertain".to_owned(),
+                                        Value::Bool(true),
+                                    );
                                     force_non_retryable = true;
                                 }
                             }
@@ -5338,7 +5340,7 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
                             }
-                            if gemini_lock_retained {
+                            if gemini_abort_stops_failover {
                                 pending.client_retry_after_sec =
                                     gemini_abort_outcome.and_then(|o| o.retry_after_sec());
                                 pending.scheduler_signature =
@@ -6437,8 +6439,8 @@ impl FailoverRunner {
                             } else {
                                 None
                             };
-                            let gemini_lock_retained =
-                                gemini_abort_outcome.is_some_and(|o| o.lease_retained);
+                            let gemini_abort_stops_failover =
+                                gemini_abort_outcome.is_some_and(|o| o.must_stop_failover());
                             if let Some(outcome) = gemini_abort_outcome {
                                 diagnostics.error_details.insert(
                                     "gemini_cancel_confirmed".to_owned(),
@@ -6459,16 +6461,18 @@ impl FailoverRunner {
                                             Value::from(reason),
                                         );
                                     }
-                                    diagnostics.error_details.insert(
-                                        "gemini_submission_uncertain".to_owned(),
-                                        Value::Bool(true),
-                                    );
                                     if let Some(sec) = outcome.retry_after_sec() {
                                         diagnostics.error_details.insert(
                                             "gemini_retry_after_sec".to_owned(),
                                             Value::from(sec),
                                         );
                                     }
+                                }
+                                if outcome.must_stop_failover() {
+                                    diagnostics.error_details.insert(
+                                        "gemini_submission_uncertain".to_owned(),
+                                        Value::Bool(true),
+                                    );
                                     force_non_retryable = true;
                                 }
                             }
@@ -6551,7 +6555,7 @@ impl FailoverRunner {
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
                             }
-                            if gemini_lock_retained {
+                            if gemini_abort_stops_failover {
                                 pending.client_retry_after_sec =
                                     gemini_abort_outcome.and_then(|o| o.retry_after_sec());
                                 pending.scheduler_signature =

@@ -1817,7 +1817,7 @@ pub(super) fn render_pending_terminal_response(
             "google_ai_plan_rate_limit" | "google_ai_plan_daily_limit"
         )
         || (pending.scheduler_signature.as_deref() == Some("gemini_submission_uncertain")
-            && pending.client_retry_after_sec.is_some());
+            && !pending.canonical.retryable);
     if matches!(client, std::borrow::Cow::Borrowed(_))
         && !keeps_gateway_wording
         && is_capacity_exhaustion_failure(pending)

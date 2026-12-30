@@ -41,6 +41,16 @@ pub(crate) struct TurnAbortOutcome {
 }
 
 impl TurnAbortOutcome {
+    /// True when failover / same-account retry MUST stop on this hop:
+    /// - Cancellation was not confirmed (`!confirmed`): upstream may still be executing the
+    ///   submitted turn, so switching accounts or retrying risks duplicate inference/billing
+    ///   even when no session lease is retained (stateless requests or expired/lost lease).
+    /// - Or a shared session lease remains retained (`lease_retained`, including
+    ///   `release_unconfirmed`), so a next hop on the same session would collide with the lock.
+    pub(crate) fn must_stop_failover(&self) -> bool {
+        !self.confirmed || self.lease_retained
+    }
+
     pub(crate) fn retry_after_sec(&self) -> Option<u64> {
         self.lease_retained
             .then(|| self.remaining_ttl.map(ceil_secs_at_least_one).unwrap_or(1))
@@ -108,6 +118,8 @@ pub(crate) struct TurnPool {
     local: Arc<Mutex<HashMap<String, LocalLeaseState>>>,
     #[cfg(test)]
     ttl_override: Arc<Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    force_local_lease_loss_after: Arc<Mutex<Option<Duration>>>,
 }
 
 enum Lease {
@@ -123,7 +135,19 @@ impl Lease {
         ttl: Duration,
         mut since: Instant,
         last_renewed_at: &Mutex<Instant>,
+        #[cfg(test)] force_local_loss_after: Option<Duration>,
     ) {
+        #[cfg(test)]
+        if let (Self::Local(active), Some(loss_after)) = (self, force_local_loss_after)
+            && !keys.is_empty()
+        {
+            tokio::time::sleep(loss_after).await;
+            let mut active = active.lock();
+            for key in keys {
+                active.remove(key);
+            }
+            return;
+        }
         let Self::Shared(cache, owner) = self else {
             return std::future::pending().await;
         };
@@ -190,13 +214,21 @@ impl Lease {
             Self::None => (false, None, None),
             Self::Local(active) => {
                 let expires_at = Instant::now() + ttl;
+                let mut any_retained = false;
                 {
                     let mut active = active.lock();
                     for key in keys {
-                        active.insert(key.clone(), LocalLeaseState::Quarantined { expires_at });
+                        if matches!(active.get(key), Some(LocalLeaseState::Active)) {
+                            active.insert(key.clone(), LocalLeaseState::Quarantined { expires_at });
+                            any_retained = true;
+                        }
                     }
                 }
-                (true, Some(ttl), Some(expires_at))
+                if any_retained {
+                    (true, Some(ttl), Some(expires_at))
+                } else {
+                    (false, None, None)
+                }
             }
             Self::Shared(cache, owner) => {
                 let mark = cache.gemini_turn_quarantine_lease(keys, owner);
@@ -349,6 +381,11 @@ impl TurnPool {
         *self.ttl_override.lock() = Some(ttl);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_local_lease_loss_after_for_test(&self, after: Option<Duration>) {
+        *self.force_local_lease_loss_after.lock() = after;
+    }
+
     fn effective_ttl(&self) -> Duration {
         #[cfg(test)]
         if let Some(ttl) = *self.ttl_override.lock() {
@@ -482,12 +519,21 @@ impl TurnPool {
         let (session_done_tx, session_released) = oneshot::channel();
         let target = TurnTarget::default();
         let submission = target.clone();
+        #[cfg(test)]
+        let force_local_loss_after = *self.force_local_lease_loss_after.lock();
         let task = tokio::spawn(async move {
             let last_renewed_at = Mutex::new(since);
             let complete = tokio::select! {
                 biased;
                 result = finished => result.is_ok(),
-                () = lease.keep_alive(&all_keys, ttl, since, &last_renewed_at) => {
+                () = lease.keep_alive(
+                    &all_keys,
+                    ttl,
+                    since,
+                    &last_renewed_at,
+                    #[cfg(test)]
+                    force_local_loss_after,
+                ) => {
                     let _ = notify.send(());
                     false
                 }
@@ -874,7 +920,7 @@ mod tests {
         let stale_renewed = Mutex::new(Instant::now());
         timeout(
             ttl,
-            stale.keep_alive(&resources, ttl, Instant::now(), &stale_renewed),
+            stale.keep_alive(&resources, ttl, Instant::now(), &stale_renewed, None),
         )
         .await
         .unwrap();
@@ -1217,6 +1263,7 @@ mod tests {
         assert!(confirmed_out.confirmed);
         assert!(!confirmed_out.timed_out);
         assert!(!confirmed_out.lease_retained);
+        assert!(!confirmed_out.must_stop_failover());
         assert_eq!(confirmed_out.retry_after_sec(), None);
         assert_eq!(confirmed_out.lock_reason(), None);
 
@@ -1243,6 +1290,7 @@ mod tests {
         assert!(!unconfirmed_out.confirmed);
         assert!(!unconfirmed_out.timed_out);
         assert!(unconfirmed_out.lease_retained);
+        assert!(unconfirmed_out.must_stop_failover());
         assert!(unconfirmed_out.remaining_ttl.is_some());
         assert_eq!(unconfirmed_out.retry_after_sec(), Some(1));
         assert_eq!(
@@ -1269,12 +1317,14 @@ mod tests {
             .complete()
             .await;
 
-        // 4) Stateless (empty session keys) unconfirmed cancel reports `lease_retained = false`.
+        // 4) Stateless (empty session keys) unconfirmed cancel reports `lease_retained = false`
+        //    and `retry_after_sec() = None`, yet MUST still stop failover (`!confirmed`).
         let stateless_guard = pool.claim_session_keys(Vec::new()).await.unwrap();
         stateless_guard.target.arm(async { false }).unwrap();
         let stateless_out = stateless_guard.abort_for_failover().await;
         assert!(!stateless_out.confirmed);
         assert!(!stateless_out.lease_retained);
+        assert!(stateless_out.must_stop_failover());
         assert_eq!(stateless_out.retry_after_sec(), None);
         assert_eq!(stateless_out.lock_reason(), None);
 
@@ -1297,6 +1347,7 @@ mod tests {
             lease_retained: true,
             remaining_ttl: Some(Duration::from_secs(42)),
         };
+        assert!(release_unconf.must_stop_failover());
         assert_eq!(release_unconf.lock_reason(), Some("release_unconfirmed"));
         assert_eq!(release_unconf.retry_after_sec(), Some(42));
     }

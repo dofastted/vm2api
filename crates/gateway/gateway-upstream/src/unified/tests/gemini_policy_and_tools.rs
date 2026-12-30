@@ -8866,17 +8866,96 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
         );
     }
 
-    // Case 7: Stateless request (no shared session lock key) with 502 + unconfirmed cancel ->
-    // preserves failover to genv-b without hitting any shared lock, excludes genv-a, settles once!
-    {
+    // Case 7: Stateless request (no shared session lock key):
+    // 7a) 502 (normal AND `pool_capacity_exhausted`) + unconfirmed cancel -> MUST stop on hop 1
+    //     (never fail over to genv-b because upstream may still be executing), preserve first real
+    //     502 error, emit NO fabricated Retry-After header (since no lock was retained), zero billing.
+    // 7b) 502 + confirmed cancel -> immediately fails over to genv-b, succeeds 200 OK, settles once.
+    // 7c) Pre-commit disconnect / empty 200 EOF + unconfirmed cancel (stream & non-stream) -> stops
+    //     on hop 1 with 502, NO fabricated Retry-After, zero billing; confirmed -> fails over, settles once.
+    // 7d) Local first-byte timeout (`504 first_byte_timeout`) + unconfirmed cancel -> stops on hop 1
+    //     with 504, NO fabricated Retry-After, zero billing.
+    for mode in [
+        MockSlotAMode::BadGateway502,
+        MockSlotAMode::BadGateway502PoolCapacity,
+    ] {
+        for stream_flag in [true, false] {
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: false,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, engine, _gemini_client, billing, usage, attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-stateless-unconf-{stream_flag}"),
+                    None,
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!(
+                    "stateless 502 + unconfirmed cancel must stop on hop 1 (stream={stream_flag})"
+                );
+            };
+            let body_text = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status,
+                StatusCode::BAD_GATEWAY,
+                "stateless unconfirmed cancel must preserve real 502 (stream={stream_flag}): {body_text}"
+            );
+            assert!(
+                resp.headers.get(http::header::RETRY_AFTER).is_none(),
+                "stateless unconfirmed cancel with no retained lock must NOT fabricate Retry-After: {:?}",
+                resp.headers.get(http::header::RETRY_AFTER)
+            );
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0,
+                "stateless unconfirmed cancel must not fail over to genv-b"
+            );
+            {
+                let rows = attempts.lock().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].action.as_deref(), Some("stop"));
+                let details = rows[0].error_details_json.as_deref().unwrap_or("");
+                assert!(
+                    details.contains("\"gemini_cancel_confirmed\":false")
+                        && details.contains("\"gemini_session_lock_retained\":false")
+                        && !details.contains("gemini_retry_after_sec"),
+                    "stateless unconfirmed diagnostics mismatch: {details}"
+                );
+            }
+            assert!(
+                engine
+                    .transient_ban_snapshot("gemini_env:genv-a")
+                    .1
+                    .is_none()
+            );
+            assert!(billing.take_deltas().is_empty());
+            assert_eq!(usage.lock().unwrap().len(), 1);
+        }
+    }
+
+    // 7b) Stateless 502 + confirmed cancel -> immediate failover to genv-b succeeds, settles once!
+    for stream_flag in [true, false] {
         *control.lock().unwrap() = MockControl {
             mode: MockSlotAMode::BadGateway502,
-            cancel_confirmed: false,
+            cancel_confirmed: true,
         };
         hits.lock().unwrap().clear();
         let (runner, _engine, _gemini_client, billing, usage, _attempts) = build_runner(None);
         let out = runner
-            .execute_unified(make_req("req-5501-stateless", None, false))
+            .execute_unified(make_req(
+                &format!("req-5501-stateless-conf-{stream_flag}"),
+                None,
+                stream_flag,
+            ))
             .await
             .unwrap();
         let body_text = drain_ok_outcome(out, &usage, 1).await;
@@ -8887,8 +8966,7 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
                 .iter()
                 .filter(|p| p.contains("/genv-a") && p.ends_with("/messages"))
                 .count(),
-            1,
-            "genv-a must not be replayed"
+            1
         );
         assert_eq!(
             hits.lock()
@@ -8898,7 +8976,106 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
                 .count(),
             1
         );
-        assert_eq!(billing.take_deltas().len(), 1);
+        assert_eq!(
+            billing.take_deltas().len(),
+            1,
+            "stateless confirmed cancel failover must settle exactly once (stream={stream_flag})"
+        );
+    }
+
+    // 7c) Stateless pre-commit disconnect / empty 200 EOF (stream & non-stream):
+    //     unconfirmed stops on hop 1 with 502, NO Retry-After, zero billing; confirmed fails over.
+    for mode in [
+        MockSlotAMode::DisconnectBeforeHeaders,
+        MockSlotAMode::Empty200Eof,
+    ] {
+        for stream_flag in [true, false] {
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: false,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, _engine, _gemini_client, billing, _usage, attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-stateless-eof-unconf-{stream_flag}"),
+                    None,
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("stateless unconfirmed disconnect/EOF must stop on hop 1");
+            };
+            assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+            assert!(
+                resp.headers.get(http::header::RETRY_AFTER).is_none(),
+                "stateless unconfirmed disconnect/EOF must not fabricate Retry-After"
+            );
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0
+            );
+            assert!(billing.take_deltas().is_empty());
+
+            *control.lock().unwrap() = MockControl {
+                mode,
+                cancel_confirmed: true,
+            };
+            hits.lock().unwrap().clear();
+            let (runner, _engine, _gemini_client, billing, usage, _attempts) = build_runner(None);
+            let out = runner
+                .execute_unified(make_req(
+                    &format!("req-5501-stateless-eof-conf-{stream_flag}"),
+                    None,
+                    stream_flag,
+                ))
+                .await
+                .unwrap();
+            let body_text = drain_ok_outcome(out, &usage, 1).await;
+            assert!(body_text.contains("hello from backup"));
+            assert_eq!(billing.take_deltas().len(), 1);
+        }
+    }
+
+    // 7d) Stateless local first-byte timeout + unconfirmed cancel -> stops on hop 1 with 504,
+    //     NO fabricated Retry-After, zero billing.
+    {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed: false,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, _gemini_client, billing, _usage, attempts) =
+            build_runner_with_fbt(None, Some(120));
+        let out = runner
+            .execute_unified(make_req("req-5501-stateless-fbt-unconf", None, true))
+            .await
+            .unwrap();
+        hold_release.notify_one();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("stateless unconfirmed local first-byte timeout must stop on hop 1");
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            resp.headers.get(http::header::RETRY_AFTER).is_none(),
+            "stateless unconfirmed local FBT must not fabricate Retry-After"
+        );
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+        assert_eq!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                .count(),
+            0
+        );
+        assert!(billing.take_deltas().is_empty());
     }
 
     // Case 8: 502 whose upstream JSON carries `code: "pool_capacity_exhausted"` + unconfirmed
@@ -9071,6 +9248,79 @@ async fn gemini_502_unconfirmed_cancel_session_lock_and_failover_matrix() {
             assert!(
                 body_text.contains("hello from backup"),
                 "confirmed cancel on local first-byte timeout must fail over to genv-b: {body_text}"
+            );
+            assert_eq!(billing.take_deltas().len(), 1);
+        }
+    }
+
+    // Case 11: Stateful request whose session lease is lost/expired mid-flight (`guard.lost` fires
+    // and `begin_quarantine` finds no remaining lease -> `lease_retained = false`):
+    // - Unconfirmed cancel MUST still stop on hop 1 (never fail over to genv-b), return 503
+    //   `gemini_turn_state_unavailable`, emit NO fabricated Retry-After, zero billing.
+    // - Confirmed cancel fails over immediately to genv-b, succeeds 200 OK, and settles once.
+    for cancel_confirmed in [false, true] {
+        *control.lock().unwrap() = MockControl {
+            mode: MockSlotAMode::HoldUntilNotified,
+            cancel_confirmed,
+        };
+        hits.lock().unwrap().clear();
+        let (runner, _engine, gemini_client, billing, usage, attempts) = build_runner(None);
+        gemini_client.set_local_lease_loss_after_for_test(Some(Duration::from_millis(80)));
+        let sess = format!("sess-5501-lease-lost-{cancel_confirmed}");
+        let req_fut = runner.execute_unified(make_req(
+            &format!("req-5501-lease-lost-{cancel_confirmed}"),
+            Some(&sess),
+            true,
+        ));
+        let out = req_fut.await.unwrap();
+        hold_release.notify_one();
+        // Clear lease-loss injection so any follow-up/backup hop runs normally.
+        gemini_client.set_local_lease_loss_after_for_test(None);
+
+        if !cancel_confirmed {
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("guard.lost with unconfirmed cancel must stop on hop 1");
+            };
+            let body_text = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "must surface gemini_turn_state_unavailable: {body_text}"
+            );
+            assert!(
+                body_text.contains("gemini_turn_state_unavailable"),
+                "expected gemini_turn_state_unavailable, got: {body_text}"
+            );
+            assert!(
+                resp.headers.get(http::header::RETRY_AFTER).is_none(),
+                "lost/expired lease with lease_retained=false must NOT fabricate Retry-After"
+            );
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.contains("/genv-b") && p.ends_with("/messages"))
+                    .count(),
+                0,
+                "must not fail over to genv-b when guard.lost cancel is unconfirmed"
+            );
+            {
+                let rows = attempts.lock().unwrap();
+                let details = rows[0].error_details_json.as_deref().unwrap_or("");
+                assert!(
+                    details.contains("\"gemini_cancel_confirmed\":false")
+                        && details.contains("\"gemini_session_lock_retained\":false")
+                        && !details.contains("gemini_retry_after_sec"),
+                    "guard.lost unconfirmed diagnostics mismatch: {details}"
+                );
+            }
+            assert!(billing.take_deltas().is_empty());
+        } else {
+            let body_text = drain_ok_outcome(out, &usage, 1).await;
+            assert!(
+                body_text.contains("hello from backup"),
+                "guard.lost with confirmed cancel must fail over to genv-b: {body_text}"
             );
             assert_eq!(billing.take_deltas().len(), 1);
         }
