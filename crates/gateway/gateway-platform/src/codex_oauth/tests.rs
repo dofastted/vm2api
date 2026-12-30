@@ -803,6 +803,7 @@ fn codex_oauth_builder_enforces_c2_field_omissions_fast_alias_mid_turn_developer
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 }],
                 is_error: false,
                 loaded_tools: Vec::new(),
@@ -1536,6 +1537,7 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     };
 
     // 1) Inline base64 WAV -> canonical `audio_url` data URL; no Chat-style nested object.
@@ -1638,6 +1640,7 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     });
     assert_eq!(img["type"], "input_image");
     let doc = flat_media_to_responses_part(&FlatMedia {
@@ -1652,6 +1655,7 @@ fn flat_media_audio_renders_as_official_codex_input_audio() {
         citations: None,
         video_metadata: None,
         media_resolution: None,
+        media_options: None,
     });
     assert_eq!(doc["type"], "input_file");
 }

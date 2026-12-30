@@ -482,6 +482,7 @@ pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,

@@ -1,13 +1,14 @@
 import { type ComponentProps, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
+  JevEndpoint,
   JevEndpointKey,
   JevInterceptConfig,
-  JevPrescreenConfig,
+  JevProviderId,
   PolicyQuestion,
   SafeJevConfig,
 } from '@/types/panel-routing'
-import { ChevronDown, Plus } from 'lucide-react'
+import { AlertTriangle, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -16,11 +17,6 @@ import { useServerDraft } from '@/hooks/use-server-draft'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -53,19 +49,23 @@ import {
   ToggleItem,
   ToggleList,
   TrashButton,
+  nextRadioIndex,
 } from './blocks'
 import {
+  JEV_PROVIDER_OPTIONS,
   buildSafeJevSavePayload,
+  defaultBaseUrlForProvider,
+  defaultModelForProvider,
   hasValidSafeJevConsent,
   jevKeyStatusTone,
   jevProviderLabel,
+  validateJevProviderEndpoints,
 } from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 import { formatDurationMinutes } from './upstream-400'
 
 const KEY_MAX = 999
-const SAFE_JEV_BASE_URL = 'https://jevtest.tersemind.cn'
 const SAFE_JEV_DEFAULT_MODEL = 'M84'
 const SAFE_JEV_MAX_QUESTIONS = 16
 const SAFE_JEV_DEFAULT_CONSENT_VERSION = 'safe-jev-test-v1'
@@ -74,13 +74,6 @@ const SAFE_JEV_DEFAULT_CONSENT_TEXT =
   '1. 判定时，待审核文本将发送至 jevtest.tersemind.cn。\n' +
   '2. 开启回传后，Safe-JEV 判定放行但被上游因内容策略拒绝的请求，会将脱敏后的完整对话、系统提示、工具内容与上游报错发送给对方，对方会保存并用于模型训练。\n' +
   '3. 已发送的数据无法撤回。'
-
-const EXAMPLES = [
-  { id: 'typesafe', label: 'TypeSafe', base_url: 'https://api.typesafe.ai' },
-  { id: 'laya', label: 'Laya', base_url: 'http://127.0.0.1:8000' },
-  { id: 'modernbert', label: 'ModernBERT', base_url: 'http://127.0.0.1:8000' },
-  { id: 'safe_jev', label: 'Safe-JEV（测试用）', base_url: SAFE_JEV_BASE_URL },
-] as const
 
 /** Fields this stage owns. Hard-regex fields on the same config stay untouched. */
 const OWNED = [
@@ -96,30 +89,8 @@ const OWNED = [
   'dedup_sec',
   'typesafe_long_context',
   'max_state_chars',
-  'prescreen',
   'safe_jev',
 ] as const
-
-const PRESCREEN_TONE = {
-  on: { key: 'on', text: '开启', cls: 'ok' },
-  off: { key: 'off', text: '关闭', cls: 'off' },
-} as const
-
-const DEFAULT_PRESCREEN: JevPrescreenConfig = {
-  enabled: false,
-  base_url: '',
-  model: '',
-  system_prompt: '',
-  timeout_ms: 5000,
-  api_key_set: false,
-}
-
-function prescreenOf(data: JevInterceptConfig): JevPrescreenConfig {
-  return {
-    ...DEFAULT_PRESCREEN,
-    ...data.prescreen,
-  }
-}
 
 function safeJevOf(data: JevInterceptConfig): SafeJevConfig {
   const raw = data.safe_jev
@@ -137,18 +108,6 @@ function safeJevOf(data: JevInterceptConfig): SafeJevConfig {
   }
 }
 
-function isSafeJevHost(base: string) {
-  try {
-    const url = new URL(base.trim())
-    return (
-      (url.protocol === 'https:' || url.protocol === 'http:') &&
-      url.hostname.toLowerCase() === 'jevtest.tersemind.cn'
-    )
-  } catch {
-    return false
-  }
-}
-
 type EndpointForm = {
   uid: string
   base_url: string
@@ -156,6 +115,49 @@ type EndpointForm = {
   keys: string[]
   expanded: boolean
   clearSaved: boolean
+}
+
+type ProviderDraft = {
+  forms: EndpointForm[]
+  model: string
+  typesafe_long_context?: boolean
+}
+
+function providerDraftDiffers(
+  pid: JevProviderId,
+  cached: ProviderDraft,
+  data: JevInterceptConfig | undefined
+) {
+  if (!data) return true
+  const isSavedActive = (data.provider || 'jev') === pid
+  const savedBaseList = savedBasesForProvider(data, pid)
+  const currentBases = cached.forms
+    .map((form) => form.base_url.trim())
+    .filter(Boolean)
+  if (
+    savedBaseList.filter((b) => b.trim()).join('\n') !== currentBases.join('\n')
+  ) {
+    return true
+  }
+  if (
+    cached.forms.some(
+      (form) => form.clearSaved || form.keys.some((key) => key.trim())
+    )
+  ) {
+    return true
+  }
+  const savedModel = isSavedActive
+    ? data.model || ''
+    : data.provider_profiles?.[pid]?.model || ''
+  if ((cached.model || '') !== savedModel) return true
+  if (
+    pid === 'jev' &&
+    isSavedActive &&
+    cached.typesafe_long_context !== (data.typesafe_long_context === true)
+  ) {
+    return true
+  }
+  return false
 }
 
 type ProbeRow = {
@@ -240,31 +242,39 @@ function supportsLongContext(form: EndpointForm) {
   )
 }
 
-function providerFor(
-  base: string,
-  model: string,
-  previous: JevInterceptConfig['provider']
-): JevInterceptConfig['provider'] {
-  if (isSafeJevHost(base)) return 'safe_jev'
-  if (isTypeSafe(base)) return 'jev'
-  if (model.trim() === 'english') return 'modernbert'
-  if (
-    !model.trim() &&
-    /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(base.trim())
+function savedEndpointsForProvider(
+  data: JevInterceptConfig | undefined,
+  provider: JevProviderId
+): JevEndpoint[] {
+  if (!data) return []
+  if ((data.provider || 'jev') === provider) {
+    return data.endpoints || []
+  }
+  return data.provider_profiles?.[provider]?.endpoints || []
+}
+
+function savedBasesForProvider(
+  data: JevInterceptConfig,
+  provider: JevProviderId
+): string[] {
+  const rows = savedEndpointsForProvider(data, provider).filter(
+    (endpoint) => endpoint.base_url
   )
-    return 'laya'
-  return previous === 'safe_jev' ? 'jev' : previous || 'jev'
+  if (rows.length) return rows.map((endpoint) => endpoint.base_url)
+  if ((data.provider || 'jev') === provider) {
+    return [data.base_url || '']
+  }
+  const savedBase = data.provider_profiles?.[provider]?.base_url || ''
+  return savedBase ? [savedBase] : []
 }
 
 function savedBases(data: JevInterceptConfig) {
-  const rows = (data.endpoints || []).filter((endpoint) => endpoint.base_url)
-  if (rows.length) return rows.map((endpoint) => endpoint.base_url)
-  return [data.base_url || '']
+  return savedBasesForProvider(data, data.provider || 'jev')
 }
 
-function formsFrom(data: JevInterceptConfig): EndpointForm[] {
-  return savedBases(data).map((base, index) => ({
-    uid: `saved:${index}:${base}`,
+function formsFromBases(bases: string[], prefix: string): EndpointForm[] {
+  return bases.map((base, index) => ({
+    uid: `${prefix}:${index}:${base}`,
     base_url: base,
     from_base_url: base,
     keys: [''],
@@ -273,11 +283,32 @@ function formsFrom(data: JevInterceptConfig): EndpointForm[] {
   }))
 }
 
+function formsFrom(data: JevInterceptConfig): EndpointForm[] {
+  return formsFromBases(savedBases(data), `saved:${data.provider || 'jev'}`)
+}
+
+function formsForProvider(
+  data: JevInterceptConfig | undefined,
+  provider: JevProviderId
+): EndpointForm[] {
+  if (!data) return [blankForm(defaultBaseUrlForProvider(provider))]
+  const bases = savedBasesForProvider(data, provider)
+  if (bases.length && bases.some((b) => b.trim())) {
+    return formsFromBases(bases, `saved:${provider}`)
+  }
+  if ((data.provider || 'jev') === provider) {
+    return formsFrom(data)
+  }
+  return [blankForm(defaultBaseUrlForProvider(provider))]
+}
+
 function endpointsDirty(
   forms: EndpointForm[] | null,
-  data: JevInterceptConfig
+  data: JevInterceptConfig,
+  activeProvider: JevProviderId
 ) {
   if (!forms) return false
+  if ((data.provider || 'jev') !== activeProvider) return true
   const current = forms.map((form) => form.base_url.trim())
   if (savedBases(data).join('\n') !== current.join('\n')) return true
   return forms.some(
@@ -311,10 +342,8 @@ function probeStatus(row: ProbeRow) {
 /** Decision model: connection, scoring and the question bank, saved together. */
 export function ModelSettings({
   onDirtyChange,
-  defaultPrescreenOpen = false,
 }: {
   onDirtyChange: (dirty: boolean) => void
-  defaultPrescreenOpen?: boolean
 }) {
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
@@ -326,8 +355,15 @@ export function ModelSettings({
   const [forms, setForms] = useState<EndpointForm[] | null>(() =>
     q.data ? formsFrom(q.data) : null
   )
+  const [providerDrafts, setProviderDrafts] = useState<
+    Partial<Record<JevProviderId, ProviderDraft>>
+  >({})
+  const activeProvider: JevProviderId = draft?.provider || 'jev'
   const filled = forms?.filter((form) => form.base_url.trim()) ?? []
-  const onlyTypeSafe = filled.length > 0 && filled.every(supportsLongContext)
+  const onlyTypeSafe =
+    activeProvider === 'jev' &&
+    filled.length > 0 &&
+    filled.every(supportsLongContext)
   const longContext = onlyTypeSafe && draft?.typesafe_long_context === true
   // Removing the last eligible address also opts out. Show what will be saved.
   const clampToStandard = !longContext && draft?.typesafe_long_context === true
@@ -337,9 +373,6 @@ export function ModelSettings({
   const stateChars = clampToStandard
     ? Math.min(draft.max_state_chars, 64000)
     : (draft?.max_state_chars ?? 16000)
-  const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
-  const [prescreenApiKey, setPrescreenApiKey] = useState('')
-  const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
   const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
     null
   )
@@ -354,13 +387,11 @@ export function ModelSettings({
   >({})
 
   const savedSig = (q.data ? savedBases(q.data) : []).join('\n')
-  const prescreenDirty = Boolean(prescreenApiKey.trim() || clearPrescreenApiKey)
   const dirty =
     !!draft &&
     !!q.data &&
     (ownedOf(draft) !== ownedOf(q.data) ||
-      endpointsDirty(forms, q.data) ||
-      prescreenDirty)
+      endpointsDirty(forms, q.data, activeProvider))
 
   useEffect(() => {
     if (!q.data || dirty) return
@@ -374,11 +405,50 @@ export function ModelSettings({
   const load = (data: JevInterceptConfig) => {
     setDraft(data)
     setForms(formsFrom(data))
-    setPrescreenApiKey('')
-    setClearPrescreenApiKey(false)
+    setProviderDrafts({})
     setSynced(savedBases(data).join('\n'))
     setLive({})
     setChecks({})
+  }
+
+  const selectProvider = (nextProvider: JevProviderId) => {
+    if (!draft || !forms || nextProvider === activeProvider) return
+    const nextDrafts: Partial<Record<JevProviderId, ProviderDraft>> = {
+      ...providerDrafts,
+      [activeProvider]: {
+        forms,
+        model: draft.model || '',
+        ...(activeProvider === 'jev'
+          ? { typesafe_long_context: draft.typesafe_long_context === true }
+          : {}),
+      },
+    }
+    setProviderDrafts(nextDrafts)
+    const cached = nextDrafts[nextProvider]
+    const savedProfile =
+      (q.data?.provider || 'jev') === nextProvider
+        ? {
+            model: q.data?.model || '',
+          }
+        : q.data?.provider_profiles?.[nextProvider]
+    const nextForms = cached?.forms ?? formsForProvider(q.data, nextProvider)
+    const nextModel =
+      cached?.model ??
+      (savedProfile?.model || defaultModelForProvider(nextProvider))
+    const nextLongContext =
+      nextProvider === 'jev'
+        ? (cached?.typesafe_long_context ??
+          ((q.data?.provider || 'jev') === 'jev'
+            ? q.data?.typesafe_long_context === true
+            : false))
+        : false
+    setForms(nextForms)
+    setDraft({
+      ...draft,
+      provider: nextProvider,
+      model: nextModel,
+      typesafe_long_context: nextLongContext,
+    })
   }
 
   const patchForm = (uid: string, patch: Partial<EndpointForm>) =>
@@ -392,8 +462,11 @@ export function ModelSettings({
   const save = useMutation({
     mutationFn: () => {
       if (!draft || !forms) throw new Error('没有可保存的配置')
+      const mixError = validateJevProviderEndpoints(activeProvider, forms)
+      if (mixError) throw new Error(mixError)
       const body: Record<string, unknown> = {
         enabled: draft.enabled,
+        provider: activeProvider,
         model: draft.model,
         typesafe_long_context: longContext,
         timeout_ms: Number(timeoutMs),
@@ -405,17 +478,7 @@ export function ModelSettings({
         max_state_chars: Number(stateChars),
         questions: draft.question_bank || [],
       }
-      const nextProvider = !filled.length
-        ? 'jev'
-        : providerFor(filled[0].base_url, draft.model, draft.provider || 'jev')
-      const targetsSafeJev = filled.some(
-        (form) =>
-          isSafeJevHost(form.base_url) ||
-          form.keys.some((line) =>
-            isSafeJevHost(line.trim().split(/\s+/, 1)[0] || '')
-          )
-      )
-      const usesSafeJev = nextProvider === 'safe_jev' || targetsSafeJev
+      const usesSafeJev = activeProvider === 'safe_jev'
       const sj = safeJevOf(draft)
       const consentValid = hasValidSafeJevConsent(sj)
       if (
@@ -425,30 +488,16 @@ export function ModelSettings({
       ) {
         throw new Error('启用 Safe-JEV 或开启回传前，请先阅读并勾选确认说明')
       }
-      body.safe_jev = buildSafeJevSavePayload(sj, targetsSafeJev)
-      const prescreen = prescreenOf(draft)
-      const prescreenPayload: Record<string, unknown> = {
-        enabled: Boolean(prescreen.enabled),
-        base_url: prescreen.base_url.trim(),
-        model: prescreen.model.trim(),
-        system_prompt: prescreen.system_prompt,
-        timeout_ms: Number(prescreen.timeout_ms || 5000),
-      }
-      const typedPrescreenKey = prescreenApiKey.trim()
-      if (clearPrescreenApiKey) {
-        prescreenPayload.clear_api_key = true
-        if (typedPrescreenKey) prescreenPayload.api_key = typedPrescreenKey
-      } else if (typedPrescreenKey) {
-        prescreenPayload.api_key = typedPrescreenKey
-      }
-      body.prescreen = prescreenPayload
+      body.safe_jev = buildSafeJevSavePayload(
+        sj,
+        usesSafeJev && filled.length > 0
+      )
       if (!filled.length) {
         body.base_url = ''
         body.api_keys = []
-        body.provider = 'jev'
+        body.endpoints = []
       } else {
         body.base_url = filled[0].base_url.trim()
-        body.provider = nextProvider
         body.endpoints = filled.map((form) => {
           const typed = form.keys.map((key) => key.trim()).filter(Boolean)
           const row: Record<string, unknown> = {
@@ -482,6 +531,14 @@ export function ModelSettings({
     if (!draft) return
     const base = form.base_url.trim()
     if (!base) return toast.error('先填模型地址')
+    const mixError = validateJevProviderEndpoints(activeProvider, [form])
+    if (mixError) {
+      setChecks((prev) => ({
+        ...prev,
+        [form.uid]: { ok: false, text: mixError },
+      }))
+      return toast.error(mixError)
+    }
     setPending((prev) => ({ ...prev, [form.uid]: kind }))
     try {
       const data = await api<{
@@ -490,6 +547,7 @@ export function ModelSettings({
       }>(`/api/panel/jev-intercept/${kind}`, {
         method: 'POST',
         body: JSON.stringify({
+          provider: activeProvider,
           base_url: base,
           api_keys: form.keys.map((key) => key.trim()).filter(Boolean),
           model: draft.model,
@@ -556,16 +614,19 @@ export function ModelSettings({
 
   const fetchModels = useMutation({
     mutationFn: () => {
-      const base = forms?.[0]?.base_url.trim() || ''
-      if (!base) throw new Error('先填模型地址')
-      const typed =
-        forms?.[0]?.keys.map((key) => key.trim()).find(Boolean) || ''
+      const firstForm = forms?.[0]
+      const base = firstForm?.base_url.trim() || ''
+      if (!base || !firstForm) throw new Error('先填模型地址')
+      const mixError = validateJevProviderEndpoints(activeProvider, [firstForm])
+      if (mixError) throw new Error(mixError)
+      const typed = firstForm.keys.map((key) => key.trim()).find(Boolean) || ''
       return api<{ models: string[] }>('/api/panel/jev-intercept/models', {
         method: 'POST',
         body: JSON.stringify({
+          provider: activeProvider,
           base_url: base,
           api_key: typed,
-          timeout_ms: Number(draft?.timeout_ms) || 4000,
+          timeout_ms: Number(timeoutMs) || 4000,
         }),
       })
     },
@@ -574,7 +635,13 @@ export function ModelSettings({
       setListed(ids)
       setDraft((prev) => {
         if (!prev || prev.model.trim()) return prev
-        const pick = (ids.includes('jev-latest') ? 'jev-latest' : ids[0]) || ''
+        const preferred = defaultModelForProvider(prev.provider || 'jev')
+        const pick =
+          (preferred && ids.includes(preferred)
+            ? preferred
+            : ids.includes('jev-latest')
+              ? 'jev-latest'
+              : ids[0]) || ''
         return pick ? { ...prev, model: pick } : prev
       })
       toast.success(
@@ -615,38 +682,6 @@ export function ModelSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const addExample = (base: string, exampleId?: string) => {
-    setForms((prev) => {
-      if (!prev) return prev
-      const key = decisionKey(base)
-      if (key && prev.some((form) => decisionKey(form.base_url) === key)) {
-        toast.message('这个地址已经在列表里')
-        return prev
-      }
-      if (
-        prev.length === 1 &&
-        !prev[0].base_url.trim() &&
-        !prev[0].from_base_url
-      )
-        return [{ ...prev[0], base_url: base }]
-      return [...prev, blankForm(base)]
-    })
-    if (exampleId === 'safe_jev') {
-      setDraft((prev) =>
-        prev
-          ? {
-              ...prev,
-              provider: 'safe_jev',
-              model:
-                !prev.model.trim() || prev.model.trim() === 'jev-latest'
-                  ? SAFE_JEV_DEFAULT_MODEL
-                  : prev.model,
-            }
-          : prev
-      )
-    }
-  }
-
   if (q.error) return <LoadError error={q.error} />
   if (!draft || !forms) return <LoadingPulse />
 
@@ -668,30 +703,16 @@ export function ModelSettings({
   const enabledQuestions = questions.filter((row) => row.enabled).length
   const askedQuestionsCount =
     enabledQuestions + ((draft.safety_instruction || '').trim() ? 1 : 0)
-  const prescreen = prescreenOf(draft)
-  const setPrescreen = (patch: Partial<JevPrescreenConfig>) =>
-    setDraft({
-      ...draft,
-      prescreen: { ...prescreenOf(draft), ...patch },
-    })
   const safeJev = safeJevOf(draft)
   const setSafeJev = (patch: Partial<SafeJevConfig>) =>
     setDraft({
       ...draft,
       safe_jev: { ...safeJevOf(draft), ...patch },
     })
-  const effectiveProvider = !filled.length
-    ? draft.provider || 'jev'
-    : providerFor(filled[0].base_url, draft.model, draft.provider || 'jev')
-  const usesSafeJev =
-    effectiveProvider === 'safe_jev' ||
-    filled.some(
-      (form) =>
-        isSafeJevHost(form.base_url) ||
-        form.keys.some((line) =>
-          isSafeJevHost(line.trim().split(/\s+/, 1)[0] || '')
-        )
-    )
+  const usesSafeJev = activeProvider === 'safe_jev'
+  const providerMixError = validateJevProviderEndpoints(activeProvider, forms)
+  const providerEndpoints = savedEndpointsForProvider(q.data, activeProvider)
+  const defaultBaseUrl = defaultBaseUrlForProvider(activeProvider)
   const savedSafeJev = q.data ? safeJevOf(q.data) : safeJev
   const savedStats = savedSafeJev.stats ?? {
     sent: 0,
@@ -700,22 +721,33 @@ export function ModelSettings({
     queued: 0,
   }
   const savedProviderLabel = jevProviderLabel(q.data?.provider)
-  const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
-  const defaultPrescreenPrompt =
-    q.data?.defaults?.prescreen?.system_prompt ?? ''
+  const legacyMixedNotice = q.data?.legacy_mixed_notice ?? null
   const models = onlyTypeSafe
     ? [...new Set(['jev-latest', 'jev-1.16.0', ...listed])]
     : usesSafeJev
       ? [...new Set([SAFE_JEV_DEFAULT_MODEL, 'jev-latest', ...listed])]
       : listed
-  const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
-    ? 'jev-latest'
-    : usesSafeJev
-      ? SAFE_JEV_DEFAULT_MODEL
-      : '留空则由上游路由'
+  const modelPlaceholder =
+    activeProvider === 'jev'
+      ? 'jev-latest'
+      : usesSafeJev
+        ? SAFE_JEV_DEFAULT_MODEL
+        : activeProvider === 'modernbert'
+          ? 'english'
+          : '留空则由上游路由'
   const sessionBlockLabel = formatDurationMinutes(
     guards.data?.risk_audit?.session_block_minutes
   )
+  const saveBlockedReason =
+    providerMixError ||
+    (usesSafeJev &&
+    (draft.enabled || safeJev.feedback_enabled) &&
+    !hasValidSafeJevConsent(safeJev)
+      ? '启用 Safe-JEV 或开启回传前，请先阅读并勾选确认说明'
+      : null) ||
+    (usesSafeJev && askedQuestionsCount > SAFE_JEV_MAX_QUESTIONS
+      ? `Safe-JEV 单次最多支持 ${SAFE_JEV_MAX_QUESTIONS} 题，请减少启用题目`
+      : null)
 
   const toggleFeedbackKey = (keyId: string) => {
     const exists = safeJev.feedback_api_key_ids.includes(keyId)
@@ -728,15 +760,34 @@ export function ModelSettings({
     })
   }
 
+  const providerBadgeText = (pid: JevProviderId) => {
+    const cached = providerDrafts[pid]
+    if (cached && providerDraftDiffers(pid, cached, q.data)) {
+      const count = cached.forms.filter((f) => f.base_url.trim()).length
+      return count > 0 ? '已编辑草稿' : null
+    }
+    if ((q.data?.provider || 'jev') === pid) {
+      const keyCount = q.data?.api_key_count ?? 0
+      if (keyCount > 0) return `已存 ${keyCount} 把 Key`
+      if (q.data?.base_url?.trim()) return '已填地址'
+      return null
+    }
+    const prof = q.data?.provider_profiles?.[pid]
+    if (!prof) return null
+    if (prof.api_key_count > 0) return `已存 ${prof.api_key_count} 把 Key`
+    if (prof.base_url.trim()) return '已填地址'
+    return null
+  }
+
   return (
-    <div className='space-y-8 p-4'>
+    <div className='space-y-8'>
       <div
-        className='grid gap-3 rounded-xl border bg-muted/20 p-3.5 text-xs sm:grid-cols-4'
+        className='grid grid-cols-2 gap-3 rounded-xl border bg-muted/20 p-3.5 text-xs sm:grid-cols-4'
         data-testid='jev-provider-telemetry-summary'
       >
-        <div className='space-y-1'>
+        <div className='min-w-0 space-y-1'>
           <div className='text-muted-foreground'>当前判定服务商</div>
-          <div className='flex items-center gap-1.5 font-medium text-foreground'>
+          <div className='flex flex-wrap items-center gap-1.5 font-medium text-foreground'>
             <span>{savedProviderLabel}</span>
             {q.data?.provider === 'safe_jev' ? (
               <Badge variant='secondary' className='px-1.5 py-0 text-[10px]'>
@@ -745,13 +796,13 @@ export function ModelSettings({
             ) : null}
           </div>
         </div>
-        <div className='space-y-1'>
-          <div className='text-muted-foreground'>遥测回传</div>
+        <div className='min-w-0 space-y-1'>
+          <div className='text-muted-foreground'>漏判回传（非审核开关）</div>
           <div className='font-medium text-foreground'>
             {savedSafeJev.feedback_enabled ? '已开启' : '已关闭'}
           </div>
         </div>
-        <div className='space-y-1'>
+        <div className='min-w-0 space-y-1'>
           <div className='text-muted-foreground'>回传生效 Key 数</div>
           <div className='font-medium text-foreground tabular-nums'>
             {savedSafeJev.feedback_api_key_count} 把
@@ -763,7 +814,7 @@ export function ModelSettings({
             ) : null}
           </div>
         </div>
-        <div className='space-y-1'>
+        <div className='min-w-0 space-y-1'>
           <div className='text-muted-foreground'>回传统计</div>
           <div className='font-medium text-foreground tabular-nums'>
             成功 {savedStats.sent} · 失败 {savedStats.failed} · 丢弃{' '}
@@ -771,225 +822,162 @@ export function ModelSettings({
           </div>
         </div>
       </div>
+
+      {legacyMixedNotice ? (
+        <div
+          role='status'
+          data-testid='jev-legacy-mixed-notice'
+          className='flex flex-col gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs leading-5 text-foreground sm:flex-row sm:items-start sm:justify-between'
+        >
+          <div className='flex min-w-0 items-start gap-2.5'>
+            <AlertTriangle
+              className='mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400'
+              aria-hidden='true'
+            />
+            <div className='min-w-0 space-y-1'>
+              <p className='font-medium'>已自动隔离升级前的混用服务商配置</p>
+              <p className='text-muted-foreground'>
+                {legacyMixedNotice.message}
+              </p>
+            </div>
+          </div>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            data-testid='jev-legacy-mixed-save'
+            className='shrink-0 cursor-pointer self-start'
+            loading={save.isPending}
+            disabled={save.isPending || !!saveBlockedReason}
+            onClick={() => {
+              if (!saveBlockedReason) save.mutate()
+            }}
+          >
+            保存新格式
+          </Button>
+        </div>
+      ) : null}
+
       <Group
         title='何时拦截'
-        hint='前三关都没拦的正文才会送到这里。没配地址时这一关跳过。'
+        hint='前三关都没拦的正文才会送到这里。仅调用下方单选的判定服务商；没配地址时这一关跳过。'
       >
         <ToggleList>
-          {(
-            [
-              [
-                '决策模型',
-                `内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`,
-                draft.enabled,
-                (v: boolean) => setDraft({ ...draft, enabled: v }),
-              ],
-              [
-                '失败放行',
-                '模型暂时不可用时允许出站。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。',
-                draft.fail_open !== false,
-                (v: boolean) => setDraft({ ...draft, fail_open: v }),
-              ],
-              [
-                '低于阈值拦截',
-                '关掉则高于阈值才拦',
-                draft.block_if_below !== false,
-                (v: boolean) => setDraft({ ...draft, block_if_below: v }),
-              ],
-            ] as const
-          ).map(([label, desc, checked, onChange]) => (
-            <ToggleItem key={label} label={label} desc={desc}>
-              <Switch checked={checked} onCheckedChange={onChange} />
-            </ToggleItem>
-          ))}
+          <ToggleItem
+            htmlFor='jev-enabled'
+            label='启用 JEV 决策模型'
+            desc={`页面唯一的 JEV 审核总开关。内置 4 题（含蒸馏），支持自定义至 24 题（Safe-JEV 最多 16 题）。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`}
+          >
+            <Switch
+              id='jev-enabled'
+              aria-label='启用 JEV 决策模型'
+              checked={draft.enabled}
+              onCheckedChange={(v) => setDraft({ ...draft, enabled: v })}
+            />
+          </ToggleItem>
+          <ToggleItem
+            label='失败放行'
+            desc='当前所选服务商（含 Safe-JEV）暂时不可用时按此开关放行或拦截，不会偷偷改用另一家服务商。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。'
+          >
+            <Switch
+              aria-label='失败放行'
+              checked={draft.fail_open !== false}
+              onCheckedChange={(v) => setDraft({ ...draft, fail_open: v })}
+            />
+          </ToggleItem>
+          <ToggleItem label='低于阈值拦截' desc='关掉则高于阈值才拦'>
+            <Switch
+              aria-label='低于阈值拦截'
+              checked={draft.block_if_below !== false}
+              onCheckedChange={(v) => setDraft({ ...draft, block_if_below: v })}
+            />
+          </ToggleItem>
         </ToggleList>
       </Group>
 
-      <Collapsible
-        open={prescreenOpen}
-        onOpenChange={setPrescreenOpen}
-        className='overflow-hidden rounded-xl border'
-      >
-        <CollapsibleTrigger className='flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors duration-200 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'>
-          <span className='flex min-w-0 items-center gap-2'>
-            <span className='shrink-0 text-sm font-medium'>前置小模型预筛</span>
-            <StatusMark
-              tone={prescreen.enabled ? PRESCREEN_TONE.on : PRESCREEN_TONE.off}
-            />
-            {prescreen.enabled && prescreen.model.trim() ? (
-              <span className='hidden truncate font-mono text-xs text-muted-foreground sm:inline'>
-                {prescreen.model.trim()}
-              </span>
-            ) : null}
-          </span>
-          <span className='flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground'>
-            <span>高级配置</span>
-            <ChevronDown
-              className={cn(
-                'size-4 transition-transform duration-200',
-                prescreenOpen && 'rotate-180'
-              )}
-              aria-hidden='true'
-            />
-          </span>
-        </CollapsibleTrigger>
-        <CollapsibleContent className='space-y-3 border-t p-4'>
-          <p className='text-xs leading-5 text-muted-foreground'>
-            开启后走独立自定义模型推理（OpenAI /v1/chat/completions），与下方原
-            JEV
-            分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的
-            safety_threshold。
-          </p>
-          <ToggleItem
-            className='p-0'
-            htmlFor='jev-prescreen-enabled'
-            label='启用前置小模型预筛'
-            desc='开启后仅调用自定义 OpenAI /v1/chat/completions 模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。'
-          >
-            <Switch
-              checked={Boolean(prescreen.enabled)}
-              onCheckedChange={(v) => setPrescreen({ enabled: v })}
-            />
-          </ToggleItem>
-          <FieldLine label='接口地址' htmlFor='jev-prescreen-base-url'>
-            <Input
-              id='jev-prescreen-base-url'
-              className='font-mono'
-              value={prescreen.base_url}
-              placeholder='https://api.example.com'
-              onChange={(e) => setPrescreen({ base_url: e.target.value })}
-            />
-          </FieldLine>
-          <FieldLine label='API Key' htmlFor='jev-prescreen-api-key'>
-            <div className='space-y-1.5'>
-              <div className='flex flex-wrap items-center gap-2'>
-                <Input
-                  id='jev-prescreen-api-key'
-                  type='password'
-                  className='min-w-48 flex-1 font-mono'
-                  value={prescreenApiKey}
-                  placeholder={
-                    prescreen.api_key_set && !clearPrescreenApiKey
-                      ? '已配置（留空保持不变）'
-                      : 'sk-...'
-                  }
-                  onChange={(e) => {
-                    setPrescreenApiKey(e.target.value)
-                    if (e.target.value.trim() && clearPrescreenApiKey) {
-                      setClearPrescreenApiKey(false)
-                    }
-                  }}
-                />
-                {prescreen.api_key_set && !clearPrescreenApiKey ? (
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    className='cursor-pointer'
-                    onClick={() => {
-                      setPrescreenApiKey('')
-                      setClearPrescreenApiKey(true)
-                    }}
-                  >
-                    清除 Key
-                  </Button>
-                ) : null}
-                {clearPrescreenApiKey ? (
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='sm'
-                    className='cursor-pointer'
-                    onClick={() => setClearPrescreenApiKey(false)}
-                  >
-                    撤销清除
-                  </Button>
-                ) : null}
-              </div>
-              <p className='text-xs text-muted-foreground'>
-                {clearPrescreenApiKey
-                  ? '将在保存时清除已存 Key。'
-                  : prescreen.api_key_set
-                    ? '已配置 Key；留空保存不会覆盖原 Key。'
-                    : '未配置 Key（若接口无需鉴权可留空）。'}
-              </p>
-            </div>
-          </FieldLine>
-          <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
-            <FieldLine label='模型' htmlFor='jev-prescreen-model'>
-              <Input
-                id='jev-prescreen-model'
-                className='font-mono'
-                value={prescreen.model}
-                placeholder='gpt-4o-mini'
-                onChange={(e) => setPrescreen({ model: e.target.value })}
-              />
-            </FieldLine>
-            <NumField
-              id='jev-prescreen-timeout'
-              label='超时 ms'
-              min={200}
-              max={30000}
-              value={prescreen.timeout_ms ?? 5000}
-              onCommit={(v) => setPrescreen({ timeout_ms: v })}
-            />
-          </div>
-          <div className='space-y-1.5'>
-            <div className='flex items-center justify-between gap-2'>
-              <Label htmlFor='jev-prescreen-system-prompt'>
-                系统提示词 (System Prompt)
-              </Label>
-              <div className='flex items-center gap-3'>
-                {prescreen.system_prompt !== savedPrescreenPrompt ? (
-                  <button
-                    type='button'
-                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
-                    onClick={() =>
-                      setPrescreen({ system_prompt: savedPrescreenPrompt })
-                    }
-                  >
-                    还原
-                  </button>
-                ) : null}
-                {defaultPrescreenPrompt &&
-                prescreen.system_prompt !== defaultPrescreenPrompt ? (
-                  <ResetButton
-                    label='恢复默认提示词'
-                    className='h-7 px-2 text-xs'
-                    onClick={() =>
-                      setPendingAction({
-                        title: '恢复默认预筛提示词？',
-                        desc: '将用内置默认值覆盖草稿（保存后生效）。',
-                        confirmText: '恢复默认提示词',
-                        run: () =>
-                          setPrescreen({
-                            system_prompt: defaultPrescreenPrompt,
-                          }),
-                      })
-                    }
-                  />
-                ) : null}
-              </div>
-            </div>
-            <Textarea
-              id='jev-prescreen-system-prompt'
-              rows={5}
-              className='font-mono text-xs'
-              value={prescreen.system_prompt}
-              placeholder='留空保存将恢复默认预筛提示词'
-              onChange={(e) => setPrescreen({ system_prompt: e.target.value })}
-            />
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-
       <Group
-        title='连接'
-        hint='按地址管理，默认示例为 TypeSafe。同一地址下填写的 Key 会追加，勾选清除才替换；判断基准使用已保存的题库和阈值。'
+        title='判定服务商与连接'
+        hint='Safe-JEV 与其他 JEV 服务商二选一，同一组地址内不能混用；切换服务商时自动保留各自已填的地址与 Key，切回来无需重填。'
       >
         <div className='space-y-4'>
+          <div className='space-y-2'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <span className='text-xs font-medium text-foreground'>
+                选择判定服务商（单选）
+              </span>
+              <span className='text-xs text-muted-foreground'>
+                已选：{jevProviderLabel(activeProvider)}
+              </span>
+            </div>
+            <div
+              role='radiogroup'
+              aria-label='判定服务商'
+              data-testid='jev-provider-selector'
+              className='grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4'
+            >
+              {JEV_PROVIDER_OPTIONS.map((opt, idx) => {
+                const selected = activeProvider === opt.id
+                const savedNote = providerBadgeText(opt.id)
+                return (
+                  <button
+                    key={opt.id}
+                    type='button'
+                    role='radio'
+                    aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
+                    data-provider-id={opt.id}
+                    onClick={() => selectProvider(opt.id)}
+                    onKeyDown={(e) => {
+                      const nextIdx = nextRadioIndex(
+                        JEV_PROVIDER_OPTIONS.length,
+                        idx,
+                        e.key
+                      )
+                      if (nextIdx == null) return
+                      e.preventDefault()
+                      selectProvider(JEV_PROVIDER_OPTIONS[nextIdx].id)
+                    }}
+                    className={cn(
+                      'flex min-w-0 cursor-pointer flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                      COARSE_TARGET_CLASS,
+                      selected
+                        ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
+                        : 'border-border bg-card hover:bg-muted/40'
+                    )}
+                  >
+                    <div className='flex w-full flex-wrap items-center justify-between gap-1.5'>
+                      <span className='flex items-center gap-1.5 text-sm font-medium text-foreground'>
+                        <span
+                          aria-hidden='true'
+                          className={cn(
+                            'inline-block size-2.5 shrink-0 rounded-full border',
+                            selected
+                              ? 'border-primary bg-primary'
+                              : 'border-muted-foreground/50'
+                          )}
+                        />
+                        <span>{opt.label}</span>
+                      </span>
+                      {savedNote ? (
+                        <Badge
+                          variant='outline'
+                          className='px-1.5 py-0 text-[10px] font-normal'
+                        >
+                          {savedNote}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <span className='text-xs leading-4 text-muted-foreground'>
+                      {opt.hint}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
           {forms.map((form, index) => {
-            const saved = (q.data?.endpoints || []).find(
+            const saved = providerEndpoints.find(
               (endpoint) => endpoint.base_url === form.from_base_url
             )?.keys
             const savedKeys = saved || []
@@ -1011,9 +999,9 @@ export function ModelSettings({
                   <div className='flex flex-wrap gap-2'>
                     <Input
                       id={`jev-base-${form.uid}`}
-                      className='min-w-48 flex-1 font-mono'
+                      className='min-w-0 flex-1 font-mono text-xs sm:min-w-48 sm:text-sm'
                       value={form.base_url}
-                      placeholder='https://api.typesafe.ai'
+                      placeholder={defaultBaseUrl}
                       onChange={(e) =>
                         patchForm(form.uid, { base_url: e.target.value })
                       }
@@ -1025,7 +1013,7 @@ export function ModelSettings({
                         className='shrink-0 cursor-pointer'
                         onClick={() =>
                           patchForm(form.uid, {
-                            base_url: 'https://api.typesafe.ai',
+                            base_url: defaultBaseUrl,
                           })
                         }
                       >
@@ -1072,9 +1060,13 @@ export function ModelSettings({
                           id={`jev-key-${form.uid}`}
                           type='password'
                           autoComplete='off'
-                          className='min-w-40 flex-1'
+                          className='min-w-0 flex-1 sm:min-w-40'
                           value={form.keys[0] || ''}
-                          placeholder='本地服务可留空'
+                          placeholder={
+                            usesSafeJev
+                              ? '填写 Safe-JEV API Key'
+                              : '本地服务可留空'
+                          }
                           onChange={(e) =>
                             patchForm(form.uid, {
                               keys: form.keys.map((key, i) =>
@@ -1126,7 +1118,11 @@ export function ModelSettings({
                         </Tooltip>
                         <DropdownMenuContent align='end'>
                           <DropdownMenuItem
-                            disabled={!savedKeys.length || resumeKeys.isPending}
+                            disabled={
+                              activeProvider !== (q.data?.provider || 'jev') ||
+                              !savedKeys.length ||
+                              resumeKeys.isPending
+                            }
                             onSelect={() => resumeKeys.mutate(undefined)}
                           >
                             恢复调用
@@ -1157,6 +1153,7 @@ export function ModelSettings({
                               <Input
                                 type='password'
                                 autoComplete='off'
+                                className='min-w-0 flex-1'
                                 aria-label={`追加 Key ${realIndex + 1}`}
                                 value={value}
                                 placeholder='再添加一把'
@@ -1243,36 +1240,34 @@ export function ModelSettings({
               </div>
             )
           })}
-          <div className='flex flex-wrap gap-2'>
-            {EXAMPLES.map((example) => (
+          {providerMixError ? (
+            <p
+              className='rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+              role='alert'
+              data-testid='jev-provider-mix-error'
+            >
+              {providerMixError}
+            </p>
+          ) : null}
+          {!usesSafeJev ? (
+            <div className='flex flex-wrap gap-2'>
               <Button
-                key={example.id}
                 type='button'
                 variant='outline'
                 size='sm'
                 className='cursor-pointer'
-                onClick={() => addExample(example.base_url, example.id)}
+                onClick={() =>
+                  setForms((prev) => (prev ? [...prev, blankForm()] : prev))
+                }
               >
-                添加 {example.label}
+                添加备用节点地址
               </Button>
-            ))}
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              className='cursor-pointer'
-              onClick={() =>
-                setForms((prev) => (prev ? [...prev, blankForm()] : prev))
-              }
-            >
-              添加自定义地址
-            </Button>
-          </div>
+            </div>
+          ) : null}
           <p className='text-xs text-muted-foreground'>
-            Laya 和 ModernBERT
-            的示例地址相同，已在列表里就不会再加一行。TypeSafe 常用
-            jev-latest，ModernBERT 常用 english，Laya
-            可以留空，Safe-JEV（测试用） 默认使用 M84（单次最多 16 题）。
+            {usesSafeJev
+              ? 'Safe-JEV（测试用）固定发往 jevtest.tersemind.cn（默认模型 M84，单次最多 16 题）；如需配置多把 Key，点击「展开更多」追加。'
+              : 'TypeSafe 常用 jev-latest，ModernBERT 常用 english，Laya 可以留空；如需切换到 Safe-JEV，请点击上方服务商单选卡片。'}
           </p>
         </div>
         {usesSafeJev ? (
@@ -1327,6 +1322,19 @@ export function ModelSettings({
               </p>
             ) : null}
             <div className='space-y-3 border-t pt-3'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <span className='text-xs font-medium text-foreground'>
+                  漏判样本回传设置
+                </span>
+                <Badge variant='outline' className='text-[10px] font-normal'>
+                  独立遥测选项 · 非 JEV 审核开关
+                </Badge>
+              </div>
+              <p className='text-xs leading-5 text-muted-foreground'>
+                此开关仅控制上游拒答后是否回传脱敏样本，不会开启或关闭 JEV
+                拦截；启用或停用审核请使用上方唯一的「启用 JEV
+                决策模型」总开关。
+              </p>
               <ToggleList>
                 <ToggleItem
                   label='开启上游内容策略拒绝回传（/v1/feedbacks）'
@@ -1549,7 +1557,10 @@ export function ModelSettings({
       {dirty ? (
         <SaveBar
           saving={save.isPending}
-          onSave={() => save.mutate()}
+          blockedReason={saveBlockedReason || undefined}
+          onSave={() => {
+            if (!saveBlockedReason) save.mutate()
+          }}
           onDiscard={() => q.data && load(q.data)}
         />
       ) : null}
@@ -1604,8 +1615,8 @@ function SavedKey({
     !!row.key_fingerprint &&
     (status === 'paused' || status === 'cooling' || row.retired)
   return (
-    <span className='flex min-w-40 flex-1 items-center gap-2'>
-      <span className='font-mono text-sm'>{row.masked_key}</span>
+    <span className='flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto sm:min-w-40 sm:flex-1'>
+      <span className='font-mono text-sm break-all'>{row.masked_key}</span>
       <StatusMark tone={jevKeyStatusTone(status, row)} />
       {canResume ? (
         <Button

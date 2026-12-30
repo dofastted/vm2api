@@ -1677,7 +1677,8 @@ fn parse_responses_input_items(
             "input_image" | "output_image" | "input_file" | "input_audio" | "output_audio"
             | "audio_url" | "video_url" | "input_video" => {
                 validate_responses_media_part(itype, iobj)?;
-                if let Some(media) = parse_responses_media_part(itype, iobj) {
+                if let Some(mut media) = parse_responses_media_part(itype, iobj) {
+                    crate::wire::gemini::apply_part_media_options(&mut media, iobj);
                     req.items.push(FlatItem {
                         turn_index: 0,
                         role: FlatRole::User,
@@ -1838,6 +1839,7 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                         citations: None,
                         video_metadata: None,
                         media_resolution: None,
+                        media_options: None,
                     });
                 }
                 return Some(FlatMedia {
@@ -1852,6 +1854,7 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
             }
             let fid = pobj
@@ -1871,6 +1874,7 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             })
         }
         "input_file" => {
@@ -1889,6 +1893,7 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             };
             if let Some(fid) = pobj
                 .get("file_id")
@@ -1972,6 +1977,7 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
             }
             if let Some(url) = pobj.get("audio_url").and_then(Value::as_str) {
@@ -2132,7 +2138,8 @@ fn parse_responses_message_content(
                     "input_image" | "output_image" | "input_file" | "input_audio"
                     | "output_audio" | "audio_url" | "video_url" | "input_video" => {
                         validate_responses_media_part(ptype, pobj)?;
-                        if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                        if let Some(mut media) = parse_responses_media_part(ptype, pobj) {
+                            crate::wire::gemini::apply_part_media_options(&mut media, pobj);
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role,
@@ -2245,7 +2252,8 @@ fn extract_responses_tool_output(
                     }
                 } else {
                     validate_responses_media_part(ptype, pobj)?;
-                    if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                    if let Some(mut media) = parse_responses_media_part(ptype, pobj) {
+                        crate::wire::gemini::apply_part_media_options(&mut media, pobj);
                         attachments.push(media);
                     } else if matches!(ptype, "resource" | "resource_link") {
                         if let Some(media) = parse_inline_document_resource(pobj)? {

@@ -685,6 +685,7 @@ fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_pr
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
