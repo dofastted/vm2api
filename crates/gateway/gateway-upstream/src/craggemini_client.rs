@@ -954,14 +954,29 @@ impl CragGeminiClient {
             let first_byte_timeout = match &mut result {
                 Err(err) if is_local_first_byte_timeout(err) => Some((err.to_string(), false)),
                 Ok(response) if response.status == StatusCode::GATEWAY_TIMEOUT => {
-                    let mut body =
-                        std::mem::replace(&mut response.body, CodexBodyStream::Buffered(None));
-                    let bytes = body.collect_bounded(64 * 1024).await.unwrap_or_default();
-                    if is_kernel_first_byte_timeout_body(&bytes) {
-                        Some((String::from_utf8_lossy(&bytes).into_owned(), true))
-                    } else {
-                        response.body = CodexBodyStream::Buffered(Some(bytes));
-                        None
+                    match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        response.body.collect_bounded(64 * 1024),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => {
+                            if is_kernel_first_byte_timeout_body(&bytes) {
+                                Some((String::from_utf8_lossy(&bytes).into_owned(), true))
+                            } else {
+                                response.body = CodexBodyStream::Buffered(Some(bytes));
+                                None
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            response.body = CodexBodyStream::Buffered(None);
+                            None
+                        }
+                        Err(_) => {
+                            // Stalled/slow 504 body: keep `response.body` alive until `/cancel`
+                            // finishes (#5444), then fall through to uncertain submission.
+                            None
+                        }
                     }
                 }
                 _ => None,

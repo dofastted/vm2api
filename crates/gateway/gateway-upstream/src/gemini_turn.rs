@@ -45,6 +45,16 @@ impl TurnAbortOutcome {
         self.lease_retained
             .then(|| self.remaining_ttl.map(ceil_secs_at_least_one).unwrap_or(1))
     }
+
+    pub(crate) fn lock_reason(&self) -> Option<&'static str> {
+        if !self.lease_retained {
+            None
+        } else if self.confirmed {
+            Some("release_unconfirmed")
+        } else {
+            Some("unconfirmed_cancel_quarantine")
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -135,9 +145,9 @@ impl Lease {
         }
     }
 
-    async fn release_confirmed(&self, keys: &[String], ttl: Duration) {
+    async fn release_confirmed(&self, keys: &[String], ttl: Duration) -> bool {
         if keys.is_empty() {
-            return;
+            return true;
         }
         match self {
             Self::Local(active) => {
@@ -147,17 +157,21 @@ impl Lease {
                         active.remove(key);
                     }
                 }
+                true
             }
             Self::Shared(cache, owner) => {
                 if cache
                     .gemini_turn_lease(TurnLeaseOp::Release, keys, owner, ttl)
                     .await
-                    != Some(true)
+                    == Some(true)
                 {
+                    true
+                } else {
                     tracing::warn!("Gemini turn release unconfirmed; waiting for expiry");
+                    false
                 }
             }
-            Self::None => {}
+            Self::None => true,
         }
     }
 
@@ -527,12 +541,22 @@ impl TurnPool {
             if confirmed {
                 // Release before notifying failover so the next hop cannot race ahead of
                 // Redis `DEL` / local unlock and hit a spurious `gemini_operation_busy`.
-                lease.release_confirmed(&all_keys, ttl).await;
+                let released = lease.release_confirmed(&all_keys, ttl).await;
+                let (lease_retained, remaining_ttl) = if released {
+                    (false, None)
+                } else {
+                    let remaining = ttl.saturating_sub(last_renewed_at.lock().elapsed());
+                    if remaining.is_zero() {
+                        (false, None)
+                    } else {
+                        (true, Some(remaining))
+                    }
+                };
                 let _ = session_done_tx.send(TurnAbortOutcome {
                     confirmed: true,
                     timed_out: false,
-                    lease_retained: false,
-                    remaining_ttl: None,
+                    lease_retained,
+                    remaining_ttl,
                 });
             } else {
                 let renewed = *last_renewed_at.lock();
@@ -1194,6 +1218,7 @@ mod tests {
         assert!(!confirmed_out.timed_out);
         assert!(!confirmed_out.lease_retained);
         assert_eq!(confirmed_out.retry_after_sec(), None);
+        assert_eq!(confirmed_out.lock_reason(), None);
 
         // 2) Active turn conflict reports `quarantined = false`, `Retry-After: 1`.
         let key_active = digest("session:outcome-active");
@@ -1220,6 +1245,10 @@ mod tests {
         assert!(unconfirmed_out.lease_retained);
         assert!(unconfirmed_out.remaining_ttl.is_some());
         assert_eq!(unconfirmed_out.retry_after_sec(), Some(1));
+        assert_eq!(
+            unconfirmed_out.lock_reason(),
+            Some("unconfirmed_cancel_quarantine")
+        );
 
         let mut quar_busy = None;
         assert!(matches!(
@@ -1247,5 +1276,28 @@ mod tests {
         assert!(!stateless_out.confirmed);
         assert!(!stateless_out.lease_retained);
         assert_eq!(stateless_out.retry_after_sec(), None);
+        assert_eq!(stateless_out.lock_reason(), None);
+
+        // 5) Confirmed cancel whose Redis `DEL` fails must report `lease_retained = true` with
+        //    `lock_reason() == Some("release_unconfirmed")`.
+        let unavailable_cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
+            redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
+            ..Default::default()
+        }));
+        let broken_shared = Lease::Shared(unavailable_cache, "owner-1".to_owned());
+        assert!(
+            !broken_shared
+                .release_confirmed(&[digest("session:release-fail")], ttl)
+                .await,
+            "unreachable Redis release must report false so failover does not slam into a retained lock"
+        );
+        let release_unconf = TurnAbortOutcome {
+            confirmed: true,
+            timed_out: false,
+            lease_retained: true,
+            remaining_ttl: Some(Duration::from_secs(42)),
+        };
+        assert_eq!(release_unconf.lock_reason(), Some("release_unconfirmed"));
+        assert_eq!(release_unconf.retry_after_sec(), Some(42));
     }
 }

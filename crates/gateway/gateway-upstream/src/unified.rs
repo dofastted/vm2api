@@ -2545,10 +2545,12 @@ impl FailoverRunner {
                                         Value::Bool(outcome.lease_retained),
                                     );
                                     if outcome.lease_retained {
-                                        diagnostics.error_details.insert(
-                                            "gemini_lock_reason".to_owned(),
-                                            Value::from("unconfirmed_cancel_quarantine"),
-                                        );
+                                        if let Some(reason) = outcome.lock_reason() {
+                                            diagnostics.error_details.insert(
+                                                "gemini_lock_reason".to_owned(),
+                                                Value::from(reason),
+                                            );
+                                        }
                                         if let Some(sec) = outcome.retry_after_sec() {
                                             diagnostics.error_details.insert(
                                                 "gemini_retry_after_sec".to_owned(),
@@ -5261,10 +5263,12 @@ impl FailoverRunner {
                                     Value::Bool(outcome.lease_retained),
                                 );
                                 if outcome.lease_retained {
-                                    diagnostics.error_details.insert(
-                                        "gemini_lock_reason".to_owned(),
-                                        Value::from("unconfirmed_cancel_quarantine"),
-                                    );
+                                    if let Some(reason) = outcome.lock_reason() {
+                                        diagnostics.error_details.insert(
+                                            "gemini_lock_reason".to_owned(),
+                                            Value::from(reason),
+                                        );
+                                    }
                                     diagnostics.error_details.insert(
                                         "gemini_submission_uncertain".to_owned(),
                                         Value::Bool(true),
@@ -6449,10 +6453,12 @@ impl FailoverRunner {
                                     Value::Bool(outcome.lease_retained),
                                 );
                                 if outcome.lease_retained {
-                                    diagnostics.error_details.insert(
-                                        "gemini_lock_reason".to_owned(),
-                                        Value::from("unconfirmed_cancel_quarantine"),
-                                    );
+                                    if let Some(reason) = outcome.lock_reason() {
+                                        diagnostics.error_details.insert(
+                                            "gemini_lock_reason".to_owned(),
+                                            Value::from(reason),
+                                        );
+                                    }
                                     diagnostics.error_details.insert(
                                         "gemini_submission_uncertain".to_owned(),
                                         Value::Bool(true),

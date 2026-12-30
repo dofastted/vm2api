@@ -1815,17 +1815,25 @@ pub(super) fn render_pending_terminal_response(
         || matches!(
             pending.canonical.code.as_str(),
             "google_ai_plan_rate_limit" | "google_ai_plan_daily_limit"
-        );
+        )
+        || (pending.scheduler_signature.as_deref() == Some("gemini_submission_uncertain")
+            && pending.client_retry_after_sec.is_some());
     if matches!(client, std::borrow::Cow::Borrowed(_))
         && !keeps_gateway_wording
         && is_capacity_exhaustion_failure(pending)
     {
-        return desensitized_capacity_exhausted_response(
+        let mut rendered = desensitized_capacity_exhausted_response(
             inbound_proto,
             pending.retry_after_sec,
             panel_diagnostics,
             &pending.canonical,
         );
+        if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+            && let Ok(val) = HeaderValue::from_str(&sec.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
+        return rendered;
     }
     let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
@@ -2493,19 +2501,38 @@ pub(super) fn gemini_429_flavour_details_json(
     Some(Value::Object(map).to_string())
 }
 
+const GEMINI_USAGE_ERROR_DETAIL_KEYS: &[&str] = &[
+    "gemini_lineage_telemetry",
+    "gemini_lock_reason",
+    "gemini_session_lock_quarantined",
+    "gemini_cancel_confirmed",
+    "gemini_cancel_timed_out",
+    "gemini_session_lock_retained",
+    "gemini_submission_uncertain",
+    "gemini_retry_after_sec",
+];
+
 pub(super) fn merge_gemini_lineage_telemetry_for_error(
     attempt_details: &serde_json::Map<String, Value>,
     existing_json: Option<String>,
 ) -> Option<String> {
-    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+    let mut extras = Vec::new();
+    for &key in GEMINI_USAGE_ERROR_DETAIL_KEYS {
+        if let Some(val) = attempt_details.get(key) {
+            extras.push((key, val));
+        }
+    }
+    if extras.is_empty() {
         return existing_json;
-    };
+    }
     let mut map = existing_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    for (key, val) in extras {
+        map.insert(key.to_owned(), val.clone());
+    }
     serde_json::to_string(&Value::Object(map)).ok()
 }
 
