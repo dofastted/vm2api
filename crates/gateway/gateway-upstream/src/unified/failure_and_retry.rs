@@ -278,6 +278,9 @@ pub(super) struct PendingAttemptFailure {
     pub(super) error_class: ErrorClass,
     pub(super) scheduler_signature: Option<CompactString>,
     pub(super) retry_after_sec: Option<u64>,
+    /// Explicit client `Retry-After` seconds for terminal responses (e.g. remaining Gemini
+    /// session turn quarantine TTL) without altering scheduler account cooldown duration.
+    pub(super) client_retry_after_sec: Option<u64>,
     pub(super) quota_headers: Option<QuotaHeaders>,
     pub(super) cooldown_scope: Option<CompactString>,
     pub(super) retry_same_account: bool,
@@ -398,6 +401,7 @@ impl PendingAttemptFailure {
                 )
             }),
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers,
             cooldown_scope,
             retry_same_account: retry_same_account && !single_model_capacity,
@@ -492,6 +496,7 @@ impl PendingAttemptFailure {
             // consumes the same normalized signature as the HTTP path.
             scheduler_signature: Some(class.reason),
             retry_after_sec: class.retry_after_sec,
+            client_retry_after_sec: None,
             quota_headers,
             cooldown_scope: None,
             retry_same_account: class.retry_same_account,
@@ -1793,6 +1798,12 @@ pub(super) fn render_pending_terminal_response(
         if inbound_proto == WireProtocol::Gemini {
             rendered = enrich_gemini_diagnostic_error_response(rendered, pending);
         }
+        if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+            && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+            && let Ok(val) = HeaderValue::from_str(&sec.to_string())
+        {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
         return rendered;
     }
     // Account-side failures (429 / quota / auth / ban) use the generic pool wording from
@@ -1818,9 +1829,15 @@ pub(super) fn render_pending_terminal_response(
     }
     let pool_busy = client.code.as_str() == "pool_overloaded";
     let mut rendered = write_error_as(inbound_proto, &client);
-    // #3755: exhausted 429 / quota answers carry Retry-After so clients back off instead of
-    // hammering a cooling pool. Terminal `gemini_admission_unavailable` also carries Retry-After: 1.
-    if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
+    // Explicit terminal Retry-After (e.g. retained Gemini session lock quarantine TTL) takes
+    // precedence over generic pool-busy defaults.
+    if let Some(sec) = pending.client_retry_after_sec.filter(|&s| s > 0)
+        && !rendered.headers.contains_key(http::header::RETRY_AFTER)
+    {
+        if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+            rendered.headers.insert(http::header::RETRY_AFTER, val);
+        }
+    } else if (pool_busy || pending.canonical.code.as_str() == "gemini_admission_unavailable")
         && !rendered.headers.contains_key(http::header::RETRY_AFTER)
     {
         let retry_sec = if pending.canonical.code.as_str() == "gemini_admission_unavailable" {
@@ -1933,6 +1950,7 @@ pub(super) fn pending_from_pre_commit_sse_error(
             CompactString::const_new(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
         }),
         retry_after_sec: None,
+        client_retry_after_sec: None,
         quota_headers,
         cooldown_scope,
         retry_same_account: !single_model_capacity
@@ -2604,6 +2622,7 @@ mod diagnostic_enrichment_tests {
             error_class: ErrorClass::AuthError,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: false,
@@ -2737,6 +2756,7 @@ mod overload_retry_tests {
             error_class: ErrorClass::Overloaded529,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: true,
@@ -2863,6 +2883,7 @@ mod overload_retry_tests {
             error_class: ErrorClass::Overloaded529,
             scheduler_signature: None,
             retry_after_sec: None,
+            client_retry_after_sec: None,
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: true,

@@ -31,7 +31,7 @@ use state::{
     ActiveSetOwnerGuard, BoundedKeyWriteSeq, EpochEntry, L1Entry, NegEntry,
     PendingKeyInvalidationSet,
 };
-pub use turn_lease::TurnLeaseOp;
+pub use turn_lease::{TurnLeaseClaim, TurnLeaseOp};
 
 /// Race a single write with positive, nonce-specific evidence. The caller's
 /// timeout surrounds both futures. A miss never authorizes a second write.
