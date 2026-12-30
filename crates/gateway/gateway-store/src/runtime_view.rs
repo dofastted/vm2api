@@ -2077,6 +2077,7 @@ fn synthesize_vm_record_from_overlay(
         dataplane: resolve_vm_dataplane(None, routing),
         kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
+        codex_credential_present: is_codex_platform && overlay.account_id.is_some(),
         proxy_ready: true,
         schedulable: overlay.schedulable.unwrap_or(true),
         ..Default::default()
