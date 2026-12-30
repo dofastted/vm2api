@@ -516,7 +516,7 @@ function FilePanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
   )
 }
 
-function ProxyCell({
+export function ProxyCell({
   row,
   proxyState,
 }: {
@@ -548,10 +548,17 @@ function ProxyCell({
     )
   }
   return (
-    <span className='text-xs text-muted-foreground'>
-      {row.proxyLabel || '—'}
-      {row.proxyId && row.proxySource === 'random' ? ' · 随机' : ''}
-    </span>
+    <div className='space-y-0.5'>
+      <span className='text-xs text-muted-foreground'>
+        {row.proxyLabel || '—'}
+        {row.proxyId && row.proxySource === 'random' ? ' · 随机' : ''}
+      </span>
+      {row.status === 'failed' && row.vmId && !row.credentialed ? (
+        <p className='text-[11px] whitespace-normal text-amber-700 dark:text-amber-300'>
+          槽已建好并绑定此代理，如需换代理请先清理空槽再重试
+        </p>
+      ) : null}
+    </div>
   )
 }
 

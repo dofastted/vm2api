@@ -19,8 +19,9 @@ import {
   poolStatus,
 } from '@/lib/vm-status'
 import { PROXY_RANDOM } from '@/features/import/batch-proxy'
-import { CodexBatch } from '@/features/import/codex-batch'
-import { SiwcBatch } from '@/features/import/siwc-batch'
+import type { BatchProxyOptionsState } from '@/features/import/batch-proxy-select'
+import { CodexBatch, ProxyCell } from '@/features/import/codex-batch'
+import { NewSlotRow, SiwcBatch } from '@/features/import/siwc-batch'
 import {
   removeSiwcLeftovers,
   retrySiwcNewRow,
@@ -607,5 +608,96 @@ describe('SIWC 风险条款门禁与接口对接', () => {
     expect(html).not.toContain('同意并继续')
     expect(html).toContain('生成授权链接')
     expect(api).not.toHaveBeenCalled()
+  })
+
+  it('槽已建好但代理随后坏掉时，不能直接换代理并明确提示先清理空槽再重试；清理后才允许换代理', () => {
+    const proxyState: BatchProxyOptionsState = {
+      isLoading: false,
+      isError: false,
+      pool: { proxies: [], poolLimit: 5, degradedPoolIds: new Set<string>() },
+      selectable: [],
+      randomEligible: [],
+      randomSeats: 0,
+      labelOpts: {},
+    }
+    const codexWithSlot = render(
+      <ProxyCell
+        row={{
+          key: 'c-broken',
+          method: 'oauth',
+          label: '账号 1',
+          status: 'failed',
+          message: '虚拟机 SOCKS5 不可用',
+          vmId: 'vm-c-09',
+          proxyChoice: 'px-bad',
+          proxyId: 'px-bad',
+          proxyLabel: '故障节点 · 198.51.100.9:1080',
+          proxySource: 'manual',
+        }}
+        proxyState={proxyState}
+      />
+    )
+    expect(codexWithSlot).toContain('先清理空槽')
+    expect(codexWithSlot).not.toContain('更改 账号 1 的代理')
+
+    const codexWithoutSlot = render(
+      <ProxyCell
+        row={{
+          key: 'c-cleaned',
+          method: 'oauth',
+          label: '账号 1',
+          status: 'failed',
+          message: '已清理',
+          proxyChoice: 'px-bad',
+          proxyId: 'px-bad',
+          proxyLabel: '故障节点 · 198.51.100.9:1080',
+          proxySource: 'manual',
+        }}
+        proxyState={proxyState}
+      />
+    )
+    expect(codexWithoutSlot).not.toContain('先清理空槽')
+    expect(codexWithoutSlot).toContain('更改 账号 1 的代理')
+
+    const siwcWithSlot = render(
+      <NewSlotRow
+        row={{
+          key: 's-broken',
+          label: '新建槽位 1',
+          status: 'failed',
+          message: '虚拟机 SOCKS5 不可用',
+          vmId: 'vm-c-10',
+          proxyChoice: 'px-bad',
+          proxyId: 'px-bad',
+          proxyLabel: '故障节点 · 198.51.100.9:1080',
+          proxySource: 'manual',
+        }}
+        proxyState={proxyState}
+        disabled={false}
+        onRetry={() => {}}
+      />
+    )
+    expect(siwcWithSlot).toContain('先清理空槽')
+    expect(siwcWithSlot).not.toContain('更改 新建槽位 1 的代理')
+
+    const siwcWithoutSlot = render(
+      <NewSlotRow
+        row={{
+          key: 's-cleaned',
+          label: '新建槽位 1',
+          status: 'failed',
+          message: '已清理',
+          proxyChoice: 'px-bad',
+          proxyId: 'px-bad',
+          proxyLabel: '故障节点 · 198.51.100.9:1080',
+          proxySource: 'manual',
+        }}
+        proxyState={proxyState}
+        disabled={false}
+        onRetry={() => {}}
+      />
+    )
+    expect(siwcWithoutSlot).not.toContain('先清理空槽')
+    expect(siwcWithoutSlot).toContain('更改 新建槽位 1 的代理')
   })
 })

@@ -410,7 +410,7 @@ export function SiwcBatch() {
   )
 }
 
-function NewSlotRow({
+export function NewSlotRow({
   row,
   proxyState,
   disabled,
@@ -472,6 +472,10 @@ function NewSlotRow({
             </span>
           ) : null}
         </div>
+      ) : row.status === 'failed' && row.vmId ? (
+        <p className='text-[11px] text-amber-700 dark:text-amber-300'>
+          槽已建好并绑定此代理，如需换代理请先清理空槽再重试
+        </p>
       ) : null}
 
       {row.link ? <SiwcLinkActions link={row.link} /> : null}
