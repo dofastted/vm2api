@@ -204,39 +204,40 @@ fn normalize_siwc_tool_transport(body: &mut Value) -> Result<(), String> {
         body_object.remove("tools");
     }
     if let Some(input) = body_object.get_mut("input").and_then(Value::as_array_mut) {
-        for item in input.iter_mut() {
+        let mut had_additional_tools = false;
+        let mut stable_input = Vec::with_capacity(input.len() + usize::from(!additional_tools.is_empty()));
+        let mut client_additional_tools = Vec::new();
+        for mut item in input.drain(..) {
+            if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                had_additional_tools = true;
+                let Some(existing_tools) = item.get("tools").and_then(Value::as_array) else {
+                    return Err("SIWC additional_tools must contain a tools array".to_owned());
+                };
+                client_additional_tools.extend(existing_tools.iter().cloned());
+                continue;
+            }
             if item.get("role").and_then(Value::as_str) == Some("system") {
                 if let Some(object) = item.as_object_mut() {
                     object.insert("role".to_owned(), Value::String("developer".to_owned()));
                 }
             }
+            stable_input.push(item);
         }
-        if !additional_tools.is_empty() {
-            if let Some(existing) = input
-                .iter_mut()
-                .find(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
-            {
-                let Some(existing_tools) = existing.get_mut("tools").and_then(Value::as_array_mut)
-                else {
-                    return Err("SIWC additional_tools must contain a tools array".to_owned());
-                };
-                existing_tools.extend(additional_tools);
-            } else {
-                let insert_at = input
-                    .iter()
-                    .position(|item| {
-                        item.get("role").and_then(Value::as_str) != Some("developer")
-                    })
-                    .unwrap_or(input.len());
-                input.insert(
-                    insert_at,
-                    serde_json::json!({
-                        "type": "additional_tools",
-                        "tools": additional_tools,
-                    }),
-                );
-            }
+        if had_additional_tools || !additional_tools.is_empty() {
+            client_additional_tools.extend(additional_tools);
+            let insert_at = stable_input
+                .iter()
+                .position(|item| item.get("role").and_then(Value::as_str) != Some("developer"))
+                .unwrap_or(stable_input.len());
+            stable_input.insert(
+                insert_at,
+                serde_json::json!({
+                    "type": "additional_tools",
+                    "tools": client_additional_tools,
+                }),
+            );
         }
+        *input = stable_input;
     } else if !additional_tools.is_empty() {
         return Err("SIWC request input must be an array".to_owned());
     }
@@ -2213,6 +2214,31 @@ mod siwc_capability_tests {
         normalize_siwc_tool_transport(&mut body).unwrap();
 
         assert_eq!(body["input"][0]["role"], "developer");
+    }
+
+    #[test]
+    fn moves_client_additional_tools_to_the_stable_developer_prefix() {
+        let mut body = json!({
+            "input": [
+                { "type": "message", "role": "developer", "content": "stable context" },
+                { "type": "message", "role": "user", "content": "old turn" },
+                { "type": "additional_tools", "tools": [{ "type": "custom", "name": "client_shell" }] },
+                { "type": "message", "role": "user", "content": "new turn" }
+            ],
+            "tools": [{ "type": "function", "name": "lookup", "parameters": { "type": "object" } }],
+            "tool_choice": { "type": "function", "name": "lookup" }
+        });
+
+        normalize_siwc_tool_transport(&mut body).unwrap();
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[1]["type"], "additional_tools");
+        assert_eq!(input[1]["tools"][0]["name"], "client_shell");
+        assert_eq!(input[1]["tools"][1]["name"], "lookup");
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[3]["role"], "user");
+        assert_eq!(body["tool_choice"], json!({ "type": "function", "name": "lookup" }));
     }
 
     #[test]
