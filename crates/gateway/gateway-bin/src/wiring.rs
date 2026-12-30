@@ -446,7 +446,7 @@ pub fn spawn_spec_hot_reload_watcher(
 
 /// Production `reqwest::Client` implementation of [`JevHttpTransport`] injected into
 /// [`RemoteHttpJevClassifier`] so `UnifiedPreDispatchGate` Stage 5 runs live `/v1/systemone`
-/// and prescreen classification instead of `NoopJevClassifier`.
+/// classification instead of `NoopJevClassifier`.
 #[derive(Clone, Debug)]
 pub struct ReqwestJevTransport {
     client: reqwest::Client,

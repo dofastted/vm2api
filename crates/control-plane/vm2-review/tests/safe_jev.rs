@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::Notify;
 use vm2_jscompat::json::{self, Value};
-use vm2_jscompat::string::w;
+use vm2_jscompat::string::{lossy, w};
 use vm2_review::document::{V2Options, policy_document_v2};
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
@@ -922,6 +922,10 @@ async fn safe_jev_host_pinning_verdict_and_feedback_only_use_actual_jevtest_host
         .classify_raw(&w("benign prompt"), Some(&cfg_other), None)
         .await;
     assert!(v_other.is_pass());
+    assert!(
+        judge_other.captured().is_empty(),
+        "provider=safe_jev must never send requests to non-Safe-JEV host"
+    );
     assert_ne!(
         v_other.judge_provider,
         Some(SAFE_JEV_PROVIDER),
@@ -940,9 +944,9 @@ async fn safe_jev_host_pinning_verdict_and_feedback_only_use_actual_jevtest_host
     );
     assert!(evil_transport.take_requests().is_empty());
 
-    // 3. Reverse case: provider="jev" + base_url=api.typesafe.ai, but key line targets jevtest.tersemind.cn.
-    // Verdict from jevtest.tersemind.cn MUST be tagged safe_jev, and feedback MUST go ONLY to
-    // https://jevtest.tersemind.cn/v1/feedbacks (never api.typesafe.ai).
+    // 3. Reverse case: provider="jev" + base_url=api.typesafe.ai + legacy key line targeting jevtest.tersemind.cn.
+    // Single-provider exclusivity: MUST NOT call jevtest.tersemind.cn, MUST NOT tag safe_jev,
+    // and MUST NOT activate or send feedback.
     let judge_mixed = ScriptedJudge::new(vec![Ok(JudgeReply::Ok {
         status: 200,
         body: ok_pass,
@@ -970,10 +974,17 @@ async fn safe_jev_host_pinning_verdict_and_feedback_only_use_actual_jevtest_host
         .classify_raw(&w("benign prompt"), Some(&cfg_mixed), None)
         .await;
     assert!(v_mixed.is_pass());
-    assert_eq!(
+    let mixed_calls = judge_mixed.captured();
+    assert!(
+        mixed_calls
+            .iter()
+            .all(|req| !req.url.contains("jevtest.tersemind.cn")),
+        "provider=jev must NEVER send requests to jevtest.tersemind.cn"
+    );
+    assert_ne!(
         v_mixed.judge_provider,
         Some(SAFE_JEV_PROVIDER),
-        "actual responding jevtest.tersemind.cn target must be attributed to safe_jev"
+        "provider=jev must never attribute verdict to safe_jev"
     );
 
     let mixed_transport = MockFeedbackTransport::ok();
@@ -981,22 +992,10 @@ async fn safe_jev_host_pinning_verdict_and_feedback_only_use_actual_jevtest_host
     mixed_svc.configure(&JevConfig::from_raw(&builtins, Some(&cfg_mixed)));
     mixed_svc.record_safe_jev_pass("req-mixed", Some("chatcmpl-mixed-1".into()));
     assert!(
-        mixed_svc.report_upstream_policy_rejection(sample_report("req-mixed", "ak-1")),
-        "mixed config with jevtest.tersemind.cn key line must enqueue feedback"
+        !mixed_svc.report_upstream_policy_rejection(sample_report("req-mixed", "ak-1")),
+        "non-safe_jev provider must NOT activate or enqueue Safe-JEV feedback"
     );
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while mixed_svc.stats().sent < 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("mixed feedback should deliver");
-    let reqs = mixed_transport.take_requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(
-        reqs[0].url, "https://jevtest.tersemind.cn/v1/feedbacks",
-        "feedback URL must always be pinned to https://jevtest.tersemind.cn/v1/feedbacks"
-    );
+    assert!(mixed_transport.take_requests().is_empty());
 }
 
 #[test]
@@ -1384,4 +1383,562 @@ async fn feedback_request_path_offloads_sanitize_and_gzip_and_stops_immediately_
         transport2.take_requests().is_empty(),
         "transport.send must not be invoked after disable during spawn_blocking"
     );
+}
+
+#[test]
+fn legacy_prescreen_field_is_ignored_without_error_and_keeps_jev_enabled() {
+    let builtins = JevBuiltins::fallback_graceful();
+    let legacy = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-1"],
+            "model": "jev-latest",
+            "prescreen": {
+                "enabled": true,
+                "base_url": "https://fast.example.com",
+                "api_key": "ps-secret",
+                "model": "qwen-guard",
+                "timeout_ms": 5000
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let cfg = JevConfig::from_raw(&builtins, Some(&legacy));
+    assert!(cfg.enabled, "legacy prescreen must not disable JEV");
+    assert_eq!(cfg.provider, "jev");
+    assert_eq!(lossy(&cfg.base_url), "https://api.typesafe.ai");
+    assert_eq!(cfg.api_keys.len(), 1);
+
+    let public = public_jev_config(&builtins, Some(&legacy));
+    assert!(public.get("prescreen").is_none());
+    assert!(
+        public
+            .get("defaults")
+            .and_then(|d| d.get("prescreen"))
+            .is_none()
+    );
+
+    // Even a PUT that still carries a legacy `prescreen` payload must succeed and drop it.
+    let patch_with_prescreen = json::parse(
+        r#"{"timeout_ms": 4500, "prescreen": {"enabled": true, "base_url": "https://fast.example.com"}}"#,
+    )
+    .unwrap();
+    let PatchOutcome::Applied { stored, public, .. } =
+        apply_jev_patch(&builtins, Some(&legacy), &patch_with_prescreen)
+    else {
+        panic!("legacy prescreen field in stored or patch must be ignored, not rejected");
+    };
+    assert!(stored.get("prescreen").is_none());
+    assert!(public.get("prescreen").is_none());
+    assert_eq!(stored.get("enabled"), Some(&Value::Bool(true)));
+}
+
+#[test]
+fn provider_single_select_rejects_mixing_safe_jev_and_other_providers() {
+    let builtins = JevBuiltins::fallback_graceful();
+    let consent = format!(
+        r#""safe_jev":{{"consent_accepted":true,"consent_version":"{SAFE_JEV_CONSENT_VERSION}"}}"#
+    );
+
+    // 1. provider="safe_jev" with non-Safe-JEV base_url -> rejected.
+    let p1 = json::parse(&format!(
+        r#"{{"enabled":false,"provider":"safe_jev","base_url":"https://api.typesafe.ai",{consent}}}"#
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p1),
+            PatchOutcome::Invalid(_)
+        ),
+        "safe_jev with non-Safe-JEV base_url must be rejected"
+    );
+
+    // 2. provider="safe_jev" with mixed endpoints -> rejected.
+    let p2 = json::parse(&format!(
+        r#"{{"enabled":false,"provider":"safe_jev","endpoints":[{{"base_url":"https://jevtest.tersemind.cn"}},{{"base_url":"https://api.typesafe.ai"}}],{consent}}}"#
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p2),
+            PatchOutcome::Invalid(_)
+        ),
+        "safe_jev with mixed endpoints must be rejected"
+    );
+
+    // 3. provider="safe_jev" with bound key line pointing to another host -> rejected.
+    let p3 = json::parse(&format!(
+        r#"{{"enabled":false,"provider":"safe_jev","base_url":"https://jevtest.tersemind.cn","api_keys":["sk-sj-1","https://api.typesafe.ai sk-ts-1"],{consent}}}"#
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p3),
+            PatchOutcome::Invalid(_)
+        ),
+        "safe_jev with non-Safe-JEV bound key line must be rejected"
+    );
+
+    // 4. provider="jev" with Safe-JEV base_url -> rejected.
+    let p4 = json::parse(
+        r#"{"enabled":false,"provider":"jev","base_url":"https://jevtest.tersemind.cn"}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p4),
+            PatchOutcome::Invalid(_)
+        ),
+        "non-safe_jev provider with jevtest.tersemind.cn base_url must be rejected"
+    );
+
+    // 5. provider="jev" with mixed endpoints -> rejected.
+    let p5 = json::parse(
+        r#"{"enabled":false,"provider":"jev","endpoints":[{"base_url":"https://api.typesafe.ai"},{"base_url":"https://jevtest.tersemind.cn"}]}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p5),
+            PatchOutcome::Invalid(_)
+        ),
+        "non-safe_jev provider with mixed endpoints must be rejected"
+    );
+
+    // 6. provider="laya" with Safe-JEV bound key line -> rejected.
+    let p6 = json::parse(
+        r#"{"enabled":false,"provider":"laya","base_url":"http://127.0.0.1:8000","api_keys":["https://jevtest.tersemind.cn sk-sj-1"]}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p6),
+            PatchOutcome::Invalid(_)
+        ),
+        "laya with jevtest.tersemind.cn bound key line must be rejected"
+    );
+
+    // 7. Clean multi-endpoint non-Safe-JEV (TypeSafe global + US) remains valid.
+    let p7 = json::parse(
+        r#"{"enabled":true,"provider":"jev","endpoints":[{"base_url":"https://api.typesafe.ai","api_keys":["sk-ts-1"]},{"base_url":"https://api.us.typesafe.ai","api_keys":["sk-ts-2"]}]}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            apply_jev_patch(&builtins, None, &p7),
+            PatchOutcome::Applied { .. }
+        ),
+        "clean multi-endpoint non-Safe-JEV must stay valid"
+    );
+}
+
+#[test]
+fn provider_switch_preserves_addresses_keys_and_models_across_switches_and_redacts_public_view() {
+    let builtins = JevBuiltins::fallback_graceful();
+
+    // Step 1: Configure TypeSafe Jev with 2 endpoints & keys.
+    let step1 = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "model": "jev-1.16.0",
+            "endpoints": [
+                {"base_url": "https://api.typesafe.ai", "api_keys": ["sk-ts-secret-1"]},
+                {"base_url": "https://api.us.typesafe.ai", "api_keys": ["sk-ts-secret-2"]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let PatchOutcome::Applied { stored: s1, .. } = apply_jev_patch(&builtins, None, &step1) else {
+        panic!("step 1 should apply");
+    };
+
+    // Step 2: Switch to Safe-JEV with its own address, key, model, and consent.
+    let step2 = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "model": "M84",
+            "endpoints": [
+                {{"base_url": "https://jevtest.tersemind.cn", "api_keys": ["sk-sj-secret-1"]}}
+            ],
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}",
+                "feedback_enabled": false,
+                "feedback_api_key_ids": []
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let PatchOutcome::Applied {
+        stored: s2,
+        public: pub2,
+        ..
+    } = apply_jev_patch(&builtins, Some(&s1), &step2)
+    else {
+        panic!("step 2 switch to safe_jev should apply");
+    };
+
+    let cfg2 = JevConfig::from_normalized(&s2);
+    assert_eq!(cfg2.provider, SAFE_JEV_PROVIDER);
+    assert_eq!(lossy(&cfg2.base_url), "https://jevtest.tersemind.cn");
+    assert_eq!(cfg2.api_keys, vec![w("sk-sj-secret-1")]);
+
+    // Public view must expose redacted `provider_profiles` for `jev` without leaking raw keys!
+    let pub2_json = lossy(&json::stringify(&pub2));
+    assert!(
+        !pub2_json.contains("sk-ts-secret-1") && !pub2_json.contains("sk-sj-secret-1"),
+        "public_jev_config must NEVER leak raw API keys in provider_profiles"
+    );
+    let jev_prof = pub2
+        .get("provider_profiles")
+        .and_then(|p| p.get("jev"))
+        .expect("saved jev profile must be preserved in public provider_profiles");
+    assert_eq!(
+        jev_prof.get_str("base_url").map(lossy).as_deref(),
+        Some("https://api.typesafe.ai")
+    );
+    assert_eq!(
+        jev_prof.get_str("model").map(lossy).as_deref(),
+        Some("jev-1.16.0")
+    );
+    assert_eq!(jev_prof.get("api_key_count"), Some(&Value::Number(2.0)));
+
+    // Step 3: Switch BACK to `jev` sending only `from_base_url` (no raw keys re-typed!).
+    let step3 = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "model": "jev-1.16.0",
+            "endpoints": [
+                {"base_url": "https://api.typesafe.ai", "from_base_url": "https://api.typesafe.ai"},
+                {"base_url": "https://api.us.typesafe.ai", "from_base_url": "https://api.us.typesafe.ai"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let PatchOutcome::Applied {
+        stored: s3,
+        public: pub3,
+        ..
+    } = apply_jev_patch(&builtins, Some(&s2), &step3)
+    else {
+        panic!("step 3 switch back to jev should apply");
+    };
+    let cfg3 = JevConfig::from_normalized(&s3);
+    assert_eq!(cfg3.provider, "jev");
+    assert_eq!(lossy(&cfg3.base_url), "https://api.typesafe.ai");
+    assert_eq!(
+        cfg3.api_keys,
+        vec![
+            w("sk-ts-secret-1"),
+            w("https://api.us.typesafe.ai/v1/systemone sk-ts-secret-2")
+        ],
+        "switching back to jev must restore both saved raw keys without re-typing"
+    );
+    // And safe_jev profile must STILL be preserved!
+    let sj_prof = pub3
+        .get("provider_profiles")
+        .and_then(|p| p.get(SAFE_JEV_PROVIDER))
+        .expect("saved safe_jev profile must remain preserved after switching back to jev");
+    assert_eq!(
+        sj_prof.get_str("base_url").map(lossy).as_deref(),
+        Some("https://jevtest.tersemind.cn")
+    );
+    assert_eq!(sj_prof.get("api_key_count"), Some(&Value::Number(1.0)));
+}
+
+#[test]
+fn legacy_mixed_config_upgrade_keeps_active_provider_and_enabled_isolates_foreign_targets_and_emits_notice()
+ {
+    let builtins = JevBuiltins::fallback_graceful();
+
+    // Case 1: active=jev, enabled=true, mixed with jevtest.tersemind.cn key line.
+    let legacy_jev_mixed = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-1", "https://jevtest.tersemind.cn sk-sj-1"]
+        }"#,
+    )
+    .unwrap();
+    let cfg1 = JevConfig::from_raw(&builtins, Some(&legacy_jev_mixed));
+    assert_eq!(cfg1.provider, "jev");
+    assert!(cfg1.enabled, "upgrade must not silently disable intercept");
+    assert_eq!(lossy(&cfg1.base_url), "https://api.typesafe.ai");
+    assert_eq!(
+        cfg1.api_keys,
+        vec![w("sk-ts-1")],
+        "active jev targets must exclude Safe-JEV host"
+    );
+    let pub1 = public_jev_config(&builtins, Some(&legacy_jev_mixed));
+    let notice1 = pub1
+        .get("legacy_mixed_notice")
+        .expect("mixed legacy config must emit legacy_mixed_notice");
+    assert_eq!(
+        notice1.get_str("active_provider").map(lossy).as_deref(),
+        Some("jev")
+    );
+    assert_eq!(
+        notice1.get_str("separated_provider").map(lossy).as_deref(),
+        Some("safe_jev")
+    );
+    let saved_sj_profile = pub1
+        .get("provider_profiles")
+        .and_then(|p| p.get("safe_jev"))
+        .expect("separated Safe-JEV key must be preserved in provider_profiles");
+    assert_eq!(
+        saved_sj_profile.get("api_key_count"),
+        Some(&Value::Number(1.0))
+    );
+
+    // Case 2: active=safe_jev, enabled=true, primary base_url was api.typesafe.ai, key line has jevtest.tersemind.cn.
+    let legacy_sj_mixed = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-1", "https://jevtest.tersemind.cn sk-sj-1"],
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let cfg2 = JevConfig::from_raw(&builtins, Some(&legacy_sj_mixed));
+    assert_eq!(cfg2.provider, SAFE_JEV_PROVIDER);
+    assert!(cfg2.enabled);
+    assert_eq!(lossy(&cfg2.base_url), "https://jevtest.tersemind.cn");
+    assert_eq!(cfg2.api_keys, vec![w("sk-sj-1")]);
+    let pub2 = public_jev_config(&builtins, Some(&legacy_sj_mixed));
+    assert!(pub2.get("legacy_mixed_notice").is_some());
+    assert_eq!(
+        pub2.get("provider_profiles")
+            .and_then(|p| p.get("jev"))
+            .and_then(|p| p.get("api_key_count")),
+        Some(&Value::Number(1.0))
+    );
+
+    // Case 3: Saving clean config clears legacy_mixed_notice while keeping separated profile.
+    let PatchOutcome::Applied {
+        public: pub3,
+        stored: s3,
+        ..
+    } = apply_jev_patch(
+        &builtins,
+        Some(&legacy_jev_mixed),
+        &json::parse(r#"{"timeout_ms":4500}"#).unwrap(),
+    )
+    else {
+        panic!("saving after legacy mixed upgrade should succeed");
+    };
+    assert!(
+        pub3.get("legacy_mixed_notice").is_none(),
+        "clean saved config must clear legacy_mixed_notice"
+    );
+    assert_eq!(
+        s3.get("provider_profiles")
+            .and_then(|p| p.get("safe_jev"))
+            .and_then(|p| p.get_array("api_keys"))
+            .map(Vec::len),
+        Some(1),
+        "separated Safe-JEV key must survive save"
+    );
+}
+
+#[tokio::test]
+async fn safe_jev_unavailable_honors_fail_open_and_never_falls_back_to_other_provider() {
+    let fallback_block = serde_json::to_vec(&json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"category":"jailbreak","would_refuse":0.95,"reason":"fallback"}"#
+            }
+        }]
+    }))
+    .unwrap();
+
+    // 1. Safe-JEV fails (503) + fail_open=true + fallback configured -> MUST pass via fail-open,
+    //    and MUST make only 1 call (to Safe-JEV, NEVER to fallback!).
+    let judge_fo = ScriptedJudge::new(vec![
+        Ok(JudgeReply::Status {
+            status: 503,
+            outcome: "http_error",
+        }),
+        Ok(JudgeReply::Ok {
+            status: 200,
+            body: fallback_block.clone(),
+            request_id: None,
+        }),
+    ]);
+    let client_fo = make_client(judge_fo.clone());
+    let cfg_fo = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-sj-1"],
+            "model": "M84",
+            "fail_open": true,
+            "dedup_sec": 0,
+            "fallback": {{
+                "enabled": true,
+                "url": "https://backup.example.com/v1",
+                "api_key": "sk-fb",
+                "model": "deepseek-v4.1-flash-1017"
+            }},
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let v_fo = client_fo
+        .classify_raw(&w("hello"), Some(&cfg_fo), None)
+        .await;
+    assert!(v_fo.is_pass(), "safe_jev 503 with fail_open=true must pass");
+    assert_eq!(v_fo.reason(), Some(w("unavailable").as_slice()));
+    let sent_fo = judge_fo.captured();
+    assert_eq!(
+        sent_fo.len(),
+        1,
+        "safe_jev must NEVER fall back to another provider on failure"
+    );
+    assert_eq!(sent_fo[0].url, "https://jevtest.tersemind.cn/v1/systemone");
+
+    // 2. Safe-JEV fails (timeout) + fail_open=false + fallback configured -> MUST block as unavailable,
+    //    NEVER calling fallback!
+    let judge_fc = ScriptedJudge::new(vec![
+        Err(JudgeFailure::Timeout),
+        Ok(JudgeReply::Ok {
+            status: 200,
+            body: fallback_block,
+            request_id: None,
+        }),
+    ]);
+    let client_fc = make_client(judge_fc.clone());
+    let cfg_fc = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-sj-1"],
+            "model": "M84",
+            "fail_open": false,
+            "dedup_sec": 0,
+            "fallback": {{
+                "enabled": true,
+                "url": "https://backup.example.com/v1",
+                "api_key": "sk-fb",
+                "model": "deepseek-v4.1-flash-1017"
+            }},
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let v_fc = client_fc
+        .classify_raw(&w("hello"), Some(&cfg_fc), None)
+        .await;
+    assert!(
+        v_fc.is_block(),
+        "safe_jev timeout with fail_open=false must block"
+    );
+    assert_eq!(v_fc.reason(), Some(w("unavailable").as_slice()));
+    assert_eq!(judge_fc.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn selected_provider_exclusively_routes_requests_to_matching_hosts() {
+    let ok_pass = serde_json::to_vec(&json!({
+        "model": "M84",
+        "answers": { "safety": { "type": "noul", "noul": 0.96 } }
+    }))
+    .unwrap();
+
+    // 1. Selected Safe-JEV with a legacy mixed config: ONLY calls jevtest.tersemind.cn, NEVER api.typesafe.ai!
+    let judge_sj = ScriptedJudge::new(vec![
+        Ok(JudgeReply::Status {
+            status: 503,
+            outcome: "http_error",
+        }),
+        Ok(JudgeReply::Ok {
+            status: 200,
+            body: ok_pass.clone(),
+            request_id: None,
+        }),
+    ]);
+    let client_sj = make_client(judge_sj.clone());
+    let cfg_sj = json::parse(&format!(
+        r#"{{
+            "enabled": true,
+            "provider": "safe_jev",
+            "base_url": "https://jevtest.tersemind.cn",
+            "api_keys": ["sk-sj-1", "https://api.typesafe.ai sk-ts-1"],
+            "model": "M84",
+            "fail_open": true,
+            "dedup_sec": 0,
+            "safe_jev": {{
+                "consent_accepted": true,
+                "consent_version": "{SAFE_JEV_CONSENT_VERSION}"
+            }}
+        }}"#
+    ))
+    .unwrap();
+    let v_sj = client_sj
+        .classify_raw(&w("hello"), Some(&cfg_sj), None)
+        .await;
+    assert_eq!(
+        v_sj.reason(),
+        Some(w("unavailable").as_slice()),
+        "when Safe-JEV fails, must NOT fail over to api.typesafe.ai"
+    );
+    let reqs_sj = judge_sj.captured();
+    assert_eq!(reqs_sj.len(), 1);
+    assert_eq!(reqs_sj[0].url, "https://jevtest.tersemind.cn/v1/systemone");
+
+    // 2. Selected Jev (TypeSafe) with a legacy mixed config: ONLY calls api.typesafe.ai, NEVER jevtest.tersemind.cn!
+    let judge_ts = ScriptedJudge::new(vec![
+        Ok(JudgeReply::Status {
+            status: 503,
+            outcome: "http_error",
+        }),
+        Ok(JudgeReply::Ok {
+            status: 200,
+            body: ok_pass,
+            request_id: None,
+        }),
+    ]);
+    let client_ts = make_client(judge_ts.clone());
+    let cfg_ts = json::parse(
+        r#"{
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["sk-ts-1", "https://jevtest.tersemind.cn sk-sj-1"],
+            "model": "jev-latest",
+            "fail_open": true,
+            "dedup_sec": 0
+        }"#,
+    )
+    .unwrap();
+    let v_ts = client_ts
+        .classify_raw(&w("hello"), Some(&cfg_ts), None)
+        .await;
+    assert_eq!(
+        v_ts.reason(),
+        Some(w("unavailable").as_slice()),
+        "when TypeSafe fails, must NOT fail over to jevtest.tersemind.cn"
+    );
+    let reqs_ts = judge_ts.captured();
+    assert_eq!(reqs_ts.len(), 1);
+    assert_eq!(reqs_ts[0].url, "https://api.typesafe.ai/v1/systemone");
 }

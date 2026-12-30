@@ -27,6 +27,7 @@ pub use super::config::split_key_line;
 use super::config::{
     JevConfig, POLICY_NOUL_BAND, SAFE_JEV_MAX_QUESTIONS, SAFE_JEV_PROVIDER, decision_url,
     is_safe_jev_url, is_safe_jev_verdict_url, questions_for, questions_value,
+    target_matches_provider,
 };
 use super::fallback::{JevFallbackConfig, run_openai_fallback};
 use super::health::{ErrorClass, JudgeHealth, JudgeTarget};
@@ -236,6 +237,19 @@ pub fn jev_targets(api_keys: &[JsString], base_url: &[u16]) -> Vec<Target> {
     out
 }
 
+/// Provider-scoped targets: when `provider == "safe_jev"`, only Safe-JEV (`jevtest.tersemind.cn`)
+/// targets are returned; for any other provider, Safe-JEV targets are excluded.
+pub fn jev_targets_for_provider(
+    provider: &str,
+    api_keys: &[JsString],
+    base_url: &[u16],
+) -> Vec<Target> {
+    jev_targets(api_keys, base_url)
+        .into_iter()
+        .filter(|t| target_matches_provider(provider, &lossy(&t.url)))
+        .collect()
+}
+
 // ------------------------------------------------------------------------------------- clock
 
 /// Wall clock in ms (`Date.now()`); tests inject a manual one.
@@ -367,10 +381,11 @@ impl JevClient {
 
     /// Install a normalized config. Explicit key edits re-arm only newly configured targets.
     pub fn configure(&self, config: &JevConfig, api_keys_changed: bool) {
-        let health: Vec<JudgeTarget> = jev_targets(&config.api_keys, &config.base_url)
-            .iter()
-            .map(Target::health_target)
-            .collect();
+        let health: Vec<JudgeTarget> =
+            jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
+                .iter()
+                .map(Target::health_target)
+                .collect();
         self.state.health.configure(&health, api_keys_changed);
         self.feedback.configure(config);
     }
@@ -529,12 +544,13 @@ impl JevClient {
             &config.questions,
             Some(&Value::String(config.safety_instruction.clone())),
         );
-        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only when any configured target
-        // points at Safe-JEV while preserving `tool_evidence` when required; other providers stay untouched.
-        let targets_include_safe_jev = is_safe_jev_url(&lossy(&config.base_url))
-            || jev_targets(&config.api_keys, &config.base_url)
-                .iter()
-                .any(|t| is_safe_jev_url(&lossy(&t.url)));
+        // Safe-JEV `/v1/systemone` accepts 1..=16 questions. Cap only when Safe-JEV is selected
+        // while preserving `tool_evidence` when required; other providers stay untouched.
+        let targets_include_safe_jev = config.provider == SAFE_JEV_PROVIDER
+            && (is_safe_jev_url(&lossy(&config.base_url))
+                || jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url)
+                    .iter()
+                    .any(|t| is_safe_jev_url(&lossy(&t.url))));
         if targets_include_safe_jev && asked.len() > SAFE_JEV_MAX_QUESTIONS {
             let tool_ev = asked
                 .iter()
@@ -761,7 +777,10 @@ impl JevClient {
                 ),
             };
         }
-        let all = jev_targets(&config.api_keys, &config.base_url);
+        let all = jev_targets_for_provider(config.provider, &config.api_keys, &config.base_url);
+        if all.is_empty() {
+            return finish(Verdict::pass("skip"), &[], false, None, false);
+        }
         let now_ms = self.state.clock.now_ms();
         let targets: Vec<Target> = all
             .iter()
@@ -803,7 +822,10 @@ impl JevClient {
             require_tool_evidence: opts.require_tool_evidence,
             signal: opts.signal.clone(),
             document: document.clone(),
-            fallback: config.fallback.clone().filter(JevFallbackConfig::is_active),
+            // Safe-JEV never silently falls back to another provider: unavailability honors `fail_open`.
+            fallback: (config.provider != SAFE_JEV_PROVIDER)
+                .then(|| config.fallback.clone().filter(JevFallbackConfig::is_active))
+                .flatten(),
         };
         let state = Arc::clone(&self.state);
         let outcome = if opts.signal.is_some() {

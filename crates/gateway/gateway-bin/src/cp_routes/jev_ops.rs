@@ -33,7 +33,7 @@ use vm2_panel::p5::{JevModelLister, from_js, to_js};
 use vm2_panel::response::{json as panel_json, ok as panel_ok};
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
-use vm2_review::jev::client::jev_targets;
+use vm2_review::jev::client::jev_targets_for_provider;
 use vm2_review::jev::config::{
     JEV_SETTING, JevConfig, decision_url, parse_policy_models, policy_models_url,
     public_jev_config, questions_for, questions_value, read_jev_config, resolved_policy_model,
@@ -122,7 +122,7 @@ fn mask_jev_key(key: &str) -> String {
 }
 
 fn jev_targets_from_config(cfg: &JevConfig) -> Vec<JudgeTarget> {
-    jev_targets(&cfg.api_keys, &cfg.base_url)
+    jev_targets_for_provider(cfg.provider, &cfg.api_keys, &cfg.base_url)
         .iter()
         .map(|target| target.health_target())
         .collect()

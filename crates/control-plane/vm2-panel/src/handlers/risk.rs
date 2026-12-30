@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::config::{
-    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, public_jev_config,
-    read_jev_config, split_key_line,
+    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url,
+    provider_profiles_from_normalized, public_jev_config, read_jev_config, split_key_line,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -2379,7 +2379,15 @@ fn configured_jev_endpoints(
     cfg: &JevConfig,
     health: &[TargetSnapshot],
 ) -> Vec<(String, Vec<ConfiguredJevKey>)> {
-    let primary_base = String::from_utf16_lossy(&cfg.base_url);
+    configured_jev_endpoints_for(&cfg.base_url, &cfg.api_keys, health)
+}
+
+fn configured_jev_endpoints_for(
+    base_url: &[u16],
+    api_keys: &[Vec<u16>],
+    health: &[TargetSnapshot],
+) -> Vec<(String, Vec<ConfiguredJevKey>)> {
+    let primary_base = String::from_utf16_lossy(base_url);
     let mut groups: Vec<(String, Vec<ConfiguredJevKey>)> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
@@ -2406,7 +2414,7 @@ fn configured_jev_endpoints(
 
     let _ = touch(&primary_base, &mut groups, &mut index);
     let mut number = 0usize;
-    for raw_line in &cfg.api_keys {
+    for raw_line in api_keys {
         let (bound_base, api_key) = split_key_line(raw_line);
         let bound_base = String::from_utf16_lossy(&bound_base);
         let source_base = if bound_base.is_empty() {
@@ -2495,9 +2503,20 @@ async fn with_jev_endpoints(
 ) {
     let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
     let endpoints = configured_jev_endpoints(&JevConfig::from_normalized(cfg), &health);
+    let profiles = provider_profiles_from_normalized(cfg);
+    let profile_endpoints: Vec<_> = profiles
+        .iter()
+        .map(|(pid, prof)| {
+            (
+                *pid,
+                configured_jev_endpoints_for(&prof.base_url, &prof.api_keys, &health),
+            )
+        })
+        .collect();
     let mut seen = HashSet::new();
     let fps: Vec<String> = endpoints
         .iter()
+        .chain(profile_endpoints.iter().flat_map(|(_, eps)| eps.iter()))
         .flat_map(|(_, keys)| keys.iter().map(|k| k.key_fingerprint.clone()))
         .filter(|fp| !fp.is_empty() && seen.insert(fp.clone()))
         .collect();
@@ -2508,6 +2527,13 @@ async fn with_jev_endpoints(
         .await
         .unwrap_or_default();
     out.insert("endpoints".into(), jev_endpoints_value(&endpoints, &stats));
+    if let Some(Value::Object(prof_map)) = out.get_mut("provider_profiles") {
+        for (pid, eps) in profile_endpoints {
+            if let Some(Value::Object(entry)) = prof_map.get_mut(pid) {
+                entry.insert("endpoints".into(), jev_endpoints_value(&eps, &stats));
+            }
+        }
+    }
 }
 
 /// `latestKeyStatus(last, key)` (`jev-usage-repo.mjs:110-119`).
@@ -2710,7 +2736,7 @@ fn with_safe_jev_stats(d: &P5Deps, out: &mut Map<String, Value>) {
 pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let stored = stored_jev(d).await?;
     let cfg = read_jev_config(&d.jev_builtins, stored.as_ref());
-    let public = from_js(&public_jev_config(&d.jev_builtins, Some(&cfg)));
+    let public = from_js(&public_jev_config(&d.jev_builtins, stored.as_ref()));
     let mut out = match public {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -3942,6 +3968,42 @@ mod jev_usage_key_tests {
         live.mark_retired(&t_beta, 401, start + 30_001);
         assert_eq!(at(30_001).paused_reason, Some("auth"));
         assert_eq!(at(30_001).seconds_left, None);
+
+        // Legacy mixed config: public view preserves active provider, emits legacy_mixed_notice,
+        // and exposes separated Safe-JEV profile endpoints with masked keys only.
+        let mixed_raw = to_js(&json!({
+            "enabled": true,
+            "provider": "jev",
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": [
+                "demo-key-alpha-1111",
+                "https://jevtest.tersemind.cn sk-safejev-secret-9999"
+            ]
+        }));
+        let mixed_public = from_js(&public_jev_config(&builtins, Some(&mixed_raw)));
+        assert_eq!(mixed_public["provider"], "jev");
+        assert_eq!(mixed_public["enabled"], true);
+        assert_eq!(
+            mixed_public["legacy_mixed_notice"]["active_provider"],
+            "jev"
+        );
+        assert_eq!(
+            mixed_public["legacy_mixed_notice"]["separated_provider"],
+            "safe_jev"
+        );
+        let mixed_norm = read_jev_config(&builtins, Some(&mixed_raw));
+        let profiles = provider_profiles_from_normalized(&mixed_norm);
+        let sj_prof = profiles
+            .iter()
+            .find(|(pid, _)| *pid == "safe_jev")
+            .map(|(_, p)| p)
+            .expect("separated safe_jev profile");
+        let sj_eps = jev_endpoints_value(
+            &configured_jev_endpoints_for(&sj_prof.base_url, &sj_prof.api_keys, &[]),
+            &JevKeyUsageStats::default(),
+        );
+        assert_eq!(sj_eps[0]["base_url"], "https://jevtest.tersemind.cn");
+        assert_eq!(sj_eps[0]["keys"][0]["masked_key"], "sk-s********9999");
     }
 }
 
