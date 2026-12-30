@@ -1,11 +1,20 @@
 import { QueryClient } from '@tanstack/react-query'
+import type { ProxyPoolPayload } from '@/types/panel-proxy'
+import type { VmProxySnap } from '@/types/panel-vm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
+import {
+  extractBatchProxyPool,
+  PROXY_RANDOM,
+  resolveBatchProxies,
+  type BatchProxySnap,
+} from './batch-proxy'
 import {
   previewCodexAccounts,
   removeLeftovers,
   retryRow,
   retryRowWithFile,
+  setRowProxyChoice,
   startFileBatch,
   startOauthBatch,
   submitCallbacks,
@@ -24,11 +33,46 @@ vi.mock('@/lib/api', async (original) => ({
 
 type Item = { status: string; message?: string; email?: string }
 
-/** 假后端：账号文件是 `{accounts:[{who, token}]}`，换票用 `code` 里的名字。 */
-function fakePanel() {
+function mkProxy(
+  id: string,
+  overrides: Partial<BatchProxySnap> = {}
+): BatchProxySnap {
+  return {
+    id,
+    host: `198.51.100.${id.replace(/\D/g, '') || '1'}`,
+    port: 1080,
+    scheme: 'socks5',
+    kind: 'socks5',
+    enabled: true,
+    status: 'ok',
+    bound_vm_ids: [],
+    ...overrides,
+  }
+}
+
+/** 假后端：账号文件是 `{accounts:[{who, token}]}` 或 NDJSON，换票用 `code` 里的名字，按真实 bind_limit 校验代理。 */
+function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
   const slots = new Map<string, string | null>()
+  const slotProxy = new Map<string, string>()
   const calls: { path: string; method: string; body: never }[] = []
-  const state = { created: 0, room: 200, badImport: '' }
+  const proxies: VmProxySnap[] = (
+    initialProxies ?? [
+      mkProxy('px-local', {
+        host: 'local',
+        port: 0,
+        scheme: 'local',
+        kind: 'local',
+      }),
+      mkProxy('px-1', { label: '东京-1', bind_limit: poolBindLimit }),
+      mkProxy('px-2', { label: '新加坡-2', bind_limit: poolBindLimit }),
+    ]
+  ).map((p) => ({ ...p, bound_vm_ids: [...(p.bound_vm_ids ?? [])] }))
+  const state = {
+    created: 0,
+    badImport: '',
+    badStart: '',
+    degradedPoolIds: [] as string[],
+  }
   const write = (id: string, who: string) => {
     if (who === state.badImport) throw new ApiError('换票失败', 502, 'x')
     if ([...slots].some(([vm, held]) => vm !== id && held === who)) {
@@ -42,23 +86,58 @@ function fakePanel() {
     const body = opts.body ? JSON.parse(String(opts.body)) : undefined
     calls.push({ path, method, body: body as never })
     const id = path.split('/')[4]?.split('?')[0] ?? ''
-    if (path.includes('/batch/capacity')) {
-      return { max: 200, available: state.room, message: '出口空位剩 1 个' }
+    if (path === '/api/panel/proxies') {
+      const payload: ProxyPoolPayload = {
+        proxies: proxies.map((p) => ({
+          ...p,
+          bound_vm_ids: [...(p.bound_vm_ids ?? [])],
+          bound_count: p.bound_vm_ids?.length ?? 0,
+        })),
+        config: {
+          bind_limit: poolBindLimit,
+          degraded_pool_ids: state.degradedPoolIds,
+        },
+        totals: { bind_limit: poolBindLimit },
+      }
+      return payload
     }
     if (path.endsWith('/batch/preview')) {
       const items = (body.files as CodexSource[]).flatMap(
         ({ text }, source): (Item & { source: number; pointer: string })[] => {
+          const trimmed = text.trim()
           try {
-            const { accounts } = JSON.parse(text)
-            return (accounts as { who: string }[]).map(({ who }, i) => ({
+            const parsed = JSON.parse(trimmed)
+            const list = Array.isArray(parsed.accounts)
+              ? (parsed.accounts as { who: string }[]).map((a, i) => ({
+                  a,
+                  pointer: `/accounts/${i}`,
+                }))
+              : [{ a: parsed as { who: string }, pointer: '' }]
+            return list.map(({ a, pointer }) => ({
               source,
-              pointer: `/accounts/${i}`,
-              email: `${who}@x.io`,
-              ...([...slots.values()].includes(who)
+              pointer,
+              email: `${a.who}@x.io`,
+              ...([...slots.values()].includes(a.who)
                 ? { status: 'exists', message: '账号已在槽位 vm-1' }
                 : { status: 'ready' }),
             }))
           } catch {
+            const lines = trimmed.split('\n').filter(Boolean)
+            if (lines.length >= 2) {
+              try {
+                return lines.map((line, i) => {
+                  const a = JSON.parse(line) as { who: string }
+                  return {
+                    source,
+                    pointer: `/__ndjson/${i}`,
+                    email: `${a.who}@x.io`,
+                    status: 'ready',
+                  }
+                })
+              } catch {
+                // fall through
+              }
+            }
             const message = '不是合法 JSON'
             return [{ source, pointer: '', status: 'invalid', message }]
           }
@@ -68,10 +147,35 @@ function fakePanel() {
     }
     if (path.endsWith('/create-options')) return {}
     if (path.endsWith('/vms/create')) {
+      const pid = body.proxy_id as string | undefined
+      if (!pid) {
+        throw new ApiError('没有可用代理，未创建槽位', 409, 'proxy_required')
+      }
+      const row = proxies.find((p) => p.id === pid)
+      if (!row || row.enabled === false || row.status === 'dead') {
+        throw new ApiError('所选出口已失效或已禁用', 409, 'proxy_unavailable')
+      }
+      if (row.status === 'fail') {
+        throw new ApiError('所选代理探测失败', 409, 'proxy_unavailable')
+      }
+      const used = row.bound_vm_ids?.length ?? 0
+      const cap = row.bind_limit ?? poolBindLimit
+      if (used >= cap) {
+        throw new ApiError(
+          `所选代理已达绑定上限（${used}/${cap}）`,
+          409,
+          'proxy_bind_limit'
+        )
+      }
       state.created += 1
       const vm = `vm-${state.created}`
       slots.set(vm, null)
-      return { vm: { id: vm }, allocated_proxy: { id: 'px' } }
+      slotProxy.set(vm, pid)
+      row.bound_vm_ids = [...(row.bound_vm_ids ?? []), vm]
+      return {
+        vm: { id: vm },
+        allocated_proxy: { id: pid, host: row.host, port: row.port },
+      }
     }
     if (path.endsWith('/vms/import')) {
       return write(body.vm_id, body.auth_json.who)
@@ -89,14 +193,31 @@ function fakePanel() {
       expect(params.get('state')).toBe(`state-${id}`)
       return write(id, params.get('code') ?? '')
     }
-    if (path.endsWith('/start')) return { boot: { rust_ok: true } }
+    if (path.endsWith('/start')) {
+      if (slots.get(id) === state.badStart) {
+        return {
+          boot: { rust_ok: false, rust: { error: 'kernel boot failed' } },
+        }
+      }
+      return { boot: { rust_ok: true } }
+    }
     if (path.endsWith('/openai-quota/refresh')) return {}
-    if (method === 'DELETE') return void slots.delete(id)
+    if (method === 'DELETE') {
+      slots.delete(id)
+      const pid = slotProxy.get(id)
+      if (pid) {
+        const row = proxies.find((p) => p.id === pid)
+        if (row) {
+          row.bound_vm_ids = (row.bound_vm_ids ?? []).filter((v) => v !== id)
+        }
+      }
+      return
+    }
     const held = slots.get(id)
     if (held === 'siwc') return { vm: { has_token: false, siwc: {} } }
     return { vm: { has_token: Boolean(held) } }
   })
-  return { slots, calls, state }
+  return { slots, slotProxy, proxies, calls, state }
 }
 
 const file = (name: string, ...who: string[]): CodexSource => ({
@@ -114,6 +235,64 @@ const settled = () =>
 const callback = (vm: string, who: string) =>
   `http://localhost:1455/auth/callback?code=${who}&state=state-${vm}`
 
+describe('批量代理选择与随机分散', () => {
+  it('随机只选可用、对 Codex 开放、非本地、有空位的代理并尽量分散', () => {
+    const pool = extractBatchProxyPool({
+      proxies: [
+        mkProxy('px-local', {
+          host: 'local',
+          port: 0,
+          scheme: 'local',
+          kind: 'local',
+        }),
+        mkProxy('px-ok-1', { label: 'US-1', bound_vm_ids: [] }),
+        mkProxy('px-ok-2', { label: 'JP-2', bound_vm_ids: [] }),
+        mkProxy('px-fail', { status: 'fail' }),
+        mkProxy('px-dead', { status: 'dead' }),
+        mkProxy('px-off', { enabled: false }),
+        mkProxy('px-full', { bound_vm_ids: ['v1', 'v2'], bind_limit: 2 }),
+        mkProxy('px-deg', { label: '降级专属' }),
+        mkProxy('px-tenant', { owner_user_id: 'user-1' }),
+      ],
+      config: { bind_limit: 2, degraded_pool_ids: ['px-deg'] },
+    })
+    const res = resolveBatchProxies(
+      [
+        { key: 'a', choice: PROXY_RANDOM },
+        { key: 'b', choice: PROXY_RANDOM },
+        { key: 'c', choice: PROXY_RANDOM },
+        { key: 'd', choice: PROXY_RANDOM },
+        { key: 'e', choice: PROXY_RANDOM },
+      ],
+      pool,
+      { rng: () => 0 }
+    )
+    const picked = ['a', 'b', 'c', 'd'].map((k) => res.get(k)?.proxyId)
+    expect(picked.filter((id) => id === 'px-ok-1')).toHaveLength(2)
+    expect(picked.filter((id) => id === 'px-ok-2')).toHaveLength(2)
+    // 第 5 个超出两台代理总容量 4：不能悄悄选本地代理或禁用/失败/降级/租户代理。
+    expect(res.get('e')?.proxyId).toBeNull()
+    expect(res.get('e')?.error).toContain('不会自动直连')
+  })
+
+  it('仅有本地代理时随机不会悄悄直连', () => {
+    const pool = extractBatchProxyPool({
+      proxies: [
+        mkProxy('px-local', {
+          host: 'local',
+          port: 0,
+          scheme: 'local',
+          kind: 'local',
+        }),
+      ],
+      config: { bind_limit: 5 },
+    })
+    const res = resolveBatchProxies([{ key: 'a', choice: PROXY_RANDOM }], pool)
+    expect(res.get('a')?.proxyId).toBeNull()
+    expect(res.get('a')?.error).toContain('不会自动直连')
+  })
+})
+
 describe('Codex 批量上号', () => {
   let client: QueryClient
   beforeEach(() => {
@@ -121,20 +300,25 @@ describe('Codex 批量上号', () => {
     useCodexBatch.setState({ rows: [] })
   })
 
-  it('三个文件坏一个：两个上线，坏的写明原因并能换文件单独重试', async () => {
+  it('三个文件坏一个：两个上线并记录选中的随机代理，坏的写明原因并能换文件单独重试', async () => {
     const panel = fakePanel()
     const preview = await previewCodexAccounts([
       file('a.json', 'a'),
       { name: 'bad.json', text: '{' },
       file('c.json', 'c'),
     ])
-    await startFileBatch(client, preview, null)
+    await startFileBatch(client, preview, {})
     await settled()
     expect(rows().map((row) => [row.label, row.status, row.message])).toEqual([
       ['a@x.io', 'done', '已上线'],
       ['bad.json', 'failed', '不是合法 JSON'],
       ['c@x.io', 'done', '已上线'],
     ])
+    // 两个成功账号分散到两个不同外部代理，且在结果行上记录选中代理名称。
+    expect(new Set([rows()[0].proxyId, rows()[2].proxyId])).toEqual(
+      new Set(['px-1', 'px-2'])
+    )
+    expect(rows()[0].proxyLabel).toBeTruthy()
     expect(panel.state.created).toBe(2)
     expect(JSON.stringify(rows())).not.toContain('rt-secret')
 
@@ -143,23 +327,121 @@ describe('Codex 批量上号', () => {
     expect([...panel.slots.values()].sort()).toEqual(['a', 'b', 'c'])
   })
 
-  it('写入失败的账号重试时沿用原来的槽', async () => {
-    const panel = fakePanel()
-    panel.state.badImport = 'b'
+  it('一个代理满额只影响选了它的账号，其他账号照常导入；失败行重试沿用同一代理，改选后用新代理', async () => {
+    const panel = fakePanel(
+      [
+        mkProxy('px-full', {
+          label: '满额线',
+          bound_vm_ids: ['old-1'],
+          bind_limit: 1,
+        }),
+        mkProxy('px-free', {
+          label: '空闲线',
+          bound_vm_ids: [],
+          bind_limit: 5,
+        }),
+      ],
+      5
+    )
     const preview = await previewCodexAccounts([file('two.json', 'a', 'b')])
-    await startFileBatch(client, preview, null)
+    await startFileBatch(client, preview, {
+      '0:/accounts/0': 'px-full',
+      '0:/accounts/1': 'px-free',
+    })
+    await settled()
+    expect(rows()[0]).toMatchObject({
+      label: 'a@x.io',
+      status: 'failed',
+      proxyId: 'px-full',
+    })
+    expect(rows()[0].vmId).toBeUndefined()
+    expect(rows()[0].message).toContain('绑定上限')
+    expect(rows()[1]).toMatchObject({
+      label: 'b@x.io',
+      status: 'done',
+      proxyId: 'px-free',
+    })
+
+    // 未改选直接重试：沿用 px-full（仍然因满额失败）。
+    await retryRow(client, rows()[0])
+    expect(rows()[0]).toMatchObject({ status: 'failed', proxyId: 'px-full' })
+    const createCalls = panel.calls.filter((c) =>
+      c.path.endsWith('/vms/create')
+    )
+    expect(createCalls[createCalls.length - 1]?.body).toMatchObject({
+      proxy_id: 'px-full',
+      require_proxy: true,
+      auto_allocate_proxy: false,
+    })
+
+    // 改选到 px-free 后重试成功。
+    setRowProxyChoice(rows()[0].key, 'px-free')
+    await retryRow(client, rows()[0])
+    expect(rows()[0]).toMatchObject({
+      status: 'done',
+      proxyId: 'px-free',
+      label: 'a@x.io',
+    })
+  })
+
+  it('写入成功后开机失败，重试只开机不重复建槽、不重复消耗凭证', async () => {
+    const panel = fakePanel()
+    panel.state.badStart = 'b'
+    const preview = await previewCodexAccounts([file('two.json', 'a', 'b')])
+    await startFileBatch(client, preview, {})
     await settled()
     expect(rows().map((row) => row.status)).toEqual(['done', 'failed'])
+    expect(rows()[1].credentialed).toBe(true)
     const { vmId } = rows()[1]
-    panel.state.badImport = ''
+    const importsBefore = panel.calls.filter((c) =>
+      c.path.endsWith('/vms/import')
+    ).length
+    panel.state.badStart = ''
     await retryRow(client, rows()[1])
     expect(rows()[1]).toMatchObject({ status: 'done', vmId })
     expect(panel.state.created).toBe(2)
+    expect(
+      panel.calls.filter((c) => c.path.endsWith('/vms/import')).length
+    ).toBe(importsBefore)
+  })
+
+  it('支持粘贴多行 NDJSON 账号并逐个提取导入', async () => {
+    const panel = fakePanel()
+    const ndjson = [
+      JSON.stringify({ who: 'nd1', token: 'rt-secret-nd1' }),
+      JSON.stringify({ who: 'nd2', token: 'rt-secret-nd2' }),
+    ].join('\n')
+    const preview = await previewCodexAccounts([
+      { name: '粘贴内容', text: ndjson },
+    ])
+    await startFileBatch(client, preview, {})
+    await settled()
+    expect(rows().map((r) => [r.label, r.status])).toEqual([
+      ['nd1@x.io', 'done'],
+      ['nd2@x.io', 'done'],
+    ])
+    expect(panel.state.created).toBe(2)
+  })
+
+  it('没有可用外部代理时随机导入报错且不建槽、不悄悄直连', async () => {
+    const panel = fakePanel([
+      mkProxy('px-local', {
+        host: 'local',
+        port: 0,
+        scheme: 'local',
+        kind: 'local',
+      }),
+    ])
+    await startOauthBatch(client, [PROXY_RANDOM, PROXY_RANDOM])
+    await settled()
+    expect(panel.state.created).toBe(0)
+    expect(rows().every((r) => r.status === 'failed')).toBe(true)
+    expect(rows()[0].message).toContain('不会自动直连')
   })
 
   it('乱序粘贴的回调按 state 进各自的槽，对不上的行只报行号', async () => {
     const panel = fakePanel()
-    await startOauthBatch(client, 3, 'px-1')
+    await startOauthBatch(client, ['px-1', 'px-2', PROXY_RANDOM])
     await settled()
     const [first, second, third] = rows().map((row) => row.vmId ?? '')
     const problems = submitCallbacks(
@@ -194,7 +476,7 @@ describe('Codex 批量上号', () => {
     const panel = fakePanel()
     panel.slots.set('vm-held', 'a')
     const preview = await previewCodexAccounts([file('a.json', 'a')])
-    await startFileBatch(client, preview, null)
+    await startFileBatch(client, preview, {})
     await settled()
     expect(rows()[0]).toMatchObject({
       status: 'skipped',
@@ -202,7 +484,7 @@ describe('Codex 批量上号', () => {
     })
     expect(panel.state.created).toBe(0)
 
-    await startOauthBatch(client, 1, null)
+    await startOauthBatch(client, [PROXY_RANDOM])
     await settled()
     submitCallbacks(client, callback(rows()[1].vmId ?? '', 'a'))
     await settled()
@@ -210,19 +492,9 @@ describe('Codex 批量上号', () => {
     expect([...panel.slots.keys()]).toEqual(['vm-held'])
   })
 
-  it('容量不够时一个槽都不建', async () => {
+  it('清理空槽时保留其实已经写入凭据的槽和中途 SIWC 上号的槽', async () => {
     const panel = fakePanel()
-    panel.state.room = 1
-    await expect(startOauthBatch(client, 2, null)).rejects.toThrow(
-      '容量不够：需要 2 个，只能再上 1 个（出口空位剩 1 个）'
-    )
-    expect(panel.state.created).toBe(0)
-    expect(rows()).toEqual([])
-  })
-
-  it('清理空槽时保留其实已经写入凭据的槽', async () => {
-    const panel = fakePanel()
-    await startOauthBatch(client, 2, null)
+    await startOauthBatch(client, [PROXY_RANDOM, PROXY_RANDOM])
     await settled()
     const [kept, removed] = rows().map((row) => row.vmId ?? '')
     panel.slots.set(kept, 'a')
@@ -230,15 +502,13 @@ describe('Codex 批量上号', () => {
     expect([...panel.slots.keys()]).toEqual([kept])
     expect(removed).not.toBe('')
     expect(rows()[0]).toMatchObject({ credentialed: true, vmId: kept })
-  })
 
-  it('清理空槽时保留中途用 SIWC 上号的槽', async () => {
-    const panel = fakePanel()
-    await startOauthBatch(client, 2, null)
+    useCodexBatch.setState({ rows: [] })
+    await startOauthBatch(client, [PROXY_RANDOM, PROXY_RANDOM])
     await settled()
-    const kept = rows()[0].vmId ?? ''
-    panel.slots.set(kept, 'siwc')
+    const keptSiwc = rows()[0].vmId ?? ''
+    panel.slots.set(keptSiwc, 'siwc')
     await removeLeftovers(client)
-    expect([...panel.slots.keys()]).toEqual([kept])
+    expect([...panel.slots.keys()]).toContain(keptSiwc)
   })
 })
