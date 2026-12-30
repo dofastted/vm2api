@@ -4,12 +4,8 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-/// Maximum initial client bytes peeked on an ambiguous shared-IP connection
-/// (5-byte TLS record header + 16 KiB max TLS record payload).
 pub const AMBIGUOUS_PEEK_MAX_BYTES: usize = 16 * 1024 + 5;
 
-/// Bounded wait for initial client bytes (TLS ClientHello or HTTP request head)
-/// on transparent connections to an ambiguous shared IP.
 pub const AMBIGUOUS_PEEK_TIMEOUT: Duration = Duration::from_millis(200);
 
 const HTTP_METHOD_PREFIXES: &[&[u8]] = &[
@@ -31,13 +27,7 @@ pub enum ClientHostProbe {
     NeedMore,
 }
 
-/// Peek initial client bytes from `client` without consuming them from the stream.
-/// All read bytes (plus any already-buffered prefix) are always replayed ahead of
-/// subsequent reads via `client.prepend_prefix(...)`.
-///
-/// When `allow_wire_read` is `false` (e.g. non-pipelined explicit SOCKS5/HTTP CONNECT
-/// where the client waits for our ack before sending TLS ClientHello), only already-buffered
-/// bytes in `client` are inspected with zero network wait.
+/// Peeks and replays initial bytes; `allow_wire_read = false` inspects only buffered bytes (no wait).
 pub async fn peek_client_host(
     client: &mut TunnelStream,
     timeout: Duration,
@@ -110,7 +100,6 @@ pub async fn peek_client_host(
     }
 }
 
-/// Extract TLS ClientHello SNI or plaintext HTTP/1.x `Host` header from initial bytes.
 pub fn extract_client_host(buf: &[u8]) -> ClientHostProbe {
     if buf.is_empty() {
         return ClientHostProbe::NeedMore;
@@ -391,8 +380,6 @@ fn parse_http_host(buf: &[u8]) -> ClientHostProbe {
     }
 }
 
-/// Normalize and validate an extracted TLS SNI or HTTP Host header as a safe DNS hostname.
-/// Rejects IP literals, `localhost`/`*.localhost`, control chars, and invalid DNS labels.
 pub fn validate_forward_host(raw: &str) -> Option<String> {
     let norm = raw.trim().to_ascii_lowercase();
     let host = norm.trim_end_matches('.');

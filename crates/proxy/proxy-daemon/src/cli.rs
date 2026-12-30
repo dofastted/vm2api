@@ -15,8 +15,6 @@ pub enum CliAction {
     PrintHelp,
 }
 
-/// CLI arguments drop-in compatible with Go `worker/cmd/kin-egress` (`-config`, `-socks`,
-/// `-listen`, `-dns`, `-proxy-id`) plus extended control/snapshot/explicit-listener flags.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DaemonArgs {
     pub config_path: Option<PathBuf>,
@@ -104,8 +102,6 @@ impl DaemonArgs {
         Self::parse_from(&args)
     }
 
-    /// Parse Go-style single-dash (`-config`) and POSIX double-dash (`--config`) flags,
-    /// supporting both `--flag value` and `--flag=value` forms.
     pub fn parse_from(args: &[String]) -> Result<CliAction, String> {
         let mut out = Self {
             control_sock: env::var("KIN_PROXY_CONTROL_SOCK")
@@ -245,8 +241,6 @@ impl DaemonArgs {
         self.control_sock.is_some() || self.control_listen.is_some()
     }
 
-    /// Resolve internal control API token from CLI `--token`, `--token-env`, or `--token-file`.
-    /// Fails closed when the control API is enabled without a non-empty token.
     pub fn resolve_control_token(&self) -> Result<Option<String>, String> {
         if !self.has_control_api() {
             return Ok(None);
@@ -276,8 +270,6 @@ impl DaemonArgs {
         ))
     }
 
-    /// Load `egress.json` (if `--config` is set) and apply CLI flag overrides
-    /// (exact parity with Go `worker/cmd/kin-egress/main.go:loadConfig`).
     pub fn load_config(&self) -> Result<Config, String> {
         let mut cfg = match &self.config_path {
             Some(path) => {

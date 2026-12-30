@@ -1,9 +1,4 @@
-//! Serde helpers for partial telemetry updates (missing / null / value).
-
-/// `Option<Option<T>>` wire semantics:
-/// - field absent → outer `None` (do not update),
-/// - JSON `null` → `Some(None)` (clear),
-/// - JSON value → `Some(Some(v))` (set).
+/// Wire tri-state: absent -> `None` (keep), `null` -> `Some(None)` (clear), value -> `Some(Some(v))`.
 pub mod double_option {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

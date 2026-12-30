@@ -1,5 +1,3 @@
-//! 512-capacity SSE event ring buffer with `epoch:seq` cursor validation and injectable `Clock`.
-
 use crate::clock::{Clock, SystemClock};
 use compact_str::CompactString;
 use parking_lot::Mutex;
@@ -42,7 +40,6 @@ impl EventRingBuffer {
         }
     }
 
-    /// Reset cursor epoch (called on `/bootstrap` with a new `controller_epoch`).
     pub fn set_epoch(&self, epoch: impl AsRef<str>) {
         let mut g = self.state.lock();
         if g.epoch.as_str() != epoch.as_ref() {
@@ -91,9 +88,6 @@ impl EventRingBuffer {
         event
     }
 
-    /// Validate optional `after=<epoch:seq>` cursor and return `(replay_events, live_rx)`.
-    /// Returns `ScheduleError::SnapshotRequired` (HTTP 409) when cursor epoch mismatches
-    /// or `seq` has fallen behind the 512-event ring window.
     pub fn subscribe(
         &self,
         after: Option<&str>,

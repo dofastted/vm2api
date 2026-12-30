@@ -1,7 +1,4 @@
-//! `kin-proxy slot-gate`: the eight cases of `worker/internal/slotgate/slotgate_test.go`
-//! (same names), the real `gateway-upstream` client, and certificates made by Go.
 #![cfg(unix)]
-// `rustls::crypto::ring::default_provider`: the workspace pins `rustls` to `ring`.
 #![allow(deprecated)]
 
 use base64::Engine as _;
@@ -31,11 +28,8 @@ use tokio_rustls::client::TlsStream;
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(5);
 
-/// Test-only certificate written by Go's `crypto/x509` with the template of
-/// `slotgate/cert.go`, for the public RFC 6979 A.2.5 P-256 key. Never deployed.
 const GO_CERT: &str = include_str!("fixtures/slot-gate-go/cert.pem");
 const GO_FINGERPRINT: &str = "44079792805fa3d5a3052d16f78220f64290cef11c6204966dc2c07ea301d5c9";
-/// Go's `MarshalPKCS8PrivateKey` of that published test vector (not a secret).
 const GO_KEY_PKCS8_HEX: &str = concat!(
     "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420",
     "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
@@ -44,7 +38,6 @@ const GO_KEY_PKCS8_HEX: &str = concat!(
     "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
 );
 
-/// `key.pem` as Go writes it, assembled here so no key file is committed.
 fn go_key_pem() -> String {
     let der: Vec<u8> = (0..GO_KEY_PKCS8_HEX.len())
         .step_by(2)
@@ -63,7 +56,6 @@ fn go_key_pem() -> String {
     )
 }
 
-/// Unix socket paths are capped near 104 bytes, so the tree lives in a short /tmp dir.
 struct Root(PathBuf);
 
 impl Root {
@@ -111,7 +103,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Serves an upper-casing echo that half-closes after the client does.
 fn slot_socket(root: &Root, vm: &str, name: &str) {
     let listener = UnixListener::bind(root.run_dir(vm).join(name)).unwrap();
     tokio::spawn(async move {
@@ -189,7 +180,6 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-/// Raw TLS client, so a test controls every byte of the preface.
 async fn connect(
     root: &Root,
     addr: SocketAddr,
@@ -208,7 +198,6 @@ async fn connect(
         .await
 }
 
-/// Sends `preface` and returns the stream with the reply line.
 async fn send(root: &Root, addr: SocketAddr, preface: &[u8]) -> (TlsStream<TcpStream>, String) {
     let mut conn = connect(root, addr, &rustls::version::TLS13).await.unwrap();
     conn.write_all(preface).await.unwrap();
@@ -242,7 +231,6 @@ async fn splices_to_slot_socket_with_half_close() {
     let root = Root::new();
     slot_socket(&root, "vm-1", "kernel.sock");
     let gate = start_gate(&root).await;
-    // The bytes behind the preface in the same record belong to the slot too.
     let (mut conn, reply) = send(
         &root,
         gate.addr,
@@ -254,7 +242,6 @@ async fn splices_to_slot_socket_with_half_close() {
     conn.shutdown().await.unwrap();
     assert_eq!(read_all(&mut conn).await, "HELLO SLOT");
 
-    // A bare TCP FIN without close_notify is a half-close too, as in Go.
     let (mut conn, _) = send(&root, gate.addr, &preface("vm-1", "kernel")).await;
     conn.write_all(b"fin only").await.unwrap();
     conn.flush().await.unwrap();
@@ -287,7 +274,6 @@ async fn rejects_bad_prefaces() {
         (format!("KSG1 {TOKEN} vm-2 worker\n"), "ERR no_socket\n"),
         (format!("KSG1 {TOKEN} - ping\n"), "OK\n"),
         (format!("KSG1 {TOKEN} vm-1 worker\r\n"), "OK\n"),
-        // No newline within 512 bytes: closed without a reply.
         ("x".repeat(512), ""),
     ] {
         let (_, reply) = send(&root, gate.addr, line.as_bytes()).await;
@@ -355,7 +341,6 @@ fn certificate_survives_restart_and_is_recreated_when_lost() {
     SlotGate::new(root.config()).unwrap();
     assert_ne!(root.fingerprint(), second, "broken cert was kept");
 
-    // A valid key that does not belong to the certificate.
     let third = root.fingerprint();
     std::fs::write(tls.join("key.pem"), go_key_pem()).unwrap();
     SlotGate::new(root.config()).unwrap();
@@ -370,7 +355,6 @@ async fn plain_tcp_client_gets_nothing() {
     let mut conn = TcpStream::connect(gate.addr).await.unwrap();
     conn.write_all(&preface("vm-1", "kernel")).await.unwrap();
     let mut got = Vec::new();
-    // Closed with a TLS alert or a reset; never a reply line.
     let _ = timeout(WAIT, conn.read_to_end(&mut got)).await.unwrap();
     assert!(!got.starts_with(b"OK"), "plaintext preface accepted");
 }
@@ -448,7 +432,6 @@ async fn serve_listener_drains_idle_and_half_closed_streams_on_cancel() {
         let got = timeout(WAIT, conn.read(&mut byte))
             .await
             .expect("stream left open");
-        // `close_notify` first, as Go's `Close` sends it.
         assert!(matches!(got, Ok(0)), "{got:?}");
     }
     assert!(
@@ -462,8 +445,6 @@ fn expired_certificate_is_rotated_on_restart() {
     let root = Root::new();
     let tls = root.0.join("tls");
     SlotGate::new(root.config()).unwrap();
-    // Move the end date (the second UTCTime) into the past. The signature no longer
-    // matches, which loading does not check, so only the validity test can reject it.
     let pem = std::fs::read_to_string(tls.join("cert.pem")).unwrap();
     let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let mut der = STANDARD.decode(body).unwrap();
@@ -490,7 +471,6 @@ fn expired_certificate_is_rotated_on_restart() {
     );
 }
 
-/// The control plane pins the fingerprint of the pair already on the node.
 #[tokio::test]
 async fn keeps_the_pair_written_by_the_go_gate() {
     let root = Root::new();
@@ -508,7 +488,6 @@ async fn keeps_the_pair_written_by_the_go_gate() {
         go_key_pem()
     );
     assert_eq!(root.fingerprint(), GO_FINGERPRINT);
-    // `send` pins that fingerprint: the Go pair is what the gate serves.
     let (_, reply) = send(&root, gate.addr, &preface("-", "ping")).await;
     assert_eq!(reply, "OK\n");
 }
@@ -520,7 +499,6 @@ async fn idle_stream_outlives_the_preface_deadline() {
     let gate = start_gate(&root).await;
     let (mut conn, reply) = send(&root, gate.addr, &preface("vm-1", "kernel")).await;
     assert_eq!(reply, "OK\n");
-    // A client that never finishes its handshake is dropped at the deadline ...
     let mut stalled = TcpStream::connect(gate.addr).await.unwrap();
     let started = tokio::time::Instant::now();
     let mut byte = [0u8; 1];
@@ -529,7 +507,6 @@ async fn idle_stream_outlives_the_preface_deadline() {
         .expect("stalled handshake kept open");
     assert!(!matches!(got, Ok(1)));
     assert!(started.elapsed() >= Duration::from_secs(4));
-    // ... while the established stream, idle all that time, still works.
     tokio::time::sleep(Duration::from_secs(1)).await;
     conn.write_all(b"still here").await.unwrap();
     conn.shutdown().await.unwrap();
@@ -578,7 +555,6 @@ async fn gateway_dial_gate_speaks_to_the_slot_gate() {
         Err(GateDialError::CertMismatch)
     );
 
-    // codex-continuation: the digest of the first usable account's workspace.
     let creds = root.0.join("vms/vm-1/codex-credentials.json");
     let claims = URL_SAFE_NO_PAD
         .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":" acct-from-jwt "}}"#);
@@ -592,7 +568,6 @@ async fn gateway_dial_gate_speaks_to_the_slot_gate() {
             format!(r#"{{"accounts":[{{"access_token":"h.{claims}.s"}}]}}"#),
             Some("acct-from-jwt"),
         ),
-        // Only the first account with an access token is looked at.
         (
             r#"{"accounts":[{"access_token":"a"},{"access_token":"b","chatgpt_account_id":"x"}]}"#
                 .to_owned(),
@@ -612,7 +587,6 @@ async fn gateway_dial_gate_speaks_to_the_slot_gate() {
             None => assert_eq!(result.err(), Some(GateDialError::BadRequest), "{file}"),
         }
     }
-    // A symlinked credentials file is not read.
     let real = root.0.join("real-credentials.json");
     std::fs::write(
         &real,
@@ -640,7 +614,6 @@ async fn wildcard_listen_is_dual_stack_like_go() {
     }
 }
 
-/// Kills the gate when an assertion fails, so it cannot outlive the test.
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {
@@ -650,8 +623,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// The binary as the node container runs it: config errors stay quiet about the
-/// token, and SIGTERM drops open streams and exits.
 #[tokio::test]
 async fn subcommand_serves_logs_no_token_and_exits_on_sigterm() {
     let root = Root::new();
@@ -661,7 +632,6 @@ async fn subcommand_serves_logs_no_token_and_exits_on_sigterm() {
     let run = |args: &[&str]| std::process::Command::new(bin).args(args).output().unwrap();
     let config_arg = config.to_str().unwrap();
 
-    // A token of the wrong JSON type must not be echoed back by the decoder.
     std::fs::write(
         &config,
         format!(r#"{{"listen":"127.0.0.1:0","token":["{TOKEN}"]}}"#),
@@ -671,7 +641,6 @@ async fn subcommand_serves_logs_no_token_and_exits_on_sigterm() {
     assert_eq!(out.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
     assert_eq!(run(&["slot-gate", "--bogus"]).status.code(), Some(2));
-    // Without the subcommand, positional arguments are still refused.
     assert_eq!(run(&["-proxy-id", "x", "slot-gate"]).status.code(), Some(2));
     assert!(String::from_utf8_lossy(&run(&["--help"]).stdout).contains("kin-proxy slot-gate"));
 

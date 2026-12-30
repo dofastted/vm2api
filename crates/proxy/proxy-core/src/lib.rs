@@ -1,6 +1,3 @@
-//! `proxy-core` — high-density, self-healing, multi-entity Rust proxy engine
-//! (drop-in replacement for Go `worker/cmd/kin-egress`, designed for >5,000 accounts).
-
 pub mod client_host;
 pub mod clock;
 pub mod config;
@@ -53,8 +50,6 @@ pub use snapshot::{
     RouteSnapshotFile, SNAPSHOT_SCHEMA_VERSION, load_snapshot, write_snapshot_atomic,
 };
 
-/// Machine-readable capability list emitted by `kin-proxy --print-capabilities`
-/// and `GET /internal/v1/proxy/capabilities`.
 pub fn capabilities_json() -> serde_json::Value {
     serde_json::json!({
         "name": "kin-proxy",

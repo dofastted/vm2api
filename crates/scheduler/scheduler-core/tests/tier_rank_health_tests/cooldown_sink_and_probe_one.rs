@@ -1,5 +1,3 @@
-//! Health sub-buckets, 429/non-429 sink & recovery windows, model/node cooldowns, admin unrest, probe-one throttling, pre-commit timeouts, 503 overload, and concurrent commit/release.
-
 use super::fixtures::{boot_pool, member, node_cfg, release_ok, req};
 use compact_str::CompactString;
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -32,7 +30,6 @@ pub(super) async fn health_sub_buckets_order_healthy_before_soft_quota_before_su
         }],
     );
 
-    // Trigger 429 Sink on `sunk` via acquire + release(429)
     let mut r_pin = req("r_pin", "p1", "m", "s_pin");
     r_pin.is_admin_diagnostic = true;
     r_pin.pin_node_key = Some(CompactString::const_new("claude_vm:sunk"));
@@ -53,7 +50,6 @@ pub(super) async fn health_sub_buckets_order_healthy_before_soft_quota_before_su
         ..Default::default()
     });
 
-    // Even across 10 consecutive acquires, SWRR MUST NEVER rotate soft(1) or sunk(2) ahead of ok(0)!
     for i in 0..10 {
         let r = eng
             .acquire(req(&format!("r_{i}"), "p1", "m", &format!("s_{i}")))
@@ -68,10 +64,6 @@ pub(super) async fn health_sub_buckets_order_healthy_before_soft_quota_before_su
     }
 }
 
-/// #3686: a transport sink is intra-tier and not a 429. It used to stay in
-/// `sub_bucket = 2` until a success or an operator `unrest`, so with one healthy peer that always
-/// had room, the sunk accounts never saw another request. It now lapses after
-/// `TRANSIENT_SINK_RECOVERY_WINDOW_MS`; a 429 sink keeps its existing "until success" semantics.
 pub(super) async fn non_429_sink_lapses_after_recovery_window_while_429_sink_stays() {
     use scheduler_core::ManualClock;
     use scheduler_core::health::TRANSIENT_SINK_RECOVERY_WINDOW_MS as WINDOW_MS;
@@ -121,7 +113,6 @@ pub(super) async fn non_429_sink_lapses_after_recovery_window_while_429_sink_sta
     fail_pinned(&eng, "transport", 502, ErrorClass::Transport, Some(0)).await;
     fail_pinned(&eng, "r429", 429, ErrorClass::RateLimit429, Some(1)).await;
 
-    // The status output reports the sink the ranking actually applies.
     let live_sink = |node: &str| -> u64 {
         eng.live_snapshot()
             .nodes
@@ -132,7 +123,6 @@ pub(super) async fn non_429_sink_lapses_after_recovery_window_while_429_sink_sta
     };
     assert!(live_sink("transport") > 0 && live_sink("r429") > 0);
 
-    // Inside the window every failure is still demoted (unchanged behaviour).
     clock.advance_ms(60_000);
     assert_eq!(
         rank_of(&eng, "w1", "transport").await,
@@ -145,13 +135,10 @@ pub(super) async fn non_429_sink_lapses_after_recovery_window_while_429_sink_sta
         "429 sink holds in window"
     );
 
-    // One millisecond before the window closes: still sunk.
     clock.advance_ms(WINDOW_MS - 60_000 - 1);
     assert_eq!(rank_of(&eng, "e1", "transport").await, (2, true));
 
-    // The window closes: the non-429 sinks lapse, the 429 sink does not.
     clock.advance_ms(1);
-    // Checked before any new request, so a success cannot be what cleared the raw sink.
     assert_eq!(
         live_sink("transport"),
         0,
@@ -170,12 +157,10 @@ pub(super) async fn non_429_sink_lapses_after_recovery_window_while_429_sink_sta
         "429 sink must not lapse by time"
     );
 
-    // Far past the window the 429 sink still waits for a success (existing semantics).
     clock.advance_ms(3_600_000);
     assert_eq!(rank_of(&eng, "z1", "r429").await, (2, true));
 }
 
-/// Pins a diagnostic request to `claude_vm:<node>` and fails it with the given outcome.
 async fn fail_pinned(
     eng: &SchedulerEngine,
     node: &str,
@@ -204,10 +189,6 @@ async fn fail_pinned(
     });
 }
 
-/// #4166/#4347: a 429 that explicitly names its own scope (the `fable_rate_limited`
-/// signature) must cool only that scope. The node-wide 429 sink would drag every other
-/// model on the slot into the soft band — Opus reading "principal rate limit" for ten
-/// minutes after a Fable window 429. A default (unscoped) 429 keeps the sink.
 pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_node() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),
@@ -227,7 +208,6 @@ pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_no
         vec![],
     );
 
-    // Fable request on `a` fails with the explicit fable signature.
     let mut fr = req("f1", "p1", "claude-fable-5-2", "s_fable");
     fr.is_admin_diagnostic = true;
     fr.pin_node_key = Some(CompactString::const_new("claude_vm:a"));
@@ -248,8 +228,6 @@ pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_no
         ..Default::default()
     });
 
-    // The node did NOT sink: a healthy peer exists, so the explicitly scoped limit must
-    // not arm the node-wide soft band.
     let live = eng.live_snapshot();
     let a = live
         .nodes
@@ -268,8 +246,6 @@ pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_no
         a.model_cooldowns
     );
 
-    // An Opus turn on the same node is NOT restricted by the Fable window: `a` stays in
-    // the unrestricted band and remains dispatchable for non-fable models.
     let or = eng
         .acquire(req("o1", "p1", "claude-opus-5-5", "s_opus"))
         .await
@@ -280,8 +256,6 @@ pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_no
     );
     release_ok(&eng, &or.lease_id);
 
-    // A fable request, by contrast, must still see the cooldown (dispatch falls to the
-    // other node).
     let fr2 = eng
         .acquire(req("f2", "p1", "claude-fable-5-2", "s_fable2"))
         .await
@@ -292,7 +266,6 @@ pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_no
     );
     release_ok(&eng, &fr2.lease_id);
 
-    // Control: a DEFAULT (unscoped) 429 on `b` still sinks it — the historical shape.
     fail_pinned(&eng, "b", 429, ErrorClass::RateLimit429, Some(1)).await;
     let live = eng.live_snapshot();
     let b = live
@@ -303,7 +276,6 @@ pub(super) async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_no
     assert!(b.sink_seq > 0, "default 429 must keep the node sink");
 }
 
-/// `(sub_bucket, sunk)` of `claude_vm:<node>` in the ranking of one fresh request.
 async fn rank_of(eng: &SchedulerEngine, tag: &str, node: &str) -> (u8, bool) {
     let r = eng.acquire(req(tag, "p1", "m", tag)).await.unwrap();
     let key = format!("claude_vm:{node}");
@@ -390,7 +362,6 @@ pub(super) async fn model_level_cooldown_only_blocks_failed_model_not_other_mode
         .unwrap();
     assert_eq!(r1.selected_node.node_key, "claude_vm:n1");
 
-    // 529 cools ONLY (n1, claude-opus-4)
     eng.release(ReleaseRequest {
         lease_id: r1.lease_id,
         outcome: ReleaseOutcome::Error,
@@ -407,14 +378,12 @@ pub(super) async fn model_level_cooldown_only_blocks_failed_model_not_other_mode
         ..Default::default()
     });
 
-    // opus routes to n2
     let r_opus = eng
         .acquire(req("r2", "p1", "claude-opus-4", "s2"))
         .await
         .unwrap();
     assert_eq!(r_opus.selected_node.node_key, "claude_vm:n2");
 
-    // sonnet STILL routes to high-tier n1!
     let r_sonnet = eng
         .acquire(req("r3", "p1", "claude-sonnet-4", "s3"))
         .await
@@ -466,7 +435,6 @@ pub(super) async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring()
     assert_eq!(drained.penalty_upserts[0].node_key, "claude_vm:n1");
     assert_eq!(drained.penalty_upserts[0].model_scope, "*");
 
-    // PermanentBan on n2
     let r2 = eng.acquire(req("r2", "p1", "m", "s2")).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:n2");
     eng.release(ReleaseRequest {
@@ -545,7 +513,6 @@ pub(super) async fn all_cooled_probe_one_allows_single_soonest_probe_and_recover
         ..Default::default()
     });
 
-    // 1st request gets single probe on `soon` (at most 1 cooled candidate admitted per call)
     let p1 = eng.acquire(req("p1", "p1", "m", "s1")).await.unwrap();
     assert_eq!(p1.selected_node.node_key, "claude_vm:soon");
     assert_eq!(p1.explain.affinity.why, Some(AffinityWhy::ProbeOne));
@@ -555,18 +522,14 @@ pub(super) async fn all_cooled_probe_one_allows_single_soonest_probe_and_recover
         "at most 1 cooled probe candidate admitted per acquire call"
     );
 
-    // Concurrent 2nd request must NOT head-of-line deadlock behind `soon`'s in-flight probe;
-    // it probes the next `!probe_in_flight` cooled node (`slow`).
     let p2 = eng.acquire(req("p2", "p1", "m", "s2")).await.unwrap();
     assert_eq!(p2.selected_node.node_key, "claude_vm:slow");
     assert_eq!(p2.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     assert_eq!(p2.explain.order.len(), 1);
 
-    // Concurrent 3rd request MUST be rejected while ALL cooled nodes already have probes in flight!
     let err3 = eng.acquire(req("p3", "p1", "m", "s3")).await.err().unwrap();
     assert_eq!(err3.code(), ErrorCode::PoolExhausted);
 
-    // Abort p2 (`slow` keeps its cooldown) and commit+release p1 (`soon` recovers + deletes DB penalty)!
     eng.release(ReleaseRequest {
         lease_id: p2.lease_id,
         outcome: ReleaseOutcome::Aborted,
@@ -689,7 +652,6 @@ pub(super) async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         ..Default::default()
     });
 
-    // Probe fails with 500 -> ladder step stays 0 (30s, NOT escalated to 60s/120s)!
     let p = eng.acquire(req("p1", "p1", "m", "s1")).await.unwrap();
     assert_eq!(p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     eng.release(ReleaseRequest {
@@ -734,7 +696,6 @@ pub(super) async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_o
         vec![],
     );
 
-    // Sink `b` first (seq=1), then sink `a` second (seq=2)
     let mut pb = req("pb", "p1", "m", "sb");
     pb.is_admin_diagnostic = true;
     pb.pin_node_key = Some(CompactString::const_new("claude_vm:b"));
@@ -775,7 +736,6 @@ pub(super) async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_o
         ..Default::default()
     });
 
-    // Older sink (`b`, seq=1) must be picked before newer sink (`a`, seq=2)!
     let r = eng.acquire(req("r1", "p1", "m", "s1")).await.unwrap();
     assert_eq!(r.selected_node.node_key, "claude_vm:b");
     eng.commit(CommitRequest {
@@ -831,7 +791,6 @@ pub(super) async fn quota_headers_on_release_move_node_into_soft_quota_sub_bucke
         ..Default::default()
     });
 
-    // `a` is now in sub_bucket=1 (>=85%), so `b` (sub_bucket=0) wins despite lower sub_weight!
     let r2 = eng.acquire(req("r2", "p1", "m", "s2")).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:b");
     assert_eq!(r2.explain.order[0].sub_bucket, 0);
@@ -894,8 +853,6 @@ pub(super) async fn request_protocol_failure_does_not_clear_an_existing_cooldown
             vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
             vec![],
         );
-        // 1st pre-commit timeout applies a model-scoped cooldown only (no sink, no 30s node ban,
-        // ted's Q3 = B; not a whole-node cooldown yet).
         let lease = eng
             .acquire(req("timeout-1", "p1", "m", "s1"))
             .await
@@ -946,9 +903,6 @@ pub(super) async fn request_protocol_failure_does_not_clear_an_existing_cooldown
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
 
-        // Fresh engine for the whole-node cooldown probeOne check. A node-level timeout escalation
-        // now also bans the node for 30s (Unavailable, never probeOne-eligible, design §13.2), so
-        // the probe-able whole-node cooldown is driven by a Transport fault (cooldown + sink).
         let eng_node = boot_pool(
             EngineOptions::default(),
             PoolConfig {
@@ -1035,8 +989,6 @@ pub(super) async fn normal_healthy_traffic_resets_expired_node_cooldown_step_wit
         r
     };
 
-    // 1. Active cooldown protection: an already-in-flight non-probe request finishing `Ok` while
-    //    `node_cooldown_until_ms > now` MUST NOT prematurely wipe the active cooldown!
     let inflight = eng.acquire(gem_req("in1", "s_in")).await.unwrap();
     assert_eq!(inflight.selected_node.node_key, "gemini_env:n1");
     let failing = eng.acquire(gem_req("fail1", "s_fail")).await.unwrap();
@@ -1068,11 +1020,6 @@ pub(super) async fn normal_healthy_traffic_resets_expired_node_cooldown_step_wit
         "non-probe healthy completion must not prematurely clear an active node cooldown"
     );
 
-    // 2. Ratchet decay on normal traffic: ratchet `n2` up to step 3 via 1s cooldowns, let the 1s
-    //    cooldown expire naturally (so normal traffic acquires `n2` with `is_probe_one == false`),
-    //    and confirm `commit()`/`release(Ok)` resets `node_cooldown_step` back to 0 (30s, not 300s)!
-    //    The ratchet is driven by Transport faults: a 5xx now also bans the node for a fixed 30s,
-    //    which would outlast the 1s cooldown this step relies on.
     for idx in 0..3 {
         let mut pin = gem_req(&format!("step_{idx}"), &format!("ss_{idx}"));
         pin.is_admin_diagnostic = true;
@@ -1096,7 +1043,6 @@ pub(super) async fn normal_healthy_traffic_resets_expired_node_cooldown_step_wit
     }
     tokio::time::sleep(Duration::from_millis(1_050)).await;
 
-    // Normal healthy request (`TierRanked`, NOT `ProbeOne`) succeeds on `n2`
     let ok_req = eng.acquire(gem_req("norm_ok", "s_norm")).await.unwrap();
     assert_eq!(ok_req.selected_node.node_key, "gemini_env:n2");
     assert_eq!(ok_req.explain.affinity.why, Some(AffinityWhy::TierRanked));
@@ -1105,7 +1051,6 @@ pub(super) async fn normal_healthy_traffic_resets_expired_node_cooldown_step_wit
     });
     release_ok(&eng, &ok_req.lease_id);
 
-    // Subsequent un-hinted 500 on `n2` MUST use step 0 (30s), NOT step 3 (300s)!
     let next_fail = eng
         .acquire(gem_req("after_decay", "s_after"))
         .await
@@ -1165,7 +1110,6 @@ pub(super) async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdow
         r
     };
 
-    // 1. Post-commit stream timeout (after HTTP 200 / first-chunk commit) MUST NOT cool node or model!
     let stream_lease = eng
         .acquire(gem_req("st_1", "gemini-2.5-pro", "sess_stream"))
         .await
@@ -1202,9 +1146,6 @@ pub(super) async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdow
         .unwrap();
     assert_eq!(g1_live.active_model_cooldowns, 0);
 
-    // 2. 1st pre-commit Timeout on `gemini-2.5-pro`: model-scoped 10s cooldown on `g1` (no sink,
-    //    no 30s node ban since ted's Q3 = B), WITHOUT locking `g1` across other models
-    //    (`ag-claude-sonnet-4-5`) or all 64 slots!
     let pre1 = eng
         .acquire(gem_req("pre_1", "gemini-2.5-pro", "sess_pre1"))
         .await
@@ -1238,7 +1179,6 @@ pub(super) async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdow
     );
     assert_eq!(h1.3, 1);
 
-    // Same model steers to `g2` (`ModelCooldown`), while sibling model `ag-claude-sonnet-4-5` STILL uses tier-9 `g1`!
     let pro_next = eng
         .acquire(gem_req("pro_2", "gemini-2.5-pro", "sess_pro2"))
         .await
@@ -1261,7 +1201,6 @@ pub(super) async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdow
         sibling_model.selected_node.node_key, "gemini_env:g1",
         "sibling models on 64-slot node must remain open after 1st pre-commit timeout"
     );
-    // Abort without Ok so `consecutive_failures` stays at 1 for escalation check below
     eng.release(ReleaseRequest {
         lease_id: sibling_model.lease_id,
         outcome: ReleaseOutcome::Aborted,
@@ -1278,7 +1217,6 @@ pub(super) async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdow
         ..Default::default()
     });
 
-    // 3. 2nd pre-commit Timeout keeps `node_cooldown_until_ms == 0`; 3rd escalates to whole-node cooldown!
     let pre2 = eng
         .acquire(gem_req("pre_2", "gemini-2.5-flash", "sess_pre2"))
         .await
@@ -1378,9 +1316,6 @@ pub(super) async fn upstream_503_no_capacity_applies_short_model_overload_withou
         r
     };
 
-    // Even if error_class is omitted (`Unknown`), `503` + `gemini_upstream_unavailable` / `No capacity available`
-    // infers `Overloaded529` (model-scoped) instead of `Server5xx` (node-wide), and explicit `retry_after_sec`
-    // does NOT ratchet `entry.ladder_step` up to 120s!
     for idx in 0..3 {
         let mut pin = gem_req(
             &format!("cap_{idx}"),
@@ -1421,8 +1356,6 @@ pub(super) async fn upstream_503_no_capacity_applies_short_model_overload_withou
     assert_eq!(other_model.selected_node.node_key, "gemini_env:n1");
     release_ok(&eng, &other_model.lease_id);
 
-    // Let the 1s explicit retry_after_sec model cooldown expire, then verify an un-hinted 503
-    // uses ladder_step 0 (10s < 60s persistence threshold), NOT ratcheted step 3 (120s > 60s)!
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     let unhinted = eng
         .acquire(gem_req("cap_unhinted", "gemini-2.5-pro", "sc_unhinted"))
@@ -1550,7 +1483,6 @@ pub(super) async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committe
         ..Default::default()
     };
 
-    // 1. Keep one healthy HTTP 200 stream committed and actively in-flight on g1 (`committed_in_flight == 1`)
     let healthy_stream = eng
         .acquire(gem_req("healthy_1", "gemini-2.5-flash", "s_healthy"))
         .await
@@ -1560,8 +1492,6 @@ pub(super) async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committe
         lease_id: healthy_stream.lease_id.clone(),
     });
 
-    // 3 consecutive pre-commit timeouts arrive while `healthy_stream` is still streaming in flight:
-    // MUST remain model-scoped (zero whole-node cooldown on g1)!
     for (idx, model) in ["gemini-2.5-pro", "anti-claude-opus-4-6", "gemini-3-pro"]
         .into_iter()
         .enumerate()
@@ -1627,7 +1557,6 @@ pub(super) async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committe
         ..Default::default()
     });
 
-    // Release the healthy stream (`committed_in_flight` -> 0); now 3 pre-commit timeouts DO escalate!
     release_ok(&eng, &healthy_stream.lease_id);
     for (idx, model) in ["model-t1", "model-t2", "model-t3"].into_iter().enumerate() {
         let l = eng
@@ -1664,11 +1593,6 @@ pub(super) async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committe
         "node-level escalation bans g1 for 30s"
     );
 
-    // 2. probeOne vs kernel_busy. A 30s transient ban is Unavailable and never probeOne-eligible
-    //    (design §13.2), so this half drives probe-able node cooldowns with Transport faults
-    //    (cooldown + sink, no ban) after clearing g1's escalation: cool g1 (soonest) and g2, mark
-    //    g1 `kernel_busy = true`: `probeOne` must skip `kernel_busy` g1 and probe free g2 instead
-    //    of failing with PoolExhausted!
     eng.unrest(UnrestRequest {
         node_key: CompactString::const_new("gemini_env:g1"),
         model_scope: None,
@@ -1782,8 +1706,6 @@ pub(super) async fn concurrent_commit_and_release_never_leaks_committed_in_fligh
         let _ = tokio::join!(tc, tr);
     }
 
-    // After 64 barrier-synchronized commit/release races, 3 pre-commit timeouts MUST escalate
-    // to whole-node cooldown (proving zero leaked `committed_leases` entries).
     for idx in 0..3 {
         let l = eng
             .acquire(gem_req(
@@ -1874,7 +1796,6 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
         ..Default::default()
     });
 
-    // 1. First probeOne is admitted on `soon`, then fails quickly (e.g. 529 / 500)
     let p1 = eng
         .acquire(req("pr-1", "p_probe_throttle", "claude-sonnet-4-6", "s1"))
         .await
@@ -1897,7 +1818,6 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
         ..Default::default()
     });
 
-    // 2. Serial 2nd request within <1000ms MUST be throttled (even though `slow` is now soonest!)
     let err2 = eng
         .acquire(req("pr-2", "p_probe_throttle", "claude-sonnet-4-6", "s2"))
         .await
@@ -1914,7 +1834,6 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
         explain2.excluded
     );
 
-    // 3. Dry-run explain within <1000ms also reports throttled without mutating probe state
     let dry = eng
         .explain(req("pr-dry", "p_probe_throttle", "claude-sonnet-4-6", "s3"))
         .await
@@ -1927,7 +1846,6 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
             .any(|e| e.detail.contains("probe_one_throttled"))
     );
 
-    // 4. After >= 1000ms elapses, next probeOne is admitted again (and strictly 1 probe wins)
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     let p3 = eng
         .acquire(req("pr-3", "p_probe_throttle", "claude-sonnet-4-6", "s4"))
@@ -1936,7 +1854,6 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
     assert_eq!(p3.explain.affinity.why, Some(AffinityWhy::ProbeOne));
     let recovered_node = p3.selected_node.node_key.clone();
 
-    // Concurrent request right after wake-up probe claims the 1s window must also be throttled
     let err_race = eng
         .acquire(req(
             "pr-race",
@@ -1948,7 +1865,6 @@ pub(super) async fn probe_one_throttles_serial_retries_within_1s_and_allows_afte
         .expect_err("concurrent probe right after throttled wake-up must be throttled");
     assert_eq!(err_race.code(), ErrorCode::PoolExhausted);
 
-    // 5. Probe succeeds -> clears cooldown -> immediate next request routes normally (not throttled!)
     eng.commit(CommitRequest {
         lease_id: p3.lease_id.clone(),
     });
@@ -2029,7 +1945,6 @@ pub(super) async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_
     assert_eq!(p1.selected_node.node_key, "claude_vm:n1");
     assert_eq!(p1.explain.affinity.why, Some(AffinityWhy::ProbeOne));
 
-    // Failing probeOne calls switch() immediately -> must NOT fan out to cooled n2 within 1s!
     let mut next = req("sw-1", "p_probe_sw", "claude-sonnet-4-6", "s1");
     next.attempt_no = 2;
     let sw_err = eng
@@ -2075,7 +1990,6 @@ pub(super) async fn cooldown_anti_regression_never_shortens_longer_quota_lock() 
     };
     let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
 
-    // Apply a long 600s QuotaExhausted lock on group:gemini.
     let mut r1 = req("ar1", "p_gem_anti_reg", "gemini-3.1-pro", "s1");
     r1.model_family = ModelFamily::Gemini;
     r1.quota_group = Some(CompactString::const_new("gemini"));
@@ -2104,8 +2018,6 @@ pub(super) async fn cooldown_anti_regression_never_shortens_longer_quota_lock() 
         .model_cooldowns[0]
         .cooldown_until_ms;
 
-    // An admin-diagnostic request on the same group returns a short 15s RateLimit429:
-    // MUST NOT shorten `cooldown_until_ms` or downgrade `quota_exhausted` -> `rate_limit_429`.
     let mut r_diag = req("ar2", "p_gem_anti_reg", "gemini-3.1-pro", "s2");
     r_diag.model_family = ModelFamily::Gemini;
     r_diag.quota_group = Some(CompactString::const_new("gemini"));
@@ -2171,7 +2083,6 @@ pub(super) async fn server5xx_zero_retry_after_bans_node_30s_while_transport_sti
         r
     };
 
-    // First acquire picks g1, which fails with Server5xx + retry_after_sec: Some(0).
     let l1 = eng.acquire(gem_req("s5_1", "s1")).await.unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
     eng.release(ReleaseRequest {
@@ -2204,7 +2115,6 @@ pub(super) async fn server5xx_zero_retry_after_bans_node_30s_while_transport_sti
     );
     assert_eq!(ban_cause, Some(TransientBanCause::Server5xx));
 
-    // Subsequent requests MUST go to healthy g2; banned g1 is Unavailable (not ranked at all).
     for i in 0..4 {
         let next = eng
             .acquire(gem_req(&format!("s5_next_{i}"), &format!("sn_{i}")))
@@ -2223,7 +2133,6 @@ pub(super) async fn server5xx_zero_retry_after_bans_node_30s_while_transport_sti
         release_ok(&eng, &next.lease_id);
     }
 
-    // Verify Transport with retry_after_sec=0 on g2 also bumps sink_seq.
     let l2 = eng.acquire(gem_req("tr_1", "st1")).await.unwrap();
     assert_eq!(l2.selected_node.node_key, "gemini_env:g2");
     eng.release(ReleaseRequest {
@@ -2260,9 +2169,6 @@ pub(super) async fn aborted_release_with_error_message_never_cools_or_sinks_node
         vec![],
     );
 
-    // Simulate 6 consecutive mid-stream downstream client disconnects carrying `error_message`.
-    // Previously `release()` fabricated a `FailureReport` with `ErrorClass::default()` and
-    // escalated `NODE_COOLDOWN_LADDER_MS` up to 600s, knocking healthy nodes offline.
     for i in 0..6 {
         let r = eng
             .acquire(req(

@@ -1,14 +1,4 @@
-//! Native atomic daily image generation quota gate for Codex accounts.
-//!
-//! Enforces per-account (or per-slot fallback) daily image caps configured via
-//! `codex.quota.daily_image_limit` and per-slot `quota_override.daily_image_limit`.
-//!
-//! Only requests with `AcquireRequest::requested_image_count > 0` consult this ledger;
-//! regular text/code traffic is completely unaffected even when an account's daily image
-//! budget is exhausted.
-//!
-//! Lock order: account mutexes are leaves. Admission reads them under `NodeMutable`; no other
-//! lock is ever taken while one is held.
+//! Lock order: account mutexes are leaves (read under `NodeMutable`; take no other lock while held).
 
 use crate::daily_gate::{DailySessionLedger, day_bucket_id};
 use compact_str::CompactString;
@@ -49,7 +39,6 @@ impl AccountDailyImageState {
     }
 }
 
-/// Thread-safe per-account atomic daily image generation ledger.
 #[derive(Debug, Default)]
 pub struct DailyImageLedger {
     accounts: DashMap<CompactString, Mutex<AccountDailyImageState>>,
@@ -60,12 +49,6 @@ impl DailyImageLedger {
         Self::default()
     }
 
-    /// Resolve effective daily image limit (`0` = disabled / unlimited) for a node.
-    ///
-    /// Per-slot `quota_override.daily_image_limit` supports 3-way semantics:
-    /// - `None` (omitted / null): inherit `codex_quota.daily_image_limit`
-    /// - `Some(0)`: explicitly unlimited on this slot
-    /// - `Some(n)`: cap at `n` images per day
     pub fn resolve_limit(
         codex_quota: &CodexQuotaPolicy,
         node: &BackendNodeConfig,
@@ -171,11 +154,6 @@ impl DailyImageLedger {
         true
     }
 
-    /// Commit a reserved image lease.
-    ///
-    /// When `actual_images` is `Some(0)`, the pending reservation is released without
-    /// incrementing the committed counter (e.g. upstream rejected the prompt with HTTP 400
-    /// and produced no image). When `actual_images` is `None`, the reserved count is charged.
     pub fn commit(
         &self,
         account_key: &str,
@@ -231,36 +209,28 @@ mod tests {
         let l3 = LeaseId::from("ls-3");
         let now = 1_770_000_000_000u64;
 
-        // Hydrate baseline from DB after restart (3 already generated today).
         ledger.sync_telemetry(&acc, 3, "UTC", now);
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 3);
 
-        // Limit 5: reserving 2 images fits (3 + 2 <= 5).
         assert!(ledger.try_reserve(&acc, 5, &l1, 2, false, "UTC", now));
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 5);
-        // Another image cannot fit while l1 is in flight.
         assert!(!ledger.try_reserve(&acc, 5, &l2, 1, false, "UTC", now));
 
-        // Commit l1 with actual=1 (e.g. only 1 image produced) -> effective_used becomes 4 (3 + 1)!
         assert_eq!(ledger.commit(&acc, &l1, Some(1), "UTC", now), 1);
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
-        // Stale telemetry (still 3) must NOT lower live committed count (4).
         ledger.sync_telemetry(&acc, 3, "UTC", now);
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
-        // Now 1 more image fits; rolling back restores capacity to 4.
         assert!(ledger.try_reserve(&acc, 5, &l2, 1, false, "UTC", now));
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 5);
         ledger.rollback(&acc, &l2);
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
-        // Commit with Some(0) (e.g. upstream 400 with 0 images generated) charges 0.
         assert!(ledger.try_reserve(&acc, 5, &l3, 1, false, "UTC", now));
         assert_eq!(ledger.commit(&acc, &l3, Some(0), "UTC", now), 0);
         assert_eq!(ledger.effective_used(&acc, "UTC", now), 4);
 
-        // Next UTC day resets budget to 0.
         let next_day = now + 86_400_000;
         assert_eq!(ledger.effective_used(&acc, "UTC", next_day), 0);
     }

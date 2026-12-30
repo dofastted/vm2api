@@ -1,6 +1,5 @@
 use thiserror::Error;
 
-/// Error classification strings compatible with Go `kin-egress` `spliceError.class`.
 pub const CLASS_IDLE_CLOSE: &str = "idle_close";
 pub const CLASS_SPLICE_RST: &str = "splice_rst";
 pub const CLASS_SOCKS_DIAL: &str = "socks_dial";
