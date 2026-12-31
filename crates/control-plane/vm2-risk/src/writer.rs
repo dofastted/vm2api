@@ -397,7 +397,7 @@ impl RiskWriter {
         const COOL: u8 = 1 << 3;
         const ALL: u8 = DEV | GUARD | SESS | COOL;
         const RETRY_FIRST: Duration = Duration::from_secs(1);
-        const RETRY_MAX: Duration = Duration::from_secs(30);
+        const RETRY_MAX: Duration = Duration::from_secs(5);
 
         struct RunningGuard {
             running: Arc<AtomicBool>,
@@ -475,19 +475,23 @@ impl RiskWriter {
                         let Some(c) = ctx_weak.upgrade() else {
                             return;
                         };
-                        let mut remaining = work;
-                        let err = if work == ALL {
-                            match c.index.load(&c.store).await {
-                                Ok(()) => {
-                                    remaining = 0;
-                                    None
+                        let mut failed_bits = 0u8;
+                        let mut first_err = None;
+                        if work == ALL {
+                            if let Err(e) = c.index.load(&c.store).await {
+                                failed_bits = ALL;
+                                first_err = Some(e);
+                                for which in [1u8, 2, 3] {
+                                    let _ = match which {
+                                        1 => c.index.reload_guards(&c.store).await,
+                                        2 => c.index.reload_sessions(&c.store).await,
+                                        _ => c.index.reload_cooldowns(&c.store).await,
+                                    };
                                 }
-                                Err(e) => Some(e),
                             }
                         } else {
-                            let mut first_err = None;
                             for (bit, which) in [(DEV, 0u8), (GUARD, 1), (SESS, 2), (COOL, 3)] {
-                                if remaining & bit == 0 {
+                                if work & bit == 0 {
                                     continue;
                                 }
                                 let res = match which {
@@ -496,25 +500,23 @@ impl RiskWriter {
                                     2 => c.index.reload_sessions(&c.store).await,
                                     _ => c.index.reload_cooldowns(&c.store).await,
                                 };
-                                match res {
-                                    Ok(()) => remaining &= !bit,
-                                    Err(e) => {
+                                if let Err(e) = res {
+                                    failed_bits |= bit;
+                                    if first_err.is_none() {
                                         first_err = Some(e);
-                                        break;
                                     }
                                 }
                             }
-                            first_err
-                        };
+                        }
                         drop(c);
-                        if let Some(e) = err {
+                        if let Some(e) = first_err {
                             tracing::warn!(
                                 error = %e,
-                                remaining,
+                                failed_bits,
                                 retry_delay_ms = retry_delay.as_millis() as u64,
                                 "risk index: peer reload failed"
                             );
-                            pending.fetch_or(remaining, Ordering::AcqRel);
+                            pending.fetch_or(failed_bits, Ordering::AcqRel);
                             tokio::time::sleep(retry_delay).await;
                             retry_delay = (retry_delay * 2).min(RETRY_MAX);
                         } else {
@@ -859,6 +861,302 @@ mod tests {
             sess_queries.load(Ordering::Acquire),
             2,
             "session reload should retry once after backoff, not tight-loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_p6_failing_device_reload_does_not_starve_session_reload_and_retries_device() {
+        let Some(base_url) = test_pg_url() else {
+            return;
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!(
+            "t_risk_iso_{}_{}",
+            std::process::id(),
+            nanos % 1_000_000_000
+        );
+        let admin_pool = build_pg_pool(&base_url, 2).expect("build admin pool");
+        {
+            let admin = admin_pool.get().await.expect("connect admin");
+            admin
+                .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+                .await
+                .expect("create schema");
+        }
+        let (schema_url, _, _) = rewrite_pg_url(&base_url, &schema, None);
+        let schema_pool = build_pg_pool(&schema_url, 4).expect("build schema pool");
+        {
+            let c = schema_pool.get().await.expect("connect schema");
+            c.batch_execute(
+                r#"
+                CREATE TABLE refusal_session_blocks (
+                    session_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    account_id TEXT,
+                    model TEXT,
+                    preview TEXT,
+                    reason TEXT
+                );
+                INSERT INTO refusal_session_blocks (session_id, first_seen_at, last_seen_at, hit_count, reason)
+                VALUES ('sess-unblocked', '2026-12-31T00:00:00.000Z', '2026-12-31T00:00:00.000Z', 1, 'refusal');
+                "#,
+            )
+            .await
+            .expect("create session table");
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = Vm2RiskStore::new(
+            StoreDatabase::Postgres(schema_pool.clone()),
+            Arc::clone(&cache),
+        );
+        let index = Arc::new(RiskIndex::new());
+        let writer = RiskWriter::start(store, Arc::clone(&index));
+        writer.listen_for_peers();
+
+        cache.invalidate_prefixes(
+            &[
+                RISK_BANS_DEVICE_PREFIX.to_owned(),
+                RISK_BANS_SESSION_PREFIX.to_owned(),
+            ],
+            Some("remote_invalidation"),
+        );
+
+        let sess_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let sess_loaded = loop {
+            if index.session_count() == 1 {
+                break true;
+            }
+            if tokio::time::Instant::now() >= sess_deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let mut dev_recovered = false;
+        if sess_loaded {
+            let c = schema_pool.get().await.expect("connect schema for device");
+            c.batch_execute(
+                r#"
+                CREATE TABLE refusal_device_blocks (
+                    device_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    fingerprint TEXT,
+                    reason TEXT,
+                    subject_kind TEXT NOT NULL DEFAULT 'device',
+                    identity_value TEXT,
+                    session_id TEXT,
+                    violations INTEGER NOT NULL DEFAULT 1,
+                    expires_at TEXT
+                );
+                CREATE TABLE risk_device_aliases (
+                    alias_key TEXT PRIMARY KEY,
+                    device_key TEXT NOT NULL REFERENCES refusal_device_blocks (device_id) ON DELETE CASCADE
+                );
+                INSERT INTO refusal_device_blocks (device_id, first_seen_at, last_seen_at, hit_count, subject_kind, violations, expires_at)
+                VALUES ('dev-recovered', '2026-12-31T00:00:00.000Z', '2026-12-31T00:00:00.000Z', 1, 'device', 1, '2099-01-01T00:00:00.000Z');
+                "#,
+            )
+            .await
+            .expect("create device tables");
+
+            let dev_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            dev_recovered = loop {
+                if index.device_row("dev-recovered").is_some() {
+                    break true;
+                }
+                if tokio::time::Instant::now() >= dev_deadline {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+        }
+
+        drop(writer);
+        drop(cache);
+        schema_pool.close();
+        if let Ok(admin) = admin_pool.get().await {
+            let _ = admin
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                .await;
+        }
+        admin_pool.close();
+
+        assert!(
+            sess_loaded,
+            "failing refusal_device_blocks reload must not starve refusal_session_blocks reload"
+        );
+        assert!(
+            dev_recovered,
+            "DEV pending bit must remain armed and recover via backoff retry once table is healthy"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_p6_all_reload_failure_still_refreshes_healthy_tables_and_retries_load() {
+        let Some(base_url) = test_pg_url() else {
+            return;
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!(
+            "t_risk_all_{}_{}",
+            std::process::id(),
+            nanos % 1_000_000_000
+        );
+        let admin_pool = build_pg_pool(&base_url, 2).expect("build admin pool");
+        {
+            let admin = admin_pool.get().await.expect("connect admin");
+            admin
+                .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+                .await
+                .expect("create schema");
+        }
+        let (schema_url, _, _) = rewrite_pg_url(&base_url, &schema, None);
+        let schema_pool = build_pg_pool(&schema_url, 4).expect("build schema pool");
+        {
+            let c = schema_pool.get().await.expect("connect schema");
+            c.batch_execute(
+                r#"
+                CREATE TABLE refusal_session_blocks (
+                    session_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    account_id TEXT,
+                    model TEXT,
+                    preview TEXT,
+                    reason TEXT
+                );
+                CREATE TABLE policy_device_cooldowns (
+                    device_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    cooldown_expires_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    strike_count BIGINT NOT NULL DEFAULT 0,
+                    distinct_fingerprints TEXT,
+                    last_category TEXT,
+                    last_reason TEXT
+                );
+                CREATE TABLE refusal_guards (
+                    fingerprint TEXT PRIMARY KEY,
+                    model TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    error_message TEXT,
+                    preview TEXT,
+                    expires_at TEXT,
+                    signature TEXT
+                );
+                INSERT INTO refusal_session_blocks (session_id, first_seen_at, last_seen_at, hit_count, reason)
+                VALUES ('sess-all-unblocked', '2026-12-31T00:00:00.000Z', '2026-12-31T00:00:00.000Z', 1, 'refusal');
+                "#,
+            )
+            .await
+            .expect("create healthy tables");
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = Vm2RiskStore::new(
+            StoreDatabase::Postgres(schema_pool.clone()),
+            Arc::clone(&cache),
+        );
+        let index = Arc::new(RiskIndex::new());
+        let writer = RiskWriter::start(store, Arc::clone(&index));
+        writer.listen_for_peers();
+
+        cache.invalidate_all_after_reconnect("pg_notify_reconnect");
+
+        let sess_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let sess_loaded = loop {
+            if index.session_count() == 1 {
+                break true;
+            }
+            if tokio::time::Instant::now() >= sess_deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let loaded_before_fix = index.is_loaded();
+
+        let mut all_recovered = false;
+        if sess_loaded {
+            let c = schema_pool.get().await.expect("connect schema for device");
+            c.batch_execute(
+                r#"
+                CREATE TABLE refusal_device_blocks (
+                    device_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    fingerprint TEXT,
+                    reason TEXT,
+                    subject_kind TEXT NOT NULL DEFAULT 'device',
+                    identity_value TEXT,
+                    session_id TEXT,
+                    violations INTEGER NOT NULL DEFAULT 1,
+                    expires_at TEXT
+                );
+                CREATE TABLE risk_device_aliases (
+                    alias_key TEXT PRIMARY KEY,
+                    device_key TEXT NOT NULL REFERENCES refusal_device_blocks (device_id) ON DELETE CASCADE
+                );
+                INSERT INTO refusal_device_blocks (device_id, first_seen_at, last_seen_at, hit_count, subject_kind, violations, expires_at)
+                VALUES ('dev-all-recovered', '2026-12-31T00:00:00.000Z', '2026-12-31T00:00:00.000Z', 1, 'device', 1, '2099-01-01T00:00:00.000Z');
+                "#,
+            )
+            .await
+            .expect("create device tables");
+
+            let all_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            all_recovered = loop {
+                if index.is_loaded() && index.device_row("dev-all-recovered").is_some() {
+                    break true;
+                }
+                if tokio::time::Instant::now() >= all_deadline {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+        }
+
+        drop(writer);
+        drop(cache);
+        schema_pool.close();
+        if let Ok(admin) = admin_pool.get().await {
+            let _ = admin
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                .await;
+        }
+        admin_pool.close();
+
+        assert!(
+            sess_loaded,
+            "work == ALL failure in load() must still refresh healthy tables in the same round"
+        );
+        assert!(
+            !loaded_before_fix,
+            "index.is_loaded() must stay false while load() is failing"
+        );
+        assert!(
+            all_recovered,
+            "ALL pending bits must remain armed and complete load() once healthy"
         );
     }
 }
