@@ -326,6 +326,7 @@ fn benign() -> Result<JudgeReply, JudgeFailure> {
     Ok(JudgeReply::Ok {
         status: 200,
         body: serde_json::to_vec(&body).unwrap(),
+        request_id: None,
     })
 }
 
@@ -468,6 +469,7 @@ async fn other_failures_do_not_try_another_key() {
         Ok(JudgeReply::Ok {
             status: 200,
             body: b"not json".to_vec(),
+            request_id: None,
         }),
     ];
     for failure in failures {
