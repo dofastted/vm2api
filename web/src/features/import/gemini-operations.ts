@@ -29,13 +29,14 @@ export const GEMINI_NORMAL_POLL_MS = 5000
 
 export function geminiInventoryRefetchInterval(
   status: string,
-  inventory?: GeminiInventory
+  inventory?: GeminiInventory,
+  normalPollMs = GEMINI_NORMAL_POLL_MS
 ): number | false {
-  if (status === 'error') return GEMINI_NORMAL_POLL_MS
+  if (status === 'error') return normalPollMs
   if (!inventory?.available) {
     return inventory?.host_error &&
       TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
-      ? GEMINI_NORMAL_POLL_MS
+      ? normalPollMs
       : false
   }
   if (
@@ -45,10 +46,10 @@ export function geminiInventoryRefetchInterval(
   ) {
     return GEMINI_AUTH_POLL_MS
   }
-  return GEMINI_NORMAL_POLL_MS
+  return normalPollMs
 }
 
-export function geminiInventoryOptions() {
+export function geminiInventoryOptions(normalPollMs = GEMINI_NORMAL_POLL_MS) {
   return queryOptions({
     queryKey: GEMINI_INVENTORY_KEY,
     queryFn: ({ signal }) => api<GeminiInventory>(GEMINI_ROOT, { signal }),
@@ -56,7 +57,11 @@ export function geminiInventoryOptions() {
     refetchOnWindowFocus: false,
     retry: false,
     refetchInterval: ({ state }) => {
-      const interval = geminiInventoryRefetchInterval(state.status, state.data)
+      const interval = geminiInventoryRefetchInterval(
+        state.status,
+        state.data,
+        normalPollMs
+      )
       return interval && untilNextPoll(state, interval)
     },
   })
