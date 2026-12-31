@@ -36,3 +36,23 @@ export function activeTab(pathname: string): MobileTab['to'] {
 export function badgeText(count: number): string | null {
   return count <= 0 ? null : count > 99 ? '99+' : String(count)
 }
+
+const DASHBOARD_BACKED_ROUTES = new Set([
+  '/overview',
+  '/proxies',
+  '/cluster',
+  '/machines',
+  '/import',
+  '/models',
+  '/system',
+  '/wrap',
+])
+
+export function shouldReuseDashboardForTodoBadge(
+  pathname: string,
+  role?: string | null
+): boolean {
+  if (role !== 'admin' && role !== 'super') return false
+  const head = `/${canonicalPath(pathname).split('/')[1] ?? ''}`
+  return DASHBOARD_BACKED_ROUTES.has(head)
+}

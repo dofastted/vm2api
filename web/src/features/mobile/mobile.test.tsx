@@ -1,4 +1,4 @@
-import { QueryClient } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { MeResponse } from '@/types/panel-auth'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -7,8 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { switchPhoneView } from '@/lib/phone-view'
 import { LS_TOKEN, LS_USER } from '@/lib/session'
 import { guardPanelRoute } from '@/features/auth/route-guard'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
 import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { parseTreePrefs } from '@/features/vm/vm-tree-model'
 import indexHtml from '../../../index.html?raw'
 import { CardMore } from './card-more'
@@ -19,11 +21,21 @@ import {
   readMobileVmPrefs,
   writeMobileVmPrefs,
 } from './mobile-prefs'
-import { activeTab, badgeText, mobileTabs } from './mobile-tabs'
+import { DashboardTodoBadge } from './mobile-shell'
+import {
+  activeTab,
+  badgeText,
+  mobileTabs,
+  shouldReuseDashboardForTodoBadge,
+} from './mobile-tabs'
 import { todoLists } from './todo-model'
 
 const viewport = vi.hoisted(() => ({ mobile: false }))
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => viewport.mobile }))
+vi.mock('@/stores/auth-store', () => ({
+  useAuthStore: (selector: (s: { me: null }) => unknown) =>
+    selector({ me: null }),
+}))
 
 const tabs = (role: string | null, views: string[] | null) =>
   mobileTabs(role == null ? null : { role, views }).map((tab) => tab.to)
@@ -330,5 +342,48 @@ describe('phone-only parts on shared pages', () => {
     expect(html).toContain('aria-expanded="false"')
     expect(html).toContain('第一行')
     expect(html).toContain('后段')
+  })
+})
+
+describe('mobile todo badge dashboard reuse', () => {
+  it('reuses dashboard cache only for admin/super on dashboard-backed routes', () => {
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'admin')).toBe(true)
+    expect(shouldReuseDashboardForTodoBadge('/proxies/', 'admin')).toBe(true)
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'super')).toBe(true)
+    expect(shouldReuseDashboardForTodoBadge('/overview', 'user')).toBe(false)
+    expect(shouldReuseDashboardForTodoBadge('/vm', 'admin')).toBe(false)
+    expect(shouldReuseDashboardForTodoBadge('/todo', 'admin')).toBe(false)
+    expect(shouldReuseDashboardForTodoBadge('/logs', 'admin')).toBe(false)
+  })
+
+  it('computes todo count from dashboard + gemini caches without querying /api/panel/vms', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(dashboardQueryOptions().queryKey, {
+      vms: [
+        {
+          id: 'vm-1',
+          availability_state: 'unavailable',
+          unavailable_reasons: ['auth_dead'],
+        } as Vm,
+        {
+          id: 'vm-2',
+          availability_state: 'available',
+        } as Vm,
+      ],
+    })
+    qc.setQueryData(geminiInventoryOptions().queryKey, {
+      available: true,
+      environments: [],
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <DashboardTodoBadge isAdmin />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('1')
+    expect(html).toContain('台要处理')
+    expect(
+      qc.getQueryCache().find({ queryKey: ['panel', 'vms'] })
+    ).toBeUndefined()
   })
 })
