@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { proxiesGeminiInventoryQueryOptions } from './proxy-gemini-seats'
 import {
   bindOutcome,
   deleteConfirmText,
@@ -6,7 +7,6 @@ import {
   editOutcome,
   probeAllOutcome,
 } from './proxy-results'
-import { proxiesGeminiInventoryQueryOptions } from './queries'
 
 describe('proxy action outcomes', () => {
   it('warns when the slot reload after binding failed', () => {

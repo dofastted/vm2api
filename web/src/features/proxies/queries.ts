@@ -1,7 +1,6 @@
 import { queryOptions, useQueryClient } from '@tanstack/react-query'
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import { api } from '@/lib/api'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
@@ -13,14 +12,6 @@ export function proxiesQueryOptions() {
     queryFn: ({ signal }) =>
       api<ProxyPoolPayload>('/api/panel/proxies', { signal }),
   })
-}
-
-export function proxiesGeminiInventoryQueryOptions(enabled: boolean) {
-  return {
-    ...geminiInventoryOptions(),
-    enabled,
-    refetchInterval: false as const,
-  }
 }
 
 /** 代理池写操作后同时刷新池与槽位：绑定关系两边都展示。 */

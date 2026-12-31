@@ -46,6 +46,7 @@ import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import {
   geminiNotConfigured,
+  proxiesGeminiInventoryQueryOptions,
   proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
@@ -78,11 +79,7 @@ import {
   readPositive,
   sortedProxies,
 } from './proxy-sort'
-import {
-  proxiesGeminiInventoryQueryOptions,
-  proxiesQueryOptions,
-  useRefreshProxies,
-} from './queries'
+import { proxiesQueryOptions, useRefreshProxies } from './queries'
 
 const LazyProxyManagePanel = lazy(() =>
   import('./proxy-manage-panel').then((m) => ({ default: m.ProxyManagePanel }))
