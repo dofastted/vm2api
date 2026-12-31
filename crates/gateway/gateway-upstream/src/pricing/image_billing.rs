@@ -178,6 +178,23 @@ impl ImageTokens {
 }
 
 impl PriceCatalog {
+    pub fn has_custom_image_price(&self, model: &str, provider: ImageProvider) -> bool {
+        if model.is_empty() || model.len() > 100 || model == "*" {
+            return false;
+        }
+        let platform = match provider {
+            ImageProvider::Openai => PricingPlatform::OpenAi,
+            ImageProvider::Google => PricingPlatform::Google,
+        };
+        let id = model.to_ascii_lowercase();
+        let compiled = self.compiled.load();
+        compiled
+            .pick_exact_override(platform, &id)
+            .map(|entry| &entry.price)
+            .or_else(|| compiled.models_dev.get(platform, &id)?.price.as_ref())
+            .is_some_and(|price| price.image.is_some())
+    }
+
     pub fn resolve_panel_price(&self, id: &str, at: i64) -> Option<ResolvedModelPrice> {
         if let Some(spec) = gateway_ir::resolve_image_model(id)
             && spec.provider == ImageProvider::Google
