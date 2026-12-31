@@ -265,6 +265,13 @@ pub fn mutation_plan(method: &str, pathname: &str) -> Result<Option<MutationPlan
     } else if pathname == "/api/panel/proxies" || starts("/api/panel/proxies/") {
         p.tables = vec!["proxies", "settings"];
         p.namespaces = vec!["panel"];
+    } else if pathname == "/api/panel/quota-reconciliation" {
+        p.tables = vec![
+            "api_keys",
+            "request_quota_holds",
+            "request_quota_reconciliation",
+        ];
+        p.namespaces = vec!["panel", "stats"];
     } else if pathname == "/api/panel/api-keys" || starts("/api/panel/api-keys/") {
         p.tables = vec!["api_keys", "api_key_pool_bindings"];
         p.namespaces = vec!["panel", "stats", "filter-options"];

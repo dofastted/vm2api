@@ -978,6 +978,7 @@ pub struct PanelKeyInflight {
     pub live: Arc<vm2_panel::live_logs::LiveLogs>,
 }
 
+#[async_trait::async_trait]
 impl vm2_panel::services::KeyInflight for PanelKeyInflight {
     fn process_inflight(&self, key_id: &str) -> u64 {
         self.gateway_store.auth.active_local_concurrency(key_id) as u64
@@ -986,6 +987,29 @@ impl vm2_panel::services::KeyInflight for PanelKeyInflight {
     fn live_inflight_by_key(&self) -> HashMap<String, u64> {
         self.live
             .inflight_by_key(vm2_jscompat::time::now_millis() as i64)
+    }
+
+    async fn dispatch_hints(&self, ids: &[&str]) -> Vec<vm2_panel::services::DispatchHint> {
+        let cache = &self.gateway_store.cache;
+        let Some(mut conn) = cache.redis_connection() else {
+            return Vec::new();
+        };
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|id| cache.redis_key(&format!("live:req:{id}")))
+            .collect();
+        let entries: Option<Vec<Option<String>>> = cache
+            .redis_op(async { redis::cmd("MGET").arg(&keys).query_async(&mut conn).await })
+            .await;
+        entries
+            .unwrap_or_default()
+            .into_iter()
+            .zip(ids)
+            .filter_map(|(raw, id)| {
+                let hint: vm2_panel::services::DispatchHint = serde_json::from_str(&raw?).ok()?;
+                (hint.request_id == *id).then_some(hint)
+            })
+            .collect()
     }
 }
 

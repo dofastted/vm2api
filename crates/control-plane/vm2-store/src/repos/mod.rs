@@ -17,6 +17,7 @@ pub mod notify_audit;
 pub mod plugins;
 pub mod policy_device_cooldowns;
 pub mod proxies;
+pub mod quota_reconciliation;
 pub mod refusal_device_blocks;
 pub mod refusal_guards;
 pub mod refusal_session_blocks;
