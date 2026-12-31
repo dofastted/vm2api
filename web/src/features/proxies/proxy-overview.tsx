@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -138,10 +138,28 @@ export function ProxyOverview({
     )
     return Math.min(MAX_ROWS, max)
   }, [proxies, poolLimit])
-  const loose = vms.filter((v) => !ownerOf.has(v.id))
-  const stranded = loose.filter((v) => v.has_token).length
-  // 页头是整池读数，不受筛选影响。
-  const freeSeats = proxies.reduce((n, p) => n + freeOf(p, poolLimit), 0)
+  const loose = useMemo(
+    () => vms.filter((v) => !ownerOf.has(v.id)),
+    [vms, ownerOf]
+  )
+  const stranded = useMemo(
+    () => loose.filter((v) => v.has_token).length,
+    [loose]
+  )
+  const freeSeats = useMemo(
+    () => proxies.reduce((n, p) => n + freeOf(p, poolLimit), 0),
+    [proxies, poolLimit]
+  )
+  const geminiSummary = useMemo(() => {
+    if (!gemini) return null
+    let used = 0
+    let eligible = 0
+    for (const p of proxies) {
+      used += gemini.use.get(p.id || '')?.length ?? 0
+      if (proxyTakesGemini(p)) eligible += 1
+    }
+    return { used, cap: eligible * gemini.limit }
+  }, [gemini, proxies])
 
   return (
     <section
@@ -162,17 +180,14 @@ export function ProxyOverview({
               / {slotsCap || '—'} 已绑
             </span>
           </h3>
-          {gemini && (
+          {geminiSummary && (
             <div className='flex items-baseline gap-2 text-sm font-semibold'>
               Gemini 独立名额
               <span className='text-xs font-normal text-muted-foreground tabular-nums'>
                 <b className='text-base text-foreground'>
-                  {proxies.reduce(
-                    (n, p) => n + (gemini.use.get(p.id || '')?.length ?? 0),
-                    0
-                  )}
+                  {geminiSummary.used}
                 </b>{' '}
-                / {proxies.filter(proxyTakesGemini).length * gemini.limit} 已绑
+                / {geminiSummary.cap} 已绑
               </span>
             </div>
           )}
@@ -399,7 +414,7 @@ function Figure({
  * 一条代理的点列。自底向上填：底部先满，和「水位」的直觉一致。
  * 上限超过 `rows` 时从左到右折成几列，列间距比代理之间更紧，读起来仍是一条。
  */
-function ProxyDots({
+const ProxyDots = memo(function ProxyDots({
   proxy,
   limit,
   rows,
@@ -469,7 +484,7 @@ function ProxyDots({
       ))}
     </button>
   )
-}
+})
 
 /** 悬停读数：一行文字代替几百个 tooltip。 */
 function SeatReadout({
