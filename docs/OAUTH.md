@@ -188,6 +188,12 @@ GPT 槽除了 Codex OAuth 和账号文件，还可以用 ChatGPT 登录（Sign i
 
 网页「可用」= 调度会选。死凭证出池并拆粘性，记为不可调度（`unschedulable`），只有重新导入凭证或操作员调度开才回池；后台刷新成功不会自动开回。缺 refresh 的过期票不入池。`POST /api/panel/vms/:id/schedulable` 只改是否入池，不改容器状态。四态定义见 `PANEL_API.md`「调度状态（四态）」。
 
+Claude 或 Codex 返回 HTTP 409 且错误码为 `principal_identity_drift` 时，调度器按 `credential_health` 处理身份漂移。默认的 `enforce` 模式在首次确认后隔离该槽。`shadow` 记录判定，`off` 不记录。两种模式和 `enforce` 批量熔断期间都保留原有的认证失败处理，先冷却 30 秒，再冷却 60 秒，连续第三次失败标为 `auth_dead`。
+
+Codex 共享内核报告 `installation_id` 不一致且确认请求尚未发出时，网关先核对账户代次，必要时同步登记。同一账户绑定下最多重派一次。同步后安装标识和代次都稳定、内核仍报告相同冲突，才按身份漂移处理。带 `previous_response_id` 的续轮按原有规则返回 `previous_response_not_found`。普通代次冲突、令牌过期、限流和上游 5xx 不触发身份漂移隔离。
+
+面板提示「身份漂移」时，请在该槽重新登录、重新授权或导入新凭证。`identity_drift` 记录不会随时间过期。只更新槽位包的元数据、刷新令牌、清除冷却或重启服务都不会解除隔离。
+
 ## 管理 API
 
 - `POST /api/panel/vms/:id/oauth/refresh`：控制面调用该槽的 `RefreshCoordinator::ensure`。成功 `{ ok, data: { refresh_owner, refresh_class, refreshed, credential: { has_access, has_refresh, needs_refresh, expires_at, ttl_seconds, generation } } }`，不回 token。`fatal` = 凭证被拒；`retryable` = 可稍后重试。
