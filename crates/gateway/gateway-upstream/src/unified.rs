@@ -197,6 +197,8 @@ use gateway_platform::google_interactions::{
 };
 use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
 use gateway_proto::cc_identity::{CcEchoHeaders, CcIdentity};
+#[cfg(test)]
+use gateway_proto::estimate_calibrated_flat_input_tokens;
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, PROBE_BLOCK_VIA,
     decide_health_probe_intercept, decide_probe_block_with_cfg, render_health_probe_http_response,
@@ -225,8 +227,8 @@ use gateway_proto::{
     SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
     SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, blocked_client_for,
     claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
-    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_codex_compaction_request,
+    evaluate_inbound_gates_from_parts, evaluate_raw_sse_fast_path_parity,
+    hide_persona_usage_in_place, is_codex_compaction_request,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
@@ -776,6 +778,7 @@ impl FailoverRunner {
             gemini_ban_model,
             gemini_ban_session_id,
             gemini_system_prefix_key,
+            mut pending_context_baseline,
         } = match self
             .run_pre_dispatch_ingress(
                 &ctx,
@@ -4648,12 +4651,24 @@ impl FailoverRunner {
                             Value::Object(obj).to_string()
                         });
 
+                    let context_overflow_observe_details = if is_ctx_overflow
+                        && let Some(ctx_base) = pending_context_baseline.take()
+                    {
+                        ctx_base
+                            .commit_upstream_overflow(&canonical.message)
+                            .and_then(|v| {
+                                serde_json::to_string(&json!({ "context_limit_observe": v })).ok()
+                            })
+                    } else {
+                        None
+                    };
                     let failure_snapshot = || LastAttemptLogSnapshot {
                         upstream_error_message: Some(raw_upstream_error_message),
                         error_details: refusal_block_details
                             .clone()
                             .or_else(|| gem_error_details.clone())
-                            .or_else(|| crag_cooldown_details.clone()),
+                            .or_else(|| crag_cooldown_details.clone())
+                            .or_else(|| context_overflow_observe_details.clone()),
                         ..make_post_dispatch_log_snap(
                             Some(up_status.as_u16() as i32),
                             extract_upstream_error_type(&err_text),
@@ -5039,8 +5054,23 @@ impl FailoverRunner {
                                     // request clock (queue wait + earlier attempts + the whole response).
                                     // Report no TTFT, so a long non-streaming job cannot look like a slow
                                     // node in the quality EWMA and trip the sticky escape.
+                                    let history_restored =
+                                        history.as_ref().is_some_and(|ticket| ticket.restored);
                                     if let Some(ticket) = history.take() {
                                         ticket.commit(native.usage);
+                                    }
+                                    if let Some(ctx_base) = pending_context_baseline.take() {
+                                        if let Some(obs) = ctx_base.commit(
+                                            native.usage,
+                                            native.message_id.as_deref(),
+                                            native.web_search_requests > 0
+                                                || native.usage_iterations.is_some(),
+                                            history_restored,
+                                        ) {
+                                            diagnostics
+                                                .error_details
+                                                .insert("context_limit_observe".into(), obs);
+                                        }
                                     }
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
@@ -5305,8 +5335,24 @@ impl FailoverRunner {
                                 // request clock (queue wait + earlier attempts + the whole response).
                                 // Report no TTFT, so a long non-streaming job cannot look like a slow
                                 // node in the quality EWMA and trip the sticky escape.
+                                let history_restored =
+                                    history.as_ref().is_some_and(|ticket| ticket.restored);
                                 if let Some(ticket) = history.take() {
                                     ticket.commit(collected.usage);
+                                }
+                                if let Some(ctx_base) = pending_context_baseline.take() {
+                                    if let Some(obs) = ctx_base.commit(
+                                        collected.usage,
+                                        Some(collected.message_id.as_str())
+                                            .filter(|s| !s.is_empty()),
+                                        extra_billing.web_search_requests > 0
+                                            || !extra_billing.advisor_usage.is_empty(),
+                                        history_restored,
+                                    ) {
+                                        diagnostics
+                                            .error_details
+                                            .insert("context_limit_observe".into(), obs);
+                                    }
                                 }
                                 if target_channel == TargetChannel::CodexOAuth {
                                     stream_tasks::clear_codex_zero_output_stalls(
@@ -6504,6 +6550,7 @@ impl FailoverRunner {
                                 delivery_mode,
                                 quota_hdrs,
                                 pending_read,
+                                pending_context_baseline: pending_context_baseline.take(),
                                 raw_persona_hide,
                                 guard_400,
                                 pre_dispatch_gate: Arc::clone(self.pre_dispatch()),
@@ -7271,6 +7318,7 @@ impl FailoverRunner {
                             framer,
                             utf8_rem,
                             pending_read,
+                            pending_context_baseline: pending_context_baseline.take(),
                             base_items,
                             base_custom_call_ids,
                             stream_custom_tool_names,

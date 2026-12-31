@@ -462,6 +462,10 @@ pub struct FailoverRunner {
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
     /// The panel's model policy. Unset (no control plane) = nothing is switched off.
     pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
+    /// Live per-model context-window resolver wired from `PolicyStore` + `GptPolicyCache`.
+    /// Unset (no control plane) falls back to embedded seed catalogs.
+    pub model_context_window:
+        std::sync::OnceLock<Arc<crate::context_limit::ModelContextWindowResolver>>,
     pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
@@ -490,6 +494,8 @@ pub struct FailoverRunner {
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     session_home_paths: Arc<crate::unified::SessionHomePathStore>,
     session_brands: Arc<crate::unified::SessionBrandStore>,
+    session_context_usage: Arc<crate::context_limit::SessionContextUsageStore>,
+    context_calibration: Arc<crate::context_limit::ContextCalibrationStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
@@ -682,6 +688,7 @@ impl FailoverRunner {
         Self {
             live_probe: std::sync::OnceLock::new(),
             gemini_model_disabled: std::sync::OnceLock::new(),
+            model_context_window: std::sync::OnceLock::new(),
             claude_auth_dead_hook: std::sync::OnceLock::new(),
             tool_history: Arc::default(),
             engine,
@@ -721,6 +728,8 @@ impl FailoverRunner {
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
             session_brands: Arc::new(crate::unified::SessionBrandStore::new()),
+            session_context_usage: Arc::new(crate::context_limit::SessionContextUsageStore::new()),
+            context_calibration: Arc::new(crate::context_limit::ContextCalibrationStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
@@ -1227,6 +1236,16 @@ impl FailoverRunner {
 
     pub fn session_brands(&self) -> &Arc<crate::unified::SessionBrandStore> {
         &self.session_brands
+    }
+
+    pub(crate) fn session_context_usage(
+        &self,
+    ) -> &Arc<crate::context_limit::SessionContextUsageStore> {
+        &self.session_context_usage
+    }
+
+    pub fn context_calibration(&self) -> &Arc<crate::context_limit::ContextCalibrationStore> {
+        &self.context_calibration
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
