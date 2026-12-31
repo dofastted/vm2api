@@ -98,7 +98,44 @@ impl SchedulerEngine {
         Some(reason)
     }
 
-    /// Lock order: read `health_tracker` before locking `NodeMutable::inner`; leaves Off/Shadow/SuspectedBan untouched.
+    fn clear_identity_drift_lock(&self, node_key: &str) {
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            if !st.permanent_unschedulable
+                && st.dataplane_locked_unschedulable
+                && st.unschedulable_reason.as_deref() == Some("identity_drift")
+            {
+                st.clear_credential_lock();
+                st.sync_fast(&rt.fast);
+            }
+        }
+    }
+
+    pub fn clear_identity_drift_after_reauth(&self, node_key: NodeKey) {
+        let guard = self.health_tracker.lock_codex(&node_key);
+        let now = self.now_ms();
+        if !self
+            .health_tracker
+            .verdict_for(&node_key, now)
+            .is_some_and(|v| v.has_identity_drift())
+        {
+            return;
+        }
+        let req = HealthCredentialReplacedRequest {
+            node_key,
+            ..Default::default()
+        };
+        if self
+            .health_tracker
+            .credential_replaced_request(&req, &self.delta_ring, now)
+            .cleared
+        {
+            self.clear_identity_drift_lock(&req.node_key);
+            drop(guard);
+            self.try_handoff_for_node(&req.node_key);
+        }
+    }
+
     pub(super) fn replay_enforced_health_verdict(
         &self,
         node_key: &str,
@@ -109,16 +146,7 @@ impl SchedulerEngine {
         if !self.health_tracker.uses_gemini_model_test(node_key)
             && policy.mode_for_node_type(node_type) != CredentialHealthMode::Enforce
         {
-            if let Some(rt) = self.nodes.get(node_key) {
-                let mut st = rt.inner.lock();
-                if !st.permanent_unschedulable
-                    && st.dataplane_locked_unschedulable
-                    && st.unschedulable_reason.as_deref() == Some("identity_drift")
-                {
-                    st.clear_credential_lock();
-                    st.sync_fast(&rt.fast);
-                }
-            }
+            self.clear_identity_drift_lock(node_key);
             return None;
         }
         let _guard = self.health_tracker.lock_codex(node_key);

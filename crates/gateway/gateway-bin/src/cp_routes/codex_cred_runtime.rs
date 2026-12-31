@@ -1427,6 +1427,7 @@ impl GatewaySlotCredRuntime {
         SiwcRuntime {
             project_root: self.project_root.clone(),
             vm_store: Arc::clone(&self.vm_store),
+            engine: Arc::clone(&self.engine),
             routing: Arc::clone(&self.routing),
             gateway_store: Arc::clone(&self.gateway_store),
             resync_wake: self.resync_wake.clone(),
