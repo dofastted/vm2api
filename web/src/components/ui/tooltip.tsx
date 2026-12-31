@@ -52,7 +52,6 @@ function TooltipContent({
 }: React.ComponentProps<typeof TooltipPrimitive.Content>) {
   return (
     <TooltipPrimitive.Portal>
-      {/* z-[100]: sit above high-layer dialogs such as fullscreen logs (z-[70]/z-[80]) and LogDetailDialog (z-[90]). */}
       <TooltipPrimitive.Content
         data-slot='tooltip-content'
         sideOffset={sideOffset}

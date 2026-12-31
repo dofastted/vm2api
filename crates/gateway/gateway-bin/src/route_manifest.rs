@@ -1,15 +1,3 @@
-//! Route ownership manifest (`contracts/routes.json`).
-//!
-//! Every route group is owned by Rust: a request no handler answers gets a 404.
-//! - [`RouteOwnership::observe_forward`] classifies a request that reached that fallback as
-//!   registered, covered by the static-file catch-all, or unregistered (a path nobody wrote down);
-//! - [`OwnerConfig`] checks `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`, whose only value is
-//!   `rust` (`node` is refused earlier by `cli_ops::node_preflight`);
-//! - [`RouteOwnership::validate`] refuses a manifest with routes Rust cannot serve.
-//!
-//! The embedded copy under `assets/` is byte-identical to `contracts/routes.json`
-//! (`tools/ci/check-contracts.mjs` fails on drift).
-
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,7 +7,6 @@ use tracing::warn;
 
 const EMBEDDED_MANIFEST: &str = include_str!("../assets/routes.json");
 const EXTENSIONS: &str = include_str!(concat!(env!("OUT_DIR"), "/extensions.json"));
-/// Groups that make up the control plane (everything except inference and the health/static extras).
 pub const CONTROL_PLANE_GROUPS: &[&str] = &[
     "panel",
     "oauth",
@@ -41,7 +28,6 @@ pub enum RouteStatus {
 }
 
 impl RouteStatus {
-    /// A route Rust can serve (possibly only once the dataplane enables its platform).
     fn rust_can_serve(self) -> bool {
         matches!(self, Self::Ported | Self::Gated)
     }
@@ -66,7 +52,6 @@ struct RawManifest {
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum Seg {
     Literal(String),
-    /// `:id` — any non-empty segment.
     Param,
     /// `models/{model}:generateContent` — a segment with a single `{..}` hole.
     Template {
@@ -79,9 +64,7 @@ enum Seg {
 struct Compiled {
     entry: usize,
     segs: Vec<Seg>,
-    /// `/**`: matches any remaining segments.
     rest: bool,
-    /// `*`: matches every path (only `OPTIONS *`).
     any_path: bool,
     literals: usize,
     templates: usize,
@@ -111,7 +94,6 @@ impl Compiled {
             } else if let Some((prefix, tail)) = raw.split_once('{')
                 && let Some((_, suffix)) = tail.split_once('}')
             {
-                // Only a literal prefix or suffix makes a template more specific than `:id`.
                 if prefix.is_empty() && suffix.is_empty() {
                     Seg::Param
                 } else {
@@ -161,7 +143,6 @@ impl Compiled {
         })
     }
 
-    /// More literal segments win; templates beat bare params; the catch-all loses to everything.
     fn rank(&self) -> (u8, usize, usize) {
         (
             u8::from(!self.rest && !self.any_path),
@@ -173,18 +154,14 @@ impl Compiled {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum RouteClass {
-    /// A specific manifest row matched.
     Registered(usize),
-    /// Only the static-file catch-all (`GET /**`) matched.
     CatchAll,
-    /// Nothing matched: a path somebody serves but nobody wrote down.
     Unregistered,
 }
 
 #[derive(Debug)]
 pub struct RouteManifest {
     entries: Vec<RouteEntry>,
-    /// Compiled patterns by method, best match first.
     by_method: HashMap<String, Vec<Compiled>>,
 }
 
@@ -262,7 +239,6 @@ impl RouteManifest {
         self.entries.iter().map(|e| e.group.as_str()).collect()
     }
 
-    /// `method` is the HTTP method, or `"WS"` for a WebSocket upgrade.
     pub fn classify(&self, method: &str, path: &str) -> RouteClass {
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let Some(list) = self.by_method.get(&method.to_ascii_uppercase()) else {
@@ -282,8 +258,6 @@ impl RouteManifest {
     }
 }
 
-/// The ownership settings an operator may still carry. Every group is Rust, so there is nothing to
-/// store: reading them only rejects a mistyped group or value.
 pub struct OwnerConfig;
 
 impl OwnerConfig {
@@ -336,14 +310,10 @@ impl RouteOwnership {
         }
     }
 
-    /// Embedded manifest without reading the environment: the library default of `GatewayHttpState::new`.
-    /// The `kin-gateway` binary always installs [`Self::from_env`] instead.
     pub fn embedded_default() -> Self {
         Self::new(RouteManifest::embedded())
     }
 
-    /// Embedded manifest after checking the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`.
-    /// Fails on a bad setting, or when a route cannot be served by Rust.
     pub fn from_env() -> Result<Self, String> {
         let manifest = RouteManifest::embedded();
         OwnerConfig::from_env(&manifest)?;
@@ -352,8 +322,6 @@ impl RouteOwnership {
         Ok(me)
     }
 
-    /// Refuse a manifest with a route Rust cannot serve: every one must be `ported` (or `gated`
-    /// behind a dataplane platform).
     pub fn validate(&self) -> Result<(), String> {
         let mut problems: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for entry in self.manifest.entries() {
@@ -379,13 +347,10 @@ impl RouteOwnership {
         Err(msg)
     }
 
-    /// True when `POST /admin/models/refresh` (in the `other` group) should be handled by Rust.
     pub fn should_serve_other_admin_in_rust(&self, method: &str, path: &str) -> bool {
         method.eq_ignore_ascii_case("POST") && path == "/admin/models/refresh"
     }
 
-    /// True when a catch-all `GET`/`HEAD` request (`GET /**`) that did not match any static file
-    /// or API/inference route should receive Rust's 404 instead of forwarding to Node.
     pub fn should_serve_catchall_in_rust(&self, method: &str, path: &str) -> bool {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
@@ -396,8 +361,6 @@ impl RouteOwnership {
         matches!(self.manifest.classify("GET", path), RouteClass::CatchAll)
     }
 
-    /// True when an HTTP `(method, path)` belongs to a control-plane group assigned to `rust`
-    /// and its manifest status is `ported`.
     pub fn should_serve_control_plane_http_in_rust(&self, method: &str, path: &str) -> bool {
         match self.manifest.classify(method, path) {
             RouteClass::Registered(idx) => {
@@ -409,8 +372,6 @@ impl RouteOwnership {
         }
     }
 
-    /// True when a WebSocket upgrade `path` belongs to a control-plane group assigned to `rust`
-    /// and its manifest `WS` entry is `ported`.
     pub fn should_serve_control_plane_ws_in_rust(&self, path: &str) -> bool {
         match self.manifest.classify("WS", path) {
             RouteClass::Registered(idx) => {
@@ -422,8 +383,6 @@ impl RouteOwnership {
         }
     }
 
-    /// True when the Rust control plane should try serving static `web/dist` console assets &
-    /// `/cc`/`/console` entries directly (`other=rust`, `panel=rust`, or Node disabled).
     pub fn should_serve_static_console_in_rust(&self, method: &str, path: &str) -> bool {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
@@ -435,8 +394,6 @@ impl RouteOwnership {
         &self.manifest
     }
 
-    /// Called for every request that no Rust handler answered. Counts it and warns once per
-    /// unregistered `(method, path)` (bounded), never changes the answer.
     pub fn observe_forward(&self, method: &str, path: &str) -> RouteClass {
         let class = self.manifest.classify(method, path);
         match class {
@@ -468,7 +425,6 @@ impl RouteOwnership {
             .collect();
         json!({
             "manifest_routes": self.manifest.entries().len(),
-            // Constant; `tools/ci/route-ownership/probe.py` reads it.
             "needs_node": false,
             "owners": groups,
             "forwarded": {
@@ -663,7 +619,6 @@ mod tests {
                 if pattern == "*" {
                     continue;
                 }
-                // The same substitution tools/ci/route-ownership/probe.py makes.
                 let concrete: String = pattern
                     .replace("{model}", "gemini-2.5-pro")
                     .split('/')
@@ -739,7 +694,6 @@ mod tests {
             bad_group_value.contains("KIN_ROUTE_OWNER_PANEL"),
             "{bad_group_value}"
         );
-        // Blank values are the same as unset (compose files pass empty strings).
         assert!(OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", " ")])).is_ok());
     }
 
@@ -759,7 +713,6 @@ mod tests {
             !err.contains("vm_cluster"),
             "only the requested group is named: {err}"
         );
-        // The default (nothing requested) validates.
         assert!(RouteOwnership::embedded_default().validate().is_ok());
     }
 

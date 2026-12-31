@@ -111,10 +111,6 @@ function probeOlderThanRefresh(vm: Vm): boolean {
   )
 }
 
-/**
- * 控制台 test-chat / 舰队健康探测 走的不是调度 hop。
- * 一次失败不能当成授权吊销或凭证作废。
- */
 const TEST_PROBE_SOURCES =
   /^(test-chat|kin-console-test|health-probe|kin-health-probe)$/i
 
@@ -124,9 +120,6 @@ const USAGE_PROBE_SOURCES = new Set([
   'messages-headers',
 ])
 
-// OpenAI/codex revocations surface as error.code "token_revoked" /
-// "Encountered invalidated oauth token for user" — the same grant death
-// as Anthropic's "token has been revoked", spelled differently.
 const GRANT_DEATH =
   /credential_refresh_failed|oauth_revoked|oauth_invalid_grant|invalid_grant|token_revoked|invalidated oauth token/i
 
@@ -138,14 +131,12 @@ function probeSourceOf(vm: Vm | undefined): string {
   return String(vm?.last_probe?.source || vm?.probe_source || '')
 }
 
-/** 官方 /usage 探测成功。 leftover refresh_error 不能盖掉这次结果。 */
 function isUsageProbeOk(vm: Vm | undefined): boolean {
   if (!vm?.last_probe || vm.last_probe.ok !== true) return false
   const src = probeSourceOf(vm)
   return !src || USAGE_PROBE_SOURCES.has(src)
 }
 
-/** 传输层失败（SOCKS / 缺代理），不是 grant 死亡。PANEL_API：探测失败 = warn。 */
 function isTransportProbe(vm: Vm | undefined): boolean {
   if (!vm?.last_probe) return false
   if (vm.last_probe.transport === true) return true
@@ -166,10 +157,6 @@ function probeOverridesGrant(vm: Vm | undefined): boolean {
   return isTestChatProbe(vm) || isUsageProbeOk(vm) || isTransportProbe(vm)
 }
 
-/**
- * 健康探测 / test-chat / 成功的 /usage / 传输失败 把 availability 标成 bad
- * 时，不能当成授权吊销。回落到票面 + last_probe.ok。
- */
 function probeTaintedAvailability(vm: Vm | undefined): boolean {
   if (!vm || vm.availability?.key !== 'bad') return false
   if (probeOverridesGrant(vm)) return true
@@ -196,14 +183,6 @@ function grantRevoked(vm: Vm): boolean {
   )
 }
 
-/**
- * 授权被吊销 —— 独立于其它一切状态的终态。
- *
- * 必须先于 `availability.key` 的任何分支判断：后端会把一个已吊销的槽同时标成
- * `off`（运维关了调度）或 `quota`，照 key 判就会显示成「调度关」，把真正的
- * 死因盖掉。吊销不是「暂时不可调度」，是这张票再也打不通了，只能换票。
- * 对齐 index.html:2989 / 3007 的判定位置。
- */
 export function vmRevoked(vm: Vm | undefined): boolean {
   if (!vm) return false
   return (
@@ -212,11 +191,6 @@ export function vmRevoked(vm: Vm | undefined): boolean {
   )
 }
 
-/**
- * 票已经废了：摘调度原因或 refresh_error 是 grant death。
- * leftover /usage 成功只能救「还在池里」的槽；已经 oauth_invalid_grant 摘池的
- * 不能被 9 天前的探测绿点画成「调度关」或「可用」。
- */
 function parkedGrantDeath(vm: Vm | undefined): boolean {
   if (!vm?.has_token) return false
   const blob = `${vm.schedule_disabled_reason || ''} ${vm.refresh_error || ''}`
@@ -247,7 +221,6 @@ function ticketExpiredDead(vm: Vm): boolean {
   return credExpiry(vm).cls === 'bad' && !vm.has_refresh
 }
 
-/** SIWC 槽显示授权状态和是否已加入推理号池。 */
 export function siwcTone(vm: Vm | undefined): StatusTone | null {
   if (!vm?.siwc) return null
   const [key, text, cls] =
@@ -264,7 +237,6 @@ function transportFailTone(): StatusTone {
 }
 
 export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
-  // access token 一小时到期，用时再刷新；只有授权失效才算凭证坏了。
   if (vm.siwc)
     return vm.siwc.refresh_error === 'reauth_required'
       ? { cls: 'bad', key: 'bad', text: '需重新授权', ms: null }
@@ -283,10 +255,6 @@ export function credExpiry(vm: Vm): StatusTone & { ms: number | null } {
   return { cls: 'ok', key: 'ok', text: '有效', ms }
 }
 
-/**
- * Claude 单元熔断的展示态。closed 返回 null。
- * open 到期但还没人来探测时，后端 view 已折算成 half_open。
- */
 export function vmCircuit(
   vm: Vm | undefined,
   now = Date.now()
@@ -350,14 +318,12 @@ export function vmCooldown(
 export type VmSessionOccupancy = {
   kind: 'claude' | 'codex' | 'gemini'
   used: number | null
-  /** null 表示不限（如 OpenAI 全局 max_sessions = 0） */
   max: number | null
   sessions: NonNullable<Vm['seat_sessions']>
   isFull: boolean
   label: string
 }
 
-/** 统一投影三平台（Claude / OpenAI / Gemini）的会话占位/占用视图（SSOT）。 */
 export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
   if (vm.gemini) {
     if (vm.seats_max == null) return null
@@ -427,12 +393,10 @@ export function sessionBreakdown(vm: Vm): string {
 
 type RequestLimit = Pick<Vm, 'max_concurrency' | 'effective_max_concurrency'>
 
-/** 调度器现在执行的同时请求数上限；0 表示不限或没有上报。 */
 export function requestLimit(vm: RequestLimit): number {
   return Number(vm.effective_max_concurrency || vm.max_concurrency) || 0
 }
 
-/** 运行中的内核接不了设置的那么多请求时，说明差多少。 */
 export function requestLimitNote(vm: RequestLimit): string {
   const now = requestLimit(vm)
   return now < Number(vm.max_concurrency)
@@ -440,13 +404,11 @@ export function requestLimitNote(vm: RequestLimit): string {
     : ''
 }
 
-/** `occupied` 的会话只有排队的请求，不占位。 */
 export function seatStateLabel(state: string): string {
   if (state === 'active') return '在线'
   return state === 'held' ? '保留中' : '排队中'
 }
 
-/** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
     return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
@@ -503,13 +465,6 @@ export function seatTitle(vm: Vm): string {
   return [...parts, sessionBreakdown(vm)].filter(Boolean).join(' · ')
 }
 
-/**
- * 这台 VM 正在处理的请求数。
- * 有逐席 session 时只加总正在请求的会话占位（`active`，或 `inflight > 0`）。
- * 重启交接的 `held` 不算。`inflight` 为 0 但状态已是 active 时记 1。
- * 没有逐席明细（Codex）才回退 VM 级 `inflight`。
- * `session_active` 是空闲对话窗口，不能当成请求中。
- */
 export function vmRequestingCount(
   vm: Pick<Vm, 'seat_sessions' | 'inflight'>
 ): number {
@@ -535,7 +490,6 @@ function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
   if (vm?.gemini || vm?.health_mode !== 'enforce' || !vm.health_verdict)
     return null
   const view = verdictPrimaryView(vm.health_verdict)
-  // The credential verdict may be healthy while plan telemetry blocks every turn.
   const weekly = codexWeeklyRestriction(vm)
   if (view.availability === 'available' && weekly) {
     return {
@@ -587,7 +541,6 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
 
   if (vm?.availability?.key && !probeTaintedAvailability(vm)) {
     const a = vm.availability
-    // 8 个 key 的完整映射，对齐 index.html 的 accountStatus。
     const fallback: Record<typeof a.key, string> = {
       none: '无凭证',
       ok: '可用',
@@ -598,7 +551,6 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
       bad: '无效凭证',
       rest: '休息时段',
     }
-    // 与 poolStatus 同口径：off 只表达调度意图，凭证死活先于它判。
     if (a.key === 'off') {
       if (!vm.has_token)
         return { cls: 'none', key: 'none', text: '无凭证', label: '无凭证' }
@@ -646,7 +598,6 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
   const cred = credTextOf(vm)
   const staleRevoke = probeOlderThanRefresh(vm)
   const fableOnly = /Fable/.test(cred.text)
-  // leftover 无效凭证 / 探测失败 不能盖掉活票或传输层失败。
   if (!fableOnly && !staleRevoke && !probeOverridesGrant(vm)) {
     if (cred.key === 'bad' || cred.tone === 'bad') {
       return { cls: 'bad', key: 'bad', text: cred.text || '无效凭证' }
@@ -692,23 +643,10 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
   return { cls: 'ok', key: 'ok', text: '可用' }
 }
 
-/**
- * 凭证有效性：**只**回答「这张票还能不能打通 Anthropic」，不掺调度意图。
- *
- * 与 `accountStatus` 的区别只在 `off` 一档。后端把「运维手动关调度」也编进
- * `availability.key='off'`，于是卡片上一个被主动关掉的健康号会显示成「调度关」
- * —— 但调度开关就在同一行右侧，这个格子重复了它，还盖掉了真正该看的凭证状态。
- * 这里把 `off` 拆掉：调度开关自己说调度，这个格子只说凭证。
- *
- * 关调度时后端不再提供额度/冷却明细，所以只能落到「凭证有效 / 已过期 /
- * 即将过期」几档（由过期时间判定），不猜额度。吊销更早一步就被
- * `accountStatus` 的 revoke 分支截走了，不会走到这里。
- */
 export function credentialStatus(vm: Vm | undefined): StatusTone {
   if (vm?.gemini) return geminiAccountStatus(vm.gemini).authorization
   if (vm?.siwc) return credExpiry(vm)
   const base = accountStatus(vm)
-  // 休息时段同理是调度意图（排班），不是凭证状态。
   if (base.key !== 'off' && base.key !== 'rest') return base
   if (!vm?.has_token) return { cls: 'none', key: 'none', text: '无凭证' }
   const exp = credExpiry(vm)
@@ -735,11 +673,6 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
   )
 }
 
-/**
- * 顶层二态（可用 / 不可用）：
- * 受限（会话占位已满 / 429 / 额度触线 / 只接老会话 / 休息时段 / 冷却 / 熔断）保留在「可用」内自动沉底；
- * 仅停用、无凭证、死票、不可调度归「不可用」。
- */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
   if (!vm || vm.siwc) return 'unavailable'
   const v = enforcedVerdictView(vm)
@@ -772,7 +705,6 @@ export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
   return 'available'
 }
 
-/** 受限标记：仅在「可用」内成立（不可用恒为 false），用于自动沉底与展示受限原因标签。 */
 export function isRestrictedSchedule(vm: Vm | undefined): boolean {
   if (!vm || availabilityStateOf(vm) === 'unavailable') return false
   const v = enforcedVerdictView(vm)
@@ -840,13 +772,8 @@ export function scheduleStateLabel(vm: Vm | undefined): ScheduleStateLabel {
   return availabilityStateOf(vm) === 'available' ? '可用' : '不可用'
 }
 
-/**
- * 不可调度：确定性错误（凭证失效、组织禁用、代理 / 启动失败、熔断升级），
- * 只能人工「调度开」或修复动作开回。文案取后端归因表。
- */
 export function unschedulableTone(vm: Vm | undefined): StatusTone | null {
   if (vm?.schedule_state !== 'unschedulable') return null
-  // 从没导入过凭证的库存槽仍归「未使用」，不算出错。
   if (vm.unschedulable_reason === 'no_credential' && !vm.has_token) return null
   const why = vm.unschedulable_text || vm.unschedulable_reason || '错误'
   return { key: 'unschedulable', text: `不可调度 · ${why}`, cls: 'bad' }
@@ -860,7 +787,6 @@ export function restrictionUntilOf(vm: Vm | undefined): number | null {
   return cool > 0 ? cool : null
 }
 
-/** 详情冷却格与限制态共用同一套文案，不另起一套冷却系统。 */
 export function restrictionCopy(vm: Vm | undefined): string {
   if (!vm) return '无限制'
   const unschedulable = unschedulableTone(vm)
@@ -911,7 +837,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || reasons[0] || ''
     )
-    // 只拦新会话（每日 / 每小时新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
     if (
       vm.restriction_scope === 'new_session' ||
       reasons.includes('new_sessions_blocked')
@@ -946,8 +871,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'bad',
       }
     }
-    // 内核故障（自动恢复预算耗尽）不是额度问题：用红色与「额度限制」区分，
-    // 提示运维去详情页诊断，而不是等窗口重置。
     if (/^kernel_faulted$/.test(reason)) {
       return {
         key: 'kernel_fault',
@@ -955,7 +878,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'bad',
       }
     }
-    // 休息时段是操作员排班，不是上游冷却：单独成态，别引人去点「清冷却」。
     if (
       vm.availability?.key === 'rest' ||
       /rest_period|active_hours_rest/.test(reason) ||
@@ -967,7 +889,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
-    // 上游过载（529 / no capacity 503）是供应侧问题，不是账号 429：单独成态，别引人去查账号。
     if (reasons.includes('upstream_overloaded')) {
       return {
         key: 'cool',
@@ -989,9 +910,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
-    // 饱和拆分后的多码组合：槽级硬阻塞（并发/内核/RPM）优先于 new-session 限制
-    // （会话占位/对话窗口）——vm-24 假「席位满」的教训就是 kernel_busy 被排在
-    // seats_full 后面显示。单因时各自的文案不变。
     if (reasons.includes('concurrency_full')) {
       return {
         key: 'concurrency',
@@ -1042,7 +960,6 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
   return null
 }
 
-/** 会话占位全占：新设备会排队，但这台 VM 照常在调度，不是受限。 */
 function seatsFullTone(vm: Vm | undefined): StatusTone | null {
   if (!vm || vm.seats_max == null) return null
   const max = Number(vm.seats_max) || 0
@@ -1050,11 +967,6 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
   return { key: 'seats', text: '会话占位已满', cls: 'caution' }
 }
 
-/**
- * 状态优先级：吊销/废票 → 不可调度 → 受限（额度 / 门禁 → 熔断 → 冷却 →
- * 临近闸线 → 会话占位已满，后端 `resolveSlotState` 已排好）→ 调度关 → 其余。
- * 受限、不可调度与调度关互斥（后端先判调度关）。
- */
 export function poolStatus(vm: Vm | undefined): StatusTone {
   const siwc = siwcTone(vm)
   if (siwc) return siwc
@@ -1068,14 +980,11 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
   }
   if (vm?.gemini)
     return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
-  // 吊销 / 废票先判：它可能同时带着 off / quota 的 availability.key，照 key
-  // 判会显示成「调度关」，把真正的死因盖掉。
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return invalidCredTone(vm)
   const unschedulable = unschedulableTone(vm)
   if (unschedulable) return unschedulable
   const restricted = restrictionTone(vm)
   if (restricted) return restricted
-  // 调度关优先于熔断：操作员关掉的槽不显示熔断。
   if (vm?.schedule_state !== 'off') {
     const circuit = circuitTone(vm)
     if (circuit) return circuit
@@ -1092,9 +1001,6 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
       return { key: 'none', text: a.text || '无凭证', cls: 'none' }
     if (a.key === 'bad')
       return { key: 'bad', text: a.text || '无效凭证', cls: 'bad' }
-    // 后端把「运维关调度」也编成 off，于是一台票已经废了的槽会显示成「调度关」，
-    // 混在关闭调用里等着被人当好号重新打开。off 只该表达调度意图，凭证死活
-    // 先于它判：没票 → 未使用，过期 → 无效凭证，其余才是真正的「调度关」。
     if (a.key === 'off') {
       if (!vm.has_token) return { key: 'none', text: '无凭证', cls: 'none' }
       if (ticketExpiredDead(vm))
@@ -1126,7 +1032,6 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
   ) {
     return { key: 'bad', text: '已吊销', cls: 'bad' }
   }
-  // 过期无 refresh 才是死票。有 refresh 时 leftover 过期 access 仍可刷。
   if (ticketExpiredDead(vm)) return { key: 'bad', text: '已过期', cls: 'bad' }
   if (vm.schedulable === false)
     return { key: 'off', text: '调度关', cls: 'off' }
@@ -1150,15 +1055,7 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
   return seatsFullTone(vm) || { key: 'pool', text: '在池', cls: 'ok' }
 }
 
-/**
- * 可用账号口径（运营确认）：**凭证有效 = 可用**。
- * revoke / 过期 / 无效凭证不算；调度关但凭证有效的槽照算——关调度是
- * 运维意图，不是凭证死活。直接复用 `credentialStatus`：它对 off 槽
- * 会先查过期（如 vm-01 票已过期 → bad），对其余槽走 accountStatus
- * 完整判定链（revoke 先于一切）。号池额度卡与本口径共用同一谓词。
- */
 export function accountUsable(vm: Vm | undefined): boolean {
-  // Gemini host evidence does not establish generic pool availability.
   if (vm?.gemini) return false
   return Boolean(vm?.has_token) && credentialStatus(vm).cls !== 'bad'
 }
@@ -1172,7 +1069,6 @@ export function vmRunning(vm: Vm | undefined): boolean {
   )
 }
 
-/** Distinguish individual Pro plans as in the Codex CLI; preserve unknown ids. */
 export function openaiPlanLabel(planType: unknown): string {
   const raw = String(planType || '').trim()
   switch (raw.toLowerCase()) {
@@ -1218,7 +1114,6 @@ export function openaiPlanLabel(planType: unknown): string {
 
 export type TeamSeat = 'premium' | 'standard'
 
-/** Team seat from the verified `seat_tier` (e.g. `team_premium`); null when absent or unrecognised. */
 export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
   if (seatTier === 'team_tier_1') return 'premium'
   const seat = seatTier?.match(/^team_(?:[a-z0-9]+_)*(premium|standard)$/)?.[1]
@@ -1237,7 +1132,6 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
     return { key: 'codex', label: plan, cls: 'codex', text: plan }
   }
   if (!vm?.has_token) return { key: 'none', label: '—', cls: 'none', text: '—' }
-  // Legacy account_tier may come from Fable usage or a default Pro policy.
   const verified = vm.verified_subscription
   const rateLimitTier = verified ? verified.rate_limit_tier : vm.rate_limit_tier
   let raw = String(verified?.subscription_type || vm.subscription_type || '')
@@ -1257,7 +1151,6 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
     (!raw || raw === 'free' || raw === 'pro') &&
     /(?:^|_)claude_max(?:_|$)/i.test(String(rateLimitTier || ''))
   ) {
-    // Imported credentials may carry a default Pro subscription.
     raw = 'max'
   }
   const labels: Record<string, string> = {
@@ -1306,7 +1199,6 @@ export function vmBuckets(vms: Vm[]) {
 
 export type FleetGroup = PoolAvailabilityState
 
-/** 顶层二态分桶（可用 / 不可用）：受限槽位保留在 `available` 内并自动沉底。 */
 export function fleetGroup(vm: Vm): FleetGroup {
   return availabilityStateOf(vm)
 }
@@ -1369,9 +1261,6 @@ export function mainPoolCounts(
   return out
 }
 
-/**
- * 这台槽的凭证是不是已经废了（吊销 / 过期 / 后端判定不可调度）。
- */
 export function vmCredDead(vm: Vm): boolean {
   if (vm.gemini) return vm.gemini.account_health?.status === 'reauth_required'
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return true
@@ -1391,7 +1280,6 @@ export function vmCredDead(vm: Vm): boolean {
   return k === 'bad' || k === 'revoke' || k === 'unschedulable'
 }
 
-/** 运维手动关闭调度（非死票）：用于在「不可用」区中适当降亮区分。 */
 export function vmManuallyOff(vm: Vm): boolean {
   if (availabilityStateOf(vm) !== 'unavailable' || vmCredDead(vm)) return false
   if (vm.gemini) {
@@ -1404,16 +1292,7 @@ export function vmManuallyOff(vm: Vm): boolean {
   )
 }
 
-/**
- * 这台槽「失效」发生的时间点，越大越近。用于把最近坏掉的排在无效组最前面
- * —— 运维要先看刚出事的那台，而不是按 vm-01/vm-02 的命名顺序翻。
- *
- * 取所有已知失效时间戳的最大值：探测失败时间与刷票时间各自独立更新，
- * 谁更新谁代表这台槽最后一次「有动静」。都没有则回 0，排到本组最后。
- */
 export function vmFailedAt(vm: Vm): number {
-  // 已记录失效时刻（吊销/不可调度）就用它；否则 last_probe 每次探测都会刷新，
-  // 死号会一直显示「刚刚」。
   const recorded = Date.parse(String(vm.unschedulable_at || ''))
   if (Number.isFinite(recorded)) return recorded
   const stamps: unknown[] = [
@@ -1450,11 +1329,8 @@ type ProxyRef = {
 }
 
 export type LocalProxyLabelOpts = {
-  /** Cluster node display name. Empty + reveal = control plane. */
   nodeName?: string | null
-  /** Fallback when the node record is gone but we still know the id. */
   nodeId?: string | null
-  /** Admin/super may see node names; tenants get the generic label. */
   revealNode?: boolean
 }
 
@@ -1466,11 +1342,6 @@ function isLocalProxyLabelOpts(value: unknown): value is LocalProxyLabelOpts {
   )
 }
 
-/**
- * Shared local-proxy display label.
- * Tenant: `local代理`. Control plane (admin): `当前VPS local代理`.
- * Extension node (admin): `${nodeName}local代理`.
- */
 export function localProxyText(
   opts?: LocalProxyLabelOpts | string | null
 ): string {
@@ -1480,10 +1351,6 @@ export function localProxyText(
   return name ? `${name}local代理` : '当前VPS local代理'
 }
 
-/**
- * 槽位所在节点的显示名。`revealNode` 为假（页面能力不允许看节点）时一律返回通用的
- * `local`，不读后端可能残留的 `node_name` / `node_id`。
- */
 export function slotNodeLabel(
   vm: Pick<Vm, 'node_name' | 'node_id'> | null | undefined,
   revealNode: boolean
@@ -1492,7 +1359,6 @@ export function slotNodeLabel(
   return vm?.node_name || vm?.node_id || 'local'
 }
 
-/** Prefer the API's `node_name` field (present only for admin). */
 export function localProxyOptsFromProxy(
   proxy?: ProxyRef | null,
   fallback?: LocalProxyLabelOpts
@@ -1516,7 +1382,6 @@ function isLocalProxyRef(proxy: ProxyRef): boolean {
   )
 }
 
-/** Local labels come from placement, not the control-plane probe IP. */
 export function proxyHostLabel(
   proxy: ProxyRef | undefined,
   opts?: LocalProxyLabelOpts | string | null
@@ -1540,7 +1405,6 @@ export function proxyHostLabel(
   return proxy.id || '—'
 }
 
-/** 带代理名称的地址：`名称 · host:port`；没起名就退回 proxyHostLabel()。 */
 export function proxyNamedLabel(
   proxy: ProxyRef | undefined,
   opts?: LocalProxyLabelOpts | string | null

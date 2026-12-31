@@ -146,10 +146,6 @@ type ClaimImpact = {
   sourceRemainingSlots?: number | 'unlimited'
 }
 
-/**
- * 尽量根据当前页已加载的订单或缓存云端订单估算本次挪动的槽位影响；
- * 绝不展示原机器的完整 host_id / device_uuid。
- */
 function computeClaimImpact(
   orderId: string,
   shopOrders: readonly ShopOrder[] | undefined,
@@ -459,7 +455,6 @@ function recoveryInputHint(raw: string): { text: string; invalid?: true } {
   }
 }
 
-/** 唯一取回入口表单：订单号与兑换码共用一个输入框，自动识别。 */
 function UnifiedRecoveryForm({
   inputId,
   value,
@@ -1866,7 +1861,6 @@ function GeminiToolsBody({
   )
 }
 
-/** 统一取回入口 + 可折叠「高级」维护工具（CRAG 与 CRAG Gemini 共用一致结构）。 */
 export default function CragShopTools({
   product,
   host,

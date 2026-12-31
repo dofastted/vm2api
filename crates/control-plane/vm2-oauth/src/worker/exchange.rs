@@ -1,5 +1,3 @@
-//! The credential flock covers the re-read, durable journal, exchange and commit.
-
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -102,7 +100,6 @@ async fn request(client: &Client, token: &str, deadline: Instant) -> Result<Rota
                     .ok_or_else(|| Failure::new(UNKNOWN));
             }
             Ok(response) => Failure::upstream(response),
-            // A non-2xx response rules out rotation even if reading its body failed.
             Err(e) if e.submitted && (e.status == 0 || (200..300).contains(&e.status)) => {
                 return Err(Failure::new(UNKNOWN));
             }

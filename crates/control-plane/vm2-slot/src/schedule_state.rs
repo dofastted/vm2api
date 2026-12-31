@@ -1,15 +1,3 @@
-//! The four scheduling states and their record mutators — port of
-//! `pool/schedule-state.mjs:1-325` (`stateOfReason`, `deriveScheduleFields`,
-//! `applyScheduleOff`, `applyUnschedulable`, `applyClearUnschedulable`,
-//! `applyHold`, `applyClearHold`, `migrateScheduleRecord`, `pickScheduleFields`).
-//!
-//! Priority `off` > `unschedulable` > `restricted` > `on`. vm.json owns
-//! `schedule_off`, `schedule_off_reason`, `unschedulable{reason,detail,at}`,
-//! `schedule_hold{reason,detail,at}`; `schedulable`, `schedule_manual`,
-//! `schedule_disabled_reason` are re-derived on every write for old readers.
-//! Every mutator stamps `schedule_updated_at` and `updated_at` with the same ISO
-//! time, in that key order — the bytes of vm.json depend on it.
-
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -18,7 +6,6 @@ use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::jscompat_local::time::iso_from_ms;
 use crate::kind::str_or_empty;
 
-/// Deterministic failures (不可调度) and their panel text.
 pub const UNSCHEDULABLE_REASONS: &[(&str, &str)] = &[
     ("no_credential", "无凭证"),
     ("account_missing", "账号不存在"),
@@ -51,7 +38,6 @@ pub const HOLD_MAINTENANCE: &str = "maintenance";
 pub const HOLD_PROXY: &str = "proxy_cooldown";
 const HOLD_REASONS: &[(&str, &str)] = &[(HOLD_MAINTENANCE, "维护中"), (HOLD_PROXY, "代理异常")];
 
-/// Panel tags are caller-chosen and reusable, including across overlapping drains.
 pub fn panel_hold_id(hold: &JsValue) -> Option<&str> {
     if hold.get("reason")?.as_str()? != HOLD_MAINTENANCE {
         return None;
@@ -69,7 +55,6 @@ pub fn runtime_hold_tag(hold: &JsValue) -> Option<&str> {
         .filter(|tag| tag.starts_with("slot-runtime:"))
 }
 
-/// Also used when an orphaned runtime hold is reaped after a restart.
 pub(crate) fn take_suspended_panel_hold(vm: &mut JsObject) -> Option<JsValue> {
     let runtime = runtime_hold_tag(vm.get("schedule_hold")?)?;
     let saved = vm.get("suspended_panel_hold")?;
@@ -82,7 +67,6 @@ pub(crate) fn take_suspended_panel_hold(vm: &mut JsObject) -> Option<JsValue> {
     Some(hold)
 }
 
-/// Who may lift 不可调度.
 pub const CLEAR_BY: &[&str] = &[
     "operator",
     "credential_import",
@@ -93,7 +77,6 @@ pub const CLEAR_BY: &[&str] = &[
 ];
 const NO_TICKET_REASONS: &[&str] = &["no_credential", "oauth_cleared"];
 
-/// Scope of a 受限 reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Slot,
@@ -101,7 +84,6 @@ pub enum Scope {
     None,
 }
 
-/// `stateOfReason(reason)` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReasonState {
     pub state: &'static str,
@@ -179,7 +161,6 @@ fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
     table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-/// `stateOfReason(reason)`; `None` = unknown code.
 pub fn state_of_reason(reason: &str) -> Option<ReasonState> {
     let code = crate::jscompat_local::json::js_trim(reason);
     if code.is_empty() {
@@ -247,7 +228,6 @@ pub fn is_unschedulable_reason(reason: &str) -> bool {
     state_of_reason(reason).is_some_and(|s| s.state == "unschedulable")
 }
 
-/// Errors of the mutators (Node throws).
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ScheduleError {
     #[error("not an unschedulable reason: {0}")]
@@ -258,7 +238,6 @@ pub enum ScheduleError {
     NotHold(String),
 }
 
-/// `String(x).slice(0, n)` on UTF-16 code units (a split surrogate pair becomes U+FFFD).
 pub fn js_slice_prefix(s: &str, n: usize) -> String {
     let mut out = String::new();
     let mut units = 0usize;
@@ -292,7 +271,6 @@ fn reason_of(v: Option<&JsValue>) -> Option<JsValue> {
         .cloned()
 }
 
-/// `deriveScheduleFields(vm, { preserveStatus })`.
 pub fn derive_schedule_fields(vm: &mut JsObject, preserve_status: bool) {
     let off = is_true(vm.get("schedule_off"));
     let bad = reason_of(vm.get("unschedulable"));
@@ -318,7 +296,6 @@ pub fn derive_schedule_fields(vm: &mut JsObject, preserve_status: bool) {
     }
 }
 
-/// True when the slot is in `lifecycle.state == "retiring"`.
 pub fn is_retiring(vm: &JsObject) -> bool {
     vm.get("lifecycle")
         .and_then(|l| l.get("state"))
@@ -326,7 +303,6 @@ pub fn is_retiring(vm: &JsObject) -> bool {
         == Some("retiring")
 }
 
-/// True when the slot is in `lifecycle.state == "quarantined"`.
 pub fn is_quarantined(vm: &JsObject) -> bool {
     vm.get("lifecycle")
         .and_then(|l| l.get("state"))
@@ -334,9 +310,6 @@ pub fn is_quarantined(vm: &JsObject) -> bool {
         == Some("quarantined")
 }
 
-/// A quarantined or retiring slot keeps its `unschedulable` against every path except the
-/// lifecycle judge itself (`by = "lifecycle"`) and an operator credential import
-/// (`by = "credential_import"`).
 pub fn lifecycle_locked(vm: &JsObject, by: Option<&str>) -> bool {
     match vm
         .get("lifecycle")
@@ -349,7 +322,6 @@ pub fn lifecycle_locked(vm: &JsObject, by: Option<&str>) -> bool {
     }
 }
 
-/// `applyScheduleOff(vm, off, { reason, now, preserveStatus })`.
 pub fn apply_schedule_off(
     vm: &mut JsObject,
     off: bool,
@@ -370,9 +342,6 @@ pub fn apply_schedule_off(
     } else {
         vm.remove("schedule_off");
         vm.remove("schedule_off_reason");
-        // SAFEFIX M1 (DIFFERENCES D20): switching scheduling on does not wash out the
-        // `exit_released:` marker of a slot that still has no exit (Node drops every
-        // `unschedulable`); only an explicit bind / allocate clears it.
         if !keeps_exit_released_marker(vm) {
             remove_unschedulable(vm, now_ms);
         }
@@ -382,8 +351,6 @@ pub fn apply_schedule_off(
     derive_schedule_fields(vm, preserve_status);
 }
 
-/// `unschedulable` is `proxy_required` with an `exit_released:<id>` detail and the record has no
-/// exit: the operator released the exit; the slot stays 不可调度 until an explicit rebind.
 pub fn keeps_exit_released_marker(vm: &JsObject) -> bool {
     !crate::naming::has_bound_exit(vm.get("proxy"))
         && vm.get("unschedulable").is_some_and(|u| {
@@ -393,8 +360,6 @@ pub fn keeps_exit_released_marker(vm: &JsObject) -> bool {
         })
 }
 
-/// Drop `unschedulable`. SIWC admission is controlled by its explicit mode and the topology
-/// builder, so the schedule switch must be able to lift the old onboarding marker.
 fn remove_unschedulable(vm: &mut JsObject, now_ms: i64) {
     let _ = now_ms;
     vm.remove("unschedulable");
@@ -415,7 +380,6 @@ fn detail_or_null(detail: Option<JsValue>) -> JsValue {
     detail.filter(JsValue::truthy).unwrap_or(JsValue::Null)
 }
 
-/// `applyUnschedulable(vm, reason, detail, { now })`.
 pub fn apply_unschedulable(
     vm: &mut JsObject,
     reason: &str,
@@ -435,7 +399,6 @@ pub fn apply_unschedulable(
     Ok(())
 }
 
-/// `applyClearUnschedulable(vm, { by, now })`.
 pub fn apply_clear_unschedulable(
     vm: &mut JsObject,
     by: &str,
@@ -459,7 +422,6 @@ pub fn apply_clear_unschedulable(
     Ok(())
 }
 
-/// `applyHold(vm, reason, detail, { now })`.
 pub fn apply_hold(
     vm: &mut JsObject,
     reason: &str,
@@ -479,7 +441,6 @@ pub fn apply_hold(
     Ok(())
 }
 
-/// `applyClearHold(vm, reason, { tag, now })`: only a matching hold (and tag) is cleared.
 pub fn apply_clear_hold(vm: &mut JsObject, reason: &str, tag: Option<&JsValue>, now_ms: i64) {
     let Some(hold) = vm.get("schedule_hold").filter(|h| h.truthy()) else {
         return;
@@ -518,7 +479,6 @@ fn sched_at(vm: &JsObject) -> JsValue {
         .unwrap_or(JsValue::Null)
 }
 
-/// `migrateScheduleRecord(vm)`: one-shot conversion of pre-four-state records.
 pub fn migrate_schedule_record(vm: &mut JsObject) -> bool {
     if is_true(vm.get("schedule_off"))
         || vm.get("unschedulable").is_some_and(JsValue::truthy)
@@ -609,8 +569,6 @@ pub fn migrate_schedule_record(vm: &mut JsObject) -> bool {
     true
 }
 
-/// The resolved four-state of a record (owned fields only; quota/cooldown/seat
-/// restrictions are live conditions evaluated by the scheduler, not stored).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScheduleState {
     Off { reason: Option<String> },
@@ -619,7 +577,6 @@ pub enum ScheduleState {
     On,
 }
 
-/// Priority `off` > `unschedulable` > `restricted(hold)` > `on`.
 pub fn schedule_state_of(vm: &JsObject) -> ScheduleState {
     if is_true(vm.get("schedule_off")) {
         return ScheduleState::Off {

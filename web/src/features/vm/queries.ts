@@ -12,7 +12,6 @@ import type { VmKernelSwitchJob } from '@/lib/api'
 import { ApiError, api, getVmCragLicense, getVmKernelSwitch } from '@/lib/api'
 import { type ReadState, untilNextPoll } from '@/lib/query-poll'
 
-/** 创建表单默认规格 + 本机 KVM 能力。ACL 与 POST /vms/create 相同，租户可读。 */
 export function vmCreateOptionsQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'vms', 'create-options'] as const,
@@ -79,23 +78,10 @@ export type CragRuntime = {
 export type CragHostStatus = {
   ready: boolean
   target_probe_failed?: true
-  /** 64 位十六进制宿主机唯一标识（CRAG 订阅与云端历史订单的唯一主身份）。 */
   host_id?: string
-  /** 本机的设备标识，面板展示用。授权协议里走的仍是它派生出的 64 位 host id；
-   * 这个 UUID 是同一标识的可读形式，供运维复制、报障时引用。
-   *
-   * 缺失表示这台机器的原始标识来源已不在（见 `vm2-crag/src/subscription` 的
-   * `storedUuid`），此时不编一个出来 —— 编出来的 UUID 推不回本机 host id。 */
   device_uuid?: string
-  /** 标识取自哪里：已保存的绑定、环境覆盖、网卡、挂载或 machine-id。
-   * 标识类故障只有带上来源才诊断得动。 */
   identity_source?: 'saved' | 'override' | 'mac' | 'mount' | 'machine-id'
-  /** The Authority rejected this host's credential and the automatic recovery
-   * did not clear it. Unlike an outage, this needs the operator: most often
-   * `host_id_collision`, where another machine -- typically a VPS cloned from
-   * the same image, keeping its machine-id -- holds the same host id. */
   credential_recovery?: 'host_id_collision' | 'failed' | 'not_activated'
-  /** 本次取回或兑换是否在未激活主机遇到标识冲突时自动更换了本机标识。 */
   identity_rebuilt?: boolean
   state: 'unavailable' | 'unredeemed' | 'active' | 'expired' | 'sync_pending'
   slot_limit?: number | 'unlimited'
@@ -114,26 +100,12 @@ export type CragHostStatus = {
   }>
   available_slots?: number | null
   available_seats?: number | 'unlimited' | null
-  /** The purchased windows behind the aggregate, soonest expiry first. Each
-   * voucher runs its own term and its seats add to the total, so a host holds
-   * one entry per redemption plus, on an H1 host, an unlabelled baseline with
-   * no `code_id`.
-   *
-   * Only present when it reconciles with the signed aggregate (see
-   * `quotaGrants` in `vm2-crag/src/subscription/rights.rs`), and absent once the subscription
-   * has lapsed. Note `expires_at` on the subscription is where the *soonest*
-   * window ends, i.e. when the entitlement is re-signed -- not when access
-   * stops: the remaining windows stay valid, the seat total just drops. */
   quota_grants?: Array<{
     code_id?: string
     expires_at: number
-    /** Absent means this window is unlimited. */
     slot_limit?: number
   }>
   reclaim_pending_count?: number
-  /** Running local KVM slots whose guest is not confirmed on the current host grant: the
-   * guest may still hold the old grant behind a `sync-pending` fence, where the kernel
-   * refuses requests. Retried every 15 s until a delivery is confirmed. */
   kvm_sync_pending?: Array<{
     vm_id: string
     state: 'unverified' | 'failed' | 'blocked'
@@ -326,7 +298,6 @@ export function vmSeedQueryOptions(id: string) {
   })
 }
 
-/** Upload audit lines only — does not share the seed form query key. */
 export function vmSeedUploadLogQueryOptions(id: string) {
   return queryOptions({
     queryKey: ['panel', 'vm', id, 'seed-upload-log'] as const,
@@ -401,7 +372,6 @@ export type VmHealthPayload = {
   }>
 }
 
-/** 展开明细的请求健康：按需取，30 秒内复用。 */
 export function vmHealthQueryOptions(
   id: string,
   range: VmHealthRange,

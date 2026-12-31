@@ -65,8 +65,6 @@ describe('DialogContent scrolling layout', () => {
     expect(closeIndex).toBeGreaterThan(bodyEnd)
     expect(closeIndex).toBeGreaterThan(formIndex)
 
-    // Close button remains an absolutely positioned direct child of Content,
-    // matching mobile.css `> :is(button.absolute, [data-slot='dialog-close'])`.
     const closeClasses = classListOf(html, 'dialog-close')
     expect(closeClasses).toContain('absolute')
     expect(closeClasses).not.toContain('sticky')

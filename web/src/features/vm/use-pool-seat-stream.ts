@@ -58,12 +58,10 @@ export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
 const RETRY_MS = 5000
 export const POOL_STREAM_WATCHDOG_MS = 40_000
 
-/** 列表和总览在服务端最多缓存这么久，读到的可能比推送旧。 */
 const SNAPSHOT_MAX_AGE_MS = 15_000
 
 export type SseFrame = { event: string; data: string; id?: string }
 
-/** 解析 `text/event-stream` 缓冲区；返回完整帧与未结束的尾部。 */
 export function parseSseFrames(buffer: string): {
   frames: SseFrame[]
   rest: string
@@ -114,10 +112,6 @@ const LIMIT_FIELDS = [
 ] as const
 type LiveLimits = Pick<Vm, (typeof LIMIT_FIELDS)[number]>
 
-/**
- * 帧里的执行位上限；帧里没有这台 VM 或没带这些字段时保留原值。
- * 带了可超出个数却没有 `sticky_overflow_limit`，表示原因已经消失。
- */
 function liveLimits(row: LiveLimits, live?: PoolSeatLive): LiveLimits {
   const overflow = live?.sticky_overflow === undefined ? row : live
   return {
@@ -153,7 +147,6 @@ function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
   })
 }
 
-/** 会话占位流会改写的查询。列表轮询和这些键共用缓存，旧响应不能盖掉更新的会话占位帧。 */
 export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
   if (key[0] !== 'panel') return false
   if (key[1] === 'vms' && key.length === 2) return true
@@ -261,10 +254,6 @@ export function mergeGeminiEnvironmentSeat(
   }
 }
 
-/**
- * 把推送合进缓存。没变化不写；有变化也只换数据，读取时间、失效标记和错误只由接口读取来改，
- * 否则页面会把推送当成刚读过，不再重读。
- */
 function patchCache<T>(
   client: QueryClient,
   filters: QueryFilters,
@@ -303,12 +292,6 @@ export function updateGeminiSeats(
   )
 }
 
-/**
- * 会话占位快照覆盖实时字段：
- * - Codex 行只从 `snap.codex_seats` 合并 `inflight`/`queue_depth`/`schedule_rank`/`session_active` 与二态字段，不触碰 Claude `seats_*`；
- * - Claude 行（`seats_max` 非空）从 `snap.seats` 合并，缺席即清零计数；
- * - 两者都更新执行位上限，但不改设置值 `max_concurrency`，编辑表单以它为准。
- */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   if (vm.gemini) return vm
   if (isCodexVm(vm)) {
@@ -414,7 +397,6 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       schedule_rank_reason: nextRankReason,
       session_active: nextSessionActive,
       restriction_until: until,
-      // A seat frame can lift the gate before the cached list refreshes its quota verdict.
       ...(recovered && vm.restriction_reason === 'quota_7d_exhausted'
         ? {
             restriction_reason: null,
@@ -462,7 +444,6 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     live.weight_tier <= 7
       ? live.weight_tier
       : vm.schedule_level
-  // 缺席的 VM 只清零计数，上限保留列表接口给的值。
   const next = {
     ...liveLimits(vm, live),
     seats_used: live?.seats_used ?? 0,
@@ -515,7 +496,6 @@ const PROXY_FIELDS = [
   'last_probe_at',
 ] as const
 
-/** 代理帧只改同一个代理的健康字段；换绑（id 不同）等列表轮询带回新的 `proxy`。 */
 export function mergeProxyVm(vm: Vm, snap: PoolProxySnapshot): Vm {
   const live = snap.proxies[vm.id]
   const current = vm.proxy
@@ -524,7 +504,6 @@ export function mergeProxyVm(vm: Vm, snap: PoolProxySnapshot): Vm {
     status: live.status,
     enabled: live.enabled,
     blocked_reason: live.blocked_reason ?? null,
-    // 帧里只有控制面测的延迟。
     latency_ms:
       current.latency_scope === 'node' ? current.latency_ms : live.latency_ms,
     last_error: live.last_error,
@@ -534,7 +513,6 @@ export function mergeProxyVm(vm: Vm, snap: PoolProxySnapshot): Vm {
   return { ...vm, proxy: { ...current, ...next } }
 }
 
-/** 全局排队不挂在任何 VM 上，单独写进列表缓存的 `pool_queue`。 */
 export function mergePoolQueue(
   prev: PoolQueueSummary | undefined,
   snap: PoolSeatSnapshot
@@ -608,11 +586,6 @@ function sameMainPools(
   return keysA.every((key) => sameMainPoolSummary(a[key], b[key]))
 }
 
-/**
- * 原地稳定地把 SSE 补丁写进 VM 列表缓存：
- * 未变化的槽位保留原项引用，整帧无变化时直接返回原 `prev` 对象，
- * 避免每 250ms–1s 的 SSE 心跳帧击穿 `React.memo` 触发整页重渲。
- */
 export function patchVmList(
   prev: VmList,
   patch: (vm: Vm) => Vm,
@@ -661,11 +634,6 @@ export function patchDashboardVms(
   return changed ? { ...prev, vms } : prev
 }
 
-/**
- * 订阅 `/api/panel/pool/stream`，把会话占位/在飞/排队与代理健康写进 VM 列表、
- * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
- * 各页照常靠轮询刷新。
- */
 export function usePoolSeatStream(
   enabled = true,
   onStatusChange?: (connected: boolean) => void
@@ -697,17 +665,14 @@ export function usePoolSeatStream(
       onStatusChangeRef.current?.(next)
     }
     let liveSnap: PoolSeatSnapshot | undefined
-    // 推送过的额度和代理状态，带收到的时间。
     const quotaSeen = new Map<string, { at: number; delta: QuotaDelta }>()
     let proxySeen: { at: number; snap: PoolProxySnapshot } | undefined
     const forget = () => {
       quotaSeen.clear()
       proxySeen = undefined
     }
-    // 每个查询最近一次读取的发出时间。
     const readAt = new Map<string, number>()
 
-    /** 给了 `target` 就只改这一个查询。 */
     const apply = (
       {
         seats,
@@ -738,7 +703,6 @@ export function usePoolSeatStream(
         { queryKey: ['panel', 'dashboard'], predicate },
         (prev) => patchDashboardVms(prev, patch)
       )
-      // 详情页 `['panel','vm',id]`；子查询（seed / credential …）键更长，跳过。
       patchCache<VmDetailPayload>(
         qc,
         {
@@ -768,9 +732,6 @@ export function usePoolSeatStream(
       }
     }
 
-    // 列表 / 总览 / 详情的 refetch 整份替换缓存，内容却可能比推送旧：请求发出得更早，或者服务端
-    // 给的是缓存。连接还在时把推送过的盖回去。改账号或代理会清掉服务端缓存，之后读到的就是
-    // 新的，不能再用改之前的推送去盖。
     const unsubscribe = qc.getQueryCache().subscribe((event) => {
       if (event.type !== 'updated') return
       const { query, action } = event
@@ -778,7 +739,6 @@ export function usePoolSeatStream(
       if (action.type === 'fetch') readAt.set(query.queryHash, Date.now())
       if (action.type === 'invalidate') forget()
       if (!streamOpen || action.type !== 'success' || action.manual) return
-      // 没记到发出时间的读取早于这次订阅，推送过的都比它新。
       const oldest = (readAt.get(query.queryHash) ?? 0) - SNAPSHOT_MAX_AGE_MS
       const quota: Record<string, QuotaDelta> = {}
       for (const [id, { at, delta }] of quotaSeen) {
@@ -812,7 +772,6 @@ export function usePoolSeatStream(
           headers: { Accept: 'text/event-stream' },
         })
         if (ctrl.signal.aborted) return
-        // 鉴权失败不重连：等下次挂载（重新登录后）再订阅。
         if (res.status === 401 || res.status === 403) fatal = true
         if (!res.ok || !res.body) return
         const reader = res.body.getReader()
