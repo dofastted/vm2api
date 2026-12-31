@@ -1,6 +1,3 @@
-//! `backup_records`: ledger of local backup archives. Port of `src/lib/db/repos/backup-repo.mjs`
-//! (async paths). Records are `{ ...row, size_bytes, db_bytes, includes }` JSON objects.
-
 use super::{Committed, committed, committed_if, row_json, text_param};
 use crate::Store;
 use crate::error::Result;
@@ -22,7 +19,6 @@ const COLUMNS: &[&str] = &[
     "note",
 ];
 
-/// `normalizeNullableInt`.
 fn nullable_int(v: Option<&Value>) -> Option<i64> {
     match v {
         None | Some(Value::Null) => None,
@@ -34,7 +30,6 @@ fn nullable_int(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `fromRow(row)`.
 fn from_row(row: &tokio_postgres::Row) -> Map<String, Value> {
     let mut m = row_json(row);
     let includes = m
@@ -64,7 +59,6 @@ impl BackupRecordsRepo {
         Self { store }
     }
 
-    /// `insertAsync(rec)` (`includes` object wins over `includes_json` text).
     pub async fn insert(
         &self,
         rec: &Map<String, Value>,
@@ -112,7 +106,6 @@ impl BackupRecordsRepo {
         )
     }
 
-    /// `listAsync({ limit })`: newest first, limit clamped to 1–500 (default 100).
     pub async fn list(&self, limit: Option<f64>) -> Result<Vec<Map<String, Value>>> {
         let n = match limit {
             Some(l) if l.is_finite() && l != 0.0 => l.clamp(1.0, 500.0) as i64,
@@ -144,7 +137,6 @@ impl BackupRecordsRepo {
         r.get("kind").and_then(Value::as_str)
     }
 
-    /// `lastSuccessfulAsync({ kinds })`.
     pub async fn last_successful(
         &self,
         kinds: Option<&[String]>,
@@ -155,7 +147,6 @@ impl BackupRecordsRepo {
         }))
     }
 
-    /// `beyondRetentionAsync(keep)`: successful non-`pre_restore` backups past the newest `keep`.
     pub async fn beyond_retention(&self, keep: i64) -> Result<Vec<Map<String, Value>>> {
         let rows: Vec<_> = self
             .list(Some(500.0))
@@ -166,7 +157,6 @@ impl BackupRecordsRepo {
         Ok(rows.into_iter().skip(keep.max(0) as usize).collect())
     }
 
-    /// `preRestoreBeyondAsync(keep = 3)`.
     pub async fn pre_restore_beyond(&self, keep: i64) -> Result<Vec<Map<String, Value>>> {
         let rows: Vec<_> = self
             .list(Some(500.0))

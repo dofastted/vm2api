@@ -1,7 +1,3 @@
-//! `api_endpoints`, `api_endpoint_keys`, `api_endpoint_models`: upstream direct API channels.
-//!
-//! 1:1 PostgreSQL port of `src/lib/db/repos/api-endpoints-repo.mjs` sharing the single PG pool.
-
 use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;

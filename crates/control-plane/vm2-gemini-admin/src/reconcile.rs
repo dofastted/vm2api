@@ -1,11 +1,9 @@
-//! Cancel old auto-stop records when the operator reopens an environment.
 use crate::collab::{AutoStopReaper, SchedulerView, SlotSync};
 use crate::inventory::normalize_owner_id;
 use crate::jsv::{to_js_string, trim, truthy};
 use crate::prefs::{SlotPrefs, build_auto_stop_cancelled, sanitize_auto_stop};
 use serde_json::{Map, Value};
 
-/// `canonicalSlotId(id, 'gemini')`.
 pub fn gemini_slot_id(env_id: &str) -> String {
     let s = trim(env_id);
     if s.is_empty() {
@@ -17,13 +15,11 @@ pub fn gemini_slot_id(env_id: &str) -> String {
     }
 }
 
-/// What a reconciliation / cancel needs from the panel's world.
 pub struct ReconcileCtx<'a> {
     pub prefs: &'a SlotPrefs,
     pub scheduler: &'a dyn SchedulerView,
     pub slot_sync: &'a dyn SlotSync,
     pub reaper: Option<&'a dyn AutoStopReaper>,
-    /// `getRoutingConfig()` (the whole routing view).
     pub routing: Value,
     pub now_ms: i64,
 }
@@ -47,8 +43,6 @@ fn event(f: &str, mut args: Value) -> Value {
     args
 }
 
-/// The panel's `cancelPendingGeminiAutoStop(envId, { actor, reason, email, ownerUserId, clear })`
-/// -> `{ cancelled, auto_stop }`. `owner` = `Some(..)` when the caller passed `ownerUserId`.
 pub fn cancel_pending_auto_stop(
     ctx: &ReconcileCtx<'_>,
     env_id: &str,

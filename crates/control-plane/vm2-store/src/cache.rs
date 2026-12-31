@@ -1,13 +1,3 @@
-//! In-process caches with explicit invalidation, built on `gateway_store::cache::GatewayCache`
-//! (L1 + negative L1, key prefixes / epochs / NOTIFY payload byte-compatible with Node's
-//! `MultiTierCacheClient`). Production has no Redis, so only the L1 side is used; several
-//! processes (Rust blue/green, or Node during a rollback window) stay coherent through
-//! `LISTEN/NOTIFY vm2api_cache_invalidate` (`{"origin","keys","prefixes"}`, < 7500 bytes).
-//!
-//! Typed domains keep Node's logical key names and the TTLs Node actually ran with in L1-only
-//! mode: EntityCache `l1TtlMs` 15 s (settings, users, pool access), groups 30 s, API keys 15 s
-//! (negative 30 s), each with ±10 % jitter (min 500 ms) like `_applyJitter`.
-
 use crate::config::CacheConfig;
 use aes_gcm::aead::OsRng;
 use aes_gcm::aead::rand_core::RngCore;
@@ -24,14 +14,12 @@ use std::time::Duration;
 
 pub use gateway_store::cache::PG_NOTIFY_CHANNEL as NOTIFY_CHANNEL;
 
-// Node logical key prefixes (src/lib/cache/entity-cache.mjs, api-key-cache.mjs, index.mjs).
 pub const USER_PREFIX: &str = "entity:user:";
 pub const USER_ID_PREFIX: &str = "entity:user:id:";
 pub const USER_NAME_PREFIX: &str = "entity:user:name:";
 pub const GROUP_PREFIX: &str = "entity:group:";
 pub const GROUP_RATE_PREFIX: &str = "entity:group:rate:";
 pub const SETTING_PREFIX: &str = "entity:setting:";
-/// Rust-only: `vm_pools.claude_client_policy` (Node read it uncached on every request).
 pub const POOL_POLICY_PREFIX: &str = "entity:pool:client_policy:";
 pub const APIKEY_PREFIX: &str = "apikey:";
 pub use gateway_store::APIKEY_AUTH_PREFIX;
@@ -39,19 +27,15 @@ pub const RISK_GUARDS_PREFIX: &str = "risk:guards:";
 pub const RISK_BANS_SESSION_PREFIX: &str = "risk:bans:session:";
 pub const RISK_BANS_DEVICE_PREFIX: &str = "risk:bans:device:";
 
-/// Effective L1 lifetimes in Node's L1-only mode.
 pub const SETTING_TTL_MS: i64 = 15_000;
 pub const USER_TTL_MS: i64 = 15_000;
 pub const GROUP_TTL_MS: i64 = 30_000;
 pub const POOL_TTL_MS: i64 = 15_000;
 pub const API_KEY_NEG_TTL_MS: i64 = 30_000;
 
-/// Usage a Codex lifecycle misses on its own row. New usage counts on the row itself, so a stale
-/// entry only delays the recovered part.
 pub const LIFECYCLE_RECOVERY_PREFIX: &str = "lifecycle:recovery:";
 pub const LIFECYCLE_RECOVERY_TTL_MS: i64 = 60_000;
 
-/// `_applyJitter(ttl, 0, true)`: ±10 %, never below 500 ms.
 pub fn apply_jitter(ttl_ms: i64) -> i64 {
     if ttl_ms <= 0 {
         return 0;
@@ -65,7 +49,6 @@ fn jittered(ttl_ms: i64) -> Duration {
     Duration::from_millis(apply_jitter(ttl_ms) as u64)
 }
 
-/// One invalidation event (Node `{ keys, prefixes }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct Invalidation {
@@ -91,7 +74,6 @@ impl Invalidation {
     }
 }
 
-/// A typed cache domain: values live in the shared L1 under `prefix + id`.
 pub struct TypedCache<V> {
     gw: Arc<GatewayCache>,
     prefix: &'static str,
@@ -118,7 +100,6 @@ impl<V: Serialize + DeserializeOwned + Clone> TypedCache<V> {
         }
     }
 
-    /// Read-through: cached value, or run `load` and cache its result (including `None`s).
     pub async fn get_or_load<F, Fut, E>(&self, id: &str, load: F) -> Result<V, E>
     where
         F: FnOnce() -> Fut,
@@ -137,20 +118,15 @@ impl<V: Serialize + DeserializeOwned + Clone> TypedCache<V> {
     }
 }
 
-/// Listener reason of invalidations the hub forwards into the bridged data-plane cache. It is the
-/// peer-payload reason on purpose: data-plane listeners treat any other reason as a local write or
-/// reconnect purge and reload whole snapshots (risk index, pool policies), but a control-plane
-/// write only touches the prefixes it names. The inbound side skips it (peer payloads reach the
-/// hub through the payload listener, forwarded ones were applied before forwarding).
+/// Peer-payload reason so data-plane listeners only drop named prefixes instead of reloading whole snapshots;
+/// inbound skips it to prevent echo loops.
 pub const BRIDGE_REASON: &str = "remote_invalidation";
 
-/// The process's data-plane cache (`GatewayStore.cache`) and pool the hub forwards to.
 struct GatewayBridge {
     cache: Arc<GatewayCache>,
     db: StoreDatabase,
 }
 
-/// Registry of the store's cache domains plus routing of table mutations to invalidations.
 pub struct CacheHub {
     pub config: CacheConfig,
     gw: Arc<GatewayCache>,
@@ -175,14 +151,7 @@ impl CacheHub {
         })
     }
 
-    /// Bridge the hub to the process's data-plane cache without sharing its L1 (the same
-    /// `apikey:auth:v2:<hash>` key holds a `vm2_store` `ApiKeyRecord` here and a `gateway_store`
-    /// `ApiKeyAuthRecord` there).
-    /// - Outbound: every [`CacheHub::invalidate`] is also applied to `cache` (L1 + listeners
-    ///   synchronously, Redis + peers asynchronously, see `GatewayCache::invalidate_and_publish`).
-    /// - Inbound: invalidations `cache` applies itself (data-plane writes, Redis Pub/Sub,
-    ///   PG NOTIFY, reconnect purges) clear the hub's L1 only, over the subscriptions `cache`
-    ///   already runs (no second LISTEN connection) and without forwarding them back.
+    /// Bridges invalidations without sharing L1 (same key holds different record types in `vm2_store` vs `gateway_store`).
     pub fn bridge_gateway(self: &Arc<Self>, cache: Arc<GatewayCache>, db: StoreDatabase) {
         let weak = Arc::downgrade(self);
         cache.register_listener(move |prefixes, reason| {
@@ -235,7 +204,6 @@ impl CacheHub {
         })
     }
 
-    /// Negative API-key entries (keyed by the bare hash, like Node and gateway-store).
     pub fn api_key_negative(&self, hash: &str) -> bool {
         self.enabled() && self.gw.is_neg_cached(hash)
     }
@@ -249,7 +217,6 @@ impl CacheHub {
         self.gw.delete_neg_cached(hash);
     }
 
-    /// Subscribe local state (snapshots) to prefix invalidations, local and remote.
     pub fn register_listener<F>(&self, f: F)
     where
         F: Fn(&[String], Option<&str>) + Send + Sync + 'static,
@@ -270,8 +237,6 @@ impl CacheHub {
         }
     }
 
-    /// Drop the entries locally, then in the bridged data-plane cache (which also tells peers) or,
-    /// unbridged, through the NOTIFY bridge when it runs.
     pub fn invalidate(&self, inv: Invalidation) {
         if inv.is_empty() {
             return;
@@ -302,18 +267,15 @@ impl CacheHub {
         }
     }
 
-    /// Apply a peer's NOTIFY payload (own events are ignored by origin).
     pub fn apply_remote(&self, payload: &str) -> usize {
         self.gw.apply_remote_invalidation(payload)
     }
 
-    /// Clear every local entry and tell listeners (used after a NOTIFY reconnect).
     pub fn clear_all_local(&self, reason: &str) -> usize {
         self.gw.invalidate_all_after_reconnect(reason)
     }
 
-    /// Table-level routing (`onDbTablesMutated`, `src/lib/cache/index.mjs:220`) for the domains
-    /// the store caches. `api_keys:usage` (routine usage) deliberately invalidates nothing.
+    /// `api_keys:usage` deliberately invalidates nothing.
     pub fn on_tables_mutated(&self, tables: &[&str]) {
         let prefixes = table_prefixes(tables);
         if !prefixes.is_empty() {
@@ -321,14 +283,11 @@ impl CacheHub {
         }
     }
 
-    /// The invalidation a write to `tables` must publish (same routing as
-    /// [`CacheHub::on_tables_mutated`]), as the `vm2-core` type carried by `Committed<T>`.
     pub fn tables_invalidation(tables: &[&str]) -> vm2_core::Invalidation {
         vm2_core::Invalidation::prefixes(table_prefixes(tables))
     }
 }
 
-/// Scheduler domain / snapshot prefixes (`scheduler.bumpRevision`, scheduler-cache.mjs:18-19).
 pub const SCHED_PREFIX: &str = "sched:";
 pub const SCHED_SNAPSHOT_PREFIX: &str = "sched:snap:";
 pub const BILLING_BALANCE_PREFIX: &str = "billing:bal:";
@@ -338,13 +297,10 @@ pub const VM_OWNER_PREFIX: &str = "entity:vm:owner:";
 pub const NAMES_PREFIX: &str = "entity:names:";
 pub const OWNER_KEYS_PREFIX: &str = "entity:ownerkeys:";
 pub const DASH_PREFIX: &str = "dash:";
-/// Prefixes [`table_prefixes`] adds for Rust-only caches (not emitted by Node).
 pub const RUST_ONLY_PREFIXES: &[&str] = &[POOL_POLICY_PREFIX, RISK_GUARDS_PREFIX];
 
-/// Node `RISK_BAN_PREFIX` (intercept-gate.mjs:424): `invalidateRiskBanCache()` without a kind.
 pub const RISK_BANS_PREFIX: &str = "risk:bans:";
 
-/// `NAMESPACE_ALIASES` of dashboard-cache.mjs for the namespaces table writes touch.
 fn dash_namespace(ns: &str) -> &'static [&'static str] {
     match ns {
         "panel" => &["panel", "panel-totals", "ops-window"],
@@ -353,8 +309,6 @@ fn dash_namespace(ns: &str) -> &'static [&'static str] {
     }
 }
 
-/// `expandNamespacePrefixes(ns)` of dashboard-cache.mjs (`dashboard.invalidateNamespaces`):
-/// the `dash:<alias>:` prefixes of one dashboard namespace (unknown names map to themselves).
 pub fn dashboard_prefixes(ns: &str) -> Vec<String> {
     let aliases: &[&str] = match ns.trim() {
         "" => &[],
@@ -374,13 +328,6 @@ pub fn dashboard_prefixes(ns: &str) -> Vec<String> {
         .collect()
 }
 
-/// Node `onDbTablesMutated` (`src/lib/cache/index.mjs:220-340`) flattened into the cache prefixes
-/// it invalidates (auth / billing / entity domains, display names, vm owners, risk bans,
-/// scheduler revision `sched:` + `sched:snap:`, dashboard namespaces `dash:<ns>:`).
-/// `api_keys:usage` and `<table>:hit` tokens route nowhere. Sorted and de-duplicated; covered by
-/// a Node golden (tests/golden/cache_routing.json). Rust-only additions: `entity:pool:client_policy:`
-/// and `risk:guards:` (RUST_ONLY_PREFIXES) for caches Node did not have, and the scheduler revision
-/// for endpoint / cluster-node writes and `codex_slot_runtime` (as Node's later `bumpRevision` list).
 pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
     let set: std::collections::HashSet<String> = tables.iter().map(|t| t.to_lowercase()).collect();
     let has = |t: &str| set.contains(t);
@@ -413,13 +360,11 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
         .any(|t| has(t))
         {
             push(POOL_ACCESS_PREFIX);
-            // Rust-only: the cached `vm_pools.claude_client_policy` (DIFFERENCES.md #6).
             push(POOL_POLICY_PREFIX);
             panel_ns.push("panel");
         }
         if has("users") || has("groups") {
-            // Rust-only: gateway auth records embed the owner's status / concurrency and the
-            // group's rate multiplier (`LEFT JOIN users` / `groups`), so they go stale too.
+            // Gateway auth records embed owner status/concurrency and group rate multiplier via LEFT JOIN.
             push(APIKEY_AUTH_PREFIX);
         }
         if has("users") {
@@ -469,7 +414,6 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
             push(RISK_BANS_DEVICE_PREFIX);
         }
         if has("refusal_guards") {
-            // Rust-only: the guard snapshot listener (Node re-read the guards every 60 s).
             push(RISK_GUARDS_PREFIX);
         }
         if [
@@ -486,8 +430,6 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
             "scheduler_pool_members",
             "api_key_pool_bindings",
             "proxies",
-            // Rust-only: Node re-read these on its own timers; here a write wakes the gateway's
-            // metadata / topology sync (`should_wake_metadata_sync`) through the revision.
             "api_endpoints",
             "api_endpoint_keys",
             "api_endpoint_models",
@@ -517,9 +459,6 @@ pub fn table_prefixes(tables: &[&str]) -> Vec<String> {
     out
 }
 
-/// A scheduler topology resync after writes to `tables`: their [`table_prefixes`] plus the
-/// scheduler revision (`sched:` / `sched:snap:`), which wakes the gateway's metadata and topology
-/// sync whatever the tables were.
 pub fn topology_prefixes(tables: &[&str]) -> Vec<String> {
     let mut out = table_prefixes(tables);
     out.extend([SCHED_PREFIX, SCHED_SNAPSHOT_PREFIX].map(String::from));
@@ -552,7 +491,6 @@ mod p1_tests {
             users.remove("a");
             let result = users
                 .get_or_load("a", || async {
-                    // Simulate a write while the SELECT holds its older MVCC snapshot.
                     match action {
                         "remote" => {
                             hub.apply_remote(r#"{"origin":"peer","prefixes":["entity:user:"]}"#);

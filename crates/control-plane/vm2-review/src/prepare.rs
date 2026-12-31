@@ -1,7 +1,3 @@
-//! jev-prepare.mjs: the text the safety model and the hard rules see — `stripEnvironmentSection`
-//! (:48), `stripReminders` (:143, including the 2.1.337+ id-paired tags), `expandBase64` (:262)
-//! and `prepareInterceptText` (:278).
-
 use std::collections::HashMap;
 
 use vm2_jscompat::encoding::{base64_decode_lenient, base64_encode};
@@ -24,7 +20,6 @@ fn lower_ascii(c: u16) -> u16 {
     if (65..=90).contains(&c) { c + 32 } else { c }
 }
 
-/// ASCII-case-insensitive `indexOf` (:23 `indexFold`).
 fn index_fold(text: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     if needle.len() > text.len() {
         return None;
@@ -36,7 +31,6 @@ fn index_fold(text: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     })
 }
 
-/// :48 `stripEnvironmentSection`.
 pub fn strip_environment_section(text: &[u16]) -> JsString {
     let mut out: Vec<&[u16]> = Vec::new();
     let mut dropping = false;
@@ -70,7 +64,6 @@ fn is_ascii_hex(c: u16) -> bool {
     matches!(c, 48..=57 | 65..=70 | 97..=102)
 }
 
-/// (tag length, lowercased hex id) of the reminder tag at `at`, which starts with `prefix` (:82).
 fn parse_reminder_tag(text: &[u16], at: usize, prefix: &str) -> Option<(usize, Option<JsString>)> {
     let after = at + prefix.len();
     if after >= text.len() {
@@ -113,8 +106,7 @@ fn parse_reminder_tag(text: &[u16], at: usize, prefix: &str) -> Option<(usize, O
     Some((hex_end + 2 - at, Some(id)))
 }
 
-/// `(start, len)` of every closing tag, by lowercased id (empty for a plain one) (:113). Collected
-/// once: searching ahead from each opener is quadratic when the openers have no match.
+/// Pre-index all closing tags once to avoid quadratic scans on unmatched openers.
 fn reminder_closes(text: &[u16]) -> HashMap<JsString, Vec<(usize, usize)>> {
     let prefix = w(REMINDER_CLOSE_PREFIX);
     let mut closes: HashMap<JsString, Vec<(usize, usize)>> = HashMap::new();
@@ -131,7 +123,6 @@ fn reminder_closes(text: &[u16]) -> HashMap<JsString, Vec<(usize, usize)>> {
     closes
 }
 
-/// :143 `stripReminders`.
 pub fn strip_reminders(text: &[u16]) -> JsString {
     let open_prefix = w(REMINDER_OPEN_PREFIX);
     if index_fold(text, &open_prefix, 0).is_none() {
@@ -177,7 +168,6 @@ static LETTER: std::sync::LazyLock<CodePointSet> = std::sync::LazyLock::new(|| {
     CodePointSet::unicode_property("L").expect("\\p{L} is a known property")
 });
 
-/// :197 `looksLikeText` over code points.
 fn looks_like_text(value: &[u16]) -> bool {
     let chars = code_points(value);
     if chars.is_empty() {
@@ -195,7 +185,6 @@ fn looks_like_text(value: &[u16]) -> bool {
             continue;
         }
         printable += 1;
-        // `/^\p{L}$/u` on one code point; a lone surrogate is not a letter.
         if !(0xD800..=0xDFFF).contains(&c) && LETTER.contains(c) {
             letters += 1;
         }
@@ -203,7 +192,6 @@ fn looks_like_text(value: &[u16]) -> bool {
     letters > 0 && printable * 10 >= chars.len() * 9
 }
 
-/// :216 `decodeText`: the run decoded when it is canonical base64 of valid UTF-8 text.
 fn decode_text(run: &[u16]) -> Option<JsString> {
     let slice = if run.len() > MAX_RUN {
         &run[..MAX_RUN - (MAX_RUN % 4)]
@@ -217,9 +205,8 @@ fn decode_text(run: &[u16]) -> Option<JsString> {
     if raw.is_empty() {
         return None;
     }
-    // `raw.toString('utf8')` must round-trip: only valid UTF-8 does.
+    // Require valid UTF-8 and canonical base64 round-trip.
     let text = std::str::from_utf8(&raw).ok()?;
-    // `Buffer.from(text).toString('base64') !== slice`: canonical encoding only.
     if !base64_encode(&raw).encode_utf16().eq(slice.iter().copied()) {
         return None;
     }
@@ -227,7 +214,6 @@ fn decode_text(run: &[u16]) -> Option<JsString> {
     looks_like_text(&units).then_some(units)
 }
 
-/// :232 `expandOnce`.
 fn expand_once(text: &[u16]) -> Option<JsString> {
     let mut out: JsString = Vec::new();
     let mut last = 0;
@@ -270,11 +256,7 @@ static WRAPPED_BASE64: Re = Re::new(
 );
 static CRLF: Re = Re::new(r"\r?\n", "g");
 
-/// Whether `expandBase64` could change `text` (a conservative prefilter; `false` means the
-/// result is `text` unchanged):
-/// - `expandOnce` only tries runs of at least `MIN_RUN` units of `[A-Za-z0-9+/=]`;
-/// - the wrapped pass (`/^[A-Za-z0-9+/]{16,}={0,2}(?:\r?\n[A-Za-z0-9+/]{16,}={0,2})+/gm`) needs a
-///   maximal run of at least 16 `[A-Za-z0-9+/]` followed by at most two `=` and a `\r` or `\n`.
+/// Conservative prefilter: `false` guarantees `expand_base64` is a no-op.
 fn may_expand_base64(text: &[u16]) -> bool {
     let core = |c: u16| matches!(c, 65..=90 | 97..=122 | 48..=57 | 43 | 47);
     let eq = u16::from(b'=');
@@ -291,7 +273,6 @@ fn may_expand_base64(text: &[u16]) -> bool {
         if j - i >= MIN_RUN {
             return true;
         }
-        // Inside [i, j): runs of core units, each possibly followed by '='.
         let mut k = i;
         while k < j {
             let start = k;
@@ -314,7 +295,6 @@ fn may_expand_base64(text: &[u16]) -> bool {
     false
 }
 
-/// :262 `expandBase64`.
 pub fn expand_base64(text: &[u16]) -> JsString {
     if !may_expand_base64(text) {
         return text.to_vec();
@@ -332,16 +312,12 @@ pub fn expand_base64(text: &[u16]) -> JsString {
     current
 }
 
-/// `prepareInterceptText` options (`{ stripReminders, expandBase64 }`, both default on).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrepareOptions {
     pub strip_reminders: bool,
     pub expand_base64: bool,
 }
 
-/// `prepareInterceptText(text, opts)` already computed by the caller for the text it hands to the
-/// judge (the review gate prepares the same policy document for its hard-rule stage). The judge
-/// uses it only when its own options are `opts`; otherwise it prepares the text itself.
 #[derive(Clone, Debug)]
 pub struct PreparedText {
     pub opts: PrepareOptions,
@@ -363,9 +339,7 @@ fn prepare_one(value: &[u16], keep_reminder_content: bool, opts: PrepareOptions)
     let mut out = value.to_vec();
     if opts.strip_reminders {
         out = if keep_reminder_content {
-            // Every match contains `system-reminder` (ASCII, matched case-insensitively; with the
-            // non-unicode `i` flag no non-ASCII unit folds to an ASCII letter), so without it the
-            // replace is the identity.
+            // ASCII case-insensitive prefilter; non-ASCII never folds to ASCII under non-unicode `/i`.
             if index_fold(&out, &w("system-reminder"), 0).is_some() {
                 REMINDER_TAG.replace(&out, &[])
             } else {
@@ -381,9 +355,6 @@ fn prepare_one(value: &[u16], keep_reminder_content: bool, opts: PrepareOptions)
     trim(&out).to_vec()
 }
 
-/// :278 `prepareInterceptText(text, opts)`: a policy document keeps its JSON structure and
-/// labels and only its text fields are prepared (reminder tags dropped, content kept); plain
-/// text has whole reminder blocks removed.
 pub fn prepare_intercept_text(text: &[u16], opts: PrepareOptions) -> JsString {
     match read_policy_document(text) {
         Some(doc) => prepare_policy_document(&doc, opts),
@@ -391,11 +362,6 @@ pub fn prepare_intercept_text(text: &[u16], opts: PrepareOptions) -> JsString {
     }
 }
 
-/// `prepareInterceptText(JSON.stringify(doc))` for a document object the caller already holds
-/// (`policy_document_v2_object`, or a document `read_policy_document` accepted): skips the JSON
-/// round-trip. `doc` must be what `readPolicyDocument` returns for that text; for a
-/// `policy_document_v2_object` that is the object itself, except that a missing or empty
-/// `adopted_reference` reads back as `""` (always present in v2).
 pub fn prepare_policy_document(doc: &Object, opts: PrepareOptions) -> JsString {
     map_policy_document(doc, |v| prepare_one(v, true, opts))
 }

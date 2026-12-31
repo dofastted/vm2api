@@ -1,8 +1,3 @@
-//! `gemini_environment_owners`: tenant owner of a host-managed Gemini environment (no row = the
-//! platform owns it). Port of the async paths of `src/lib/db/repos/gemini-owners-repo.mjs`. Node's
-//! 1-second owner snapshot for the synchronous `getOwner` becomes the vm2d config snapshot fed by
-//! [`GeminiOwnersRepo::owner_map`] and this table's invalidation.
-
 use super::{Committed, committed_if};
 use crate::Store;
 use crate::error::Result;
@@ -18,7 +13,6 @@ impl GeminiOwnersRepo {
         Self { store }
     }
 
-    /// `getOwnerAsync(envId)`.
     pub async fn get_owner(&self, env_id: &str) -> Result<Option<String>> {
         let Some(id) = clean_str(Some(env_id)) else {
             return Ok(None);
@@ -33,8 +27,6 @@ impl GeminiOwnersRepo {
             .and_then(|r| clean_str(r.get::<_, Option<&str>>(1))))
     }
 
-    /// `setOwnerAsync(envId, ownerUserId)`: empty owner deletes the row; an unchanged owner is a
-    /// no-op write (no invalidation).
     pub async fn set_owner(
         &self,
         env_id: &str,
@@ -63,7 +55,6 @@ impl GeminiOwnersRepo {
         Ok(committed_if(owner, n > 0, &["gemini_environment_owners"]))
     }
 
-    /// `removeAsync(envId)`.
     pub async fn remove(&self, env_id: &str) -> Result<Committed<bool>> {
         let Some(id) = clean_str(Some(env_id)) else {
             return Ok(Committed::new(false, super::Invalidation::none()));
@@ -78,7 +69,6 @@ impl GeminiOwnersRepo {
         Ok(committed_if(n > 0, n > 0, &["gemini_environment_owners"]))
     }
 
-    /// `ownerMapAsync()`: env id → owner (rows with a blank owner skipped).
     pub async fn owner_map(&self) -> Result<BTreeMap<String, String>> {
         let c = self.store.db().hot().await?;
         let rows = c
@@ -99,7 +89,6 @@ impl GeminiOwnersRepo {
         Ok(out)
     }
 
-    /// `listEnvIdsByOwnerAsync(ownerUserId)` (table order, like Node).
     pub async fn list_env_ids_by_owner(&self, owner_user_id: &str) -> Result<Vec<String>> {
         let Some(owner) = clean_str(Some(owner_user_id)) else {
             return Ok(Vec::new());

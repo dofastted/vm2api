@@ -1,9 +1,3 @@
-//! `accounts` + `account_allocations`. Port of `src/lib/db/repos/accounts-repo.mjs` (async paths)
-//! and of the batched quota write `AccountQuota._applyQuotaBatchToPg`
-//! (`src/lib/pool/account-quota.mjs:497-700`) used by [`crate::flushers::QuotaFlusher`].
-//! The usage/quota snapshots (`unified`, `last_blocked`, `last_cli_rate_limit`, `window_history`)
-//! live in the `extra` JSON column.
-
 use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::Result;
@@ -15,7 +9,6 @@ use std::collections::BTreeMap;
 use tokio_postgres::Row;
 
 pub const MAX_ALLOCATIONS_PER_ACCOUNT: i64 = 50;
-/// `ALLOC_TRIM_EVERY` (account-quota.mjs:93): trim an account's allocation history every N inserts.
 pub const ALLOC_TRIM_EVERY: u32 = 10;
 
 fn default_unified() -> Value {
@@ -28,13 +21,11 @@ fn default_unified() -> Value {
     })
 }
 
-/// `rowToAccount(row)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub account_id: String,
     pub vm_id: Option<String>,
     pub email: Option<String>,
-    /// Claude organization identity kept in the existing `extra` JSON column.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub org_uuid: Option<String>,
     pub name: Option<String>,
@@ -114,7 +105,6 @@ impl AccountRecord {
     }
 }
 
-/// `buildExtra(acc)` / `buildAccountExtraJson(acc)`.
 pub fn build_extra(acc: &Map<String, Value>) -> String {
     let g = |k: &str| {
         acc.get(k)
@@ -133,7 +123,6 @@ pub fn build_extra(acc: &Map<String, Value>) -> String {
     json_stringify(&Value::Object(m))
 }
 
-/// One allocation sample (`formatAllocationRow`; absent `source` / `status_*` are omitted).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Allocation {
     pub at: String,
@@ -150,7 +139,6 @@ pub struct Allocation {
     pub tokens_out: Option<i64>,
 }
 
-/// Allocation input (`alloc` objects of `addAllocation` / the quota batch).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AllocationInput {
     #[serde(default, deserialize_with = "crate::loose::opt_string")]
@@ -173,19 +161,17 @@ pub struct AllocationInput {
     pub tokens_out: Option<f64>,
 }
 
-/// A queued sample keeps its sequence ID across an unacknowledged commit.
+/// Keeps its pre-reserved BIGSERIAL id across unacknowledged commits for idempotent retry.
 pub(crate) struct PendingAllocation {
     pub account_id: String,
     pub sample: AllocationInput,
     pub id: Option<i64>,
 }
 
-/// `Math.trunc(Number(x) || 0)` for a present count (`null` stays `null`).
 fn trunc_count(v: Option<f64>) -> Option<i64> {
     v.map(|n| if n.is_finite() { n.trunc() as i64 } else { 0 })
 }
 
-/// Session-window write-through (`_pendingWindows` entries).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct WindowUpdate {
     #[serde(rename = "accountId")]
@@ -210,7 +196,6 @@ pub struct WindowUpdate {
     pub updated_at: Option<String>,
 }
 
-/// `toIsoMs(ms)`: ms epoch → ISO, clamped to the JS date range; `null` for ≤ 0 / NaN.
 pub fn to_iso_ms(ms: Option<f64>) -> Option<String> {
     let n = ms?;
     if !n.is_finite() || n <= 0.0 {
@@ -219,7 +204,6 @@ pub fn to_iso_ms(ms: Option<f64>) -> Option<String> {
     Some(iso_from_ms(n.min(8.64e15) as i64))
 }
 
-/// `acc.x ?? d` as a JS value coerced like the Node parameter.
 fn acc_str(acc: &Map<String, Value>, k: &str) -> Option<String> {
     super::text_param(acc.get(k))
 }
@@ -231,7 +215,6 @@ fn acc_int(acc: &Map<String, Value>, k: &str, d: f64) -> f64 {
         .unwrap_or(d)
 }
 
-/// (text columns, int4 columns, int8 columns) of an account row write.
 type RowParams = (Vec<Option<String>>, Vec<i32>, Vec<i64>);
 
 pub struct AccountsRepo {
@@ -292,7 +275,6 @@ impl AccountsRepo {
         Ok((text, ints, bigs))
     }
 
-    /// `insertAsync(acc)`.
     pub async fn insert(
         &self,
         acc: &Map<String, Value>,
@@ -321,7 +303,6 @@ impl AccountsRepo {
         ))
     }
 
-    /// `saveAsync(acc)`: full-row save of a mutated account object.
     pub async fn save(&self, acc: &Map<String, Value>) -> Result<Committed<Option<AccountRecord>>> {
         let (t, i, b) = self.row_params(acc)?;
         let extra = build_extra(acc);
@@ -344,7 +325,6 @@ impl AccountsRepo {
         ))
     }
 
-    /// `removeAsync(accountId)` (allocations first, one transaction).
     pub async fn remove(&self, account_id: &str) -> Result<Committed<bool>> {
         let mut conn = self.store.db().write().await?;
         let tx = conn.transaction().await?;
@@ -360,7 +340,6 @@ impl AccountsRepo {
         Ok(committed_if(n > 0, n > 0, &["accounts"]))
     }
 
-    /// `recentAllocationsAsync(accountId, limit = 5)`: oldest → newest.
     pub async fn recent_allocations(
         &self,
         account_id: &str,
@@ -400,9 +379,6 @@ impl AccountsRepo {
         .get::<_, i32>(0) as i64)
     }
 
-    /// `_applyQuotaBatchToPg(accounts, windows, allocs)`: dirty accounts as one UNNEST upsert
-    /// (counters never go backwards: `GREATEST`), session windows as one UNNEST update (+ runtime
-    /// vm binding), allocations as one UNNEST insert and a lateral trim for `trim` accounts.
     pub(crate) async fn apply_quota_batch(
         &self,
         accounts: &BTreeMap<String, Map<String, Value>>,
@@ -414,7 +390,7 @@ impl AccountsRepo {
         let applied = self
             .apply_quota_batch_on(&mut conn, accounts, windows, allocs, trim)
             .await;
-        // Not reached when the job or a handover gives up on it.
+        // Skipped on cancellation/handover so the connection is not returned mid-tx.
         drop(conn.release());
         applied
     }
@@ -435,8 +411,7 @@ impl AccountsRepo {
             let mut cols_b: Vec<Vec<i64>> = vec![Vec::new(); 5];
             let mut extras = Vec::new();
             let mut created = Vec::new();
-            // The hot copy may still carry the row timestamp read at startup. A dirty quota
-            // batch is a new write, just like AccountsRepo::save.
+            // Stamp current time; cached copy may still carry startup `updated_at`.
             let updated = vec![now.clone(); accounts.len()];
             for acc in accounts.values() {
                 let id = acc
@@ -550,8 +525,7 @@ impl AccountsRepo {
             }
         }
         if !allocs.is_empty() {
-            // Reserve the existing BIGSERIAL keys before INSERT. A cancelled COMMIT may
-            // already be durable, and distinct samples may have identical timestamps/data.
+            // Pre-reserve BIGSERIAL keys before INSERT so retry after cancelled COMMIT stays idempotent.
             let fresh = allocs.iter().filter(|a| a.id.is_none()).count() as i32;
             if fresh > 0 {
                 let keys = c

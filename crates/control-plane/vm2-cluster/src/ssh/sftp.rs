@@ -1,9 +1,3 @@
-//! The SFTP operations the control plane uses (`remote-fs.mjs`), and a small SFTP v3 client
-//! over a subsystem channel (`openSftp`). Only the requests Node issues exist:
-//! open (`wx` + mode), write, fsetstat (mode / uid+gid), close, `posix-rename@openssh.com`,
-//! remove, lstat, readlink, symlink (OpenSSH argument order, as ssh2 sends it to OpenSSH).
-//! Requests are pipelined (ids → waiters), so `writeRemoteFile`'s 32-write window works.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,18 +9,15 @@ use tokio::sync::oneshot;
 use crate::error::SshError;
 use crate::ssh::session::{BoxFut, BoxIo};
 
-/// `SSH_FX_*` status codes the callers look at.
 pub const FX_OK: u32 = 0;
 pub const FX_NO_SUCH_FILE: u32 = 2;
 pub const FX_FAILURE: u32 = 4;
 
-/// `S_IFMT` / `S_IFLNK`.
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 
-/// An SFTP failure (`err.code` = `SSH_FX_*`, ssh2's `err.code`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct SftpError {
@@ -46,7 +37,6 @@ impl SftpError {
     }
 }
 
-/// `Stats` fields the callers read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileAttrs {
     pub size: Option<u64>,
@@ -69,9 +59,7 @@ impl FileAttrs {
 
 pub type Handle = Vec<u8>;
 
-/// The SFTP calls of `remote-fs.mjs`.
 pub trait Sftp: Send + Sync {
-    /// `sftp.open(path, 'wx', { mode })`.
     fn open_excl(&self, path: &str, mode: u32) -> BoxFut<'_, Result<Handle, SftpError>>;
     fn write<'a>(
         &'a self,
@@ -83,12 +71,10 @@ pub trait Sftp: Send + Sync {
     fn fchown<'a>(&'a self, h: &'a Handle, uid: u32, gid: u32)
     -> BoxFut<'a, Result<(), SftpError>>;
     fn close<'a>(&'a self, h: &'a Handle) -> BoxFut<'a, Result<(), SftpError>>;
-    /// `sftp.ext_openssh_rename(from, to)`.
     fn rename<'a>(&'a self, from: &'a str, to: &'a str) -> BoxFut<'a, Result<(), SftpError>>;
     fn unlink<'a>(&'a self, path: &'a str) -> BoxFut<'a, Result<(), SftpError>>;
     fn lstat<'a>(&'a self, path: &'a str) -> BoxFut<'a, Result<FileAttrs, SftpError>>;
     fn readlink<'a>(&'a self, path: &'a str) -> BoxFut<'a, Result<String, SftpError>>;
-    /// `sftp.symlink(target, linkPath)`.
     fn symlink<'a>(
         &'a self,
         target: &'a str,
@@ -96,9 +82,6 @@ pub trait Sftp: Send + Sync {
     ) -> BoxFut<'a, Result<(), SftpError>>;
     fn is_closed(&self) -> bool;
 }
-
-// ---------------------------------------------------------------------------
-// Wire client
 
 const FXP_INIT: u8 = 1;
 const FXP_VERSION: u8 = 2;
@@ -122,10 +105,8 @@ const ATTR_PERMISSIONS: u32 = 0x4;
 const ATTR_ACMODTIME: u32 = 0x8;
 const ATTR_EXTENDED: u32 = 0x8000_0000;
 
-/// `OPEN_MODE` of `'wx'`: TRUNC | CREAT | WRITE | EXCL.
 pub const OPEN_WX: u32 = 0x10 | 0x08 | 0x02 | 0x20;
 
-/// Largest packet accepted from the server (OpenSSH sends ≤ 256 KiB).
 const MAX_PACKET: usize = 1 << 20;
 
 enum Reply {
@@ -137,7 +118,6 @@ enum Reply {
 
 type Waiters = Arc<Mutex<Option<HashMap<u32, oneshot::Sender<Reply>>>>>;
 
-/// SFTP v3 over one subsystem channel.
 pub struct SftpClient {
     writer: tokio::sync::Mutex<WriteHalf<BoxIo>>,
     waiters: Waiters,
@@ -224,7 +204,6 @@ async fn read_packet(r: &mut ReadHalf<BoxIo>) -> std::io::Result<Vec<u8>> {
 }
 
 impl SftpClient {
-    /// Run the `INIT`/`VERSION` exchange on a fresh subsystem stream.
     pub async fn start(io: BoxIo) -> Result<Self, SshError> {
         let (mut r, mut w) = tokio::io::split(io);
         let mut init = Vec::new();
@@ -440,7 +419,7 @@ impl Sftp for SftpClient {
         link_path: &'a str,
     ) -> BoxFut<'a, Result<(), SftpError>> {
         Box::pin(async move {
-            // OpenSSH swaps the two fields relative to the draft; ssh2 sends target first to it.
+            // OpenSSH swaps linkpath/target relative to the SFTP draft: send target first.
             let mut b = Vec::new();
             put_str(&mut b, target.as_bytes());
             put_str(&mut b, link_path.as_bytes());

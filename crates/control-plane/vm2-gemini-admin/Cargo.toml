@@ -31,8 +31,6 @@ vm2-jobs.workspace = true
 vm2-jscompat.workspace = true
 vm2-crag.workspace = true
 vm2-panel.workspace = true
-# vm2-slot (S2b): the unified computer identity (sanitize, materialize) behind ProfileSanitizer / IdentityPort;
-# already in the graph through vm2-panel.
 vm2-slot.workspace = true
 
 [lints]

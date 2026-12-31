@@ -1,8 +1,3 @@
-//! Background loops of the cluster manager on vm2-jobs (Node: `setInterval` in
-//! `ClusterManager.start()`): node health every 30 s and the KSG1 direct-link probe every 5 s.
-//! Both run on every role (Node's manager runs them wherever it is started; the standby only
-//! prewarms links): health only reads, the probe only pings the gate.
-
 use std::sync::Arc;
 use std::time::Duration;
 

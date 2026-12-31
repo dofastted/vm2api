@@ -1,8 +1,3 @@
-//! Output accumulation of `execCollect` (`ssh-link.mjs:446`): a streaming UTF-8 decoder
-//! (`StringDecoder('utf8')`) and the prefix / tail caps, measured in UTF-16 code units like
-//! JavaScript string lengths.
-
-/// `StringDecoder('utf8')`: bytes in, text out; an incomplete trailing sequence is held back.
 #[derive(Default, Debug)]
 pub struct Utf8Stream {
     carry: Vec<u8>,
@@ -23,7 +18,6 @@ impl Utf8Stream {
     }
 }
 
-/// Length of a trailing incomplete (but so far valid) UTF-8 sequence.
 fn incomplete_tail(b: &[u8]) -> usize {
     let n = b.len();
     for back in 1..=3.min(n) {
@@ -45,7 +39,6 @@ fn incomplete_tail(b: &[u8]) -> usize {
     0
 }
 
-/// `appendPrefix(cur, text)`: keep the first `max` units.
 pub fn append_prefix(cur: &mut Vec<u16>, text: &[u16], max: usize) {
     if cur.len() >= max {
         return;
@@ -54,7 +47,6 @@ pub fn append_prefix(cur: &mut Vec<u16>, text: &[u16], max: usize) {
     cur.extend_from_slice(&text[..text.len().min(room)]);
 }
 
-/// `appendTail(cur, text)`: keep the last `max` units.
 pub fn append_tail(cur: &mut Vec<u16>, text: &[u16], max: usize) {
     if text.is_empty() {
         return;
@@ -70,17 +62,14 @@ pub fn append_tail(cur: &mut Vec<u16>, text: &[u16], max: usize) {
     }
 }
 
-/// UTF-16 units → Rust text (lone surrogates become U+FFFD; DIFFERENCES.md S10-02).
 pub fn utf16_text(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
 }
 
-/// JS `s.length`.
 pub fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// JS `s.slice(-n)` for `n > 0`.
 pub fn js_slice_tail(s: &str, n: usize) -> String {
     let u: Vec<u16> = s.encode_utf16().collect();
     if u.len() <= n {
@@ -89,7 +78,6 @@ pub fn js_slice_tail(s: &str, n: usize) -> String {
     String::from_utf16_lossy(&u[u.len() - n..])
 }
 
-/// JS `s.trim()` (ECMAScript white space + line terminators).
 pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_space)
 }

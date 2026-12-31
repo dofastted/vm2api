@@ -1,6 +1,3 @@
-//! `refusal_session_blocks`: blocked caller sessions after an upstream refusal. Port of
-//! `src/lib/db/repos/refusal-session-blocks-repo.mjs`. Every write is one atomic statement.
-
 use crate::Store;
 use crate::error::Result;
 use crate::jscompat_local::{js_trim, utf16_prefix};
@@ -37,7 +34,6 @@ impl SessionBlockRecord {
     }
 }
 
-/// `clip(value, max)`: trimmed, empty → NULL, cut to `max` UTF-16 units.
 pub(crate) fn clip(v: Option<&str>, max: usize) -> Option<String> {
     let t = js_trim(v?);
     if t.is_empty() {
@@ -47,7 +43,6 @@ pub(crate) fn clip(v: Option<&str>, max: usize) -> Option<String> {
     }
 }
 
-/// Arguments of `block(...)`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionBlockInput {
     pub session_id: String,
@@ -55,7 +50,6 @@ pub struct SessionBlockInput {
     pub account_id: Option<String>,
     pub model: Option<String>,
     pub preview: Option<String>,
-    /// Defaults to `refusal`.
     pub reason: Option<String>,
 }
 
@@ -83,7 +77,6 @@ impl RefusalSessionBlocksRepo {
         Ok(row.as_ref().map(SessionBlockRecord::from_row))
     }
 
-    /// Insert or keep the first details (COALESCE) and bump `last_seen_at`.
     pub async fn block(&self, input: &SessionBlockInput) -> Result<Option<SessionBlockRecord>> {
         let id = js_trim(&input.session_id);
         if id.is_empty() {
@@ -125,7 +118,6 @@ impl RefusalSessionBlocksRepo {
         Ok(Some(SessionBlockRecord::from_row(&row)))
     }
 
-    /// `hit()` / `recordHit()`: atomic counter bump; returns the row.
     pub async fn hit(&self, session_id: &str) -> Result<Option<SessionBlockRecord>> {
         let id = js_trim(session_id);
         if id.is_empty() {

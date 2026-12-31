@@ -1,6 +1,3 @@
-//! The pure parts of `slotHost(vm)` and `resolveActiveCragClaude` the terminal ports read
-//! (`src/lib/vm/slot-host.mjs` :260-640, `slot-engine.mjs` :196-329).
-
 use serde_json::Value;
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::JsValue;
@@ -8,19 +5,13 @@ use vm2_slot::jscompat_local::path as jspath;
 use vm2_slot::json_bridge::from_serde;
 use vm2_slot::kind::ModeOpts;
 
-/// `CRAG_CLAUDE_VERSION` (`CLAUDE_CODE_SPEC_VERSION || '2.1.354'`).
 pub const DEFAULT_CRAG_CLAUDE_VERSION: &str = "2.1.354";
 
 fn js(vm: &Value) -> JsValue {
     from_serde(vm)
 }
 
-/// `slotHost(vm).execUser(vm)`:
-/// * a custom-erofs KVM slot, local or on a node: `slotGuestUidGid(vm)` — the guest user that
-///   runs crag-v2 and owns `~/.claude` (`slot-host.mjs` applies this override to node hosts
-///   too; a node's `runtime.user` is the runner container's uid, not a guest user);
-/// * a node slot: `vm.runtime.user` or the local rule;
-/// * otherwise `officialCcUidGid(vm.id)` (`10000+n:987`).
+/// Custom-erofs KVM (local or node) uses guest uid/gid, not the runner container's `runtime.user`.
 pub fn exec_user(vm: &Value, env: &SlotEnv) -> String {
     let local = || {
         let o = vm2_slot::owner::official_cc_uid_gid(
@@ -51,7 +42,6 @@ pub fn exec_user(vm: &Value, env: &SlotEnv) -> String {
     local()
 }
 
-/// Resolved native Claude Code binary metadata (`resolveActiveCragClaude`, `slot-engine.mjs:279`).
 #[derive(Clone, Debug)]
 pub struct ResolvedCragClaude {
     pub bin: String,
@@ -89,7 +79,6 @@ fn resolve_host_shared_store_dir(project_root: &str, env: &SlotEnv) -> String {
     jspath::join(&[project_root, "store"])
 }
 
-/// `resolveActiveCragClaude(projectRoot, vm, { bakedKernel })`.
 pub fn resolve_active_crag_claude(
     project_root: &str,
     vm: &Value,
@@ -146,15 +135,8 @@ pub fn resolve_active_crag_claude(
         .and_then(|m| m.get("officialClaude"))
         .and_then(|o| o.get("bundled"))
         == Some(&JsValue::Bool(false));
-    // Local custom-OS slots (Docker or KVM), cluster-node custom-OS KVM (EROFS) guests (which
-    // have no `/opt/kin-live` inside the guest), and unbundled CRAG slots resolve Claude from
-    // the read-only shared store `/opt/kin/store/claude/current`.
-    // Cluster-node Docker slots with a bundled CRAG package mount `slot-bin` at `/opt/kin-live`
-    // (pushed on every boot by `push_slot_binaries`) and resolve `/opt/kin-live/crag-v2/...`
-    // directly without requiring a manually provisioned node `/store/claude/current`.
-    // Local bundled Docker slots whose explicit `manifest.capabilities` omit
-    // `headless_claude_bridge_v1` (legacy V3 CRAG) do not get `/opt/kin/store` mounted by
-    // `spec::is_v4_custom_os_docker_slot`, so keep them on `<slotHome>/.kin/crag-v2/...`.
+    // Custom-OS KVM/unbundled slots use shared /opt/kin/store; bundled node Docker uses /opt/kin-live.
+    // Legacy V3 local Docker slots without headless_claude_bridge_v1 lack /opt/kin/store, so use .kin/crag-v2.
     let manifest_caps = manifest.as_ref().and_then(|m| m.get("capabilities"));
     let explicit_non_v4_docker = !baked_kernel
         && !vm2_slot::kind::is_kvm_runtime(&v)
@@ -243,7 +225,6 @@ pub fn resolve_active_crag_claude(
     }
 }
 
-/// `resolveActiveCragClaude(projectRoot, vm, { bakedKernel }).bin` (`terminalClaudeBin`).
 pub fn active_crag_claude_bin(
     project_root: &str,
     vm: &Value,
@@ -268,8 +249,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An isolated, empty `SlotEnv` (no `KIN_OS_RUNTIME_MODE` / `KIN_SHARED_STORE_DIR` /
-    /// `KIN_CRAG_V2_ROOT` from the process) and a project root with no slot files.
     fn fixture() -> (SlotEnv, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "vm2-hostports-slothost-{}-{}",
@@ -312,7 +291,6 @@ mod tests {
 
     #[test]
     fn node_crag_debian13_kvm_ignores_control_plane_shared_store_version() {
-        // The control plane's own <project>/store is not the node's store.
         let (_, root) = fixture();
         let store = root.join("store").join("claude");
         std::fs::create_dir_all(&store).unwrap();
@@ -463,8 +441,6 @@ mod tests {
 
     #[test]
     fn node_crag_debian13_kvm_execs_as_guest_user_not_runner_user() {
-        // runtime.user is the runner container's uid (10000+n:987); kin-guest-exec must drop
-        // to the guest slot user that owns /home/<user>/.claude (slotGuestUidGid).
         let (env, _) = fixture();
         assert_eq!(exec_user(&node_debian13_kvm(), &env), "999:987");
     }

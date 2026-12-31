@@ -1,9 +1,4 @@
-//! `vms`: PostgreSQL mirror of `vms/<id>.json`.
-//!
-//! The vm.json files are the source of truth during the rollback window (architecture §8.8):
-//! this table only mirrors identity / expiry / presence flags (`buildSafeVmRowParams` never stores
-//! a token). Deleting a slot — including moving it to the slot trash (plan §6.2) — must call
-//! [`VmsRepo::remove`], otherwise a Node rollback would resurrect the slot from `vm_json`.
+//! Slot deletion must call `VmsRepo::remove` so mirrors and child rows do not linger.
 
 use super::{Committed, committed_if};
 use crate::Store;
@@ -17,8 +12,6 @@ const LIVE_VM_COLUMNS: &str = "id, name, status, schedulable, email, account_uui
      owner_user_id, origin, vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, \
      prompt_mask_override";
 
-/// Decoded mirror row (`_decode(row)`): metadata plus the parsed vm.json (`vm`, `null` when it
-/// cannot be decrypted/parsed). Legacy token columns always read back as `null`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VmMirror {
     pub id: String,
@@ -127,7 +120,7 @@ impl VmsRepo {
         .collect())
     }
 
-    /// Candidates only: the mirror can lag behind an ownership change on disk.
+    /// Candidates only; mirror can lag behind ownership changes on disk.
     pub async fn ids_by_owner(&self, owner: &str) -> Result<Vec<String>> {
         let c = self.store.db().hot().await?;
         Ok(
@@ -148,12 +141,6 @@ impl VmsRepo {
             .collect())
     }
 
-    /// `removeAsync(id)` + `deleteVmRowsPg`: atomically removes the slot's `vms` row AND every
-    /// per-slot scheduler/runtime/plugin row (`vm_pool_members`, `account_runtime`,
-    /// `sticky_sessions`, `plugin_slot_states`, `scheduler_node_penalties`,
-    /// `scheduler_sticky_bindings`, `scheduler_pool_members`) and bumps
-    /// `scheduler_pools.config_version` for affected pools
-    /// (2.0.214-slot-lifecycle/vm/vm-db-sync.mjs).
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
         const SLOT_NODE_TYPES: &[&str] = &["claude_vm", "codex_vm"];
         const DELETE_VM_ROWS_SQL: &str = "WITH
@@ -207,11 +194,6 @@ SELECT
         Ok(committed_if(vms_n > 0, changed, &tables))
     }
 
-    /// Scan per-slot child tables (`vm_pool_members`, `account_runtime`, `sticky_sessions`,
-    /// `plugin_slot_states`, `scheduler_node_penalties`, `scheduler_sticky_bindings`,
-    /// `scheduler_pool_members`) for distinct `(table, slot_id, node_type)` entries so `D1`
-    /// reconciliation can detect orphan child rows without ever touching `vms`, `accounts`, or
-    /// `slot_identities`.
     pub async fn list_d1_child_refs(&self) -> Result<Vec<(String, String, Option<String>)>> {
         let c = self.store.db().heavy().await?;
         let rows = c
@@ -244,9 +226,7 @@ SELECT
         Ok(out)
     }
 
-    /// Delete orphan child rows for `id` across per-slot child tables, atomically guarded by
-    /// `NOT EXISTS (SELECT 1 FROM vms WHERE id = $1)` so an `E1` row in `vms` (or any row in
-    /// `accounts`/`slot_identities`) is NEVER touched!
+    /// Guarded by `NOT EXISTS (SELECT 1 FROM vms WHERE id = $1)` so live rows are never touched.
     pub async fn remove_orphan_child_rows(&self, id: &str) -> Result<Committed<usize>> {
         const SLOT_NODE_TYPES: &[&str] = &["claude_vm", "codex_vm"];
         const SQL: &str = "WITH

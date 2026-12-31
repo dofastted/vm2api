@@ -1,6 +1,3 @@
-//! `RUN_ERRORS` of src/lib/gemini/routes.mjs:193-283 (code -> panel status, panel message),
-//! generated from the Node source; `tests/golden_views.rs` checks it against the recorder output.
-
 pub const RUN_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_oauth_required",

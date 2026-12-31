@@ -1,6 +1,3 @@
-//! `GEMINI_LICENSE_MESSAGES` of `src/lib/gemini/subscription.mjs` (generated from the golden;
-//! `tests/golden_direct.rs` checks it).
-
 pub const LICENSE_MESSAGES: &[(&str, &str)] = &[
     (
         "license_required",

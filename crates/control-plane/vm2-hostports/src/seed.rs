@@ -1,23 +1,3 @@
-//! Slot seed files — port of `vm/slot-seed.mjs` (the single writer of a slot's
-//! `cli-home/.claude/{settings.json, claude.setting, kin-seed.json}`) plus the two `slotHost(vm)`
-//! halves it publishes through (`vm/slot-host.mjs` `seedFiles` / `syncSeed`, local and node).
-//!
-//! | Node | here |
-//! |---|---|
-//! | `readLocalSlotSeedFiles(slotDir)` :97 | [`read_local_slot_seed_files`] |
-//! | `writeSlotSeedFiles(projectRoot, vm, seedPolicy, opts)` :140 | [`write_slot_seed_files`] |
-//! | `initializeSlotSeedFiles(projectRoot, vm, host, opts)` :220 | [`initialize_slot_seed_files`] |
-//! | `buildSlotSettingsEnv` / `applyRequiredSeedEnv` (protocol/seed-policy.mjs:80-116) | [`build_slot_settings_env`] |
-//! | `buildKinSeedJson` (identity/workstation-profile.mjs:123) | [`build_kin_seed_json`] |
-//! | `LOCAL_HOST.seedFiles` / `.syncSeed` (slot-host.mjs:313-324) | [`LocalSeedHost`] |
-//! | `nodeHost(id).seedFiles` / `.syncSeed` (slot-host.mjs:363-386) | [`NodeSeedHost`] |
-//!
-//! Node walks the slot directory through `/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW` at every
-//! level; this port does the same walk with `openat(2)` / `mkdirat(2)` / `renameat(2)` on the same
-//! directory descriptors (identical files, flags and order, no `/proc` needed). Each file is
-//! replaced through an `O_EXCL` temp + fsync + rename, owned like Node (`runtimeFileOwner`, best
-//! effort unless root). Tests: `tests/seed_golden.rs` (Node oracle, `tests/golden/seed.json`).
-
 use crate::BoxFut;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -29,18 +9,12 @@ use vm2_slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 use vm2_slot::jscompat_local::path as jspath;
 use vm2_slot::util::Clock;
 
-/// The three seed files, in Node's order.
 pub const SEED_FILES: [&str; 3] = ["settings.json", "claude.setting", "kin-seed.json"];
-/// `NONESSENTIAL_TRAFFIC_ENV_KEY`.
 pub const NONESSENTIAL_TRAFFIC_ENV_KEY: &str = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC";
-/// `OFFICIAL_CLI_VERSION` (identity/vm-identity.mjs:23).
 pub const OFFICIAL_CLI_VERSION: &str = "2.1.354";
-/// `KIN_SEED_SCHEMA`.
 pub const KIN_SEED_SCHEMA: &str = "kin-seed/2";
 const MAX_SEED: u64 = 1 << 20;
 
-/// A thrown seed error: `code` is the Node error's `.code` (`seed_publish_failed`, an errno
-/// name, …; `None` = a plain `Error`), `name` the JS error class (`Error` / `SyntaxError`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedError {
     pub name: &'static str,
@@ -81,7 +55,6 @@ impl SeedError {
             code,
         }
     }
-    /// `thrown?.code || phase` (kernel-install.mjs:909): the code a failed seed step reports.
     pub fn code_or(&self, phase: &str) -> String {
         self.code
             .clone()
@@ -96,7 +69,6 @@ impl std::fmt::Display for SeedError {
     }
 }
 
-/// Node's `error.code` for an OS error (the errno name).
 pub fn errno_code(e: &std::io::Error) -> Option<String> {
     let n = e.raw_os_error()?;
     let name = match n {
@@ -158,7 +130,6 @@ fn check(rc: libc::c_int) -> std::io::Result<()> {
 
 const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
-/// Who the seed files belong to (`runtimeFileOwner(vm)`), and whether a failed chown is fatal.
 #[derive(Clone, Copy, Debug)]
 pub struct SeedOwner {
     pub uid: Option<u32>,
@@ -176,7 +147,6 @@ impl SeedOwner {
         }
     }
 
-    /// `setSeedOwner(fd, vm)`: `fchown`, errors ignored unless running as root.
     fn apply(&self, fd: &OwnedFd) -> std::io::Result<()> {
         let u = self.uid.unwrap_or(u32::MAX) as libc::uid_t;
         let g = self.gid.unwrap_or(u32::MAX) as libc::gid_t;
@@ -188,8 +158,6 @@ impl SeedOwner {
     }
 }
 
-/// `withSeedDirectory(slotDir, create, fn, vm)`: open `slotDir/cli-home/.claude` level by
-/// level (`O_NOFOLLOW`), creating `cli-home` / `.claude` (0700, slot-owned) when `create`.
 fn with_seed_directory<T>(
     slot_dir: &str,
     create: bool,
@@ -240,7 +208,6 @@ fn with_seed_directory<T>(
     Ok(r)
 }
 
-/// `readSeedFile(dir, name)`: `None` when missing; anything but a regular file ≤ 1 MiB fails.
 fn read_seed_file(dir: &OwnedFd, name: &str) -> Result<Option<String>, SeedError> {
     let fd = match open_at(
         Some(dir),
@@ -277,7 +244,6 @@ fn read_seed_file(dir: &OwnedFd, name: &str) -> Result<Option<String>, SeedError
     Ok(Some(String::from_utf8_lossy(&buf[..count]).into_owned()))
 }
 
-/// `readLocalSlotSeedFiles(slotDir)` → `{ 'settings.json': text|null, … }`.
 pub fn read_local_slot_seed_files(slot_dir: &str) -> Result<JsObject, SeedError> {
     let r = with_seed_directory(slot_dir, false, None, |dir| {
         let mut o = JsObject::new();
@@ -297,7 +263,6 @@ pub fn read_local_slot_seed_files(slot_dir: &str) -> Result<JsObject, SeedError>
     }
 }
 
-/// `replaceSeedFile(dir, name, body, vm)`.
 fn replace_seed_file(
     dir: &OwnedFd,
     name: &str,
@@ -351,14 +316,10 @@ fn replace_seed_file(
     res
 }
 
-// ------------------------------------------------------------------ policy helpers
-
-/// `isTelemetryEnabled(pol)`.
 pub fn is_telemetry_enabled(pol: &JsObject) -> bool {
     pol.get("telemetry_disabled") == Some(&JsValue::Bool(false))
 }
 
-/// `telemetryDisableNonessentialTraffic(routing)`.
 pub fn telemetry_disable_nonessential_traffic(routing: &JsValue) -> bool {
     routing
         .get("telemetry")
@@ -366,7 +327,6 @@ pub fn telemetry_disable_nonessential_traffic(routing: &JsValue) -> bool {
         == Some(&JsValue::Bool(true))
 }
 
-/// `{ ...v }` into `out` (objects, arrays and strings enumerate their own keys).
 fn spread(out: &mut JsObject, v: Option<&JsValue>) {
     match v {
         Some(JsValue::Object(o)) => out.assign(o),
@@ -384,7 +344,6 @@ fn spread(out: &mut JsObject, v: Option<&JsValue>) {
     }
 }
 
-/// `typeof v === 'object' && v` (object or array).
 fn is_obj(v: Option<&JsValue>) -> bool {
     matches!(v, Some(JsValue::Object(_) | JsValue::Array(_)))
 }
@@ -395,12 +354,7 @@ const TELEMETRY_KILL_ENV_KEYS: [&str; 3] = [
     "CLAUDE_CODE_DISABLE_TELEMETRY",
 ];
 
-/// `buildSlotSettingsEnv(pol, { timezone, locale, extra, disableNonessentialTraffic })`.
-///
-/// Self-Probe invariant: NEVER inject or preserve any key in
-/// `vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS` inside `~/.claude/settings.json`
-/// (Claude Code merges user settings into `process.env` unconditionally, so forbidden keys
-/// pollute `official_cc`, panel PTY, and CRAG telemetry companion processes).
+/// Never inject or preserve `FORBIDDEN_PRESET_ENV_KEYS` in `settings.json` (Claude Code merges it into `process.env`).
 pub fn build_slot_settings_env(
     pol: &JsObject,
     timezone: Option<&JsValue>,
@@ -437,7 +391,6 @@ pub fn build_slot_settings_env(
             env.remove(k);
         }
     }
-    // Re-enforce Self-Probe redline after all mutations.
     for k in vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS {
         env.remove(k);
     }
@@ -448,7 +401,6 @@ fn first_truthy<'a>(vals: &[Option<&'a JsValue>]) -> Option<&'a JsValue> {
     vals.iter().flatten().copied().find(|v| v.truthy())
 }
 
-/// `buildKinSeedJson(vm, pol, { timezone, locale, cli_version })` (`seeded_at` = `now_iso`).
 pub fn build_kin_seed_json(
     vm: &JsValue,
     pol: &JsObject,
@@ -520,12 +472,8 @@ pub fn build_kin_seed_json(
     o
 }
 
-// ------------------------------------------------------------------ write
-
-/// `writeSlotSeedFiles` options.
 #[derive(Clone, Debug, Default)]
 pub struct WriteOpts {
-    /// `existingSettings` (`None` = undefined: read the local `settings.json`).
     pub existing_settings: Option<JsValue>,
     pub replace_env: bool,
     pub crag_native_telemetry: bool,
@@ -533,14 +481,12 @@ pub struct WriteOpts {
     pub disable_nonessential_traffic: Option<bool>,
 }
 
-/// What the writer needs from the process.
 pub struct SeedCtx<'a> {
     pub project_root: &'a str,
     pub env: &'a SlotEnv,
     pub clock: &'a dyn Clock,
 }
 
-/// `resolveDisableNonessential(projectRoot, routing, override)`.
 fn resolve_disable_nonessential(
     cx: &SeedCtx<'_>,
     routing: Option<&JsValue>,
@@ -563,8 +509,6 @@ fn parse_json(text: &str) -> Result<JsValue, SeedError> {
     jsjson::parse(text).map_err(|e| SeedError::syntax(format!("{e:?}")))
 }
 
-/// `writeSlotSeedFiles(projectRoot, vm, seedPolicy, opts)` → Node's result object
-/// (`{ wrote, homeDir, seed_policy, settings, claude_setting, kin_seed }`).
 pub fn write_slot_seed_files(
     cx: &SeedCtx<'_>,
     vm: &JsObject,
@@ -619,8 +563,7 @@ pub fn write_slot_seed_files(
         spread(&mut e, over_env);
         Some(JsValue::Object(e))
     };
-    // Claude Code merges these into its process env: `LANG` / `LC_ALL` carry the locale the
-    // guest image can load, `kin-seed.json` below keeps the slot's locale tag.
+    // `LANG`/`LC_ALL` use a guest-loadable locale; `kin-seed.json` keeps the slot's locale tag.
     let env_locale = JsValue::from(vm2_slot::kind::guest_safe_locale(
         &vm2_slot::kind::str_or_empty(vm.get("kernel")),
         &locale.to_js_string(),
@@ -712,21 +655,15 @@ pub fn write_slot_seed_files(
         .with("kin_seed", seed_doc))
 }
 
-// ------------------------------------------------------------------ hosts + initialize
-
-/// The two `slotHost(vm)` methods the seed publication uses.
 pub trait SeedHost: Send + Sync {
-    /// `host.native` (macOS native node: no VM-native telemetry).
     fn native(&self) -> bool {
         false
     }
-    /// `seedFiles(vm, slotDir)` → `{ cli_home, files: { name: text|null } }`.
     fn seed_files<'a>(
         &'a self,
         vm: &'a JsObject,
         slot_dir: &'a str,
     ) -> BoxFut<'a, Result<JsObject, SeedError>>;
-    /// `syncSeed(vm, slotDir)` → `{ published, … }`.
     fn sync_seed<'a>(
         &'a self,
         vm: &'a JsObject,
@@ -734,8 +671,6 @@ pub trait SeedHost: Send + Sync {
     ) -> BoxFut<'a, Result<JsObject, SeedError>>;
 }
 
-/// `LOCAL_HOST.seedFiles` / `.syncSeed`: the container bind-mounts `vms/<id>/`, so the local
-/// files are the published ones.
 pub struct LocalSeedHost;
 
 impl SeedHost for LocalSeedHost {
@@ -769,8 +704,6 @@ impl SeedHost for LocalSeedHost {
     }
 }
 
-/// `nodeHost(nodeId).seedFiles` / `.syncSeed`: the node's effective files (SFTP, no-follow, ≤
-/// 1 MiB) and the `seed_settings` push.
 pub struct NodeSeedHost {
     pub node: Arc<vm2_cluster::node_runtime::NodeSlotRuntime>,
     pub node_id: String,
@@ -860,8 +793,6 @@ impl SeedHost for NodeSeedHost {
     }
 }
 
-/// `slotHost(vm)` for the seed publication: node slots publish to their node once the node
-/// runtime is attached (vm2d `attach`), everything else is local.
 #[derive(Default)]
 pub struct SeedHosts {
     pub node: std::sync::OnceLock<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>>,
@@ -890,7 +821,6 @@ impl SeedHosts {
     }
 }
 
-/// `initializeSlotSeedFiles` options.
 #[derive(Clone, Debug, Default)]
 pub struct InitOpts {
     pub routing: Option<JsValue>,
@@ -902,8 +832,7 @@ type Lane = Arc<tokio::sync::Mutex<()>>;
 static SEED_LANES: LazyLock<parking_lot::Mutex<HashMap<String, Lane>>> =
     LazyLock::new(Default::default);
 
-/// `withVmLock('seed-publication:<vms/<id>.json>', fn)`: one publication per slot at a time
-/// (shared with the native-telemetry publication, which uses the same key).
+/// Per-slot publication lock shared with native-telemetry publication.
 pub async fn with_seed_publication_lock<T, F: std::future::Future<Output = T>>(
     key: &str,
     f: F,
@@ -919,8 +848,6 @@ pub async fn with_seed_publication_lock<T, F: std::future::Future<Output = T>>(
     out
 }
 
-/// `initializeSlotSeedFiles(projectRoot, vm, host, opts)`: read the host's effective settings,
-/// write the three seed files, publish them; `seed_publish_failed` when not confirmed.
 pub async fn initialize_slot_seed_files(
     cx: &SeedCtx<'_>,
     vm: &JsObject,
@@ -981,8 +908,6 @@ pub async fn initialize_slot_seed_files(
     .await
 }
 
-/// Convenience for callers holding serde values: run the publication for `vm` through
-/// [`SeedHosts::host_for`].
 pub async fn initialize_for(
     project_root: &Path,
     env: &SlotEnv,
@@ -1005,8 +930,6 @@ mod tests {
     use super::*;
     use vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS;
 
-    /// `settings.json` `env.LANG` / `env.LC_ALL` (merged into Claude Code's process env)
-    /// carry a locale the guest image compiles; `kin-seed.json` keeps the slot's locale tag.
     #[test]
     fn write_slot_seed_files_settings_locale_is_guest_safe() {
         let tmp = std::env::temp_dir().join(format!(

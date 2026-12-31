@@ -1,7 +1,3 @@
-//! The Gemini CRAG subscription on the panel (routes.mjs:4151-4237 `crag-subscription*`, :6062-6085
-//! `environments/:id/crag-license*`). These paths are registered in the panel's CRAG group;
-//! [`GeminiPanel::handle`] answers them the same way Node's Gemini handler does.
-
 use super::GeminiPanel;
 use crate::answer::{PanelAnswer, fail, fail_code, ok};
 use crate::error::PanelError;
@@ -26,7 +22,6 @@ fn invalid_request() -> PanelAnswer {
     )
 }
 
-/// `Number(raw)` with JS `Number.isInteger` (query parameters).
 fn query_int(raw: Option<String>, default: i64) -> Option<i64> {
     let Some(r) = raw else { return Some(default) };
     let units: Vec<u16> = r.encode_utf16().collect();
@@ -35,7 +30,6 @@ fn query_int(raw: Option<String>, default: i64) -> Option<i64> {
 }
 
 impl GeminiPanel {
-    /// `crag-subscription*` routes; `Ok(None)` = not one of them.
     pub(super) async fn subscription_route(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -170,7 +164,6 @@ impl GeminiPanel {
         Ok(Some(answer))
     }
 
-    /// `environments/:id/crag-license*` (routes.mjs:6062-6085).
     pub(super) async fn crag_license_route(
         &self,
         req: &PanelRequest,
