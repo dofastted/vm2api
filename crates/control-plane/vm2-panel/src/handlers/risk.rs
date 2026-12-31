@@ -27,9 +27,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::client::saved_keys_for_base_url;
 use vm2_review::jev::config::{
-    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, is_safe_jev_url,
-    known_provider_id, provider_profiles_from_normalized, public_jev_config, read_jev_config,
-    split_key_line, validate_provider_target_url,
+    JEV_SETTING, JevConfig, PatchOutcome, SAFE_JEV_DEFAULT_BASE_URL, SAFE_JEV_DEFAULT_MODEL,
+    SAFE_JEV_PROVIDER, apply_jev_patch, decision_url, is_safe_jev_url, known_provider_id,
+    provider_profiles_from_normalized, public_jev_config, read_jev_config, split_key_line,
+    validate_provider_target_url,
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
@@ -2367,20 +2368,61 @@ fn mask_jev_key(api_key: &str) -> String {
     }
 }
 
-/// `publicJevKeys(config)` (`jev-intercept.mjs:2934-2973`) paired with live `JudgeHealth` state.
-fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<ConfiguredJevKey> {
+fn configured_jev_keys(
+    cfg: &JevConfig,
+    health: &[TargetSnapshot],
+    builtin_safe_jev_key: Option<&str>,
+) -> Vec<ConfiguredJevKey> {
+    if cfg.provider == SAFE_JEV_PROVIDER {
+        let Some(key) = builtin_safe_jev_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return Vec::new();
+        };
+        let u16_base: Vec<u16> = SAFE_JEV_DEFAULT_BASE_URL.encode_utf16().collect();
+        let target = JudgeTarget {
+            url: String::from_utf16_lossy(&decision_url(&u16_base)),
+            api_key: key.to_owned(),
+        };
+        let fp = target.fingerprint();
+        let label = target.label();
+        let snap = health
+            .iter()
+            .find(|s| s.fingerprint == fp && s.label == label)
+            .or_else(|| health.iter().find(|s| s.fingerprint == fp));
+        let retired = snap.is_some_and(|s| s.state == TargetState::Retired);
+        let paused_reason = if retired {
+            Some(match snap.and_then(|s| s.retired_reason) {
+                Some(429) => "rate_limited",
+                Some(529) => "overloaded",
+                _ => "auth",
+            })
+        } else {
+            None
+        };
+        return vec![ConfiguredJevKey {
+            number: 1,
+            masked_key: "内置密钥".to_owned(),
+            key_fingerprint: fp,
+            retired,
+            paused_reason,
+            seconds_left: snap.and_then(|s| s.seconds_left),
+        }];
+    }
     configured_jev_endpoints(cfg, health)
         .into_iter()
         .flat_map(|(_, keys)| keys)
         .collect()
 }
 
-/// `publicJevEndpoints(config)` (`jev-intercept.mjs:2934`): `(shown base URL, its keys)` per
-/// decision URL, the configured base first.
 fn configured_jev_endpoints(
     cfg: &JevConfig,
     health: &[TargetSnapshot],
 ) -> Vec<(String, Vec<ConfiguredJevKey>)> {
+    if cfg.provider == SAFE_JEV_PROVIDER {
+        return Vec::new();
+    }
     configured_jev_endpoints_for(&cfg.base_url, &cfg.api_keys, health)
 }
 
@@ -2655,7 +2697,11 @@ async fn jev_usage(
     let normalized = read_jev_config(&d.jev_builtins, stored.as_ref());
     let cfg = JevConfig::from_normalized(&normalized);
     let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
-    let configured = configured_jev_keys(&cfg, &health);
+    let configured = configured_jev_keys(
+        &cfg,
+        &health,
+        d.jev_builtins.safe_jev_builtin_api_key.as_deref(),
+    );
     let mut seen_fps = HashSet::new();
     let fps: Vec<String> = configured
         .iter()
@@ -2714,14 +2760,60 @@ async fn stored_jev(d: &P5Deps) -> vm2_store::Result<Option<vm2_jscompat::json::
         .map(|v| to_js(&v)))
 }
 
-/// Attach live Safe-JEV feedback counters to `safe_jev` in the panel payload.
-fn with_safe_jev_stats(d: &P5Deps, out: &mut Map<String, Value>) {
+async fn with_safe_jev_runtime(d: &P5Deps, out: &mut Map<String, Value>) {
     let stats = d
         .jev
         .as_ref()
         .map(|j| j.safe_jev_feedback_stats())
         .unwrap_or_default();
+    let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
+    let builtin_fp = d
+        .jev_builtins
+        .safe_jev_builtin_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| {
+            let u16_base: Vec<u16> = SAFE_JEV_DEFAULT_BASE_URL.encode_utf16().collect();
+            JudgeTarget {
+                url: String::from_utf16_lossy(&decision_url(&u16_base)),
+                api_key: k.to_owned(),
+            }
+            .fingerprint()
+        });
+    let mut invalid_status: Option<i32> = None;
+    if let Some(snap) = health.iter().find(|s| {
+        s.label == "jevtest.tersemind.cn (builtin)"
+            || builtin_fp
+                .as_deref()
+                .is_some_and(|fp| !fp.is_empty() && s.fingerprint == fp)
+    }) {
+        if snap.state == TargetState::Retired
+            && let Some(code @ (401 | 403)) = snap.retired_reason
+        {
+            invalid_status = Some(i32::from(code));
+        }
+    }
+    if invalid_status.is_none()
+        && let Some(fp) = builtin_fp.as_deref().filter(|s| !s.is_empty())
+        && let Ok(usage_stats) = d.store.jev_usage().key_usage_stats(&[fp.to_owned()]).await
+        && let Some(last) = usage_stats.latest.get(fp)
+        && last.outcome != "success"
+        && let Some(code @ (401 | 403)) = last.http_status
+    {
+        invalid_status = Some(code);
+    }
+    let builtin_key_invalid = invalid_status.is_some();
+    let builtin_key_error_message =
+        invalid_status.map(|code| format!("Safe-JEV 内置密钥已失效（HTTP {code}），请升级版本"));
+
     if let Some(Value::Object(sj)) = out.get_mut("safe_jev") {
+        sj.insert("builtin_key_invalid".into(), json!(builtin_key_invalid));
+        sj.insert("builtin_key_http_status".into(), json!(invalid_status));
+        sj.insert(
+            "builtin_key_error_message".into(),
+            json!(builtin_key_error_message),
+        );
         sj.insert(
             "stats".into(),
             json!({
@@ -2734,7 +2826,6 @@ fn with_safe_jev_stats(d: &P5Deps, out: &mut Map<String, Value>) {
     }
 }
 
-/// `jevInterceptSnapshot()`.
 pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     let stored = stored_jev(d).await?;
     let cfg = read_jev_config(&d.jev_builtins, stored.as_ref());
@@ -2743,7 +2834,7 @@ pub async fn jev_intercept_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    with_safe_jev_stats(d, &mut out);
+    with_safe_jev_runtime(d, &mut out).await;
     with_jev_endpoints(d, &cfg, &mut out).await;
     let selected = out
         .get("account_platform_plans")
@@ -2850,7 +2941,7 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
-            with_safe_jev_stats(&d, &mut out);
+            with_safe_jev_runtime(&d, &mut out).await;
             with_jev_endpoints(&d, &stored, &mut out).await;
             let selected = out
                 .get("account_platform_plans")
@@ -2865,8 +2956,6 @@ async fn jev_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// Resolve the API key for `POST /api/panel/jev-intercept/models` without leaking another
-/// host/provider's key when `typed_key` is omitted.
 fn resolve_jev_models_key(
     normalized: &vm2_jscompat::json::Value,
     req_provider: &str,
@@ -2881,6 +2970,9 @@ fn resolve_jev_models_key(
                 .ok_or("provider 只能是 jev、laya、modernbert、safe_jev")?,
         )
     };
+    if provider_opt == Some(SAFE_JEV_PROVIDER) {
+        return Ok(String::new());
+    }
     if let Some(pid) = provider_opt {
         validate_provider_target_url(pid, base_url)?;
     }
@@ -2906,7 +2998,6 @@ fn resolve_jev_models_key(
     Ok(typed_key.to_owned())
 }
 
-/// `POST /api/panel/jev-intercept/models`: list the judge's models with the typed or stored key.
 async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
@@ -2917,6 +3008,20 @@ async fn jev_models(State(state): State<PanelState>, body: Body) -> Response {
         Err(e) => return store_failed(&e),
     };
     let req_provider = body_text(&body, "provider");
+    let effective_provider = if req_provider.is_empty() {
+        body_text(&current, "provider")
+    } else {
+        req_provider.clone()
+    };
+    if effective_provider == SAFE_JEV_PROVIDER {
+        return json(
+            StatusCode::OK,
+            &ok(json!({
+                "models": [SAFE_JEV_DEFAULT_MODEL],
+                "url": format!("{SAFE_JEV_DEFAULT_BASE_URL}/v1/models"),
+            })),
+        );
+    }
     let typed_key = body_text(&body, "api_key");
     let stored = match stored_jev(&d).await {
         Ok(v) => v,
@@ -3963,7 +4068,7 @@ mod jev_usage_key_tests {
         let start = 1_700_000_000_000;
         live.mark_retired(&t_beta, 529, start);
         let health = live.snapshot_at(start + 1_001);
-        let keys = configured_jev_keys(&cfg, &health);
+        let keys = configured_jev_keys(&cfg, &health, None);
         // Primary endpoint keys come first (numbers 1 and 3), then judge-2 (number 2); keyless URL omitted.
         assert_eq!(keys.len(), 3);
         assert_eq!(keys[0].number, 1);
@@ -4017,7 +4122,7 @@ mod jev_usage_key_tests {
         assert_eq!(merged[2]["seconds_left"], 29);
         assert!(merged[0]["seconds_left"].is_null());
 
-        let at = |ms| configured_jev_keys(&cfg, &live.snapshot_at(start + ms)).remove(2);
+        let at = |ms| configured_jev_keys(&cfg, &live.snapshot_at(start + ms), None).remove(2);
         assert_eq!(at(29_999).seconds_left, Some(1));
         assert_eq!(at(30_000).seconds_left, None);
         assert!(!at(30_000).retired);
@@ -4027,8 +4132,28 @@ mod jev_usage_key_tests {
         assert_eq!(at(30_001).paused_reason, Some("auth"));
         assert_eq!(at(30_001).seconds_left, None);
 
-        // Legacy mixed config: public view preserves active provider, emits legacy_mixed_notice,
-        // and exposes separated Safe-JEV profile endpoints with masked keys only.
+        // Safe-JEV never exposes builtin key characters in configured_jev_keys or endpoints.
+        let sj_builtins = JevBuiltins::fallback_graceful()
+            .with_safe_jev_builtin_api_key(Some("sk-fake-builtin-secret-9999"));
+        let sj_raw = to_js(&json!({
+            "enabled": true,
+            "provider": "safe_jev",
+            "safe_jev": {
+                "consent_accepted": true,
+                "consent_version": "safe-jev-test-v2"
+            }
+        }));
+        let sj_cfg = JevConfig::from_normalized(&read_jev_config(&sj_builtins, Some(&sj_raw)));
+        assert!(configured_jev_endpoints(&sj_cfg, &[]).is_empty());
+        let sj_keys = configured_jev_keys(
+            &sj_cfg,
+            &[],
+            sj_builtins.safe_jev_builtin_api_key.as_deref(),
+        );
+        assert_eq!(sj_keys.len(), 1);
+        assert_eq!(sj_keys[0].masked_key, "内置密钥");
+        assert!(!sj_keys[0].masked_key.contains("9999"));
+
         let mixed_raw = to_js(&json!({
             "enabled": true,
             "provider": "jev",
@@ -4051,31 +4176,17 @@ mod jev_usage_key_tests {
         );
         let mixed_norm = read_jev_config(&builtins, Some(&mixed_raw));
         let profiles = provider_profiles_from_normalized(&mixed_norm);
-        let sj_prof = profiles
-            .iter()
-            .find(|(pid, _)| *pid == "safe_jev")
-            .map(|(_, p)| p)
-            .expect("separated safe_jev profile");
-        let sj_eps = jev_endpoints_value(
-            &configured_jev_endpoints_for(&sj_prof.base_url, &sj_prof.api_keys, &[]),
-            &JevKeyUsageStats::default(),
+        assert!(
+            profiles.iter().all(|(pid, _)| *pid != "safe_jev"),
+            "legacy Safe-JEV keys must be discarded, not kept in provider_profiles"
         );
-        assert_eq!(sj_eps[0]["base_url"], "https://jevtest.tersemind.cn");
-        assert_eq!(sj_eps[0]["keys"][0]["masked_key"], "sk-s********9999");
 
-        // /models key resolution must never leak another provider/host's key and must
-        // resolve saved keys from provider_profiles for switched-but-unsaved providers.
         let both_saved = to_js(&json!({
             "enabled": true,
             "provider": "jev",
             "base_url": "https://api.typesafe.ai",
             "api_keys": ["sk-typesafe-secret"],
             "provider_profiles": {
-                "safe_jev": {
-                    "base_url": "https://jevtest.tersemind.cn",
-                    "api_keys": ["sk-safejev-secret"],
-                    "model": "M84"
-                },
                 "laya": {
                     "base_url": "http://127.0.0.1:8000",
                     "api_keys": ["sk-laya-secret"],
@@ -4084,36 +4195,28 @@ mod jev_usage_key_tests {
             }
         }));
         let both_norm = read_jev_config(&builtins, Some(&both_saved));
-        // Active host gets TypeSafe key.
         assert_eq!(
             resolve_jev_models_key(&both_norm, "jev", "https://api.typesafe.ai", "").unwrap(),
             "sk-typesafe-secret"
         );
-        // Switched provider (not yet saved as active) gets Safe-JEV's own saved key, NOT TypeSafe's.
         assert_eq!(
             resolve_jev_models_key(&both_norm, "safe_jev", "https://jevtest.tersemind.cn", "")
                 .unwrap(),
-            "sk-safejev-secret"
+            ""
         );
-        // Another provider sharing the same default URL (`http://127.0.0.1:8000`) never reads `laya`'s key.
         assert_eq!(
             resolve_jev_models_key(&both_norm, "modernbert", "http://127.0.0.1:8000", "").unwrap(),
             ""
         );
-        // Unrelated host NEVER receives TypeSafe's or Safe-JEV's key.
         assert_eq!(
             resolve_jev_models_key(&both_norm, "jev", "https://other.example.com", "").unwrap(),
             ""
         );
-        // Provider mismatch, unknown provider, and mixed bound key lines are rejected.
         assert!(
             resolve_jev_models_key(&both_norm, "bogus", "https://api.typesafe.ai", "").is_err()
         );
         assert!(
             resolve_jev_models_key(&both_norm, "jev", "https://jevtest.tersemind.cn", "").is_err()
-        );
-        assert!(
-            resolve_jev_models_key(&both_norm, "safe_jev", "https://api.typesafe.ai", "").is_err()
         );
         assert!(
             resolve_jev_models_key(
