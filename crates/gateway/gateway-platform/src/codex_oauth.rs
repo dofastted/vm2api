@@ -1152,6 +1152,7 @@ pub fn normalize_codex_reasoning_effort(raw: Option<&str>) -> Option<&'static st
     let lower = val.to_ascii_lowercase();
     match lower.as_str() {
         "none" | "off" => None,
+        "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
@@ -2913,7 +2914,7 @@ pub(crate) fn build_codex_function_tools(
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if srv_ty.starts_with("web_search") {
                 if let Some(raw) = &tool.raw_server_spec {
-                    if !srv_ty.starts_with("web_search_2025") {
+                    if !srv_ty.contains("_202") {
                         out.push(raw.clone());
                         continue;
                     }
