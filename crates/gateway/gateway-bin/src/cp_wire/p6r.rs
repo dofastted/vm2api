@@ -1960,13 +1960,13 @@ impl PoolProxies {
         .unwrap_or(false)
     }
 
-    fn auto_import_proxy_row(&self, ipv6: bool) -> Option<JsObject> {
+    pub(super) fn auto_import_proxy_row(&self, ipv6: bool) -> Option<JsObject> {
         let svc = self.0.clone();
         block(async move {
             let ctl = svc.ctl.lock().await;
             let limit = vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config).max(1.0) as usize;
             let mut remote: Vec<(usize, String, JsObject)> = Vec::new();
-            let mut local: Vec<(String, JsObject)> = Vec::new();
+            let dedicated = vm2_slot::proxy_pool::degraded_pool_ids_of(&ctl.pool.config);
             for row in ctl.pool.rows() {
                 let id = row
                     .get("id")
@@ -1974,7 +1974,7 @@ impl PoolProxies {
                     .map(str::trim)
                     .unwrap_or("")
                     .to_owned();
-                if id.is_empty() {
+                if id.is_empty() || dedicated.contains(&id) {
                     continue;
                 }
                 // Platform-level auto-selection never borrows a tenant-owned proxy.
@@ -1989,11 +1989,7 @@ impl PoolProxies {
                 if vm2_slot::socks::proxy_blocked_reason(Some(&rv), ipv6).is_some() {
                     continue;
                 }
-                let is_local = vm2_slot::naming::is_local_egress_proxy(Some(&rv));
-                if is_local {
-                    if row.get("enabled") != Some(&JsValue::Bool(false)) {
-                        local.push((id, row.clone()));
-                    }
+                if vm2_slot::naming::is_local_egress_proxy(Some(&rv)) {
                     continue;
                 }
                 let enabled = row.get("enabled").is_some_and(JsValue::truthy);
@@ -2004,21 +2000,14 @@ impl PoolProxies {
                 if !enabled || dead {
                     continue;
                 }
-                let bound_count = match row.get("bound_vm_ids") {
-                    Some(JsValue::Array(arr)) => arr.len(),
-                    _ => usize::from(row.get("bound_vm_id").is_some_and(JsValue::truthy)),
-                };
+                let bound_count = vm2_slot::exit::bound_vm_ids_of(row).len();
                 if bound_count >= limit {
                     continue;
                 }
                 remote.push((bound_count, id, row.clone()));
             }
             remote.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            if let Some((_, _, best)) = remote.into_iter().next() {
-                return Some(best);
-            }
-            local.sort_by(|a, b| a.0.cmp(&b.0));
-            local.into_iter().next().map(|(_, row)| row)
+            remote.into_iter().next().map(|(_, _, row)| row)
         })
         .flatten()
     }
@@ -5394,7 +5383,7 @@ impl SlotCredRuntime for P6Runtime {
                 None => {
                     return Err(ProxyRefusal {
                         status: 409,
-                        message: "当前没有可用的出口代理，请先添加并启用 SOCKS5 代理或手动选择出口"
+                        message: "没有可用的外部代理，账号导入不会自动直连。请添加可用代理、释放名额或手动选择出口。"
                             .into(),
                         reason: Some("proxy_required".into()),
                     });

@@ -1482,7 +1482,8 @@ impl CragUdsClient {
         } else {
             Duration::from_secs(3)
         };
-        let resp = tokio::time::timeout(cancel_timeout, sender.send_request(http_req))
+        let cancel_deadline = tokio::time::Instant::now() + cancel_timeout;
+        let resp = tokio::time::timeout_at(cancel_deadline, sender.send_request(http_req))
             .await
             .map_err(|_| {
                 UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag cancel timeout")
@@ -1494,8 +1495,19 @@ impl CragUdsClient {
                 )
             })?;
         let status = resp.status();
-        let _ = resp.into_body().collect().await;
-        if !via_direct_gate && self.config.max_idle_per_socket > 0 && sender.is_ready() {
+        let body_drained = matches!(
+            tokio::time::timeout_at(
+                cancel_deadline,
+                http_body_util::Limited::new(resp.into_body(), 4096).collect(),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if body_drained
+            && !via_direct_gate
+            && self.config.max_idle_per_socket > 0
+            && sender.is_ready()
+        {
             let mut entry = self.pool.entry(socket_path).or_default();
             if entry.len() < self.config.max_idle_per_socket {
                 entry.push_back(PooledUdsConn {
@@ -2416,5 +2428,106 @@ mod tests {
             serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
         assert!(env_main.get("builtin_task_kind").is_none());
         assert!(env_main.get("compaction_trigger").is_none());
+    }
+
+    #[tokio::test]
+    async fn v2_s2_cancel_request_times_out_on_stalled_response_body() {
+        use gateway_store::{ApiEndpointRecord, RoutingSnapshot, StoreError};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        struct StubFleet;
+        impl FleetSnapshotStore for StubFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Ok(Arc::from(""))
+            }
+        }
+
+        struct AllowLicense;
+        impl CragLicenseVerifier for AllowLicense {
+            fn check_slot(
+                &self,
+                _project_root: &Path,
+                _vm: &VmRuntimeRecord,
+                _now_sec: i64,
+            ) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "vm2-s2-cancel-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let _ = stream.flush().await;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let client = CragUdsClient::with_config(
+            std::env::temp_dir(),
+            Arc::new(StubFleet),
+            Arc::new(AllowLicense),
+            CragUdsConfig {
+                require_internal_token: false,
+                ..CragUdsConfig::default()
+            },
+        );
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-s2-cancel"),
+            node_key: CompactString::const_new("claude_vm:vm-s2-cancel"),
+            kernel_socket: Some(sock_path.clone()),
+            ..VmRuntimeRecord::default()
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.cancel_request_with_reason(&vm, "req-s2-stall", None, Some("output_limit")),
+        )
+        .await;
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert!(
+            result.is_ok(),
+            "cancel_request_with_reason hung on stalled response body past 1s"
+        );
+        assert_eq!(
+            client.pooled_idle_connections(&sock_path),
+            0,
+            "connection with undrained response body must not be returned to pool"
+        );
     }
 }
