@@ -17,7 +17,6 @@ import type { VmSortKey } from '@/features/vm/vm-table'
 import { BottomSheet } from './bottom-sheet'
 import type { MobileVmPrefs } from './mobile-prefs'
 
-/** 这几种从小到大看更顺手，其余从大到小；和电脑版一致。 */
 const ASC_FIRST: ReadonlySet<string> = new Set([
   'slot',
   'name',
@@ -35,7 +34,6 @@ function Line({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-/** 平时用不着、但手机上也要能做的：创建、导入、批量、排序和显示。 */
 export function VmOptions({
   open,
   onOpenChange,

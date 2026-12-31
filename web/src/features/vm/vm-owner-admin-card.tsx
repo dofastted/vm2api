@@ -21,7 +21,6 @@ import {
   vmOriginLabel,
 } from '@/features/vm/vm-owner'
 
-/** 完整详情页（不在 VmActionsProvider 内）上的 admin 属主操作。 */
 export function VmOwnerAdminCard({ vm }: { vm: Vm }) {
   const me = useQuery(meQueryOptions())
   const admin = me.data?.role === 'admin'

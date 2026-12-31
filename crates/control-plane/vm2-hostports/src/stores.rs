@@ -1,12 +1,3 @@
-//! The two panel stores P6 left unported (`src/lib/afo/backend-mode.mjs` `AfoBackendModeStore`,
-//! `src/lib/afo/supplier-tags.mjs` `SupplierTagStore`), persisted in `settings` under
-//! `afo_backend_mode` / `afo_supplier_tags` exactly like Node (same JSON shape, same keys).
-//!
-//! `SupplierTagStore` serves both kinds (`vm:<id>`, `gemini:<id>`) over one settings value, so
-//! the slot panel and the Gemini panel never overwrite each other's entries: vm2-gemini-admin's
-//! Gemini-only store and this one share a [`SettingsKv`]; hand the Gemini panel
-//! [`GeminiSupplierTags`] (this store restricted to `gemini`) so there is one writer.
-
 use crate::settings::SettingsKv;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -16,13 +7,10 @@ use vm2_gemini_admin::jsv::{iso, to_js_string, trim};
 pub const AFO_BACKEND_MODE_KEY: &str = "afo_backend_mode";
 pub const AFO_SUPPLIER_TAGS_KEY: &str = "afo_supplier_tags";
 
-/// `Date.now()`.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// `process.env[key]`.
 pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// A thrown store error (`err.status`, `err.code`, `err.message`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreFault {
     pub status: u16,
@@ -44,7 +32,6 @@ fn now_iso(now: &Clock) -> String {
     iso(now() as f64).unwrap_or_default()
 }
 
-/// `{ ...obj }` of a stored value that must be a plain object.
 fn plain_object(v: Option<Value>) -> Map<String, Value> {
     match v {
         Some(Value::Object(m)) => m,
@@ -52,15 +39,12 @@ fn plain_object(v: Option<Value>) -> Map<String, Value> {
     }
 }
 
-/// `String(raw).trim().toLowerCase()` for a present, non-blank raw value.
 fn lowered(raw: Option<&Value>) -> Option<String> {
     let raw = raw.filter(|v| !v.is_null())?;
     let s = to_js_string(raw);
     let t = trim(&s);
     (!t.is_empty()).then(|| t.to_lowercase())
 }
-
-// ================================================================================ backend mode
 
 fn env_bool(raw: Option<&str>) -> Option<bool> {
     let raw = raw?;
@@ -92,7 +76,6 @@ fn normalize_runtime(raw: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// `normalizePanelUrl`: `Ok(None)` = null, `Err(())` = undefined (invalid).
 fn normalize_panel_url(raw: Option<&Value>) -> Result<Option<String>, ()> {
     let s = match raw {
         None => return Err(()),
@@ -118,8 +101,6 @@ fn normalize_panel_url(raw: Option<&Value>) -> Result<Option<String>, ()> {
     Ok(Some(parsed.as_str().trim_end_matches('/').to_owned()))
 }
 
-/// `normalizePanelUrl(stored.panel_url ?? stored.afo_panel_url ?? null)` (an invalid stored URL
-/// reads as `undefined`, then `?? null`).
 fn stored_panel_url(stored: &Map<String, Value>) -> Option<String> {
     let raw = vm2_gemini_admin::jsv::coalesce(stored.get("panel_url"), stored.get("afo_panel_url"))
         .cloned()
@@ -127,7 +108,6 @@ fn stored_panel_url(stored: &Map<String, Value>) -> Option<String> {
     normalize_panel_url(Some(&raw)).ok().flatten()
 }
 
-/// `normalizeKernelOption`: `Ok(None)` = null, `Err(())` = undefined.
 fn normalize_kernel_option(raw: Option<&Value>) -> Result<Option<String>, ()> {
     match raw {
         None => Err(()),
@@ -141,7 +121,6 @@ fn normalize_kernel_option(raw: Option<&Value>) -> Result<Option<String>, ()> {
     }
 }
 
-/// `AfoBackendModeStore` (env overrides win and are reported in `env_locked`).
 pub struct AfoBackendModeStore {
     settings: Option<Arc<dyn SettingsKv>>,
     env: EnvLookup,
@@ -159,7 +138,6 @@ impl AfoBackendModeStore {
         }
     }
 
-    /// Over the process environment (`process.env`).
     pub fn from_process_env(settings: Option<Arc<dyn SettingsKv>>, now: Clock) -> Self {
         Self::new(settings, Arc::new(|k| std::env::var(k).ok()), now)
     }
@@ -182,7 +160,6 @@ impl AfoBackendModeStore {
         }
     }
 
-    /// `getConfig()`.
     pub fn get_config(&self) -> Value {
         let stored = self.read_stored();
         let mut env_locked: Vec<&str> = Vec::new();
@@ -304,13 +281,11 @@ impl AfoBackendModeStore {
         })
     }
 
-    /// `getView()`.
     pub fn get_view(&self) -> Value {
         let cfg = self.get_config();
         json!({ "backend_mode": cfg["mode"].clone(), "afo_mode": cfg })
     }
 
-    /// `updateConfig(patch)`.
     pub fn update_config(&self, patch: &Value) -> Result<Value, StoreFault> {
         let invalid = |m: &str| StoreFault::new(400, "invalid_afo_mode_config", m);
         let Value::Object(patch) = patch else {
@@ -432,9 +407,6 @@ impl AfoBackendModeStore {
     }
 }
 
-// ================================================================================ supplier tags
-
-/// `cleanStr(value, maxLen)`: `Ok(None)` = null, `Err(())` = undefined (not text).
 fn clean_str(v: Option<&Value>, max: usize) -> Result<Option<String>, ()> {
     vm2_gemini_admin::supplier::clean_str(v, max).map_err(|_| ())
 }
@@ -443,7 +415,6 @@ fn cs(v: Option<&Value>, max: usize) -> Option<String> {
     clean_str(v, max).ok().flatten()
 }
 
-/// `resourceTagKey(kind, id)`.
 pub fn resource_tag_key(kind: &str, id: &str) -> Option<String> {
     let k = trim(kind).to_lowercase();
     let rid = trim(id);
@@ -453,12 +424,10 @@ pub fn resource_tag_key(kind: &str, id: &str) -> Option<String> {
     Some(format!("{k}:{rid}"))
 }
 
-/// `sanitizeStoredTag(raw)`.
 pub fn sanitize_stored_tag(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
     vm2_gemini_admin::supplier::sanitize_stored_tag(raw, now_ms)
 }
 
-/// `parseSupplierTagInput(body, { fallbackOwnerId, defaultSource })` → `(present, clear, tag)`.
 pub fn parse_supplier_tag_input(
     body: &Value,
     fallback_owner: Option<&str>,
@@ -469,7 +438,6 @@ pub fn parse_supplier_tag_input(
         .map_err(|e| StoreFault::new(e.status, e.code, e.message))
 }
 
-/// `applyFromBody` options.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyOpts<'a> {
     pub fallback_owner: Option<&'a str>,
@@ -477,7 +445,6 @@ pub struct ApplyOpts<'a> {
     pub default_source: Option<&'a str>,
 }
 
-/// `SupplierTagStore` (both kinds).
 pub struct SupplierTagStore {
     settings: Option<Arc<dyn SettingsKv>>,
     memory: Mutex<Map<String, Value>>,
@@ -576,19 +543,16 @@ impl SupplierTagStore {
         Some(result)
     }
 
-    /// `get(kind, id)`.
     pub fn get(&self, kind: &str, id: &str) -> Option<Value> {
         let key = resource_tag_key(kind, id)?;
         sanitize_stored_tag(self.read_all().get(&key), self.now())
     }
 
-    /// `set(kind, id, tag)`.
     pub fn set(&self, kind: &str, id: &str, tag: &Value) -> Option<Value> {
         self.set_from_body(kind, id, tag, tag)
     }
 
-    /// Parsed tags use null for both absent and explicitly cleared email. Consult the original
-    /// body and merge against the latest tag under the same lock as publication.
+    /// Merge email against the latest tag under the publish lock because null means either absent or cleared.
     pub fn set_from_body(&self, kind: &str, id: &str, tag: &Value, body: &Value) -> Option<Value> {
         let has_email = body.get("supplier_email").is_some()
             || body["supplier"].get("supplier_email").is_some()
@@ -618,14 +582,12 @@ impl SupplierTagStore {
         })
     }
 
-    /// `remove(kind, id)` (always `null`).
     pub fn remove(&self, kind: &str, id: &str) -> Option<Value> {
         let key = resource_tag_key(kind, id)?;
         self.update(|store| store.shift_remove(&key));
         None
     }
 
-    /// `rename(kind, oldId, newId)`.
     pub fn rename(&self, kind: &str, old_id: &str, new_id: &str) -> Option<Value> {
         let old_key = resource_tag_key(kind, old_id)?;
         let new_key = resource_tag_key(kind, new_id)?;
@@ -646,7 +608,6 @@ impl SupplierTagStore {
         })
     }
 
-    /// `mapFor(kind)` → `[id, tag]` in stored order.
     pub fn map_for(&self, kind: &str) -> Vec<(String, Value)> {
         let prefix = format!("{}:", trim(kind).to_lowercase());
         let now = self.now();
@@ -659,7 +620,6 @@ impl SupplierTagStore {
             .collect()
     }
 
-    /// `applyFromBody(kind, id, body, opts)`.
     pub fn apply_from_body(
         &self,
         kind: &str,
@@ -704,8 +664,7 @@ impl SupplierTagStore {
     }
 }
 
-/// [`SupplierTagStore`] restricted to Gemini environments, for vm2-gemini-admin's panel
-/// (`SupplierTags`): the same store object, so `afo_supplier_tags` has one writer.
+/// Shares `SupplierTagStore` so `afo_supplier_tags` has a single writer across slot and Gemini panels.
 pub struct GeminiSupplierTags {
     pub tags: Arc<SupplierTagStore>,
     pub afo: Option<Arc<AfoBackendModeStore>>,
@@ -772,7 +731,6 @@ impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
         fallback_owner: Option<&str>,
         default_source: &str,
     ) -> Result<Option<Value>, vm2_gemini_admin::supplier::TagError> {
-        // Gemini panel: `afoMode: false`, explicit default source.
         let (present, clear, tag) = vm2_gemini_admin::supplier::parse_tag_input(
             body,
             fallback_owner,

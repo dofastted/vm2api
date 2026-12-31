@@ -3598,6 +3598,142 @@ async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
 }
 
 #[tokio::test]
+async fn v2_p4_vm_runtime_refresh_error_preserves_cache_and_rearms() {
+    let dir = TempDir::new("vm-refresh-err");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{
+            "id": "vm-claude",
+            "status": "active",
+            "schedulable": true,
+            "claude": { "account_uuid": "acc-c1" }
+        }"#,
+    )
+    .unwrap();
+
+    let Some(pg) = TestPg::open("vm_refresh_err").await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT,
+                platform TEXT NOT NULL DEFAULT 'claude',
+                status TEXT NOT NULL DEFAULT 'active',
+                schedulable INTEGER NOT NULL DEFAULT 1,
+                extra TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT
+            );
+            CREATE TABLE account_runtime (
+                account_id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                model_states_json TEXT
+            );
+            INSERT INTO accounts (id, vm_id, platform, status, schedulable, extra)
+            VALUES (
+                'acc-c1',
+                'vm-claude',
+                'claude',
+                'active',
+                1,
+                '{"unified":{"model_denied_until":{"claude-opus-4-6":4102444800000}}}'
+            );
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        Some(Arc::clone(&cache)),
+    )
+    .unwrap();
+
+    assert_eq!(view.refresh_vm_runtime_states_from_db().await.unwrap(), 1);
+    assert_eq!(
+        view.get_vm("vm-claude")
+            .unwrap()
+            .model_denied_until
+            .get("claude-opus-4-6")
+            .copied(),
+        Some(4_102_444_800_000)
+    );
+
+    client
+        .batch_execute(
+            r#"
+            UPDATE accounts
+            SET extra = '{"unified":{"model_denied_until":{"claude-opus-4-6":4102444800000,"claude-haiku-4-5":4102444900000}}}'
+            WHERE id = 'acc-c1';
+            ALTER TABLE accounts RENAME TO accounts_away;
+            "#,
+        )
+        .await
+        .unwrap();
+
+    assert!(view.refresh_vm_runtime_states_from_db().await.is_err());
+
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{"id":"vm-claude","status":"active","schedulable":true,"claude":{"account_uuid":"acc-c1"}}"#,
+    )
+    .unwrap();
+    view.refresh_files_now();
+    assert_eq!(
+        view.get_vm("vm-claude")
+            .unwrap()
+            .model_denied_until
+            .get("claude-opus-4-6")
+            .copied(),
+        Some(4_102_444_800_000),
+        "failed refresh must not wipe cached vm_db_states"
+    );
+
+    cache
+        .invalidate_prefixes_async(&["sched:".to_owned()], None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .batch_execute("ALTER TABLE accounts_away RENAME TO accounts")
+        .await
+        .unwrap();
+
+    for _ in 0..60 {
+        if view
+            .get_vm("vm-claude")
+            .and_then(|v| v.model_denied_until.get("claude-haiku-4-5").copied())
+            == Some(4_102_444_900_000)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        view.get_vm("vm-claude")
+            .unwrap()
+            .model_denied_until
+            .get("claude-haiku-4-5")
+            .copied(),
+        Some(4_102_444_900_000)
+    );
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn daily_session_creations_persist_drain_load_and_prune() {
     let Some(pg) = TestPg::open("daily_sess").await else {
         return;

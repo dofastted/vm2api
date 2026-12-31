@@ -1,17 +1,3 @@
-//! The slot kernel's authenticated health over its Unix socket.
-//!
-//! Node: `transport/go-worker-client.mjs` `workerPaths` (:91), `readInternalToken` (:105),
-//! `workerRequest` (:126, `GET` with both token headers), `workerHealth` (:2665);
-//! `transport/rust-kernel-client.mjs` `rustKernelPaths` (:44), `withRustKernelExec` (:55),
-//! `withCragCredential` (:1026), `rustKernelHealth` (:1035), `rustKernelReachable` (:1093);
-//! `vm/slot-runtime.mjs` `slotExec` (:364).
-//!
-//! The answer is Node's object: `{ ok, status, ...body }` (transport metadata
-//! `internalTokenAuthenticated` is client-owned), `source` with `go-worker` → `rust-kernel`,
-//! and a CRAG v2 kernel's `credential` summary filled from the slot's credential file when the
-//! kernel did not report one. A transport failure is `{ ok: false, status: 0, error, code }`
-//! (`code` = the libuv errno name, `worker_timeout`, `worker_socket_missing`, ...).
-
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -23,12 +9,10 @@ use tokio::net::UnixStream;
 
 const MAX_HEALTH_BYTES: usize = 1024 * 1024;
 
-/// `slotExec(projectRoot, vm)` + `runRoot` — the fields the kernel paths read.
 #[derive(Clone, Debug, Default)]
 pub struct KernelExec {
     pub project_root: PathBuf,
     pub vm: Value,
-    /// `exec.runRoot` (`KIN_SLOT_RUN_ROOT` for the inventory; empty elsewhere).
     pub run_root: String,
 }
 
@@ -45,7 +29,6 @@ impl KernelExec {
         self.vm.get("id").and_then(Value::as_str).unwrap_or("")
     }
 
-    /// `exec.homeDir` = `<project>/vms/<id>/cli-home`.
     pub fn home_dir(&self) -> Option<PathBuf> {
         let id = self.vm_id();
         (!id.is_empty()).then(|| self.project_root.join("vms").join(id).join("cli-home"))
@@ -60,7 +43,6 @@ impl KernelExec {
     }
 }
 
-/// `rustKernelPaths(exec)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelPaths {
     pub run_dir: Option<PathBuf>,
@@ -69,7 +51,6 @@ pub struct KernelPaths {
     pub config_path: Option<PathBuf>,
 }
 
-/// `rustKernelPaths(exec)` over `workerPaths(exec)`.
 pub fn kernel_paths(exec: &KernelExec) -> KernelPaths {
     let id = exec.vm_id();
     let run_dir = if !exec.run_root.is_empty() && !id.is_empty() {
@@ -97,7 +78,6 @@ pub fn kernel_paths(exec: &KernelExec) -> KernelPaths {
     }
 }
 
-/// Options of `rustKernelHealth(exec, opts)`.
 #[derive(Clone, Copy, Debug)]
 pub struct HealthOpts {
     pub timeout: Duration,
@@ -136,8 +116,7 @@ fn failure(code: &str, error: &str) -> Value {
     json!({ "ok": false, "status": 0, "error": error, "code": code })
 }
 
-/// `readInternalToken(exec)`: the trimmed token file, `''` when unreadable. Read through
-/// `tokio::fs` (the blocking pool): a panel poll probes every slot at once from async workers.
+/// Read token via `tokio::fs` so concurrent panel polls never block async workers.
 async fn read_token(path: Option<&Path>) -> String {
     let Some(p) = path else {
         return String::new();
@@ -148,14 +127,12 @@ async fn read_token(path: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
-/// Node's `error.message` for a socket that cannot be reached.
 fn connect_message(err: &std::io::Error, socket: &Path) -> (String, String) {
     let code = vm2_slot::docker_engine::errno_name(err).to_string();
     let verb = "connect";
     (code.clone(), format!("{verb} {code} {}", socket.display()))
 }
 
-/// `workerRequest(exec, { requestPath: '/internal/health', ... })` + read + parse.
 async fn health_request(
     socket: &Path,
     token: &str,
@@ -214,7 +191,6 @@ async fn health_request(
     }
 }
 
-/// `parseWorkerJson(buffer)` for the health body (a non-object answer spreads nothing).
 fn parse_body(bytes: &[u8]) -> Value {
     let text = String::from_utf8_lossy(bytes);
     vm2_crag::js::parse(&text).unwrap_or_else(|| {
@@ -223,7 +199,6 @@ fn parse_body(bytes: &[u8]) -> Value {
     })
 }
 
-/// `workerHealth(withRustKernelExec(exec), opts)`.
 pub async fn worker_health(exec: &KernelExec, opts: HealthOpts) -> Value {
     let paths = kernel_paths(exec);
     let Some(socket) = paths.socket_path.clone() else {
@@ -245,7 +220,6 @@ pub async fn worker_health(exec: &KernelExec, opts: HealthOpts) -> Value {
     };
     let body = parse_body(&bytes);
     let ok = status == 200 && body.get("ok") == Some(&Value::Bool(true));
-    // `{ ok, status, ...body }`: body keys override, in the body's order after ok/status.
     let mut h = Map::new();
     h.insert("ok".into(), Value::Bool(ok));
     h.insert("status".into(), json!(status));
@@ -271,7 +245,6 @@ pub async fn worker_health(exec: &KernelExec, opts: HealthOpts) -> Value {
     Value::Object(h)
 }
 
-/// `withCragCredential(exec, health)`.
 pub fn with_crag_credential(exec: &KernelExec, health: Value, now_ms: f64) -> Value {
     let Value::Object(mut h) = health else {
         return health;
@@ -298,7 +271,6 @@ pub fn with_crag_credential(exec: &KernelExec, health: Value, now_ms: f64) -> Va
     Value::Object(h)
 }
 
-/// `rustKernelHealth(exec, opts)`.
 pub async fn rust_kernel_health(exec: &KernelExec, opts: HealthOpts, now_ms: f64) -> Value {
     let mut health = worker_health(exec, opts).await;
     if let Some(src) = health.get("source").filter(|v| truthy(Some(v))) {
@@ -331,7 +303,6 @@ fn num(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `rustKernelProcessUp(health)`.
 pub fn process_up(h: &Value) -> bool {
     if h.is_null() {
         return false;
@@ -342,7 +313,6 @@ pub fn process_up(h: &Value) -> bool {
         || truthy(h.get("worker_version"))
 }
 
-/// `rustKernelCliReady(health)`.
 pub fn cli_ready(h: &Value) -> bool {
     if h.get("ready") == Some(&Value::Bool(false))
         || h.get("license_valid") == Some(&Value::Bool(false))
@@ -358,7 +328,6 @@ pub fn cli_ready(h: &Value) -> bool {
     }
 }
 
-/// `rustKernelReachable(health)`.
 pub fn reachable(h: &Value) -> bool {
     process_up(h)
         && h.get("healthy") != Some(&Value::Bool(false))
@@ -413,9 +382,7 @@ mod tests {
         );
         assert_eq!(h["ok"], true, "{h}");
         assert_eq!(h["source"], "rust-kernel", "{h}");
-        // Not a crag-v2 kernel: no credential summary is attached.
         assert!(h.get("credential").is_none(), "{h}");
-        // A missing token file fails closed when the token is required.
         std::fs::remove_file(&token).unwrap();
         let h = rust_kernel_health(&exec, opts, 0.0).await;
         assert_eq!(h["code"], "worker_token_missing", "{h}");

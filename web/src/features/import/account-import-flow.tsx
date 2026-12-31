@@ -54,6 +54,12 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import {
+  vmProxyOptions,
+  PROXY_RANDOM,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -69,6 +75,7 @@ import {
   type ClaudeManualKind,
   type CodexManualKind,
 } from './account-import-model'
+import { extractBatchProxyPool } from './batch-proxy'
 
 const WEEKDAYS = [
   [0, '日'],
@@ -79,8 +86,6 @@ const WEEKDAYS = [
   [5, '五'],
   [6, '六'],
 ] as const
-
-const AUTO_PROXY_VALUE = '__auto__'
 
 function formatCountdownMinSec(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000))
@@ -164,7 +169,6 @@ function PreviewGauge({
   )
 }
 
-/** 右侧实时参考图风格账号预览卡：随着 OAuth 自动回填和表单编辑即时刷新。 */
 function AccountImportPreviewCard({
   state,
   selectedProxy,
@@ -460,16 +464,29 @@ export function AccountImportFlow() {
   )
   const selectedProxy = proxies.find((p) => p.id === state.proxyId) ?? null
   const selectedVm = matchingVms.find((v) => v.id === state.targetVmId) ?? null
+  const currentProxyId = selectedVm?.proxy_id || selectedVm?.proxy?.id
 
   const patch = (partial: Partial<AccountImportFormState>) =>
     setState((prev) => ({ ...prev, ...partial }))
 
   const isCodex = state.platform === 'openai'
 
-  const effectiveProxyId =
-    state.targetMode === 'existing'
-      ? state.proxyId || selectedVm?.proxy_id || selectedVm?.proxy?.id || ''
-      : state.proxyId
+  const existing = state.targetMode === 'existing'
+  const pool = extractBatchProxyPool(proxiesQ.data)
+  const options = vmProxyOptions(proxies, pool.poolLimit, {
+    vmId: existing ? selectedVm?.id : undefined,
+    nodeId: existing ? (selectedVm?.node_id ?? null) : state.nodeId || null,
+    owner: existing ? selectedVm?.owner_user_id : null,
+    dedicated: pool.degradedPoolIds,
+  })
+  const resolveExit = () => {
+    if (existing && !state.proxyId) {
+      if (!currentProxyId)
+        throw new Error('目标槽位没有绑定代理，请先选择代理。')
+      return currentProxyId
+    }
+    return resolveAccountProxy(state.proxyId, options)
+  }
 
   const startAuth = useMutation({
     meta: { vmWrite: true },
@@ -481,7 +498,7 @@ export function AccountImportFlow() {
           body: JSON.stringify({
             platform: state.platform,
             flavor: isCodex ? undefined : state.oauthFlavor,
-            proxy_id: effectiveProxyId || undefined,
+            proxy_id: resolveExit(),
           }),
         }
       ),
@@ -507,14 +524,19 @@ export function AccountImportFlow() {
             flavor: isCodex ? undefined : state.oauthFlavor,
             draft_scope_id: authSession?.draft_scope_id,
             session_id: authSession?.session_id,
-            proxy_id: authSession?.proxy_id || effectiveProxyId || undefined,
+            proxy_id: authSession?.proxy_id || resolveExit(),
             code,
           }),
         }
       )
     },
     onSuccess: (res) => {
-      setState((prev) => applyAuthExchangeToForm(prev, res))
+      setState((prev) =>
+        applyAuthExchangeToForm(
+          prev.proxyId === PROXY_RANDOM ? { ...prev, proxyId: '' } : prev,
+          res
+        )
+      )
       setCallbackInput('')
       toast.success(
         res.profile.email
@@ -530,7 +552,11 @@ export function AccountImportFlow() {
     mutationFn: async () => {
       const valid = validateAccountImportForm(state, Date.now())
       if (!valid.ok) throw new Error(valid.error)
-      const payload = buildAccountImportCommitPayload(state)
+      const payload = buildAccountImportCommitPayload(
+        existing && !state.proxyId
+          ? state
+          : { ...state, proxyId: resolveExit() }
+      )
       return api<AccountImportCommitResponse>(
         '/api/panel/vms/account-import/commit',
         {
@@ -638,9 +664,7 @@ export function AccountImportFlow() {
 
   return (
     <div className='grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.45fr)_minmax(20rem,0.95fr)]'>
-      {/* 左栏：统一账号导入与配置工作台 */}
       <div className='min-w-0 space-y-4'>
-        {/* 卡片 1：导入方式、平台、目标与出口代理 */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div>
@@ -686,7 +710,7 @@ export function AccountImportFlow() {
                   },
                   {
                     value: 'openai',
-                    title: 'Codex / GPT',
+                    title: 'Codex',
                     detail: 'ChatGPT OAuth / auth.json',
                   },
                 ]}
@@ -754,40 +778,29 @@ export function AccountImportFlow() {
               <Label htmlFor='ai-proxy'>
                 出口代理（用于 OAuth 换票与账号绑定）
               </Label>
-              <Select
-                value={state.proxyId || AUTO_PROXY_VALUE}
-                onValueChange={(v) =>
-                  patch({ proxyId: v === AUTO_PROXY_VALUE ? '' : v })
-                }
-              >
-                <SelectTrigger id='ai-proxy'>
-                  <SelectValue
-                    placeholder={
-                      state.targetMode === 'existing'
-                        ? '保持目标槽位当前出口代理'
-                        : '自动分配可用出口代理'
-                    }
-                  />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={AUTO_PROXY_VALUE}>
-                    {state.targetMode === 'existing'
-                      ? '保持目标槽位当前出口代理'
-                      : '自动分配可用出口代理（推荐）'}
-                  </SelectItem>
-                  {proxies.map((p) => (
-                    <SelectItem key={p.id || ''} value={p.id || ''}>
-                      {proxyLabel(p)}
-                      {p.geo?.country ? ` · ${p.geo.country}` : ''}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <AccountProxySelect
+                id='ai-proxy'
+                value={state.proxyId}
+                options={options}
+                keepCurrent={existing}
+                onChange={(v) => {
+                  setAuthSession(null)
+                  patch({ proxyId: v === PROXY_RANDOM && !existing ? '' : v })
+                }}
+              />
+              {existing &&
+                currentProxyId &&
+                state.proxyId &&
+                state.proxyId !== currentProxyId && (
+                  <p className='text-xs text-muted-foreground'>
+                    提交时会更换 {selectedVm?.name || state.targetVmId}{' '}
+                    的出口代理。
+                  </p>
+                )}
             </div>
           </div>
         </section>
 
-        {/* 卡片 2：OAuth 认证自动填充 OR 手动凭证 */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div className='flex items-center gap-2'>
@@ -962,6 +975,17 @@ export function AccountImportFlow() {
                             id='ai-oauth-callback'
                             value={callbackInput}
                             onChange={(e) => setCallbackInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                !e.nativeEvent.isComposing &&
+                                callbackInput.trim() &&
+                                !exchangeAuth.isPending
+                              ) {
+                                e.preventDefault()
+                                exchangeAuth.mutate()
+                              }
+                            }}
                             placeholder={
                               isCodex
                                 ? '粘贴 http://localhost:1455/auth/callback?code=... 或授权码'
@@ -1135,7 +1159,6 @@ export function AccountImportFlow() {
           )}
         </section>
 
-        {/* 卡片 3：账号配置细节（可手输 / 可编辑 OAuth 自动回填值） */}
         <section className='rounded-xl border border-border/80 bg-card p-4 sm:p-5'>
           <div className='flex items-center gap-2'>
             <Wrench className='size-4 text-primary' aria-hidden />
@@ -1145,7 +1168,6 @@ export function AccountImportFlow() {
             </span>
           </div>
 
-          {/* 基础信息 */}
           <div className='mt-4 grid gap-3 sm:grid-cols-2'>
             <div className='space-y-1.5'>
               <Label htmlFor='ai-name'>显示名称</Label>
@@ -1212,7 +1234,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 工作时段与时区 */}
           <div className='mt-4 space-y-3 border-t border-border/60 pt-4'>
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <div>
@@ -1319,7 +1340,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 调度容量与配额闸门 */}
           <div className='mt-4 space-y-3 border-t border-border/60 pt-4'>
             <div className='text-xs font-semibold'>调度容量与配额闸门</div>
             <div className='grid gap-3 sm:grid-cols-3'>
@@ -1440,7 +1460,6 @@ export function AccountImportFlow() {
             </div>
           </div>
 
-          {/* 高级运行与上线选项 */}
           <Collapsible
             open={advancedOpen}
             onOpenChange={setAdvancedOpen}
@@ -1551,7 +1570,6 @@ export function AccountImportFlow() {
           </Collapsible>
         </section>
 
-        {/* 提交栏 */}
         <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card px-4 py-3'>
           <p className='text-xs text-muted-foreground'>
             {state.entryMode === 'oauth'
@@ -1571,7 +1589,6 @@ export function AccountImportFlow() {
         </div>
       </div>
 
-      {/* 右栏：实时参考图风格账号预览卡 */}
       <AccountImportPreviewCard
         state={state}
         selectedProxy={selectedProxy}

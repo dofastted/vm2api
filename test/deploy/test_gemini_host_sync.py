@@ -45,7 +45,6 @@ class HostSyncTests(unittest.TestCase):
             fixture.job("install", release)
         fixture.redeemed(self.source)
         new, _ = self.bundle("new", b"# next release\n")
-        # An installed daemon runs from the bundle its configuration names.
         patcher = restore.patch.object(self.broker, "_SCRIPT_DIR", new / "scripts")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -75,7 +74,6 @@ class HostSyncTests(unittest.TestCase):
             self.assertEqual(fixture.status()["host_sync"]["runtime"], "pending")
             service.busy = True
             self.assertEqual(self.sync(fixture), (409, "gemini_maintenance_busy"))
-            # A request that arrives after the first look must win as well.
             service._probe_runtime_busy = lambda: False
             self.assertEqual(self.sync(fixture)[0], 202)
             waiting = smoke.await_condition(
@@ -98,7 +96,6 @@ class HostSyncTests(unittest.TestCase):
             done = self.settled(fixture)
             self.assertEqual((done["runtime"], done["last"]["status"]), ("current", "completed"))
             self.assertEqual(done["last"]["attempts"], 2)
-            # Control planes before this action reject a job they do not know.
             self.assertIsNone(fixture.status()["job"])
         self.assertEqual(script.read_bytes(), (bundle / HOST_SCRIPT).read_bytes())
         self.assertEqual(fixture.manifest(), before)
@@ -195,7 +192,6 @@ class HostSyncTests(unittest.TestCase):
                 self.sync(fixture, "2.0.301"), (409, "gemini_maintenance_sync_source_install")
             )
             (fixture.install / ".git").rmdir()
-            # Started from a copy that is not the bundle's code: nobody knows what is newer.
             self.broker._SCRIPT_DIR = smoke.REPO / "scripts"
             self.assertEqual(
                 self.sync(fixture, "2.0.301"), (409, "gemini_maintenance_sync_version_unknown")

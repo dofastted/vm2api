@@ -6,13 +6,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { AccountImportFlow } from './account-import-flow'
+import {
+  applyAuthExchangeToForm,
+  INITIAL_ACCOUNT_IMPORT_FORM,
+} from './account-import-model'
 import { VmPackageImportCard } from './vm-package-card'
 
-/**
- * 组件级：真实渲染「导入 JSON 包」卡片 → 粘贴包 → 在「模拟计算机系统」里选 → 点创建，
- * 核对发到 /api/panel/vms/package 的请求体。没有 jsdom：SSR 渲染 + 记录 JSX props 调用真实回调。
- * 全部为合成数据。
- */
 const ui = vi.hoisted(() => ({
   active: false,
   values: [] as unknown[],
@@ -211,4 +210,40 @@ describe('导入页组件：3-OS 下线后不渲染模拟计算机系统选择�
     expect(html).toContain('即将写入的调度与闸门配置')
     expect(html).toContain('创建并导入账号')
   })
+
+  it.each([{ proxy_id: 'px-old' }, { proxy: { id: 'px-old' } }])(
+    'only warns on a changed exit after OAuth exchange (%j)',
+    (binding) => {
+      qc.setQueryData(['panel', 'vms'], {
+        items: [{ id: 'vm-a', name: 'Slot A', ...binding }],
+      })
+      const form = applyAuthExchangeToForm(
+        {
+          ...INITIAL_ACCOUNT_IMPORT_FORM,
+          targetMode: 'existing',
+          targetVmId: 'vm-a',
+        },
+        {
+          platform: 'anthropic',
+          credential_kind: 'oauth',
+          draft_id: 'draft-a',
+          expires_at: Date.now() + 60000,
+          profile: { proxy_id: 'px-old' },
+        }
+      )
+      const page = (proxyId: string) => {
+        ui.values = [{ ...form, proxyId }]
+        ui.cursor = 0
+        return renderToStaticMarkup(
+          <QueryClientProvider client={qc}>
+            <AccountImportFlow />
+          </QueryClientProvider>
+        )
+      }
+      expect(form.proxyId).toBe('px-old')
+      expect(page(form.proxyId)).not.toContain('提交时会更换')
+      expect(page('')).not.toContain('提交时会更换')
+      expect(page('px-new')).toContain('提交时会更换 Slot A 的出口代理')
+    }
+  )
 })

@@ -1,18 +1,3 @@
-//! CRAG v2 package trust (P8): `verifyCragV2Tree` (vm/wrap-cli-runtime.mjs:461-806) with its
-//! helpers (`listCragV2Files` :285, `memberDigest` :435, `retainedClaudePath` :808,
-//! `resolveManifestClaudePath` slot-engine.mjs:159, `validateReadOnlyNoFollowPath`
-//! custom-os-runtime.mjs:340), the package locations (`cragV2PackageRoot` :220,
-//! `cachedPackageRoot` :203, `installedCragV2Root` :1750), the architecture rules
-//! (`normalizeCragArch` :86, `dockerPlatformArch` :95, `cragSlotArch` :156, `cragTargetArch` :172),
-//! `matchesCragIssuer` :236, and `trust()` / `slotAuthority()` of vm/crag-license.mjs:409-485 —
-//! the [`PackageTrust`] the license layer and the host subscription use.
-//!
-//! The verifier answers exactly Node's `{ ok, code, error }`; [`FsPackageTrust`] maps any refusal
-//! to `license_unconfigured` like `trust()` does. Deliberate differences (DIFFERENCES.md C-12):
-//! member digests are not persisted to `crag-member-digests.json` (an in-process cache keyed on
-//! the same stat signature is kept); the per-root authority cache is keyed on the same
-//! fingerprint (dev/ino/mode/uid/gid/size/mtime/ctime of every member).
-
 use crate::license::{LicenseError, PackageAuthority, PackageTrust};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{Map, Value};
@@ -36,7 +21,6 @@ const CRAG_V2_CAPS: [&str; 5] = [
 const MEMBER_HEAD_BYTES: usize = 64;
 const MAX_TRUST_ROOTS: usize = 8192;
 
-/// A refusal of `verifyCragV2Tree`: `{ ok: false, code, error }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeError {
     pub code: String,
@@ -50,7 +34,6 @@ fn te(code: &str, error: impl Into<String>) -> TreeError {
     }
 }
 
-/// `{ ok: true, manifest, claudePath, claudeVersion, bundledClaude, externalClaudeBin? }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedTree {
     pub manifest: Value,
@@ -60,21 +43,16 @@ pub struct VerifiedTree {
     pub external_claude_bin: Option<PathBuf>,
 }
 
-/// Options of `verifyCragV2Tree(dir, opts)`.
 #[derive(Clone, Debug, Default)]
 pub struct VerifyOpts {
-    /// `arch` (default `cragV2Arch()`), overridden by `expected_arch`.
     pub arch: String,
     pub expected_arch: Option<String>,
     pub expected_issuer_public_key_id: Option<String>,
     pub expected_payload_key_id: Option<String>,
     pub allow_previous_claude: bool,
-    /// Default `isCustomOsRuntimeMode()`.
     pub allow_unbundled_store: bool,
-    /// `sharedClaudeStoreRoot` (resolved by `resolveHostSharedStoreDir('', { … })`).
     pub shared_claude_store_root: String,
     pub external_claude_bin: String,
-    /// Default `process.platform !== 'win32'` (always true here).
     pub require_read_only_external: bool,
 }
 
@@ -88,8 +66,6 @@ impl VerifyOpts {
     }
 }
 
-// ------------------------------------------------------------------------- member digests
-
 #[derive(Clone)]
 pub(crate) struct MemberDigest {
     key: String,
@@ -98,7 +74,6 @@ pub(crate) struct MemberDigest {
     pub(crate) digest: String,
 }
 
-/// `memberDigestCache`: stat signature → digest (rehash on any change of inode/size/mtime/ctime).
 #[derive(Default)]
 pub struct DigestCache(Mutex<HashMap<PathBuf, MemberDigest>>);
 
@@ -153,9 +128,6 @@ impl DigestCache {
     }
 }
 
-// ------------------------------------------------------------------------- helpers
-
-/// `listCragV2Files(dir, prefix)` (readdir order).
 fn list_files(dir: &Path, prefix: &str) -> Result<Vec<String>, TreeError> {
     let names = read_dir_names(dir).map_err(|_| {
         te(
@@ -203,8 +175,6 @@ fn list_files(dir: &Path, prefix: &str) -> Result<Vec<String>, TreeError> {
     Ok(rows)
 }
 
-/// `fs.readdirSync(dir)`: libuv's scandir sorts names with `strcmp` (byte order), so the first
-/// refusal reported is the same one.
 fn read_dir_names(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut v: Vec<String> = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
@@ -218,7 +188,6 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// `/^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/` → version.
 fn claude_dir_version(s: &str) -> Option<&str> {
     let v = s.strip_prefix("claude-code-")?;
     let (core, pre) = match v.split_once('-') {
@@ -241,13 +210,11 @@ fn claude_dir_version(s: &str) -> Option<&str> {
     Some(v)
 }
 
-/// `CRAG_CLAUDE_PATH_RE` → version.
 fn claude_path_version(s: &str) -> Option<&str> {
     let dir = s.strip_suffix("/claude")?;
     claude_dir_version(dir)
 }
 
-/// `resolveManifestClaudePath(manifest)` → (path, dir, version).
 pub fn resolve_manifest_claude_path(manifest: &Value) -> Option<(String, String, String)> {
     let m = manifest.as_object()?;
     if let Some(official) = m.get("officialClaude").filter(|v| !v.is_null()) {
@@ -276,7 +243,6 @@ pub fn resolve_manifest_claude_path(manifest: &Value) -> Option<(String, String,
     }
 }
 
-/// `retainedClaudePath(rel, currentPath)`.
 pub fn retained_claude_path(rel: &str, current_path: &str) -> bool {
     let Some(slash) = rel.find('/') else {
         return false;
@@ -292,8 +258,6 @@ pub fn retained_claude_path(rel: &str, current_path: &str) -> bool {
     current.is_empty() || top != current
 }
 
-/// `/(?:^|\/)(?:src|node_modules)(?:\/|$)/`, `/\.(?:[cm]?js|rs|pem\.key)$/`,
-/// `/(?:private|payload-key|crag-license(?:\.exe)?$)/i`.
 fn prohibited(rel: &str) -> bool {
     if rel == "crag-v2-core" {
         return true;
@@ -332,7 +296,6 @@ fn arch_machine(arch: &str) -> u16 {
     if arch == "amd64" { 62 } else { 183 }
 }
 
-/// `/^-----BEGIN PUBLIC KEY-----\s+[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/`.
 fn pem_shape(pem: &str) -> bool {
     let Some(rest) = pem.strip_prefix("-----BEGIN PUBLIC KEY-----") else {
         return false;
@@ -373,7 +336,6 @@ fn verify_domain(key: &VerifyingKey, domain: &[u8], msg: &str, sig: &Value) -> b
     key.verify(&m, &sig).is_ok()
 }
 
-/// `validateReadOnlyNoFollowPath(target, prefix, { requireExecutable: true, requireNotWritable })`.
 fn validate_read_only_no_follow(
     target: &Path,
     prefix: &Path,
@@ -500,9 +462,6 @@ fn validate_read_only_no_follow(
     }
 }
 
-// ------------------------------------------------------------------------- the verifier
-
-/// `verifyCragV2Tree(dir, opts)`.
 pub fn verify_crag_v2_tree(
     dir: &Path,
     opts: &VerifyOpts,
@@ -784,8 +743,6 @@ fn invalid_auth() -> TreeError {
     )
 }
 
-/// The `try { … } catch { invalid }` block of `verifyCragV2Tree` (:575-791): signatures and the
-/// official Claude binding. Explicit refusals inside it keep their own codes.
 #[allow(clippy::too_many_arguments)]
 fn authorize(
     dir: &Path,
@@ -979,9 +936,6 @@ fn authorize(
     Ok(None)
 }
 
-// ------------------------------------------------------------------------- arch + locations
-
-/// `normalizeCragArch(raw)`.
 pub fn normalize_crag_arch(raw: &str) -> String {
     let v = js_trim_owned(raw).to_lowercase();
     match v.as_str() {
@@ -991,7 +945,6 @@ pub fn normalize_crag_arch(raw: &str) -> String {
     }
 }
 
-/// `dockerPlatformArch(DOCKER_DEFAULT_PLATFORM, 'linux')`.
 pub fn docker_platform_arch(spec: &str) -> String {
     let raw = js_trim_owned(spec).to_lowercase();
     if raw.is_empty() {
@@ -1007,7 +960,6 @@ pub fn docker_platform_arch(spec: &str) -> String {
     normalize_crag_arch(parts.get(1).copied().unwrap_or(""))
 }
 
-/// `elfMachineArch(file)`.
 fn elf_machine_arch(file: &Path) -> String {
     let Ok(st) = fs::symlink_metadata(file) else {
         return String::new();
@@ -1032,18 +984,13 @@ fn elf_machine_arch(file: &Path) -> String {
     }
 }
 
-/// Host facts the architecture rules read (`process.arch`, `DOCKER_DEFAULT_PLATFORM`, env).
 #[derive(Clone, Debug)]
 pub struct PackageEnv {
     pub project_root: PathBuf,
-    /// `process.arch` normalized (`amd64` / `arm64`).
     pub host_arch: String,
     pub docker_default_platform: String,
-    /// `KIN_CRAG_V2_ROOT`.
     pub crag_v2_root: String,
-    /// `KIN_OS_RUNTIME_MODE`.
     pub os_runtime_mode: String,
-    /// `KIN_SHARED_STORE_DIR`.
     pub shared_store_dir: String,
 }
 
@@ -1086,7 +1033,6 @@ impl PackageEnv {
         String::new()
     }
 
-    /// `cragTargetArch(projectRoot)`.
     pub fn target_arch(&self) -> String {
         // A legacy Docker default or staged wrap binary cannot run CRAG's user namespaces.
         if matches!(self.host_arch.as_str(), "arm64" | "amd64") {
@@ -1157,7 +1103,6 @@ impl PackageEnv {
         if saw.is_empty() { host } else { saw }
     }
 
-    /// `cragSlotArch(projectRoot, vm)`.
     pub fn slot_arch(&self, vm: &Value) -> String {
         if str_of(vm, "node_platform") == "darwin" {
             return "darwin".into();
@@ -1191,7 +1136,6 @@ impl PackageEnv {
         self.target_arch()
     }
 
-    /// The catalogue pin and shared-store verification both depend on this target.
     pub fn catalog_target(&self, vm: Option<&Value>) -> (String, bool) {
         match vm {
             Some(slot) => (self.slot_arch(slot), self.is_custom_os_slot(vm)),
@@ -1199,7 +1143,6 @@ impl PackageEnv {
         }
     }
 
-    /// `cragV2PackageRoot(projectRoot, arch)` (`Err` = `kernel_cache_invalid`).
     pub fn package_root(&self, arch: &str) -> Result<Option<PathBuf>, String> {
         let env = js_trim_owned(&self.crag_v2_root);
         if !env.is_empty() && is_file(&Path::new(&env).join("manifest.json")) {
@@ -1216,7 +1159,6 @@ impl PackageEnv {
         Ok(is_file(&staged.join("manifest.json")).then_some(staged))
     }
 
-    /// `installedCragV2Root(projectRoot, vm)`.
     pub fn installed_root(&self, vm: &Value) -> Option<PathBuf> {
         let id = str_of(vm, "id");
         if !crate::subscription::is_valid_vm_id(&id) || crate::js::truthy(vm.get("node_id")) {
@@ -1226,7 +1168,6 @@ impl PackageEnv {
         fs::symlink_metadata(&p).ok().map(|_| p)
     }
 
-    /// `isCustomOsSlot(vm)`.
     pub fn is_custom_os_slot(&self, vm: Option<&Value>) -> bool {
         match explicit_custom_os_mode(&self.os_runtime_mode) {
             Some(false) => return false,
@@ -1264,7 +1205,6 @@ impl PackageEnv {
             || vm.get("shared_store") == Some(&Value::Bool(true))
     }
 
-    /// `resolveHostSharedStoreDir(projectRoot)`.
     pub fn shared_store_dir(&self) -> String {
         let explicit = js_trim_owned(&self.shared_store_dir);
         if !explicit.is_empty() {
@@ -1281,7 +1221,6 @@ impl PackageEnv {
         vm2_core::crag_target::store_dir(self.shared_store_dir(), arch)
     }
 
-    /// `isCustomOsRuntimeMode()` (global env only).
     pub fn custom_os_runtime_mode(&self) -> bool {
         explicit_custom_os_mode(&self.os_runtime_mode) == Some(true)
     }
@@ -1331,7 +1270,6 @@ fn js_trim_owned(s: &str) -> String {
     crate::host_id::js_trim(s).to_string()
 }
 
-/// `String(v || '').trim().toLowerCase()`.
 fn label(vm: &Value, k: &str) -> String {
     match vm.get(k) {
         Some(v) if crate::js::truthy(Some(v)) => js_trim_owned(&match v {
@@ -1343,7 +1281,6 @@ fn label(vm: &Value, k: &str) -> String {
     }
 }
 
-/// `isCodexVm(vm)` (vm-kind.mjs `normalizeVmKind`).
 fn is_codex(vm: &Value) -> bool {
     let codex = |v: &str| {
         matches!(
@@ -1380,12 +1317,10 @@ fn is_codex(vm: &Value) -> bool {
     label(&rt, "codex_kernel") == "1"
 }
 
-/// `cachedPackageRoot(base, arch)` (`Err` = `kernel_cache_invalid`).
 pub fn cached_package_root_pub(base: &Path, arch: &str) -> Result<Option<PathBuf>, String> {
     cached_package_root(base, arch)
 }
 
-/// `cachedPackageRoot(base, arch)`.
 fn cached_package_root(base: &Path, arch: &str) -> Result<Option<PathBuf>, String> {
     let pointer = base.join(format!("current-{arch}.json"));
     let st = match fs::symlink_metadata(&pointer) {
@@ -1425,7 +1360,6 @@ fn cached_package_root(base: &Path, arch: &str) -> Result<Option<PathBuf>, Strin
     Ok(Some(target))
 }
 
-/// `matchesCragIssuer(projectRoot, issuerId, pem, arch)`.
 pub fn matches_crag_issuer(env: &PackageEnv, issuer_id: &str, pem: &[u8], arch: &str) -> bool {
     let explicit = js_trim_owned(&env.crag_v2_root);
     let factory = if explicit.is_empty() {
@@ -1464,7 +1398,6 @@ pub fn issuer_pin<'a>(release: &'a Value, arch: &str) -> Option<&'a str> {
     }
 }
 
-/// `packageFingerprint(root)`: every member's identity, sorted walk.
 fn package_fingerprint(root: &Path) -> Option<String> {
     fn visit(file: &Path, rel: &str, rows: &mut Vec<String>) -> Option<()> {
         let st = fs::symlink_metadata(file).ok()?;
@@ -1538,8 +1471,6 @@ impl TrustCache {
     }
 }
 
-/// The production [`PackageTrust`]: `trust(projectRoot, installedRoot, arch, opts)` over the
-/// downloaded package (`cragV2PackageRoot`) or a slot's installed tree.
 pub struct FsPackageTrust {
     env: PackageEnv,
     digests: Arc<DigestCache>,
@@ -1559,12 +1490,10 @@ impl FsPackageTrust {
         &self.env
     }
 
-    /// The shared member digest cache (the kernel catalogue verifies with it too).
     pub fn digests(&self) -> &DigestCache {
         &self.digests
     }
 
-    /// `trust(projectRoot, installedRoot, arch, { allowUnbundledStore, sharedClaudeStoreRoot })`.
     pub fn trust(
         &self,
         installed_root: Option<&Path>,
@@ -1833,7 +1762,6 @@ mod tests {
         fs::write(&bin, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
 
-        // Symlink ancestor above the store (e.g., /tmp -> /private/tmp or /opt/vm2api -> /mnt/vm2api)
         let alias_root = base.join("alias");
         symlink(&real_root, &alias_root).unwrap();
         let alias_versions = alias_root.join("store/claude/versions");
@@ -1843,7 +1771,6 @@ mod tests {
             .expect("valid target under symlink ancestor must succeed");
         assert_eq!(checked, fs::canonicalize(&bin).unwrap());
 
-        // Escape via `..` through the symlink ancestor must still be rejected.
         let outside = real_root.join("store/claude/outside");
         fs::write(&outside, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1851,7 +1778,6 @@ mod tests {
         let esc_err = validate_read_only_no_follow(&escaped, &alias_versions, true).unwrap_err();
         assert_eq!(esc_err.code, "shared_store_path_escape");
 
-        // Symlink inside the versions directory must still be rejected.
         let link_bin = ver_dir.join("claude-link");
         symlink(&bin, &link_bin).unwrap();
         let sym_err = validate_read_only_no_follow(

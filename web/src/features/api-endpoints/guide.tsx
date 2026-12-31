@@ -89,7 +89,6 @@ type Caller = { id: string; name: string }
 type CheckState =
   'run' | { ok: true; note: string } | { ok: false; kind: FailKind }
 
-/** 新建的密钥在这段时间内被网关拒绝，多半是还没同步到。 */
 const SYNC_WINDOW = 60_000
 const DAYS = [
   { value: '30', label: '30 天' },
@@ -126,7 +125,6 @@ function Segment({
   const heading = useRef<HTMLHeadingElement>(null)
   const active = state === 'now' || state === 'bad'
   const was = useRef(active)
-  // 做到这一步时把焦点放到标题上，读屏也能听到走到哪了。
   useEffect(() => {
     if (active && !was.current) {
       heading.current?.focus({ preventScroll: true })
@@ -289,7 +287,6 @@ export function ChannelGuide({
   proxies: VmProxySnap[] | undefined
   gateway: string
   tests: KeyTests
-  /** 这次打开页面后拿到过的调用密钥原文，只在内存里。 */
   secrets: Map<string, string>
   onHome: () => void
   onRestart: () => void
@@ -315,7 +312,6 @@ export function ChannelGuide({
   const [callerId, setCallerId] = useState(start.keyId ?? '')
   const [created, setCreated] = useState<(Caller & { at: number }) | null>(null)
   const stored = apiKeys?.find((k) => k.id === callerId)
-  // 上次记下的那把可能已经被删了，删了就从生成这一步重来。
   const caller: Caller | null =
     callerId && (!apiKeys || stored || created?.id === callerId)
       ? { id: callerId, name: stored?.name || created?.name || '调用密钥' }
@@ -349,7 +345,6 @@ export function ChannelGuide({
   const parsed = parseKeys(keyText)
   const any = endpoints.length > 0
 
-  // 刷新后能接着做；密钥不记。
   useEffect(() => {
     writeProgress(
       done ? null : { epId: epId || undefined, keyId: callerId || undefined }
@@ -458,7 +453,6 @@ export function ChannelGuide({
     void save([name])
   }
 
-  /** 单行框里直接粘贴多把：自动换成一行一把的框。 */
   function pasteMany(event: ClipboardEvent<HTMLInputElement>) {
     const text = event.clipboardData.getData('text')
     if (!/\S\s*\r?\n\s*\S/.test(text)) return
@@ -530,7 +524,6 @@ export function ChannelGuide({
     }
   }
 
-  /** 先逐把测上游，有一把能用就接着用调用密钥走一遍。 */
   async function test() {
     if (busy || !ep || !caller) return
     setBusy('test')
@@ -1218,7 +1211,6 @@ function FillLine({
   label: string
   value: string
   empty?: string
-  /** 刚刚填上的。 */
   fresh?: boolean
 }) {
   return (

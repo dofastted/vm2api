@@ -58,7 +58,6 @@ import { VmRentedMark } from './vm-owner-line'
 import { useVmPerms } from './vm-perms'
 import { VM_STATES, vmListState } from './vm-rack-model'
 
-// 大列表才需要虚拟化库；只有个别槽位才有自动停调标记。
 const VirtualRows = lazy(() =>
   import('./vm-brief-virtual').then((m) => ({ default: m.VirtualRows }))
 )
@@ -66,7 +65,6 @@ const AutoStopBadge = lazy(() =>
   import('./auto-stop-badge').then((m) => ({ default: m.AutoStopBadge }))
 )
 
-/** 虚拟化代码下载期间先画这么多行，其余用等高的空白占位。 */
 const FALLBACK_ROWS = 12
 
 type RowProps = {
@@ -76,16 +74,13 @@ type RowProps = {
   open: boolean
   selected: boolean
   onOpen: OpenSlot
-  /** 传了就是批量勾选状态，点整行也是勾选。 */
   onToggle?: VmBatchSelection['onToggle']
-  /** 组内第几行，从 0 起。 */
   index: number
   total: number
   measure?: (el: Element | null) => void
   extra?: SlotExtraRender
 }
 
-/** 手机上的详细运维：卡片下面接着画的其余字段。引用要稳定，否则每行都会重画。 */
 export type SlotExtraRender = (vm: Vm, now: number) => ReactNode
 
 const BriefRow = memo(function BriefRow({
@@ -120,7 +115,6 @@ const BriefRow = memo(function BriefRow({
       : null
   const onRow = (e: MouseEvent<HTMLElement>) => {
     const target = e.target as Element
-    // 菜单挂在 body 上，但 React 事件仍会冒泡到这一行。
     if (!e.currentTarget.contains(target)) return
     if (target.closest('button, a, input, label, [role="button"]')) return
     if (window.getSelection()?.toString()) return
@@ -189,7 +183,6 @@ const BriefRow = memo(function BriefRow({
             {readOnly ? null : (
               <>
                 <GeminiMockBadge vm={vm} compact />
-                {/* 快到期才提醒，平时在抽屉和详细表里看。 */}
                 {expiry && expiry.tone !== 'muted' ? (
                   <SubscriptionExpiryBadge vm={vm} now={now} compact />
                 ) : null}
@@ -208,7 +201,6 @@ const BriefRow = memo(function BriefRow({
             <VmRentedMark vm={vm} />
           </span>
         </div>
-        {/* 倒计时较长，单独一行，不挤掉停用原因。 */}
         {autoStop ? (
           <div className='l3'>
             <Suspense fallback={null}>
@@ -340,7 +332,6 @@ function GroupHead({
   )
 }
 
-/** 平板宽度下应用顶栏会换行变高，组头按它的实际高度吸顶，才不会被盖住。 */
 function useStickyTop() {
   const ref = useRef<HTMLDivElement>(null)
   useIsomorphicLayoutEffect(() => {
@@ -356,7 +347,6 @@ function useStickyTop() {
   return ref
 }
 
-/** 简明巡检：按状态分组的宽行列表，组头吸顶；窄屏每台一张卡。 */
 export function VmBriefList({
   groups,
   showSlotCode,
@@ -367,7 +357,6 @@ export function VmBriefList({
 }: {
   groups: SlotGroup[]
   showSlotCode: boolean
-  /** 抽屉里正开着的那台。 */
   openId: string | null
   selection?: VmBatchSelection
   onOpen: OpenSlot

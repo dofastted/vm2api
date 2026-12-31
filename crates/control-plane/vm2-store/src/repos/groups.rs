@@ -1,6 +1,3 @@
-//! `groups` (fixed dictionary; panel tunes a few columns). Port of
-//! `src/lib/db/repos/groups-repo.mjs`; `rate_multiplier(id)` is cached 30 s (`entity:group:rate:`).
-
 use crate::Store;
 use crate::cache::{GROUP_RATE_PREFIX, Invalidation};
 use crate::error::Result;
@@ -31,7 +28,7 @@ impl GroupRecord {
             id: r.get("id"),
             name: r.get("name"),
             description: r.get("description"),
-            rate_multiplier: r.get("rate_multiplier"),
+            rate_multiplier: gateway_store::effective_group_rate(r.get("rate_multiplier")),
             is_exclusive: r.get::<_, i32>("is_exclusive") != 0,
             platform: r.get("platform"),
             rpm_limit: r.get::<_, i32>("rpm_limit") as i64,
@@ -43,7 +40,6 @@ impl GroupRecord {
     }
 }
 
-/// Editable attributes (`EDITABLE`); `None` leaves a column unchanged.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupPatch {
     pub description: Option<String>,
@@ -54,11 +50,20 @@ pub struct GroupPatch {
     pub status: Option<String>,
 }
 
-/// `_parseRateMultiplier`: finite and ≥ 0, else 1.
 pub fn parse_rate_multiplier(v: Option<f64>) -> f64 {
     match v {
-        Some(n) if n.is_finite() && n >= 0.0 => n,
+        Some(n) if n.is_finite() && n > 0.0 => n,
         _ => 1.0,
+    }
+}
+
+#[test]
+fn only_positive_group_rates_override_the_default() {
+    for rate in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+        assert_eq!(parse_rate_multiplier(rate), 1.0);
+    }
+    for rate in [0.25, 1.0, 1.5] {
+        assert_eq!(parse_rate_multiplier(Some(rate)), rate);
     }
 }
 
@@ -93,7 +98,6 @@ impl GroupsRepo {
         Ok(row.as_ref().map(GroupRecord::from_row))
     }
 
-    /// Effective billing multiplier (missing group → 1; explicit 0 kept). Cached 30 s.
     pub async fn rate_multiplier(&self, id: Option<i64>) -> Result<f64> {
         let gid = id.unwrap_or(DEFAULT_GROUP_ID);
         self.store
@@ -101,14 +105,12 @@ impl GroupsRepo {
             .group_rate
             .get_or_load(&gid.to_string(), || async move {
                 let g = self.get_by_id(gid).await?;
-                Ok(parse_rate_multiplier(Some(
-                    g.map(|g| g.rate_multiplier).unwrap_or(1.0),
-                )))
+                Ok(g.map(|g| g.rate_multiplier).unwrap_or(1.0))
             })
             .await
+            .map(|rate| parse_rate_multiplier(Some(rate)))
     }
 
-    /// Patch editable attributes only.
     pub async fn update(&self, id: i64, patch: &GroupPatch) -> Result<Option<GroupRecord>> {
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();

@@ -80,7 +80,6 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         })
         qc.setQueryData(options.queryKey, next)
         if (action === 'unbind') {
-          // 说清被释放的张数，因为能迁走的恰好是这些。
           const count = next.released?.released_codes?.length ?? 0
           setNotice({
             text: count
@@ -118,8 +117,6 @@ export function CragHostSubscription({ vmId }: { vmId: string }) {
         setNotice({
           text:
             (isApiError(error) &&
-              // 迁移路径下 not_found / redeem_unavailable 的含义与别处不同，
-              // 先查它独有的文案，再回落到按码索引的通用表。
               ((action === 'claim-by-order' &&
                 cragOrderClaimErrors[error.code]) ||
                 (action === 'migrate' && cragHostMigrateErrors[error.code]) ||

@@ -15,7 +15,6 @@ import {
 
 export type DegradedPoolEntry = {
   id: string
-  /** null = 节点已从代理池删除，编号还留在名单里。 */
   proxy: VmProxySnap | null
 }
 
@@ -37,7 +36,6 @@ export function poolBindLimit(data: ProxyPoolPayload | undefined): number {
   return readPositive(data?.config ?? {}, 'bind_limit', 5)
 }
 
-/** 与后端挑选条件一致：启用、探测正常、没被策略屏蔽、还有空位。 */
 export function canSwitchTo(proxy: VmProxySnap | null, limit: number): boolean {
   return (
     !!proxy &&
@@ -48,7 +46,6 @@ export function canSwitchTo(proxy: VmProxySnap | null, limit: number): boolean {
   )
 }
 
-/** 只比地址和名称；带冒号才比「地址:端口」。否则搜 192 会连端口、出口 IP 一起命中。 */
 function matchesAddressOrLabel(proxy: VmProxySnap, query: string): boolean {
   const address = query.includes(':') ? proxyHostText(proxy) : proxy.host
   return [proxy.host, proxy.label, address].some((s) =>
@@ -56,7 +53,6 @@ function matchesAddressOrLabel(proxy: VmProxySnap, query: string): boolean {
   )
 }
 
-/** 可以放进名单、又符合搜索词的节点。本地代理不能放进名单。 */
 export function searchPoolChoices(
   proxies: VmProxySnap[],
   search: string
@@ -74,7 +70,6 @@ export function searchPoolChoices(
   )
 }
 
-/** 整批勾选或取消；没列出来的节点保持原样。 */
 export function setAllChecked(
   selected: ReadonlySet<string>,
   rows: VmProxySnap[],
@@ -91,7 +86,6 @@ export function setAllChecked(
 
 export type DegradedPoolChange = { add?: string[]; remove?: string[] }
 
-/** 勾选结果相对原名单的增减。勾选后被删掉的节点不再提交，否则接口会拒绝整次保存。 */
 export function degradedPoolChange(
   initial: ReadonlySet<string>,
   selected: ReadonlySet<string>,
@@ -104,10 +98,6 @@ export function degradedPoolChange(
   }
 }
 
-/**
- * 这次保存会不会让名单外不再有可自动分配的代理节点。
- * 本地代理不算：它是机器自己的出口，不能替代代理节点。
- */
 export function leavesNoneToAssign(
   proxies: VmProxySnap[],
   initial: ReadonlySet<string>,
@@ -125,10 +115,6 @@ export function leavesNoneToAssign(
   return outside(initial) && !outside(selected)
 }
 
-/**
- * 保存名单或导入出错时的提示。服务器出错或连接断开时可能已经存了一部分，
- * 只有接口明确拒绝（4xx）才能说没有保存。
- */
 export function poolErrorText(
   action: '保存名单' | '导入',
   error: Error,
@@ -155,10 +141,6 @@ function rejectedText(error: ApiError, proxies: VmProxySnap[]): string {
   }
 }
 
-/**
- * 只提交增减，由接口套用到当前名单，不覆盖别处同时做的修改。
- * 旧版后端不认识这两个字段，会返回成功和原名单，所以要核对返回的名单。
- */
 export async function changeDegradedPool({
   add = [],
   remove = [],
@@ -174,7 +156,6 @@ export async function changeDegradedPool({
     }
   )
   const ids = saved?.degraded_pool_ids
-  // 接口会去掉编号首尾的空格和空编号；先移除再加入，两边都有的编号会留下。
   const added = add.map((id) => id.trim()).filter(Boolean)
   const removed = remove
     .map((id) => id.trim())
@@ -192,16 +173,10 @@ export type DegradedPoolImport = {
   added?: number
   skipped?: number
   degraded_pool_added?: number
-  /** 只有新增的节点；命中的已有节点看 matched_ids。 */
   items?: VmProxySnap[]
-  /** 重复行命中的节点编号，可能有重复，也可能是本次刚新增的节点。 */
   matched_ids?: string[]
 }
 
-/**
- * 导入结果。skipped 只含重复行和无法识别的行，每个重复行都在 matched_ids 里占一个，
- * 所以相减就是无法识别的行数。有这种行时不关弹窗，原文留着让人改。
- */
 export function importOutcome({
   added = 0,
   skipped = 0,
@@ -220,10 +195,6 @@ export function importOutcome({
   }
 }
 
-/**
- * 导入后要探测的节点：新增的，加上命中的已有节点里状态还不正常的。
- * 手动停用的（没有 last_error）不探测：探测通过也不会恢复启用。
- */
 export function importProbeTargets(
   { items = [], matched_ids = [] }: DegradedPoolImport,
   proxies: VmProxySnap[]

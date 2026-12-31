@@ -6,9 +6,7 @@ import { VM_STATES, type VmListState } from '@/features/vm/vm-rack-model'
 import { VM_SORTS } from '@/features/vm/vm-sort-options'
 import type { VmKindFilter, VmSortKey } from '@/features/vm/vm-table'
 
-/** 手机版虚拟机页的选择。单独存一份，不动电脑版的视图、筛选和列设置。 */
 export type MobileVmPrefs = {
-  /** `focus` = 需关注：受限，加上不可用里要人处理的。 */
   filter: VmListState | 'all' | 'focus'
   platform: VmKindFilter
   sort: VmSortKey
@@ -44,7 +42,6 @@ function prefsKey(): string {
   return name ? `kin.vm.mobile:${name}` : 'kin.vm.mobile'
 }
 
-/** 逐项校验，读不懂的那一项按默认值算。 */
 export function parseMobileVmPrefs(raw: string | null): MobileVmPrefs {
   let stored: Record<string, unknown> = {}
   try {
@@ -52,7 +49,7 @@ export function parseMobileVmPrefs(raw: string | null): MobileVmPrefs {
     if (parsed && typeof parsed === 'object')
       stored = parsed as Record<string, unknown>
   } catch {
-    // 存坏了就从默认值开始
+    // ignore
   }
   const valid = Object.entries(stored).filter(
     ([key, value]) =>
@@ -73,14 +70,13 @@ export function writeMobileVmPrefs(prefs: MobileVmPrefs) {
   try {
     localStorage.setItem(prefsKey(), JSON.stringify(prefs))
   } catch {
-    // 隐私模式写不进去，只在本次打开期间有效
+    // ignore
   }
 }
 
 export function useMobileVmPrefs() {
   const [prefs, setPrefs] = useState(readMobileVmPrefs)
   const patch = useCallback((next: Partial<MobileVmPrefs>) => {
-    // 以存下的为准往上改：同一次点击里连着改两项也不会互相盖掉。
     const merged = { ...readMobileVmPrefs(), ...next }
     writeMobileVmPrefs(merged)
     setPrefs((prev) => ({ ...prev, ...next }))

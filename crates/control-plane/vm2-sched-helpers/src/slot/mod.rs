@@ -1,6 +1,3 @@
-//! Slot-shape / capacity / proxy predicates lifted from vm2-slot (pure over slot records).
-//! Module paths match vm2-slot so callers only change the crate prefix.
-
 pub mod capacity;
 pub mod engine;
 pub mod env;

@@ -1,20 +1,4 @@
 #!/usr/bin/env node
-/**
- * Generate, sync, and verify the Claude Code protocol SSOT spec (`config/claude-code-spec.json`)
- * directly from unpacked reverse-engineering & live outbound capture artifacts
- * (e.g. `D:\cc-artifacts-reverse\products\2.1.321`).
- *
- * Usage:
- *   # Regenerate vm2api spec from a capture directory and sync byte-identical copy into crag-standalone:
- *   node tools/spec/sync-claude-code-spec.mjs \
- *     --capture-dir D:\cc-artifacts-reverse\products\2.1.321 \
- *     --sync-crag X:\crag-standalone\src\v2\protocol_spec.json
- *
- *   # Validate spec schema & optional cross-repo SHA-256 parity (CI-safe, no capture dir required):
- *   node tools/spec/sync-claude-code-spec.mjs --check \
- *     [--crag-spec X:\crag-standalone\src\v2\protocol_spec.json]
- */
-
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -27,10 +11,6 @@ const DEFAULT_OUT_PATH = path.join(REPO_ROOT, 'config', 'claude-code-spec.json')
 
 const SCHEMA_VERSION = 1
 
-/**
- * Full 2.1.321 `fDs` billing header label order (VERIFY.md + EXPERIENCE.md).
- * Default `hello` captures emit a subset; conditional labels append in this exact order.
- */
 const DEFAULT_BILLING_LABELS_ORDER = [
   'cc_version',
   'cc_entrypoint',
@@ -51,11 +31,6 @@ const DEFAULT_BILLING_LABELS_ORDER = [
   'cc_dispatch_entrypoint',
 ]
 
-/**
- * Conditional / registered Claude Code betas present in 2.1.303–2.1.321 BunFS
- * registries (see `products/2.1.310/BETA-FIELDS.md` and `products/2.1.321/VERIFY.md`)
- * that do not appear in a minimal `hello` capture unless their feature triggers.
- */
 const CONDITIONAL_REGISTERED_BETAS = [
   'advisor-tool-2026-03-01',
   'afk-mode-2026-01-31',
@@ -343,7 +318,6 @@ function parseCatalog(catalogJson, bySelector = {}) {
   for (const raw of rawList) {
     if (!raw || typeof raw.id !== 'string') continue
     const maxOutput = parseMaxOutputTokens(raw.max_output_tokens)
-    // Filter out non-inference signing/design artifact IDs that carry neither pricing nor output limits.
     if (!maxOutput && !raw.pricing && !raw.display_name) continue
     const capabilities = parseCapabilitiesString(raw.capabilities)
     models.push({
@@ -373,14 +347,11 @@ function deriveModelGroups(models) {
   const hasCap = (m, cap) => Array.isArray(m.capabilities) && m.capabilities.includes(cap)
   const perTurn = models.filter((m) => hasCap(m, 'per_turn_effort')).map((m) => m.id)
   const midToolChange = models.filter((m) => hasCap(m, 'mid_conv_tool_change')).map((m) => m.id)
-  // Models supporting mid-conversation output_config (thread / per-turn effort).
   const midOutputConfigSet = new Set([
     ...perTurn,
     ...models.filter((m) => /^claude-(?:opus-5|mythos-5-1)$/.test(m.id)).map((m) => m.id),
   ])
   const fastMode = models.filter((m) => hasCap(m, 'fast_mode')).map((m) => m.id)
-  // `fast-mode-2026-02-01` research-preview beta applies ONLY to Opus 4.8 and Opus 5.0
-  // (Opus 5.5, Fable 5.2, Mythos 5.2 use GA `speed: "fast"` without the beta header).
   const legacyFastMode = fastMode.filter((id) => id === 'claude-opus-4-8' || id === 'claude-opus-5')
   return {
     per_turn_models: perTurn,

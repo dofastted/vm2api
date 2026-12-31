@@ -11,37 +11,26 @@ import {
 import { fableRow } from '@/features/vm/usage-meter'
 import { degradationKey } from './openai-degradation-state'
 
-/**
- * 顶层二态分区（可用 / 不可用）：
- * 受限（会话占位已满 / 429 / 额度触线 / 冷却 / 熔断 / 休息时段）保留在「可用」内自动沉底，不拆独立区。
- */
 export type VmZone = PoolAvailabilityState
 
-/** 看板按三态计数：「可用」再分出受限。 */
 export const VM_STATES = {
   normal: { label: '正常', tone: 'ok' },
   restricted: { label: '受限', tone: 'warn' },
   unavailable: { label: '不可用', tone: 'bad' },
 } as const
 export type VmListState = keyof typeof VM_STATES
-/** `focus` = 需关注，跨「受限」和「不可用」两档，见 `needsAttention`。 */
 export type VmZoneFilter = VmZone | VmListState | 'all' | 'focus'
 
 export function zoneOf(vm: Vm): VmZone {
   return availabilityStateOf(vm)
 }
 
-/**
- * Codex 账号按插件确认的降级或受限状态分档，单次信号不参与分档。
- * 只影响列表分档，不改 `isRestrictedSchedule`：未受限的降智账号实际仍可调度。
- */
 export function openAiDegradedState(vm: Vm): 'restricted' | 'degraded' | null {
   if (!isCodexVm(vm)) return null
   const key = degradationKey(vm.openai_degradation ?? null)
   return key === 'restricted' || key === 'degraded' ? key : null
 }
 
-/** 「正常」只给没降智、完全可用的账号；不可用优先于降智。 */
 export function vmListState(vm: Vm): VmListState {
   if (zoneOf(vm) === 'unavailable') return 'unavailable'
   return isRestrictedSchedule(vm) || openAiDegradedState(vm)
@@ -49,7 +38,6 @@ export function vmListState(vm: Vm): VmListState {
     : 'normal'
 }
 
-/** 需关注：受限，或者不可用且要人处理。运维自己关掉的不算。 */
 export function needsAttention(vm: Vm): boolean {
   const state = vmListState(vm)
   return (
@@ -63,15 +51,11 @@ export function matchesZone(vm: Vm, filter: VmZoneFilter): boolean {
   return zoneOf(vm) === filter || vmListState(vm) === filter
 }
 
-// ---------- 单台额度窗口 ----------
-
 export type WindowKey = '5h' | '7d' | 'fable' | (string & {})
 
-/** 只描述额度占用；费用与 token 走 `vmCostLedger`，两处不重复。 */
 export type WindowReadout = {
   key: WindowKey
   label: string
-  /** null = 未探测（或无凭证）；note 非空时也为 null（Fable 拒 / 满）。 */
   pct: number | null
   note: string | null
   reset: unknown
@@ -116,7 +100,6 @@ function hasCodexStandardWindowData(vm: Vm, key: '5h' | '7d'): boolean {
 
 export type CodexWindowMode = 'custom' | 'weekly_only' | 'standard'
 
-/** 仅有 5H 或尚无读数时，列表保留两格，但分区摘要不能据此确认双窗口。 */
 export function codexWindowEvidence(vm: Vm): CodexWindowMode | 'unconfirmed' {
   const rows = vm.codex_usage?.windows
   if (
@@ -129,24 +112,16 @@ export function codexWindowEvidence(vm: Vm): CodexWindowMode | 'unconfirmed' {
   return hasCodexStandardWindowData(vm, '5h') ? 'standard' : 'weekly_only'
 }
 
-/**
- * 判定 Codex 槽位的窗口展示形态（各列表、详情、额度面板共用）：
- * - `'custom'`：含非 5h/7d 的自定义周期（如 24h），按实际窗口展示；
- * - `'weekly_only'`：仅探测到 7d 有数据、5h 无数据（如 pro/prolite 单周号），只展示 7d；
- * - `'standard'`：双窗口（5h + 7d）、仅 5h 有数据，或 5h/7d 均未探测的新账号，保持 5h + 7d 两格。
- */
 export function codexWindowMode(vm: Vm): CodexWindowMode {
   if (!isCodexVm(vm)) return 'standard'
   const evidence = codexWindowEvidence(vm)
   return evidence === 'unconfirmed' ? 'standard' : evidence
 }
 
-/** 已用换算成剩余。上游会给超过 100% 的已用，剩余最少是 0。 */
 export function leftPct(used: number): number {
   return Math.max(0, Math.min(100, 100 - used))
 }
 
-/** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   if (vm.gemini?.auth_method === 'api_key') return []
   const codex = isCodexVm(vm) ? vm.codex_usage : undefined
@@ -210,7 +185,6 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
   return windows
 }
 
-/** GPT 的会话窗口会在请求结束后保留，不能用 session_active 代替在途请求。 */
 export function rackCapacity(vm: Vm) {
   if (!vm.gemini && isCodexVm(vm)) {
     const max = vm.max_concurrency

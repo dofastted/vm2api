@@ -36,12 +36,10 @@ def escaped(data):
 
 CONF_BYTES = (f":{NAME}:M::{escaped(MAGIC)}:{escaped(MASK)}:{QEMU}:POCF\n").encode("ascii")
 PAGE_SIZE = 4096
-# Same search order as systemd binfmt.d and OpenRC's binfmt service; /etc wins.
 BINFMT_DIRS = (Path("/etc"), Path("/run"), Path("/usr/local/lib"), Path("/usr/lib"))
 SYSTEMD_BINFMT = (Path("/usr/lib/systemd/systemd-binfmt"), Path("/lib/systemd/systemd-binfmt"))
 OPENRC_RUN = (Path("/sbin/openrc-run"), Path("/usr/sbin/openrc-run"))
 CONTAINER_MARKERS = (Path("/.dockerenv"), Path("/run/.containerenv"), Path("/run/systemd/container"))
-# x86_64 ELF headers (EXEC and DYN) a competing handler could claim before ours.
 X86_SAMPLES = (MAGIC, MAGIC[:16] + b"\x03" + MAGIC[17:])
 PAGE_HINT = ("Bun (oven-sh/bun#17627) and qemu-user are not supported on 16K/64K page kernels; "
              "boot a 4K-page kernel (Ubuntu: linux-generic instead of linux-generic-64k; "
@@ -107,8 +105,6 @@ def parse_handler(text):
 
 
 def registration_bytes(handler):
-    # The kernel accepts textual \\xNN escapes for binary magic and masks.
-    # Escape every byte so embedded NULs cannot truncate descriptor fields.
     fields = [NAME.encode(), b"M", str(handler.offset).encode(), escaped(handler.magic).encode(),
               escaped(handler.mask).encode(), handler.interpreter.encode(), handler.flags.encode()]
     for delimiter in range(33, 127):
@@ -362,8 +358,6 @@ class Operations:
         return result
 
     def install(self, path, data, mode):
-        # Exclusive creation prevents a file appearing after the initial read
-        # from being overwritten. No privileged shell or shell interpolation.
         program = """
 import os, pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -407,7 +401,6 @@ if p.exists():
         if self.init_system() == "systemd":
             self.run([self.systemd_binfmt(), str(CONF)], privileged=True)
         else:
-            # OpenRC reads the same /etc/binfmt.d file at boot; register it now directly.
             handler = Handler(True, str(QEMU), 0, MAGIC, MASK, "POCF")
             self.run(["tee", str(KERNEL / "register")], privileged=True, data=registration_bytes(handler))
 
@@ -416,7 +409,6 @@ if p.exists():
         return any(line.split("|")[0].strip() == "binfmt" for line in listing.splitlines())
 
     def persistence_ok(self):
-        # systemd-binfmt.service is static and always applies /etc/binfmt.d at boot.
         return self.init_system() != "openrc" or self._openrc_boot_has_binfmt()
 
     def enable_persistence(self):

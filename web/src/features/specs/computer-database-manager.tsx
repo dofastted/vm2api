@@ -38,7 +38,6 @@ const CLEAR_LABEL: Record<ClearTarget, string> = {
   all: '整个共享真机数据库',
 }
 
-/** 系统唯一的共享真机数据库：统计、条目、导入（干跑预览 → 确认）、删除单条 / 按系统清空。 */
 export function ComputerDatabaseManager() {
   const qc = useQueryClient()
   const invalidate = () =>

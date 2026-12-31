@@ -30,12 +30,6 @@ function fmtNum(n: unknown): string {
   return Number.isFinite(v) ? v.toLocaleString() : '—'
 }
 
-/**
- * 测试对话的结果面板：状态头 → 回复正文 → usage → 错误 → 阶段化执行日志。
- * 镜像 index.html `renderVmTestPanel()` 的结果区（3880-3891）。
- *
- * 端点不是流式的，拿到的是一次性的完整结果，所以这里展示的是「回放」而非实时进度。
- */
 export function TestChatResultCard({
   result,
   running,
@@ -47,7 +41,6 @@ export function TestChatResultCard({
 }) {
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const status = result?.status
-  // 仅上游 5xx 才自动诊断；缺 status 的网络错不请求，避免误报槽位故障。
   const shouldDiagnose =
     !!vm &&
     !running &&
@@ -88,8 +81,6 @@ export function TestChatResultCard({
   }
 
   const stages = groupTestChatStages(result.log || [])
-  // level: 'content' 是模型回复正文而非日志。优先用顶层 text（完整 4000 字符），
-  // 回落到 log 里那行（截断到 2000 字符）。
   const contentLine = (result.log || []).find((l) => l.level === 'content')
   const answer = result.text || contentLine?.message || ''
   const usage = result.usage
@@ -273,7 +264,6 @@ function LogRow({
       <span className={cn('whitespace-pre-wrap', LEVEL_CLS[line.level])}>
         {line.message}
       </span>
-      {/* 只有「发起 → 结果」那段是真耗时，其余全挤在同一毫秒，故差值为 0 时不显示 */}
       {elapsed ? (
         <span className='ms-auto shrink-0 text-muted-foreground/60'>
           +{elapsed}ms

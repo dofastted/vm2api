@@ -7,13 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# No new third-party crates: everything below is already in the workspace / Cargo.lock.
-# - vm2-jobs: every loop is a JobRunner task (single-flight, leader-only, stagger, timeout).
-# - vm2-slot: slot records (JsObject), lifecycle commands, kernel-install resume, PG mirror pending deletes,
-#   proxy pool probe verdicts.
-# - vm2-core: role watch for the runner in tests.
-# - parking_lot / tokio / tracing / serde_json: as in the other vm2 crates.
-# - futures-util: bounded concurrent health probes.
 [dependencies]
 futures-util.workspace = true
 parking_lot.workspace = true

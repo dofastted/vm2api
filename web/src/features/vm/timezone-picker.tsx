@@ -19,16 +19,9 @@ type TimezonePickerProps = {
   value: string
   onChange: (value: string) => void
   disabled?: boolean
-  /** 下拉宽度，随宿主容器给（创建弹窗全宽、详情页固定宽）。 */
   className?: string
 }
 
-/**
- * 时区选择：预设下拉 + 「自定义…」输入任意 IANA 名称。
- *
- * 后端只要求 `Intl` 能解析，所以这里不再把选择限制在预设列表里；输入框旁边
- * 回显该时区的当前时刻，无效名称会直接看不到时间，比提交后 400 早一步。
- */
 export function TimezonePicker({
   id,
   value,

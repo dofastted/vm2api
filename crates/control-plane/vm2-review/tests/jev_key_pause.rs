@@ -1,7 +1,3 @@
-//! vm2api#4791: a 429 cools a judge key down for a while (Node 2.0.205 `pauseJevKey`), it does not
-//! retire it for the life of the process; a 401 pause ends on a panel resume, not on a response
-//! that was already in flight.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
@@ -23,7 +19,6 @@ impl MsClock for ManualClock {
     }
 }
 
-/// Answers `first` once, then a passing decision for every asked question.
 struct Judge {
     first: u16,
     calls: AtomicUsize,
@@ -90,12 +85,10 @@ async fn a_429_cools_the_key_down_then_it_is_used_again() {
     assert_eq!(first.reason(), Some(w("unavailable").as_slice()));
     assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
 
-    // Cooling down: the key is skipped.
     let cooling = client.classify_raw(&w("hello two"), Some(&cfg), None).await;
     assert_eq!(cooling.detail(), Some(w("上游限流，冷却中").as_slice()));
     assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
 
-    // After the first cooldown (30 s) the key reviews again.
     clock.0.fetch_add(30_001, Ordering::SeqCst);
     let reviewed = client
         .classify_raw(&w("hello three"), Some(&cfg), None)
@@ -110,8 +103,6 @@ async fn a_401_pause_holds_until_the_panel_resumes_the_key() {
     client.classify_raw(&w("hello one"), Some(&cfg), None).await;
     assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
 
-    // Reviews that were in flight when the 401 came answer afterwards: a 200 and a 429 must not
-    // lift the pause or turn it into a timed cooldown.
     let target = JudgeTarget {
         url: "https://judge.example/v1/systemone".into(),
         api_key: KEY.into(),
@@ -305,8 +296,6 @@ fn the_settings_page_replaces_a_key_through_endpoints() {
         )
     };
 
-    // `model-settings.tsx` sends one row per address; "clear saved" replaces its keys (and the
-    // save re-arms the new targets).
     let (keys, changed) = keys_after(
         r#"{"base_url":"https://judge.example","endpoints":[{"base_url":"https://judge.example","from_base_url":"https://judge.example","api_keys":["sk-judge-test-2"],"append":false},{"base_url":"https://judge-2.example","api_keys":["sk-judge-test-3"],"append":true}]}"#,
     );
@@ -316,7 +305,6 @@ fn the_settings_page_replaces_a_key_through_endpoints() {
         w(r#"["sk-judge-test-2","https://judge-2.example/v1/systemone sk-judge-test-3"]"#)
     );
 
-    // A typed key is added to the saved one unless "clear saved" is ticked.
     let (keys, _) = keys_after(
         r#"{"endpoints":[{"base_url":"https://judge.example","from_base_url":"https://judge.example","api_keys":["sk-judge-test-4"],"append":true}]}"#,
     );

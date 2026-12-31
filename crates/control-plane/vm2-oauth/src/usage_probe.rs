@@ -1,15 +1,3 @@
-//! The official usage probe of one Claude slot: oauth/crs-usage-probe.mjs (all exports) and
-//! oauth/usage-probe.mjs `probeAccount`, plus the `/internal/oauth/usage` branch of
-//! transport/go-worker-client.mjs `callWorkerGet` (CRAG kernel first, in-process OAuth usage fallback).
-//!
-//! [`UsagePorts`] provides the three upstream-facing calls:
-//! the kernel `GET /internal/v1/oauth/usage` over the slot's `kernel.sock` (vm2d, same headers as Node's
-//! `workerRequest`), in-process OAuth usage/profile (the [`crate::refresh::RefreshCoordinator`] single
-//! writer — refresh-first when due, exactly `runSlotOauth`), and the Fable Messages hop through the slot
-//! kernel (`probeFableEntitlement`'s `callRustKernel`).
-//!
-//! Values keep JS semantics (`||`, `??`, `Number()`, `String()`); `None` is `undefined`.
-
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -22,10 +10,8 @@ use crate::usage::{
     norm_usage_percent, usage_fable_presence,
 };
 
-/// Current Max model first; the previous ids are only fallbacks when this one is missing.
 pub const FABLE_TIER_MODELS: [&str; 3] = ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"];
 pub const FABLE_PROBE_MODEL: &str = FABLE_TIER_MODELS[0];
-/// Passive sampling from Messages response headers (no `GET /api/oauth/usage`).
 pub const PASSIVE_HEADER_SOURCE: &str = "messages-headers";
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -53,7 +39,6 @@ fn is_obj(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Object(_)) | Some(Value::Array(_)))
 }
 
-/// `Date.parse(String(x || ''))` as a finite number.
 fn parse_ms(v: Option<&Value>) -> Option<f64> {
     let s = js::str_or_empty(v);
     if s.is_empty() {
@@ -62,7 +47,6 @@ fn parse_ms(v: Option<&Value>) -> Option<f64> {
     js::date_parse(&s).map(|ms| ms as f64)
 }
 
-/// `probeFromPassiveHeaders(unified, nowIso)`; `Value::Null` when no header window has data.
 pub fn probe_from_passive_headers(unified: Option<&Value>, now_iso: &str) -> Value {
     let empty = Value::Object(Map::new());
     let headers = js::get(unified, "headers");
@@ -99,12 +83,10 @@ pub fn probe_from_passive_headers(unified: Option<&Value>, now_iso: &str) -> Val
     })
 }
 
-/// `normUtilization`: rate-limit headers stay 0–1 (or percent when > 1.5).
 pub fn norm_utilization(v: Option<&Value>) -> Option<f64> {
     norm_legacy_mixed(v)
 }
 
-/// `statusFromUtilization`.
 pub fn status_from_utilization(u: Option<f64>) -> Value {
     match u {
         None => Value::Null,
@@ -114,7 +96,6 @@ pub fn status_from_utilization(u: Option<f64>) -> Value {
     }
 }
 
-/// `windowOf(w, scale)`; `header` = the 0–1 / legacy-mixed scale.
 fn window_of(w: Option<&Value>, header: bool) -> Value {
     let Some(w) = w.filter(|w| truthy(Some(w)) && is_obj(Some(w))) else {
         return Value::Null;
@@ -147,7 +128,6 @@ fn fable_scope_name(s: &str) -> bool {
     s.to_lowercase().contains("fable")
 }
 
-/// `parseFableScopedWindow(data)`: the Fable weekly window (7d_oi) of `/api/oauth/usage`.
 pub fn parse_fable_scoped_window(data: &Value) -> Value {
     let direct = js::or(&[
         js::get(Some(data), "seven_day_overage_included"),
@@ -190,7 +170,6 @@ pub fn parse_fable_scoped_window(data: &Value) -> Value {
     Value::Null
 }
 
-/// Lower-cased copy of a header object (`for [k, v] of Object.entries(headers || {})`).
 fn lower_headers(headers: Option<&Value>) -> Map<String, Value> {
     let mut h = Map::new();
     if let Some(Value::Object(m)) = headers {
@@ -201,7 +180,6 @@ fn lower_headers(headers: Option<&Value>) -> Map<String, Value> {
     h
 }
 
-/// `windowFromRateLimitHeaders(headers, prefix)`.
 pub fn window_from_rate_limit_headers(headers: Option<&Value>, prefix: &str) -> Value {
     let h = lower_headers(headers);
     let g = |s: &str| h.get(&format!("anthropic-ratelimit-unified-{prefix}-{s}"));
@@ -214,7 +192,6 @@ pub fn window_from_rate_limit_headers(headers: Option<&Value>, prefix: &str) -> 
     window_of(Some(&Value::Object(w)), true)
 }
 
-/// `parseOAuthUsage(data)`.
 pub fn parse_oauth_usage(data: &Value) -> Value {
     let g = |k: &str| js::get(Some(data), k);
     let extra = js::or(&[g("extra_usage"), g("extraUsage")]).filter(|e| truthy(Some(e)));
@@ -244,7 +221,6 @@ pub fn parse_oauth_usage(data: &Value) -> Value {
     })
 }
 
-/// `isCompleteOAuthUsage(data, parsed)`.
 pub fn is_complete_oauth_usage(data: &Value, parsed: Option<&Value>) -> bool {
     let owned;
     let p = match parsed {
@@ -282,7 +258,6 @@ pub fn is_complete_oauth_usage(data: &Value, parsed: Option<&Value>) -> bool {
         || matches!(g("model_scoped"), Some(Value::Array(_)))
 }
 
-/// `usageScopeMissing(res)`.
 pub fn usage_scope_missing(res: &Value) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     let body = res.get("body");
@@ -296,7 +271,6 @@ pub fn usage_scope_missing(res: &Value) -> bool {
         .is_match(&msg)
 }
 
-/// `parseFableProbe({ status, body, transportError, headers })`.
 pub fn parse_fable_probe(res: &Value) -> Value {
     static TRANSPORT_MSG: OnceLock<Regex> = OnceLock::new();
     static TRANSPORT_TYP: OnceLock<Regex> = OnceLock::new();
@@ -397,12 +371,11 @@ pub fn parse_fable_probe(res: &Value) -> Value {
     })
 }
 
-/// `Number(x || 0)`.
 fn num_or0(v: Option<&Value>) -> f64 {
     if truthy(v) { js::to_number(v) } else { 0.0 }
 }
 
-/// `isFablePlanDenied(fb)`: Fable 403/permission = the plan has no Fable (Pro), not a revoked account.
+/// Fable 403/permission means the plan is Pro, not a revoked account.
 pub fn is_fable_plan_denied(fb: &Value) -> bool {
     static OAUTH: OnceLock<Regex> = OnceLock::new();
     static PERM: OnceLock<Regex> = OnceLock::new();
@@ -434,7 +407,6 @@ fn norm_oi_util(u: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `isInventedFableWindow(fb, quota)`: a 100% 7d_oi written from a 429 leftover without a reset is not Max.
 pub fn is_invented_fable_window(fb: &Value, quota: &Value) -> bool {
     let st = num_or0(js::get(Some(fb), "status"));
     if truthy(js::get(Some(fb), "ok")) {
@@ -455,12 +427,10 @@ pub fn is_invented_fable_window(fb: &Value, quota: &Value) -> bool {
     oi.is_some_and(|o| o >= 1.0) && !truthy(reset)
 }
 
-/// `isFableUnavailablePro(fb, quota)`: only an explicit Fable permission denial proves Pro.
 pub fn is_fable_unavailable_pro(fb: &Value, _quota: &Value) -> bool {
     is_fable_plan_denied(fb)
 }
 
-/// `shouldProbeFable({ fable, quota, storedTier, now })`.
 pub fn should_probe_fable(
     fable: &Value,
     quota: &Value,
@@ -489,7 +459,6 @@ pub fn should_probe_fable(
     true
 }
 
-/// `usageErrorText(probe)`.
 pub fn usage_error_text(probe: &Value) -> String {
     let raw = js::or(&[
         js::get(Some(probe), "usage_error"),
@@ -514,7 +483,6 @@ pub fn usage_error_text(probe: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// `parseUsageRetryAfterMs(headers, body)` (ms, or `None`).
 pub fn parse_usage_retry_after_ms(headers: Option<&Value>, body: Option<&Value>) -> Option<f64> {
     let h = lower_headers(headers);
     let raw = nullish(
@@ -531,7 +499,6 @@ pub fn parse_usage_retry_after_ms(headers: Option<&Value>, body: Option<&Value>)
     Some(if n > 180.0 { n } else { n * 1000.0 })
 }
 
-/// `tierFromFableAttempts(attempts)` → `{ tier, fable }`.
 pub fn tier_from_fable_attempts(attempts: &[Value]) -> Value {
     let mut denied: Option<&Value> = None;
     let mut limited: Option<&Value> = None;
@@ -564,7 +531,7 @@ pub fn tier_from_fable_attempts(attempts: &[Value]) -> Value {
     json!({ "tier": null, "fable": limited.or(denied).or(last).cloned().unwrap_or(Value::Null) })
 }
 
-/// `isOfficialUsageRateLimited(probe)`: official `/usage` 429 is quota-API throttling, not a dead grant.
+/// Official `/usage` 429 is quota-API throttling, not a dead grant.
 pub fn is_official_usage_rate_limited(probe: &Value) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     if !is_obj(Some(probe)) {
@@ -584,7 +551,6 @@ pub fn is_official_usage_rate_limited(probe: &Value) -> bool {
     .is_match(&usage_error_text(probe))
 }
 
-/// `usageProbeBackoffRemainingMs(unified, now)`; 0 = may hop.
 pub fn usage_probe_backoff_remaining_ms(unified: Option<&Value>, now: f64) -> f64 {
     match parse_ms(js::get(unified, "usage_rate_limited_until")) {
         Some(until) if until > now => until - now,
@@ -592,7 +558,6 @@ pub fn usage_probe_backoff_remaining_ms(unified: Option<&Value>, now: f64) -> f6
     }
 }
 
-/// `shouldHopOfficialUsage(unified, { now, hop, force })`: list ticks pass `hop=false`; force skips the 429 backoff.
 pub fn should_hop_official_usage(
     unified: Option<&Value>,
     now: f64,
@@ -608,52 +573,28 @@ pub fn should_hop_official_usage(
     usage_probe_backoff_remaining_ms(unified, now) <= 0.0
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// Orchestration (probeFableEntitlement, probeVmUsage, probeAccount) over ports.
-
-/// What a probe needs to know about the slot (`exec` in Node: `{ vmId, homeDir, oauth, vm }`).
 #[derive(Debug, Clone)]
 pub struct ProbeExec {
     pub vm_id: String,
-    /// `<project>/vms/<id>/cli-home`.
     pub home_dir: std::path::PathBuf,
-    /// The slot record (`vm`).
     pub vm: Value,
 }
 
-/// The upstream-facing side effects of a probe. Every method answers in Node's result shape
-/// (`{ ok, status, body, headers, via, transportError? }`).
 #[async_trait]
 pub trait UsagePorts: Send + Sync {
-    /// `KIN_CRS_MOCK === '1'`.
     fn crs_mock(&self) -> bool {
         false
     }
-    /// `Date.now()`.
     fn now_ms(&self) -> i64 {
         js::now_ms()
     }
-    /// `buildActiveCragUsageExec(exec) != null`: the slot's `kernel.sock` exists and the CRAG v2 kernel is
-    /// active (or `vm.runtime.kernel_socket` is set).
     fn crag_usage_kernel(&self, exec: &ProbeExec) -> bool;
-    /// `GET /internal/v1/oauth/usage` on the slot kernel socket (`workerRequest`: both token headers,
-    /// overall timer); `{ ok, status, body, headers: mergeRateLimitHeaders(publicHeaders(..)), via:
-    /// 'go-worker' }` or the transport failure `{ ok:false, status:0, body:{ error:{ code, message } },
-    /// headers:{}, via:'go-worker', transportError:true }`.
     async fn kernel_usage_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Value;
-    /// Optional `GET /internal/v1/oauth/profile` on the slot kernel socket (unified Bun transport).
-    /// Returns `None` when the host port does not wire the kernel profile endpoint so callers
-    /// fall back cleanly to `slot_oauth(exec, "profile", timeout_ms)`.
     async fn kernel_profile_get(&self, _exec: &ProbeExec, _timeout_ms: u64) -> Option<Value> {
         None
     }
-    /// `runSlotOauth(exec, op, { timeoutMs })` for `usage` / `profile` (refresh-first when due, through
-    /// the single writer). `Value::Null` = Node's `null` (KIN_CRS_MOCK).
     async fn slot_oauth(&self, exec: &ProbeExec, op: &str, timeout_ms: u64) -> Value;
-    /// `probeFableEntitlement`'s `sendProbe` selection: `true` when a CRAG kernel can carry the Messages
-    /// hop (Node: `kernel.sock` exists and CRAG is active). `false` → `{ tier: null, fable: null }`.
     fn fable_hop_available(&self, exec: &ProbeExec) -> bool;
-    /// `callRustKernel({ exec, timeoutMs, identity, body })` → `{ status, body, headers, transportError? }`.
     async fn fable_hop(
         &self,
         exec: &ProbeExec,
@@ -663,7 +604,6 @@ pub trait UsagePorts: Send + Sync {
     ) -> Value;
 }
 
-/// `callWorkerGet(exec, '/internal/oauth/usage', { timeoutMs })` (go-worker-client.mjs:3088-3173).
 pub async fn call_usage_get(ports: &dyn UsagePorts, exec: &ProbeExec, timeout_ms: u64) -> Value {
     if ports.crs_mock() {
         return json!({
@@ -700,9 +640,6 @@ pub async fn call_usage_get(ports: &dyn UsagePorts, exec: &ProbeExec, timeout_ms
     ports.slot_oauth(exec, "usage", timeout_ms).await
 }
 
-/// Prefer the active slot CRAG kernel socket (`GET /internal/v1/oauth/profile` over Bun FetchSession)
-/// so `/api/oauth/profile` shares the exact same TLS/HTTP transport stack as `/api/oauth/usage` and
-/// `/v1/messages`, falling back to `slot_oauth(exec, "profile", ...)` for older kernels or non-CRAG slots.
 pub async fn call_profile_get(ports: &dyn UsagePorts, exec: &ProbeExec, timeout_ms: u64) -> Value {
     if ports.crag_usage_kernel(exec)
         && let Some(mut r) = ports.kernel_profile_get(exec, timeout_ms).await
@@ -722,7 +659,6 @@ pub async fn call_profile_get(ports: &dyn UsagePorts, exec: &ProbeExec, timeout_
     ports.slot_oauth(exec, "profile", timeout_ms).await
 }
 
-/// `probeFableEntitlement({ exec, timeoutMs, identity })` → `{ tier, fable }`.
 pub async fn probe_fable_entitlement(
     ports: &dyn UsagePorts,
     exec: &ProbeExec,
@@ -773,7 +709,6 @@ fn iso_now(ports: &dyn UsagePorts) -> String {
     js::iso_from_ms(ports.now_ms())
 }
 
-/// oauth-identity.mjs `oauthSubscriptionFromProfile(profile, observedAt)`.
 pub fn oauth_subscription_from_profile(profile: &Value, observed_at: i64) -> Value {
     static SEAT: OnceLock<Regex> = OnceLock::new();
     let id = flatten_oauth_identity(profile);
@@ -807,7 +742,6 @@ fn obj_insert_all(out: &mut Map<String, Value>, from: &Value) {
     }
 }
 
-/// `probeVmUsage({ exec, includeFable, timeoutMs, identity })`.
 pub async fn probe_vm_usage(
     ports: &dyn UsagePorts,
     exec: &ProbeExec,
@@ -1096,9 +1030,6 @@ pub async fn probe_vm_usage(
     Value::Object(out)
 }
 
-/// usage-probe.mjs `probeAccount({ exec, vm, includeFable, timeoutMs, identity })`: `probeVmUsage`, then a
-/// separate profile read only when the result has neither `usage_scope_missing` nor `subscription_profile`
-/// (only the CRS mock result lacks it).
 pub async fn probe_account(
     ports: &dyn UsagePorts,
     exec: &ProbeExec,

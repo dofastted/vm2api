@@ -1,9 +1,3 @@
-//! `cluster_nodes` + `cluster_node_direct_links`: SSH-reachable nodes and their direct gate
-//! links. Port of `src/lib/db/repos/cluster-nodes-repo.mjs`. Credentials are encrypted at rest
-//! (`maybeEncrypt`) and only leave through [`ClusterNodesRepo::get_secrets`]; list/get return the
-//! public columns as JSON objects (`{ ...row }`). Edits are optimistic: they apply only while the
-//! caller's `updated_at` is still current (Node's `WHERE id = ? AND updated_at = ?`).
-
 use super::{Committed, committed, committed_if, row_json};
 use crate::Store;
 use crate::error::Result;
@@ -26,7 +20,6 @@ pub struct CreatedBy {
     pub username: Option<String>,
 }
 
-/// Normalized node as the panel passes it to `insert` / `update`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ClusterNodeInput {
     pub id: String,
@@ -51,7 +44,6 @@ pub struct ClusterNodeInput {
     pub created_by: Option<CreatedBy>,
 }
 
-/// `getSecrets(id)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeSecrets {
     pub password: Option<String>,
@@ -60,7 +52,6 @@ pub struct NodeSecrets {
     pub passphrase: Option<String>,
 }
 
-/// One direct link (`{ address, port, token, certSha256 }`; listings drop the token).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DirectLink {
     pub address: String,
@@ -75,13 +66,10 @@ pub struct DirectLink {
     pub cert_sha256: Option<Option<String>>,
 }
 
-/// Process-wide decoded direct-link cache (Node kept one per repo instance; dropped on every
-/// write and on `cluster_node_direct_links` / `cluster_nodes` invalidations).
 type LinkMap = Arc<BTreeMap<String, DirectLink>>;
 
 #[derive(Default)]
 pub struct DirectLinksCache {
-    /// (generation, decoded map).
     inner: parking_lot::RwLock<(u64, Option<LinkMap>)>,
 }
 
@@ -93,7 +81,6 @@ impl DirectLinksCache {
     }
 }
 
-/// `withCreator(row)`.
 fn with_creator(mut m: Map<String, Value>) -> Map<String, Value> {
     let uid = m.shift_remove("created_by_user_id").unwrap_or(Value::Null);
     let uname = m.shift_remove("created_by_username").unwrap_or(Value::Null);
@@ -124,13 +111,11 @@ impl ClusterNodesRepo {
         &self.store.inner.direct_links
     }
 
-    /// `nextUpdatedAt(expected)`: `max(now, expected + 1 ms)`; `None` when unparsable.
     fn next_updated_at(&self, expected: &str) -> Option<String> {
         let prev = parse_date_ms(expected)?;
         Some(iso_from_ms(self.store.now_ms().max(prev + 1)))
     }
 
-    /// `listAsync({ includePlatform, includeCreatedBy })`.
     pub async fn list(
         &self,
         include_platform: bool,
@@ -161,7 +146,6 @@ impl ClusterNodesRepo {
                     m
                 };
                 if include_platform {
-                    // `node.platform = row.platform ?? null` moves the key to the end.
                     let p = node.shift_remove("platform").unwrap_or(Value::Null);
                     node.insert("platform".into(), p);
                 }
@@ -208,7 +192,6 @@ impl ClusterNodesRepo {
         .collect())
     }
 
-    /// `getSecretsAsync(id)` (decrypted).
     pub async fn get_secrets(&self, id: &str) -> Result<Option<NodeSecrets>> {
         let c = self.store.db().hot().await?;
         let Some(r) = c
@@ -228,7 +211,6 @@ impl ClusterNodesRepo {
         }))
     }
 
-    /// `insertAsync(node, now)`.
     pub async fn insert(
         &self,
         node: &ClusterNodeInput,
@@ -271,7 +253,6 @@ impl ClusterNodesRepo {
         Ok(committed(row.map(|r| row_json(&r)), &["cluster_nodes"]))
     }
 
-    /// `updateAsync(id, node, expectedUpdatedAt)`: connection fields + credentials, optimistic.
     pub async fn update(
         &self,
         id: &str,
@@ -313,7 +294,6 @@ impl ClusterNodesRepo {
         ))
     }
 
-    /// `updateLabelAsync(id, label, expectedUpdatedAt)` (credentials untouched).
     pub async fn update_label(
         &self,
         id: &str,
@@ -340,7 +320,6 @@ impl ClusterNodesRepo {
         ))
     }
 
-    /// `removeAsync(id)` (direct link cascades).
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let n = c
@@ -361,7 +340,6 @@ impl ClusterNodesRepo {
         )
     }
 
-    /// `setPlatformAsync(id, platform)`: not a connection edit, `updated_at` stays.
     pub async fn set_platform(&self, id: &str, platform: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let n = c
@@ -409,7 +387,6 @@ impl ClusterNodesRepo {
         Ok(map)
     }
 
-    /// `directLinksAsync()`: node_id → `{ address, port }` (no token).
     pub async fn direct_links(&self) -> Result<BTreeMap<String, DirectLink>> {
         Ok(self
             .links()
@@ -429,12 +406,10 @@ impl ClusterNodesRepo {
             .collect())
     }
 
-    /// `getDirectLinkAsync(id)`: `{ address, port, token, certSha256 }`.
     pub async fn get_direct_link(&self, id: &str) -> Result<Option<DirectLink>> {
         Ok(self.links().await?.get(id).cloned())
     }
 
-    /// `setDirectLinkAsync(id, { address, port, token }, now)`.
     pub async fn set_direct_link(
         &self,
         id: &str,
@@ -459,7 +434,6 @@ impl ClusterNodesRepo {
         Ok(committed((), &["cluster_node_direct_links"]))
     }
 
-    /// `setDirectLinkCertAsync(id, certSha256)`: the pin follows the gate, an address edit keeps it.
     pub async fn set_direct_link_cert(
         &self,
         id: &str,
@@ -475,7 +449,7 @@ impl ClusterNodesRepo {
         Ok(committed((), &["cluster_node_direct_links"]))
     }
 
-    /// Recheck the activation after both pool checkout and row-lock acquisition.
+    /// Recheck activation after both pool checkout and row-lock acquisition.
     pub async fn pin_gate_cert(
         &self,
         id: &str,
@@ -512,7 +486,6 @@ impl ClusterNodesRepo {
         Ok(Some(committed((), &["cluster_node_direct_links"])))
     }
 
-    /// `clearDirectLinkAsync(id)`.
     pub async fn clear_direct_link(&self, id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let n = c

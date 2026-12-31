@@ -1,12 +1,16 @@
 import type { PanelRole } from '@/types/panel-auth'
-import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
+import type { ProxyPoolRow } from '@/types/panel-proxy'
+import type { ProxyAnthropicProbe, VmProxySnap, Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
+import { isCodexVm } from '@/lib/vm-kind'
+import type { GeminiSeats } from '@/features/import/gemini-operations'
 import { anthropicFailureText } from '@/features/proxies/proxy-anthropic'
 import {
   proxyBoundIds,
   proxyIsLocal,
   proxyLabel,
 } from '@/features/proxies/proxy-sort'
+import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
 
 export type ProxyBatchAction =
   'probe' | 'anthropic' | 'geo' | 'enable' | 'disable' | 'delete'
@@ -24,10 +28,6 @@ export type ProxyBatchPermissions = {
   delete: boolean
 }
 
-/**
- * 对齐后端 `vm2-panel/src/acl.rs`：代理池管理接口（测通 / 测 Anthropic / 测地理 / 启停 / 删除）
- * 仅对 admin 开放；super / user 均无代理接口写权限。测 Anthropic 与测通同属 `probe`，不另设权限键。
- */
 export function proxyBatchPermissions(
   role: PanelRole | string | null | undefined
 ): ProxyBatchPermissions {
@@ -44,11 +44,6 @@ export function canUseProxyBatch(
   return p.probe || p.geo || p.toggle || p.delete
 }
 
-/**
- * 探测失败或因连续失败自动下线的代理（不含策略屏蔽与运维手动禁用）。
- * 对齐 `proxy-core` 的 `manual_disable`：手动禁用会把 status 设为 dead 且清空 last_error，
- * 连续探测失败下线则会保留 last_error。
- */
 export function isProxyFailedOrDead(proxy: VmProxySnap): boolean {
   if (proxy.blocked_reason) return false
   if (proxy.status === 'fail') return true
@@ -58,8 +53,16 @@ export function isProxyFailedOrDead(proxy: VmProxySnap): boolean {
   return false
 }
 
-export function isProxyIdleExternal(proxy: VmProxySnap): boolean {
-  return !proxyIsLocal(proxy) && proxyBoundIds(proxy).length === 0
+export function isProxyIdleExternal(
+  proxy: VmProxySnap,
+  gemini?: GeminiSeats | null
+): boolean {
+  return (
+    !proxyIsLocal(proxy) &&
+    proxyBoundIds(proxy).length === 0 &&
+    (gemini !== null || !proxyTakesGemini(proxy)) &&
+    geminiReferences(proxy.id || '', gemini).length === 0
+  )
 }
 
 export type ProxyBatchPartition = {
@@ -67,7 +70,6 @@ export type ProxyBatchPartition = {
   skipped: { proxy: VmProxySnap; reason: string }[]
 }
 
-/** 按操作语义拆分可执行代理与自动跳过代理，避免向不可用或状态已匹配的条目发冗余请求。 */
 export function partitionProxyBatchTargets(
   action: ProxyBatchAction,
   selected: readonly VmProxySnap[]
@@ -119,32 +121,62 @@ export function partitionProxyBatchTargets(
 export type ProxyBatchImpact = {
   boundProxies: number
   totalBoundVms: number
+  accounts: string[]
   localCount: number
 }
 
-/** 汇总批量禁用 / 批量删除对现有绑定槽位与本机直连出口的影响，用于确认弹窗风险提示。 */
+export function codexIds(
+  proxy: ProxyPoolRow,
+  vmById?: ReadonlyMap<string, Vm>
+) {
+  return new Set(
+    proxy.bound_codex_vm_ids ??
+      proxyBoundIds(proxy).filter((id) => {
+        const vm = vmById?.get(id)
+        return vm && isCodexVm(vm)
+      })
+  )
+}
+
 export function summarizeProxyBatchImpact(
-  targets: readonly VmProxySnap[]
+  targets: readonly VmProxySnap[],
+  gemini?: GeminiSeats | null,
+  vmById?: ReadonlyMap<string, Vm>
 ): ProxyBatchImpact {
   let boundProxies = 0
   let localCount = 0
-  const boundVmIds = new Set<string>()
+  const vms = new Map<string, string>()
+  const environments = new Map<string, string>()
   for (const proxy of targets) {
     if (proxyIsLocal(proxy)) localCount += 1
     const ids = proxyBoundIds(proxy)
-    if (ids.length > 0) {
-      boundProxies += 1
-      for (const vmId of ids) boundVmIds.add(vmId)
+    const codex = codexIds(proxy, vmById)
+    const envs = geminiReferences(proxy.id || '', gemini)
+    if (ids.length || envs.length) boundProxies += 1
+    for (const id of ids) {
+      const name = vmById?.get(id)?.name
+      vms.set(
+        id,
+        `${codex.has(id) ? 'Codex' : 'Claude'} · ${name && name !== id ? `${name} (${id})` : id}`
+      )
+    }
+    for (const id of envs) {
+      const name = gemini?.names.get(id)
+      const inactive = gemini?.inactive.get(proxy.id || '')?.includes(id)
+      environments.set(
+        id,
+        `Gemini · ${name && name !== id ? `${name} (${id})` : id}${inactive ? '（已停用，保留绑定）' : ''}`
+      )
     }
   }
   return {
     boundProxies,
-    totalBoundVms: boundVmIds.size,
+    totalBoundVms: vms.size,
+    accounts: [...vms.values(), ...environments.values()],
     localCount,
   }
 }
 
-/** 支持普通单选切换与 Shift+点击区间连选。 */
 export function toggleProxyRangeSelection(
   orderedIds: readonly string[],
   current: ReadonlySet<string>,
@@ -171,15 +203,19 @@ export function toggleProxyRangeSelection(
   return next
 }
 
-/** 快捷勾选：返回当前可见列表中「失败/失效」或「空闲外部代理」的 ID。 */
 export function quickSelectProxyIds(
   visible: readonly VmProxySnap[],
-  kind: 'failed' | 'idle'
+  kind: 'failed' | 'idle',
+  gemini?: GeminiSeats | null
 ): string[] {
-  const predicate =
-    kind === 'failed' ? isProxyFailedOrDead : isProxyIdleExternal
   return visible
-    .filter((proxy) => Boolean(proxy.id) && predicate(proxy))
+    .filter(
+      (proxy) =>
+        Boolean(proxy.id) &&
+        (kind === 'failed'
+          ? isProxyFailedOrDead(proxy)
+          : isProxyIdleExternal(proxy, gemini))
+    )
     .map((proxy) => proxy.id as string)
 }
 
@@ -248,7 +284,6 @@ export type ProxyBatchExecutor = {
   remove: (proxy: VmProxySnap) => Promise<unknown>
 }
 
-/** 单条检测与批量共用同一个请求，避免两处各拼一遍地址。 */
 export function probeProxyAnthropic(id: string) {
   return api<ProxyAnthropicApiResponse>(
     `/api/panel/proxies/${encodeURIComponent(id)}/anthropic-probe`,
@@ -291,14 +326,6 @@ export function proxyDisplayTitle(proxy: VmProxySnap): string {
   return proxyLabel(proxy) || proxy.id || ''
 }
 
-/**
- * 代理批量执行器：
- * - 测通 / 测 Anthropic / 测地理 / 启停：限流并发 3，兼顾速度与单进程控制面负载。
- * - 删除：严格串行（并发 1），逐条解绑槽位、停出口容器并落盘，避免并发写冲突。
- * - 测通返回 HTTP 200 但 `probe.ok === false` 时记为失败并保留勾选，便于直接禁用或删除。
- * - 测 Anthropic 同样是 HTTP 200 + `anthropic.ok === false` 记失败；响应里没有 `anthropic`
- *   不能证明连通，也记失败。它只是信息，失败不意味着代理该被禁用。
- */
 export async function runProxyBatchOperation(opts: {
   action: ProxyBatchAction
   targets: readonly VmProxySnap[]
@@ -421,7 +448,6 @@ export async function runProxyBatchOperation(opts: {
   return finalProgress
 }
 
-/** 汇总页底部提示：失败项保持勾选后能做什么。测 Anthropic 失败不应引导去禁用 / 删除代理。 */
 export function proxyBatchKeepSelectedHint(action: ProxyBatchAction): string {
   if (action === 'probe') {
     return '探测失败或未执行的代理仍保持勾选状态，可直接批量禁用或删除。'

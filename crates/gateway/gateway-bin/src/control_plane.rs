@@ -464,6 +464,34 @@ impl ControlPlaneRuntime {
             }));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
+        {
+            let ps_for_ctx = Arc::clone(&policy_store);
+            let gpt_for_ctx = Arc::clone(&gpt_policy);
+            let _ = wired.dataplane.failover.model_context_window.set(Arc::new(
+                move |family, raw_model, wants_1m| match family {
+                    scheduler_proto::ModelFamily::Claude => {
+                        gateway_upstream::context_limit::resolve_claude_context_window_from_doc(
+                            &ps_for_ctx.claude_doc(),
+                            raw_model,
+                            wants_1m,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Gemini => {
+                        gateway_upstream::context_limit::resolve_gemini_context_window_from_doc(
+                            &ps_for_ctx.gemini_doc(),
+                            raw_model,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Openai => {
+                        gateway_upstream::context_limit::resolve_openai_context_window_from_doc(
+                            &gpt_for_ctx.policy(),
+                            raw_model,
+                        )
+                    }
+                    scheduler_proto::ModelFamily::Other => None,
+                },
+            ));
+        }
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
 
         // 3. Shared `UsageDeps` with `GatewayPriceEngine`, PR #4294 `codex_metrics`, and live
@@ -769,6 +797,11 @@ impl ControlPlaneRuntime {
             .dataplane
             .failover
             .set_siwc_provider(Arc::new(codex_cred.siwc()));
+        wired
+            .dataplane
+            .failover
+            .codex_client()
+            .set_identity_sync(codex_cred.clone());
         let update_degraded = wired.degraded_update_callback();
         let p6_runtime = P6Runtime::new(P6Inputs {
             update_degraded: Arc::clone(&update_degraded),
@@ -2085,6 +2118,24 @@ mod tests {
         bluegreen: bool,
         test: impl AsyncFnOnce(&Arc<ControlPlaneRuntime>, &deadpool_postgres::Object, &str),
     ) {
+        with_leader_runtime(bluegreen, async |cp, sql, schema, wired| {
+            test(cp, sql, schema).await;
+            wired
+                .stop_background_jobs_graceful(Duration::from_secs(2))
+                .await;
+        })
+        .await;
+    }
+
+    async fn with_leader_runtime(
+        bluegreen: bool,
+        test: impl AsyncFnOnce(
+            &Arc<ControlPlaneRuntime>,
+            &deadpool_postgres::Object,
+            &str,
+            &mut WiredGatewayRuntime,
+        ),
+    ) {
         let Some(base) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
@@ -2138,15 +2189,117 @@ mod tests {
         )
         .await;
         handover.set_role(GatewayRole::Leader);
-        test(&cp, &sql, schema.as_str()).await;
-
-        wired
-            .stop_background_jobs_graceful(Duration::from_secs(2))
-            .await;
+        test(&cp, &sql, schema.as_str(), &mut wired).await;
         sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identity_drift_package_updates_only_unlock_after_credential_commit() {
+        use axum::{Extension, body::Body, extract::State};
+        use scheduler_proto::{BootstrapRequest, HealthObserveRequest, Role};
+        use vm2_panel::handlers::{RequestMeta, slots::fleet::put_package};
+        use vm2_slot::jscompat_local::json::JsValue;
+
+        with_leader_runtime(false, async |cp, _, _, wired| {
+            wired.stop_background_jobs_graceful(Duration::from_secs(2)).await;
+            let slots = [
+                ("vm-401", "claude_vm", "anthropic"),
+                ("vm-402", "codex_vm", "openai"),
+            ];
+            let nodes = slots.map(|(id, kind, platform)| {
+                json!({"node_id": id, "node_type": kind, "node_key": format!("{kind}:{id}"), "provider": platform})
+            });
+            cp.engine.bootstrap(BootstrapRequest {
+                controller_epoch: "package".into(),
+                role: Role::Leader,
+                config_snapshot: serde_json::from_value(json!({"nodes": nodes})).unwrap(),
+                ..Default::default()
+            });
+            for (id, kind, platform) in slots {
+                let key = format!("{kind}:{id}");
+                assert!(cp.engine.config_snapshot().get_node(&key).is_some(), "{kind}");
+                assert!(cp.engine.is_node_effectively_schedulable(&key), "{kind}");
+                let home = std::path::Path::new(&cp.vm_store.vms_dir()).join(id).join("cli-home");
+                std::fs::create_dir_all(home).unwrap();
+                let vm = json!({
+                    "id": id, "name": id, "platform": platform, "status": "stopped",
+                    "runtime_type": if platform == "openai" { "host" } else { "docker" }
+                });
+                let JsValue::Object(record) = vm2_slot::json_bridge::from_serde(&vm) else {
+                    unreachable!()
+                };
+                cp.vm_store.write(id, &record).unwrap();
+                cp.engine.observe_health(HealthObserveRequest {
+                    node_key: key.clone().into(),
+                    source: "inference".into(),
+                    http_status: Some(409),
+                    error_code: Some("principal_identity_drift".into()),
+                    ..Default::default()
+                });
+                assert!(cp.engine.identity_drift_locked(&key));
+                let credential = json!({
+                    "platform": platform, "access_token": "fixture-access", "refresh_token": "fixture-refresh"
+                });
+                for (credential, expected, unlock) in [
+                    (Some(json!({"platform": platform})), 400, false),
+                    (None, 200, false),
+                    (Some(credential), 200, true),
+                ] {
+                    let path = format!("/api/panel/vms/{id}/package");
+                    let meta = RequestMeta {
+                        method: "PUT".into(),
+                        raw_url: path.clone(),
+                        path,
+                        search: String::new(),
+                        headers: Default::default(),
+                        remote_addr: None,
+                        encrypted: false,
+                    };
+                    let mut doc = json!({
+                        "type": "vm2api-vm-package", "version": 2, "vm": vm,
+                        "proxy": {"kind": "local"}
+                    });
+                    if let Some(cred) = credential {
+                        doc["credential"] = cred;
+                    }
+                    let resp = put_package(
+                        State(cp.panel_state.clone()),
+                        Extension(meta),
+                        Extension(vm2_panel::auth::AuthContext::master()),
+                        Body::from(doc.to_string()),
+                    ).await;
+                    assert_eq!(resp.status().as_u16(), expected, "{kind}");
+                    assert!(cp.engine.config_snapshot().get_node(&key).is_some(), "{kind}");
+                    assert_eq!(cp.engine.identity_drift_locked(&key), !unlock, "{kind}");
+                    assert_eq!(cp.engine.is_node_effectively_schedulable(&key), unlock, "{kind}");
+                }
+            }
+            wired.sync_topology_now("package_stopped").await.unwrap();
+            for (id, kind, _) in slots {
+                let key = format!("{kind}:{id}");
+                let live = cp.engine.live_snapshot();
+                let node = live.nodes.iter().find(|n| n.node_key.as_str() == key).unwrap();
+                assert_eq!(node.unschedulable_reason.as_deref(), Some("vm_status_stopped"), "{kind}");
+                assert!(!cp.engine.identity_drift_locked(&key), "{kind}");
+                assert!(!cp.engine.is_node_effectively_schedulable(&key), "{kind}");
+                cp.vm_store.patch(id, |vm| {
+                    vm.set("status", "running");
+                    vm2_slot::vm_file::Patch::Mutated
+                }).unwrap().unwrap();
+            }
+            wired.sync_topology_now("package_running").await.unwrap();
+            for (id, kind, _) in slots {
+                let key = format!("{kind}:{id}");
+                let live = cp.engine.live_snapshot();
+                let node = live.nodes.iter().find(|n| n.node_key.as_str() == key).unwrap();
+                assert!(node.enabled, "{kind}");
+                assert!(!cp.engine.identity_drift_locked(&key), "{kind}");
+                assert!(cp.engine.is_node_effectively_schedulable(&key), "{kind} {:?}", node.unschedulable_reason);
+            }
+        }).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

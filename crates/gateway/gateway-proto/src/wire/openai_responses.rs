@@ -2685,9 +2685,18 @@ impl CustomInputStreamState {
                         self.pending.clear();
                     }
                 },
-                3..=5 => {}
+                3..=5 => {
+                    if !ch.is_ascii_hexdigit() {
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
                 6 => {
-                    if let Ok(code) = u16::from_str_radix(&self.pending[2..6], 16) {
+                    if ch.is_ascii_hexdigit()
+                        && let Some(hex) = self.pending.get(2..6)
+                        && let Ok(code) = u16::from_str_radix(hex, 16)
+                    {
                         if !(0xD800..=0xDBFF).contains(&code) {
                             delta.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
                             self.pending.clear();
@@ -2726,11 +2735,28 @@ impl CustomInputStreamState {
                         }
                     }
                 }
-                9..=11 => {}
+                9..=11 => {
+                    if !ch.is_ascii_hexdigit() {
+                        delta.push('\u{FFFD}');
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
                 12 => {
-                    let hi = u16::from_str_radix(&self.pending[2..6], 16).unwrap_or(0);
-                    if let Ok(lo) = u16::from_str_radix(&self.pending[8..12], 16) {
-                        if (0xDC00..=0xDFFF).contains(&lo) {
+                    let hi = self
+                        .pending
+                        .get(2..6)
+                        .and_then(|s| u16::from_str_radix(s, 16).ok());
+                    let lo = if ch.is_ascii_hexdigit() {
+                        self.pending
+                            .get(8..12)
+                            .and_then(|s| u16::from_str_radix(s, 16).ok())
+                    } else {
+                        None
+                    };
+                    if let (Some(hi), Some(lo)) = (hi, lo) {
+                        if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
                             let cp =
                                 0x10000 + (u32::from(hi - 0xD800) << 10) + u32::from(lo - 0xDC00);
                             delta.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
@@ -4923,6 +4949,125 @@ pub fn is_compact_flat_request(directives: &[SystemDirective], items: &[FlatItem
                 return true;
             }
         }
+    }
+    false
+}
+
+pub fn is_compact_json_body(body: &Value) -> bool {
+    let Some(root) = body.as_object() else {
+        return false;
+    };
+    let mut has_compact_sys = false;
+    for sys_key in [
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_instruction",
+    ] {
+        let Some(val) = root.get(sys_key) else {
+            continue;
+        };
+        match val {
+            Value::String(s) => {
+                if is_compact_system_directive_text(s) {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            Value::Array(arr) => {
+                if arr.iter().any(|b| {
+                    b.as_str()
+                        .or_else(|| b.get("text").and_then(Value::as_str))
+                        .is_some_and(is_compact_system_directive_text)
+                }) {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            Value::Object(obj) => {
+                if obj
+                    .get("parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|p| {
+                            p.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_compact_system_directive_text)
+                        })
+                    })
+                {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(Value::String(s)) = root.get("input") {
+        return matches_compact_user_prompt(s, has_compact_sys);
+    }
+
+    let msgs = root
+        .get("messages")
+        .or_else(|| root.get("input"))
+        .or_else(|| root.get("contents"))
+        .and_then(Value::as_array);
+    let Some(msgs) = msgs else {
+        return false;
+    };
+
+    for msg in msgs.iter().rev() {
+        let Some(obj) = msg.as_object() else {
+            if let Some(s) = msg.as_str() {
+                if matches_compact_user_prompt(s, has_compact_sys) {
+                    return true;
+                }
+            }
+            break;
+        };
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+        if matches!(role, "system" | "developer") {
+            continue;
+        }
+        if role != "user" {
+            break;
+        }
+        if let Some(content) = obj.get("content") {
+            match content {
+                Value::String(s) => {
+                    if matches_compact_user_prompt(s, has_compact_sys) {
+                        return true;
+                    }
+                }
+                Value::Array(blocks) => {
+                    for blk in blocks.iter().rev() {
+                        let text = blk.as_str().or_else(|| {
+                            let ty = blk.get("type").and_then(Value::as_str).unwrap_or("text");
+                            matches!(ty, "text" | "input_text")
+                                .then(|| blk.get("text").and_then(Value::as_str))
+                                .flatten()
+                        });
+                        if let Some(t) = text {
+                            if matches_compact_user_prompt(t, has_compact_sys) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
+            for p in parts.iter().rev() {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if matches_compact_user_prompt(t, has_compact_sys) {
+                        return true;
+                    }
+                }
+            }
+        }
+        break;
     }
     false
 }

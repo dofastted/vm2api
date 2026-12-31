@@ -1,8 +1,3 @@
-/**
- * 时区工具。与后端同一套判定：
- * 只接受 `Intl` 能解析的具名 IANA 时区，拒绝 `+09:00` 这类偏移量
- * —— 容器 `TZ` 和 persona `# Environment` 都只认具名时区。
- */
 export function validTimezone(value: unknown): string {
   const zone = String(value ?? '').trim()
   if (!zone || /^[+-]/.test(zone)) return ''
@@ -16,7 +11,6 @@ export function validTimezone(value: unknown): string {
   }
 }
 
-/** 某时区的当前时刻，用于让操作者确认选对了区。无效时区返回空串。 */
 export function zoneNowLabel(zone: unknown, now: number = Date.now()): string {
   const tz = validTimezone(zone)
   if (!tz) return ''
@@ -34,7 +28,6 @@ export function zoneNowLabel(zone: unknown, now: number = Date.now()): string {
   }
 }
 
-/** 时区来源标签：手动钉住 / 跟随代理 / 创建时自动分配。 */
 export const TIMEZONE_SOURCE_LABELS: Record<string, string> = {
   manual: '手动',
   proxy_geo: '跟随代理',

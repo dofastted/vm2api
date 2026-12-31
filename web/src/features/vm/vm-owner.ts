@@ -2,13 +2,11 @@ import type { PanelUser } from '@/types/panel-users'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
 
-/** 是否允许收回进平台池（自建 VM 不可收回）。 */
 export function canReclaimVm(vm: Vm): boolean {
   if (!String(vm.owner_user_id || '').trim()) return false
   return vm.origin !== 'user_created'
 }
 
-/** 列表第三行：有租户才显示，没有租户不占位。 */
 export function rentedMark(
   ownerId: string | null | undefined
 ): '出租中' | null {
@@ -38,7 +36,6 @@ export function resolveOwnerUsername(
   return hit?.username || id
 }
 
-/** 分配下拉：启用中的租户账号。 */
 export function assignableUsers(users: PanelUser[] | undefined): PanelUser[] {
   if (!users?.length) return []
   return users

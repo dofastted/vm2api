@@ -66,7 +66,6 @@ export function VmTestTab(props: VmTestTabProps) {
   )
 }
 
-/** 不依赖 Tabs 上下文的测试面板，详情页 Tab 与弹窗共用。 */
 export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
   const {
     vm,

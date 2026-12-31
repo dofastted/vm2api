@@ -181,7 +181,6 @@ describe('Google system prompt panel', () => {
     expect(html).not.toContain('contents[0]')
     expect(html).not.toContain('.systemPrompt.append')
     expect(html).not.toContain('custom agent')
-    // Both inbound mode and placement sections + wrapper tag MUST NOT be rendered in zero mode
     expect(html).not.toContain('调用方系统提示词处理')
     expect(html).not.toContain('系统提示词注入位置')
     expect(html).not.toContain('data-testid="google-inbound-mode-default"')
@@ -215,7 +214,6 @@ describe('Google system prompt panel', () => {
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
 
-    // Raw JSON for zero mode places all system prompts directly into custom_agent_system_prompt
     expect(
       buildGoogleRawJsonPayload(
         'zero',
@@ -237,7 +235,6 @@ describe('Google system prompt panel', () => {
       },
     })
 
-    // Hidden invalid inbound rules/tags do not block saving in zero mode, but oversized global prompt still does
     expect(
       cragGeminiPromptProblem({
         craggemini_persona_preset: 'zero',
@@ -303,7 +300,6 @@ describe('Google system prompt panel', () => {
         expect(saveProblem, `save ${v.id}`).toBeNull()
       }
     }
-    // Hidden invalid custom agent name does not block saving in official_full mode.
     expect(
       cragGeminiPromptProblem({
         craggemini_persona_preset: 'official_full',
@@ -311,7 +307,6 @@ describe('Google system prompt panel', () => {
       })
     ).toBeNull()
 
-    // Valid custom name renders in zero-mode input, effective hint, and preview callout.
     const customHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -333,7 +328,6 @@ describe('Google system prompt panel', () => {
       'data-testid="google-custom-agent-profile-problem"'
     )
 
-    // Invalid name shows inline error and previews safe fallback coding-agent.
     const invalidHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -351,7 +345,6 @@ describe('Google system prompt panel', () => {
       /data-testid="google-custom-agent-profile-effective"[^>]*>coding-agent<\/code>/
     )
 
-    // Typing and clicking reset propagate through onChange cleanly.
     const onChange = vi.fn()
     const tree = CragGeminiPanel({
       compat: {
@@ -705,7 +698,6 @@ describe('Google system prompt panel', () => {
     expect(badPlacement).toContain('注入位置无效')
     expect(badPlacement).not.toMatch(/crag|antigravity|\bagy\b/i)
 
-    // Default panel separates 内容策略 and 落位通道 with contents active by default
     const defaultHtml = renderToStaticMarkup(
       <CragGeminiPanel compat={{}} onChange={() => {}} />
     )
@@ -722,7 +714,6 @@ describe('Google system prompt panel', () => {
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
 
-    // Switching system_prompt_append <-> contents updates craggemini_system_placement cleanly
     const onChange = vi.fn()
     const appendTree = CragGeminiPanel({
       compat: {
@@ -764,7 +755,6 @@ describe('Google system prompt panel', () => {
       craggemini_system_placement: 'system_prompt_append',
     })
 
-    // Contents preview keeps globalPrompt in .systemPrompt.append and wraps caller in <system_prompt>
     const contentsHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -792,7 +782,6 @@ describe('Google system prompt panel', () => {
   })
 
   it('exposes a configurable system prompt wrapper tag that drives preview + raw JSON and fails safe on invalid or reserved values', () => {
-    // 1. Read path: accepted shapes (bare / angle-bracketed / padded) and safe fallback.
     expect(cragGeminiSystemPromptTagFromCompat(undefined)).toBe('system_prompt')
     expect(cragGeminiSystemPromptTagFromCompat({})).toBe('system_prompt')
     expect(
@@ -822,7 +811,6 @@ describe('Google system prompt panel', () => {
         })
       ).toBe('system_prompt')
     }
-    // Host-reserved tags fail safe case-insensitively.
     for (const reserved of ['identity', 'IDENTITY', 'USER_REQUEST', 'skills']) {
       expect(
         cragGeminiSystemPromptTagFromCompat({
@@ -831,7 +819,6 @@ describe('Google system prompt panel', () => {
       ).toBe('system_prompt')
     }
 
-    // 2. Write path is FAIL-CLOSED: the panel blocks saving invalid / reserved tags.
     expect(
       cragGeminiPromptProblem({
         craggemini_system_prompt_tag: 'custom_instructions',
@@ -866,7 +853,6 @@ describe('Google system prompt panel', () => {
       })
     ).toBeNull()
 
-    // 3. Raw JSON preview reflects the configured tag (and never the retired one).
     const customJson = buildGoogleRawJsonPayload(
       'official_full',
       '',
@@ -883,7 +869,6 @@ describe('Google system prompt panel', () => {
     })
     expect(JSON.stringify(customJson)).not.toContain('attached_system_prompt')
 
-    // 4. Rendered preview + the input control reflect the configured tag.
     const customHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -897,8 +882,6 @@ describe('Google system prompt panel', () => {
     )
     expect(customHtml).toContain('data-testid="google-system-prompt-tag-input"')
     expect(customHtml).toContain('&lt;custom_instructions&gt;')
-    // The caller-system preview layer must carry the configured tag, not the default one. (The
-    // field's own help text legitimately mentions `system_prompt` as the default placeholder.)
     expect(customHtml).toContain(
       '&lt;custom_instructions&gt;\n‹调用方系统提示词›\n&lt;/custom_instructions&gt;'
     )
@@ -910,7 +893,6 @@ describe('Google system prompt panel', () => {
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
 
-    // 5. A reserved tag renders inline feedback AND still previews the safe default wrapper.
     const reservedHtml = renderToStaticMarkup(
       <CragGeminiPanel
         compat={{
@@ -930,7 +912,6 @@ describe('Google system prompt panel', () => {
     )
     expect(reservedHtml).not.toContain('&lt;identity&gt;')
 
-    // 6. Typing into the field writes the raw draft back through onChange.
     const onChange = vi.fn()
     const tree = CragGeminiPanel({
       compat: {
@@ -1008,7 +989,6 @@ describe('Google system prompt panel', () => {
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )
 
-    // Guard against fake toggle + verify switching inboundMode preserves craggemini_system_placement
     const onChange = vi.fn()
     const strictTree = CragGeminiPanel({
       compat: strictWithContentsCompat,
@@ -1034,7 +1014,6 @@ describe('Google system prompt panel', () => {
       craggemini_system_placement: 'contents',
     })
 
-    // Raw JSON reflects contents placement and omits empty <system_prompt> shell under strict_pure
     const contentsJson = buildGoogleRawJsonPayload(
       'official_full',
       'Global note.',

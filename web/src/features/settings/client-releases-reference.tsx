@@ -38,7 +38,6 @@ function formatChannelSummary(
   return parts.join(' · ')
 }
 
-/** 只读 + 手动刷新：显示后端缓存的官方 Claude CLI / Desktop 最新 release 状态。 */
 export function ClientReleasesReference() {
   const queryClient = useQueryClient()
   const query = useQuery(clientReleasesQueryOptions())

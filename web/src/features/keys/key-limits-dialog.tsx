@@ -72,7 +72,6 @@ const CONCURRENCY = [0, 1, 2, 4, 8, 16, 20, 32, 64]
 const REQUESTS = [0, 1000, 5000, 10000, 50000, 100000]
 const RPM = [0, 30, 60, 120, 300, 600]
 const DAYS = [30, 7, 90, 365, 0]
-/** 连续点选合并成一次预览请求。 */
 const PREVIEW_DELAY_MS = 200
 
 const AMOUNT_FIELDS = [
@@ -89,7 +88,6 @@ const WINDOWS: [AmountField, string][] = [
 ]
 export const AMOUNT_ERROR = '金额要填 0 或更大的数字，留空表示不限'
 
-/** 留空 = 不限（0）；写错时返回 null，不能悄悄变成不限。 */
 export function parseAmount(raw: string): number | null {
   const text = raw.trim()
   if (!text) return 0
@@ -106,7 +104,6 @@ function withCurrent(options: number[], current: number): number[] {
 export type KeyLimitsDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 有值 = 编辑。每次打开由调用方换 key 重新挂载，所以只读一次。 */
   initial?: ApiKeyItem | null
   startImage?: boolean
   startName?: string
@@ -119,7 +116,6 @@ export type KeyLimitsDialogProps = {
   vmsReady?: boolean
   vmsError?: boolean
   onRetryVms?: () => void
-  /** 更换用途并新建，沿用当前名称。 */
   onReissue?: (name: string) => void
 }
 
@@ -152,7 +148,6 @@ export function KeyLimitsDialog({
   })
   const [draft, setDraft] = useState(start.draft)
   const [amounts, setAmounts] = useState(start.amounts)
-  /** 字符串 = 还不能保存的原因。 */
   const [policy, setPolicy] = useState<ImagePolicy | string>(
     '正在加载生图模型…'
   )
@@ -175,7 +170,6 @@ export function KeyLimitsDialog({
   }, [scope])
 
   const view = initial ? keyScopeView(initial, isAdmin) : null
-  // 后端不允许普通用户改动带分组池或 Google 的范围。
   const locked =
     !isAdmin &&
     !!initial &&
@@ -216,7 +210,6 @@ export function KeyLimitsDialog({
     enabled: open && editable && settled !== null,
     placeholderData: keepPreviousData,
   })
-  // 只有和当前选择对得上的结果才用来说明范围，旧结果不算。
   const fresh =
     settled === scope && !preview.isPlaceholderData && !preview.isError
       ? preview.data
@@ -224,7 +217,6 @@ export function KeyLimitsDialog({
 
   const scopeChanged = scopeKey(scope) !== scopeKey(start.draft.scope)
   const converting = view?.kind === 'legacy' && scope !== null
-  // 改动已有密钥的范围时，先让人看到增减再允许保存。
   const awaitingChange =
     !!initial && editable && scopeChanged && !scopeIsEmpty(scope) && !fresh
   const dirty =
@@ -369,13 +361,13 @@ export function KeyLimitsDialog({
           text:
             selectedVms.length === 1
               ? `仅可使用 ${selectedVms[0].label}。`
-              : `仅可使用已选的 ${selectedVms.length} 台 VM。`,
+              : `仅可使用已选的 ${selectedVms.length} 个账号。`,
         }
       : {
           tone: 'warn' as const,
           text: pins.length
-            ? '无法确认已选 VM，请重新加载或选择。'
-            : '请先勾选可用 VM。',
+            ? '无法确认已选账号，请重新加载或选择。'
+            : '请先勾选至少一个账号。',
         }
     : locked
       ? {
@@ -593,8 +585,8 @@ export function KeyLimitsDialog({
                         : [
                             {
                               value: 'vm' as const,
-                              title: '可用 VM',
-                              detail: '选择一台或多台同平台的 OAuth 槽位',
+                              title: '指定账号',
+                              detail: '勾选一台或多台同平台的账号槽位',
                             },
                           ]),
                     ]}
@@ -604,24 +596,31 @@ export function KeyLimitsDialog({
                 {pinning ? (
                   <fieldset className='space-y-2'>
                     <legend className='mb-2 text-sm font-medium'>
-                      可用 VM（已选 {pins.length} / {vmOptions.length}）
+                      指定账号（已选 {pins.length} / {vmOptions.length}）
                     </legend>
                     {pins.length > 0 ? (
-                      <Button
-                        type='button'
-                        variant='outline'
-                        size='sm'
-                        onClick={() => patch({ vmPins: [] })}
-                      >
-                        清空选择
-                      </Button>
+                      <div className='flex flex-wrap items-center justify-between gap-2'>
+                        <p className='text-xs text-muted-foreground'>
+                          已限定{' '}
+                          {pins[0].group === 'openai' ? 'OpenAI' : 'Anthropic'}{' '}
+                          平台；如需跨平台请改用「指定范围」。
+                        </p>
+                        <Button
+                          type='button'
+                          variant='outline'
+                          size='sm'
+                          onClick={() => patch({ vmPins: [] })}
+                        >
+                          清空选择
+                        </Button>
+                      </div>
                     ) : null}
                     {vmsError ? (
                       <div
                         role='alert'
                         className='flex items-center gap-2 text-sm'
                       >
-                        可用 VM 加载失败
+                        账号列表加载失败
                         <Button
                           type='button'
                           variant='outline'
@@ -633,18 +632,18 @@ export function KeyLimitsDialog({
                       </div>
                     ) : !vmsReady ? (
                       <p role='status' className='text-sm'>
-                        正在加载可用 VM 列表…
+                        正在加载账号列表…
                       </p>
                     ) : !vmOptions.length ? (
                       <p className='text-sm text-muted-foreground'>
-                        当前归属下没有可用 VM。
+                        当前归属下没有可选账号。
                         {isAdmin ? '可在下方更多设置中更换资源归属。' : ''}
                       </p>
                     ) : (
                       <>
                         <Input
                           type='search'
-                          aria-label='搜索可用 VM'
+                          aria-label='搜索指定账号'
                           placeholder='搜索编号、邮箱或名称'
                           value={vmSearch}
                           onChange={(e) => setVmSearch(e.target.value)}
@@ -656,33 +655,53 @@ export function KeyLimitsDialog({
                                 .toLowerCase()
                                 .includes(vmSearch.trim().toLowerCase())
                             )
-                            .map(({ pin, label }) => (
-                              <label
-                                key={pin.id}
-                                className='flex cursor-pointer items-center gap-2 rounded px-2 py-2 text-sm break-all hover:bg-muted has-checked:bg-select-surface'
-                              >
-                                <input
-                                  type='checkbox'
-                                  name={`${uid}-vm`}
-                                  value={pin.id}
-                                  checked={selectedIds.has(pin.id)}
-                                  disabled={
-                                    pins.length > 0 &&
-                                    pin.group !== pins[0].group
-                                  }
-                                  onChange={() =>
-                                    patch({
-                                      vmPins: selectedIds.has(pin.id)
-                                        ? pins.filter((p) => p.id !== pin.id)
-                                        : [...pins, pin],
-                                    })
-                                  }
-                                />
-                                {label}
-                              </label>
-                            ))}
+                            .map(({ pin, label, status, statusText }) => {
+                              const lockedOut =
+                                pins.length > 0 && pin.group !== pins[0].group
+                              return (
+                                <label
+                                  key={pin.id}
+                                  className={cn(
+                                    'flex items-center gap-2 rounded px-2 py-2 text-sm break-all has-checked:bg-select-surface',
+                                    lockedOut
+                                      ? 'cursor-not-allowed opacity-50'
+                                      : 'cursor-pointer hover:bg-muted'
+                                  )}
+                                >
+                                  <input
+                                    type='checkbox'
+                                    name={`${uid}-vm`}
+                                    value={pin.id}
+                                    checked={selectedIds.has(pin.id)}
+                                    disabled={lockedOut}
+                                    onChange={() =>
+                                      patch({
+                                        vmPins: selectedIds.has(pin.id)
+                                          ? pins.filter((p) => p.id !== pin.id)
+                                          : [...pins, pin],
+                                      })
+                                    }
+                                  />
+                                  <span className='min-w-0 flex-1'>
+                                    {label}
+                                  </span>
+                                  {statusText ? (
+                                    <span
+                                      className={cn(
+                                        'shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium',
+                                        status === 'restricted'
+                                          ? 'bg-[color:var(--status-warn-bg)] text-[color:var(--status-warn)]'
+                                          : 'bg-[color:var(--status-bad-bg)] text-[color:var(--status-bad)]'
+                                      )}
+                                    >
+                                      {statusText}
+                                    </span>
+                                  ) : null}
+                                </label>
+                              )
+                            })}
                           <p className='hidden p-2 text-sm text-muted-foreground only:block'>
-                            没有匹配的 VM
+                            没有匹配的账号
                           </p>
                         </div>
                       </>

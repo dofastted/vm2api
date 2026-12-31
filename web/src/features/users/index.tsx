@@ -68,7 +68,6 @@ import {
 import { UserVmDirectory } from '@/features/users/user-vm-directory'
 import { userVmPageOf, type UsersSearch } from '@/features/users/user-vm-search'
 
-// Mirrors assert_password() in vm2-panel/src/handlers/users.rs.
 const PASSWORD_MIN = 8
 const PASSWORD_MAX = 128
 const USERNAME_PATTERN_SRC = '[A-Za-z][A-Za-z0-9._\\-]{1,31}'
@@ -112,7 +111,6 @@ const route = getRouteApi('/_authenticated/users')
 
 type VmSearchPatch = { page?: number; size?: number; q?: string }
 
-/** Route binding: keeps the tab, page, size and search in the URL. */
 export function UsersRoutePage() {
   const navigate = route.useNavigate()
   const search = route.useSearch()
@@ -689,7 +687,6 @@ function EditUserDialog({
   onClose: () => void
   onDone: () => Promise<unknown>
 }) {
-  // Keyed by user id so the draft resets whenever a different row opens.
   return (
     <Dialog open={!!user} onOpenChange={(next) => !next && onClose()}>
       <DialogContent>
@@ -724,7 +721,6 @@ function EditUserForm({
   const [submitted, setSubmitted] = useState(false)
   const quotaValue = parseQuota(quota)
   const quotaInvalid = quotaValue == null
-  // Only an edited value is sent, so saving other fields never rewrites the limit.
   const initialConcurrency = String(user.concurrency ?? 0)
   const [concurrency, setConcurrency] = useState(initialConcurrency)
   const concurrencyDirty = concurrency !== initialConcurrency

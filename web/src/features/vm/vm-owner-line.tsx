@@ -3,7 +3,6 @@ import type { Vm } from '@/types/panel-vm'
 import { meQueryOptions } from '@/features/auth/queries'
 import { rentedMark } from '@/features/vm/vm-owner'
 
-/** Admin-only。有租户才显示；平台池不占这一格。 */
 export function VmRentedMark({ vm }: { vm: Vm }) {
   const me = useQuery(meQueryOptions())
   if (me.data?.role !== 'admin') return null

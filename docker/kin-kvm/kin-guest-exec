@@ -1,6 +1,4 @@
 #!/bin/sh
-# ssh into the guest as root, then setpriv down to the slot user.
-# Flags: [-u uid[:gid]] [-e K=V]... [-w dir] [-i] [-t] [-d] -- argv...
 set -eu
 
 uid=''
@@ -9,7 +7,6 @@ workdir=''
 interactive=0
 tty=0
 detach=0
-# Accumulated export statements; each -e is quoted at parse time (values may contain newlines).
 env_exports=''
 
 usage() {
@@ -68,17 +65,12 @@ if [ ! -r "$KEY" ]; then
   exit 1
 fi
 
-# Strip SSH transport environment variables so guest shells and CC processes look like local
-# terminal sessions rather than SSH logins.
 inner='unset SSH_CONNECTION SSH_CLIENT SSH_TTY; '
 
-# When dropping from root ssh into a slot uid, clear root's MAIL and seed USER/LOGNAME/HOME
-# from /etc/passwd first so callers omitting -e do not inherit root's environment. Explicit -e wins.
 if [ -n "$uid" ]; then
   inner="${inner}unset MAIL; _pw_u=''; _pw_h=''; if [ -r /etc/passwd ]; then while IFS=: read -r _pn _pp _pu _pg _pc _ph _ps; do if [ \"\$_pu\" = $(posix_quote "$uid") ]; then _pw_u=\$_pn; _pw_h=\$_ph; break; fi; done < /etc/passwd; fi; if [ -n \"\$_pw_u\" ]; then export USER=\"\$_pw_u\" LOGNAME=\"\$_pw_u\"; fi; if [ -n \"\$_pw_h\" ]; then export HOME=\"\$_pw_h\"; fi; "
 fi
 
-# Build the remote script without a pipe so we keep the current shell.
 if [ -n "$env_exports" ]; then
   inner="${inner}${env_exports}"
 fi
@@ -101,7 +93,6 @@ else
 fi
 
 ssh_opts='-i '"$KEY"' -p 2222 -o BatchMode=yes -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o LogLevel=ERROR'
-# Word-split ssh_opts is intentional (fixed tokens).
 # shellcheck disable=SC2086
 set -- $ssh_opts
 if [ "$detach" -eq 1 ]; then
@@ -114,8 +105,6 @@ if [ "$detach" -eq 0 ] && [ "$interactive" -eq 1 ]; then
 fi
 
 run_ssh() {
-  # Foreground commands use the caller's deadline (e.g. official Claude bootstrap).
-  # ConnectTimeout still bounds SSH setup; only detached launch is a short command.
   if [ "$detach" -eq 1 ]; then
     timeout 8 ssh "$@" root@127.0.0.1 "$remote"
   else
@@ -123,7 +112,6 @@ run_ssh() {
   fi
 }
 
-# Capture $? in the else branch: `if ! cmd` makes $? always 0 in then (inverted test status).
 if run_ssh "$@"; then
   exit 0
 else

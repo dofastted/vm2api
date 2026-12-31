@@ -1,24 +1,16 @@
-//! The error shape every CRAG module throws in Node: `Object.assign(new Error(code), { code,
-//! status })`, optionally with `recovery` / `authorityRequestId` / `retryable`. Raw filesystem
-//! errors keep their errno code and no status (Node rethrows them untouched; the panel routes turn
-//! a status-less error into 500 `crag_subscription_failed`).
-
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CragError {
     pub code: String,
-    /// `None` = not a coded failure (raw fs / internal error).
     pub status: Option<u16>,
     pub message: String,
     pub recovery: Option<String>,
     pub authority_request_id: Option<String>,
-    /// `error.retryable` (`None` = not set).
     pub retryable: Option<bool>,
 }
 
 impl CragError {
-    /// `fail(code, status)`.
     pub fn new(code: &str, status: u16) -> Self {
         Self {
             code: code.to_string(),
@@ -29,7 +21,6 @@ impl CragError {
             retryable: None,
         }
     }
-    /// `fail()` = 503 `crag_subscription_unavailable`.
     pub fn unavailable() -> Self {
         Self::new("crag_subscription_unavailable", 503)
     }
@@ -37,7 +28,6 @@ impl CragError {
         self.message = m.to_string();
         self
     }
-    /// A raw error (`error.code` only).
     pub fn raw(code: &str, message: &str) -> Self {
         Self {
             code: code.to_string(),

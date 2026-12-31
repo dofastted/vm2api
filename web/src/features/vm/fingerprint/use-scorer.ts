@@ -3,7 +3,6 @@ import type { Analysis, Output } from '../../../../vendor/dubias/types'
 
 type Response = { id: number; result?: Analysis; error?: string }
 
-/** Keep one verified detector in this tab only. Never race prior edits or an old slot. */
 export function useScorer() {
   const worker = useRef<Worker | null>(null)
   const ticket = useRef(0)

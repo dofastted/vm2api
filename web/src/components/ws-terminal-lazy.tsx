@@ -14,8 +14,6 @@ export type {
   SlashCommand,
 } from '@/components/ws-terminal'
 
-// xterm 约 330 KB（gzip 80 KB）。终端只在少数面板里打开，静态导入会让
-// 虚拟机列表/详情、集群页在首屏就下载它，所以按需加载。
 const LazyWsTerminal = lazy(() =>
   import('@/components/ws-terminal').then((m) => ({ default: m.WsTerminal }))
 )

@@ -1,15 +1,3 @@
-//! Self-contained slot image for cluster nodes (`cluster/slot-image.mjs`, `cluster/tar.mjs`):
-//! the kin-os guest image plus every slot service baked in. The tag carries a content hash of
-//! the payload (`vm2api/kin-slot-<kernel>:<hash12>`, KVM `vm2api/kin-slot-kvm-<kernel>:…`), and
-//! the image is built on the node itself via `POST /build` with a gzip tar context streamed
-//! over SSH, so neither a registry nor node → registry credentials for the payload are needed.
-//!
-//! Which files go into the image (`slotPayload`: kin-kernel + wrapper, cli-node, cc-node, glibc
-//! shim, kin-oauth-auth, kin-egress, the CRAG v2 package, kin-codex-kernel; no kin-worker since
-//! CRAGFIX 12-12, vm2-hostports H-22) is the
-//! packaging layer's knowledge (wrap-cli runtime, CRAG package verification); it reaches this
-//! module through [`SlotPayloadSource`]. Hashing, Dockerfile, tar layout and gzip are here.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +12,6 @@ use vm2_slot::naming::{image_for_kernel, kvm_image_for_kernel, os_spec};
 
 use crate::error::{ClusterError, ClusterResult};
 
-/// One tar entry of the payload (`{ name, src?, body?, mode }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayloadFile {
     pub name: String,
@@ -34,19 +21,14 @@ pub struct PayloadFile {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PayloadData {
-    /// `body`: bytes held in memory (wrapper scripts, manifests).
     Body(Vec<u8>),
-    /// `src`: a file on the control plane, read when hashed / streamed.
     Src(PathBuf),
 }
 
-/// `slotPayload(projectRoot, { runtime, kernel, vm })`: the files of the image, or Node's
-/// `slot_payload_missing` / `slot_payload_invalid` error naming the offending path.
 pub trait SlotPayloadSource: Send + Sync {
     fn slot_payload(&self, runtime: &str, kernel: &str) -> ClusterResult<Vec<PayloadFile>>;
 }
 
-/// `slotDockerfile(baseImage, { runtime })`.
 pub fn slot_dockerfile(base: &str, runtime: &str) -> String {
     if runtime == "kvm" {
         return [
@@ -68,7 +50,6 @@ pub fn slot_dockerfile(base: &str, runtime: &str) -> String {
     .join("\n")
 }
 
-/// `{ ref, base, hash, files, runtime }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotImageSpec {
     pub reference: String,
@@ -78,8 +59,6 @@ pub struct SlotImageSpec {
     pub runtime: &'static str,
 }
 
-/// `fileDigest(file)`: SHA-256 of a payload file, cached by path + size + mtime so preflight and
-/// every link-ready warm do not rehash 100 MB.
 #[derive(Default)]
 pub struct DigestCache {
     map: Mutex<HashMap<PathBuf, (u64, i128, String)>>,
@@ -116,7 +95,6 @@ fn missing(file: &Path, e: &std::io::Error) -> ClusterError {
     )
 }
 
-/// `slotImageSpec(projectRoot, kernel, { runtime })`.
 pub fn slot_image_spec(
     source: &dyn SlotPayloadSource,
     cache: &DigestCache,
@@ -162,7 +140,6 @@ pub fn slot_image_spec(
     })
 }
 
-/// `slotImageAction({ slotPresent, basePresent })`.
 pub fn slot_image_action(slot_present: bool, base_present: bool) -> &'static str {
     if slot_present {
         "skip"
@@ -173,13 +150,10 @@ pub fn slot_image_action(slot_present: bool, base_present: bool) -> &'static str
     }
 }
 
-// ---- tar (cluster/tar.mjs) ---------------------------------------------------------------------
-
 fn octal(n: u64, width: usize) -> String {
     format!("{:0>w$o}\0", n, w = width - 1)
 }
 
-/// `tarHeader({ name, size, mode, type, linkname })` with Node's `Date.now()` as `mtime_s`.
 pub fn tar_header(
     name: &str,
     size: u64,
@@ -222,7 +196,6 @@ pub fn tar_header(
     Ok(h)
 }
 
-/// The build context's tar entries (`slotBuildContext`): the Dockerfile, then the payload.
 pub fn build_context_entries(spec: &SlotImageSpec) -> Vec<PayloadFile> {
     let mut out = vec![PayloadFile {
         name: "Dockerfile".into(),
@@ -233,12 +206,10 @@ pub fn build_context_entries(spec: &SlotImageSpec) -> Vec<PayloadFile> {
     out
 }
 
-/// Where [`write_tar`] puts its bytes.
 pub trait TarSink: Send {
     fn put(&mut self, b: &[u8]) -> impl std::future::Future<Output = ClusterResult<()>> + Send;
 }
 
-/// Plain bytes (`tarBuffer`).
 impl TarSink for Vec<u8> {
     async fn put(&mut self, b: &[u8]) -> ClusterResult<()> {
         self.extend_from_slice(b);
@@ -246,7 +217,6 @@ impl TarSink for Vec<u8> {
     }
 }
 
-/// gzip (level 6) → bounded channel, in pieces of at least 256 KiB.
 pub struct GzChannelSink {
     gz: flate2::write::GzEncoder<Vec<u8>>,
     tx: mpsc::Sender<ClusterResult<Vec<u8>>>,
@@ -269,8 +239,7 @@ impl TarSink for GzChannelSink {
     }
 }
 
-/// `tarStream(entries)`: headers, bytes, 512 padding, then two zero blocks. A source file
-/// shorter than its size at stat time is zero-filled, a longer one cut, like Node.
+/// Streams tar entries; source files shorter than stat size are zero-filled, longer ones truncated.
 pub async fn write_tar<S: TarSink>(
     entries: &[PayloadFile],
     mtime_s: u64,
@@ -332,8 +301,6 @@ async fn pad<S: TarSink>(size: u64, sink: &mut S) -> ClusterResult<()> {
     Ok(())
 }
 
-/// `slotBuildContext(spec)`: tar → gzip (level 6), produced on a task into a bounded channel
-/// (back-pressure from the upload). An error ends the stream with `Err`.
 pub fn spawn_build_context(
     spec: Arc<SlotImageSpec>,
     mtime_s: u64,

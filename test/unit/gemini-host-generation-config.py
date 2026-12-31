@@ -28,8 +28,6 @@ class GenerationConfigTest(unittest.TestCase):
         self.instance.operation_account = lambda *_args, **_kwargs: (10000, None, ((), b""))
         self.forwarded = []
 
-        # Stub only the worker execution boundary; stream_infer, _begin_infer and
-        # _extract_native_turn_body are the production implementations.
         def execute(ctx, _handler):
             self.forwarded.append(copy.deepcopy(ctx["native_body"]))
             return "completed", None

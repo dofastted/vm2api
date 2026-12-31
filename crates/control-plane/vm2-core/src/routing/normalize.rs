@@ -1,8 +1,3 @@
-//! routing.json normalization, ported line by line from Node (`loadRoutingConfig`,
-//! admin/routing-runtime.mjs:1046-1094) and the section normalizers it calls. Each function names its
-//! Node source. Codex is dropped (user decision 12-10): `codex` passes through untouched and
-//! `migrateLegacyOpenAIPolicies` (the only load-time file write) is not ported — see DIFFERENCES.md.
-
 use super::regex_check::assert_safe_tool_description_regex;
 use super::tz::valid_timezone;
 use crate::config::{DEFAULT_MAX_ACCOUNTS_PER_REQUEST, MAX_ACCOUNTS_PER_REQUEST};
@@ -21,8 +16,6 @@ fn s(v: &str) -> Value {
     Value::String(v.to_owned())
 }
 
-/// `Math.max(min, Math.min(max, Math.round(Number(raw))))`, fallback when not finite.
-/// `LIST.includes(v) ? v : default` for string enums.
 fn one_of<'a>(v: Option<&'a str>, allowed: &[&'static str], default: &'static str) -> &'a str {
     match v {
         Some(x) if allowed.contains(&x) => x,
@@ -38,7 +31,6 @@ fn clamp_int(raw: Js<'_>, min: f64, max: f64, fallback: f64) -> f64 {
     js_max(min, js_min(max, math_round(n)))
 }
 
-/// Loaded-document normalization. `Err` carries the inner message Node would throw.
 pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
     if let Some(legacy) = doc.pointer_mut("/codex/ws_limits/warm_target") {
         *legacy = json!(0);
@@ -69,7 +61,6 @@ pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
         Value::Array(_) => return Err("routing config root must be an object".to_owned()),
     };
 
-    // doc.failover = { ...doc.failover, max_accounts_per_request: maxAccountsPerRequest(doc.failover) }
     let failover = root.get("failover");
     let mut next_failover = spread(failover);
     let cap = max_accounts_per_request(failover);
@@ -78,7 +69,6 @@ pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
 
     let ws = normalize_inference_websocket(root.get("websocket"));
     set(root, "websocket", ws);
-    // doc.codex = normalizeCodexRouting(doc.codex): not ported (Codex dropped); left as stored.
     let gemini = normalize_gemini_routing(root.get("gemini"));
     set(root, "gemini", gemini);
     let anthropic = normalize_anthropic_routing(root.get("anthropic"));
@@ -128,7 +118,6 @@ pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Mirror `maxAccountsPerRequest` in core/config.mjs for legacy switch-only configs.
 pub fn max_accounts_per_request(failover: Js<'_>) -> f64 {
     let cap = to_number(prop(failover, "max_accounts_per_request"));
     if is_safe_integer(cap) && cap > 0.0 {
@@ -142,12 +131,9 @@ pub fn max_accounts_per_request(failover: Js<'_>) -> f64 {
     }
 }
 
-/// protocol/codex-route.mjs:75 `normalizeInferenceWebsocket`.
 pub fn normalize_inference_websocket(raw: Js<'_>) -> Value {
     json!({ "enabled": not_false(prop(raw, "enabled")) })
 }
-
-// ---------------------------------------------------------------- gemini (gemini/routing-config.mjs)
 
 const GEMINI_PROTOCOLS: [(&str, &str, bool); 5] = [
     ("google.gemini", "native", true),
@@ -196,7 +182,6 @@ fn normalize_usage_probe_account_ids(raw: Js<'_>) -> Value {
     Value::Array(out)
 }
 
-/// gemini/routing-config.mjs:339 `normalizeGeminiRouting`.
 pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let raw_protocols = prop(src, "protocols").filter(|v| plain_object(Some(v)).is_some());
@@ -397,7 +382,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
 }
 
 fn is_rule_id(id: &str) -> bool {
-    // /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
     let b = id.as_bytes();
     !b.is_empty()
         && b.len() <= 64
@@ -455,7 +439,6 @@ fn normalize_scope_list(raw: Js<'_>) -> Value {
     Value::Array(out)
 }
 
-/// gemini/tool-description-rules.mjs:351 `normalizeGeminiToolDescriptionRules`.
 pub fn normalize_gemini_tool_description_rules(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let enabled = is_true(prop(src, "enabled"));
@@ -522,7 +505,6 @@ fn normalize_acp_mime(raw: &str) -> String {
 }
 
 fn is_safe_body_key(k: &str) -> bool {
-    // /^[A-Za-z0-9_.-]{1,64}$/
     !k.is_empty()
         && k.len() <= 64
         && k.bytes()
@@ -530,7 +512,6 @@ fn is_safe_body_key(k: &str) -> bool {
 }
 
 fn is_safe_mime(m: &str) -> bool {
-    // /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/
     fn part(p: &str, max_rest: usize) -> bool {
         let b = p.as_bytes();
         let ok = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
@@ -575,7 +556,6 @@ fn sanitize_string_list(
     out
 }
 
-/// gemini/agy-acp-spec.mjs:251 `normalizeGeminiAcpOverrides`.
 pub fn normalize_gemini_acp_overrides(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let max = as_num(prop(src, "max_acp_prompt_text_bytes"))
@@ -609,14 +589,10 @@ pub fn normalize_gemini_acp_overrides(raw: Js<'_>) -> Value {
     })
 }
 
-/// gemini/waf-prompt-sanitizer.mjs:3099 `parseLineGlobPattern(pattern).isEmptyMatch` for a non-empty string:
-/// every segment empty ⇔ the pattern is only `*` (any escape or literal adds a character).
 fn glob_is_empty_match(pattern: &str) -> bool {
     pattern.is_empty() || pattern.chars().all(|c| c == '*')
 }
 
-/// Shared by the Gemini WAF (waf-prompt-sanitizer.mjs:3563) and Anthropic brand sanitizer
-/// (anthropic-brand-sanitizer.mjs:337) custom-rule normalizers; they differ only in the id prefix.
 fn normalize_custom_rules(raw: Js<'_>, prefix: &str) -> Value {
     let Some(Value::Array(items)) = raw else {
         return json!([]);
@@ -685,7 +661,6 @@ fn normalize_custom_rules(raw: Js<'_>, prefix: &str) -> Value {
     Value::Array(out)
 }
 
-/// gemini/waf-prompt-sanitizer.mjs:3563 `normalizeGeminiWafSanitizerConfig`.
 pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let ctf = one_of(
@@ -710,12 +685,64 @@ pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- anthropic
-
-pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 970_000;
+pub const LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = DEFAULT_CONTEXT_LIMIT_TOKENS;
 pub const MAX_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 100_000_000;
 
-/// protocol/anthropic-brand-sanitizer.mjs:337 `normalizeAnthropicBrandSanitizerConfig`.
+pub fn normalize_context_limit_config(raw: Js<'_>, legacy_anthropic: Js<'_>) -> Value {
+    let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let legacy_src = legacy_anthropic.filter(|v| plain_object(Some(v)).is_some());
+    let legacy_max = as_num(prop(legacy_src, "max_context_tokens")).and_then(|v| {
+        (is_safe_integer(v) && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v))
+            .then_some(v as u64)
+    });
+
+    if src.is_none() {
+        let (action, threshold_tokens) = match legacy_max {
+            Some(0) => ("off", 0),
+            Some(LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS) | None => {
+                ("block", DEFAULT_CONTEXT_LIMIT_TOKENS)
+            }
+            Some(custom) => ("block", custom),
+        };
+        return json!({
+            "action": action,
+            "threshold_tokens": threshold_tokens,
+        });
+    }
+
+    let threshold_tokens = match as_num(prop(src, "threshold_tokens")) {
+        Some(v)
+            if is_safe_integer(v)
+                && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v) =>
+        {
+            v as u64
+        }
+        _ => match legacy_max {
+            Some(0) => 0,
+            Some(LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS) | None => {
+                DEFAULT_CONTEXT_LIMIT_TOKENS
+            }
+            Some(custom) => custom,
+        },
+    };
+    let default_action = if threshold_tokens == 0 {
+        "off"
+    } else {
+        "block"
+    };
+    let action = one_of(
+        as_str(prop(src, "action")),
+        &["off", "observe", "block", "compress"],
+        default_action,
+    );
+    json!({
+        "action": action,
+        "threshold_tokens": threshold_tokens,
+    })
+}
+
 pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let enabled = is_true(prop(src, "enabled"));
@@ -822,7 +849,6 @@ pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
     Value::Object(obj)
 }
 
-/// protocol/anthropic-brand-sanitizer.mjs:428 `normalizeAnthropicRouting`.
 pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let mut out = spread(src);
@@ -844,7 +870,12 @@ pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
             if is_safe_integer(v)
                 && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v) =>
         {
-            v as u64
+            let n = v as u64;
+            if n == LEGACY_DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS {
+                DEFAULT_CONTEXT_LIMIT_TOKENS
+            } else {
+                n
+            }
         }
         _ => DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS,
     };
@@ -859,8 +890,6 @@ pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     set(&mut out, "thinking_signature_pool", tsp);
     Value::Object(out)
 }
-
-// ---------------------------------------------------------------- pool (pool/pool-scheduler.mjs:102)
 
 fn clamp_number(value: Js<'_>, fallback: f64, min: f64, max: f64) -> f64 {
     if is_nullish(value) || eq_str(value, "") {
@@ -880,7 +909,6 @@ fn session_limit(value: Js<'_>, min: f64) -> Value {
     }
 }
 
-/// pool/pool-scheduler.mjs:102 `normalizePoolRouting`.
 pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
     let mut next = if object_like(pool) {
         spread(pool)
@@ -930,8 +958,6 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
     }
     Value::Object(next)
 }
-
-// ---------------------------------------------------------------- vm (vm/machine-spec.mjs:217)
 
 const VM_MEMORY_OPTIONS: [&str; 9] = ["256m", "512m", "1g", "1536m", "2g", "3g", "4g", "8g", "16g"];
 const VM_KERNELS: [&str; 5] = [
@@ -995,10 +1021,8 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     }
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
-/// `routing.vm.default_computer_os` when absent or legacy/invalid.
 pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
-/// 3-OS emulation is retired: only `"linux"` is valid (`None` otherwise).
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_lower(js_trim(raw?)).as_str() {
         "linux" => Some("linux"),
@@ -1006,7 +1030,6 @@ pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// vm/machine-spec.mjs:217 `normalizeVmConfig`.
 pub fn normalize_vm_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let g = |k: &str| prop(src, k);
@@ -1093,8 +1116,6 @@ pub fn normalize_vm_config(raw: Js<'_>) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- dead slot reap (vm/dead-slot-reaper.mjs:191)
-
 fn as_bool(v: Js<'_>, fallback: bool) -> bool {
     if is_nullish(v) {
         return fallback;
@@ -1118,7 +1139,6 @@ fn clamp_seconds(v: Js<'_>, min: f64, max: f64, fallback: f64) -> f64 {
     if c >= 1.0 { math_round(c) } else { c }
 }
 
-/// vm/dead-slot-reaper.mjs:191 `normalizeDeadSlotReapConfig`.
 pub fn normalize_dead_slot_reap_config(raw: Js<'_>) -> Value {
     let src = if object_like(raw) { raw } else { None };
     let g = |k: &str| match src {
@@ -1132,8 +1152,6 @@ pub fn normalize_dead_slot_reap_config(raw: Js<'_>) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- daily session gate (pool/daily-session-gate.mjs:98)
-
 pub const DAILY_SESSION_TIERS: [&str; 6] =
     ["default", "pro", "max_5x", "max_20x", "team", "enterprise"];
 
@@ -1144,7 +1162,6 @@ fn normalize_limit_int(v: Js<'_>) -> f64 {
     }
 }
 
-/// pool/daily-session-gate.mjs:98 `normalizeDailySessionGate`.
 pub fn normalize_daily_session_gate(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let tier_map = |key: &str| {
@@ -1169,8 +1186,6 @@ pub fn normalize_daily_session_gate(raw: Js<'_>) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- batch group (pool/batch-group.mjs:40)
-
 fn pos_int(v: Js<'_>, fallback: f64, min: f64) -> f64 {
     let n = to_number(v);
     if n.is_finite() && n >= min {
@@ -1184,7 +1199,6 @@ fn or_if_falsy(x: f64, alt: f64) -> f64 {
     if x == 0.0 || x.is_nan() { alt } else { x }
 }
 
-/// pool/batch-group.mjs:40 `mergeBatchGroupConfig`.
 pub fn merge_batch_group_config(raw: Js<'_>) -> Value {
     let src = if object_like(raw) { raw } else { None };
     let g = |k: &str| match src {
@@ -1211,8 +1225,6 @@ pub fn merge_batch_group_config(raw: Js<'_>) -> Value {
         "observe": is_true(g("observe")),
     })
 }
-
-// ---------------------------------------------------------------- redaction (redaction/policy.mjs:102)
 
 const REDACTION_FIELDS: [&str; 8] = [
     "enabled",
@@ -1262,7 +1274,6 @@ fn or_empty_list(v: Js<'_>) -> Js<'_> {
     if truthy(v) { v } else { Some(&EMPTY) }
 }
 
-/// redaction/policy.mjs:102 `normalizeRedaction` (lenient load form, `strict: false`).
 pub fn normalize_redaction(value: Js<'_>) -> Result<Value, String> {
     if is_nullish(value) {
         return Ok(json!({
@@ -1351,8 +1362,6 @@ pub fn normalize_redaction(value: Js<'_>) -> Result<Value, String> {
         "allow": allow,
     }))
 }
-
-// ---------------------------------------------------------------- compatibility (gemini/inbound-system-policy.mjs:121)
 
 pub fn normalize_craggemini_system_placement(v: Js<'_>) -> &'static str {
     let raw = as_str(v).map(|x| js_lower(js_trim(x))).unwrap_or_default();
@@ -1526,6 +1535,40 @@ mod tests {
         assert_eq!(
             explicit_disable["max_context_tokens"],
             json!(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
+        );
+    }
+
+    #[test]
+    fn context_limit_config_migrates_legacy_defaults_and_preserves_custom_values() {
+        assert_eq!(
+            normalize_context_limit_config(None, None),
+            json!({ "action": "block", "threshold_tokens": 970_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(None, Some(&json!({ "max_context_tokens": 1_000_000 }))),
+            json!({ "action": "block", "threshold_tokens": 970_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(None, Some(&json!({ "max_context_tokens": 0 }))),
+            json!({ "action": "off", "threshold_tokens": 0 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(None, Some(&json!({ "max_context_tokens": 850_000 }))),
+            json!({ "action": "block", "threshold_tokens": 850_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(
+                Some(&json!({ "action": "observe", "threshold_tokens": 950_000 })),
+                Some(&json!({ "max_context_tokens": 1_000_000 }))
+            ),
+            json!({ "action": "observe", "threshold_tokens": 950_000 })
+        );
+        assert_eq!(
+            normalize_context_limit_config(
+                Some(&json!({ "action": "compress", "threshold_tokens": 970_000 })),
+                None
+            ),
+            json!({ "action": "compress", "threshold_tokens": 970_000 })
         );
     }
 }

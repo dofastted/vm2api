@@ -26,8 +26,6 @@ def monotonic_holds(sends, upstream, expected_duration=duration):
 
 
 def audit(folder, baseline, *, require_monotonic=False, burst=False):
-    # A burst can pass issued-request checks only. The sustained gates below
-    # remain mandatory even when all short requests have been reconciled.
     expected_duration = (lambda _: 2000) if burst else duration
     out, run, start, events, sends, plan = capture(folder)
     results = [r for r in events if r["ev"] == "result"]
@@ -91,8 +89,6 @@ def audit(folder, baseline, *, require_monotonic=False, burst=False):
         checks["monotonic_holds"] = monotonic_holds(sends, upstream, expected_duration)
     windows = Counter((r["t"] - start) // 60000 for r in sends)
     measure = [(i, t - 300000, *rest) for i, t, *rest in plan[2500:]]
-    # An interrupted aggregate report must fail the load gate without hiding
-    # per-request PG, board, and terminal checks on a drained prefix.
     steady = out / "steady.json"
     collector = json.loads(steady.read_text())["checks"] if steady.is_file() else {}
     gates = {

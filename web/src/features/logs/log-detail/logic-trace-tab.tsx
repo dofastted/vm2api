@@ -180,7 +180,6 @@ function attemptIcon(item: ProviderChainItem, index: number) {
   return Server
 }
 
-/** 纯文本技术时间线，供复制排障。 */
 function formatTimeline(row: UsageLogRow): string {
   const base = Date.parse(row.providerChain[0]?.startedAt ?? '')
   return row.providerChain
@@ -352,7 +351,6 @@ function ToolContinuationsSection({ row }: { row: UsageLogRow }) {
   )
 }
 
-/** 「决策链」：每次上游尝试一张 StepCard（hub LogicTraceTab 的串行分支）。 */
 export function LogicTraceTab({
   row,
   initialExpandedIndex,

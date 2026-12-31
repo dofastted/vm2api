@@ -11,7 +11,7 @@ import {
 } from './time-range'
 
 describe('time range helpers', () => {
-  const now = new Date(2026, 0, 14, 15, 30) // Wednesday
+  const now = new Date(2026, 0, 14, 15, 30)
 
   it('builds an exclusive end for today and this week', () => {
     const today = getQuickTimeRange('today', now)

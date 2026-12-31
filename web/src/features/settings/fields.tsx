@@ -106,7 +106,6 @@ function NumberControl({
     typeof limit === 'number' && limit < base.max
       ? { ...base, max: limit }
       : base
-  // 输入时保留原样（「1.」「空」），离开后按实际值显示。
   const [typing, setTyping] = useState<string | null>(null)
   const problem = store.problem(row.path)
   const value = store.value(row.path)
@@ -177,7 +176,6 @@ function DurationControl({
         onChange={(event) => {
           const next = Number(event.target.value)
           setChosen(next)
-          // 换单位时按框里的数重新算，用户看到的数不变。
           const text = problem?.text ?? saved
           const parsed = parseNumber(text, row, next)
           if (parsed.ok) store.change(row.path, parsed.value)
@@ -194,7 +192,6 @@ function DurationControl({
   )
 }
 
-/** 四根柱子表示请求怎么分到各个账号。 */
 const STRATEGY_BARS: Record<string, readonly number[]> = {
   balanced: [7, 7, 7, 7],
   fill: [14, 9, 0, 0],
@@ -214,7 +211,6 @@ function StrategyGlyph({ bars }: { bars: readonly number[] }) {
   )
 }
 
-/** 单选条：方向键移动，和原生单选一致。 */
 export function Segmented<T extends string | number | boolean | null>({
   label,
   options,
@@ -442,7 +438,6 @@ function RowControl(props: ControlProps<SettingRow>) {
   }
 }
 
-/** 只画设置本身的比例：一条细轨加一个刻度。 */
 const GAUGE = /limit_5h|limit_7d|new_session_ratio|exhaustion_guard_/
 
 const percent = (value: unknown, max: number) =>
@@ -741,7 +736,6 @@ function RowView({
   )
 }
 
-/** 「先打开 X」同一组里只说一次。 */
 export function GroupRows({ group }: { group: SettingGroup }) {
   const store = useSettings()
   const parents = group.rows.map((row) =>
@@ -787,13 +781,11 @@ const groupPaths = (group: SettingGroup) =>
       : [row.path]
   )
 
-/** 详细设置的一组，默认收起，标题上能看出里面有没有未保存的改动。 */
 export function MoreGroup({
   group,
   children,
 }: {
   group: SettingGroup
-  /** 这一组里直接执行的操作。 */
   children?: ReactNode
 }) {
   const store = useSettings()

@@ -16,7 +16,6 @@ import {
 } from './vendor-icons'
 import * as vendorInference from './vendor-inference'
 
-// Vite glob keeps this check inside the browser tsconfig (no node typings).
 const VENDORED = Object.keys(
   import.meta.glob('/public/model-icons/*.svg', { query: '?url' })
 ).map((key) => key.slice(key.lastIndexOf('/') + 1))
@@ -270,13 +269,11 @@ describe('vendor icon files', () => {
       iconFile: null,
     })
 
-    // 依赖 useFillId 且已有同源静态 SVG 的品牌走静态 SVG 兜底，避免拆出独立 useFillId 块
     const metaEntry = getVendorEntry('meta')
     expect(metaEntry.icon).toBeNull()
     expect(metaEntry.iconLoader).toBeNull()
     expect(metaEntry.iconFile?.file).toBe('meta-color.svg')
 
-    // amazon-bedrock 及其 dash 子项优先命中 bedrock-color.svg，不被短前缀 amazon (Aws/Color) 遮蔽
     for (const bedrockSlug of [
       'amazon-bedrock',
       'amazon-bedrock-us',
@@ -312,7 +309,6 @@ describe('vendor icon files', () => {
         createElement(ModelVendorIcon, { modelId: 'amazon-bedrock-us' })
       )
     ).toContain('bedrock-color.svg')
-    // 普通 amazon 走 lazyIcon (Aws/Color)，SSR 阶段先渲染 MonogramIcon 占位而不回退 aws-color.svg
     const amazonMarkup = renderToStaticMarkup(
       createElement(ModelVendorIcon, { modelId: 'amazon' })
     )
@@ -439,7 +435,6 @@ describe('vendor icon files', () => {
     const container = dom.doc.createElement('div')
     const root = createRoot(container as unknown as HTMLElement)
 
-    // 同一挂载实例从占位切换到最终图标：校验自定义尺寸与最终图标对应关系
     await act(async () => {
       root.render(
         createElement(ModelVendorIcon, {
@@ -464,7 +459,6 @@ describe('vendor icon files', () => {
     expect(sparkAfter?.attributes.class).toContain('size-8')
     expect(findNode(container, (n) => n.tagName === 'SPAN')).toBeNull()
 
-    // 并发渲染多行同一模型：只触发一次动态导入，且加载前使用 monogram 占位（不额外发 SVG 请求）
     await act(async () => {
       root.render(
         createElement(
@@ -503,7 +497,6 @@ describe('vendor icon files', () => {
     expect(mistralSvgs[0]?.attributes.class).toContain('size-5')
     expect(mistralSvgs[1]?.attributes.class).toContain('size-6')
 
-    // 失败后回退到 StaticVendorIcon，静态图片也失败时转为固定尺寸 monogram
     await act(async () => {
       root.render(
         createElement(ModelVendorIcon, {
@@ -526,7 +519,6 @@ describe('vendor icon files', () => {
     expect(cohereMonogram?.textContent).toBe('C')
     expect(cohereMonogram?.attributes.class).toContain('size-5')
 
-    // 失败的 Cohere 直接切到成功的 Grok：保持同一错误边界挂载，按 resetKey 恢复渲染
     await act(async () => {
       root.render(
         createElement(ModelVendorIcon, {
@@ -542,7 +534,6 @@ describe('vendor icon files', () => {
     expect(grokSvg).not.toBeNull()
     expect(grokSvg?.attributes.class).toContain('size-7')
 
-    // 切换到纯静态图标厂商时渲染静态 SVG
     await act(async () => {
       root.render(
         createElement(ModelVendorIcon, {

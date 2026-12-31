@@ -16,15 +16,13 @@ hex.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true
-# float_roundtrip: parse JSON numbers exactly like JS `JSON.parse` (default serde_json can be 1 ULP off,
-# which would change stored JSON text such as settings values on rewrite).
+# float_roundtrip: matches JS JSON.parse precision so settings rewrites don't drift by 1 ULP.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 tracing.workspace = true
-# Committed<T> / Invalidation: the write-result type shared by every vm2d service (plan F4).
 vm2-core.workspace = true
 
 [lints]

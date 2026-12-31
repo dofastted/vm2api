@@ -4,15 +4,12 @@ import { ESTIMATE_STATUS_ZH } from '@/lib/vm-usage'
 
 const DAY_MS = 86_400_000
 
-/** 上海时区当天 `YYYY-MM-DD`，与后端 `+8 hours` 分桶同一天界。 */
 export function shanghaiDay(now: number): string {
   return new Date(now + 8 * 3_600_000).toISOString().slice(0, 10)
 }
 
 export type StatsDayPoint = VmUsageStatsDay & {
-  /** `MM-DD`，图表横轴。 */
   label: string
-  /** 当天平均响应；没有带耗时的请求时为 null。 */
   avg_ms: number | null
 }
 
@@ -32,10 +29,6 @@ export type VmStatsSummary = {
   highestRequests: StatsDayPoint | null
 }
 
-/**
- * 把后端的稀疏日桶补成连续 N 天。日均只按「有请求的天」算，
- * 空闲天不计入日均分母。
- */
 export function summarizeUsageStats(
   stats: { days: number; history: VmUsageStatsDay[] } | null | undefined,
   now = Date.now()
@@ -100,11 +93,9 @@ export function summarizeUsageStats(
 export type ProjectionView = {
   remaining: number | null
   total: number | null
-  /** 总额度按哪个窗口推算；算不出时说明原因。 */
   basis: string
 }
 
-/** 预计剩余 5H：后端给数时说清推算依据，给不出时把两条路各自为何不通讲明白。 */
 export function projectionView(
   p: VmWindowProjection | null | undefined,
   live: WindowEstimate | null | undefined,

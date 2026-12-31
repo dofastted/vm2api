@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { shanghaiDay } from '../vm/vm-stats-model'
 import { KeysPage } from './index'
+import { KeyRevealDialog } from './key-reveal-dialog'
 import { KeyStatsDialog } from './key-stats-dialog'
 import { keyStatsQueryOptions } from './queries'
 
@@ -297,6 +298,52 @@ describe('key zero request wording', () => {
     expect(await render(3, 0)).toContain('全部成功')
     expect(await render(3, 1)).toContain('含 1 次失败')
   })
+
+  it('shows ready-to-copy client commands with the created key in KeyRevealDialog', () => {
+    vi.stubGlobal('location', { origin: 'https://gw.example.test' })
+    keysHarness.hooks = { values: [], cursor: 0 }
+    const renderReveal = (tab: 'claude' | 'codex' | 'curl') => {
+      keysHarness.hooks!.values = [tab, false]
+      keysHarness.hooks!.cursor = 0
+      return renderToStaticMarkup(
+        <KeyRevealDialog
+          value={{
+            title: '密钥已创建',
+            name: '办公机',
+            key: 'sk-vm-ready-key-1234',
+          }}
+          onClose={() => undefined}
+        />
+      )
+    }
+    try {
+      const claudeHtml = renderReveal('claude')
+      expect(claudeHtml).toContain('立即接入')
+      expect(claudeHtml).toContain('ANTHROPIC_BASE_URL=https://gw.example.test')
+      expect(claudeHtml).toContain('ANTHROPIC_AUTH_TOKEN=sk-vm-ready-key-1234')
+      expect(claudeHtml).toContain('复制接入命令')
+      expect(claudeHtml).toContain('去日志看请求')
+
+      const codexHtml = renderReveal('codex')
+      expect(codexHtml).toContain('~/.codex/config.toml')
+      expect(codexHtml).toContain('model_provider = &quot;vm2api&quot;')
+      expect(codexHtml).toContain(
+        'base_url = &quot;https://gw.example.test/v1&quot;'
+      )
+      expect(codexHtml).toContain('env_key = &quot;VM2API_KEY&quot;')
+      expect(codexHtml).toContain('wire_api = &quot;responses&quot;')
+      expect(codexHtml).toContain('export VM2API_KEY=sk-vm-ready-key-1234')
+
+      const curlHtml = renderReveal('curl')
+      expect(curlHtml).toContain('Authorization: Bearer sk-vm-ready-key-1234')
+      expect(curlHtml).toContain(
+        '&quot;model&quot;: &quot;claude-sonnet-5&quot;'
+      )
+    } finally {
+      keysHarness.hooks = null
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 describe('keys destructive confirmations', () => {
@@ -407,7 +454,6 @@ describe('keys destructive confirmations', () => {
       pendingDialog?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Per-row pending on key-1 (reset-quota) keeps key-1 locked while key-3 remains enabled
       expect(
         keysHarness.buttonClicks.find(
           (b) => b.ariaLabel === '编辑密钥 Prod Key'
@@ -419,7 +465,6 @@ describe('keys destructive confirmations', () => {
         )?.disabled
       ).toBe(false)
 
-      // Settle key-1 reset-quota normally, then test concurrent key-1 + key-2 copy with out-of-order completion
       keysHarness.pendingPredicate = null
       const resetMut = keysHarness.mutations.find((m) =>
         String(m.options.mutationFn).includes('reset-quota')
@@ -454,7 +499,6 @@ describe('keys destructive confirmations', () => {
         return Promise.resolve({ ok: true }) as never
       })
 
-      // Trigger concurrent copy on key-1 (A) and key-2 (B) while key-3 (C) stays idle
       keysHarness.buttonClicks
         .find((b) => b.ariaLabel === '复制密钥 Prod Key')
         ?.onClick?.()
@@ -484,7 +528,6 @@ describe('keys destructive confirmations', () => {
         )?.disabled
       ).toBe(false)
 
-      // Complete B (key-2) BEFORE A (key-1): B unlocks, C stays unlocked, A stays locked
       d2.resolve({ key: 'sk-vm-staging' })
       await new Promise((r) => setTimeout(r, 0))
       await new Promise((r) => setTimeout(r, 0))
@@ -506,7 +549,6 @@ describe('keys destructive confirmations', () => {
         )?.disabled
       ).toBe(true)
 
-      // Complete A (key-1): A unlocks
       d1.resolve({ key: 'sk-vm-prod' })
       await new Promise((r) => setTimeout(r, 0))
       await new Promise((r) => setTimeout(r, 0))

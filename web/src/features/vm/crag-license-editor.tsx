@@ -11,15 +11,6 @@ import { Textarea } from '@/components/ui/textarea'
 import { CragHostSubscription } from './crag-host-subscription'
 import { cragSubscriptionErrors } from './crag-subscription-errors'
 
-/**
- * 错误码 → 文案，一码一句。宿主订阅（按槽位计）的错误码来自
- * `cragSubscriptionErrors`，这里只写本槽授权与设备授权独有的码。
- *
- * 三类兑换冲突必须可区分：
- * - `host_redeem_conflict`：订阅兑换码已在别的宿主机兑换
- * - `license_redeem_conflict`：设备兑换码已绑定另一台设备
- * - `payload_key_conflict`：内核版本（CRAG 包）冲突
- */
 const licenseMessages: Record<string, string> = {
   ...cragSubscriptionErrors,
   license_required:
@@ -51,7 +42,6 @@ const licenseMessages: Record<string, string> = {
     '此槽不支持该授权方式。设备兑换码需要本机 Linux Docker 槽。',
 }
 
-/** 宿主侧授权文件有效不代表虚拟机内已同步；这里只报同步状态，不替内核下结论。 */
 const guestSyncMessages: Record<
   NonNullable<CragLicenseResponse['guest_sync']>['state'],
   string

@@ -1,11 +1,5 @@
-//! SSH auth plan (`cluster/ssh-auth.mjs`, Tabby's `authMethodSelection.ts`).
-//!
-//! The server's remaining methods after each failure decide what is tried next; a configured
-//! method the server does not allow is never offered (a password is never sent to a key-only
-//! server). Driven by [`AuthPlan::next`] exactly like ssh2 drives `authHandler(methodsLeft,
-//! partialSuccess, next)`.
+//! Never offer a configured method the server's remaining methods disallow (e.g. password to key-only).
 
-/// One configured method.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthMethod {
     PublicKey {
@@ -13,12 +7,10 @@ pub enum AuthMethod {
         passphrase: Option<String>,
     },
     Password(String),
-    /// Every prompt is answered with the password.
     KeyboardInteractive(String),
 }
 
 impl AuthMethod {
-    /// ssh2 / RFC 4252 method name.
     pub fn kind(&self) -> &'static str {
         match self {
             AuthMethod::PublicKey { .. } => "publickey",
@@ -28,18 +20,15 @@ impl AuthMethod {
     }
 }
 
-/// Stored credentials (`{ username, authType, password, privateKey, passphrase }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
-    /// `key` or `password`.
     pub auth_type: String,
     pub password: Option<String>,
     pub private_key: Option<String>,
     pub passphrase: Option<String>,
 }
 
-/// `createAuthHandler(creds)` as a state machine.
 #[derive(Clone, Debug)]
 pub struct AuthPlan {
     remaining: Vec<AuthMethod>,
@@ -71,14 +60,12 @@ impl AuthPlan {
         }
     }
 
-    /// One `authHandler(methodsLeft, partialSuccess, next)` call; `None` = `next(false)`.
     pub fn next(
         &mut self,
         methods_left: Option<&[String]>,
         partial_success: bool,
     ) -> Option<AuthMethod> {
         if self.started {
-            // updateAuthPlanAfterFailure: partial-success fallbacks are `() => null` here.
             let _ = partial_success;
             self.allowed = methods_left.map(<[String]>::to_vec).unwrap_or_default();
         } else {

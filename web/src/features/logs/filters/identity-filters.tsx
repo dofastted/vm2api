@@ -36,7 +36,6 @@ function SessionIdInput({
   const [open, setOpen] = useState(false)
   const [term, setTerm] = useState('')
   const draft = value ?? ''
-  // 300ms 去抖：每次按键都打后端没有意义，前缀匹配也至少要 2 个字符。
   useEffect(() => {
     const id = setTimeout(() => setTerm(draft.trim()), 300)
     return () => clearTimeout(id)

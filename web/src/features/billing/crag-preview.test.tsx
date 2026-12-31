@@ -145,7 +145,6 @@ describe('CRAG draft boundary', () => {
       { plan_columns: 3, orders_position: 'side' },
       { card_density: 'compact', show_monthly_price: false },
       { featured_sku: 'quarter', featured_label: '最超值' },
-      // 取值非法与未知键都交 normalizeLayout 兜底，不该让草稿整条失效。
       { plan_columns: 9 },
       { orders_position: 'float' },
       { hero_video: 'x' },

@@ -1,19 +1,9 @@
-//! The Claude model catalog for `GET /v1/models` (protocol/models.mjs:109 `gatewayModelCatalog` for a
-//! non-OpenAI group, :408 `listOfficialModels`, :345 `buildAnthropicParityModelEntry`, :297
-//! `formatAnthropicParityCapabilities`, model-policy.mjs:1116 `getPolicyCatalogIds`, :1123
-//! `filterPublicModelIds`, models.mjs:123 `isCatalogModelId`).
-//!
-//! The listing is a pure function of the model-policy document (`catalog_mode` `policy_only`, the
-//! default and the only mode with a non-empty catalog without a worker feed); `worker_only` lists the
-//! worker-reported ids, which the caller passes in.
-
 use super::model_policy::ModelPolicy;
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::json::num;
 use vm2_core::jscompat_local::string::js_lower;
 use vm2_core::jscompat_local::value::{to_js_string, to_number, truthy};
 
-/// models.mjs:123 `isCatalogModelId(id)`.
 pub fn is_catalog_model_id(s: &str) -> bool {
     if s.ends_with('-') || s.ends_with('.') {
         return false;
@@ -50,7 +40,6 @@ pub fn is_catalog_model_id(s: &str) -> bool {
     s.split('-').count() >= 3
 }
 
-/// model-policy.mjs:1116 `getPolicyCatalogIds({ enabledOnly })` (object key order).
 pub fn policy_catalog_ids(policy: &ModelPolicy, enabled_only: bool) -> Vec<String> {
     policy
         .doc()
@@ -90,7 +79,6 @@ pub fn canonical_worker_id(id: &str) -> &str {
         .map_or(id, |(canonical, _)| *canonical)
 }
 
-/// model-policy.mjs:1123 `filterPublicModelIds(workerIds)`.
 pub fn filter_public_model_ids(policy: &ModelPolicy, worker_ids: &[String]) -> Vec<String> {
     let mode = policy
         .doc()
@@ -117,7 +105,6 @@ pub fn filter_public_model_ids(policy: &ModelPolicy, worker_ids: &[String]) -> V
 
 const PARITY_EFFORT_ORDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// `normalizeParityEfforts(list)`.
 fn normalize_parity_efforts(list: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in list {
@@ -139,7 +126,6 @@ fn normalize_parity_efforts(list: &[Value]) -> Vec<String> {
     out
 }
 
-/// `readThinkingTypeSupported(spec, key)`.
 fn thinking_type_supported(spec: &Value, key: &str) -> bool {
     match spec {
         Value::Array(a) => a.iter().any(|v| {
@@ -159,7 +145,6 @@ fn thinking_type_supported(spec: &Value, key: &str) -> bool {
     }
 }
 
-/// models.mjs:297 `formatAnthropicParityCapabilities(caps, { supportedEfforts, thinkingTypes })`.
 pub fn format_parity_capabilities(
     caps: &Value,
     supported_efforts: Option<&[Value]>,
@@ -245,13 +230,10 @@ fn positive(v: Option<&Value>) -> Option<f64> {
     (n.is_finite() && n > 0.0).then_some(n)
 }
 
-/// `a ?? b` over property reads.
 fn coalesce<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     vals.iter().copied().flatten().find(|v| !v.is_null())
 }
 
-/// Resolve a `{ "supported": bool }` Anthropic `/v1/models` parity feature entry while preserving
-/// any explicit nested object or flat boolean override stored in `caps`.
 fn resolve_parity_feature(
     raw: &Map<String, Value>,
     nested_key: &str,
@@ -271,7 +253,6 @@ fn resolve_parity_feature(
     json!({ "supported": default })
 }
 
-/// models.mjs:345 `buildAnthropicParityModelEntry(meta)`.
 pub fn build_parity_entry(m: &Map<String, Value>) -> Value {
     let id = vm2_core::jscompat_local::string::js_trim(&if truthy(m.get("id")) {
         to_js_string(m.get("id"))
@@ -389,7 +370,6 @@ pub fn build_parity_entry(m: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
-/// models.mjs:408 `listOfficialModels()` with the catalog cache `source` and worker ids.
 pub fn list_official_models(
     policy: &ModelPolicy,
     worker_ids: &[String],

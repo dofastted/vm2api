@@ -45,7 +45,6 @@ function decode(raw){
  return text
 }
 const build=templates(fixture)
-// Recheck at the send point after body assembly and filesystem checks.
 function fire(i,due,monoDue){
  const {id,profile,sid,path,h,body,bytes,turn,stream}=build(i)
  const port=Number(base)+(i%2)

@@ -23,9 +23,6 @@
     overscroll-behavior-y: none;
     color-scheme: light;
     accent-color: var(--primary);
-    /* Inter 的 SF 化字形集：cv01 直角 1，cv03 开口 6/9，cv04 带尾 l，
-       ss01 单层 a/g。这几个是 Inter 与 SF 差异最大的字符，开了之后
-       数字密集的运维表格读起来更接近 Apple 工具。 */
     font-feature-settings:
       'cv01' 1,
       'cv03' 1,
@@ -41,7 +38,6 @@
     overscroll-behavior-y: none;
   }
 
-  /* 字段字形：度量走等宽数字，身份走等宽，标签走 sans。 */
   .field-host {
     font-family:
       ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -62,15 +58,13 @@
     font-feature-settings: 'tnum' 1;
   }
 
-  /* Override Radix scroll locking on desktop to keep sticky headers stable;
-     preserve scroll locking on <md so drawers/dialogs don't scroll the page behind. */
+  /* Override Radix scroll lock on desktop to keep sticky headers stable; preserve lock on <md. */
   @media (min-width: 768px) {
     body[data-scroll-locked] {
       overflow: unset !important;
     }
   }
 
-  /* Cursor pointer for buttons */
   button:not(:disabled),
   [role='button']:not(:disabled) {
     cursor: pointer;
@@ -85,7 +79,6 @@
     -webkit-text-security: none;
   }
 
-  /* Prevent focus zoom on mobile devices */
   @media screen and (max-width: 767px) {
     input,
     select,
@@ -114,18 +107,13 @@
 }
 
 @utility no-scrollbar {
-  /* Hide scrollbar for Chrome, Safari and Opera */
   &::-webkit-scrollbar {
     display: none;
   }
-  /* Hide scrollbar for IE, Edge and Firefox */
-  -ms-overflow-style: none; /* IE and Edge */
-  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
-/* 发丝分隔线。Retina 上真正的 0.5px——border 做不到，1px 在 2x 屏上是
-   两个物理像素，看起来比 Apple 工具里的线粗一倍。用伪元素 + scaleY
-   压到半像素，非 Retina 屏自动回落到 1px。 */
 @utility hairline-t {
   position: relative;
   &::before {
@@ -144,24 +132,17 @@
   }
 }
 
-/* 卡底工具条的分隔线要退到圆角内侧，否则线的两端贴着 10px 圆角的外缘，
-   在放大截图里看得出「线比卡宽」。 */
 @utility hairline-inset {
   &::before {
     inset-inline: 0.5rem;
   }
 }
 
-/* 量表槽：凹陷来自顶部一道内阴影，不是把整块压暗。压暗在暗色端会撞到
-   页面底色（实测对比度只剩 1.09），内阴影在任何底色上都成立。 */
 @utility track-recessed {
   background: var(--track);
   box-shadow: inset 0 0.5px 1px oklch(0 0 0 / 22%);
 }
 
-/* 满档标尺的 45° 斜纹。「封顶」是状态不是程度：只靠红色在灰度截图与色觉
-   差异下会和 warn 混成一档，纹理让它独立成立。条纹用前景色低 alpha，
-   跟着明暗主题走，不写死黑白。 */
 @utility meter-capped {
   background-image: repeating-linear-gradient(
     45deg,
@@ -174,7 +155,6 @@
   @apply after:pointer-events-none after:absolute after:inset-s-0 after:bottom-0 after:hidden after:h-32 after:w-full after:rounded-b-2xl after:bg-[linear-gradient(180deg,transparent_10%,var(--background)_70%)] md:after:block;
 }
 
-/* styles.css */
 .CollapsibleContent {
   overflow: hidden;
 }
@@ -203,12 +183,6 @@
   }
 }
 
-/* ── 设置页动效配置 ──────────────────────────────────────────────
-   Operate 面：动效只服务反馈 / 状态 / 连续性，不做装饰。
-   - --ease-out-expo：所有「到位」动作共用的减速曲线
-   - 面板切换 240ms（routine state change 档）
-   - 保存条入场 320ms（这是本页唯一被授权的焦点动效）
-   退出一律直接卸载（exit 比 enter 快的极限情况）。 */
 :root {
   --app-header-height: 3.25rem;
   --motion-fast: 120ms;
@@ -226,8 +200,6 @@
   }
 }
 
-/* 手机底部导航的高度（含安全区）。导航没挂上、正在输入或屏幕够宽时是 0。
-   贴着屏幕底边的东西都从 --bottom-inset 往上排，不自己写安全区。 */
 :root {
   --mobile-nav-h: 0px;
   --bottom-inset: env(safe-area-inset-bottom, 0px);
@@ -239,8 +211,6 @@
   }
 }
 
-/* 手机上的电脑版：左下角有「切回手机版」（back-to-mobile.tsx）。侧栏底部让出它的位置；
-   侧栏收起时它压在正文上，就由正文让。 */
 :root[data-phone='desktop'] {
   & [data-slot='sidebar-inner'] {
     padding-bottom: var(--phone-switch-h);
@@ -250,8 +220,6 @@
   }
 }
 
-/* 切换 tab：内容轻微上浮进场。位移只有 6px——盯一天的工作面，
-   动效要能被感知为「换了一页」，但不能大到打断视线。 */
 @keyframes settings-pane-in {
   from {
     opacity: 0;
@@ -266,8 +234,6 @@
   animation: settings-pane-in var(--motion-base) var(--ease-out-expo) both;
 }
 
-/* 未保存更改的浮条：从视口底部滑入。带 2% 的过冲由曲线本身完成，
-   不用 bounce。 */
 @keyframes save-bar-in {
   from {
     opacity: 0;
@@ -282,7 +248,6 @@
   animation: save-bar-in var(--motion-slow) var(--ease-out-expo) both;
 }
 
-/* Star 提示的剩余时间条：时长由组件用 animation-duration 写入，和自动隐藏计时同源。 */
 @keyframes countdown-shrink {
   from {
     transform: scaleX(1);
@@ -296,9 +261,6 @@
   animation: countdown-shrink linear both;
 }
 
-/* ── 系统提示词页动效配置 ──────────────────────────────────────────
-   Operate 面：滑动指示器 + 层叠预览入场 + 按需展开手风琴。
-   所有位移 ≤6px，统一 --ease-out-expo；降噪偏好下仅保留状态切换，不位移。 */
 @keyframes prompt-pane-in {
   from {
     opacity: 0;
@@ -341,9 +303,6 @@
   animation: prompt-json-in 220ms var(--ease-out-expo) both;
 }
 
-/* ── 日志页实时流式入场与终态高亮动效 ───────────────────────────────
-   入场淡入/微位移挂在内层元素（[data-logs-row-inner]），不触碰外层虚拟列表
-   定位用的 translateY；高亮使用 ::after 覆盖层，不与行背景色冲突。 */
 @keyframes logs-live-enter {
   from {
     opacity: 0;
@@ -387,7 +346,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  /* 保留「出现」这个状态事实，去掉位移。opacity 直达终值。 */
   .animate-settings-pane-in,
   .animate-save-bar-in,
   .animate-countdown-shrink,
@@ -403,10 +361,6 @@
   }
 }
 
-/* ── 欢迎页（公开落地页）────────────────────────────────────────
-   落地页：中性黑白主色、1rem 圆角、蓝紫点缀。
-   只在 .welcome-theme 作用域内覆盖 token，控制台本身的绿色主题不动；
-   独立登录页（#/login）也套这个类。 */
 .welcome-theme {
   --radius: 1rem;
   --background: oklch(1 0 0);
@@ -475,7 +429,6 @@
 .welcome-scale-in {
   animation: welcome-scale-in 0.6s var(--ease-out-expo) both;
 }
-/* Reveal 未进视口前先藏起来；进视口后挂上动画类。 */
 .welcome-reveal-pending {
   opacity: 0;
 }
@@ -489,7 +442,6 @@
   }
 }
 
-/* Logs Table Appearance: Font Sizes & Scoped Themes */
 [data-logs-table] {
   --logs-font-body: 12px;
   --logs-font-mono: 11.5px;

@@ -326,29 +326,43 @@ impl GatewayAuthStore {
         token_hash: &str,
         now_ms: u64,
     ) -> PanelSessionLookup {
-        let client = match self.db.pool().get().await {
-            Ok(c) => c,
-            Err(err) => {
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = match tokio::time::timeout_at(deadline, self.db.pool().get()).await {
+            Ok(Ok(c)) => crate::db::InUse::new(c),
+            Ok(Err(err)) => {
                 tracing::warn!(error = %err, "panel session PG fallback pool error");
                 return PanelSessionLookup::Miss;
             }
+            Err(_) => {
+                tracing::warn!("panel session PG fallback pool checkout timed out");
+                return PanelSessionLookup::Miss;
+            }
         };
-        let row = match client
-            .query_opt(
+        let row = match tokio::time::timeout_at(
+            deadline,
+            client.query_opt(
                 "SELECT username, role, user_id, buyer_json, \
                         ROUND(EXTRACT(EPOCH FROM expires_at) * 1000)::BIGINT AS exp_ms, \
                         (expires_at > NOW()) AS active \
                  FROM panel_sessions \
                  WHERE token_hash = $1",
                 &[&token_hash],
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(err) => {
+            Ok(Ok(r)) => {
+                drop(client.release());
+                r
+            }
+            Ok(Err(err)) => {
                 if err.code().map(|c| c.code()) != Some("42P01") {
                     tracing::warn!(error = %err, "panel session PG fallback query failed");
                 }
+                return PanelSessionLookup::Miss;
+            }
+            Err(_) => {
+                tracing::warn!("panel session PG fallback query timed out");
                 return PanelSessionLookup::Miss;
             }
         };
@@ -387,22 +401,26 @@ impl GatewayAuthStore {
         &self,
         username: &str,
     ) -> Result<Option<PanelUserRow>, StoreError> {
-        let client = self
-            .db
-            .pool()
-            .get()
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, self.db.pool().get())
             .await
+            .map_err(|_| StoreError::Timeout("panel user PG checkout timed out".into()))?
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        let row = client
-            .query_opt(
+        let client = crate::db::InUse::new(client);
+        let row = tokio::time::timeout_at(
+            deadline,
+            client.query_opt(
                 "SELECT id, role, status \
                  FROM users \
                  WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL \
                  LIMIT 1",
                 &[&username],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
+            ),
+        )
+        .await
+        .map_err(|_| StoreError::Timeout("panel user PG query timed out".into()))?
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+        drop(client.release());
         Ok(row.map(|r| PanelUserRow {
             id: r.get(0),
             role: r.get(1),

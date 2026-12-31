@@ -15,7 +15,6 @@ import {
   useGeminiMutation,
 } from '@/features/import/gemini-operations'
 
-/** Gemini 槽：探测额度 / 刷新数据 / 拉取模型。 */
 export function GeminiQuotaActions({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const busy = useGeminiBusy()

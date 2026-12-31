@@ -28,9 +28,7 @@ export type KernelInstallation = {
 
 export type KernelCatalog = {
   kernels: KernelProduct[]
-  /** The CRAG payload this deployment pins, or null when nothing is pinned. */
   crag_pin?: { tag: string; label?: string } | null
-  /** The CRAGGemini payload this deployment pins, or null when nothing is pinned. */
   gemini_pin?: { tag: string; version?: string } | null
   licenses: Record<string, CragLicenseStatus>
   install_licenses?: Record<string, CragLicenseStatus>
@@ -46,7 +44,6 @@ export type KernelTarget = {
   kernel: KernelId
   expected_tag?: string
   payload_tag?: string
-  /** Explicit operator approval to migrate an existing host grant to this package. */
   reissue?: true
 }
 
@@ -90,9 +87,7 @@ export function kernelVersionsQueryOptions() {
 export function pullKernelRelease(body: {
   kernel: KernelId
   tag?: string
-  /** Pass false to fetch the payload this deployment pins instead of the newest release. */
   latest?: boolean
-  /** CRAG download channel: GitHub Releases (default) or Cloudflare R2 (cloud-authenticated). */
   source?: CragDownloadSource
 }) {
   return api<{
@@ -133,7 +128,6 @@ async function runKernelJob(endpoint: string, targets: KernelTarget[]) {
     throw unknown()
   })
   if (!receipt?.job_id) throw unknown()
-  // Both endpoints report progress through the shared install job.
   const statusUrl = `/api/panel/kernels/install?${new URLSearchParams({ job_id: receipt.job_id })}`
   const deadline = Date.now() + 15 * 60_000
   while (Date.now() < deadline) {
@@ -167,15 +161,10 @@ export function installKernelTargets(targets: KernelTarget[]) {
   return runKernelJob('/api/panel/kernels/install', targets)
 }
 
-/**
- * Replaces the CRAG payload on slots that already run it. Every target must
- * carry the release pin; the endpoint rejects the batch otherwise.
- */
 export function updateCragTargets(targets: KernelTarget[]) {
   return runKernelJob('/api/panel/kernels/crag-update', targets)
 }
 
-/** Abandons one VM's in-flight install. */
 export function cancelKernelInstall(id: string) {
   return api<{ id: string; kernel: string; phase: string }>(
     '/api/panel/kernels/install/cancel',
@@ -183,7 +172,6 @@ export function cancelKernelInstall(id: string) {
   )
 }
 
-// Fleet actions outside /wrap still consume the existing runtime-sync report.
 export type WrapSyncReport = {
   ok?: boolean
   src?: string

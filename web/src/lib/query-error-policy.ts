@@ -6,15 +6,6 @@ export type QueryErrorContext = {
   getObserversCount: () => number
 }
 
-/**
- * Global QueryCache toast policy (P2⑦):
- * - Suppress 401 (handled by session expiry) and explicit `meta.silent`.
- * - Suppress hover/loader prefetches (`observers === 0`) so background preloads
- *   never pop unexpected toasts.
- * - Suppress background polling / SWR revalidation when cached data already
- *   exists (`state.data !== undefined`); inline stale banners handle it.
- * - Allow foreground initial load errors without `silent` to notify the user.
- */
 export function shouldNotifyQueryError(
   error: unknown,
   query: QueryErrorContext

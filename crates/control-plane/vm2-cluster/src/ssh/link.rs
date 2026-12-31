@@ -1,12 +1,5 @@
-//! Supervised connection to one node (`ssh-link.mjs:480 SshLink`).
-//!
-//! States: `idle → connecting → ready`; a drop from `ready` goes to `backoff` and retries with
-//! capped exponential delay (±20 % jitter). Host-key mismatch and auth failure go to `error` and
-//! stay there until an operator reconnects: retrying would keep feeding credentials to a
-//! possibly impersonated host or trip sshd lockouts. Each connect asks the resolver for fresh
-//! credentials (and a fresh jump stream). A generation counter drops results of superseded
-//! attempts. Per-connection state (bridge slots, transports, SFTP) lives with the session, so a
-//! reconnect starts clean.
+//! Host-key mismatch and auth failure stay in `Error` until an operator reconnects (never
+//! auto-retried, to avoid feeding credentials to an impersonated host or tripping sshd lockouts).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,7 +14,6 @@ use crate::ssh::bridge::Bridges;
 use crate::ssh::client::HostKey;
 use crate::ssh::session::SshSession;
 
-/// Link state (`link.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkState {
     Idle,
@@ -43,14 +35,12 @@ impl LinkState {
     }
 }
 
-/// `{ code, message }` of the last failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkError {
     pub code: String,
     pub message: String,
 }
 
-/// A live connection plus its per-connection bridge bookkeeping.
 #[derive(Clone)]
 pub struct Conn {
     pub session: Arc<dyn SshSession>,
@@ -69,10 +59,8 @@ impl Conn {
 }
 
 pub type ConnectFut = Pin<Box<dyn Future<Output = Result<Conn, ClusterError>> + Send>>;
-/// `resolveTarget()` + `connectSsh(target)` in one: a fresh attempt each call.
 pub type Connector = Arc<dyn Fn() -> ConnectFut + Send + Sync>;
 
-/// Time source and jitter (tests pin them).
 pub trait LinkClock: Send + Sync {
     fn now_ms(&self) -> i64;
     fn random(&self) -> f64;
@@ -104,7 +92,6 @@ struct Inner {
     watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// `snapshot()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkSnapshot {
     pub state: LinkState,
@@ -151,7 +138,6 @@ impl SshLink {
         self.inner.lock().state
     }
 
-    /// The live connection while `ready`.
     pub fn conn(&self) -> Option<Conn> {
         let g = self.inner.lock();
         if g.state == LinkState::Ready {
@@ -203,7 +189,6 @@ impl SshLink {
         self.connect();
     }
 
-    /// Operator-triggered: clears fatal errors and backoff, reconnects now.
     pub fn reconnect(self: &Arc<Self>) {
         {
             let mut g = self.inner.lock();
@@ -220,7 +205,6 @@ impl SshLink {
         self.set_state(&mut g, LinkState::Idle);
     }
 
-    /// Take over an already verified connection (node edit), keeping this link object.
     pub fn adopt(self: &Arc<Self>, conn: Conn, expected_generation: u64) -> bool {
         let gen_no = {
             let mut g = self.inner.lock();
@@ -346,7 +330,6 @@ impl SshLink {
         }));
     }
 
-    /// Wait until the state satisfies `pred` or the timeout passes.
     pub async fn wait_for(&self, timeout: std::time::Duration, pred: impl Fn(LinkState) -> bool) {
         let mut rx = self.subscribe();
         let _ = tokio::time::timeout(timeout, async {

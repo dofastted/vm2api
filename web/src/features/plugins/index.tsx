@@ -110,6 +110,8 @@ type ConfigDraft = {
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
+  recovery_warmup_concurrency: string
+  recovery_warmup_hours: string
   test_question_on_normal: boolean
   useCustomQuestion: boolean
   question: ProbeQuestion
@@ -124,6 +126,8 @@ function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
     auto_switch_proxy: cfg.auto_switch_proxy,
     passive_detect_enabled: cfg.passive_detect_enabled ?? true,
     restrict_on_degraded: cfg.restrict_on_degraded ?? true,
+    recovery_warmup_concurrency: String(cfg.recovery_warmup_concurrency ?? 0),
+    recovery_warmup_hours: String(cfg.recovery_warmup_hours ?? 24),
     test_question_on_normal: cfg.test_question_on_normal ?? false,
     useCustomQuestion: Boolean(cfg.custom_question),
     question: cfg.custom_question ?? { name: '', prompt: '', answer: '' },
@@ -280,6 +284,10 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
   const handleSaveConfig = () => {
     const degraded_threshold = Number(draft.degraded_threshold)
     const max_busy_retries = Number(draft.max_busy_retries)
+    const recovery_warmup_concurrency = Number(
+      draft.recovery_warmup_concurrency
+    )
+    const recovery_warmup_hours = Number(draft.recovery_warmup_hours)
     if (!draft.model.trim()) {
       toast.error('探测模型不能为空')
       return
@@ -298,6 +306,22 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       max_busy_retries > 10
     ) {
       toast.error('繁忙重试次数必须为 0 到 10 之间的整数')
+      return
+    }
+    if (
+      !Number.isInteger(recovery_warmup_concurrency) ||
+      recovery_warmup_concurrency < 0 ||
+      recovery_warmup_concurrency > 64
+    ) {
+      toast.error('恢复预热并发上限必须为 0 到 64 之间的整数')
+      return
+    }
+    if (
+      !Number.isInteger(recovery_warmup_hours) ||
+      recovery_warmup_hours < 1 ||
+      recovery_warmup_hours > 720
+    ) {
+      toast.error('恢复预热时长必须为 1 到 720 之间的整数小时')
       return
     }
     const custom_question = draft.useCustomQuestion
@@ -320,6 +344,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       auto_switch_proxy: draft.auto_switch_proxy,
       passive_detect_enabled: draft.passive_detect_enabled,
       restrict_on_degraded: draft.restrict_on_degraded,
+      recovery_warmup_concurrency,
+      recovery_warmup_hours,
     })
   }
 
@@ -956,6 +982,52 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     <p className='text-[11px] text-muted-foreground'>
                       3 到 20 次，默认 3
                       次。连续命中达到阈值才判为降级，中途正常一次即清零。
+                    </p>
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='cfg-recovery-warmup-concurrency'>
+                      恢复预热并发上限
+                    </Label>
+                    <Input
+                      id='cfg-recovery-warmup-concurrency'
+                      type='number'
+                      inputMode='numeric'
+                      min={0}
+                      max={64}
+                      value={draft.recovery_warmup_concurrency}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          recovery_warmup_concurrency: e.target.value,
+                        }))
+                      }
+                    />
+                    <p className='text-[11px] text-muted-foreground'>
+                      默认 0 表示关闭。设为 1
+                      后，降智恢复的槽位先按较小值限并发，不改写槽位配置。
+                    </p>
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='cfg-recovery-warmup-hours'>
+                      恢复预热时长（小时）
+                    </Label>
+                    <Input
+                      id='cfg-recovery-warmup-hours'
+                      type='number'
+                      inputMode='numeric'
+                      min={1}
+                      max={720}
+                      value={draft.recovery_warmup_hours}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          recovery_warmup_hours: e.target.value,
+                        }))
+                      }
+                    />
+                    <p className='text-[11px] text-muted-foreground'>
+                      1 到 720 小时，默认 24
+                      小时。到期自动恢复原并发，预热期内再次降智会清掉窗口。
                     </p>
                   </div>
                 </div>

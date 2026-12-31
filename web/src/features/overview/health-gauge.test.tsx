@@ -31,7 +31,6 @@ describe('HealthDonut', () => {
       expect(scoreNode.baseline).toBe('central')
       expect(labelNode.baseline).toBe('central')
 
-      // Inner ring radius is r(30) - strokeWidth(5)/2 = 27.5 around cy=36 => y in [8.5, 63.5].
       const scoreTop = scoreNode.y - scoreNode.fontSize / 2
       const scoreBottom = scoreNode.y + scoreNode.fontSize / 2
       const labelTop = labelNode.y - labelNode.fontSize / 2
@@ -39,7 +38,6 @@ describe('HealthDonut', () => {
 
       expect(scoreTop).toBeGreaterThan(8.5)
       expect(labelBottom).toBeLessThan(63.5)
-      // Full em-box clearance prevents score digits and CJK label from colliding.
       expect(labelTop - scoreBottom).toBeGreaterThanOrEqual(4)
     }
   })

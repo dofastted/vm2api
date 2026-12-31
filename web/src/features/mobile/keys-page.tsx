@@ -97,7 +97,6 @@ function KeySheet({
   actions: KeyActions | null
   onClose: () => void
 }) {
-  // 关闭动画期间还要画着最后那把。
   const [last, setLast] = useState(item)
   if (item && item !== last) setLast(item)
   const shown = item ?? last
@@ -210,7 +209,6 @@ function KeySheet({
   )
 }
 
-/** 手机版密钥。数据、操作和确认弹窗都在 `KeysPage`，这里只管排版。 */
 export function MobileKeys(view: KeysView) {
   const { isAdmin, shown, onCreate, actionsFor } = view
   const [openId, setOpenId] = useState<string | null>(null)

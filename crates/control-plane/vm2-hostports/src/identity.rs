@@ -1,15 +1,3 @@
-//! Slot identity collection — port of `vm/guest-identity.mjs` `collectSlotIdentity` (:221) with
-//! `mergeGuestFingerprint` (:82), `mergeGuestHardware` (:45), the guest reader
-//! (`vm/guest-identity-reader.mjs` `readGuestIdentity` :182, `READ_IDENTITY` script,
-//! `normalizeGuestHardware` / `parseGuestHardware`), and the two post-steps it runs:
-//! `applyOfficialFingerprintToVm` (identity/official-fingerprint.mjs:96) and
-//! `syncNativeTelemetry` (vm-runtime.mjs:943 → `writeKernelConfig`, then `slotHost.syncRun`).
-//!
-//! The guest script is Node's text byte for byte (`READ_IDENTITY`); it runs in the slot through
-//! vm2-slot's `run_in_slot` (KVM: `kin-guest-exec`), 64 KiB output cap, 5 s (KVM 20 s). The record
-//! is read and written back whole (`atomicWriteJson`, 0600) like Node; device_id / session_id /
-//! generated hostname / catalog kernel are never rotated here. Tests: `tests/identity_golden.rs`.
-
 use crate::BoxFut;
 use serde_json::Value;
 use std::path::Path;
@@ -17,7 +5,6 @@ use vm2_slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 use vm2_slot::jscompat_local::path as jspath;
 use vm2_slot::json_bridge::{from_serde, to_serde};
 
-/// `GUEST_IDENTITY_SCHEMA`.
 pub const GUEST_IDENTITY_SCHEMA: &str = "1";
 const DMI_KEYS: [&str; 6] = [
     "manufacturer",
@@ -27,13 +14,11 @@ const DMI_KEYS: [&str; 6] = [
     "serial",
     "uuid",
 ];
-/// `OFFICIAL_STAINLESS` (identity/vm-identity.mjs:25).
 const STAINLESS_LANG: &str = "js";
 const STAINLESS_RUNTIME: &str = "node";
 const STAINLESS_RUNTIME_VERSION: &str = "v26.12.1";
 const STAINLESS_PACKAGE_VERSION: &str = "0.128.0";
 
-/// `READ_IDENTITY` (guest-identity-reader.mjs:68), the script the guest runs (`sh -c`).
 pub const READ_IDENTITY: &str = include_str!("shell/read_identity.sh");
 
 fn text_or_null(v: Option<&JsValue>) -> JsValue {
@@ -51,7 +36,6 @@ fn text_or_null(v: Option<&JsValue>) -> JsValue {
     }
 }
 
-/// `Number.parseInt(String(v), 10)`: leading whitespace, sign, digits.
 fn parse_int(s: &str) -> f64 {
     let t = jsjson::js_trim(s);
     let (neg, rest) = match t.as_bytes().first() {
@@ -98,7 +82,6 @@ fn plain_obj(v: Option<&JsValue>) -> Option<&JsObject> {
     v.and_then(JsValue::as_object)
 }
 
-/// `normalizeGuestHardware(doc)`.
 pub fn normalize_guest_hardware(doc: &JsValue) -> Option<JsObject> {
     let d = doc.as_object()?;
     let src = plain_obj(d.get("dmi"));
@@ -123,7 +106,6 @@ pub fn normalize_guest_hardware(doc: &JsValue) -> Option<JsObject> {
     Some(o)
 }
 
-/// `parseGuestHardware(raw)`.
 pub fn parse_guest_hardware(raw: &str) -> Option<JsObject> {
     let t = jsjson::js_trim(raw);
     if t.is_empty() {
@@ -132,7 +114,6 @@ pub fn parse_guest_hardware(raw: &str) -> Option<JsObject> {
     normalize_guest_hardware(&jsjson::parse(t).ok()?)
 }
 
-/// `mergeGuestHardware(prev, next, observedAt)`.
 pub fn merge_guest_hardware(
     prev: Option<&JsValue>,
     next: &JsObject,
@@ -194,7 +175,6 @@ fn stainless_os(goos: &str) -> &'static str {
     }
 }
 
-/// `x || y || …` over JS values: the first truthy one (else the last).
 fn or(vals: &[Option<&JsValue>]) -> JsValue {
     let mut last = JsValue::Null;
     for v in vals {
@@ -222,7 +202,6 @@ fn js_s(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `isHostKernel(release)`: `/^(7\.0\.0-\d+-generic|.*\bhost\b)/i`.
 pub fn is_host_kernel(release: &str) -> bool {
     let t = jsjson::js_trim(release).to_lowercase();
     if let Some(rest) = t.strip_prefix("7.0.0-") {
@@ -237,7 +216,6 @@ pub fn is_host_kernel(release: &str) -> bool {
         .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 4).is_none_or(|c| !word(*c)))
 }
 
-/// `mergeGuestFingerprint(prev, guest, { machineProfile })` (`now_iso` = `new Date().toISOString()`).
 pub fn merge_guest_fingerprint(
     prev: &JsObject,
     guest: &JsObject,
@@ -530,8 +508,6 @@ impl AsSome for JsValue {
     }
 }
 
-/// `readGuestIdentity` → the `{ ok, status, body }` answer from the guest script's stdout (NUL
-/// separated, 11 fields with an empty tail). `collected_at` = `now_iso`.
 pub fn guest_identity_answer(stdout: &str, runtime_kind: &str, now_iso: &str) -> Value {
     let fields: Vec<&str> = stdout.split('\0').collect();
     let bad = fields.last() != Some(&"")
@@ -553,8 +529,7 @@ pub fn guest_identity_answer(stdout: &str, runtime_kind: &str, now_iso: &str) ->
     id.set("arch", fields[4]);
     id.set("machine_id", fields[5]);
     id.set("timezone", fields[6]);
-    // The slot env carries a guest-safe `C.UTF-8` (`vm2_slot::kind::guest_safe_locale`) where the
-    // image lacks the slot's locale: that is the glibc fallback, not the slot's language tag.
+    // Ignore guest-safe C.UTF-8 glibc fallback; it is not the slot's language tag.
     let locale = match fields[7]
         .to_ascii_lowercase()
         .replace(['-', '_'], "")
@@ -573,15 +548,9 @@ pub fn guest_identity_answer(stdout: &str, runtime_kind: &str, now_iso: &str) ->
     serde_json::json!({ "ok": true, "status": 200, "body": { "identity": to_serde(&JsValue::Object(id)) } })
 }
 
-/// What `collectSlotIdentity` needs from the host.
 pub trait IdentityHost: Send + Sync {
-    /// `readGuestIdentity(slotExec(projectRoot, vm), '/internal/identity', { timeoutMs })` →
-    /// `{ ok, status, body }`.
     fn read_guest<'a>(&'a self, vm: &'a Value, timeout_ms: u64) -> BoxFut<'a, Value>;
-    /// `syncNativeTelemetry(current, projectRoot)` → `{ wrote, supported, enabled, changed?, error? }`
-    /// (`Err` = it threw).
     fn sync_telemetry(&self, vm: &Value) -> Result<Value, String>;
-    /// `slotHost(current).syncRun(current, slotDir)` (node slots push `run/`; local: nothing).
     fn sync_run<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<(), String>>;
     fn now_iso(&self) -> String;
 }
@@ -593,7 +562,6 @@ fn read_json(path: &Path) -> Option<JsObject> {
         .cloned()
 }
 
-/// `atomicWriteJson(file, obj, { mode })`: pretty JSON, tmp + rename.
 fn atomic_write_json(file: &Path, v: &JsValue, mode: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = file.parent().unwrap_or(Path::new("."));
@@ -621,12 +589,10 @@ fn atomic_write_json(file: &Path, v: &JsValue, mode: Option<u32>) -> std::io::Re
     })
 }
 
-/// `applyOfficialFingerprintToVm(vmPath, homeDir)` → `{ wrote, official, leftover, replaced_device? }`.
 pub fn apply_official_fingerprint_to_vm(vm_path: &Path, home: &Path, now_iso: &str) -> Value {
     let official = vm2_slot::official_cc::read_official_identity(home);
     let has_official = official.get("machine_id").is_some_and(JsValue::truthy)
         || official.get("user_id").is_some_and(JsValue::truthy);
-    // discardLeftoverClaudeJson: reports a conflict, never removes.
     let nested = read_json(&home.join(".claude").join(".claude.json"));
     let leftover = match nested {
         None if !home.join(".claude").join(".claude.json").exists() => {
@@ -643,8 +609,7 @@ pub fn apply_official_fingerprint_to_vm(vm_path: &Path, home: &Path, now_iso: &s
             serde_json::json!({ "removed": false, "conflict": diff("machineID") || diff("userID") })
         }
     };
-    // Node runs the read → reconcile → write below in one synchronous block; here the record lock
-    // spans it (SLOTRISK), so no other vm.json writer lands between the read and the write.
+    // Hold the record lock across read-reconcile-write so no other vm.json writer interleaves.
     let vm_key = vm_path.to_string_lossy().into_owned();
     vm2_slot::vm_file::with_record_lock(&vm_key, || {
         apply_official_fingerprint_locked(vm_path, home, now_iso, &official, has_official, leftover)
@@ -732,7 +697,7 @@ fn apply_official_fingerprint_locked(
     if changed {
         vm.set("fingerprint", next);
         vm.set("updated_at", now_iso);
-        // Inside the caller's record lock (re-entrant); never moves the exit (SLOTRISK).
+        // Runs under the caller's re-entrant record lock; never moves the exit.
         let _ =
             vm2_slot::vm_file::write_record_keep_exit(&vm_path.to_string_lossy(), &vm, Some(0o600));
     }
@@ -755,7 +720,6 @@ fn cut300(s: &str) -> String {
     String::from_utf16_lossy(&u)
 }
 
-/// `collectSlotIdentity(projectRoot, vm, { timeoutMs })`.
 pub async fn collect_slot_identity(
     project_root: &Path,
     vm: &Value,
@@ -811,8 +775,7 @@ pub async fn collect_slot_identity(
         .unwrap_or_default();
     let vm_path = project_root.join("vms").join(format!("{id}.json"));
     let now = host.now_iso();
-    // Node reads vm.json after the guest answered and writes it in the same synchronous block;
-    // the record lock spans that read → merge → write here (SLOTRISK).
+    // Hold the record lock across read-merge-write after the guest responds.
     let vm_key = vm_path.to_string_lossy().into_owned();
     let merged = vm2_slot::vm_file::with_record_lock(&vm_key, || {
         let mut current = read_json(&vm_path).ok_or_else(|| "vm.json unreadable".to_owned())?;
@@ -854,8 +817,6 @@ pub async fn collect_slot_identity(
     }
 }
 
-/// The record half of `collectSlotIdentity`: the guest answer merged into `fingerprint` and
-/// `runtime` (`updated_at` stamped). Runs under the record lock on the record as on disk.
 fn merge_guest_identity(current: &mut JsObject, guest: &mut JsObject, now: &str) {
     let cur_v = JsValue::Object(current.clone());
     if !guest.get("runtime_kind").is_some_and(JsValue::truthy) {
@@ -909,7 +870,6 @@ fn to_js_text(v: &Value) -> String {
     jsjson::stringify(&from_serde(v))
 }
 
-/// The slot dir's `cli-home` (for callers).
 pub fn cli_home(project_root: &Path, id: &str) -> String {
     jspath::join(&[&project_root.to_string_lossy(), "vms", id, "cli-home"])
 }
@@ -936,7 +896,6 @@ mod guest_locale_tests {
         guest_identity_answer(&stdout, "docker", "2026-01-01T00:00:00.000Z")
     }
 
-    /// The guest-safe `C.UTF-8` in the slot env never comes back as the slot's locale tag.
     #[test]
     fn guest_identity_answer_drops_the_c_locale_fallback() {
         for l in ["C.UTF-8", "C.utf8", "C", "POSIX"] {

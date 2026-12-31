@@ -124,7 +124,6 @@ describe('P2: _authenticated route 401 effect aligns with dev semantics and avoi
     vi.stubGlobal('fetch', fetchMock)
 
     setSession('tok-alice', 'alice')
-    // panelFetch calls expirePanelSession() before throwing 401 to meQuery.
     expirePanelSession()
     expect(hasSession()).toBe(false)
 

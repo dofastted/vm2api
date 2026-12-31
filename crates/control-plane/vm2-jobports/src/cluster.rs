@@ -1,17 +1,4 @@
-//! vm2-slotjobs [`NodeHooks`] over S10's [`ClusterManager`] (the watchdog, revive, bridge heal, capacity
-//! and host-memory loops read node state through these):
-//!
-//! | hook | Node |
-//! |---|---|
-//! | `link_ready` | `cluster.get(nodeId).link.state === 'ready'` |
-//! | `kernel_reachable` | `watchdogProbeVm(vm) !== null` (kernel-watchdog.mjs:139): a node slot's kernel relay socket exists |
-//! | `bridge_status` | `slotBridgeStatus(nodeId, vmId)` (link ready; bridge + kernel + worker relays alive) |
-//! | `heal_bridges` | `healSlotBridges(nodeId, vmId)` (no `force`, as the bridge healer calls it) |
-//! | `node_memory` | `nodeHostMemory(id)` (last health probe: total, total − used, checked_at) |
-//! | `node_ids` | `clusterManager.list().map((n) => n.id)` |
-//!
-//! Read-only except `heal_bridges`, which only rebuilds this process's relays / the node's Docker bridge
-//! socket; it never touches a container or an exit.
+//! Read-only except `heal_bridges`, which only rebuilds relays/bridge sockets and never touches containers or exits.
 
 use std::sync::Arc;
 

@@ -62,7 +62,6 @@ const STATE_TONE: Record<string, { key: string; cls: string; text: string }> = {
   dead: { key: 'bad', cls: 'bad', text: '异常' },
 }
 
-/** 与节点槽位容器名一致：`vm-14` → `kin-14`。 */
 function slotContainerName(vmId: string) {
   return `kin-${vmId.replace(/^vm-/, '')}`
 }
@@ -122,7 +121,6 @@ const ACTION_SUCCESS_VERB: Record<ContainerAction, string> = {
   remove: '删除',
 }
 
-/** 槽位已登记但节点上还没有容器时，Docker 表仍要能看到它。 */
 function absentSlotRow(vm: Vm): DockerContainer & { absent: true } {
   return {
     id: `slot:${vm.id}`,
@@ -261,8 +259,6 @@ export function DockerTab({
     )
   }
 
-  // 同一 VM 的槽位与出口挨着：kin-02 → kin-02-egress；其余容器按名字排在后面。
-  // 节点上还没容器的槽位也要出现，否则管理页看起来像这台 VPS 没有这个 VM。
   const live = containers.data || []
   const seen = new Set(
     live.flatMap((c) => [c.vm_id, c.name].filter((v): v is string => !!v))
@@ -347,7 +343,6 @@ export function DockerTab({
             ) : (
               items.map((c) => {
                 const absent = 'absent' in c && c.absent
-                // A crash-looping container reports `restarting`; it still needs 停止, not 启动.
                 const running =
                   c.state === 'running' || c.state === 'restarting'
                 const busy = isRowBusy(c.id)

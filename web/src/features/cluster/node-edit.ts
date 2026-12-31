@@ -71,7 +71,6 @@ export function connectionNodePatch(
     if (draft.authType === 'key') {
       if (!draft.privateKey.trim()) throw new Error('请填写新的私钥')
       patch.private_key = draft.privateKey.trim()
-      // Empty means this replacement key has no passphrase, not "keep the old one".
       patch.passphrase = draft.passphrase
     } else {
       if (!draft.password) throw new Error('请填写新的密码')
@@ -82,7 +81,6 @@ export function connectionNodePatch(
   return patch
 }
 
-/** A field edit, cancellation or unmount invalidates every older async result. */
 export class NodeEditRequests {
   private revision = 0
   private controller: AbortController | null = null

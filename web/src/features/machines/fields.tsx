@@ -28,20 +28,17 @@ import {
 
 const EVERYONE = 'all'
 
-/** 写得不完整的行也要留着，不能因为解析不了就丢掉。 */
 const toRows = (text: string): Port[] =>
   lines(text).map((l) => {
     const [host = '', guest = ''] = l.split(':')
     return parsePort(l) ?? { ip: '', host, guest, proto: 'tcp' }
   })
 
-/** 端口：一行一条，左边从外面访问，右边是机器里的。也能直接手写。 */
 export function PortField({ form }: { form: Form }) {
   const { d, set, taken, errors } = form
   const id = useId()
   const kvm = d.kind === 'kvm'
   const [raw, setRaw] = useState(false)
-  // 行内容自己记着：填到一半的行还不是一条合法的映射，不能靠文本来回换算。
   const [rows, setRows] = useState(() => toRows(d.ports))
   const [seen, setSeen] = useState(d.ports)
   if (seen !== d.ports) {
@@ -213,7 +210,6 @@ export function ImageField({ form }: { form: Form }) {
   )
 }
 
-/** 系统：KVM 选官方系统，轻便环境选同名的 Docker 镜像。 */
 export function SystemField({ form }: { form: Form }) {
   const { d, set } = form
   const kvm = d.kind === 'kvm'
@@ -312,7 +308,6 @@ export function NameField({ form }: { form: Form }) {
   )
 }
 
-/** 只有 Docker 有的三项。 */
 export function DockerFields({ form }: { form: Form }) {
   const { d, set, errors } = form
   return (
@@ -358,7 +353,6 @@ export function DockerFields({ form }: { form: Form }) {
   )
 }
 
-/** 公钥输入框。私钥在粘贴、拖入或输入的那一刻就拦掉，不进页面状态，也不会发出去。 */
 function KeyInput({ form }: { form: Form }) {
   const [caught, setCaught] = useState(false)
   const { d, set, key } = form
@@ -387,7 +381,6 @@ function KeyInput({ form }: { form: Form }) {
             block()
             return
           }
-          // 整段贴进来的公钥直接替换旧内容，免得两行拼在一起。
           if (checkKey(text).state === 'ok') {
             e.preventDefault()
             setCaught(false)
@@ -442,7 +435,6 @@ function KeyInput({ form }: { form: Form }) {
   )
 }
 
-/** 公钥：一条命令搞定，有就显示，没有就先生成。用过的公钥直接带出来。 */
 export function KeyField({ form }: { form: Form }) {
   const { key } = form
   const [pc, setPc] = useState<Computer>(myComputer)
@@ -500,7 +492,6 @@ export function KeyField({ form }: { form: Form }) {
   )
 }
 
-/** KVM 能不能建：正在检查，或者不能建的原因、怎么办、换一台。能建时不显示。 */
 export function KvmGate({
   form,
   onDocker,

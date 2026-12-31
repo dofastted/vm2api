@@ -1,25 +1,4 @@
 #!/usr/bin/env node
-/**
- * Business-surface registry check.
- *
- *   node tools/ci/check-surfaces.mjs [--strict]
- *
- * Registry completeness (file-level):
- *  - Every file under scripts/ and tools/ must resolve unambiguously to one script bucket in
- *    shared_runtime. No script may load a SQLite driver.
- *  - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
- *    entry) and an error under `--strict`. Every other registry inconsistency is always an error.
- *  - Every Rust crate under crates/<domain>/<crate> (containing Cargo.toml) must appear in a surface
- *    or rust_infra_crates with no duplicate crate names, and every crate a surface lists in rust_crates
- *    must exist there. Crates that are only planned go in rust_planned_crates, which must NOT exist yet
- *    (the registry never claims Rust code that is not there).
- *  - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
- *    and every feature dir in web/src/features/ must be accounted for.
- *  - Exact file rules override parent directory prefixes; duplicate rules are forbidden.
- *
- * Every surface is Rust. Extension surfaces written for the former migration registry may still say
- * `"state": "rust"` and `"node_paths": []`; any other value is an error.
- */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -96,7 +75,6 @@ function ruleMatches(file, rule) {
 }
 
 function specificityScore(rule) {
-  // Exact file match always beats any directory prefix; longer prefix beats shorter prefix.
   return rule.endsWith('/') ? rule.length : 1_000_000 + rule.length
 }
 
@@ -114,13 +92,6 @@ function resolveScriptOwner(rawFile, doc) {
   return best
 }
 
-/**
- * Split registry problems into two classes:
- *  - `errors`: the registry contradicts itself or the tree (missing paths, duplicate rules, unknown or
- *    unassigned route groups / tables / crates / web features). Always blocking.
- *  - `unclassified`: files under scripts/ or tools/ that no rule resolves. Files added by in-flight PRs
- *    land here before they have a registry entry, so PR CI only warns; `--strict` turns them into errors.
- */
 export function collectRegistryIssues(root = REPO_ROOT) {
   const errors = []
   const unclassified = []
@@ -225,7 +196,6 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     }
   }
 
-  // 1. Route groups & tables completeness
   for (const g of [...actualGroups].sort()) {
     if (!declaredGroups.has(g)) errors.push(`route group "${g}" from routes.json is not assigned to any surface`)
   }
@@ -233,21 +203,18 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     if (!declaredTables.has(t)) errors.push(`table "${t}" from data-ownership.json is not assigned to any surface`)
   }
 
-  // 2. Web features completeness
   for (const wf of [...actualWebFeatures].sort()) {
     if (!declaredWebFeatures.has(wf)) {
       errors.push(`web feature "web/src/features/${wf}" is not assigned to any surface`)
     }
   }
 
-  // 3. Rust crates completeness
   for (const [crate, rel] of [...actualRustCrates.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (!declaredRustCrates.has(crate)) {
       errors.push(`Rust crate "${rel}" is not assigned to any surface or rust_infra_crates`)
     }
   }
 
-  // 4. Every file under scripts/ and tools/ must resolve unambiguously
   const skipPyCache = (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc')
   const scriptFiles = SCRIPT_DIRS.flatMap((dir) => walkFiles(root, dir, skipPyCache))
   for (const f of scriptFiles) {
@@ -256,7 +223,6 @@ export function collectRegistryIssues(root = REPO_ROOT) {
     }
   }
 
-  // Match literal driver imports, not the SQL dialect adapter or migration error messages.
   const sqliteImport =
     /\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)['"](?:node:sqlite|better-sqlite3|sqlite3|sqlite)['"]/
   for (const file of scriptFiles) {

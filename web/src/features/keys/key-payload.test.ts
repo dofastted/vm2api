@@ -354,7 +354,6 @@ describe('API key payload', () => {
       })
       for (const field of SCOPE_FIELDS) expect(body).not.toHaveProperty(field)
     }
-    // Converting is an explicit choice, and then the whole scope is sent.
     const initial = legacy(false)
     expect(
       keyPayload(
@@ -381,7 +380,6 @@ describe('API key payload', () => {
     expect(
       keyPayload({ ...draft, name: 'renamed' }, { isAdmin: false, initial })
     ).toEqual({ name: 'renamed' })
-    // For an admin, all resources also means Google.
     expect(keyDraftOf(initial).scope?.access_mode).toBe('scoped')
     for (const other of [
       own({ platforms: ['openai'] }),
@@ -409,7 +407,6 @@ describe('API key payload', () => {
         ' claude-sonnet-5, gpt-6-sol，CLAUDE-SONNET-5\nclaude-haiku-4-5  '
       )
     ).toEqual(['claude-sonnet-5', 'gpt-6-sol', 'claude-haiku-4-5'])
-    // Emptying the list on edit clears the limit.
     const initial: ApiKeyItem = { ...legacy(true), allowed_models: ['m'] }
     expect(
       keyPayload(
@@ -438,7 +435,6 @@ describe('API key payload', () => {
       category: 'oauth',
       group_type: 'all',
     })
-    // The image endpoint rejects unknown fields.
     for (const field of ['access_mode', 'platforms', 'device_id_trust'])
       expect(body).not.toHaveProperty(field)
     expect(() => keyPayload(draft, { isAdmin: false })).toThrow('管理员')
@@ -506,14 +502,12 @@ describe('key scope wording', () => {
       text: '多个分组池，平时只用默认池',
     })
     expect(keyScopeOf(legacy(false))).toBeNull()
-    // No snapshot: still legacy, with no invented numbers.
     expect(
       keyScopeView({
         id: 'k',
         scope_summary: summary({ kind: 'legacy', conversion: null }),
       })
     ).toMatchObject({ kind: 'legacy', text: '沿用旧规则' })
-    // A missing summary is unknown, never "all".
     expect(keyScopeView({ id: 'k' })).toEqual({ kind: 'unknown' })
   })
 
@@ -558,10 +552,62 @@ describe('key scope wording', () => {
 })
 
 describe('key editor', () => {
+  it('sorts healthy accounts first and surfaces status badges and platform lock hint in 指定账号 mode', () => {
+    const options = keyVmOptions(
+      [
+        {
+          id: 'vm-empty',
+          platform: 'anthropic',
+          has_token: false,
+          availability_state: 'unavailable',
+        },
+        {
+          id: 'vm-dead',
+          platform: 'anthropic',
+          has_token: true,
+          availability_state: 'unavailable',
+        },
+        {
+          id: 'vm-ok',
+          platform: 'anthropic',
+          has_token: true,
+          availability_state: 'available',
+          schedulable: true,
+        },
+      ],
+      false,
+      null
+    )
+    expect(options.map((o) => o.pin.id)).toEqual([
+      'vm-ok',
+      'vm-dead',
+      'vm-empty',
+    ])
+    expect(options.map((o) => o.statusText)).toEqual([
+      null,
+      '不可用',
+      '未导入凭证',
+    ])
+  })
+
   it('requires a visible slot before submitting a VM key', () => {
     const client = new QueryClient()
     const slots = [
-      { id: 'vm-a-01', platform: 'anthropic', owner_user_id: 'u1' },
+      {
+        id: 'vm-a-01',
+        platform: 'anthropic',
+        owner_user_id: 'u1',
+        has_token: true,
+        availability_state: 'available' as const,
+        schedulable: true,
+      },
+      {
+        id: 'vm-c-01',
+        platform: 'openai',
+        owner_user_id: 'u1',
+        has_token: false,
+        availability_state: 'unavailable' as const,
+      },
     ]
     const submitted: KeyDraft[] = []
     formMock.enabled = true
@@ -591,17 +637,19 @@ describe('key editor', () => {
       const submit = () =>
         formMock.forms[0].onSubmit!({ preventDefault() {} } as never)
       const initial = render()
-      expect(initial).toContain('可用 VM')
+      expect(initial).toContain('指定账号')
       expect(initial).not.toContain('绑定 VM 槽位')
       formMock.chooseScope!('vm')
       const single = render()
-      expect(single).toContain('可用 VM（已选 0 / 1）')
+      expect(single).toContain('指定账号（已选 0 / 2）')
+      expect(single).toContain('未导入凭证')
       expect(single).not.toContain('绑定 VM 槽位')
       submit()
       expect(submitted).toHaveLength(0)
       formMock.inputs.find((i) => i.value === 'vm-a-01')!.onChange!({} as never)
       const selected = render()
-      expect(selected).toContain('可用 VM（已选 1 / 1）')
+      expect(selected).toContain('指定账号（已选 1 / 2）')
+      expect(selected).toContain('已限定 Anthropic 平台')
       expect(selected).toContain('仅可使用 Claude')
       render([])
       submit()
@@ -646,7 +694,6 @@ describe('key editor', () => {
         },
       },
     }
-    // A pool-bound key's scope belongs to the admin: read-only for its user.
     const readOnly = renderToStaticMarkup(
       createElement(
         QueryClientProvider,

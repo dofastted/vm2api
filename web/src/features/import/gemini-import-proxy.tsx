@@ -6,19 +6,20 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import {
-  geminiProxyOptionLabel,
+  PROXY_RANDOM,
+  type AccountProxyOption,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import {
   type GeminiProxy,
   type GeminiSeats,
   geminiSeatsFullText,
   importGeminiProxyText,
 } from './gemini-operations'
 
-/**
- * Step 1 of Gemini import: configure a new SOCKS5 / HTTP proxy inline or pick
- * an open proxy from the existing pool, with a compact summary of the selection.
- */
 export function GeminiImportProxy({
   exits,
+  options,
   openExits,
   seats,
   proxyId,
@@ -29,6 +30,7 @@ export function GeminiImportProxy({
   proxiesError,
   createdId,
 }: {
+  options: AccountProxyOption[]
   exits: GeminiProxy[]
   openExits: GeminiProxy[]
   seats: GeminiSeats | null | undefined
@@ -89,7 +91,7 @@ export function GeminiImportProxy({
             variant='pill'
             tone={{
               key: 'proxy',
-              text: geminiProxyOptionLabel(selectedProxy),
+              text: selectedProxy.status === 'ok' ? '探测正常' : '尚未测通',
               cls:
                 selectedProxy.status === 'ok'
                   ? 'ok'
@@ -100,7 +102,9 @@ export function GeminiImportProxy({
             }}
           />
         ) : (
-          <span className='text-xs text-muted-foreground'>未选择代理</span>
+          <span className='text-xs text-muted-foreground'>
+            {proxyId === PROXY_RANDOM ? '随机代理' : '未选择代理'}
+          </span>
         )}
       </div>
 
@@ -108,23 +112,18 @@ export function GeminiImportProxy({
         <Label htmlFor='gemini-proxy' className='text-xs text-muted-foreground'>
           从现有代理池选择（SOCKS5 / HTTP）
         </Label>
-        <select
+        <AccountProxySelect
           id='gemini-proxy'
-          className='block h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
-          disabled={busy}
+          ariaLabel='选择 Gemini 出口'
+          options={options}
+          gemini
           value={proxyId}
-          onChange={(event) => {
+          disabled={busy}
+          onChange={(value) => {
             setImportError(null)
-            onSelectProxy(event.target.value)
+            onSelectProxy(value)
           }}
-        >
-          <option value=''>选择 SOCKS5 / HTTP 代理</option>
-          {openExits.map((proxy) => (
-            <option key={proxy.id} value={proxy.id}>
-              {geminiProxyOptionLabel(proxy)}
-            </option>
-          ))}
-        </select>
+        />
         {seats && exits.length && !openExits.length ? (
           <p role='status' className='text-xs text-muted-foreground'>
             {geminiSeatsFullText(seats.limit)}

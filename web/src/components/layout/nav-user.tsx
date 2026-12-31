@@ -34,7 +34,6 @@ type NavUserProps = {
     email: string
     avatar: string
   }
-  /** Role views from /api/panel/me; entries the role cannot open are hidden. */
   views?: readonly string[] | null
 }
 

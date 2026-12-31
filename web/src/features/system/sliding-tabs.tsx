@@ -14,11 +14,6 @@ export type SlidingTabItem<T extends string> = {
 
 type Rect = { x: number; y: number; w: number; h: number }
 
-/**
- * 测量激活项并滑动高亮层的 Tab 控件（完整支持 WAI-ARIA roving tabIndex 与方向键导航）。
- * 仅对合成层属性（transform/opacity）过渡，首次测量与容器 ResizeObserver 缩放时立即贴合无拖影；
- * SSR/无布局测试下自动回退静态高亮。
- */
 export function SlidingTabs<T extends string>({
   items,
   value,
@@ -69,7 +64,6 @@ export function SlidingTabs<T extends string>({
         h,
       }
       const prev = lastRectRef.current
-      // ResizeObserver fires immediately on observe(); ignore no-op callbacks so tab-switch slides aren't cancelled.
       if (
         fromResize &&
         prev &&

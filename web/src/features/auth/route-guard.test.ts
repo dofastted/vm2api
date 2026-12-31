@@ -20,7 +20,6 @@ const SUPER: MeResponse = {
   role: 'super',
   views: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
 }
-// 从 `/api/panel/me` 取回时按角色归一（lifecycles 跟随 vm）；缓存里预置的保持原样。
 const FETCHED_TENANT = normalizeMe(TENANT)
 const FETCHED_SUPER = normalizeMe(SUPER)
 
@@ -173,7 +172,6 @@ describe('panel route guard', () => {
     await expect(guard(queryClient, '/keys')).resolves.toEqual(FETCHED_TENANT)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    // Login, logout, and 401 expiry clear `['panel', 'me']` directly so staleTime does not linger.
     queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
     await expect(guard(queryClient, '/overview')).resolves.toEqual(
       FETCHED_SUPER
@@ -197,7 +195,6 @@ describe('panel route guard', () => {
     const queryClient = client()
     const pending = guard(queryClient, '/keys')
 
-    // Another tab logs in as the same account and rotates the token.
     storage.set(LS_TOKEN, 'token-b')
     storage.set(LS_USER, 'tenant')
 
@@ -223,7 +220,6 @@ describe('panel route guard', () => {
     const queryClient = client()
     const pending = guard(queryClient, '/keys')
 
-    // Another tab logs in and rotates the token; stale /me returns 401.
     storage.set(LS_TOKEN, 'token-b')
     storage.set(LS_USER, 'tenant')
 
@@ -253,7 +249,6 @@ describe('panel route guard', () => {
 
     const pending = guard(client(), '/keys?page=2')
 
-    // Another tab signs out while /me is in flight.
     storage.delete(LS_TOKEN)
     storage.delete(LS_USER)
 

@@ -1,20 +1,14 @@
-//! Small JavaScript idioms over [`vm2_jscompat::json::Value`] used by the ports in this crate
-//! (`a?.b`, `a ?? b`, `String(a || '')`, `[...].filter(Boolean).join('\n')`, object literals).
-
 use vm2_jscompat::json::{Object, Value, to_js_string, to_number};
 use vm2_jscompat::string::{JsString, eq_str, lossy, w};
 
-/// `v?.[key]` (`undefined` = `None`; JSON `null` stays `Some(Null)`).
 pub fn get<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     v?.get(key)
 }
 
-/// `v?.a?.b?...`.
 pub fn path<'a>(v: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().try_fold(v?, |cur, k| cur.get(k))
 }
 
-/// `a ?? b` over optional values (`undefined` and `null` both fall through).
 pub fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     match a {
         Some(v) if !v.is_nullish() => Some(v),
@@ -22,33 +16,27 @@ pub fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Va
     }
 }
 
-/// JS truthiness of an optional value (`undefined` is falsy).
 pub fn truthy(v: Option<&Value>) -> bool {
     v.is_some_and(Value::truthy)
 }
 
-/// `a || b`.
 pub fn or<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     if truthy(a) { a } else { b }
 }
 
-/// `v === "literal"`.
 pub fn is_str(v: Option<&Value>, literal: &str) -> bool {
     v.and_then(Value::as_str)
         .is_some_and(|s| eq_str(s, literal))
 }
 
-/// `v === true`.
 pub fn is_true(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Bool(true)))
 }
 
-/// `v === false`.
 pub fn is_false(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Bool(false)))
 }
 
-/// `String(v)` (`undefined` → `"undefined"`).
 pub fn string(v: Option<&Value>) -> JsString {
     match v {
         None => w("undefined"),
@@ -56,17 +44,14 @@ pub fn string(v: Option<&Value>) -> JsString {
     }
 }
 
-/// `String(v || '')`.
 pub fn string_or_empty(v: Option<&Value>) -> JsString {
     if truthy(v) { string(v) } else { Vec::new() }
 }
 
-/// `Number(v)` (`undefined` → NaN).
 pub fn number(v: Option<&Value>) -> f64 {
     v.map_or(f64::NAN, to_number)
 }
 
-/// `[a, b, …].filter(Boolean).join(sep)` (array elements stringify like `Array#join`).
 pub fn join_truthy(parts: &[Option<&Value>], sep: &str) -> JsString {
     let sep = w(sep);
     let mut out = JsString::new();
@@ -81,7 +66,6 @@ pub fn join_truthy(parts: &[Option<&Value>], sep: &str) -> JsString {
     out
 }
 
-/// One `Array#join` element: `null` / `undefined` become `""`.
 fn join_element(v: &Value) -> JsString {
     match v {
         Value::Null => Vec::new(),
@@ -89,17 +73,14 @@ fn join_element(v: &Value) -> JsString {
     }
 }
 
-/// `typeof v === 'string'`.
 pub fn as_str(v: Option<&Value>) -> Option<&[u16]> {
     v.and_then(Value::as_str)
 }
 
-/// Rust `String` of a JS string (lone surrogates become U+FFFD, as Node's UTF-8 encoder does).
 pub fn rs(s: &[u16]) -> String {
     lossy(s)
 }
 
-/// Builder for object literals in JS property order.
 #[derive(Default)]
 pub struct Obj(pub Object);
 
@@ -131,7 +112,6 @@ impl Obj {
     }
 }
 
-/// `{ ...a, ...b }` (later keys overwrite in place, new keys append).
 pub fn spread(parts: &[&Value]) -> Object {
     let mut out = Object::new();
     for p in parts {
@@ -144,12 +124,10 @@ pub fn spread(parts: &[&Value]) -> Object {
     out
 }
 
-/// `Value::String` from a Rust string.
 pub fn vs(s: &str) -> Value {
     Value::str(s)
 }
 
-/// Optional string or `null`.
 pub fn vs_opt(s: Option<&str>) -> Value {
     s.map_or(Value::Null, Value::str)
 }

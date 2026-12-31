@@ -25,7 +25,6 @@ export function ProfileDropdown() {
   const user = useAuthStore((s) => s.user) || 'admin'
   const role = useAuthStore((s) => s.me?.role) || ''
   const me = useAuthStore((s) => s.me)
-  // `/me` 未返回前不放出任何管理入口。
   const canSettings = me != null && hasPanelView(me.views, 'settings')
   const canUsers = me != null && hasPanelView(me.views, 'users')
   return (

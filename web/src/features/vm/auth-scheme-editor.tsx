@@ -37,13 +37,11 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
-/** 「跟随凭证类型默认」在 select 里的哨兵值 —— 提交时翻译成空串。 */
 const FOLLOW = 'follow'
 
 export function AuthSchemeEditor({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
-  // null 不是异常，只表示「从未显式设置，跟随默认」
   const explicit = normalizeAuthScheme(vm.auth_scheme)
   const effective = authSchemeOf(vm)
   const fallback = defaultAuthScheme(credTypeOf(vm))
@@ -57,8 +55,7 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
         `/api/panel/vms/${encodeURIComponent(vm.id)}`,
         {
           method: 'PATCH',
-          // 重置为默认必须发空串：后端判定是 `!= null`，
-          // 发 null 会被当成「没传」进而 400。
+          // 重置为默认必须发空串：后端判定 != null，发 null 会 400。
           body: JSON.stringify({
             auth_scheme: value === FOLLOW ? '' : value,
           }),
@@ -70,7 +67,6 @@ export function AuthSchemeEditor({ vm }: { vm: Vm }) {
           ? `上游认证已重置为默认（${authSchemeLabel(fallback)}）`
           : `上游认证已切到 ${authSchemeLabel(value as AuthScheme)}`
       )
-      // 后端写入的是规范化后的值，不能假设「写什么读回什么」——重新拉取为准
       qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey })
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
       setOpen(false)

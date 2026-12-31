@@ -197,7 +197,6 @@ describe('VM stats window wording', () => {
     expect(html).toContain('单凭证周期对比')
     expect(html).not.toContain('tokyo-secret-node')
     expect(html).not.toContain('node-secret-id')
-    // Claude overview also renders 计费窗口 4-card breakdown (parity with Codex).
     expect(html).toContain('计费窗口')
     expect(html).toContain('实扣 · 5 小时、7 天、今日和全生命周期')
   })
@@ -368,7 +367,6 @@ describe('VM stats window wording', () => {
     expect(html).toContain('模型冷却')
     expect(html).toContain('预热')
 
-    // Respect plan_hidden: verified_subscription details MUST stay hidden.
     const hiddenHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <Tabs defaultValue='account'>
@@ -396,7 +394,6 @@ describe('VM stats window wording', () => {
     expect(hiddenHtml).not.toContain('default_claude_max_20x')
     expect(hiddenHtml).not.toContain('primary_owner')
 
-    // Unbound / API Key Claude slots MUST NOT show `注册方式: OAuth`.
     const unboundHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <Tabs defaultValue='account'>

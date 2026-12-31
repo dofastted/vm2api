@@ -1,32 +1,22 @@
-//! The error shape the Node Gemini code passes around (`Error` + ad-hoc properties), and a
-//! cancellation token standing in for `AbortSignal`.
-
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
-/// A Node error object as the Gemini code builds it: `Object.assign(new Error(msg), {...})`.
-/// Only the properties some caller reads are modelled; `to_view` emits the set ones under
-/// their Node names so golden samples compare field by field.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GeminiError {
-    /// `err.name` when it is not plain `Error` (`AbortError` for a raw abort).
     pub name: Option<&'static str>,
     pub status: Option<u16>,
     pub code: String,
     pub message: String,
     pub stage: Option<String>,
-    /// Host message (`detail`) kept by the standalone host client.
     pub detail: Option<String>,
-    /// The pre-connect socket errno behind a mapped host error (drives the connect retry).
     pub raw_socket_code: Option<&'static str>,
     pub upstream_status: Option<i64>,
     pub worker_code: Option<String>,
     pub upstream_reason: Option<String>,
     pub upstream_grpc_status: Option<String>,
     pub upstream_model: Option<String>,
-    /// `upstreamCode` (the stream error code a mapped stream failure carries, scheduler.mjs:739).
     pub upstream_code: Option<String>,
     pub cooldown_fast_fail: bool,
     pub retry_after_ms: Option<i64>,
@@ -44,7 +34,6 @@ pub struct GeminiError {
 }
 
 impl GeminiError {
-    /// `hostError(code, status)`: message is the code.
     pub fn coded(code: &str, status: u16) -> Self {
         Self {
             status: Some(status),
@@ -54,7 +43,6 @@ impl GeminiError {
         }
     }
 
-    /// An error with an explicit message (`message || code` already applied by the caller).
     pub fn with_message(code: &str, status: u16, message: &str) -> Self {
         Self {
             status: Some(status),
@@ -64,7 +52,6 @@ impl GeminiError {
         }
     }
 
-    /// The raw `AbortError` Node rejects with when the caller's signal fires.
     pub fn abort() -> Self {
         Self {
             name: Some("AbortError"),
@@ -74,7 +61,6 @@ impl GeminiError {
         }
     }
 
-    /// The raw error of a response that ended before its declared length (`'aborted'`).
     pub fn response_aborted() -> Self {
         Self {
             code: "ECONNRESET".to_owned(),
@@ -83,7 +69,6 @@ impl GeminiError {
         }
     }
 
-    /// The Node property bag (`errView` in the golden recorder).
     pub fn to_view(&self) -> Value {
         let mut m = Map::new();
         let s = |v: &str| Value::String(v.to_owned());
@@ -182,7 +167,6 @@ struct CancelInner {
     notify: Notify,
 }
 
-/// `AbortSignal` stand-in: cloneable, cancel once, await `cancelled()`.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<CancelInner>);
 
@@ -221,7 +205,6 @@ impl std::fmt::Debug for CancelToken {
     }
 }
 
-/// Waits on an optional token; never resolves without one.
 pub async fn cancelled(token: Option<&CancelToken>) {
     match token {
         Some(t) => t.cancelled().await,

@@ -2,15 +2,6 @@ import type { StatusTone } from '@/types/status'
 import { fmtCountdown, pct } from '@/lib/format'
 import { fablePlanDenied, requestLimit, windowLimited } from '@/lib/vm-status'
 
-/**
- * Fable 配额子系统的共享状态机。权威参考是 index.html 里的
- * `fableUsedOf` / `fableWeeklyFull` / `fableProbeLabel` / `fableBadge` /
- * `fableCard` / `concChip` / `rpmChip` / `sessionCapOf` / `vmCost` /
- * `extraUsageText` / `fmtReset` / `defaultConc` 等函数。
- *
- * `/vms/:id` 和 `/usage` 都提供 Fable 周用量、状态和重置时间，
- * 只有 VM 详情提供 `fable_cooldown_*`。两种来源共用 `FableSubject`。
- */
 export type FableSubject = Record<string, unknown>
 
 function num(v: unknown): number {
@@ -26,7 +17,6 @@ function relMs(ms: number): string {
   return `${Math.round(s / 86400)}d`
 }
 
-/** 重置/过期时间统一转 ms：秒级 epoch、毫秒 epoch、日期串都收。 */
 export function expiresAtToMs(v: unknown): number {
   if (v == null || v === '') return 0
   if (typeof v === 'number' && Number.isFinite(v)) {
@@ -43,10 +33,6 @@ export function expiresAtToMs(v: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-/**
- * 重置倒计时（分钟精度）。无重置时间返回 null（调用方不占位）；
- * 已到点但后端还没刷新窗口时返回「已过重置」。
- */
 export function resetCountdown(v: unknown, now = Date.now()): string | null {
   const t = expiresAtToMs(v)
   if (!t) return null
@@ -55,7 +41,6 @@ export function resetCountdown(v: unknown, now = Date.now()): string | null {
   return fmtCountdown(left)
 }
 
-/** 重置时刻 `MM-DD HH:mm:ss`。列表用量列要「什么时候重置」，倒计时不够。 */
 export function fmtResetClock(v: unknown): string | null {
   const t = expiresAtToMs(v)
   if (!t) return null
@@ -65,7 +50,6 @@ export function fmtResetClock(v: unknown): string | null {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-/** "剩 X 后重置" / "已过重置"。对齐 index.html 的 `fmtReset`。 */
 export function fmtReset(v: unknown): string {
   if (!v) return ''
   const t = expiresAtToMs(v)
@@ -74,7 +58,6 @@ export function fmtReset(v: unknown): string {
   return d >= 0 ? `${relMs(d)} 后重置` : '已过重置'
 }
 
-/** 用量/环形图着色阈值。对齐 index.html 的 `barColor`（100/95/85 三档）。 */
 export function statusColorForPct(p: number): string {
   if (p >= 100) return 'var(--status-bad)'
   if (p >= 95) return 'var(--status-warn)'
@@ -82,10 +65,6 @@ export function statusColorForPct(p: number): string {
   return 'var(--status-ok)'
 }
 
-/**
- * Fable 7d_oi 窗口是否是「继承自另一账号的伪造窗口」。对齐
- * index.html 的 `inventedFableWindow`。
- */
 export function inventedFableWindow(subject: FableSubject): boolean {
   const fb = (subject.fable as Record<string, unknown> | undefined) || {}
   const st = num(fb.status)
@@ -99,20 +78,14 @@ export function inventedFableWindow(subject: FableSubject): boolean {
   return norm != null && norm >= 1 && !reset
 }
 
-/** Fable 无额度时的标签：上游要求 usage credits，Fable 已暂停调度到此槽。 */
 export const FABLE_NO_CREDITS_TEXT = '无额度'
 
-/** 当前槽位受 Fable 套餐限制。 */
 export const FABLE_PLAN_TEXT = '仅 Max 或 Team Premium'
 
 function fablePlanRestricted(subject: FableSubject): boolean {
   return subject.fable_requires_max === true
 }
 
-/**
- * 上游对 Fable 回了「Usage credits are required」，网关已把 Fable 暂停调度到
- * 此槽（`fable_credits_required.until` 前）。这时不能画「未探测」或旧百分比。
- */
 export function fableCreditsRequired(
   subject: FableSubject,
   now = Date.now()
@@ -124,7 +97,6 @@ export function fableCreditsRequired(
   return until > now
 }
 
-/** Fable 已用比例（0-100 或 0-1，未归一化，交给 `pct()` 处理）。对齐 `fableUsedOf`。 */
 export function fableUsedOf(subject: FableSubject): number | null {
   const fb = (subject.fable as Record<string, unknown> | undefined) || {}
   if (fablePlanDenied(fb) || inventedFableWindow(subject)) {
@@ -137,7 +109,6 @@ export function fableUsedOf(subject: FableSubject): number | null {
   return Number.isFinite(used) && used >= 0 ? used : null
 }
 
-/** 对齐 `fableWeeklyFull`。 */
 export function fableWeeklyFull(subject: FableSubject): boolean {
   const fb = (subject.fable as Record<string, unknown> | undefined) || {}
   const used = fableUsedOf(subject)
@@ -146,7 +117,6 @@ export function fableWeeklyFull(subject: FableSubject): boolean {
   return Boolean(fb.limited)
 }
 
-/** 对齐 `fableProbeLabel`。 */
 export function fableProbeLabel(subject: FableSubject): string {
   const fb = subject.fable as Record<string, unknown> | undefined
   if (fablePlanRestricted(subject)) return FABLE_PLAN_TEXT
@@ -161,11 +131,6 @@ export function fableProbeLabel(subject: FableSubject): string {
   return String(fb.error || '—')
 }
 
-/**
- * Fable 探测态：`usedPct` 非空时调用方应画进度条/环（真实用量），
- * 为空时应改画 `tone` 徽标（未探测 / 周满 / 可用 / 账号拒）。
- * 对齐 `fableBadge`（把它拆成「数据」与「渲染」两半）。
- */
 export function fableState(subject: FableSubject): {
   usedPct: number | null
   tone: StatusTone
@@ -245,7 +210,6 @@ export type WeeklySplitSummary = {
   fableFill: number
 }
 
-/** Codex 会话上限快照（Claude 行不带会话字段，返回 null）。对齐 `sessionCapOf`。 */
 export function sessionCapOf(subject: FableSubject): SessionCapacity | null {
   const sessions = subject.sessions as
     { active?: number; max?: number } | undefined
@@ -255,7 +219,6 @@ export function sessionCapOf(subject: FableSubject): SessionCapacity | null {
   return { active, max }
 }
 
-/** Fable 共用账号的同时请求数，保留独立的冷却提示。 */
 export function concInfo(
   subject: FableSubject,
   tiers?: Record<string, { max_concurrency?: number }>
@@ -273,7 +236,6 @@ export function concInfo(
   return { max, inf, cooling, title }
 }
 
-/** RPM 徽标信息。对齐 `rpmChip`。 */
 export function rpmInfo(
   subject: FableSubject,
   acc?: FableSubject
@@ -284,7 +246,6 @@ export function rpmInfo(
   return { max, n, hot: n >= max }
 }
 
-/** 每档位默认并发上限。对齐 `defaultConc`。 */
 export function defaultConc(
   tiers: Record<string, { max_concurrency?: number }> | undefined,
   tier?: string
@@ -296,7 +257,6 @@ export function defaultConc(
   return Number.isFinite(n) && n >= 0 ? n : 2
 }
 
-/** 5h 窗口花费/请求/tokens，及今日/累计花费。对齐 `vmCost`。 */
 export function vmCost(subject: FableSubject): VmCostSummary {
   return {
     w: num(subject.window_5h_cost),
@@ -307,7 +267,6 @@ export function vmCost(subject: FableSubject): VmCostSummary {
   }
 }
 
-/** 「加时用量」开关 + 利用率文案。对齐 `extraUsageText`。 */
 export function extraUsageText(ex: unknown): string {
   if (!ex || typeof ex !== 'object') return '—'
   const e = ex as Record<string, unknown>
@@ -316,11 +275,6 @@ export function extraUsageText(ex: unknown): string {
   return `${on} · ${u}${e.status ? ' · ' + String(e.status) : ''}`
 }
 
-/**
- * VM 详情页 Fable 卡片所需的完整数据。对齐 `fableCard`。
- * `usedPct` 非空 → 画环形卡（剩余 % + 提示 bits）；
- * 为空 → 画徽标卡（`badgeText` + `badgeCls` + `bits`）。
- */
 export function fableCardInfo(subject: FableSubject): {
   usedPct: number | null
   reset: string
@@ -364,7 +318,6 @@ export function fableCardInfo(subject: FableSubject): {
   return { usedPct: null, reset, bits: fullBits, badgeText: txt, badgeCls }
 }
 
-/** 按普通模型和 Fable 各自的周额度计算使用进度。 */
 export function weeklySplitInfo(
   subject: FableSubject
 ): WeeklySplitSummary | null {

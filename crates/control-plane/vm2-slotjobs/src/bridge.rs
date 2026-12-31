@@ -1,9 +1,3 @@
-//! Bridge heal pass of the watchdog tick (vm/slot-recovery.mjs `createSlotBridgeHealer` :767-840):
-//! restart a dead kin-egress helper of a bound exit, or rebuild a node slot's relays (S10 hook), each at
-//! most once per `min_interval_ms`. It restarts the helper for the record's *own* proxy object and never
-//! touches a binding: a probe-dead proxy (D13) keeps its binding and its helper is retried like any other;
-//! a blocked one (IPv6 off) is skipped.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +13,6 @@ use vm2_slot::socks::proxy_blocked_reason;
 use crate::common::{ActionLog, node_id, status_of, vm_id};
 use crate::world::{EgressPort, NodeHooks, SlotRecords};
 
-/// `BRIDGE_HEAL_MIN_MS`.
 pub const BRIDGE_HEAL_MIN_MS: i64 = 60_000;
 
 pub struct BridgeHealer {
@@ -72,7 +65,6 @@ impl BridgeHealer {
         a
     }
 
-    /// `healBridgesOffPath(vms)`: one pass in the background, skipped while the previous is running.
     pub fn heal_off_path(self: &Arc<Self>, vms: Vec<Arc<JsObject>>) {
         if self.healing.swap(true, Ordering::AcqRel) {
             return;
@@ -84,7 +76,6 @@ impl BridgeHealer {
         });
     }
 
-    /// `healBridges(vms)`.
     pub async fn heal(&self, vms: &[Arc<JsObject>]) {
         let mut seen: HashSet<String> = HashSet::new();
         let ipv6 = self.egress.ipv6_enabled();

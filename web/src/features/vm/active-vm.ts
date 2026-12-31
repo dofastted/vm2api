@@ -5,7 +5,6 @@ import {
   isRestrictedSchedule,
 } from '@/lib/vm-status'
 
-/** `vms/active.json` 指向的槽位；与进程是否在跑、调度是否开启无关。 */
 export function isActiveVmPointer(vm: Vm | undefined): boolean {
   return vm?.active === true
 }
@@ -17,7 +16,6 @@ function slotProcessUp(vm: Vm): boolean {
   return s === 'running' || s === 'ok' || !s
 }
 
-/** 可接管活跃指针的其它槽：已开启调度且凭证仍可用。 */
 export function activeVmReplacementCandidates(
   vms: Vm[],
   excludeId: string
@@ -27,7 +25,6 @@ export function activeVmReplacementCandidates(
   )
 }
 
-/** 删除当前活跃槽时默认切过去的候选：优先运行中、调度在池的槽。 */
 export function pickActiveVmReplacement(
   vms: Vm[],
   excludeId: string
@@ -58,7 +55,6 @@ export type DeleteActiveVmPlan =
   | { kind: 'switch'; replacement: Vm }
   | { kind: 'blocked' }
 
-/** 删除确认框：当前槽仍占 active.json 时的文案与是否允许确认。 */
 export function planDeleteActiveVm(target: Vm, vms: Vm[]): DeleteActiveVmPlan {
   if (!isActiveVmPointer(target)) return { kind: 'normal' }
   const others = vms.filter((v) => v.id !== target.id)

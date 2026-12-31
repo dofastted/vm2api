@@ -94,7 +94,6 @@ describe('kindFromModel / slotAccountLabel', () => {
   })
 
   it('prefers email first, then custom name, then slot code, then id', () => {
-    // 邮箱优先展示，避免不同账号靠编号/前缀撞名
     expect(
       slotDisplayTitle({
         id: 'vm-01',
@@ -103,7 +102,6 @@ describe('kindFromModel / slotAccountLabel', () => {
         email: '12345678@gmail21321.com',
       })
     ).toBe('12345678@gmail21321.com')
-    // Gemini 多来源邮箱兜底（top-level / account.email / account.principal_email / computer_profile）
     expect(
       slotDisplayTitle({
         id: 'gem-01',
@@ -127,7 +125,6 @@ describe('kindFromModel / slotAccountLabel', () => {
       })
     ).toBe('cp@gmail.com')
     expect(slotRawEmail({})).toBe('')
-    // 无邮箱时退回自定义名称 → 槽位编号 → ID
     expect(slotDisplayTitle({ id: 'vm-01', name: 'Claude 01' })).toBe(
       'Claude 01'
     )
@@ -169,7 +166,6 @@ describe('kindFromModel / slotAccountLabel', () => {
     expect(
       slotCustomName({ id: 'vm-01', slot_code: 'vm-a-01', name: '主力槽' })
     ).toBe('主力槽')
-    // 历史槽位升级后 vm.name === vm.slot_code 或旧纯数字/vm-NN 均不算自定义备注
     for (const auto of [
       'vm-a-01',
       'vm-c-01',
@@ -204,7 +200,6 @@ describe('kindFromModel / slotAccountLabel', () => {
         email: 'pro@example.com',
       })
     ).toBe('主号-Pro')
-    // #2987: 显式保存与非自动槽位 ID 相同的自定义名称（如 `gpt-demo`）在列表与标题中必须保留，不得被当成自动编号隐藏
     expect(
       slotCustomName({
         id: 'gpt-demo',

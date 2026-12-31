@@ -1,18 +1,3 @@
-//! vm2-crag's slot-side ports over the slot's own Docker host:
-//!
-//! * [`HostGuestTransport`] — `GuestTransport` (vm/kvm-crag-*.mjs): `docker container inspect`
-//!   → Engine inspect, `slotExecArgv(... python3 -c ...)` → in-slot exec, kin-slot-agent RPC
-//!   (local slots on `vms/<id>/kvm/agent.sock` with the slot token; node slots through the
-//!   in-container relay, `createRemoteKvmAgentRpc`, the token never leaves the node);
-//! * [`HostInventoryProbe`] — `InventoryProbe` (`createCragRuntimeInventory` probe):
-//!   `observeWatchdogContainer` on the slot's host (1.5 s bound), the published kernel.json and
-//!   the kernel `/health` from vm2-kernelops' `SlotKernelHealth`.
-//!
-//! vm2-panel P8 has local-daemon versions (`p8::wiring::DockerGuestTransport`,
-//! `DockerInventoryProbe`); these reuse their pure helpers (`observe_state`,
-//! `published_config`) and add the cluster-node path (Node's `slotHost(vm).dockerApi()` /
-//! `dockerEnv()`), where the P8 ones would answer "unknown" / fail for a node slot.
-
 use crate::BoxFut;
 use crate::host::{DockerHosts, SlotDocker, node_id};
 use serde_json::Value;
@@ -43,7 +28,6 @@ fn fail(stderr: impl Into<String>, code: Option<i32>) -> ExecResult {
     }
 }
 
-/// The KVM CRAG projection's transport.
 pub struct HostGuestTransport {
     pub docker: Arc<dyn DockerHosts>,
     pub project_root: PathBuf,
@@ -203,7 +187,7 @@ impl GuestTransport for HostGuestTransport {
                         stderr: String::new(),
                     }
                 }
-                // Only an Engine 404 naming the container: the CLI's `No such object`.
+                // Only an Engine 404 naming the container counts as missing.
                 Ok(Ok(None)) => fail(format!("Error: No such object: {container}"), Some(1)),
                 Ok(Err(e)) => fail(e.message, None),
                 Err(_) => fail("docker inspect timeout", None),
@@ -287,12 +271,9 @@ impl GuestTransport for HostGuestTransport {
     }
 }
 
-/// The runtime inventory's probe on each slot's own host.
 pub struct HostInventoryProbe {
     pub docker: Arc<dyn DockerHosts>,
-    /// vm2-kernelops `SlotKernelHealth` (list, dataplane, run dir, `/health`, license check).
     pub kernel: Arc<dyn vm2_panel::p8::wiring::KernelHealth>,
-    /// `exec.runRoot` (`KIN_SLOT_RUN_ROOT`), part of the cache key.
     pub run_root: String,
 }
 
@@ -320,8 +301,7 @@ impl vm2_crag::inventory::InventoryProbe for HostInventoryProbe {
     fn run_root(&self) -> String {
         self.run_root.clone()
     }
-    /// `observeWatchdogContainer(vm)`: daemon / transport failures are `unknown`, never
-    /// evidence of a dead container; `missing` only on the Engine 404 naming it.
+    /// Transport/daemon errors must report `unknown`, never `missing`; only Engine 404 is `missing`.
     fn observe<'a>(
         &'a self,
         vm: &'a Value,
@@ -540,13 +520,11 @@ mod tests {
             project_root: root.clone(),
         };
 
-        // Node slot with unavailable docker host -> retryable agent_unreachable.
         let node_vm = json!({ "id": "vm-node", "node_id": "node-1", "runtime": { "type": "kvm" } });
         let node_res = transport.agent(&node_vm, "status", json!({})).await;
         assert!(!node_res.ok);
         assert_eq!(node_res.error, "agent_unreachable");
 
-        // Local slot without .agent-token -> non-retryable agent_token_missing without touching docker.
         let local_vm = json!({ "id": "vm-local", "runtime": { "type": "kvm" } });
         let local_res = transport.agent(&local_vm, "status", json!({})).await;
         assert!(!local_res.ok);

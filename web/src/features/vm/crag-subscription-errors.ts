@@ -1,20 +1,5 @@
 import { isApiError } from '@/lib/api'
 
-/**
- * 宿主订阅（按槽位计）相关错误码的唯一文案表。
- *
- * 单独成文件而不是挂在某个组件上：两个面板都要用它，挂在组件文件里会让那个
- * 文件既导出组件又导出常量（`react-refresh/only-export-components`），而且
- * 「谁先 import 谁」会变成一种隐含的主从关系。
- *
- * 同一个错误码只在这里写一句。授权编辑器展开复用本表，只另写本槽授权与设备
- * 授权独有的码 —— 历史上这两处各写一份，`license_payload_key_mismatch` 就曾
- * 在两边措辞不同。
- *
- * 用户侧只有两个数字：「充值可用槽位」与「使用中的槽位」（真正在运行调度的
- * CRAG 内核数）。文案只引用这两个名字，满了就引导继续充值 —— 不要引入第三个
- * 叫法，也不要提及当前不存在的用户动作。
- */
 export const cragSubscriptionErrors: Record<string, string> = {
   slot_limit_reached:
     '使用中的槽位已达到充值可用槽位。请继续充值，或先停止其他正在运行的 CRAG 槽。',
@@ -51,16 +36,6 @@ export const cragSubscriptionErrors: Record<string, string> = {
     '本机上次注销的时间太近，兑换券还不能再次转移。请等冷却期结束后重试。',
 }
 
-/**
- * 「从其他设备迁移」这条路径独有的文案。
- *
- * 和上表分开，是因为同一个码在这里含义不同：`not_found` 在状态刷新时是「找不到
- * 本机订阅」，在这里却是「这个订单号没有登记过兑换券」；`redeem_unavailable` 在
- * 兑换时是「券码无效」，在这里是「这张券与同机其他券共享合并额度、不能单独迁」。
- * 上表按码索引、没有动作维度，装不下这种分歧 —— 覆盖它会让另一条路径说错话。
- *
- * 查不到就回落到上表，所以这里只写确实有分歧的码。
- */
 export const cragHostMigrateErrors: Record<string, string> = {
   not_found: '未在原宿主机 ID 下找到可迁移的订阅、兑换券或历史订单。',
   auth_forbidden:
@@ -80,15 +55,6 @@ export const cragOrderClaimErrors: Record<string, string> = {
     '这个订单号已登记到另一张兑换券。请保留原订单并联系管理员核对，不要重复兑换。',
 }
 
-/**
- * 自助恢复凭据失败后的成因说明（`CragHostStatus.credential_recovery`）。
- *
- * 和上表分开：这些不是某次请求的错误码，而是一个持续存在、只能由运维清除的
- * 状态 —— 授权服务不认本机凭据，而本机又没能自行换回来。不说明的话，面板会
- * 一直显示正常，直到某次兑换莫名失败。
- *
- * 按同一条约定：只陈述事实与可查的线索，不提及当前不存在的用户动作。
- */
 export const cragCredentialRecoveryFaults: Record<string, string> = {
   host_id_collision:
     '本机的设备标识与另一台设备相同，授权服务因此不接受本机凭据。常见于从同一镜像克隆、未重置 /etc/machine-id 的 VPS。请点击「重建本机标识」生成新标识，完成后前往「凭订单号取回」输入原订单号恢复订阅。',
@@ -452,10 +418,6 @@ const cragOrderActivationAdminErrors: Record<string, string> = {
     '下单账号当前的管理员权限已变更，自动激活已暂停。恢复管理员权限后可重试原订单，不要重复购买。',
 }
 
-/**
- * 直充订单同步失败的说明。和指定槽的自动激活分开：直充订单由下单人自己就能
- * 重试，后台也会继续重试，所以不写「已停止」，也不要求联系管理员。
- */
 export function describeCragCreditSyncFailure({
   errorCode,
   recovery,

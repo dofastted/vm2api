@@ -19,10 +19,6 @@ const REMAIN_BAR_COLOR: Record<RemainingTone, string> = {
   unknown: 'var(--track)',
 }
 
-/**
- * 灰阶分层：
- * 健康态（>50%）退回中性前景色，避免满屏绿字噪声；仅在偏低/耗尽时上色加粗。
- */
 function remainingTextClass(tone: RemainingTone): string {
   if (tone === 'bad') return 'font-bold text-[color:var(--status-bad)]'
   if (tone === 'warn') return 'font-semibold text-[color:var(--status-warn)]'
@@ -95,7 +91,6 @@ function fmtResetBrief(resetAt: string | null, now: number): string {
   return resetCountdown(resetAt, now) || fmtResetClock(resetAt) || ''
 }
 
-/** 剩余额度进度条：没有读数时只画空槽，不冒充 0%。 */
 function RemainingBar({
   pct,
   tone,
@@ -133,7 +128,6 @@ function RemainingBar({
   )
 }
 
-/** AI Credits 余额徽标（走主题 OKLCH 语义 token，绝不伪造 0）。 */
 export function GeminiCreditsBadge({
   vm,
   compact = false,
@@ -167,7 +161,6 @@ export function GeminiCreditsBadge({
   )
 }
 
-/** Google Project ID 芯片（与 SlotCodeBadge 视觉一致）。 */
 function GeminiProjectChip({
   projectId,
   className,
@@ -192,10 +185,6 @@ function GeminiProjectChip({
   )
 }
 
-/**
- * 列表单元格 / 小卡用的超紧凑模型系列余量条（Claude / Gemini / Banana）。
- * 遵循灰阶分层：正常余量用平静文字 + 细指示点/条，仅偏低/耗尽高亮。
- */
 export function GeminiFamilyMiniStrip({
   vm,
   now,
@@ -245,7 +234,6 @@ export function GeminiFamilyMiniStrip({
   )
 }
 
-/** 抽屉里的 Google 模型系列余量明细。 */
 export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
   const env = vm.gemini
   if (!env || env.auth_method !== 'oauth') return null

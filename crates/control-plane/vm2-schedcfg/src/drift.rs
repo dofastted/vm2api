@@ -1,18 +1,3 @@
-//! When Node rebuilds the snapshot without being told to (`pushTelemetryNow`, scheduler-runtime.mjs
-//! :4451-4478, checked on every telemetry tick while a snapshot exists and no sync is in flight):
-//!
-//! 1. the live daily-session-gate config differs from the one in the last snapshot
-//!    (`daily_session_gate_changed`);
-//! 2. else the Gemini membership changed (`#needsGeminiMembersConfigSync`, :2751):
-//!    environments added / removed, or one re-enabled (`gemini_env_membership_changed`);
-//! 3. else, at most every `autoTierCheckIntervalMs` (30 s; every tick when not diffing), the
-//!    auto-tier signature (`#computeAutoTierSignature`, :4385) differs from the last build's
-//!    (`auto_weight_tier_rollover`).
-//!
-//! Everything else that changes the topology (slot / pool / routing / key / endpoint writes,
-//! warm-up graduation, Gemini env discovery) calls `syncConfigNow(reason)` directly; vm2d's
-//! callers do the same through `SchedulerHandle::request_resync`.
-
 use crate::TopologyInput;
 use crate::claude::format_node_key;
 use crate::gemini::{env_enabled, env_node_id};
@@ -20,7 +5,6 @@ use crate::js::{prop, to_js_string, truthy};
 use serde_json::{Value, json};
 use vm2_core::jscompat_local::string::js_trim;
 
-/// `#collectGeminiMembersById` entry: `String(env?.id || env?.name || '').trim()` → enabled.
 pub fn gemini_member(env: &Value) -> Option<(String, bool)> {
     let e = Some(env);
     let raw = crate::js::or(prop(e, "id"), prop(e, "name"));
@@ -32,7 +16,6 @@ pub fn gemini_member(env: &Value) -> Option<(String, bool)> {
     (!id.is_empty()).then(|| (id, env_enabled(env)))
 }
 
-/// `Map#set` into an insertion-ordered list (a later env with the same id overwrites in place).
 pub fn upsert(mut acc: Vec<(String, bool)>, (id, enabled): (String, bool)) -> Vec<(String, bool)> {
     if let Some(slot) = acc.iter_mut().find(|(k, _)| *k == id) {
         slot.1 = enabled;
@@ -42,15 +25,12 @@ pub fn upsert(mut acc: Vec<(String, bool)>, (id, enabled): (String, bool)) -> Ve
     acc
 }
 
-/// `#collectGeminiMembersById(envs)`.
 pub fn collect_gemini_members(envs: &[Value]) -> Vec<(String, bool)> {
     envs.iter()
         .filter_map(gemini_member)
         .fold(Vec::new(), upsert)
 }
 
-/// `#needsGeminiMembersConfigSync(envs)` (v203 :2881) against the membership and the
-/// `gemini_turn_bindings` of the last build (`None` = no build yet → `false`).
 pub fn needs_gemini_members_sync(
     prev: Option<&[(String, bool)]>,
     last_snapshot: &Value,
@@ -63,7 +43,6 @@ pub fn needs_gemini_members_sync(
     if cur.len() != prev.len() {
         return true;
     }
-    // A missing binding, or one whose `api_key` / `resources` changed, needs a config push.
     for env in envs {
         let id = env_node_id(env);
         if id.is_empty() {
@@ -108,16 +87,10 @@ pub fn needs_gemini_members_sync(
     false
 }
 
-/// `#computeAutoTierSignature(now, snapshot)` (:4557) over the same inputs as a build: the build
-/// computes the very same per-node schedule levels (Claude, Codex, Gemini), so the signature is
-/// taken from it instead of re-deriving the levels a second way.
 pub fn compute_auto_tier_signature(input: &TopologyInput) -> String {
     crate::build_config_snapshot(input).auto_tier_signature
 }
 
-/// The daily-gate comparison: `JSON.stringify(normalizeDailySessionGate(live))` against the one in
-/// the last snapshot (`anthropic_quota.quota.daily_session_gate`). `live = None` (no gate wired)
-/// never triggers.
 pub fn daily_gate_changed(last_snapshot: &Value, live: Option<&Value>) -> bool {
     let Some(live) = live.filter(|v| truthy(Some(v))) else {
         return false;
@@ -133,7 +106,6 @@ pub fn daily_gate_changed(last_snapshot: &Value, live: Option<&Value>) -> bool {
     norm(Some(live)) != norm(Some(prev))
 }
 
-/// Why a rebuild is due now (first match wins, Node's order), given the last build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriftReason {
     PoolRoutingChanged,
@@ -184,8 +156,7 @@ fn enabled_gemini_members(pool: &Value) -> impl Iterator<Item = (&str, &Value)> 
         .filter_map(|m| Some((m["node_id"].as_str()?, &m["member_role"])))
 }
 
-// A retry can be the only reader after a PG write. Compare the normalized policies
-// even when the set of enabled members did not change.
+// Compare normalized policies even when enabled members did not change.
 const POOL_ADMISSION_KEYS: &[&str] = &[
     "enabled",
     "allowed_models",
@@ -200,9 +171,6 @@ const POOL_ADMISSION_KEYS: &[&str] = &[
     "system_prompt_mode",
 ];
 
-/// Detect strategy / pool-routing drift between `last` snapshot and `input.routing`
-/// (covering `pool.reset_priority`, virtual pool strategies/sticky/idle-first settings, and
-/// inherited DB pool strategies).
 pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) -> bool {
     let pool_routing = input
         .routing
@@ -282,8 +250,7 @@ pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) ->
             return true;
         }
     }
-    // A deleted PG pool has no row in the loop above. Built-ins are synthesized
-    // separately and remain present without a database row.
+    // Built-in pools are synthesized without DB rows; only deleted PG pools trigger drift.
     last_pools.iter().any(|pool| {
         let Some(id) = pool["id"].as_str() else {
             return false;
@@ -294,8 +261,6 @@ pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) ->
     })
 }
 
-/// Check pool-routing drift and the three periodic drift checks against the last build.
-/// `check_auto_tier` is the 30 s interval gate (`now - lastAutoTierCheckedAt >= autoTierCheckIntervalMs`).
 pub fn detect(
     last: &crate::BuildOutput,
     input: &TopologyInput,
@@ -349,7 +314,6 @@ mod tests {
         let last = build_config_snapshot(&base_input);
         assert_eq!(detect(&last, &base_input, false), None);
 
-        // Changing global pool.strategy drifts both virtual pools and inherited DB pool.
         let mut global_fill = base_input.clone();
         global_fill.routing["pool"]["strategy"] = json!("fill");
         assert_eq!(
@@ -361,7 +325,6 @@ mod tests {
             "pool_routing_changed"
         );
 
-        // Changing codex.pool.strategy or gemini.pool.strategy drifts immediately.
         let mut codex_cache = base_input.clone();
         codex_cache.routing["codex"]["pool"]["strategy"] = json!("cache_first");
         assert_eq!(
@@ -376,7 +339,6 @@ mod tests {
             Some(DriftReason::PoolRoutingChanged)
         );
 
-        // Changing unbound_idle_first_window_seconds drifts immediately.
         let mut idle_off = base_input.clone();
         idle_off.routing["pool"]["unbound_idle_first_window_seconds"] = json!(0);
         assert_eq!(
@@ -384,7 +346,6 @@ mod tests {
             Some(DriftReason::PoolRoutingChanged)
         );
 
-        // Flipping reset_priority drifts immediately even when check_auto_tier=false.
         let mut reset_off = base_input;
         reset_off.routing["pool"]["reset_priority"] = json!(false);
         assert_eq!(

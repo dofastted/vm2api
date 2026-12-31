@@ -9,7 +9,6 @@ type PasswordInputProps = Omit<
   'type'
 > & {
   ref?: React.Ref<HTMLInputElement>
-  /** 仅鉴权登录表单显式开启；其余页面默认禁止 Chrome 密码管理器自动填充。 */
   allowAutofill?: boolean
 }
 

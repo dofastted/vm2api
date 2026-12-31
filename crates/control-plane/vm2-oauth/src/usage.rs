@@ -1,8 +1,3 @@
-//! Official `/api/oauth/usage` interpretation (oauth/usage-interpret.mjs, all exports) and the worker fallback
-//! fetch (in-process OAuth usage, read-only; the coordinator refreshes first when the grant is due).
-//! The CRAG-kernel-first probe orchestration and the Fable entitlement hop (crs-usage-probe.mjs) stay with the
-//! data plane package.
-
 use serde_json::{Value, json};
 
 use crate::js::{self, truthy};
@@ -43,7 +38,6 @@ fn opt_num(v: Option<f64>) -> Value {
     v.map(js::num).unwrap_or(Value::Null)
 }
 
-/// `fableScopeText(item)`.
 pub fn fable_scope_text(item: &Value) -> String {
     if !item.is_object() && !item.is_array() {
         return String::new();
@@ -221,7 +215,6 @@ fn extra_view(data: &Value, legacy: bool) -> Value {
     })
 }
 
-/// `interpretOfficialUsage`.
 pub fn interpret_official_usage(data: &Value) -> Value {
     let five = view_window(data.get("five_hour"), false);
     let seven = view_window(data.get("seven_day"), false);
@@ -239,7 +232,6 @@ pub fn interpret_official_usage(data: &Value) -> Value {
     })
 }
 
-/// `interpretSub2apiUsage`.
 pub fn interpret_sub2api_usage(data: &Value) -> Value {
     let five = view_window(data.get("five_hour"), false);
     let seven = view_window(data.get("seven_day"), false);
@@ -257,7 +249,6 @@ pub fn interpret_sub2api_usage(data: &Value) -> Value {
     })
 }
 
-/// `interpretKinLegacyUsage`.
 pub fn interpret_kin_legacy_usage(data: &Value) -> Value {
     let five = view_window(data.get("five_hour"), true);
     let seven = view_window(data.get("seven_day"), true);
@@ -274,7 +265,6 @@ pub fn interpret_kin_legacy_usage(data: &Value) -> Value {
     })
 }
 
-/// `compareUsageInterpretations`.
 pub fn compare_usage_interpretations(data: &Value) -> Value {
     let official = interpret_official_usage(data);
     let sub2api = interpret_sub2api_usage(data);

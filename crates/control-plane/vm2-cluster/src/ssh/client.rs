@@ -1,9 +1,5 @@
-//! The russh implementation of [`SshSession`] and `connectSsh` (`ssh-link.mjs:72`).
-//!
-//! Host keys are pinned: with an expected `SHA256:` digest any other key fails the handshake
-//! with 409 `host_key_mismatch` (never auto-accepted, never retried by the link). Without one
-//! (probe mode, adding a node) the key is accepted and reported so the operator can pin it.
-//! Keepalive 10 s × 6, ready timeout 20 s, auth through [`AuthPlan`].
+//! Host keys are pinned: any mismatch fails the handshake with 409 `host_key_mismatch` and is
+//! never auto-accepted. Without `expected_sha256` (probe mode), the key is accepted and returned.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -29,21 +25,17 @@ use crate::ssh::hostkey::{host_key_algorithm, host_key_digest};
 use crate::ssh::session::{BoxFut, BoxIo, ExecChannel, SshSession};
 use crate::ssh::sftp::{Sftp, SftpClient};
 
-/// `{ alg, sha256 }` of the server's host key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostKey {
     pub alg: String,
     pub sha256: String,
 }
 
-/// `connectSsh` options.
 pub struct ConnectTarget {
     pub host: String,
     pub port: u16,
     pub credentials: Credentials,
-    /// `None` = probe mode (accept and report the key).
     pub expected_sha256: Option<String>,
-    /// A ready stream (jump host `direct-tcpip`) instead of a TCP connect.
     pub sock: Option<BoxIo>,
     pub ready_timeout: Duration,
 }
@@ -113,9 +105,7 @@ impl client::Handler for Verifier {
 
 static CONN_IDS: AtomicU64 = AtomicU64::new(1);
 
-/// Transport wrapper that lets [`RusshSession::close`] or a channel-open timeout tear down the
-/// underlying TCP / jump stream deterministically even when russh's internal session loop is
-/// wedged (for example during an unanswered rekey or stalled channel table).
+/// Tears down the underlying stream deterministically even when russh's session loop is wedged.
 struct KillableIo<S> {
     inner: S,
     kill_rx: watch::Receiver<bool>,
@@ -228,7 +218,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for KillableIo<S> {
     }
 }
 
-/// One live russh connection.
 pub struct RusshSession {
     handle: Arc<Handle<Verifier>>,
     id: u64,
@@ -271,7 +260,6 @@ fn connect_failed(msg: impl std::fmt::Display) -> ClusterError {
     ClusterError::new(502, "ssh_connect_failed", format!("SSH 连接失败：{msg}"))
 }
 
-/// `connectSsh(target)` → the session and the host key it presented.
 pub async fn connect_ssh(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession>, HostKey)> {
     let host = target.host.clone();
     let port = target.port;
@@ -456,9 +444,7 @@ fn open_error(e: russh::Error) -> SshError {
     }
 }
 
-/// Pump an exec channel into an [`ExecChannel`] (stdin/stdout duplex, stderr, exit status).
-/// Dropping the local stream closes the channel (Node's `stream.close()`): output nobody reads
-/// any more must not wedge the session window, and the remote command gets its hangup.
+/// Dropping the local stream closes the channel so unread output never wedges the session window.
 fn pump_exec(ch: russh::Channel<client::Msg>) -> ExecChannel {
     let (near, far) = tokio::io::duplex(256 * 1024);
     let (err_near, mut err_far) = tokio::io::duplex(256 * 1024);
@@ -466,7 +452,6 @@ fn pump_exec(ch: russh::Channel<client::Msg>) -> ExecChannel {
     let (mut rd, wr) = ch.split();
     let wr = Arc::new(wr);
     let (mut far_r, mut far_w) = tokio::io::split(far);
-    // Our writes → channel data; our shutdown → EOF.
     let w2 = wr.clone();
     let writer = tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
@@ -634,7 +619,6 @@ impl SshSession for RusshSession {
             let (mut rd, wr) = ch.split();
             let (out_tx, out_rx) = tokio::sync::mpsc::channel::<ShellOut>(64);
             let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<ShellIn>(256);
-            // Input → channel data / window-change; input dropped → close the channel.
             let writer = tokio::spawn(async move {
                 while let Some(m) = in_rx.recv().await {
                     let r = match m {
@@ -687,10 +671,7 @@ mod tests {
             let mut buf = [0u8; 16];
             rd.read(&mut buf).await
         });
-        let writer = tokio::spawn(async move {
-            // Fill the 4-byte duplex buffer so write blocks on Pending.
-            wr.write_all(&[1u8; 32]).await
-        });
+        let writer = tokio::spawn(async move { wr.write_all(&[1u8; 32]).await });
 
         tokio::task::yield_now().await;
         kill_tx.send(true).unwrap();

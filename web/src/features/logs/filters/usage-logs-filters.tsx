@@ -12,10 +12,6 @@ import { RequestFilters } from './request-filters'
 import { StatusFilters } from './status-filters'
 import { TimeFilters } from './time-filters'
 
-/**
- * 草稿 / 应用模型（hub `UsageLogsFilters`）：所有控件、快捷预设、chip 移除
- * 只改本地草稿，点「应用筛选」才写入 URL。
- */
 export function UsageLogsFilters({
   isAdmin,
   filters,

@@ -22,15 +22,8 @@ export function QueryGate({
   loading: boolean
   error: unknown
   onRetry?: () => void
-  /**
-   * 与本页结构匹配的骨架屏。不传则回落到通用两块灰条 ——
-   * 那个默认值跟任何真实页面都不像，会造成「白屏 → 灰条 → 内容」三段跳，
-   * 各页应传入 `components/page-skeletons.tsx` 里的原语组合。
-   */
   skeleton?: React.ReactNode
-  /** 保留旧数据（§4.3）：参数切换拉新数据时淡化旧内容，不退回骨架。 */
   isPlaceholderData?: boolean
-  /** SWR 后台重验失败但仍有缓存（§4.5）：保留旧数据，顶部展示非 destructive 提示。 */
   staleError?: unknown
   updatingLabel?: string
   children: React.ReactNode
@@ -70,7 +63,6 @@ export function QueryGate({
     Boolean(staleError) &&
     !(staleError instanceof ApiError && staleError.status === 401)
 
-  // 提示条出现或消失时 children 的位置不变，里面打开的抽屉和没保存的草稿不会重新挂载。
   return (
     <>
       {showStaleAlert ? (

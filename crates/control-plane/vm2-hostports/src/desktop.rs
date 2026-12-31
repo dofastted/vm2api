@@ -1,9 +1,3 @@
-//! The slot desktop companion (`src/lib/vm/slot-desktop.mjs` :1-338): vm2-panel's
-//! [`DesktopConsole`] plus the P6 status / toggle calls (`slotDesktopStatus`,
-//! `setSlotDesktopEnabled`). The companion shares the slot's network namespace
-//! (`NetworkMode: container:<slot id>`) — it leaves through exactly the slot's exit and never
-//! changes it. RFB goes over `socat STDIO UNIX-CONNECT:<sock>` exec; nothing listens on TCP.
-
 use crate::BoxFut;
 use crate::host::{DockerHosts, SlotDocker};
 use async_trait::async_trait;
@@ -18,7 +12,6 @@ pub const DESKTOP_SOCKET: &str = "/tmp/kin-desktop/vnc.sock";
 const DESKTOP_PIDS: i64 = 1024;
 const OWNERSHIP_GRACE_MS: f64 = 15.0 * 60_000.0;
 
-/// The process-level desktop settings (`KIN_DESKTOP_IMAGE` / `_MEMORY` / `_GEOMETRY`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopConfig {
     pub image: String,
@@ -26,7 +19,6 @@ pub struct DesktopConfig {
     pub geometry: String,
 }
 
-/// `parseBytes(raw, dflt)`.
 pub fn parse_bytes(raw: Option<&str>, dflt: i64) -> i64 {
     let s = raw.unwrap_or("").trim();
     let (num, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
@@ -50,7 +42,6 @@ pub fn parse_bytes(raw: Option<&str>, dflt: i64) -> i64 {
 }
 
 impl DesktopConfig {
-    /// From the environment (`OS_REGISTRY` = vm2-slot's `os_registry`).
     pub fn from_env(env: &vm2_slot::env::SlotEnv, get: impl Fn(&str) -> Option<String>) -> Self {
         let image = get("KIN_DESKTOP_IMAGE")
             .filter(|s| !s.is_empty())
@@ -75,7 +66,6 @@ impl DesktopConfig {
     }
 }
 
-/// `/^\d{3,4}x\d{3,4}x(16|24)$/`.
 fn valid_geometry(g: &str) -> bool {
     let p: Vec<&str> = g.split('x').collect();
     p.len() == 3
@@ -89,12 +79,10 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `Date.parse(x) || 0` for the ISO strings Docker and the records carry.
 fn date_ms(v: &str) -> f64 {
     vm2_gemini_admin::jsv::date_parse(v).unwrap_or(0.0)
 }
 
-/// `desktopNames(vm)`.
 pub fn desktop_names(vm: &Value) -> (String, String, String) {
     let slot = vm
         .get("runtime")
@@ -110,7 +98,6 @@ pub fn desktop_names(vm: &Value) -> (String, String, String) {
     )
 }
 
-/// `desktopContainerBody(vm, { slotId, image })`.
 pub fn desktop_container_body(vm: &Value, slot_id: &str, cfg: &DesktopConfig) -> Value {
     let (_, _, volume) = desktop_names(vm);
     let tz = vm2_core::routing::tz::valid_timezone_str(s(vm, "timezone"));
@@ -145,7 +132,6 @@ pub fn desktop_container_body(vm: &Value, slot_id: &str, cfg: &DesktopConfig) ->
     })
 }
 
-/// `volumeOwnership(vm, volume)`.
 pub fn volume_ownership(vm: &Value, volume: Option<&Value>) -> &'static str {
     let Some(volume) = volume else {
         return "fresh";
@@ -190,7 +176,6 @@ pub fn volume_ownership(vm: &Value, volume: Option<&Value>) -> &'static str {
     }
 }
 
-/// `desktopAction(slot, companion, image, imageId)`.
 pub fn desktop_action(
     slot: &Value,
     companion: Option<&Value>,
@@ -235,7 +220,6 @@ pub fn desktop_action(
     }
 }
 
-/// `desktopUnsupported(vm)` → the refusal, `None` = supported.
 pub fn desktop_unsupported(vm: Option<&Value>, native: bool) -> Option<Refusal> {
     let Some(vm) = vm else {
         return DesktopSlot::Missing.unsupported();
@@ -253,27 +237,21 @@ pub fn desktop_unsupported(vm: Option<&Value>, native: bool) -> Option<Refusal> 
     None
 }
 
-/// `ensureSlotDesktop` result (`{ ok, status?, code?, message?, action?, container?, volume? }`).
 pub type Ensured = Result<Value, Refusal>;
 
-/// Slot record reads / writes the desktop needs.
 pub trait DesktopRecords: Send + Sync {
-    /// `getVm(projectRoot, id)`.
     fn get(&self, id: &str) -> Option<Value>;
-    /// `patchVmRecord(projectRoot, id, { desktop })` → the written record.
     fn patch_desktop<'a>(&'a self, id: &'a str, desktop: Value) -> BoxFut<'a, Option<Value>>;
-    /// `slotHost(vm).native` (macOS native nodes; never in vm2d).
     fn native(&self, _vm: &Value) -> bool {
         false
     }
 }
 
-/// The production desktop backend.
 pub struct SlotDesktop {
     pub records: Arc<dyn DesktopRecords>,
     pub docker: Arc<dyn DockerHosts>,
     pub config: DesktopConfig,
-    /// `singleFlight` per companion.
+    /// Per-companion single-flight map.
     inflight: Mutex<HashMap<String, watch::Receiver<Option<Ensured>>>>,
 }
 
@@ -295,7 +273,6 @@ impl SlotDesktop {
         Refusal::new(status, code, message)
     }
 
-    /// `ensureSlotDesktop(vm)`: concurrent calls per companion share one run.
     pub async fn ensure_vm(&self, vm: &Value) -> Ensured {
         if let Some(r) = desktop_unsupported(Some(vm), self.records.native(vm)) {
             return Err(r);
@@ -419,7 +396,6 @@ impl SlotDesktop {
         Ok(json!({ "ok": true, "action": action, "container": container }))
     }
 
-    /// `stopSlotDesktop(vm)`: the companion goes, the profile volume stays.
     pub async fn stop_vm(&self, vm: &Value) -> Result<Value, String> {
         if desktop_unsupported(Some(vm), self.records.native(vm)).is_some() {
             return Ok(json!({ "ok": true, "skipped": true }));
@@ -438,7 +414,6 @@ impl SlotDesktop {
         Ok(json!({ "ok": true }))
     }
 
-    /// `destroySlotDesktop(vm)` (slot reset / delete): companion and browser profile.
     pub async fn destroy_vm(&self, vm: &Value) -> Result<Value, String> {
         if desktop_unsupported(Some(vm), self.records.native(vm)).is_some() {
             return Ok(json!({ "ok": true, "skipped": true }));
@@ -450,7 +425,6 @@ impl SlotDesktop {
         Ok(json!({ "ok": true }))
     }
 
-    /// `slotDesktopStatus(vm)` → `Err(message)` when it threw.
     pub async fn status(&self, vm: &Value) -> Result<Value, String> {
         let unsupported = desktop_unsupported(Some(vm), self.records.native(vm));
         let enabled = vm.get("desktop").and_then(|d| d.get("enabled")) == Some(&Value::Bool(true));
@@ -493,7 +467,6 @@ impl SlotDesktop {
         Ok(base)
     }
 
-    /// `setSlotDesktopEnabled(projectRoot, id, enabled)`.
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Value {
         let vm = self.records.get(id);
         if let Some(r) = desktop_unsupported(
@@ -530,7 +503,6 @@ impl SlotDesktop {
     }
 }
 
-/// `ensureImage(connect, ref)`.
 async fn ensure_image(
     c: &SlotDocker,
     image: &str,
@@ -550,7 +522,6 @@ async fn ensure_image(
     Ok(())
 }
 
-/// `dropInheritedVolume(vm, volume, connect)` → removed.
 async fn drop_inherited_volume(c: &SlotDocker, vm: &Value, volume: &str) -> bool {
     let Ok(existing) = c.inspect_volume(volume).await else {
         return false;
@@ -567,7 +538,6 @@ async fn drop_inherited_volume(c: &SlotDocker, vm: &Value, volume: &str) -> bool
     }
 }
 
-/// `utf16 slice(0, 240)` of a thrown message.
 fn cut240(m: &str) -> String {
     let u: Vec<u16> = m.encode_utf16().take(240).collect();
     String::from_utf16_lossy(&u)

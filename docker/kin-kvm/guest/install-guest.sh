@@ -1,10 +1,4 @@
 #!/bin/sh
-# First boot only (cloud-init runcmd; see guest/user-data). Copies units/scripts
-# from cidata into /usr/local/sbin and /etc/systemd/system — not re-run on later
-# boots when instance-id is stable. New cidata requires a recreated kin-kvm runner
-# container (not stop/start alone); see docs/crag-kvm.md «Guest 启动脚本升级».
-# Installs 9p kernel modules when the cloud image omitted them, enables systemd
-# units. A single reboot is allowed if a new kernel/modules package was installed.
 set -eu
 
 log() { echo "kin-guest-install: $*" >&2; }
@@ -96,7 +90,6 @@ install_9p_modules() {
     debian)
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      # genericcloud uses linux-image-cloud-amd64 without 9p; full amd64 image has them.
       apt-get install -y linux-image-amd64
       apt-get purge -y 'linux-image-cloud-*' || true
       update-grub 2>/dev/null || true
@@ -115,7 +108,6 @@ install_9p_modules() {
       return 1
       ;;
     arch)
-      # Arch cloudimg ships the full linux package; missing 9p is unexpected.
       probe_9p && return 0
       return 1
       ;;

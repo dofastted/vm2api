@@ -20,11 +20,6 @@ export type GeminiQuotaSource = {
   } | null
 }
 
-/**
- * Google / Antigravity 模型系列分组（参考 antigravity2api-nodejs）。
- * 顺序固定：Claude → Gemini → Banana（图片生成）→ 其他。
- * 复用 `geminiModelAvailability` 作为单真源，不重复解析配额字段。
- */
 export type GeminiQuotaFamilyKey = 'claude' | 'gemini' | 'banana' | 'other'
 
 export type GeminiFamilyModelQuota = {
@@ -40,9 +35,7 @@ export type GeminiFamilyModelQuota = {
 export type GeminiQuotaFamilySummary = {
   key: GeminiQuotaFamilyKey
   label: string
-  /** 该系列内最低剩余百分比（0-100）；没有任何已探测模型时为 null（不伪造 0% 或 100%）。 */
   remainingPct: number | null
-  /** 最早的重置时间 ISO 字符串。 */
   resetAt: string | null
   totalModels: number
   availableModels: number
@@ -104,13 +97,6 @@ export function shortGeminiModelName(modelId: string): string {
     .replace(/^(?:anti-(?=claude-)|ag-)/i, '')
 }
 
-/**
- * 剩余额度语义色档（参考 antigravity2api-nodejs）：
- * - > 50% → ok（绿色）
- * - > 20% → warn（琥珀/橙）
- * - ≤ 20% → bad（红色）
- * - null → unknown（中性灰）
- */
 export type RemainingTone = 'ok' | 'warn' | 'bad' | 'unknown'
 
 export function remainingQuotaTone(
@@ -155,10 +141,6 @@ function toFamilyModel(
   }
 }
 
-/**
- * 按 Claude / Gemini / Banana / 其他 聚合 Google 账号各系列剩余额度与最早重置时间。
- * 当账号仅有 `quota_groups` 而无 `models`/`quotas` 时，仍从共享分组推导摘要，避免空白。
- */
 export function summarizeGeminiQuotaFamilies(
   env: GeminiQuotaSource,
   now = Date.now()
@@ -224,7 +206,6 @@ export function summarizeGeminiQuotaFamilies(
 
   if (results.length > 0) return results
 
-  // 兜底：若尚无模型列表但有共享 quota_groups，按分组名称映射展示
   const groups = env.account?.quota_groups ?? []
   if (!groups.length || hideReadings) return []
   const fallback = new Map<GeminiQuotaFamilyKey, GeminiQuotaFamilySummary>()
@@ -290,7 +271,6 @@ export function summarizeGeminiQuotaFamilies(
   )
 }
 
-/** 格式化 Google AI Credits 余额，无数据时返回 null（绝不伪造 0）。 */
 export function formatGeminiCredits(
   credits: ReadonlyArray<{ type: string; amount: string }> | null | undefined
 ): GeminiCreditSummary | null {

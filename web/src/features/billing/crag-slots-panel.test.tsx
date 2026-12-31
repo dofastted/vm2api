@@ -363,7 +363,6 @@ describe('把 cli-node 槽切换到 CRAG', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(result('vm-05').state).toBe('running')
       render()
-      // 切换进行中不能再选，也不能再次提交。
       expect(checks().every(({ disabled }) => disabled)).toBe(true)
       await vi.advanceTimersByTimeAsync(6_000)
       expect(getVmKernelSwitch).toHaveBeenCalledTimes(3)

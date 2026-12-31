@@ -1,12 +1,3 @@
-//! The catalog step of a Gemini dispatch: the host `list` (2 s cache, scheduler.mjs
-//! `fetchHostList` :4083), the dispatchable accounts (`catalog()` :4909: authorized, valid ids,
-//! owner scope, allowed envs, slot prefs, proxy, CRAGGemini license admission
-//! `checkEnvironmentLicense` :4421 / subscription.mjs `checkAdmission` :1926), and per account the
-//! upstream model (`stream()` :5228-5360: `resolveUpstreamModel` + `collapseAntigravityModels` +
-//! the model policy, capability filter). Model resolution ports gemini/model-catalog.mjs
-//! (`classifyAntigravityModel` :480, `indexAccountModelCatalog` :508, `collapseAntigravityModels`
-//! :533, `resolveUpstreamModel` :764) and gemini-model-policy.mjs (`isGeminiModelEnabled` :1232).
-
 use super::js;
 use super::jsre::LazyJsRegex;
 use super::model_ids::{
@@ -24,9 +15,6 @@ use super::policy::{
 use crate::js_re;
 use serde_json::{Value, json};
 
-// ----------------------------------------------------------------------------- dispatch types
-
-/// `resolveUpstreamModel(...)` result (model-catalog.mjs:764).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Resolved {
     pub public_id: String,
@@ -40,7 +28,6 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// A Google model resolved to itself (tests and pinned single-model pools).
     pub fn plain(model: &str) -> Self {
         Self {
             public_id: model.to_owned(),
@@ -62,9 +49,6 @@ impl Resolved {
     }
 }
 
-// --------------------------------------------------------------------------- model catalog
-
-/// `classifyAntigravityModel(rawId, providerHint, quotaGroupHint)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Classified {
     pub id: String,
@@ -122,7 +106,6 @@ pub fn classify_antigravity_model(
     }
 }
 
-/// `abstractGeminiModelId(x, 'anthropic')`: (baseId, effort, isTiered); `ag-` kept.
 fn abstract_claude(raw: &str) -> (String, &'static str, bool) {
     let t = js::trim(raw);
     let without = MODELS_PREFIX_RE.replace_all(t, "").into_owned();
@@ -153,7 +136,6 @@ static PAREN_EFFORT_RE: LazyJsRegex = js_re!(r"\(([^()]+)\)$", "");
 static AUTO_RE: LazyJsRegex = js_re!(r"^(?:auto|adaptive)$", "i");
 static ONE_M_RE: LazyJsRegex = js_re!(r"\[1m\]$", "i");
 
-/// `indexAccountModelCatalog(account)`: raw model id -> (provider, quota group).
 pub type CatalogIndex = Vec<(String, &'static str, String)>;
 
 pub fn index_account_model_catalog(account: Option<&Value>) -> CatalogIndex {
@@ -195,7 +177,6 @@ fn hint<'a>(idx: &'a CatalogIndex, raw: &str) -> (Option<&'static str>, Option<&
         .map_or((None, None), |(_, p, q)| (Some(*p), Some(q.as_str())))
 }
 
-/// `collapseAntigravityModels(rawModels, { catalogIndex, isEnabled })` entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Collapsed {
     pub public_id: String,
@@ -304,7 +285,6 @@ fn hit_of(
     }
 }
 
-/// `resolveBucketCandidate(bucket, {...})`.
 fn resolve_bucket(
     b: &Bucket,
     model_tiers: &[String],
@@ -380,7 +360,6 @@ fn infer_default_claude_efforts(base_id: &str) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// `normalizeTierToken(raw)` (model-catalog.mjs:128).
 fn normalize_tier_token(raw: &str) -> String {
     let s = js::trim(raw).to_lowercase();
     let s = s.strip_prefix("thinking_level_").unwrap_or(&s);
@@ -409,7 +388,6 @@ const PREVIEW_FALLBACKS: &[(&str, &str)] = &[
     ("gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite"),
 ];
 
-/// Options of `resolveUpstreamModel`.
 #[derive(Clone, Debug, Default)]
 pub struct ResolveOpts<'a> {
     pub allow_unprefixed_non_gemini: bool,
@@ -419,7 +397,6 @@ pub struct ResolveOpts<'a> {
     pub alias_map: &'a [(String, String)],
 }
 
-/// `resolveUpstreamModel(requestedId, availableRawModels, opts)`.
 pub fn resolve_upstream_model(
     requested: &str,
     raw_models: &[String],
@@ -436,7 +413,6 @@ fn valid_request(requested: &str) -> bool {
     !js::trim(requested).is_empty() && !is_blocked_upstream_gemini_model(requested)
 }
 
-/// All public models in one quota summary resolve against the same account catalog.
 pub(super) struct Candidates {
     raw_by_lower: Vec<(String, Classified)>,
     public_by_lower: Vec<(String, Classified)>,
@@ -551,7 +527,6 @@ fn resolve_candidate(requested: &str, index: &Candidates, o: &ResolveOpts<'_>) -
         google,
         claude,
     } = index;
-    // parseInboundRequestModel(rawRequested, aliasMap)
     let raw_req = js::trim(requested).to_owned();
     let mut work = raw_req.clone();
     if work.contains('/') {
@@ -707,11 +682,10 @@ fn resolve_candidate(requested: &str, index: &Candidates, o: &ResolveOpts<'_>) -
     };
     for cand in &candidates {
         let lower = cand.to_lowercase();
-        // v170+: legacy `ag-claude-*` / `antigravity-claude-*` is strictly rejected.
+        // Legacy `ag-claude-*` / `antigravity-claude-*` prefixes are strictly rejected.
         if lower.starts_with("ag-claude-") || lower.starts_with("antigravity-claude-") {
             continue;
         }
-        // Explicit `anti-claude-*` prefix stripped to resolve Antigravity Claude models.
         if lower.starts_with("anti-claude-") {
             let stripped = &cand[ANTIGRAVITY_CLAUDE_PREFIX.len()..];
             if is_antigravity_claude_base(stripped) {
@@ -761,16 +735,12 @@ fn strip_ci_suffix(s: &str, suffix: &str) -> String {
     }
 }
 
-// ------------------------------------------------------------------------ model policy gates
-
 static NON_CHAT_RE: LazyJsRegex = js_re!(
     r"(?:^|[-_])(embedding|aqa|tts|live|audio|robotics|computer-use|imagen|veo)(?:$|[-_])",
     "i"
 );
 
-/// The policy switch that covers `model_id`, whatever spelling the caller used (alias, `anti-` /
-/// `ag-` prefix, `models/` path, `-high` / `(high)` tier). `None` = the policy has no switch for it.
-/// The model's own switch rules: a tier can be off while the model is on, never the other way round.
+/// Model's own switch dominates: a tier can be off while the model is on, never the reverse.
 pub fn gemini_model_switch(
     policy: &ModelPolicy,
     model_id: &str,
@@ -819,7 +789,6 @@ pub fn gemini_model_switch(
     Some(row.enabled && ov.is_none_or(|(_, enabled, _)| *enabled))
 }
 
-/// `isGeminiModelEnabled(policy, modelId, { effort })` (gemini-model-policy.mjs:1232).
 pub fn is_gemini_model_enabled(policy: &ModelPolicy, model_id: &str, effort: Option<&str>) -> bool {
     let bare = bare_model_id(model_id);
     if bare.is_empty() || is_blocked_upstream_id(&bare) {
@@ -839,7 +808,6 @@ pub fn is_gemini_model_enabled(policy: &ModelPolicy, model_id: &str, effort: Opt
     !NON_CHAT_RE.test(&bare)
 }
 
-/// `isGeminiCatalogModelEnabled(policy, modelId)`.
 pub fn is_gemini_catalog_model_enabled(policy: &ModelPolicy, model_id: &str) -> bool {
     is_gemini_model_enabled(policy, model_id, None)
 }
@@ -848,7 +816,6 @@ const REASONING_EFFORTS: &[&str] = &[
     "none", "minimal", "auto", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
-/// log-fields.mjs:35 `normalizeReasoningEffort`.
 pub fn normalize_reasoning_effort(raw: Option<&Value>) -> Option<String> {
     let s = raw?.as_str()?;
     let lower = super::js::trim(s).to_lowercase();
@@ -856,7 +823,6 @@ pub fn normalize_reasoning_effort(raw: Option<&Value>) -> Option<String> {
     REASONING_EFFORTS.contains(&e).then(|| e.to_owned())
 }
 
-/// `isAntigravityPolicyModelId(id)` (supports both legacy `ag-*` and v170+ `anti-*` naming).
 pub fn is_antigravity_policy_model_id(id: &str) -> bool {
     let bare = super::model_ids::bare_model_id(id);
     if bare.is_empty() || super::model_ids::is_blocked_upstream_id(&bare) {

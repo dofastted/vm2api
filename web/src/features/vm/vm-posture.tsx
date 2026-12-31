@@ -40,7 +40,6 @@ const PLATFORM_COLOR: Record<VmPlatform, string> = {
   gpt: 'var(--chart-1)',
   gemini: 'var(--chart-2)',
 }
-/** 分布条里不代表状态的几档，由深到浅。 */
 const NEUTRALS = [
   'var(--muted-foreground)',
   'var(--text-tertiary)',
@@ -51,8 +50,6 @@ const NEUTRALS = [
 const count = (n: number) => n.toLocaleString('en-US')
 const percent = (n: number | null) => (n == null ? '—' : `${Math.round(n)}%`)
 
-// ---------- 平台分段 ----------
-
 export function VmPlatformTabs({
   vms,
   kind,
@@ -61,7 +58,6 @@ export function VmPlatformTabs({
 }: {
   vms: Vm[]
   kind: VmKindFilter
-  /** Google 只对管理员开放。 */
   showGoogle: boolean
   onChange: (next: VmKindFilter) => void
 }) {
@@ -126,8 +122,6 @@ export function VmPlatformTabs({
     </div>
   )
 }
-
-// ---------- 平台专属汇总 ----------
 
 type Part = { label: string; value: number; color: string }
 
@@ -399,17 +393,13 @@ function PlatformLevels({
   )
 }
 
-// ---------- 态势带 ----------
-
 type PostureProps = {
-  /** 已按平台和供应商筛过、还没按状态筛的槽位。 */
   vms: Vm[]
   kind: VmKindFilter
   filter: VmZoneFilter
   showGoogle: boolean
   onFilter: (next: VmZoneFilter) => void
   onPlatform: (next: VmPlatform) => void
-  /** 扩展插槽（`slots.vmSummary`）：传了就替换请求与费用那一块。 */
   summary?: ReactNode
 }
 
@@ -494,7 +484,6 @@ function FocusButton({
   )
 }
 
-/** 简明巡检的三段态势：调度状态、平台指标、请求与费用。 */
 export function VmPosture({
   vms,
   kind,
@@ -633,7 +622,6 @@ export function VmPosture({
   )
 }
 
-/** 详细运维的单行 KPI 带，左侧是同一组状态筛选。 */
 export function VmKpiBand({
   vms,
   kind,
@@ -653,7 +641,6 @@ export function VmKpiBand({
       summary.counts[state],
     ]),
   ]
-  // 「聚焦处理」在简明巡检里打开；带着它切过来时也要看得见、能取消。
   if (filter === 'focus') {
     segments.push([
       'focus',

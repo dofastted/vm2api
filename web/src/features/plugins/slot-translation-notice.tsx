@@ -14,7 +14,6 @@ function ruleText(config: ClaudeTranslationConfig, vmId: string): string {
     : `未单独设置，沿用全局方向（${translationModeLabels[config.mode]}）`
 }
 
-/** Account rules belong to the slot, so they outlive the account that is signed in to it. */
 export function SlotTranslationNotice({ vmId }: { vmId: string }) {
   const { data } = useQuery(pluginDetailQueryOptions('claude-translation'))
   if (

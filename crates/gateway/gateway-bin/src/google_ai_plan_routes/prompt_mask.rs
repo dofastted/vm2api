@@ -185,7 +185,6 @@ fn push_text(
     Ok(())
 }
 
-// Only visit output-bearing fields. Tool arguments, signatures and caller input are opaque.
 fn mask_output(value: &mut Value, mask: &PersonaResponseMaskConfig) {
     match value {
         Value::String(text) => *text = mask_persona_response_text(text, mask).0,

@@ -53,13 +53,13 @@ import { PageHeader } from '@/components/page-header'
 import { PlatformChip, SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
+import { extractBatchProxyPool } from '@/features/import/batch-proxy'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   buildNodePoolsIndex,
   NodePoolBadges,
 } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
-import { proxiesForVmBind } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import {
   planDeleteActiveVm,
@@ -101,12 +101,7 @@ import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
 import { VmDesktopCard } from '@/features/vm/vm-desktop-card'
 import { VmNameField } from '@/features/vm/vm-name-field'
-import {
-  pickBindTarget,
-  useVmPerms,
-  visibleTab,
-  vmDetailTabs,
-} from '@/features/vm/vm-perms'
+import { useVmPerms, visibleTab, vmDetailTabs } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
@@ -124,7 +119,6 @@ type VmJob = {
   done?: (data: unknown) => void
 }
 
-/** 页签留在外层：切槽位时主体按 id 重挂清掉上一个槽的输入，但停在同一页签。 */
 export function VmDetailPage() {
   const { id } = useParams({ from: '/_authenticated/vm/$id' })
   const [tab, setTab] = useState('overview')
@@ -156,7 +150,6 @@ export function VmDetailBody({
   onTabChange: (tab: string) => void
 }) {
   const navigate = useNavigate()
-  // 第一次进入账号页签后保持挂载，切换到桌面登录时保留授权链接和输入。
   const [accountOpened, setAccountOpened] = useState(wantedTab === 'account')
   const [seedDebug, setSeedDebug] = useState(false)
   const qc = useQueryClient()
@@ -255,7 +248,6 @@ export function VmDetailBody({
       qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
     ])
   }
-  // 每个按钮按自己的 key 记进行中，可同时跑多个而互不覆盖。
   const jobKey = ['panel', 'vm-detail-job', id] as const
   const job = useMutation({
     meta: { vmWrite: true },
@@ -400,7 +392,6 @@ export function VmDetailBody({
       navigate({
         to: '/vm',
         search: { platform: readListPlatform() },
-        // 此时删除请求还没收尾，不能被自己的离开拦截挡住。
         ignoreBlocker: true,
       })
     },
@@ -420,9 +411,7 @@ export function VmDetailBody({
   })
   const pool = proxies.data?.proxies || []
   const boundId = String(proxy.id || vm.proxy_id || '')
-  // 本地代理固定第一。已绑到本槽的留在下拉里，否则正在用它时列表里没有。
-  const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
-  const bindTarget = pickBindTarget(bindId, free)
+  const proxyPool = extractBatchProxyPool(proxies.data)
   const tierKey = claudeTier(vm).key
   const now = useNow()
   const cost = vmCost(vm)
@@ -449,8 +438,6 @@ export function VmDetailBody({
   const credType = credTypeOf(vm)
   const officialCc = supportsOfficialCc(vm)
   const canRefresh = canRefreshCredential(vm)
-  // gateway 的 credential_mode_unsupported 在「手动初装」与「刷新凭证」下
-  // 语义不同，这里按各自来源给文案，提前禁用而不是等 400。
   const refreshBlocked =
     credType === 'apikey'
       ? 'Console API Key 不能刷新'
@@ -671,9 +658,10 @@ export function VmDetailBody({
             vm={vm}
             proxy={proxy}
             boundId={boundId}
-            free={free}
+            poolLimit={proxyPool.poolLimit}
+            dedicated={proxyPool.degradedPoolIds}
             pool={pool}
-            bindId={bindTarget}
+            bindId={bindId}
             canManage={perms.admin}
             busy={busy}
             onBindIdChange={setBindId}
@@ -688,16 +676,21 @@ export function VmDetailBody({
                 done: () => toast.success('已解绑'),
               })
             }
-            onAllocate={() => act('/allocate-proxy')}
-            onBind={() =>
+            onBind={(bindTarget) =>
               runJob({
                 key: 'proxy:bind',
                 run: () =>
-                  api(`/api/panel/proxies/${bindTarget}/bind`, {
-                    method: 'POST',
-                    body: JSON.stringify({ vm_id: id }),
-                  }),
-                done: () => toast.success('已绑定'),
+                  api(
+                    `/api/panel/proxies/${encodeURIComponent(bindTarget)}/bind`,
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({ vm_id: id }),
+                    }
+                  ),
+                done: () => {
+                  setBindId('')
+                  toast.success('已绑定')
+                },
               })
             }
             onProbe={() =>
@@ -766,8 +759,6 @@ export function VmDetailBody({
                 onDelete={() => setConfirmDel(true)}
               />
               {tabs.includes('desktop') ? (
-                // forceMount：桌面连接跨 tab 保活，配合账号 tab 可在授权与
-                // 桌面浏览器之间来回切换而不重连
                 <TabsContent
                   value='desktop'
                   forceMount

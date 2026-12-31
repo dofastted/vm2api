@@ -13,11 +13,6 @@ import {
 import { BottomSheet } from '@/features/mobile/bottom-sheet'
 import { PanelCard } from '@/features/overview/panel-card'
 
-/**
- * 单凭证竖条：高度 = 已用比例，颜色走 `statusColorForPct` 三档阈值
- * （健康是默认绿，异常才升 caution/warn/bad）。未探测的凭证画虚线空段——
- * 计容量但不冒充「确认可用」。
- */
 function SegBar({
   usedPct,
   probed,
@@ -82,10 +77,6 @@ function SegBar({
   )
 }
 
-/**
- * 手机上的分段条：一根条只有几像素宽，手指点不准，所以整组是一个按钮，
- * 点开按账号列出用量和重置时间。
- */
 function MobileSegs({ win, now }: { win: PoolWindow; now: number }) {
   const [open, setOpen] = useState(false)
   return (
@@ -177,8 +168,6 @@ function WindowCell({
   const [resetTipOpen, setResetTipOpen] = useState(false)
   const isMobile = useIsMobile()
   const usedPoolPct = 100 - win.remainPct
-  // 最早的未来重置 = 池容量下一次回血的时刻。已到点未刷新的不选，
-  // 免得倒计时钉死在 0；后端刷新窗口后自然跳到下一张。
   const next = win.segs.reduce<{ at: number; name: string } | null>(
     (best, s) =>
       s.resetAt > now && (!best || s.resetAt < best.at)
@@ -186,7 +175,6 @@ function WindowCell({
         : best,
     null
   )
-  // 池级数字只在逼近耗尽时着色——健康是默认，不需要颜色。
   const valueColor =
     win.capacity && usedPoolPct >= 85
       ? statusColorForPct(usedPoolPct)
@@ -287,17 +275,9 @@ function WindowCell({
   )
 }
 
-/**
- * 号池三窗口（5h / 7d / Fable）总额度。容量按「有效凭证」全量计
- * （每张 = 1 个满窗口，含调度关 / 冷却 / 限制中——额度真实存在），
- * 消耗逐凭证相加；无效 / 过期 / revoke 不计入。口径与 KPI「可用账号」
- * 同源（都走 accountUsable，凭证有效=可用）；Fable 按套餐窗口或上游返回的窗口计入。
- * 竖条一凭证一段、按已用降序——风险集中在最左侧，值班扫一眼即得。
- */
 export function PoolQuota({ vms }: { vms: Vm[] }) {
   const { windows, eligible, withToken } = poolQuota(vms)
   const now = useNow()
-  // 首帧后再放开高度，让分段条从 0 涨到实际用量；数据刷新时同一 transition 平滑跟随。
   const [live, setLive] = useState(false)
   useEffect(() => {
     const id = requestAnimationFrame(() => setLive(true))

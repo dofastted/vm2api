@@ -1,12 +1,3 @@
-//! Post-upgrade refresh of exit helpers that run an older program: the Go one, or an earlier
-//! build of the Rust one.
-//!
-//! A helper outlives the control plane, so an upgrade alone leaves the old process serving until
-//! something rebuilds it. One exit at a time: check whether it carries traffic now, rebuild it
-//! from its current settings, wait until it carries traffic again, and only then go on. A
-//! failure stops the pass so the remaining exits keep the helper they have. A helper that already
-//! runs the current program is not touched.
-
 use super::VmEgress;
 use crate::BoxFut;
 use serde_json::{Value, json};
@@ -17,25 +8,17 @@ use vm2_slot::egress::config::translate_proxy_row_metadata;
 use vm2_slot::egress::helper::egress_fingerprint;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 
-/// Present in every Go executable (`runtime/debug` build info), in no Rust one. The file name
-/// says nothing: the Rust program may ship as `kin-egress`.
+/// Present in Go binaries only; filename cannot distinguish Go vs Rust (`kin-egress`).
 pub const GO_MARKER: &str = "Go buildinf:";
 
-/// Run inside a helper container with [`GO_MARKER`] as `$1`; [`Program::from_probe`] reads it.
 pub const PROBE: &str = "sha256sum /proc/1/exe || exit 3; grep -qaF \"$1\" /proc/1/exe; echo $?";
 
-/// How long the check before the switch, and all checks after it together, may take. The helper
-/// gives each DNS upstream 4 s before trying the next, so this covers a working exit whose first
-/// upstreams are blackholed.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
-/// Pause between the checks after a switch.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
-/// What an exit program is, read from its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     pub go: bool,
-    /// [`egress_fingerprint`] of the bytes.
     pub fingerprint: String,
 }
 
@@ -48,7 +31,6 @@ impl Program {
         }
     }
 
-    /// The answer of [`PROBE`]: the `sha256sum` line, then grep's exit code for the marker.
     pub fn from_probe(out: &str) -> Option<Self> {
         let mut lines = out.lines();
         let sum = lines.next()?.split_whitespace().next()?;
@@ -67,8 +49,6 @@ impl Program {
     }
 }
 
-/// One `A` query over TCP to the helper's DNS listener. The helper resolves it through the
-/// bound exit, so an answer proves the exit forwards, not only that the port is open.
 pub async fn dns_forwards(listen_dns: &str, name: &str, limit: Duration) -> Result<(), String> {
     let mut query = vec![0x4b, 0x49, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
@@ -77,8 +57,7 @@ pub async fn dns_forwards(listen_dns: &str, name: &str, limit: Duration) -> Resu
     }
     query.extend_from_slice(&[0, 0, 1, 0, 1]);
     let exchange = async {
-        // The DNS listener can come up just after the TCP one. A refused connection never
-        // reaches the helper, so waiting here costs nothing.
+        // DNS listener can come up after TCP; retry refused connections without reaching the helper.
         let mut stream = loop {
             match tokio::net::TcpStream::connect(listen_dns).await {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -100,8 +79,7 @@ pub async fn dns_forwards(listen_dns: &str, name: &str, limit: Duration) -> Resu
         .await
         .map_err(|_| format!("no DNS answer within {} s", limit.as_secs()))?
         .map_err(|e| format!("DNS query to {listen_dns} failed: {e}"))?;
-    // NOERROR and NXDOMAIN both come from the upstream resolver; the helper answers SERVFAIL
-    // itself when it cannot reach one.
+    // NOERROR and NXDOMAIN prove upstream reachability; helper returns SERVFAIL when unreachable.
     match reply.get(3).map(|b| b & 0x0f) {
         Some(0 | 3) => Ok(()),
         Some(code) => Err(format!("DNS answer rcode {code}")),
@@ -109,32 +87,15 @@ pub async fn dns_forwards(listen_dns: &str, name: &str, limit: Duration) -> Resu
     }
 }
 
-/// The host operations of the pass (the running executor in production).
 pub trait Helpers: Send + Sync {
-    /// The program new helpers start from.
     fn wanted(&self) -> Result<Program, String>;
-    /// The program the exit's helper is running, `None` = not running.
     fn running<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<Program>, String>>;
-    /// Why the exit must not be rebuilt now: deleted, disabled or blocked.
     fn unavailable<'a>(&'a self, id: &'a str) -> BoxFut<'a, Option<&'static str>>;
     fn forwards<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
-    /// Rebuild from the settings the exit has now; `Some(why)` = left alone on purpose.
     fn rebuild<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<String>, String>>;
-    /// Restart the helper as it is, onto the program now on disk.
     fn restart<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), String>>;
 }
 
-/// `{ ok, items: [{ proxy_id, result, was?, ms?, forwarding?, running?, error? }] }`. `was` is
-/// what ran before: `go`, or `rust` for an earlier Rust build. Results:
-/// `replaced` (`ms` = from the rebuild to the first forwarded query; `forwarding: false` = an
-/// earlier Rust helper that did not forward before and still does not), `skipped` (deleted,
-/// disabled or blocked, not rebuilt), `failed` (also says what is `running` now: `current`, `go`,
-/// `rust`, `none` or `unknown`), `not_attempted` (after a failure), `not_forwarding` (a Go helper
-/// that was already broken, left alone), `unknown` (could not tell what is running, or what a
-/// Rust one should run; left alone),
-/// `kept_go` (the configured custom program is a Go one). Exits that run the current program or nothing are not
-/// listed. Only a failed switch makes `ok` false: an exit that was broken beforehand must not fail
-/// every upgrade.
 pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     // An upgrade's refresh and a blue/green takeover must not walk the exits side by side.
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -155,7 +116,6 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
         let was = if running.go { "go" } else { "rust" };
         let wanted = match wanted.get_or_insert_with(|| helpers.wanted()) {
             Ok(wanted) => &*wanted,
-            // Staying on Go fails the upgrade; a Rust helper is only left as it is.
             Err(error) if running.go => {
                 return json!({ "ok": false, "error": error, "items": items });
             }
@@ -226,10 +186,8 @@ pub async fn refresh_helpers(helpers: &dyn Helpers, ids: &[String]) -> Value {
     json!({ "ok": ok, "items": items })
 }
 
-/// How a rebuild ended; `Err` = the new program is not running.
 enum Switch {
     Forwards,
-    /// The new program runs but no check got an answer.
     Silent(String),
     LeftAlone(String),
 }
@@ -239,8 +197,7 @@ async fn switch(helpers: &dyn Helpers, id: &str, wanted: &Program) -> Result<Swi
         return Ok(Switch::LeftAlone(why));
     }
     if helpers.running(id).await?.as_ref() != Some(wanted) {
-        // The rebuild keeps a container whose label already names the new program, although
-        // Docker may have restarted it onto an older file since it was created.
+        // Rebuild keeps a container whose label already matches even if Docker restarted onto an older binary.
         helpers.restart(id).await?;
         if helpers.running(id).await?.as_ref() != Some(wanted) {
             return Err("the rebuilt helper is not running the new program".to_owned());
@@ -262,18 +219,14 @@ async fn switch(helpers: &dyn Helpers, id: &str, wanted: &Program) -> Result<Swi
     }
 }
 
-/// The exit's settings as the pool holds them now: `(row, pool_config)`, `None` = deleted.
 pub type CurrentRow<'a> =
     dyn Fn(String) -> BoxFut<'a, (Option<JsObject>, Option<JsObject>)> + Send + Sync + 'a;
 
-/// [`Helpers`] over the exit executor. Every check and rebuild reads the row afresh: an operator
-/// may change the address or credentials, or disable the proxy, while a check is waiting.
 pub struct ExitHelpers<'a> {
     pub exec: &'a dyn VmEgress,
     pub current: &'a CurrentRow<'a>,
 }
 
-/// The Rust helper refuses traffic for a disabled or blocked row, so it cannot be checked.
 fn unavailable(row: Option<&JsObject>, config: Option<&JsObject>) -> Option<&'static str> {
     let Some(row) = row else {
         return Some("proxy was deleted");
@@ -339,19 +292,15 @@ mod tests {
         }
     }
 
-    /// Exits not named in `rust`, `old` or `down` run Go.
     #[derive(Default)]
     struct Fake {
-        /// Run the program new helpers start from.
         rust: Vec<&'static str>,
-        /// Run an earlier Rust program.
         old: Vec<&'static str>,
         down: Vec<&'static str>,
         off: Vec<&'static str>,
         broken_before: Vec<&'static str>,
         broken_after: Vec<&'static str>,
         no_program: bool,
-        /// Its first check after the rebuild fails.
         flaky_after: Vec<&'static str>,
         failed_once: Mutex<Vec<String>>,
         rebuilt: Mutex<Vec<String>>,
@@ -595,7 +544,6 @@ mod tests {
             Program::from_probe(&format!("{sum}  /proc/1/exe\n0\n")),
             Some(program)
         );
-        // grep could not read the program: that is not a Rust helper.
         assert_eq!(
             Program::from_probe(&format!("{sum}  /proc/1/exe\n2\n")),
             None

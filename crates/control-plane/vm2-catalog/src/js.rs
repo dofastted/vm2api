@@ -1,15 +1,9 @@
-//! The JS value semantics the policy documents need (object spread, truthiness, `Number()`,
-//! `localeCompare` on model ids).
-
 use serde_json::{Map, Value};
 
-/// `typeof v === 'object' && v !== null && !Array.isArray(v)` (the policy code only spreads
-/// plain objects).
 pub fn is_obj(v: &Value) -> bool {
     v.is_object()
 }
 
-/// `{ ...v }` of a plain object (anything else spreads nothing).
 pub fn obj(v: Option<&Value>) -> Map<String, Value> {
     match v {
         Some(Value::Object(m)) => m.clone(),
@@ -17,7 +11,6 @@ pub fn obj(v: Option<&Value>) -> Map<String, Value> {
     }
 }
 
-/// `Object.entries(m)` in JS property order (array-index keys first, ascending).
 pub fn entries(m: &Map<String, Value>) -> Vec<(String, Value)> {
     crate::gemini_policy::js::ordered_entries(m)
         .into_iter()
@@ -25,27 +18,22 @@ pub fn entries(m: &Map<String, Value>) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// JS truthiness of an optional property read.
 pub fn truthy(v: Option<&Value>) -> bool {
     vm2_core::jscompat_local::value::truthy(v)
 }
 
-/// `Number(v)`.
 pub fn num(v: Option<&Value>) -> f64 {
     vm2_core::jscompat_local::value::to_number(v)
 }
 
-/// `String(v)`.
 pub fn string(v: Option<&Value>) -> String {
     vm2_core::jscompat_local::value::to_js_string(v)
 }
 
-/// JSON number the way `JSON.stringify` prints it.
 pub fn number(x: f64) -> Value {
     vm2_core::jscompat_local::json::num(x)
 }
 
-/// `(x.sort ?? d)` as the numeric sort key (`NaN` compares as equal, like the JS comparator).
 pub fn sort_key(v: Option<&Value>, d: f64) -> f64 {
     match v {
         None | Some(Value::Null) => d,
@@ -53,8 +41,6 @@ pub fn sort_key(v: Option<&Value>, d: f64) -> f64 {
     }
 }
 
-/// `String#localeCompare` (ICU root) on ASCII model ids: punctuation before digits before
-/// letters, case-insensitive first, then lower case before upper case (vm2-dataplane D4-06).
 pub fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     const PUNCT: &str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
     fn key(c: char) -> (u8, u32) {

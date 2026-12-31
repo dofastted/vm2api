@@ -490,7 +490,6 @@ const GeminiTestPanel = lazy(() =>
   }))
 )
 
-/** The download catalog does not say which CLI a release needs. */
 type PaneRelease = Omit<MaintenanceRelease, 'cli_version'> & {
   cli_version: string | null
 }
@@ -681,7 +680,6 @@ export function GeminiInstallPane() {
     networkMode: 'always',
     retry: false,
     onSuccess: async (result) => {
-      // Discard status reads that may have begun before the job was accepted.
       await client.cancelQueries({ queryKey: statusKey })
       client.setQueryData(statusKey, result)
     },
@@ -703,7 +701,6 @@ export function GeminiInstallPane() {
     !!snapshot?.payload.version &&
     ['installed', 'awaiting_redemption'].includes(snapshot.payload.state)
   const bundledReleases = snapshot?.releases ?? []
-  // A host without a bundled release installs what the subscription can download.
   const fromCatalog =
     snapshot?.supports_remote_releases === true && !bundledReleases.length
   const catalog = useArtifactCatalog(
@@ -726,7 +723,6 @@ export function GeminiInstallPane() {
     : bundledReleases
   const selection = releases.find(({ id }) => id === releaseId)
   const compatibleReleases = releases.filter(({ compatible }) => compatible)
-  // The catalog lists the newest version first.
   const release = selection ?? compatibleReleases[0]
   const canUpdateCli = !!release?.compatible && hasInstalledPayload
   const submitError = submit.isError

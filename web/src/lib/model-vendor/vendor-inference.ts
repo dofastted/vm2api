@@ -1,11 +1,3 @@
-// Vendor inference for model call names.
-// Ported from the cch-plus.com official website pricing pipeline (registry.ts)
-// so that this project shares the exact same regex-based matching rules used to
-// generate the cloud pricing table. Keyword rules are substring regex scans
-// (first-match by array order); host prefixes are skipped when scanning
-// "org/model" style names.
-
-/** Bedrock-style region prefixes (us.anthropic.… / us-gov.…). */
 const REGION_PREFIX = /^(us|eu|jp|au|apac|global|us-gov|ca|sa)\./
 
 export function stripRegionPrefix(value: string): string {
@@ -14,9 +6,6 @@ export function stripRegionPrefix(value: string): string {
   return out
 }
 
-/**
- * Call-name prefix -> vendor slug ("openai/gpt-5.5" 的 "openai"、HF 风格 "deepseek-ai" 等)。
- */
 export const PREFIX_VENDOR_ALIAS: Record<string, string> = {
   anthropic: 'anthropic',
   openai: 'openai',
@@ -67,13 +56,11 @@ export const PREFIX_VENDOR_ALIAS: Record<string, string> = {
   morph: 'morph',
 }
 
-/** 调用名的 vendor 前缀归一;无前缀或未知前缀返回 undefined */
 export function vendorOfPrefix(prefix: string | undefined): string | undefined {
   if (!prefix) return undefined
   return PREFIX_VENDOR_ALIAS[prefix.toLowerCase()]
 }
 
-/** 托管/网关 org 前缀:出现在 "org/model" 斜杠前时应跳过 org、改扫 model 段 */
 const HOST_PREFIXES = new Set([
   'ppio',
   'sophnet',
@@ -117,10 +104,6 @@ const HOST_PREFIXES = new Set([
   'coding',
 ])
 
-/**
- * 模型名关键词 -> vendor(全串子串匹配,按数组序 first-match;更"具体/发布方"的规则在前)。
- * 蒸馏/衍生名(deepseek-r1-distill-qwen、nemotron-llama)归发布方,故 deepseek/nvidia 早于 qwen/llama。
- */
 export const KEYWORD_VENDOR_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/xiaomimimo|xiaomi|\bmimo\b/, 'xiaomi'],
   [/deepseek/, 'deepseek'],
@@ -183,7 +166,6 @@ export const KEYWORD_VENDOR_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/facebook|\bbart-|\bopt-\d|blenderbot/, 'meta'],
 ]
 
-/** 全串关键词扫描:命中第一条规则即返回其 vendor,否则 undefined */
 export function keywordScan(value: string): string | undefined {
   for (const [re, vendor] of KEYWORD_VENDOR_RULES) {
     if (re.test(value)) return vendor
@@ -191,11 +173,6 @@ export function keywordScan(value: string): string | undefined {
   return undefined
 }
 
-/**
- * LobeHub 品牌 token -> vendor slug(主力厂商关键词都未命中时的兜底)。
- * 归一少量(hailuo->minimax、jimeng->bytedance、kolors->kwaipilot、tiangong->skywork、
- * dbrx->databricks、yuanbao->tencent)。
- */
 const LOBEHUB_BRAND_VENDORS: Record<string, string> = {
   alephalpha: 'alephalpha',
   antgroup: 'antgroup',
@@ -243,7 +220,6 @@ const LOBEHUB_BRAND_VENDORS: Record<string, string> = {
   yuanbao: 'tencent',
 }
 
-/** LobeHub 品牌 token 按长度降序(最长/最具体优先),供全名子串兜底扫描 */
 const LOBEHUB_BRAND_RULES: ReadonlyArray<readonly [string, string]> =
   Object.entries(LOBEHUB_BRAND_VENDORS).sort(
     (a, b) => b[0].length - a[0].length
@@ -258,14 +234,6 @@ function lobehubBrandScan(value: string): string | undefined {
 
 export const UNKNOWN_VENDOR = 'other'
 
-/**
- * 从模型调用名尽力推断 vendor slug。
- * ① Cloudflare "@cf/<org>/<model>" 取 org(facebook->meta);
- * ② "org/model" 且 org 非托管商时按 org 段;
- * ③ 全名关键词扫描(抗托管商前缀污染);
- * ④ bedrock 点前缀/dash 首段/整名 前缀映射;
- * ⑤ LobeHub 品牌全集子串扫描;全失败 -> "other"。
- */
 export function inferVendorFromModelName(modelName: string): string {
   const lower = modelName.trim().toLowerCase()
   if (!lower) return UNKNOWN_VENDOR
