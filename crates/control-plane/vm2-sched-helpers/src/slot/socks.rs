@@ -1,10 +1,3 @@
-//! Proxy URL serialisation — port of `vm/socks-address.mjs`, `proxyBlockedReason`
-//! (`vm/proxy-policy.mjs`) and `boundProxyUrl` (`vm/egress.mjs:2145`).
-//!
-//! The URL ends up in `worker.json.proxy_url` (non-transparent slots) and is
-//! compared by `isSlotProxyDesynced`, so it must serialise exactly like Node's
-//! WHATWG `URL`; the `url` crate implements the same standard.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::slot::jscompat_local::json::{JsValue, js_string_to_number, js_trim};
@@ -19,7 +12,6 @@ fn is_ipv4(s: &str) -> bool {
     s.parse::<Ipv4Addr>().is_ok()
 }
 
-/// `net.isIP`: 4, 6 or 0.
 pub fn ip_family(s: &str) -> u8 {
     match s.parse::<IpAddr>() {
         Ok(IpAddr::V4(_)) if is_ipv4(s) => 4,
@@ -28,7 +20,6 @@ pub fn ip_family(s: &str) -> u8 {
     }
 }
 
-/// `normalizeSocksHost(value)`.
 pub fn normalize_socks_host(value: &str) -> String {
     let mut host = js_trim(value).to_string();
     if host.is_empty() {
@@ -59,7 +50,6 @@ pub fn normalize_socks_host(value: &str) -> String {
     host
 }
 
-/// `socksEndpoint(host, port)`; `port` is the JS value (number or string).
 pub fn socks_endpoint(host: &str, port: &JsValue) -> String {
     let normalized = normalize_socks_host(host);
     let n = match port {
@@ -80,7 +70,6 @@ pub fn socks_endpoint(host: &str, port: &JsValue) -> String {
     }
 }
 
-/// `encodeURIComponent`.
 pub fn encode_uri_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -98,10 +87,8 @@ pub fn encode_uri_component(s: &str) -> String {
     out
 }
 
-/// Errors of URL serialisation.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProxyUrlError {
-    /// `new URL()` threw (Node message `Invalid URL`).
     #[error("Invalid URL")]
     UrlParse,
     #[error("invalid proxy URL")]
@@ -110,7 +97,6 @@ pub enum ProxyUrlError {
     Ipv6Disabled,
 }
 
-/// `socksProxyUrl(proxy, scheme)`.
 pub fn socks_proxy_url(proxy: Option<&JsValue>, scheme: &str) -> Result<String, ProxyUrlError> {
     let Some(p) = proxy.filter(|p| p.truthy()) else {
         return Ok(String::new());
@@ -162,7 +148,6 @@ pub fn socks_proxy_url(proxy: Option<&JsValue>, scheme: &str) -> Result<String, 
     ))
 }
 
-/// `socksProxyFamily(proxy)`.
 pub fn socks_proxy_family(proxy: Option<&JsValue>) -> u8 {
     let Some(p) = proxy else {
         return 0;
@@ -177,12 +162,10 @@ pub fn socks_proxy_family(proxy: Option<&JsValue>) -> u8 {
     ip_family(&normalize_socks_host(&host))
 }
 
-/// `proxyBlockedReason(proxy, ipv6Enabled)`.
 pub fn proxy_blocked_reason(proxy: Option<&JsValue>, ipv6_enabled: bool) -> Option<&'static str> {
     (socks_proxy_family(proxy) == 6 && !ipv6_enabled).then_some("ipv6_disabled")
 }
 
-/// `boundProxyUrl(proxy)`: `""` for local egress, policy check, then `socksProxyUrl(proxy)`.
 pub fn bound_proxy_url(
     proxy: Option<&JsValue>,
     ipv6_enabled: bool,
@@ -196,7 +179,6 @@ pub fn bound_proxy_url(
     socks_proxy_url(proxy, "socks5h")
 }
 
-/// `socksProxyEndpoint(proxy)`: `host:port` only, never userinfo.
 pub fn socks_proxy_endpoint(proxy: Option<&JsValue>) -> Option<String> {
     let p = proxy?;
     if p.get("host").is_some_and(JsValue::truthy) && p.get("port").is_some_and(JsValue::truthy) {

@@ -1,14 +1,3 @@
-//! `kin-oauth-auth` (Go, Chrome TLS): the code exchange and the cookie (sessionKey) import.
-//!
-//! Ports oauth/cookie-auth.mjs (`runNativeOAuthAuthService` :37, `exchangeTokenViaCookieAuth` :334,
-//! `sessionKeyToOAuth` :412, `extractOAuthCodeFromRedirect` :140, `parseFullCode` :318,
-//! `classifyImportHelperOutput` :217, `publicImportError` :241, `panelImportErrorPayload` :285) and
-//! oauth/guest-oauth-helper.mjs `runGuestOAuthAuthService` (:142: in-slot env, stdin, output checks).
-//!
-//! The token endpoint is reached only by the Go helper; vm2d builds the stdin payload and reads the answer.
-//! Where it runs (controller vs in the slot) is the slot package's decision (`prepareSlotOAuth`), passed in
-//! as [`AuthContext`].
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -22,7 +11,6 @@ use crate::mode::CodedError;
 use crate::process::{self, Captured};
 use crate::worker::{AttemptEvent, AttemptTelemetry};
 
-/// `max(timeout_ms * 9, 120 s)`: token + six follow-up hops + browser stage + startup.
 pub fn helper_timeout_ms(timeout_ms: Option<f64>) -> u64 {
     match timeout_ms {
         Some(t) if t.is_finite() && t > 0.0 => (t * 9.0).max(120_000.0) as u64,
@@ -30,7 +18,6 @@ pub fn helper_timeout_ms(timeout_ms: Option<f64>) -> u64 {
     }
 }
 
-/// `redact(s, 12)` (cookie-auth.mjs).
 fn redact(s: &str) -> String {
     let n = s.encode_utf16().count();
     if n <= 24 {
@@ -44,7 +31,6 @@ fn redact(s: &str) -> String {
     )
 }
 
-/// The `session_key` payload (`sessionKeyToOAuth`). `captcha` = `routing.oauth.captcha_solver` (setup-token only).
 pub fn session_key_payload(
     session_key: &str,
     inference: bool,
@@ -55,7 +41,6 @@ pub fn session_key_payload(
     let sk = sk.strip_prefix(['\'', '"']).unwrap_or(sk);
     let sk = sk.strip_suffix(['\'', '"']).unwrap_or(sk);
     if !sk.starts_with("sk-ant-sid") {
-        // Node throws a plain Error here; the route classifies it as cookie_auth_failed.
         return Err(CodedError::new(
             "cookie_auth_failed",
             &format!("expected sk-ant-sid* sessionKey, got: {}", redact(sk)),
@@ -82,7 +67,6 @@ pub fn session_key_payload(
     Ok(Value::Object(p))
 }
 
-/// `extractOAuthCodeFromRedirect` for a string (`new URL(value, REDIRECT_URI)`).
 pub fn extract_oauth_code_from_redirect(raw: &str) -> Option<(String, String)> {
     if raw.is_empty() {
         return None;
@@ -129,7 +113,6 @@ static AUTHORIZE_RAW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)/oauth/authorize(?:[/?#]|$)").expect("regex"));
 static HTTP_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://").expect("regex"));
 
-/// `parseFullCode(code, state)` (cookie-auth.mjs:318): what reaches the helper's `code`/`state`.
 pub fn parse_full_code(code: &str, state: &str) -> (String, String) {
     let raw = PASTE_KEYS.replace_all(code, "").trim().to_string();
     if HTTP_URL.is_match(&raw) {
@@ -156,7 +139,6 @@ pub fn parse_full_code(code: &str, state: &str) -> (String, String) {
     }
 }
 
-/// The `exchange_code` payload (`exchangeTokenViaCookieAuth`).
 pub fn exchange_code_payload(
     code: &str,
     code_verifier: &str,
@@ -177,7 +159,6 @@ pub fn exchange_code_payload(
     })
 }
 
-/// `sessionKeyToOAuth`'s relabel of the helper credential.
 pub fn session_key_result(cred: &Value, inference: bool) -> Value {
     let mut out = cred.as_object().cloned().unwrap_or_default();
     let typed = if inference {
@@ -211,12 +192,10 @@ pub fn session_key_result(cred: &Value, inference: bool) -> Value {
     Value::Object(out)
 }
 
-/// Where the helper runs (`prepareSlotOAuth`'s answer).
 #[derive(Debug, Clone)]
 pub enum AuthContext {
-    /// Native node or legacy kernel: on the controller, through this exit (`''` = local egress).
+    /// Runs on the controller through this exit (`""` = local egress).
     Controller { proxy_url: String },
-    /// In the slot (kernel declares telemetry_ready): `CLAUDE_CONFIG_DIR` and its HOME inside the guest.
     Guest {
         vm_id: String,
         config_dir: String,
@@ -228,7 +207,6 @@ pub enum AuthContext {
     },
 }
 
-/// The `bin/kin-oauth-auth` path on the controller (`KIN_OAUTH_AUTH_BIN`, must exist).
 pub fn resolve_oauth_auth_bin(project_root: &Path) -> Option<PathBuf> {
     if let Ok(v) = std::env::var("KIN_OAUTH_AUTH_BIN")
         && !v.trim().is_empty()
@@ -252,8 +230,6 @@ fn last_line_object(stdout: &str) -> Option<Value> {
     }
 }
 
-/// Controller run (`runNativeOAuthAuthService`): no argv, stdin = payload + `proxy_url`, one JSON line back.
-/// `env: None` inherits the environment (Node passes `process.env`).
 pub async fn run_native(
     bin: &Path,
     payload: &Value,
@@ -276,7 +252,6 @@ pub async fn run_native(
     native_result(&raw)
 }
 
-/// Answer of a controller run.
 pub fn native_result(raw: &Captured) -> Result<Value, CodedError> {
     if let Some(e) = &raw.spawn_error {
         return Err(CodedError::new("oauth_auth_spawn_failed", e));
@@ -333,8 +308,6 @@ pub fn native_result(raw: &Captured) -> Result<Value, CodedError> {
     Ok(credential)
 }
 
-/// One in-slot helper run as the slot package executes it (`slotExecArgv(vm, [bin], {interactive, user,
-/// workdir, env})` + `runSlotProcess`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuestExecRequest {
     pub bin: String,
@@ -350,8 +323,6 @@ pub trait GuestExec: Send + Sync {
     async fn run(&self, vm_id: &str, req: &GuestExecRequest) -> Captured;
 }
 
-/// The in-slot env and stdin (`runGuestOAuthAuthService`, the guest branch). `call_timeout_ms` is the
-/// service's `timeoutMs` option (the flows pass the same value as `payload.timeout_ms`).
 pub fn guest_exec_request(
     ctx: &AuthContext,
     payload: &Value,
@@ -414,7 +385,6 @@ fn safe_code(v: Option<&Value>, fallback: &str) -> String {
     }
 }
 
-/// Answer of an in-slot run.
 pub fn guest_result(raw: &Captured) -> Result<Value, CodedError> {
     if raw.timed_out {
         return Err(CodedError::new(
@@ -465,8 +435,6 @@ pub fn guest_result(raw: &Captured) -> Result<Value, CodedError> {
     Ok(credential)
 }
 
-/// Runs the helper where the context says, with the in-slot attempt telemetry (`start` before, `failure` on
-/// error; `success` is recorded by the caller after the credential is committed).
 pub struct OauthAuthRunner {
     pub controller_bin: Option<PathBuf>,
     pub guest: Option<Arc<dyn GuestExec>>,
@@ -587,7 +555,6 @@ static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([45]\d\d)\b").
 static CF_RAW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)just a moment|cloudflare|doctype html").expect("regex"));
 
-/// `classifyImportHelperOutput`.
 pub fn classify_import_helper_output(text: &str) -> &'static str {
     if STALE.is_match(text) {
         return "session_stale_relogin";
@@ -631,7 +598,6 @@ pub fn classify_import_helper_output(text: &str) -> &'static str {
     "cookie_auth_failed"
 }
 
-/// `publicImportError(raw, code)`.
 pub fn public_import_error(raw: &str, code: &str) -> String {
     let s = if raw.is_empty() {
         "session import failed"
@@ -693,9 +659,7 @@ pub fn public_import_error(raw: &str, code: &str) -> String {
     js::slice_utf16(&compact, 240)
 }
 
-/// `panelImportErrorPayload(err)`: `(http status, {code, message})`.
 pub fn panel_import_error_payload(message: &str, code: Option<&str>) -> (u16, Value) {
-    // `String(err?.message || err)`: an Error with an empty message stringifies to "Error".
     let message = if message.is_empty() { "Error" } else { message };
     let classified = classify_import_helper_output(message);
     let code = code.filter(|c| !c.is_empty()).unwrap_or(classified);
@@ -750,7 +714,6 @@ pub fn panel_import_error_payload(message: &str, code: Option<&str>) -> (u16, Va
     )
 }
 
-/// `sessionKeyToOAuth`'s error rewrite: helper failures become a classified code and the public message.
 pub fn session_key_error(e: &CodedError) -> CodedError {
     let classified = classify_import_helper_output(&e.message);
     let code = if classified == "cookie_auth_failed" {

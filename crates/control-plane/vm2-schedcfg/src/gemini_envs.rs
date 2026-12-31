@@ -1,11 +1,3 @@
-//! `geminiScheduler.listEnvironments()` (gemini/scheduler.mjs:4732) over the host's `list` view:
-//! `updateCachedEnvironments` (:4065) builds the cached environment objects the scheduler runtime
-//! reads in `buildConfigSnapshot` / `buildTelemetryBatch`, and `listEnvironments` overlays the slot
-//! prefs. Only the fields those two readers (and the drift check) use are produced, in Node's
-//! order, plus the identity fields; a slot-registry identity is not consulted (no registry in
-//! vm2d's Gemini path yet, see DIFFERENCES.md TOPO-05). `turn_egress_digest` (:4059, sha256 of the
-//! bound egress IP) is not produced: no scheduler-runtime reader.
-
 use crate::js::{Js, coalesce, is_nullish, or, prop, to_js_string, truthy};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
@@ -18,11 +10,8 @@ static MODEL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[a-z0-9][a-z0-9._-]{0,99}$").unwrap_or_else(|e| panic!("model re: {e}"))
 });
 
-/// `MAX_CONCURRENCY` (:158).
 const MAX_CONCURRENCY: f64 = 64.0;
-/// `DEFAULT_GEMINI_WEIGHT` (gemini/slot-prefs.mjs:19).
 const DEFAULT_GEMINI_WEIGHT: i64 = 10;
-/// `GEMINI_HARD_DOWN_STATUSES` (:3916).
 const HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
 
 fn normalize_concurrency(v: Js<'_>, fallback: Option<f64>, max: f64) -> f64 {
@@ -45,7 +34,6 @@ fn list(v: Js<'_>) -> Vec<Value> {
     }
 }
 
-/// `{ a, b }` destructuring copy: absent keys stay absent.
 fn pick(src: &Value, keys: &[(&str, &str)]) -> Value {
     let mut m = Map::new();
     for (out, inp) in keys {
@@ -56,8 +44,6 @@ fn pick(src: &Value, keys: &[(&str, &str)]) -> Value {
     Value::Object(m)
 }
 
-/// `projectGeminiQuotaAccount(account)` (gemini/quota-admission.mjs:219). The `catalogIndex`
-/// Map source of `model_catalog` has no JSON form (an array `model_catalog` only).
 pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
     let mut head = Map::new();
     if let Some(reset) = prop(account, "reset_7d") {
@@ -115,8 +101,7 @@ pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
                 }
                 Value::Object(m)
             };
-            // A dedicated bucket can have a generic id. Keep the group discriminator
-            // when normalizing the host's flat buckets into nested windows.
+            // Keep the group discriminator when normalizing flat buckets into nested windows.
             let (mut group, windows) = if let Some(Value::Array(ws)) = g.get("windows") {
                 (
                     pick(g, &[("name", "name")]),
@@ -163,33 +148,20 @@ fn nullish_or(chain: &[Js<'_>], fallback: Value) -> Value {
         .unwrap_or(fallback)
 }
 
-/// `resolveProxy(proxy_id, owner)` succeeds.
 pub type ProxyCheck<'a> = dyn Fn(&str, Option<&str>) -> bool + 'a;
 
-/// `cragSubscription.checkAdmission(environment, { payloadMode }).ok` (gemini/subscription.mjs:1926):
-/// the environment (with `auth_method` already normalized) and the payload mode
-/// (`crag_subscription` / `legacy_release`).
 pub type AdmissionCheck<'a> = dyn Fn(&Value, &str) -> bool + 'a;
 
-/// Inputs of one projection.
 pub struct ProjectCtx<'a> {
-    /// `slotPrefs.resolved(id)` per environment id (`None` = no prefs store).
     pub prefs: Option<&'a dyn Fn(&str) -> Value>,
-    /// `envOwnerOf(id)`.
     pub owner_of: &'a dyn Fn(&str) -> Option<String>,
-    /// `resolveProxy(proxy_id, owner)` succeeds (`None` = no resolver: id shape only).
     pub proxy_ok: Option<&'a ProxyCheck<'a>>,
-    /// The host view's `payload_mode` / `oauth_runtime_issue`.
     pub payload_mode_subscription: bool,
     pub oauth_runtime_issue: bool,
-    /// `normalizeGeminiRouting(routing.gemini).pool`.
     pub pool_policy: &'a Value,
-    /// The Gemini CRAG subscription's `checkAdmission` (`None` = Node without `cragSubscription`).
     pub crag_admission: Option<&'a AdmissionCheck<'a>>,
 }
 
-/// `checkEnvironmentLicense(environment, payloadMode).ok` (:4502): the subscription's
-/// `checkAdmission` when one is wired, else the scheduler's own fallback.
 fn license_ok(
     env: &Value,
     subscription_mode: bool,
@@ -213,8 +185,6 @@ fn license_ok(
     prop(lic, "valid") == Some(&Value::Bool(true))
 }
 
-/// `updateCachedEnvironments(rawEnvs, payloadMode, { oauthRuntimeIssue })` then the
-/// `listEnvironments()` pref overlay.
 pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value> {
     let pool = Some(ctx.pool_policy);
     let default_conc = prop(pool, "max_concurrency_per_account").and_then(Value::as_f64);
@@ -233,7 +203,6 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             continue;
         };
         let owner = (ctx.owner_of)(id);
-        // `slotPrefs?.resolved?.(id) ?? null`, read through `!pref` / `pref?.x`: falsy = no pref.
         let pref = ctx.prefs.map(|f| f(id)).filter(|p| truthy(Some(p)));
         let pref_ref = pref.as_ref();
         let auth_method = if env.get("auth_method").and_then(Value::as_str) == Some("api_key") {
@@ -257,8 +226,7 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             (Some(_), None) => true,
             (None, _) => false,
         };
-        // API key environments have no inference path any more: they are projected as disabled
-        // and without models, so they cannot be picked, pinned or narrow other environments.
+        // Retired API key envs project disabled and modelless so they cannot be picked or narrow others.
         let retired = auth_method == "api_key";
         let models: Vec<Value> = list(env.get("models"))
             .into_iter()
@@ -271,8 +239,7 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             .map(|s| js_trim(s).to_lowercase())
             .unwrap_or_default();
         let disabled = retired || !crate::gemini::env_enabled(env);
-        // Only operator and host prerequisites belong here. An empty model list
-        // would otherwise be a wildcard. The engine applies credential health.
+        // Only operator/host prerequisites belong here; an empty model list would act as a wildcard.
         let auth_state = env.get("auth_state");
         let reason = if retired {
             json!("api_key_retired")
@@ -408,7 +375,6 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
                 256.0,
             )),
         );
-        // Old hosts always projected the global session value; only concurrency was editable.
         m.insert(
             "concurrency_override".into(),
             env.get("concurrency_override")
@@ -663,23 +629,19 @@ mod gemini_env_tests {
                 .find(|n| n["node_key"].as_str() == Some(k))
                 .expect(k)
         };
-        // 3.5d weekly reset -> full_days = 3 -> tier = 7 - 3 = 4 (NOT 7 from 5h, NOT manual 5!).
         let n3d = find("gemini_env:gem-auto-3d");
         assert_eq!(n3d["weight_tier_mode"], json!("auto7d_reset"));
         assert_eq!(n3d["weight_tier"], json!(4));
         assert_eq!(n3d["auto_weight_tier"], json!(4));
-        // 12h weekly reset -> full_days = 0 -> tier = 7.
         let nsoon = find("gemini_env:gem-auto-soon");
         assert_eq!(nsoon["weight_tier_mode"], json!("auto7d_reset"));
         assert_eq!(nsoon["weight_tier"], json!(7));
         assert_eq!(nsoon["auto_weight_tier"], json!(7));
-        // Manual override 9 stays manual.
         let nman = find("gemini_env:gem-manual");
         assert_eq!(nman["weight_tier_mode"], json!("manual"));
         assert_eq!(nman["weight_tier"], json!(9));
         assert_eq!(nman["auto_weight_tier"], Value::Null);
 
-        // With reset_priority = false, auto nodes flatten to manual tier 1.
         let mut off_input = input.clone();
         off_input.routing = json!({ "pool": { "reset_priority": false } });
         let off_out = crate::build_config_snapshot(&off_input);
@@ -693,7 +655,6 @@ mod gemini_env_tests {
         assert_eq!(off_n3d["weight_tier"], json!(1));
         assert_eq!(off_n3d["auto_weight_tier"], Value::Null);
 
-        // Telemetry emits quota_reset_7d_at_ms matching the weekly reset.
         let live_ctx = crate::telemetry::LiveCtx::default();
         let slot_live = |_: &Value| crate::telemetry::SlotLive::default();
         let gem_ext = |_: &str, _: &str| 0.0;
@@ -717,7 +678,6 @@ mod gemini_env_tests {
             Some((now + 3.5 * 86_400_000.0).floor())
         );
 
-        // Non-"weekly" long-horizon quota_groups ("7d" or omitted period) must NOT collapse to 5h (P7).
         let env_7d_label = json!({
             "id": "gem-7d",
             "account": {

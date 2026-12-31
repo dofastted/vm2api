@@ -1,11 +1,4 @@
-//! Dead-slot reaper ports (vm2-slotjobs `reaper`, vm/dead-slot-reaper.mjs:838-1037):
-//!
-//! * [`RuntimeStop`] — `stopSlot(vm)` = the lifecycle's `SlotRuntime::stop` directly. The reaper already
-//!   runs on the slot's queue (`withVmLock`), so it must not submit `SlotCmd::Stop` to that queue. A stop
-//!   only stops (vm2-slot `stop_slot`: inspect, `--restart no` when needed, `docker stop -t`); it never
-//!   removes or recreates the container, never touches the exit, and a failed stop leaves the record's
-//!   status alone (the reaper backs off 60/300/900/1800 s).
-//! * [`WatchdogResetPort`] — `kernelWatchdog.reset(id)` after a completed stop.
+//! Call `SlotRuntime::stop` directly; reaper already runs on the slot queue so submitting `SlotCmd::Stop` would deadlock.
 
 use std::sync::{Arc, Weak};
 

@@ -1,8 +1,5 @@
-//! Go-compatible refresh attempt journal `credentials.json.refresh-attempt`
-//! (worker/internal/oauth/attempt_journal.go): `{"refresh_token_sha256","attempt_id"?,"started_at"}`, written
-//! and fsync'd before the refresh request leaves, removed once the outcome is known. A journal that names the
-//! current refresh token means an earlier send never resolved: that token may already be spent upstream and is
-//! never sent again. Only the refresh writer may replace or clear it under `credentials.json.lock`.
+//! Refresh attempt journal (`credentials.json.refresh-attempt`), fsync'd before sending and removed
+//! once resolved. A journal matching the current token means a prior send may already be spent.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,16 +11,12 @@ use crate::credfile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalState {
-    /// No journal: nothing unresolved.
     Clear,
-    /// A journal for another token, removed by the next writer.
     Stale,
-    /// A send with the current refresh token never resolved.
     Pending {
         attempt_id: Option<String>,
         started_at: Option<i64>,
     },
-    /// Present but unparsable (a cut-short write): Go treats it as unresolved, so do we.
     Unreadable,
 }
 
@@ -88,10 +81,8 @@ pub fn journal_state(credential_file: &Path, refresh_token: &str) -> std::io::Re
     })
 }
 
-/// The journal state of a slot home's current credential (`None` when there is no refresh token to guard).
 pub fn slot_journal_state(home_dir: &Path) -> std::io::Result<Option<JournalState>> {
     let file = credfile::slot_worker_credential_path(home_dir);
-    // A re-import brings a new token, making the old journal stale.
     let Some(cred) = credfile::read_worker_credential_file(home_dir) else {
         return Ok(None);
     };

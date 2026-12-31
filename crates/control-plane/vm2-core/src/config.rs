@@ -1,8 +1,3 @@
-//! Process configuration from the environment: Node `loadConfig()` (core/config.mjs:233) plus the
-//! env-derived values server.mjs reads at boot (role, lock wait, drain timeout, admin, DB secret,
-//! panel CORS origins). Values are kept as JS doubles where Node keeps `Number(...)` results, so a
-//! bad value behaves the same (NaN stays NaN; callers decide).
-
 use crate::env::EnvMap;
 use crate::jscompat_local::number::{math_round, string_to_number};
 use crate::jscompat_local::string::js_trim;
@@ -20,7 +15,6 @@ pub const DEFAULT_MAX_REQUEST_BYTES: f64 = 32.0 * 1024.0 * 1024.0;
 const DEFAULT_DRAIN_TIMEOUT_MS: f64 = 25_000.0;
 const EMBEDDED_DRAIN_TIMEOUT_MS: f64 = 5_000.0;
 
-/// `path.resolve(cwd, p)` (lexical, POSIX).
 pub fn node_path_resolve(cwd: &Path, p: &str) -> PathBuf {
     let joined = if p.starts_with('/') {
         PathBuf::from(p)
@@ -40,7 +34,6 @@ pub fn node_path_resolve(cwd: &Path, p: &str) -> PathBuf {
     out
 }
 
-/// core/config.mjs:30 `streamIdleTimeoutMs(routing, fallbackMs)`.
 pub fn stream_idle_timeout_ms(routing: Js<'_>, fallback_ms: f64) -> f64 {
     let ms = to_number(prop(prop(routing, "failover"), "stream_idle_timeout_ms"));
     if !ms.is_finite() || ms <= 0.0 {
@@ -49,13 +42,11 @@ pub fn stream_idle_timeout_ms(routing: Js<'_>, fallback_ms: f64) -> f64 {
     STREAM_IDLE_TIMEOUT_MAX_MS.min(STREAM_IDLE_TIMEOUT_MIN_MS.max(math_round(ms)))
 }
 
-/// `Number(process.env.KIN_STREAM_IDLE_TIMEOUT) || 180_000`.
 pub fn env_stream_idle_fallback(env: &EnvMap) -> f64 {
     let v = env.number("KIN_STREAM_IDLE_TIMEOUT");
     if v == 0.0 || v.is_nan() { 180_000.0 } else { v }
 }
 
-/// core/config.mjs:55 `queueKeepaliveDelayMs(routing, fallbackMs)`; `fallback_ms` is `undefined` → `None`.
 pub fn queue_keepalive_delay_ms(env: &EnvMap, routing: Js<'_>, fallback_ms: Option<f64>) -> f64 {
     let env_raw = env.get("KIN_QUEUE_KEEPALIVE_DELAY");
     let env_ms = match env_raw {
@@ -83,7 +74,6 @@ pub fn queue_keepalive_delay_ms(env: &EnvMap, routing: Js<'_>, fallback_ms: Opti
     QUEUE_KEEPALIVE_DELAY_MAX_MS.min(math_round(chosen))
 }
 
-/// core/config.mjs:79 `maxRequestBytes(routing, fallbackBytes)`.
 pub fn max_request_bytes(routing: Js<'_>, fallback_bytes: f64) -> f64 {
     let mib = to_number(prop(prop(routing, "failover"), "max_request_mib"));
     if !mib.is_finite() || mib <= 0.0 {
@@ -92,7 +82,6 @@ pub fn max_request_bytes(routing: Js<'_>, fallback_bytes: f64) -> f64 {
     128f64.min(8f64.max(math_round(mib))) * 1024.0 * 1024.0
 }
 
-/// core/config.mjs:87 `inboundBodyLimit(routing, ceilingBytes)`.
 pub fn inbound_body_limit(routing: Js<'_>, ceiling_bytes: f64) -> f64 {
     let cap = if ceiling_bytes.is_finite() && ceiling_bytes > 0.0 {
         ceiling_bytes
@@ -102,7 +91,6 @@ pub fn inbound_body_limit(routing: Js<'_>, ceiling_bytes: f64) -> f64 {
     cap.min(max_request_bytes(routing, DEFAULT_MAX_REQUEST_BYTES))
 }
 
-/// core/config.mjs:119 `isBindWildcardHost`.
 pub fn is_bind_wildcard_host(host: &str) -> bool {
     matches!(
         js_trim(host).to_lowercase().as_str(),
@@ -110,7 +98,6 @@ pub fn is_bind_wildcard_host(host: &str) -> bool {
     )
 }
 
-/// core/config.mjs:133 `resolvePublicHost`.
 pub fn resolve_public_host(env: &EnvMap) -> Option<String> {
     let h = js_trim(env.get("PUBLIC_HOST").unwrap_or(""));
     if h.is_empty() || is_bind_wildcard_host(h) {
@@ -120,7 +107,6 @@ pub fn resolve_public_host(env: &EnvMap) -> Option<String> {
     }
 }
 
-/// core/config.mjs:145 `embeddedGatewayEndpoint` → (host, port).
 pub fn embedded_gateway_endpoint(env: &EnvMap) -> Option<(String, u16)> {
     if js_trim(env.get("KIN_GATEWAY_EMBEDDED").unwrap_or("")) != "1" {
         return None;
@@ -141,8 +127,6 @@ fn trim_public_base_url(raw: Option<&str>) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// core/config.mjs:158 `resolvePublicBaseUrl(env, port)`; `port` defaults to the embedded port or
-/// `Number(PORT || 8787)`.
 pub fn resolve_public_base_url(env: &EnvMap, port: Option<f64>) -> Option<String> {
     if let Some(explicit) = trim_public_base_url(env.get("PUBLIC_BASE_URL")) {
         return Some(explicit);
@@ -162,7 +146,6 @@ pub fn resolve_public_base_url(env: &EnvMap, port: Option<f64>) -> Option<String
     Some(format!("{scheme}://{host}{suffix}"))
 }
 
-/// graceful-shutdown.mjs:20 `resolveDrainTimeoutMs`.
 pub fn resolve_drain_timeout_ms(env: &EnvMap) -> f64 {
     if let Some(raw) = env.get("KIN_SHUTDOWN_DRAIN_TIMEOUT_MS") {
         if !js_trim(raw).is_empty() {
@@ -193,7 +176,6 @@ fn parse_non_negative(raw: Option<&str>, fallback: f64) -> f64 {
     }
 }
 
-/// `cfg.limits` (core/config.mjs:265).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     pub max_body_bytes: f64,
@@ -206,24 +188,18 @@ pub struct Limits {
     pub rate_capacity_explicit: bool,
 }
 
-/// `cfg.paths` (core/config.mjs:280) plus the routing.json location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-    /// Node's `ROOT` (the `src/` directory).
     pub root: PathBuf,
     pub project: PathBuf,
     pub captures: PathBuf,
-    /// `KIN_DATA_DIR || <root>/data` (Node `paths.data`; holds `run/handover-load.json`).
     pub data: PathBuf,
-    /// `<project>/data`: the control-plane lock directory and egress state (server.mjs:320).
     pub state: PathBuf,
     pub routing_file: PathBuf,
 }
 
-/// Everything vm2d reads from the environment at boot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoreConfig {
-    /// `Number(PORT || 8787)`; NaN when PORT is not numeric.
     pub port: f64,
     pub host: String,
     pub public_host: Option<String>,
@@ -234,22 +210,17 @@ pub struct CoreConfig {
     pub paths: Paths,
     pub admin_username: String,
     pub admin_password: String,
-    /// `KIN_STANDBY=1` and no `KIN_STANDBY_ACTIVE_FILE` on disk (server.mjs:330).
     pub standby: bool,
-    /// `KIN_STANDBY=1` (server.mjs:333).
     pub bluegreen: bool,
-    /// `Number(KIN_STANDBY_LOCK_WAIT_SEC) || 30`.
     pub lock_wait_sec: f64,
     pub drain_timeout_ms: f64,
     pub db_secret: Option<String>,
     pub cors_origins: Vec<String>,
     pub embedded_endpoint: Option<(String, u16)>,
-    /// `VM2API_BOOTSTRAP_LOCK_FD` (the entrypoint's fd 9).
     pub bootstrap_lock_fd: Option<i32>,
 }
 
 impl CoreConfig {
-    /// `loadConfig()` + boot env reads. `root` is Node's `ROOT`; `cwd` resolves relative paths.
     pub fn from_env(env: &EnvMap, root: &Path, cwd: &Path) -> Self {
         let project = match env.get("KIN_PROJECT_ROOT").filter(|v| !v.is_empty()) {
             Some(p) => node_path_resolve(cwd, p),
@@ -335,7 +306,6 @@ impl CoreConfig {
         }
     }
 
-    /// The listen port, when `PORT` is a valid TCP port (`0` = any).
     pub fn listen_port(&self) -> Option<u16> {
         (self.port.is_finite()
             && self.port.trunc() == self.port
@@ -361,7 +331,6 @@ fn normalize_http_origin(value: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-/// http/cors.mjs:41 `parsePanelCorsOrigins` (insertion-ordered set).
 pub fn parse_panel_cors_origins(env: &EnvMap) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let raw = env.get("PANEL_CORS_ORIGINS").unwrap_or("");

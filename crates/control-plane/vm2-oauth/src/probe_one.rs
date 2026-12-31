@@ -1,16 +1,3 @@
-//! `panel.buildProbeOne` (admin/panel-api.mjs:1670-2097, Claude slots): one official usage probe of a slot and
-//! everything Node does with its answer, plus `buildProbeAll` (:2098), `queryActiveUsage`
-//! (oauth/active-usage-query.mjs) and `resolveUsageWindows` (protocol/user-count-tokens.mjs:607).
-//!
-//! The probe itself is [`crate::usage_probe::probe_account`] behind [`crate::usage_cache::UsageCache`]; every
-//! side effect is a [`ProbeHost`] call in Node's order: account rows (`accountQuota`, in vm2d the data plane's
-//! `QuotaBook` and its `QuotaFlusher`), slot record writes (`markUnschedulable`, `markVmRefreshError`,
-//! `persistVmSubscription*`, `persistAccountTier`: the slot's record writer), slot registry / lifecycle,
-//! `syncTierConcurrencyIfInherited`, the availability verdict. The usage cache is the same object for the
-//! monitor, the panel and count_tokens (Node's `getUsageCache()`).
-//!
-//! Codex slots are gone (Rust scope); setup-token slots' Fable hop goes through the same port as the probe.
-
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -25,14 +12,10 @@ use crate::usage_probe::{
     probe_from_passive_headers, should_hop_official_usage, should_probe_fable, usage_error_text,
 };
 
-/// What `buildProbeOne` reads and writes outside the probe.
 #[async_trait]
 pub trait ProbeHost: Send + Sync {
-    /// `getVm(projectRoot, id)`.
     fn vm(&self, id: &str) -> Option<Value>;
-    /// `accountQuota.repo.get(id)`.
     fn account(&self, id: &str) -> Option<Value>;
-    /// `accountQuota.ensure({ account_id, vm_id, email, max_concurrency, max_rpm })`.
     fn ensure_account(
         &self,
         id: &str,
@@ -41,14 +24,9 @@ pub trait ProbeHost: Send + Sync {
         max_concurrency: Option<&Value>,
         max_rpm: &Value,
     );
-    /// `accountQuota.rebindToVm(uuid, vmId, { email })`.
     fn rebind_to_vm(&self, uuid: &str, vm_id: &str, email: Option<&str>);
-    /// `accountQuota.resetGenerations(id)`.
     fn reset_generations(&self, id: &str) -> Value;
-    /// `accountQuota.ingestOAuthUsage(id, result, { startedAt, resetGenerations })`.
     fn ingest_oauth_usage(&self, id: &str, result: &Value, meta: Option<&FetchMeta>);
-    /// `accountQuota.ingestOAuthUsage(id, result, { startedAt, now, resetGenerations, activeCalibration,
-    /// forceReconcile, onCalibration })` → the calibration summary.
     fn ingest_active(
         &self,
         id: &str,
@@ -58,22 +36,13 @@ pub trait ProbeHost: Send + Sync {
         active: bool,
         force: bool,
     ) -> Option<Value>;
-    /// `accountQuota.setAccountTier(id, tier, { source })`.
     fn set_account_tier(&self, id: &str, tier: &str, source: &str);
-    /// `accountQuota.repo.save(row)`.
     fn save_account(&self, row: &Value);
-    /// `accountQuota.tiers` / `config` / `concurrency` (`resolveTierPolicy` + vm quota policy inputs).
     fn quota_config(&self) -> Value;
-    /// The panel's `quotaFromAccount(acc)`.
     fn quota_from_account(&self, acc: Option<&Value>) -> Value;
-    /// `inferClaudeTier(vm, quota).key`.
     fn infer_tier(&self, vm: &Value, quota: &Value) -> String;
-    /// `evaluateAccount({ vm, account, ..., policy })` with `buildProbeOne`'s policy (tier + vm overrides).
     fn availability(&self, vm: &Value, account: &Value, quota: &Value, tier: &str) -> Value;
-    /// `credStatusFromAvailability(availability)`.
     fn cred_status(&self, availability: &Value) -> Value;
-    /// `markUnschedulable(project, id, 'organization_disabled', detail, { lifecycleTracker, deadSlotReapConfig })`.
-    /// `false` = [`failure_applies`] refused `result`, read with `original`; checked under the record lock.
     async fn mark_org_disabled(
         &self,
         id: &str,
@@ -81,9 +50,7 @@ pub trait ProbeHost: Send + Sync {
         result: &Value,
         detail: Value,
     ) -> bool;
-    /// Guarded worker exchange, including credential publication on success.
     async fn force_refresh(&self, vm: &Value) -> Value;
-    /// `error` is what gets recorded; the rest as in [`Self::mark_org_disabled`].
     async fn mark_refresh_error(
         &self,
         id: &str,
@@ -91,14 +58,12 @@ pub trait ProbeHost: Send + Sync {
         result: &Value,
         error: Value,
     ) -> bool;
-    /// `persistVmSubscriptionProfile(project, id, profile)` → saved.
     async fn persist_subscription_profile(
         &self,
         id: &str,
         profile: &Value,
         verified_usage: bool,
     ) -> Option<Value>;
-    /// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` → the updated record.
     async fn persist_subscription(
         &self,
         id: &str,
@@ -106,13 +71,9 @@ pub trait ProbeHost: Send + Sync {
         account_uuid: Option<&str>,
         org_uuid: Option<&str>,
     ) -> Option<Value>;
-    /// `persistAccountTier(project, id, tier, { source })`.
     async fn persist_account_tier(&self, id: &str, tier: &str, source: &str);
-    /// `slotRegistry.syncSlotMetadata({ rawId, provider: 'anthropic', email })`.
     fn sync_slot_metadata(&self, id: &str, email: &str);
-    /// `lifecycleTracker.getSlotLifecycleSummary(id)`.
     fn lifecycle_summary(&self, id: &str) -> Option<Value>;
-    /// `lifecycleTracker.onCredentialLoaded({ slotId, provider, credentialKey, authMethod, externalAccountId, email })`.
     fn lifecycle_loaded(
         &self,
         id: &str,
@@ -121,30 +82,17 @@ pub trait ProbeHost: Send + Sync {
         external: Option<&str>,
         email: &str,
     );
-    /// `syncTierConcurrencyIfInherited({ vm, vmId, tier, routingConfig, accountQuota, applyVmConcurrency, applyVmRpm })`.
     fn sync_tier_concurrency(&self, vm: &Value, id: &str, tier: &str) -> bool;
-    /// `readWorkerCredentialFile(homeDir)` (credential rotation check around a fatal probe).
     fn worker_credential(&self, id: &str) -> Option<Value>;
-    /// `guardUsageTier(tier, rateLimitTier)`.
     fn guard_usage_tier(&self, tier: &str, rate_limit_tier: Option<&str>) -> String;
-    /// `isOrganizationDisabledUsageResult(result)`.
     fn org_disabled(&self, result: &Value) -> bool;
-    /// `ProbeExec` for the slot.
     fn exec(&self, vm: &Value) -> ProbeExec;
-    /// `Date.now()`.
     fn now_ms(&self) -> i64;
-    /// `isCodexVm(vm)` (vm/vm-kind.mjs `normalizeVmKind(vm).kind === 'codex'`).
     fn is_codex_vm(&self, vm: &Value) -> bool;
-    /// `queryOpenaiQuota({ projectRoot, vmId, rotate: true, policy, userAgent })` → `{ ok: true, quota,
-    /// windows, credits, reset_credits, fetched_at, ... }` or `{ ok: false, status, error, message }`.
     async fn query_openai_quota(&self, id: &str) -> Value;
-    /// `accountQuota.recordLastProbe(id, { ok, source, at, error?, status? })`.
     fn record_last_probe(&self, id: &str, probe: &Value);
 }
 
-/// `buildProbeOne`'s Codex branch (panel-api.mjs:1739-1785): the GPT slot's quota comes from the
-/// ChatGPT `wham/usage` hop, the outcome lands on the account row's `last_probe` either way, and a
-/// failure answers `gptQuotaFail(result)`.
 async fn build_codex_probe_one(host: &dyn ProbeHost, id: &str) -> Value {
     let result = host.query_openai_quota(id).await;
     let ok = truthy(result.get("ok"));
@@ -210,7 +158,6 @@ async fn build_codex_probe_one(host: &dyn ProbeHost, id: &str) -> Value {
     })
 }
 
-/// `gptQuotaFail(result)` (panel-api.mjs:1500).
 fn gpt_quota_fail(result: &Value) -> Value {
     let st = js::to_number(result.get("status"));
     let status = if st.is_finite() && st > 0.0 {
@@ -230,7 +177,6 @@ fn gpt_quota_fail(result: &Value) -> Value {
     fail(status, ty, &code, &message)
 }
 
-/// `fail(makeError({ type, code, message, status }))`.
 fn fail(status: u16, ty: &str, code: &str, message: &str) -> Value {
     json!({ "status": status, "body": { "ok": false, "error": { "type": ty, "code": code, "message": message } } })
 }
@@ -255,13 +201,10 @@ fn is_setup_token_mode(m: &str) -> bool {
     crate::mode::is_setup_token_mode(m)
 }
 
-/// `vmHasClaudeCredential(vm)` = `hasCredentialPresence(vm.claude)`.
 fn has_claude_credential(vm: &Value) -> bool {
     crate::monitor::has_credential_presence(vm.get("claude"))
 }
 
-/// `current` is still the slot and account `result` was read for with `original`. An identity field
-/// that was empty may have been filled in meanwhile; a known one may not change.
 pub fn same_probe_record(current: &Value, original: &Value, result: &Value) -> bool {
     current["created_at"] == original["created_at"]
         && ["account_uuid", "org_uuid"].iter().all(|key| {
@@ -283,12 +226,10 @@ fn same_credential(current: &Value, original: &Value) -> bool {
         .all(|key| current["claude"][*key] == original["claude"][*key])
 }
 
-/// Whether a failure read with `original` may be written to `current`: same slot, account and credential.
 pub fn failure_applies(current: &Value, original: &Value, result: &Value) -> bool {
     same_probe_record(current, original, result) && same_credential(current, original)
 }
 
-/// The account id `result` belongs to now, `None` when the slot was bound to something else.
 fn settled_account(
     host: &dyn ProbeHost,
     id: &str,
@@ -334,7 +275,6 @@ async fn mark_org_disabled(
     .await
 }
 
-/// Replaces the plan `result` reports with the one the slot record accepted.
 pub fn adopt_verified_plan(host: &dyn ProbeHost, id: &str, result: &mut Value) {
     let Some(current) = host.vm(id) else {
         return;
@@ -351,7 +291,6 @@ pub fn adopt_verified_plan(host: &dyn ProbeHost, id: &str, result: &mut Value) {
     }
 }
 
-/// Writes a profile plan to the slot record, then to the quota row unless the record holds another one.
 pub async fn apply_profile_tier(
     host: &dyn ProbeHost,
     id: &str,
@@ -459,7 +398,6 @@ fn snapshot_cred(host: &dyn ProbeHost, id: &str, vm: &Value) -> CredSnap {
     }
 }
 
-/// `didProbeCredentialRotate(before, { exec, projectRoot, id, lifecycleTracker })`.
 fn did_rotate(host: &dyn ProbeHost, id: &str, b: &CredSnap) -> bool {
     if let Some(after) = host.worker_credential(id) {
         let a = |k: &str| js::str_or_empty(after.get(k));
@@ -512,7 +450,6 @@ fn did_rotate(host: &dyn ProbeHost, id: &str, b: &CredSnap) -> bool {
     false
 }
 
-/// `applyFableProbeResult(accountQuota, accountId, found)`.
 fn apply_fable_probe_result(host: &dyn ProbeHost, id: &str, found: &Value) {
     let tier = js::str_or_empty(found.get("tier"));
     if tier != "pro" && tier != "max" {
@@ -586,7 +523,6 @@ fn apply_fable_probe_result(host: &dyn ProbeHost, id: &str, found: &Value) {
     host.save_account(&saved);
 }
 
-/// `panel.buildProbeOne({ id, force, hop })` → `{ ok: true, data }` or `{ status, body }`.
 #[allow(clippy::too_many_lines)]
 pub async fn build_probe_one(
     host: &dyn ProbeHost,
@@ -723,7 +659,6 @@ pub async fn build_probe_one(
     } else {
         run_probe(force, exec.clone()).await
     };
-    // The record whose credential produced `fetched`.
     let mut read_with = vm.clone();
     let reprobe = |fresh_vm: &Value| {
         let key = account_session_key_for_vm(fresh_vm);
@@ -769,7 +704,6 @@ pub async fn build_probe_one(
                         "invalid_grant" | "invalid_refresh_token" | "oauth_revoked"
                     );
             }
-            // The panel also reads last_probe and Fable text as grant evidence.
             if !grant_rejected
                 && usage_credential_failure(&fetched.result)
                 && !host.org_disabled(&fetched.result)
@@ -1136,7 +1070,6 @@ fn save_probe_check(host: &dyn ProbeHost, account_id: &str, data: &Value) {
     }
 }
 
-/// `buildProbeAll({ hop, force })`: one `buildProbeOne` per slot in list order.
 pub async fn build_probe_all(
     host: &dyn ProbeHost,
     ports: &dyn UsagePorts,
@@ -1166,7 +1099,6 @@ pub async fn build_probe_all(
     json!({ "ok": true, "data": { "items": items, "total": items.len() } })
 }
 
-/// `bringUpImportedVm`'s `probe` field from a `buildProbeOne` answer.
 pub fn bring_up_probe_field(probed: &Value) -> Value {
     if truthy(probed.get("status")) {
         let msg = js::or(&[
@@ -1184,7 +1116,6 @@ pub fn bring_up_probe_field(probed: &Value) -> Value {
     })
 }
 
-/// `createActiveUsageQuery()(...)`: the panel's explicit «限额查询» (fresh official usage, no fallback).
 pub struct ActiveUsageQuery {
     flights: parking_lot::Mutex<
         std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<Value>>>,
@@ -1204,7 +1135,6 @@ fn answer(status: u16, code: &str, message: &str) -> Value {
 }
 
 impl ActiveUsageQuery {
-    /// `query({ vm, accountQuota, forceReconcile })` → `{ status, body }`.
     pub async fn query(
         self: &Arc<Self>,
         host: Arc<dyn ProbeHost>,
@@ -1254,9 +1184,7 @@ impl ActiveUsageQuery {
             };
             let vm = vm.clone();
             tokio::spawn(async move {
-                // `finally { flights.delete(key) }`: the guard drops the key even when the run
-                // unwinds, so one failed run never leaves every later query of the slot joined to
-                // a flight that will not answer.
+                // Guard clears the flight key even on unwind so later queries never join a dead flight.
                 let _guard = guard;
                 let out = run_active(
                     &*host,
@@ -1278,12 +1206,10 @@ impl ActiveUsageQuery {
             Ok(v) => v,
             Err(_) => rx.borrow().clone(),
         };
-        // The run ended without an answer (it unwound): Node's `catch` around the probe.
         out.unwrap_or_else(|| answer(502, "usage_query_failed", "官方额度查询失败，请稍后重试"))
     }
 }
 
-/// Removes an [`ActiveUsageQuery`] flight key when the run that owns it ends, however it ends.
 struct FlightGuard {
     owner: Arc<ActiveUsageQuery>,
     key: String,

@@ -1,10 +1,3 @@
-//! Client tunnels as the npm agents open them (`createProxyAgent`, vm/proxy-agent.mjs):
-//! `socks-proxy-agent` 10.1.0 over `socks` 2.8.9, and `https-proxy-agent` 9.1.0.
-//!
-//! The bytes on the wire and the error *messages* follow the libraries, because
-//! `classifyLatencyError` (proxy-latency.mjs:68) maps those messages onto the panel's
-//! `latency_error` codes, and the geo lookup stores `geo_transport_error:<message>`.
-
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -12,26 +5,20 @@ use tokio::net::TcpStream;
 use crate::handshake::{basic_token, find};
 use crate::nodeio::{Dialer, NodeError, ReadOutcome, read_idle, write_all};
 
-/// A parsed `socks5://` / `socks5h://` / `http://` proxy URL (WHATWG parsing, like `new URL`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyUrl {
     pub kind: ProxyKind,
-    /// Host without brackets (`createSocksProxyAgent` strips them, proxy-agent.mjs:15).
     pub host: String,
     pub port: u16,
-    /// Decoded user / password (`decodeURIComponent`), `None` when the URL has none.
     pub user: Option<String>,
     pub pass: Option<String>,
-    /// The URL's `username:password` as written (percent-encoded), for `Proxy-Authorization`.
     pub raw_user: String,
     pub raw_pass: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyKind {
-    /// `socks5:` — the agent resolves the destination itself (`shouldLookup`).
     Socks5,
-    /// `socks5h:` — the proxy resolves it.
     Socks5h,
     Http,
 }
@@ -41,7 +28,6 @@ fn pct_decode(s: &str) -> String {
 }
 
 impl ProxyUrl {
-    /// `new URL(url)` + `parseSocksURL` / `HttpsProxyAgent` (unknown schemes throw: `None`).
     pub fn parse(raw: &str) -> Option<Self> {
         let u = url::Url::parse(raw).ok()?;
         let kind = match u.scheme() {
@@ -80,7 +66,6 @@ impl ProxyUrl {
     }
 }
 
-/// `socks` 2.8.9 `ERRORS` texts (`SocksClientError.message`).
 pub mod socks_errors {
     pub const SOCKET_CLOSED: &str = "Socket closed";
     pub const TIMED_OUT: &str = "Proxy connection timed out";
@@ -94,7 +79,6 @@ pub mod socks_errors {
     pub const REJECTED: &str = "Socks5 proxy rejected connection";
 }
 
-/// `Socks5Response[code]` (`undefined` for unknown codes).
 pub fn socks5_response_name(code: u8) -> &'static str {
     match code {
         0 => "Granted",
@@ -110,8 +94,6 @@ pub fn socks5_response_name(code: u8) -> &'static str {
     }
 }
 
-/// `SocksClient.createConnection(...)` to `dest_host:dest_port` (a name goes out as ATYP 3, an
-/// IPv4/IPv6 literal as ATYP 1/4), bounded by `timeout` (the agent's `{ timeout }`).
 pub async fn socks_connect(
     dialer: &dyn Dialer,
     proxy: &ProxyUrl,
@@ -190,7 +172,7 @@ pub async fn socks_connect(
         read_exact_socks(&mut s, &mut tail).await?;
         Ok(s)
     };
-    // `SocksClientError(err.message)`: the socket's own error code does not survive the wrap.
+    // SOCKS wrapper strips the underlying socket error code.
     match tokio::time::timeout(deadline, run).await {
         Err(_) => Err(socks_err(socks_errors::TIMED_OUT)),
         Ok(r) => r.map_err(|e| socks_err(&e.message)),
@@ -201,7 +183,6 @@ fn socks_err(msg: &str) -> NodeError {
     NodeError::new("", msg)
 }
 
-/// `receiveBuffer` reads: EOF before enough bytes is `Socket closed`; a read error is its message.
 async fn read_exact_socks(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), NodeError> {
     use tokio::io::AsyncReadExt;
     let mut got = 0;
@@ -218,9 +199,6 @@ async fn read_exact_socks(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), NodeE
     Ok(())
 }
 
-/// `HttpsProxyAgent.connect`: `CONNECT host:port`, `Proxy-Authorization` from the URL's
-/// (still encoded) userinfo, `Host`, `Proxy-Connection: close`. A non-200 answer is handed to the
-/// HTTP client as the response (here: `Err(Status(code))`).
 pub async fn http_connect(
     dialer: &dyn Dialer,
     proxy: &ProxyUrl,
@@ -286,6 +264,5 @@ pub async fn http_connect(
 #[derive(Debug)]
 pub enum HttpTunnelError {
     Io(NodeError),
-    /// The proxy answered the CONNECT with this status (node-fetch sees it as the response).
     Status(u16),
 }

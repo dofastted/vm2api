@@ -1,5 +1,4 @@
-//! The gateway's import writer creates a new document. Rotation must instead patch the
-//! document read under flock, retaining fields understood only by older or newer clients.
+//! Rotation patches the flocked document in place to retain fields owned by other clients.
 
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
@@ -143,8 +142,7 @@ impl Credential {
         let oauth = if let Some(Value::Object(oauth)) = root.get_mut("claudeAiOauth") {
             oauth
         } else {
-            // Older exports can store the grant at the root. Move the known fields into
-            // the canonical object so rollback cannot pick up a spent root token.
+            // Move legacy root-level grant fields into claudeAiOauth so rollback cannot pick up a spent root token.
             let mut oauth = serde_json::Map::new();
             for key in [
                 "accessToken",

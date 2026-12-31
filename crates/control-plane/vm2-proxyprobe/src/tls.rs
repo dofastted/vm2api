@@ -1,14 +1,3 @@
-//! TLS over an open tunnel, with Node-shaped failures.
-//!
-//! - Forwarder liveness (`_socksProbe` `startTlsProbe`, proxy-pool.mjs:2280): `rejectUnauthorized:
-//!   false` — any certificate is fine, only a completed handshake counts.
-//! - Verified handshakes (latency target, api.anthropic.com, HTTPS geo): system trust store
-//!   (webpki roots) plus, in tests, an extra CA (Node: `NODE_EXTRA_CA_CERTS` / `ca`).
-//!
-//! Failures carry an OpenSSL-style `code` the classifiers read: `ERR_TLS_CERT_ALTNAME_INVALID`,
-//! `DEPTH_ZERO_SELF_SIGNED_CERT`, `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `CERT_HAS_EXPIRED`,
-//! `CERT_NOT_YET_VALID`, `ECONNRESET` (peer closed mid-handshake), `EPROTO`.
-
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -19,17 +8,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-/// Why a forwarder handshake did not complete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsFailure {
     Timeout,
-    /// The proxy closed before the handshake (`egress_tls_closed`).
     Closed,
-    /// `err.message`.
     Error(String),
 }
 
-/// A failed verified handshake: Node's `err.code` and `err.message`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsError2 {
     pub code: String,
@@ -43,8 +28,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(p)
 }
 
-/// Accepts any certificate (`rejectUnauthorized: false`); signatures are still checked so the
-/// handshake is a real one.
+/// Accepts any certificate for forwarder liveness while still verifying handshake signatures.
 #[derive(Debug)]
 struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
 
@@ -105,7 +89,6 @@ fn liveness_config() -> Arc<rustls::ClientConfig> {
     .clone()
 }
 
-/// Trust for verified handshakes: webpki roots plus optional extra CAs (PEM).
 #[derive(Clone, Default)]
 pub struct Trust {
     pub extra_ca_pem: Option<Arc<Vec<u8>>>,
@@ -116,7 +99,6 @@ impl Trust {
         Self::default()
     }
 
-    /// The client config (cached per extra CA).
     pub fn config(&self) -> Arc<rustls::ClientConfig> {
         static SYSTEM: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
         match &self.extra_ca_pem {
@@ -147,8 +129,6 @@ fn server_name(name: &str) -> Option<ServerName<'static>> {
     ServerName::try_from(name.to_string()).ok()
 }
 
-/// `tls.connect({ socket, servername, rejectUnauthorized: false })` with the tunnel's idle
-/// timer still running (`secure.setTimeout(timeout)`). The stream is dropped afterwards.
 pub async fn forwarder_handshake<S>(
     sock: S,
     servername: &str,
@@ -167,8 +147,7 @@ where
         Ok(Err(e)) => {
             let f = classify_io(&e);
             if f.code == "ECONNRESET" && f.message.starts_with("Client network socket") {
-                // Node reports a close before the handshake as an ECONNRESET `error` event,
-                // which `secure.once('error')` turns into egress_tls_failed with that message.
+                // Mid-handshake close maps to `Error(message)` rather than `Closed`.
                 Err(TlsFailure::Error(f.message))
             } else {
                 Err(TlsFailure::Error(f.message))
@@ -177,7 +156,6 @@ where
     }
 }
 
-/// A verified handshake (`rejectUnauthorized: true`, `servername` = `name`).
 pub async fn verified_handshake<S>(
     sock: S,
     name: &str,
@@ -198,11 +176,9 @@ where
         .map_err(|e| classify_io(&e))
 }
 
-/// The disconnect text Node gives a handshake the peer closed.
 pub const DISCONNECTED: &str =
     "Client network socket disconnected before secure TLS connection was established";
 
-/// Map a handshake failure onto Node's `code` / `message`.
 pub fn classify_io(e: &std::io::Error) -> TlsError2 {
     if let Some(te) = e.get_ref().and_then(|r| r.downcast_ref::<TlsError>()) {
         return classify_tls(te);
@@ -268,9 +244,6 @@ fn classify_tls(e: &TlsError) -> TlsError2 {
     }
 }
 
-/// Node's `checkServerIdentity` text for a DNS name: `Hostname/IP does not match certificate's
-/// altnames: Host: <name>. is not in the cert's altnames: DNS:a, DNS:b` (rustls presents
-/// `DnsName("a")` / `IpAddress(1.2.3.4)`, rewritten to OpenSSL's `DNS:` / `IP Address:`).
 pub fn altname_message(expected: &str, presented: &[String]) -> String {
     let names: Vec<String> = presented
         .iter()

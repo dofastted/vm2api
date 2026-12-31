@@ -1,15 +1,3 @@
-//! The production [`vm2_crag::subscription::SubscriptionHost`] (server.mjs:2077-2098 wiring of
-//! `createCragSubscription`): the slot registry (`listTargets` / `getTarget`), the slot
-//! predicates (`isLocalCragSlot`, `isSubscriptionSlot`), readiness (`assertReady` /
-//! `isSlotEnabled` = vm/vm-runtime.mjs:449-560 `subscriptionTargetChecks`), KVM license delivery
-//! (vm2-crag `KvmProjection`, Node `publishKvmCragLicense` / `blockKvmCragSubscription`), cluster
-//! delivery (vm2-cluster `crag_publish::Publications`, Node `publishClusterSubscription`), the
-//! runtime inventory (`RuntimeInventory` over the P8 `DockerInventoryProbe`), slot locks
-//! (`vmLockBusy` = the slot executor's queue) and the data-plane selection
-//! (`resolveKernelDataplane`).
-//!
-//! With it, [`build_host_subscription`] constructs `HostSubscription` end to end.
-
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,23 +7,17 @@ use vm2_crag::subscription::{
     SubscriptionHost,
 };
 
-/// `CRAG_HOST_MOUNT`.
 pub const CRAG_HOST_MOUNT: &str = "/run/kin/crag-host";
 
-/// One docker step of the readiness checks (`{ ok, stdout }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Step {
     pub ok: bool,
     pub stdout: String,
 }
 
-/// The Docker side of the readiness checks (the generator's `yield`s).
 pub trait ReadinessDocker: Send + Sync {
-    /// `docker inspect` of the slot container → `Some(running)` when found, `None` = missing/error.
     fn running<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Option<bool>>;
-    /// `docker inspect --format '{{json .Mounts}}' <slot>` (Docker slots).
     fn mounts<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Step>;
-    /// `slotExecArgv(vm, argv, { user })` with a timeout.
     fn exec<'a>(
         &'a self,
         vm: &'a Value,
@@ -45,24 +27,17 @@ pub trait ReadinessDocker: Send + Sync {
     ) -> BoxFut<'a, Step>;
 }
 
-/// The node side of cluster delivery (`publishClusterSubscription(projectRoot, vm, null, { force })`).
 pub trait ClusterPublisher: Send + Sync {
     fn publish<'a>(&'a self, vm: &'a Value, force: bool) -> BoxFut<'a, CragResult<bool>>;
 }
 
-/// The license / package facts the readiness checks read (production: [`FsTrust`]).
 pub trait SlotTrust: Send + Sync {
-    /// `readKvmSubscriptionMachineId(projectRoot, vm, { allowMissingFile })`.
     fn kvm_machine_id(&self, vm: &Value, allow_missing: bool) -> Result<String, String>;
-    /// `cragTargetIds(projectRoot, vm)` succeeds.
     fn target_ids_ok(&self, vm: &Value) -> bool;
-    /// `installedCragV2Root(projectRoot, vm)` exists.
     fn installed_root(&self, vm: &Value) -> bool;
-    /// `checkCragLicense(projectRoot, vm, routing)` given the resolved data plane.
     fn check_license(&self, vm: &Value, dataplane: &str) -> Value;
 }
 
-/// [`SlotTrust`] over vm2-crag's `FsLicense` + `FsPackageTrust`.
 pub struct FsTrust {
     pub license: Arc<vm2_crag::license::slot::FsLicense>,
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
@@ -86,17 +61,12 @@ impl SlotTrust for FsTrust {
     }
 }
 
-/// The slot registry and the per-slot queues.
 pub trait SlotRegistry: Send + Sync {
-    /// `listVms(projectRoot).map(getVm).filter(Boolean)`.
     fn list(&self) -> Vec<Value>;
-    /// `getVm(projectRoot, id)`.
     fn get(&self, id: &str) -> Option<Value>;
-    /// `vmLockBusy(<project>/vms/<id>.json)`: the slot's queue has a job pending or running.
     fn lock_busy(&self, id: &str) -> bool;
 }
 
-/// [`SlotRegistry`] over vm2-slot's lifecycle (vm.json store + slot executor).
 pub struct LifecycleRegistry(pub Arc<vm2_slot::lifecycle::SlotLifecycle>);
 
 impl SlotRegistry for LifecycleRegistry {
@@ -123,20 +93,12 @@ pub struct SlotSubscriptionHost {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub trust: Arc<dyn SlotTrust>,
     pub kvm: Arc<vm2_crag::kvm::KvmProjection>,
-    /// `runtimeInventory` (server.mjs always passes one; `None` only in tests).
     pub inventory: Option<Arc<vm2_crag::inventory::RuntimeInventory>>,
     pub cluster: Option<Arc<dyn ClusterPublisher>>,
-    /// Node KVM slots (`publishKvmCragLicense` for a `node_id` + KVM runtime slot,
-    /// kvm-crag-license.mjs:39: `readKvmCragLicense` → the guest's `kin-crag-license` through the
-    /// node's Docker). `None` = such a slot goes to [`Self::cluster`] as before (no node KVM slot
-    /// ever reaches it: `readCragClusterSubscription` is Docker-only, so the answer is `false`).
     pub node_kvm: Option<Arc<dyn ClusterPublisher>>,
     pub docker: Arc<dyn ReadinessDocker>,
-    /// `cragSubscriptionPublicDirectory(projectRoot)` as the host sees it (`toHostPath`).
     pub public_dir: PathBuf,
-    /// `process.platform === 'linux'`.
     pub linux: bool,
-    /// The slot env (`KIN_KVM_MODE` & co. for `slotHome`).
     pub slot_env: vm2_slot::env::SlotEnv,
 }
 
@@ -175,7 +137,6 @@ impl SlotSubscriptionHost {
         vm2_slot::kind::is_codex_vm(&js(vm))
     }
 
-    /// `subscriptionTargetChecks(projectRoot, vm, routing, { reclaim, allowPrepared })`.
     pub async fn target_checks(&self, vm: &Value, opts: ReadyOpts) -> CragResult<bool> {
         let id = s(vm, "id");
         let runtime_type = {
@@ -257,7 +218,6 @@ impl SlotSubscriptionHost {
         Err(unready())
     }
 
-    /// `cragTargetIds(projectRoot, vm)` (preferInstalled).
     fn target_ids(&self, vm: &Value) -> Result<(), ()> {
         if self.trust.target_ids_ok(vm) {
             Ok(())
@@ -266,7 +226,6 @@ impl SlotSubscriptionHost {
         }
     }
 
-    /// `kvmCragSubscriptionStatusCommand(vm, machineId)`.
     fn kvm_status_command(&self, vm: &Value, machine: &str) -> Vec<String> {
         let id = s(vm, "id").to_string();
         if (self.kvm.is_custom)(vm) {
@@ -288,7 +247,6 @@ impl SlotSubscriptionHost {
         ]
     }
 
-    /// `cragHostMountMatches(projectRoot, result)`.
     fn host_mount_matches(&self, r: &Step) -> bool {
         if !r.ok {
             return false;
@@ -307,7 +265,6 @@ impl SlotSubscriptionHost {
             })
     }
 
-    /// `isCragSubscriptionSlotEnabled(projectRoot, vm, routing, opts)`.
     pub async fn slot_enabled(&self, vm: &Value, opts: ReadyOpts) -> CragResult<bool> {
         if s(vm, "status") != "running" || truthy(vm.get("node_id")) || Self::is_codex(vm) {
             return Ok(false);
@@ -350,7 +307,6 @@ impl SubscriptionHost for SlotSubscriptionHost {
     fn has_local_crag_slot_filter(&self) -> bool {
         true
     }
-    /// `!isNativeNodeVm(vm) && !isCodexVm(vm) && (vm.node_id || isKvmRuntime(vm) || installedCragV2Root(...))`.
     fn is_local_crag_slot(&self, vm: &Value) -> bool {
         !Self::is_codex(vm)
             && (truthy(vm.get("node_id")) || Self::is_kvm(vm) || self.trust.installed_root(vm))
@@ -358,7 +314,6 @@ impl SubscriptionHost for SlotSubscriptionHost {
     fn has_subscription_slot_filter(&self) -> bool {
         true
     }
-    /// `isCragSlot(vm)`.
     fn is_subscription_slot(&self, vm: &Value) -> bool {
         !Self::is_codex(vm) && self.dataplane(vm) == Some("crag")
     }
@@ -368,9 +323,6 @@ impl SubscriptionHost for SlotSubscriptionHost {
     fn has_slot_enabled_probe(&self) -> bool {
         true
     }
-    /// `publishKvmCragLicense(projectRoot, vm, { force })`: local KVM slots through the guest
-    /// projection; a node KVM slot through [`Self::node_kvm`] (the guest licence script on the
-    /// node, like Node); without it, through the cluster publisher (S6c-3).
     fn publish_kvm_binding<'a>(
         &'a self,
         vm: &'a Value,
@@ -402,7 +354,6 @@ impl SubscriptionHost for SlotSubscriptionHost {
         Box::pin(async move {
             match &self.cluster {
                 Some(c) => c.publish(vm, force).await,
-                // Node: `nodeSession(vm.node_id)` throws without a cluster manager.
                 None => Err(vm2_crag::CragError::new("cluster_unavailable", 503)),
             }
         })
@@ -453,23 +404,17 @@ impl SubscriptionHost for SlotSubscriptionHost {
     }
 }
 
-/// Everything [`build_host_subscription`] needs.
 pub struct HostParts {
     pub project_root: PathBuf,
-    /// `KIN_DATA_DIR`.
     pub kin_data_dir: Option<PathBuf>,
-    /// The Authority origin (`https://crag.authority…`; tests: `http://127.0.0.1:<port>`).
     pub origin: String,
     pub sources: vm2_crag::host_id::IdentitySources,
     pub env: vm2_crag::env::HostEnv,
     pub fetch: Arc<dyn vm2_crag::fetch::Fetch>,
     pub host: Arc<SlotSubscriptionHost>,
-    /// The license backend (`FsLicense`).
     pub license: Arc<dyn vm2_crag::license::LicenseBackend>,
 }
 
-/// `createCragSubscription({...})` end to end: the host seam above + vm2-crag's `FsLicense` as
-/// the license backend.
 pub fn build_host_subscription(p: HostParts) -> CragResult<Arc<HostSubscription>> {
     let license = p.license;
     let host: Arc<dyn SubscriptionHost> = p.host.clone();
@@ -488,7 +433,6 @@ pub fn build_host_subscription(p: HostParts) -> CragResult<Arc<HostSubscription>
     .map(Arc::new)
 }
 
-/// The public directory of the host subscription (`cragSubscriptionPublicDirectory`).
 pub fn public_directory(project_root: &Path, kin_data_dir: Option<&Path>) -> PathBuf {
     vm2_crag::subscription::files::SubPaths::new(project_root, kin_data_dir).public_dir
 }

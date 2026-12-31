@@ -1,20 +1,3 @@
-//! The production [`vm2_panel::p8::wiring::KernelInstaller`]: the P8 kernel routes' slot side,
-//! assembled from this crate's pieces.
-//!
-//! | route | here |
-//! |---|---|
-//! | `POST /kernels/pull` | [`crate::release::PullEnv::pull`] |
-//! | `POST /kernels/install`, `/kernels/crag-update` | [`crate::install::Installer`] (per slot on vm2-slot's queue, journal `kernel_operation`) |
-//! | `GET /kernels/install`, `POST …/install/cancel` | [`crate::install::InstallRegistry`] |
-//! | `GET /wrap-cli`, `POST /wrap-cli/make`, `/wrap-cli/kernel`, `/wrap-cli/crag-kernel`, `POST /vms/:id/wrap-cli/promote` | [`crate::wrap::WrapFiles`] |
-//! | `POST /wrap-cli/kernel/release` | `downloadReleaseKernel` ([`crate::release::ReleaseSource`]) → replace binaries → kernel sync |
-//! | `POST /wrap-cli/sync` | vm2-slot `SlotLifecycle::sync_installed_kernels` over `FleetOps` |
-//! | `POST /dataplane` | [`crate::dataplane::DataplaneSwitch`] |
-//! | `POST /vms/:id/wrap-cli/repair` | the route body (panel-routes.mjs:8543-8596) on the slot's queue |
-//!
-//! vm2d provides the execution seams ([`KernelExecution`]): the per-slot execution layer the
-//! installer, switch and fleet drive, and the official-CC executor.
-
 use crate::dataplane::{DataplaneOps, DataplaneSwitch, RoutingStore, Targets};
 use crate::install::{InstallOps, InstallRegistry, InstallReq, Installer};
 use crate::release::{PullEnv, ReleaseSource};
@@ -27,35 +10,23 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;
 use vm2_slot::lifecycle::kernel_switch::{KernelSwitchRuntime, SwitchCtx};
 
-/// What vm2d plugs in (all slot-side execution).
 pub trait KernelExecution: Send + Sync {
-    /// The installer's execution layer for one install call; `bind` = the caller may bind a
-    /// host subscription (`cragSubscription` passed).
     fn install_ops(&self, bind: bool) -> Arc<dyn InstallOps>;
-    /// The kernel-switch runtime (`kernelPolicyOps` + subscription release).
     fn switch_runtime(&self) -> Arc<dyn KernelSwitchRuntime>;
-    /// The fleet layer of `syncInstalledKernels` (reload, telemetry, layout, kernel restart).
     fn fleet(&self) -> Arc<dyn vm2_slot::fleet::FleetOps>;
-    /// The official-CC execution layer.
     fn official_cc(&self) -> Arc<dyn vm2_slot::official_cc::OfficialCcExec>;
-    /// The dataplane batch's extra ops (projection, seed, license check, kernel sync).
     fn dataplane_ops(&self) -> Arc<dyn DataplaneOps>;
-    /// `getCragLicense(..., { initialize: false }).license` and `(..., { preferInstalled: false })`.
     fn licenses(&self, vm: &Value) -> (Value, Value);
-    /// `slotHost(vm).supports(cap)`: local slots everything, node slots `codex` only.
     fn host_supports(&self, vm: &Value, cap: &str) -> bool {
         let _ = cap;
         !vm.get("node_id")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
     }
-    /// The wrap-cli repair of a local slot (`materializeResolvedKernel` + `writeKernelConfig` +
-    /// `restartRustKernel`) → `(wrap, kernel)` objects; `Err((code, message))` when the layout fails.
     fn wrap_repair_keep<'a>(
         &'a self,
         vm: &'a Value,
     ) -> vm2_crag::subscription::BoxFut<'a, Result<(Value, Value), (Value, Value)>>;
-    /// `refreshClusterSlotPayloads(projectRoot, [vm], { routing })` for a node slot → item.
     fn refresh_cluster_slot<'a>(
         &'a self,
         vm: &'a Value,
@@ -72,7 +43,6 @@ pub struct SlotKernelInstaller {
     pub dataplane: Arc<DataplaneSwitch>,
     pub routing: Arc<dyn RoutingStore>,
     pub exec: Arc<dyn KernelExecution>,
-    /// `routing.official_cc` (the official CC bootstrap config).
     pub official_cc_config: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
@@ -97,7 +67,6 @@ impl SlotKernelInstaller {
         }
     }
 
-    /// `runKernelSync` over the local slots (`syncInstalledKernels`).
     async fn kernel_sync(&self, body: &Value) -> Value {
         let ops = self.exec.fleet();
         let report = self
@@ -169,7 +138,6 @@ impl vm2_panel::p8::wiring::KernelInstaller for SlotKernelInstaller {
         self.wrap.replace_kernel(raw, "", "")
     }
 
-    /// `POST /wrap-cli/kernel/release` (panel-routes.mjs:5943-6020).
     async fn kernel_release(&self, body: &Value) -> (u16, Value) {
         let tag = body.get("tag").and_then(Value::as_str).unwrap_or("");
         let (dl, bytes) = self.release.download_release_kernel(tag).await;
@@ -268,9 +236,7 @@ impl vm2_panel::p8::wiring::KernelInstaller for SlotKernelInstaller {
         self.wrap.capture(vm)
     }
 
-    /// `POST /vms/:id/wrap-cli/repair` (panel-routes.mjs:8543-8596) under the slot's queue.
-    /// `mode: traits` is the reset command's job (vm2-slot `SlotCmd::Reset { Traits }`), not a
-    /// second teardown path here (S6c-2).
+    /// `mode: traits` delegates to `SlotCmd::Reset { Traits }` rather than a second teardown path.
     async fn wrap_repair(&self, id: &str, mode: &str) -> (u16, Value) {
         let lc = self.lifecycle.clone();
         let exec = self.exec.clone();
@@ -360,10 +326,8 @@ impl vm2_panel::p8::wiring::KernelInstaller for SlotKernelInstaller {
     }
 }
 
-/// `persistRoutingPatch(patch)` of vm2d's routing.json store.
 pub type PersistRouting = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
 
-/// [`RoutingStore`] over a shared routing value and a persist callback (vm2d's routing.json store).
 pub struct SharedRouting {
     pub cur: parking_lot::RwLock<Value>,
     pub persist: PersistRouting,

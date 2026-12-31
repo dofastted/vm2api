@@ -1,26 +1,9 @@
-//! `api_endpoint` nodes (scheduler-runtime.mjs:3436-3483) and their telemetry
-//! (`buildApiEndpointTelemetryUpdate`, pool/api-scheduler.mjs:178), over the Node `ep` objects
-//! `#queryApiEndpointsPgAsync` (scheduler-runtime.mjs:2946) builds from PG `api_endpoints` +
-//! `api_endpoint_keys` + `api_endpoint_models`:
-//!
-//! `{ id, name, disabled, prefix, kind, protocol, priority, owner_user_id,
-//!    max_concurrency, api_key_entries: [{ id, disabled, cooldown_until, cooldown_until_ms }],
-//!    models: [{ name, alias }] }`
-//!
-//! `cooldown_until_ms` is `Date.parse(cooldown_until)` done by the caller (this crate does no
-//! date parsing); `NaN` / absent = no cooldown. `max_concurrency` (migration 066) caps both
-//! requests and online sessions; null = the default. PG has no `weight` / `max_rpm` columns:
-//! Node reads them off `ep` anyway (→ the defaults 10 / null), and so does this port, so a
-//! future column lands without code changes.
-
 use crate::claude::{SlotOut, format_node_key};
 use crate::js::{Js, clamp_int, n, opt_num, optional_positive_int, prop, to_js_string, truthy};
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::string::js_trim;
 
-/// A channel's request and session cap when none is configured (also the column default).
 pub const DEFAULT_MAX_CONCURRENCY: u32 = 20;
-/// Highest configurable cap.
 pub const MAX_MAX_CONCURRENCY: u32 = 1024;
 
 fn trim_or_empty(v: Js<'_>) -> String {
@@ -31,14 +14,12 @@ fn trim_or_empty(v: Js<'_>) -> String {
     }
 }
 
-/// `String(ep?.protocol || ep?.kind || '').trim().toLowerCase()`.
 fn proto_of(ep: &Value) -> String {
     let e = Some(ep);
     let raw = crate::js::or(prop(e, "protocol"), prop(e, "kind"));
     trim_or_empty(raw).to_lowercase()
 }
 
-/// `normalizeEndpointProvider(ep)` (scheduler-runtime.mjs:1199).
 pub fn normalize_endpoint_provider(ep: &Value) -> &'static str {
     match proto_of(ep).as_str() {
         "anthropic" | "claude" => "anthropic",
@@ -48,7 +29,6 @@ pub fn normalize_endpoint_provider(ep: &Value) -> &'static str {
     }
 }
 
-/// `normalizeEndpointProtocol(ep)` (scheduler-runtime.mjs:1209).
 pub fn normalize_endpoint_protocol(ep: &Value) -> String {
     let p = proto_of(ep);
     match p.as_str() {
@@ -59,9 +39,6 @@ pub fn normalize_endpoint_protocol(ep: &Value) -> String {
     }
 }
 
-/// `normalizeEndpointSupportedModels(ep)` (scheduler-runtime.mjs:1219): `alias`, `name`,
-/// `upstream_name` of every model plus their `<prefix>/` spellings, case-insensitively unique;
-/// empty for `kind` `claude` / `openai` (wildcard, the endpoint routes by its own catalog).
 pub fn normalize_endpoint_supported_models(ep: &Value) -> Vec<String> {
     let e = Some(ep);
     let Some(Value::Array(models)) = prop(e, "models") else {
@@ -101,7 +78,6 @@ pub fn normalize_endpoint_supported_models(ep: &Value) -> Vec<String> {
     out
 }
 
-/// `endpointOwnerId(ep) || PLATFORM_OWNER_SENTINEL`.
 fn owner_of(ep: &Value) -> String {
     let o = trim_or_empty(prop(Some(ep), "owner_user_id"));
     if o.is_empty() {
@@ -111,7 +87,6 @@ fn owner_of(ep: &Value) -> String {
     }
 }
 
-/// The loop body for one endpoint (`i` = its index in the endpoint list, Node's member order).
 pub fn build_api_endpoint_node(ep: &Value, i: usize) -> Option<SlotOut> {
     let e = Some(ep);
     let node_id = trim_or_empty(prop(e, "id"));
@@ -173,7 +148,6 @@ pub fn build_api_endpoint_node(ep: &Value, i: usize) -> Option<SlotOut> {
     })
 }
 
-/// `keyReady(key, now, disableCooling)` (pool/api-scheduler.mjs:137).
 fn key_ready(key: &Value, now: f64, disable_cooling: bool) -> bool {
     let k = Some(key);
     if !truthy(k) || truthy(prop(k, "disabled")) {
@@ -182,7 +156,6 @@ fn key_ready(key: &Value, now: f64, disable_cooling: bool) -> bool {
     if disable_cooling || !truthy(prop(k, "cooldown_until")) {
         return true;
     }
-    // `Date.parse(key.cooldown_until) <= now`: NaN compares false.
     cooldown_ms(key).is_some_and(|until| until <= now)
 }
 
@@ -192,7 +165,6 @@ fn cooldown_ms(key: &Value) -> Option<f64> {
         .filter(|x| x.is_finite())
 }
 
-/// `evaluateEndpointKeyHealth(ep, now)` → `(enabled, ready, earliest cooldown)` (:144).
 fn endpoint_key_health(ep: &Value, now: f64) -> (usize, usize, Option<f64>) {
     let e = Some(ep);
     let Some(Value::Array(entries)) = prop(e, "api_key_entries") else {
@@ -225,8 +197,6 @@ fn endpoint_key_health(ep: &Value, now: f64) -> (usize, usize, Option<f64>) {
     (enabled.len(), ready, earliest)
 }
 
-/// `buildApiEndpointTelemetryUpdate(ep, now)` (pool/api-scheduler.mjs:178). It carries no dynamic
-/// quota field, so the `omitApiDynamic` deletions of `buildTelemetryBatch` never change it.
 pub fn api_endpoint_telemetry_update(ep: &Value, now: f64) -> Option<Value> {
     let e = Some(ep);
     let node_id = trim_or_empty(prop(e, "id"));

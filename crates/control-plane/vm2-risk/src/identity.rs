@@ -1,14 +1,3 @@
-//! Who a strike is counted against.
-//!
-//! Ports: core/refusal-guard.mjs `refusalAuditIdentity` :975, `inboundRefusalDeviceId` :971,
-//! `riskPrincipal` :1033, the length filter of `refusalSessionId` :1048; and
-//! identity/identity-rewrite.mjs `parseUserId` :761 (the lenient form the audit identity uses).
-//!
-//! `refusalSessionId` itself needs the caller-session resolver (`claudeCodeAgentRootSession` /
-//! `extractCallerSession`, identity-rewrite.mjs:1049-1072), which belongs to the dataplane's session
-//! identity; [`refusal_session_id`] takes its result. In the fork no request-path code calls it
-//! (upstream's session ban is replaced by the 400 replay), so nothing here depends on it.
-
 use crate::js::{self, get, rs};
 use vm2_jscompat::json::{Value, parse};
 use vm2_jscompat::regexp::Re;
@@ -22,21 +11,17 @@ const SESSION_ID_MAX: usize = 200;
 static ID_CHARS: Re = Re::new(r"^[\w.:@+/-]+$", "");
 static LEGACY_USER_ID: Re = Re::new(r"^user_(.*?)_account_(.*?)_session_(.*)$", "");
 
-/// The fields `parseUserId` returns that the audit identity reads (JS values, `''` when absent).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedUserId {
     pub device_id: Value,
-    /// `machine_id` (only for the object form, `String(v || '').trim()` of the first non-empty).
     pub machine_id: Option<JsString>,
     pub session_id: Value,
 }
 
-/// `cleanIdentityValue(value)`: `String(value || '').trim()`.
 fn clean_identity_value(v: Option<&Value>) -> JsString {
     trim(&js::string_or_empty(v)).to_vec()
 }
 
-/// `raw.a || raw.b || ''`.
 fn first_truthy(raw: &Value, keys: &[&str]) -> Value {
     keys.iter()
         .filter_map(|k| raw.get(k))
@@ -45,7 +30,6 @@ fn first_truthy(raw: &Value, keys: &[&str]) -> Value {
         .unwrap_or(Value::String(Vec::new()))
 }
 
-/// identity-rewrite.mjs:761 `parseUserId(raw)` (device and session fields).
 pub fn parse_user_id(raw: Option<&Value>) -> Option<ParsedUserId> {
     let raw = raw.filter(|v| v.truthy())?;
     if raw.is_object_like() {
@@ -74,17 +58,14 @@ pub fn parse_user_id(raw: Option<&Value>) -> Option<ParsedUserId> {
     })
 }
 
-/// The identity a strike / ban is recorded under.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuditIdentity {
-    /// `device || machine`.
     pub device_id: String,
     pub machine_id: String,
     pub session_id: String,
     pub principal: String,
 }
 
-/// `valid(value, min)`: a trimmed string of `min..=200` units of `[\w.:@+/-]`.
 fn valid(v: Option<&Value>, min: usize) -> Option<JsString> {
     let s = trim(v.and_then(Value::as_str)?);
     (s.len() >= min && s.len() <= DEVICE_ID_MAX && ID_CHARS.test(s)).then(|| s.to_vec())
@@ -98,8 +79,6 @@ fn first(values: &[Option<&Value>], min: usize) -> String {
         .unwrap_or_default()
 }
 
-/// refusal-guard.mjs:975 `refusalAuditIdentity({ inbound, body, headers, principal })`.
-/// `body: None` means the same object as `inbound`; `headers` is the lower-cased header object.
 pub fn refusal_audit_identity(
     inbound: &Value,
     body: Option<&Value>,
@@ -128,7 +107,6 @@ pub fn refusal_audit_identity(
             })
         })
         .collect();
-    // sources = [...decoded, ...bodies.flatMap(s => [s?.metadata, s])]
     let mut sources: Vec<Option<&Value>> = decoded_obj.iter().map(Option::as_ref).collect();
     for b in &bodies {
         sources.push(get(Some(b), "metadata"));
@@ -188,7 +166,6 @@ pub fn refusal_audit_identity(
     }
 }
 
-/// refusal-guard.mjs:971 `inboundRefusalDeviceId({ inbound, body, headers })`.
 pub fn inbound_refusal_device_id(
     inbound: &Value,
     body: Option<&Value>,
@@ -197,8 +174,6 @@ pub fn inbound_refusal_device_id(
     refusal_audit_identity(inbound, body, headers, "").device_id
 }
 
-/// refusal-guard.mjs:1033 `riskPrincipal(req)` from `apiKeyRecord.user_id`, `panelUserId` and
-/// `apiKeyRecord.id`.
 pub fn risk_principal(
     key_user_id: Option<&Value>,
     panel_user_id: Option<&Value>,
@@ -214,8 +189,6 @@ pub fn risk_principal(
     "platform".into()
 }
 
-/// The length filter of refusal-guard.mjs:1048 `refusalSessionId`: `root` is
-/// `claudeCodeAgentRootSession(ctx) || extractCallerSession(ctx)`.
 pub fn refusal_session_id(root: &str) -> String {
     let t = rs(trim(&vm2_jscompat::string::w(root)));
     let n = t.encode_utf16().count();
@@ -226,7 +199,6 @@ pub fn refusal_session_id(root: &str) -> String {
     }
 }
 
-/// Parse a JSON text into the JS value model (test and integration helper).
 pub fn parse_json(text: &str) -> Option<Value> {
     parse(text).ok()
 }

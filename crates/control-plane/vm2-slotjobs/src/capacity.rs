@@ -1,14 +1,3 @@
-//! Slot capacity reconciler (vm/slot-capacity-reconciler.mjs `createSlotCapacityReconciler` :115-310,
-//! leader-only, 30 s; Node runs one pass before the watchdog starts so slots are sized before the
-//! watchdog compares kernel slot counts — [`crate::register`] keeps that order).
-//!
-//! Per running Docker Claude slot (KVM and Codex skipped; so are slots queued for deletion, migrating or
-//! under a watchdog hold — SAFEFIX L1, the rule revive / watchdog / reaper use): raise memory / pids to the plan target (live,
-//! raise-only, recorded in `vm.machine`), one memory step on a new OOM kill, double pids on a new pids
-//! hit; memory raises respect the per-host budget `(RAM − non-slot use) × host_memory_ratio`. A cluster
-//! node's figures come from S10's health probe ([`NodeHooks::node_memory`]); missing or stale figures
-//! raise nothing on that node. cgroup reads run at most 5 at a time.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -34,8 +23,6 @@ pub const NODE_MEMORY_STALE_MS: i64 = 120_000;
 const EVENT_REPEAT_MS: i64 = 60 * 60 * 1000;
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// Rate limit of [`CapacityReconciler::emit`]: true when `key` was last emitted more than
-/// `EVENT_REPEAT_MS` ago (or never), and records this emission.
 fn event_due(last: &mut HashMap<String, i64>, key: String, now: i64) -> bool {
     if now - last.get(&key).copied().unwrap_or(0) < EVENT_REPEAT_MS {
         return false;
@@ -44,7 +31,6 @@ fn event_due(last: &mut HashMap<String, i64>, key: String, now: i64) -> bool {
     true
 }
 
-/// `readSlotCgroupStats(vm)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CgroupStats {
     pub memory_bytes: f64,
@@ -54,7 +40,6 @@ pub struct CgroupStats {
     pub pids_limit: f64,
 }
 
-/// `{ ok, code?, pids_limit? }` of a raise.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Raised {
     pub ok: bool,
@@ -62,22 +47,16 @@ pub struct Raised {
     pub pids_limit: Option<f64>,
 }
 
-/// Docker side of the reconciler (vm2-slot `docker_slot_memory` + Engine API, run on the slot queue).
 pub trait CgroupPort: Send + Sync {
     fn read_stats<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Option<CgroupStats>>;
-    /// `raiseDockerSlotMemory(root, fresh, want, { routing })` (on the slot queue, fresh record).
     fn raise_memory<'a>(&'a self, vm_id: &'a str, want: &'a str) -> BoxFut<'a, Raised>;
-    /// `raiseDockerSlotPids(root, fresh, want)`.
     fn raise_pids<'a>(&'a self, vm_id: &'a str, want: f64) -> BoxFut<'a, Raised>;
-    /// This host's RAM `(total_bytes, available_bytes)` (`/proc/meminfo`).
     fn local_memory(&self) -> Option<(f64, f64)>;
-    /// The CRAG manifest capabilities of a slot (`activeCragManifestForSlot(...).capabilities`).
     fn crag_capabilities(&self, _vm: &JsObject) -> Option<JsValue> {
         None
     }
 }
 
-/// `formatDockerMemoryBytes(bytes)`.
 pub fn format_docker_memory_bytes(n: f64) -> Option<String> {
     if !n.is_finite() || n <= 0.0 {
         return None;
@@ -93,7 +72,6 @@ pub fn format_docker_memory_bytes(n: f64) -> Option<String> {
     Some(format!("{}m", fmt((n / MIB).round().max(1.0))))
 }
 
-/// `nextMemoryOption(memory)`.
 pub fn next_memory_option(memory: &str) -> Option<&'static str> {
     let mib = memory_mib(memory);
     VM_MEMORY_SIZING_STEPS
@@ -124,7 +102,6 @@ fn allocated_mib(vm: &JsValue, routing: &JsValue, stats: Option<&CgroupStats>) -
     }
 }
 
-/// `slotCapacityTarget(vm, routing, options)` → (plan, slots, memory, pids).
 pub fn capacity_target(
     vm: &JsValue,
     routing: &JsValue,
@@ -166,7 +143,6 @@ struct HostBudget {
 
 pub struct CapacityDeps {
     pub records: Arc<dyn SlotRecords>,
-    /// Watchdog holds: a held slot is being booted / recovered by another loop (SAFEFIX L1).
     pub holds: Arc<Holds>,
     pub cgroups: Arc<dyn CgroupPort>,
     pub nodes: Arc<dyn NodeHooks>,
@@ -216,8 +192,6 @@ impl CapacityReconciler {
     ) -> Value {
         let id = vm_id(vm);
         let Some(stats) = stats else {
-            // The skip used to be silent: a slot whose cgroup stats cannot be read keeps its
-            // creation-time limits and never reaches its plan target. Once per hour per slot.
             self.emit("stats_unreadable", &id, String::new(), Some("skip"));
             return json!({ "vm_id": id, "skipped": "stats_unreadable" });
         };
@@ -349,7 +323,6 @@ impl CapacityReconciler {
         Value::Object(out)
     }
 
-    /// `tick()`.
     pub async fn tick(&self) -> Value {
         let routing = self.d.records.routing();
         let cfg = slot_capacity_config(&routing, None, &CragOpts::none(), &self.d.env);
@@ -429,9 +402,8 @@ impl CapacityReconciler {
             );
         }
         let mut results = Vec::new();
-        // SAFEFIX L1: the same leave-alone rule as revive / watchdog / reaper — a slot queued for
-        // deletion, migrating or under a watchdog hold is not resized (it still counts toward its
-        // host's budget above).
+        // Skip resizing slots queued for deletion, migrating, or under a watchdog hold
+        // (they still count toward host budget above).
         let pending = self.d.records.pending_deletes();
         for vm in &all {
             let jv = JsValue::Object((**vm).clone());
@@ -490,7 +462,6 @@ mod tests {
 
     #[test]
     fn event_due_repeats_after_one_hour_per_key() {
-        // Wall-clock milliseconds, as the production clock supplies them.
         let t0 = 1_700_000_000_000;
         let mut last = HashMap::new();
         let key = "stats_unreadable:vm-1:skip".to_owned();
@@ -498,7 +469,6 @@ mod tests {
         assert!(!event_due(&mut last, key.clone(), t0 + 30_000));
         assert!(!event_due(&mut last, key.clone(), t0 + EVENT_REPEAT_MS - 1));
         assert!(event_due(&mut last, key, t0 + EVENT_REPEAT_MS));
-        // Another slot and another event kind keep their own clock.
         assert!(event_due(
             &mut last,
             "stats_unreadable:vm-2:skip".to_owned(),

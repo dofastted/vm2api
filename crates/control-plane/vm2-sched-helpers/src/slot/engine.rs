@@ -1,26 +1,12 @@
-//! Data-plane resolvers that shape a slot container — the parts of
-//! `vm/slot-engine.mjs` (2.0.148.2) the container spec and the capacity rules
-//! depend on: `normalizeKernelDataplane`/`resolveKernelDataplane` (:481-505),
-//! `normalizeCragKernelVersion`/`resolveCragKernelVersion` (:507-526),
-//! `normalizeCragShmProfile`/`resolveSlotShmProfile`/`isNativeMultisessionSlot`
-//! (:528-627), `normalizeSessionSlots`/`resolveSessionSlots` (:399-413) and the
-//! capability tests (:59-65); plus `isHeadlessBridgeSlot`
-//! (`vm/slot-capacity.mjs:128`) and `usesKernelCpuLimit` (`vm/kernel-cpu.mjs`).
-//!
-//! A Codex record resolves to `None` everywhere (Node returns `null`); the
-//! spec builder refuses such records.
-
 use crate::slot::jscompat_local::json::{JsValue, js_trim};
 use crate::slot::kind::is_codex_vm;
 
-/// `KERNEL_NATIVE_SLOT_COUNT` / `SESSION_SLOT_MAX`.
 pub const KERNEL_NATIVE_SLOT_COUNT: f64 = 20.0;
 pub const SESSION_SLOT_MIN: f64 = 1.0;
 pub const CO_LOCATED_SHM_PROFILE: &str = "co_located_256m";
 pub const NATIVE_MULTISESSION_PROFILE: &str = "native_multisession";
 pub const DEFAULT_CRAG_SHM_PROFILE: &str = NATIVE_MULTISESSION_PROFILE;
 
-/// `String(v ?? '')` (`undefined`/`null` → `""`).
 pub fn str_nullish(v: Option<&JsValue>) -> String {
     match v {
         None | Some(JsValue::Null) => String::new(),
@@ -36,7 +22,6 @@ fn is_inherit_word(raw: &str) -> bool {
     matches!(raw, "" | "inherit" | "global" | "default" | "auto")
 }
 
-/// `normalizeKernelDataplane(value, { inherit })`.
 pub fn normalize_kernel_dataplane(value: Option<&JsValue>, inherit: bool) -> &'static str {
     let raw = js_trim(&str_nullish(value))
         .to_lowercase()
@@ -53,7 +38,6 @@ pub fn normalize_kernel_dataplane(value: Option<&JsValue>, inherit: bool) -> &'s
     }
 }
 
-/// `resolveKernelDataplane(vm, routing)`; `None` for a Codex record.
 pub fn resolve_kernel_dataplane(vm: &JsValue, routing: &JsValue) -> Option<&'static str> {
     if is_codex_vm(vm) {
         return None;
@@ -68,7 +52,6 @@ pub fn resolve_kernel_dataplane(vm: &JsValue, routing: &JsValue) -> Option<&'sta
     ))
 }
 
-/// `normalizeCragKernelVersion(value, { inherit })`: `Some("")` = inherit, `None` = invalid (`null`).
 pub fn normalize_crag_kernel_version(
     value: Option<&JsValue>,
     inherit: bool,
@@ -86,12 +69,10 @@ pub fn normalize_crag_kernel_version(
     .then_some("v2")
 }
 
-/// `resolveCragKernelVersion(vm, routing)`.
 pub fn resolve_crag_kernel_version(vm: &JsValue, routing: &JsValue) -> Option<&'static str> {
     if is_codex_vm(vm) {
         return None;
     }
-    // `fromVm` / `fromRouting` are used only when truthy (an invalid value is `null`).
     if let Some(v) = normalize_crag_kernel_version(vm.get("crag_kernel_version"), true) {
         if !v.is_empty() {
             return Some(v);
@@ -107,13 +88,11 @@ pub fn resolve_crag_kernel_version(vm: &JsValue, routing: &JsValue) -> Option<&'
     Some("v2")
 }
 
-/// The dataplane is CRAG v2 (`dataplane === 'crag' && version === 'v2'`).
 pub fn is_crag_v2(vm: &JsValue, routing: &JsValue) -> bool {
     resolve_kernel_dataplane(vm, routing) == Some("crag")
         && resolve_crag_kernel_version(vm, routing) == Some("v2")
 }
 
-/// `normalizeCragShmProfile(value, { inherit })`: `Some("")` = inherit, `None` = invalid.
 pub fn normalize_crag_shm_profile(value: Option<&JsValue>, inherit: bool) -> Option<&'static str> {
     let raw = js_trim(&str_nullish(value))
         .to_lowercase()
@@ -140,34 +119,25 @@ fn caps_include(caps: Option<&JsValue>, want: &str) -> bool {
     matches!(caps, Some(JsValue::Array(items)) if items.iter().any(|c| c.as_str() == Some(want)))
 }
 
-/// `isHeadlessBridgeCaps(caps)`.
 pub fn is_headless_bridge_caps(caps: Option<&JsValue>) -> bool {
     caps_include(caps, "headless_claude_bridge_v1")
 }
 
-/// `isNativeMultisessionCaps(caps)`.
 pub fn is_native_multisession_caps(caps: Option<&JsValue>) -> bool {
     caps_include(caps, "native_multisession_v51")
 }
 
-/// `isLegacyTuiCaps(caps)` (slot-capacity.mjs:330).
 pub fn is_legacy_tui_caps(caps: Option<&JsValue>) -> bool {
     caps_include(caps, "linux_tui_native_queue")
         && !is_headless_bridge_caps(caps)
         && !is_native_multisession_caps(caps)
 }
 
-/// The subset of Node's loose `options` objects these call sites pass:
-/// `{ capabilities }` (manifest of the installed CRAG) and, from
-/// `effectiveSlotCount`, `headlessBridge: true`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CragOpts<'a> {
-    /// `options` was passed at all (`resolveSlotShmProfile`'s `if (options)`).
     pub present: bool,
     pub capabilities: Option<&'a JsValue>,
     pub headless_bridge: bool,
-    /// `options.shmProfile` (writeKernelConfig's capacity options carry the
-    /// slot's resolved profile into `wrapSlotCount`).
     pub shm_profile: Option<&'a str>,
 }
 
@@ -176,7 +146,6 @@ impl<'a> CragOpts<'a> {
         Self::default()
     }
 
-    /// `{ capabilities: caps }` (caps may be `undefined`).
     pub fn caps(capabilities: Option<&'a JsValue>) -> Self {
         Self {
             present: true,
@@ -216,7 +185,6 @@ fn is_true(v: Option<&JsValue>) -> bool {
     v == Some(&JsValue::Bool(true))
 }
 
-/// `resolveSlotShmProfile(vm, routing, options)`; `None` for a Codex record.
 pub fn resolve_slot_shm_profile(
     vm: &JsValue,
     routing: &JsValue,
@@ -233,8 +201,6 @@ pub fn resolve_slot_shm_profile(
     if !explicit_plane.is_empty() && explicit_plane != "crag" {
         return Some(CO_LOCATED_SHM_PROFILE);
     }
-    // `if (options) { … }`: only `shmProfile` is ever passed by these call
-    // sites (writeKernelConfig → wrapSlotCount); nativeMultisession never is.
     if opts.present {
         if let Some(p) = opts
             .shm_profile
@@ -286,12 +252,10 @@ pub fn resolve_slot_shm_profile(
     })
 }
 
-/// `isNativeMultisessionSlot(vm, routing, options)`.
 pub fn is_native_multisession_slot(vm: &JsValue, routing: &JsValue, opts: &CragOpts) -> bool {
     resolve_slot_shm_profile(vm, routing, opts) == Some(NATIVE_MULTISESSION_PROFILE)
 }
 
-/// `Number(v)` for a JSON value (`undefined` → NaN, `null` → 0).
 pub fn js_number(v: Option<&JsValue>) -> f64 {
     match v {
         None => f64::NAN,
@@ -306,7 +270,6 @@ pub fn js_number(v: Option<&JsValue>) -> f64 {
     }
 }
 
-/// `Math.round(x)`: ties go towards +∞.
 pub fn js_round(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -315,7 +278,6 @@ pub fn js_round(x: f64) -> f64 {
     if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
-/// `normalizeSessionSlots(value, fallback)`.
 pub fn normalize_session_slots(value: Option<&JsValue>, fallback: Option<&JsValue>) -> f64 {
     let fb = js_number(fallback);
     let safe_fallback =
@@ -336,7 +298,6 @@ pub fn normalize_session_slots(value: Option<&JsValue>, fallback: Option<&JsValu
     KERNEL_NATIVE_SLOT_COUNT.min(SESSION_SLOT_MIN.max(js_round(n)))
 }
 
-/// `resolveSessionSlots(vm, routing)`.
 pub fn resolve_session_slots(vm: &JsValue, routing: &JsValue) -> f64 {
     let raw = super::json_bridge::to_serde(vm);
     let key = vm2_core::routing::capacity::claude_key(&raw, None);
@@ -350,7 +311,6 @@ pub fn resolve_session_slots(vm: &JsValue, routing: &JsValue) -> f64 {
     normalize_session_slots(slots.as_ref(), Some(&defaults))
 }
 
-/// `isHeadlessBridgeSlot(vm, options)` (slot-capacity.mjs:128).
 pub fn is_headless_bridge_slot(vm: Option<&JsValue>, opts: &CragOpts) -> bool {
     if opts.headless_bridge || is_headless_bridge_caps(opts.capabilities) {
         return true;
@@ -375,7 +335,6 @@ pub fn is_headless_bridge_slot(vm: Option<&JsValue>, opts: &CragOpts) -> bool {
     js_number(get(vm.get("kernel_installation"), "kernel_generation")) >= 4.0
 }
 
-/// `usesKernelCpuLimit(vm, routing)`: the kin-kernel CPU wrapper for non-CRAG Claude slots.
 pub fn uses_kernel_cpu_limit(vm: &JsValue, routing: &JsValue) -> bool {
     !is_codex_vm(vm) && resolve_kernel_dataplane(vm, routing) != Some("crag")
 }

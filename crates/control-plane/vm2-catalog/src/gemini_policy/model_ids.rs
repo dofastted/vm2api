@@ -1,16 +1,3 @@
-//! Model-id helpers the inbound path needs (pure, no policy store).
-//!
-//! Ports from protocol/gemini-model-policy.mjs: `bareModelId` (:311), `isBlockedUpstreamId`
-//! (:323), `isGeminiSeriesId` (:330), `extractImpliedModelEffort` (:280); from
-//! gemini/model-catalog.mjs: `normalizeGeminiEffortToken` (:36), `effortFromThinkingBudget`
-//! (:58), `thinkingBudgetFromEffort` (:70), `normalizeInboundEffortSignal` (:110),
-//! `sortEfforts` (:145), `clampEffortToSupported` (:190), `abstractGeminiModelId` (:283),
-//! `stripAntigravityPrefix` (:421), `isBlockedUpstreamGeminiModel` (:432),
-//! `resolveGeminiModelAlias` (:444), `isAntigravityRoutedModel` (:463); from
-//! protocol/gemini-convert.mjs: `parseInboundModelSpec` (:793), `normalizeEffort` (:777),
-//! `effortFromBudget` (:824), `isGeminiCompactModel` (:6153); from gemini/pre-dispatch-bypass.mjs:
-//! `geminiSkipsPreDispatch` (:18).
-
 use super::js;
 use super::jsre::LazyJsRegex;
 use crate::js_re;
@@ -19,8 +6,6 @@ pub const ANTIGRAVITY_PREFIX: &str = "ag-";
 pub const ANTIGRAVITY_CLAUDE_PREFIX: &str = "anti-";
 pub const GEMINI_EFFORT_ORDER: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
-// Verbatim Node patterns (vm2_jscompat engine: JS `\d` is ASCII-only, `/i` is ASCII-plus-simple
-// case folding without `u`).
 static GEMINI_MODEL_RE: LazyJsRegex = js_re!(r"^gemini-[a-z0-9][a-z0-9._-]{0,95}$", "i");
 static BLOCKED_RE: LazyJsRegex = js_re!(r"(?:^tab_|(?:-disabled)$)", "i");
 static PAREN_EFFORT_RE: LazyJsRegex = js_re!(r"\(([^()]+)\)$", "");
@@ -43,7 +28,6 @@ static REAL_NS_RE: LazyJsRegex = js_re!(
     "i"
 );
 
-/// `s.split('/').filter(Boolean).pop() || s`
 fn last_path_segment(s: &str) -> &str {
     s.split('/').rfind(|p| !p.is_empty()).unwrap_or(s)
 }
@@ -68,12 +52,10 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     }
 }
 
-/// JS `String#toLowerCase` for the ASCII-dominated ids here (full Unicode lowering).
 fn lower(s: &str) -> String {
     s.to_lowercase()
 }
 
-/// gemini-model-policy.mjs:257 `normalizeImpliedEffortToken`.
 fn normalize_implied_effort_token(raw: &str) -> Option<&'static str> {
     let s = lower(js::trim(raw));
     if s.is_empty() {
@@ -107,7 +89,6 @@ fn normalize_implied_effort_token(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// gemini-model-policy.mjs:280 `extractImpliedModelEffort`.
 pub fn extract_implied_model_effort(raw: &str) -> Option<&'static str> {
     let s0 = js::trim(raw);
     if s0.is_empty() {
@@ -134,7 +115,6 @@ pub fn extract_implied_model_effort(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// gemini-model-policy.mjs:311 `bareModelId`.
 pub fn bare_model_id(raw: &str) -> String {
     let s = js::trim(raw);
     if s.is_empty() {
@@ -155,7 +135,6 @@ pub fn bare_model_id(raw: &str) -> String {
     js::trim(&bare).to_owned()
 }
 
-/// gemini-model-policy.mjs:323 `isBlockedUpstreamId`.
 pub fn is_blocked_upstream_id(raw: &str) -> bool {
     let bare = bare_model_id(raw);
     if bare.is_empty() {
@@ -165,7 +144,6 @@ pub fn is_blocked_upstream_id(raw: &str) -> bool {
     BLOCKED_RE.test(&bare) || BLOCKED_RE.test(stripped)
 }
 
-/// gemini-model-policy.mjs:330 `isGeminiSeriesId`.
 pub fn is_gemini_series_id(id: &str) -> bool {
     let bare = bare_model_id(id);
     if bare.is_empty() || bare.ends_with('-') || bare.ends_with('.') {
@@ -174,13 +152,10 @@ pub fn is_gemini_series_id(id: &str) -> bool {
     GEMINI_MODEL_RE.test(&bare)
 }
 
-/// gemini/pre-dispatch-bypass.mjs:18 `geminiSkipsPreDispatch` (fork 1.4.238.5): Google Gemini
-/// series ids skip the unified pre-dispatch gate (JEV review); `ag-*` third-party models keep it.
 pub fn gemini_skips_pre_dispatch(model: &str) -> bool {
     is_gemini_series_id(model)
 }
 
-/// model-catalog.mjs:36 `normalizeGeminiEffortToken`.
 pub fn normalize_gemini_effort_token(raw: &str) -> &'static str {
     let s = lower(js::trim(raw));
     let s = s.strip_prefix("thinking_level_").unwrap_or(&s);
@@ -194,14 +169,12 @@ pub fn normalize_gemini_effort_token(raw: &str) -> &'static str {
     }
 }
 
-/// model-catalog.mjs:50 `isDisabledEffortToken`.
 pub fn is_disabled_effort_token(raw: &str) -> bool {
     let s = lower(js::trim(raw));
     let s = s.strip_prefix("thinking_level_").unwrap_or(&s);
     matches!(s, "off" | "none" | "disabled" | "0")
 }
 
-/// model-catalog.mjs:58 `effortFromThinkingBudget`.
 pub fn effort_from_thinking_budget(n: f64) -> &'static str {
     if !n.is_finite() {
         return "";
@@ -223,7 +196,6 @@ pub fn effort_from_thinking_budget(n: f64) -> &'static str {
     }
 }
 
-/// model-catalog.mjs:70 `thinkingBudgetFromEffort`.
 pub fn thinking_budget_from_effort(effort: &str, min_budget: f64, max_budget: f64) -> f64 {
     let raw = lower(js::trim(effort));
     let raw = raw.strip_prefix("thinking_level_").unwrap_or(&raw);
@@ -251,8 +223,6 @@ pub fn thinking_budget_from_effort(effort: &str, min_budget: f64, max_budget: f6
     lo.max(hi.min(raw_budget))
 }
 
-/// model-catalog.mjs:110 `normalizeInboundEffortSignal` for a string signal (numbers go
-/// through [`effort_from_thinking_budget`]).
 pub fn normalize_inbound_effort_signal(raw: &str) -> &'static str {
     let s = lower(js::trim(raw));
     let s = s.strip_prefix("thinking_level_").unwrap_or(&s);
@@ -282,7 +252,6 @@ fn effort_rank(e: &str) -> Option<usize> {
     GEMINI_EFFORT_ORDER.iter().position(|x| *x == e)
 }
 
-/// model-catalog.mjs:145 `sortEfforts`.
 pub fn sort_efforts<S: AsRef<str>>(tiers: &[S]) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for t in tiers {
@@ -295,7 +264,6 @@ pub fn sort_efforts<S: AsRef<str>>(tiers: &[S]) -> Vec<&'static str> {
     out
 }
 
-/// model-catalog.mjs:170 `clampEffortToAvailable`.
 pub(crate) fn clamp_effort_to_available(target: &str, available: &[String]) -> String {
     let sorted = sort_efforts(available);
     if sorted.is_empty() {
@@ -321,7 +289,6 @@ pub(crate) fn clamp_effort_to_available(target: &str, available: &[String]) -> S
     best.to_owned()
 }
 
-/// model-catalog.mjs:190 `clampEffortToSupported`.
 pub fn clamp_effort_to_supported<S: AsRef<str>>(effort: &str, supported: &[S]) -> String {
     if supported.is_empty() {
         return String::new();
@@ -349,7 +316,6 @@ pub fn clamp_effort_to_supported<S: AsRef<str>>(effort: &str, supported: &[S]) -
     clamp_effort_to_available(&target, &lower_list)
 }
 
-/// model-catalog.mjs:421 `stripAntigravityPrefix` (strips `anti-` or `ag-`).
 pub fn strip_antigravity_prefix(model: &str) -> &str {
     let s = js::trim(model);
     if let Some(rest) = strip_prefix_ci(s, ANTIGRAVITY_CLAUDE_PREFIX) {
@@ -364,7 +330,6 @@ pub fn strip_antigravity_prefix(model: &str) -> &str {
     strip_prefix_ci(s, ANTIGRAVITY_PREFIX).unwrap_or(s)
 }
 
-/// model-catalog.mjs:216 `isGoogleGeminiBase`.
 pub fn is_google_gemini_base(model: &str) -> bool {
     let t = js::trim(model);
     let stripped = strip_prefix_ci(t, "models/").unwrap_or(t);
@@ -375,7 +340,6 @@ pub fn is_google_gemini_base(model: &str) -> bool {
     b.len() > 7 && b[..7].eq_ignore_ascii_case(b"gemini-") && b[7].is_ascii_alphanumeric()
 }
 
-/// model-catalog.mjs:237 `isAntigravityClaudeBase` (`anti-claude-*` or bare `claude-*`; rejects legacy `ag-claude-*`).
 pub fn is_antigravity_claude_base(model: &str) -> bool {
     let t = js::trim(model);
     let stripped = strip_prefix_ci(t, "models/").unwrap_or(t);
@@ -384,8 +348,6 @@ pub fn is_antigravity_claude_base(model: &str) -> bool {
     b.len() > 7 && b[..7].eq_ignore_ascii_case(b"claude-") && b[7].is_ascii_alphanumeric()
 }
 
-/// Abstracted model id (model-catalog.mjs:283 `abstractGeminiModelId`, Google branch; other
-/// providers keep the id unchanged).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbstractModel {
     pub base_id: String,
@@ -393,9 +355,6 @@ pub struct AbstractModel {
     pub is_tiered: bool,
 }
 
-/// Canonicalizes builtin Google model aliases (currently `gemini-4-helium` -> `gemini-helium`
-/// and case-insensitive `gemini-Helium` / `gemini-4-Helium` variants, preserving any effort or
-/// variant suffix in lowercase).
 pub fn canonicalize_builtin_google_model_id(raw: &str) -> Option<String> {
     let trimmed = js::trim(raw);
     if trimmed.is_empty() {
@@ -420,7 +379,6 @@ pub fn canonicalize_builtin_google_model_id(raw: &str) -> Option<String> {
     None
 }
 
-/// model-catalog.mjs:283 `abstractGeminiModelId(rawId, 'google')`.
 pub fn abstract_google_model_id(raw_id: &str) -> AbstractModel {
     let raw = js::trim(raw_id);
     let without = strip_prefix_ci(raw, "models/").unwrap_or(raw);
@@ -466,7 +424,6 @@ pub fn abstract_google_model_id(raw_id: &str) -> AbstractModel {
     }
 }
 
-/// model-catalog.mjs:432 `isBlockedUpstreamGeminiModel`.
 pub fn is_blocked_upstream_gemini_model(raw_id: &str) -> bool {
     let stripped = last_path_segment(js::trim(raw_id));
     let stripped = if js::trim(raw_id).split('/').all(str::is_empty) {
@@ -488,7 +445,6 @@ pub fn is_blocked_upstream_gemini_model(raw_id: &str) -> bool {
     BLOCKED_RE.test(&cleaned) || BLOCKED_RE.test(unprefixed)
 }
 
-/// model-catalog.mjs:444 `resolveGeminiModelAlias` with an (enabled-model) alias map.
 pub fn resolve_gemini_model_alias(raw_id: &str, alias_map: &[(String, String)]) -> String {
     let s = js::trim(raw_id);
     if s.is_empty() {
@@ -518,7 +474,6 @@ pub fn resolve_gemini_model_alias(raw_id: &str, alias_map: &[(String, String)]) 
     s.to_owned()
 }
 
-/// gemini-convert.mjs:777 `normalizeEffort`.
 pub fn normalize_effort(raw: &str) -> &'static str {
     let v = lower(js::trim(raw));
     let v = v.strip_prefix("thinking_level_").unwrap_or(&v);
@@ -535,7 +490,6 @@ pub fn normalize_effort(raw: &str) -> &'static str {
     }
 }
 
-/// model-catalog.mjs:403 `normalizeProvider`.
 pub(crate) fn normalize_provider(value: Option<&str>) -> Option<&'static str> {
     match lower(js::trim(value?)).as_str() {
         "google" | "model_provider_google" => Some("google"),
@@ -545,7 +499,6 @@ pub(crate) fn normalize_provider(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// model-catalog.mjs:412 `inferProviderFromSlug`.
 pub(crate) fn infer_provider_from_slug(raw: &str) -> &'static str {
     static OPENAI_RE: LazyJsRegex = js_re!(r"^(gpt-|o[1-9]|chatgpt|codex-)", "");
     let l = lower(js::trim(raw));
@@ -558,8 +511,6 @@ pub(crate) fn infer_provider_from_slug(raw: &str) -> &'static str {
     }
 }
 
-/// model-catalog.mjs:472 `quotaGroupForModel(rawId, providerHint)`: `3p`, `gemini-argon-wtu`
-/// or `gemini`.
 pub fn quota_group_for_model(raw_id: &str, provider_hint: Option<&str>) -> &'static str {
     let base = lower(strip_antigravity_prefix(raw_id));
     let provider =

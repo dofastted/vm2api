@@ -1,13 +1,5 @@
-//! The slice of JavaScript semantics the Gemini protocol clients depend on.
-//!
-//! Request bytes must equal what Node writes, so bodies are serialized with [`stringify`]
-//! (`JSON.stringify` rules: array-index keys first in ascending order, then insertion order;
-//! `Number#toString` for numbers). Field checks follow JS truthiness, `String()` and
-//! `String#trim`. This is a local copy until `vm2-jscompat` lands; keep it small.
-
 use serde_json::{Map, Number, Value};
 
-/// `JSON.stringify(value)` for a value that came from `JSON.parse` (or was built like one).
 pub fn stringify(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value);
@@ -48,12 +40,10 @@ fn write_value(out: &mut String, value: &Value) {
     }
 }
 
-/// `JSON.stringify` string quoting; identical to serde_json's for valid UTF-8.
 fn write_string(out: &mut String, s: &str) {
     out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()));
 }
 
-/// Own-property order of a JS object: array indices ascending, then the rest by insertion.
 pub fn ordered_entries(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     let mut indices: Vec<(u32, (&String, &Value))> = Vec::new();
     let mut rest: Vec<(&String, &Value)> = Vec::new();
@@ -67,7 +57,6 @@ pub fn ordered_entries(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     indices.into_iter().map(|(_, kv)| kv).chain(rest).collect()
 }
 
-/// A canonical array index (`"0"`..`"4294967294"`, no leading zero).
 pub fn array_index(key: &str) -> Option<u32> {
     if key.is_empty() || key.len() > 10 || !key.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -87,7 +76,6 @@ pub fn number_f64(n: &Number) -> f64 {
     n.as_f64().unwrap_or(0.0)
 }
 
-/// `Number.prototype.toString()` for finite doubles (ECMA-262 Number::toString, radix 10).
 pub fn number_to_string(x: f64) -> String {
     if x == 0.0 {
         return "0".to_owned();
@@ -99,7 +87,6 @@ pub fn number_to_string(x: f64) -> String {
         return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
     }
     let neg = x < 0.0;
-    // Rust's `{:e}` prints the shortest round-trip digits: "d.ddde<exp>".
     let sci = format!("{:e}", x.abs());
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
@@ -134,7 +121,6 @@ pub fn number_to_string(x: f64) -> String {
     out
 }
 
-/// JS `WhiteSpace` + `LineTerminator` (what `String#trim` and `\s` match).
 pub fn is_js_space(c: char) -> bool {
     matches!(
         c,
@@ -149,27 +135,21 @@ pub fn is_js_space(c: char) -> bool {
     )
 }
 
-/// The JS `\s` class, for use inside regex character classes.
 pub const JS_SPACE_CLASS: &str = r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
 
-/// `String.prototype.trim`.
 pub fn trim(s: &str) -> &str {
     s.trim_matches(is_js_space)
 }
 
-/// ASCII-only lowercase. JS `/i` without the `u` flag folds ASCII letters only (no
-/// non-ASCII character canonicalizes onto an ASCII one), so matching a lowercase pattern
-/// against this is exactly a JS case-insensitive match. Byte offsets are preserved.
+/// ASCII-only lowercase to match JS `/i` without `/u` while preserving byte offsets.
 pub fn ascii_lower(s: &str) -> String {
     s.to_ascii_lowercase()
 }
 
-/// UTF-16 length (`String#length`).
 pub fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// JS truthiness of a present value.
 pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -183,12 +163,10 @@ pub fn truthy(v: &Value) -> bool {
     }
 }
 
-/// JS truthiness of a possibly-absent property.
 pub fn truthy_opt(v: Option<&Value>) -> bool {
     v.is_some_and(truthy)
 }
 
-/// `String(value)`.
 pub fn to_js_string(v: &Value) -> String {
     match v {
         Value::Null => "null".to_owned(),
@@ -207,8 +185,6 @@ pub fn to_js_string(v: &Value) -> String {
     }
 }
 
-/// `obj?.[key]` where only objects carry properties (arrays and primitives have none
-/// of the named fields these protocols read).
 pub fn prop<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     match v {
         Some(Value::Object(map)) => map.get(key),
@@ -216,7 +192,6 @@ pub fn prop<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// The value if it is a plain object (`v && typeof v === 'object' && !Array.isArray(v)`).
 pub fn plain(v: Option<&Value>) -> Option<&Map<String, Value>> {
     match v {
         Some(Value::Object(map)) => Some(map),
@@ -224,12 +199,10 @@ pub fn plain(v: Option<&Value>) -> Option<&Map<String, Value>> {
     }
 }
 
-/// `typeof v === 'object' && v` (arrays included).
 pub fn is_object_like(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Object(_) | Value::Array(_)))
 }
 
-/// `typeof v === 'string' ? v : None`.
 pub fn str_of(v: Option<&Value>) -> Option<&str> {
     match v {
         Some(Value::String(s)) => Some(s.as_str()),
@@ -237,7 +210,6 @@ pub fn str_of(v: Option<&Value>) -> Option<&str> {
     }
 }
 
-/// `(typeof v === 'string' && v.trim()) || null`.
 pub fn trimmed_str(v: Option<&Value>) -> Option<String> {
     str_of(v)
         .map(trim)
@@ -245,7 +217,6 @@ pub fn trimmed_str(v: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `Number.isInteger(v)` -> the value.
 pub fn integer(v: Option<&Value>) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => {
@@ -256,12 +227,10 @@ pub fn integer(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `v === true`.
 pub fn is_true(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Bool(true)))
 }
 
-/// `typeof v === 'boolean' ? v : None`.
 pub fn bool_of(v: Option<&Value>) -> Option<bool> {
     match v {
         Some(Value::Bool(b)) => Some(*b),
@@ -269,18 +238,15 @@ pub fn bool_of(v: Option<&Value>) -> Option<bool> {
     }
 }
 
-/// `v !== undefined && v !== null`.
 pub fn present(v: Option<&Value>) -> bool {
     !matches!(v, None | Some(Value::Null))
 }
 
-/// `JSON.parse(buffer.toString('utf8'))`: invalid UTF-8 becomes U+FFFD first.
 pub fn parse_json_lossy(bytes: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(bytes);
     serde_json::from_str(&text).ok()
 }
 
-/// `Math.round` (nearest integer, ties toward +Infinity).
 pub fn math_round(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -289,12 +255,10 @@ pub fn math_round(x: f64) -> f64 {
     if x - r >= 0.5 { r + 1.0 } else { r }
 }
 
-/// An integer as a JSON number (what JS would hold for it).
 pub fn num(n: i64) -> Value {
     Value::from(n)
 }
 
-/// A JS number as a JSON value (integers stay integers).
 pub fn num_value(x: f64) -> Value {
     if x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
         Value::from(x as i64)

@@ -1,10 +1,5 @@
-//! Client IP for rate limiting (http/client-ip.mjs). nginx overwrites `X-Real-IP` / `X-Forwarded-For`
-//! with `$remote_addr`, so the headers are trusted when present; otherwise the socket peer is used.
-
 use crate::jscompat_local::string::js_trim;
 
-/// `clientIp(req)`: `x-real-ip`, else the first `x-forwarded-for` entry, else the peer address;
-/// a leading `::ffff:` (IPv4-mapped) is removed.
 pub fn client_ip(
     x_real_ip: Option<&str>,
     x_forwarded_for: Option<&str>,
@@ -26,7 +21,6 @@ pub fn client_ip(
     normalize_ip(peer.unwrap_or(""))
 }
 
-/// `cameThroughProxy(req)`.
 pub fn came_through_proxy(x_real_ip: Option<&str>, x_forwarded_for: Option<&str>) -> bool {
     !js_trim(x_real_ip.unwrap_or("")).is_empty()
         || !js_trim(x_forwarded_for.unwrap_or("")).is_empty()

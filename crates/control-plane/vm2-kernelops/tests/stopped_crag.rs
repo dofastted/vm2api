@@ -1,5 +1,3 @@
-//! Exercise the real installer, slot queue and on-disk journal with a fake host.
-
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -262,7 +260,6 @@ impl InstallOps for Host {
     }
 }
 
-// SlotLifecycle requires these ports even when an install only patches the record.
 struct Unused;
 impl SlotRuntime for Unused {
     fn start_ready<'a>(
