@@ -1447,7 +1447,11 @@ impl CragGeminiClient {
                     }
                     let is_connect_or_reset = matches!(&err, GatewayError::Upstream(_));
                     let in_maint = saw_maintenance || self.in_observed_maintenance_window();
-                    if is_connect_or_reset && in_maint && !maintenance_window.is_zero() {
+                    if pre_connect_failed
+                        && is_connect_or_reset
+                        && in_maint
+                        && !maintenance_window.is_zero()
+                    {
                         if let Some((submission, _)) = target {
                             submission.rejected();
                         }
@@ -5418,5 +5422,124 @@ mod tests {
         .await
         .expect("confirmed pre-TTFB cancel must release session lock promptly");
         srv.task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_s1_post_send_uds_reset_in_maint_window_cancels_without_duplicate() {
+        let tmp = TestTempDir::new("cg-post-send-reset-maint");
+        let socket = tmp.path.join("mock.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let srv_sent = Arc::clone(&sent_count);
+        let srv_cancel = Arc::clone(&cancel_count);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let srv_sent = Arc::clone(&srv_sent);
+                let srv_cancel = Arc::clone(&srv_cancel);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp_buf = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match stream.read(&mut tmp_buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp_buf[..n]),
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let path = header_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len = header_str
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let body_start = header_end + 4;
+                    while buf.len() < body_start + content_len {
+                        match stream.read(&mut tmp_buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp_buf[..n]),
+                        }
+                    }
+
+                    if path.ends_with("/cancel") {
+                        srv_cancel.fetch_add(1, Ordering::SeqCst);
+                        let payload = r#"{"cancelled":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    srv_sent.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                });
+            }
+        });
+
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket)
+        .with_maintenance_retry_window(Duration::from_secs(5))
+        .with_maintenance_retry_delays_ms(vec![10, 10]);
+        client.note_maintenance_observed(Duration::from_secs(15));
+
+        let mut outbound = sample_gemini_outbound("/internal/v1/accounts/env-reset/messages");
+        let err = client
+            .dispatch_turn(
+                None,
+                &mut outbound,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                None,
+                Some("sess-reset-maint"),
+            )
+            .await
+            .err()
+            .expect("post-send UDS reset must fail");
+
+        srv.abort();
+        assert!(
+            matches!(
+                &err,
+                GatewayError::Blocked {
+                    http_status: 503,
+                    code,
+                    ..
+                } if code == "gemini_submission_uncertain"
+            ),
+            "expected gemini_submission_uncertain, got: {err:?}"
+        );
+        assert_eq!(
+            sent_count.load(Ordering::SeqCst),
+            1,
+            "post-send UDS reset must not retry duplicate inference"
+        );
+        assert_eq!(
+            cancel_count.load(Ordering::SeqCst),
+            1,
+            "post-send UDS reset must keep /cancel armed and confirm cancellation"
+        );
     }
 }
