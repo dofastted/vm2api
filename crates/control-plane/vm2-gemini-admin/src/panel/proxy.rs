@@ -263,6 +263,7 @@ impl GeminiPanel {
             .await?;
         let bare = crate::envview::EnvViewInput {
             id: Some(id),
+            with_proxy_ready: true,
             ..crate::envview::EnvViewInput::bare(
                 self.deps.catalog.as_ref(),
                 self.deps.profiles.as_ref(),
