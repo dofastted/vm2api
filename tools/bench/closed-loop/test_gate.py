@@ -1,9 +1,69 @@
 import unittest
+from unittest.mock import Mock, patch
 
+import cases
+import faults
+import gate
+import lab
+import run
 from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_idle_counters_do_not_prove_live_batch_persisted(self):
+        stats = {**dict.fromkeys(lab.BUSY, 0), **dict.fromkeys(lab.CONNECTED, True)}
+        pending = {
+            "usage": [{"request_id": "expired"}, {"request_id": "current"}],
+            "6379": {"loop:live:req:current": ["string", "present"]},
+            "6380": {"loop:live:sess:conc:current": ["string", "1"]},
+            "unresolved": [],
+        }
+        cache = {"loop:live:recent:req:current": {"request_id": "current", "in_flight": False}}
+        published = {**pending, "6379": cache}
+        complete = {**published, "6380": {}}
+        runner = Mock()
+        runner.snapshot.side_effect = [pending, published, complete]
+        with patch.object(run, "ask", return_value={"stats": stats, "old": None}), patch.object(run.time, "sleep"):
+            after, final = run.Lab.drain(runner, {"usage": [{"request_id": "expired"}]})
+        self.assertEqual(after, complete)
+        self.assertEqual(final["live_pending"], [["current"], ["state:session"]])
+
+    def test_protocol_pairs(self):
+        for provider in ("openai", "codex", "gemini", "claude"):
+            for mode in ("sse", "json"):
+                for step in ("tool", "resume", "windows"):
+                    name = f"{provider}-{step}-{mode}"
+                    self.assertIn(name, cases.CASES)
+                    self.assertEqual(cases.CASES[name][1], mode == "sse")
+
+    def test_wire_boundaries(self):
+        self.assertTrue(hasattr(lab, "fragments"), "SSE is still a single write")
+        wire = 'data: {"text":"中文🌱\\\\files"}\n\n'.encode()
+        pieces, cuts = lab.fragments(wire)
+        self.assertEqual(b"".join(pieces), wire)
+        self.assertEqual(set(cuts), {"cjk", "emoji", "escape"})
+        for key, token in [("cjk", "中"), ("emoji", "🌱"), ("escape", "\\\\")]:
+            at = wire.index(token.encode())
+            self.assertTrue(at < cuts[key] < at + len(token.encode()))
+
+    def test_unproven_fault_never_passes(self):
+        self.assertTrue(hasattr(lab, "require_injection"))
+        with self.assertRaises(RuntimeError):
+            lab.require_injection(False, "PG was not paused")
+
+    def test_probe_uses_its_own_hold_even_with_crash_residue(self):
+        old = ["crash", "k", "old-op", True]
+        new = ["probe", "k", "new-op", True]
+        for holds in ([old, new], [new, old]):
+            self.assertEqual(gate.added_holds([old], holds), [new])
+        self.assertEqual(gate.added_holds([old], [old]), [])
+
+    def test_rejection_during_proven_wal_delay_is_a_difference(self):
+        active = {"arrived": False, "active": {"active_leases": 0}}
+        self.assertTrue(faults.check_dispatch("slow-disk", active, {"holds": []}))
+        with self.assertRaises(RuntimeError):
+            faults.check_dispatch("kill-gateway", active, {"holds": []})
+
     def test_equal_totals_do_not_hide_misattributed_operations(self):
         expected = {"one": {"amount": 12, "calls": 1}, "two": {"amount": 18, "calls": 1}}
         observed = {"one": {"amount": 30, "calls": 2}, "two": {"amount": 0, "calls": 0}}

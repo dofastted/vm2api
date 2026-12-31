@@ -1,4 +1,4 @@
-# 网关快速闭环验证
+# 网关闭环验证
 
 在仓库根目录运行。需要 Python 3.11+、本机 Docker 和同架构的 Linux `kin-gateway`。使用本机 Docker 守护进程，容器需要能够挂载当前目录和网关二进制。首次准备环境时执行以下命令。
 
@@ -15,6 +15,29 @@ cargo build --locked -p gateway-bin --bin kin-gateway
 python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --report result.json
 ```
 
+## 完整档和镜像档
+
+快速档为默认档。完整档在快速档后运行[并发与故障用例](faults.md)，每种故障新建一套隔离环境。镜像档对指定架构的正式镜像执行相同检查。`--image` 单独使用时仍可跑快速档。镜像内直接启动 `kin-gateway`，不启动安装程序或外部工作节点。
+
+```sh
+docker pull postgres:18
+python3 tools/bench/closed-loop/run.py --tier full --binary target/debug/kin-gateway --report full.json
+python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --case slow-disk --report disk.json
+```
+
+慢盘用例需要 Linux 和 `cc`。使用与本机架构匹配的 Debian 版 `postgres:18`，在临时目录编译小型共享库，仅在该测试容器内延迟 `pg_wal` 的 `fsync`。不更改宿主机文件系统或 Docker 设置。报告记录等待中的数据库会话数、实际阻塞毫秒数、停顿中上游次数和放行后的账目。此用例模拟短时 WAL 停写，不覆盖整机 I/O 故障。
+
+镜像档需要支持 `docker image inspect --platform` 的 Docker 以及目标架构的执行环境。交叉架构须预先提供模拟器，脚本不安装或注册模拟器。PG、Redis 和 HAProxy 均为测试机本地架构。按架构分别拉取并运行，可将标签换成对应的发布清单摘要。
+
+```sh
+image=ghcr.io/dofastted/vm2api:v2.0.289
+arch=amd64
+docker pull --platform "linux/$arch" "$image"
+python3 tools/bench/closed-loop/run.py --tier image --arch "$arch" --image "$image" --report "$arch.json"
+```
+
+另一个架构用 `arch=arm64`。镜像下载、架构匹配或注入取证失败时应排查测试环境。报告里的 `environment` 表示本次没有证实故障，不能放行。`errors` 列出具体差异，`replay` 给出单独重放命令，`mid` 和 `after` 分别保存故障前后的数据库观测。预期故障有指定的客户端结果和费用，不能只检查 HTTP 状态。
+
 输出逐请求的 HTTP 状态、上游次数、使用记录数、结算次数、扣费次数和美元金额。退出码 `0` 表示全部通过，`1` 表示出现差异，`2` 表示环境或运行错误。缺失依赖、没有实际执行、环境错误都不能作为通过证据。`--report` 可省略。报告内金额单位是 `0.000000001` 美元，例如 `960000` 代表 `0.000960000` 美元。
 
 ## 单独重放
@@ -28,10 +51,12 @@ python3 -B -m unittest discover -s tools/bench/closed-loop -v
 
 ## 校验边界
 
-所有容器共享一个仅有回环接口的网络命名空间，不发布端口。网关在空 PG 上完成自身初始化，载入虚构用户、槽位和端点后启动。客户端经 HAProxy 发送请求，禁用代理重试。Anthropic 走托管槽位和直连，OpenAI Responses 走直连和托管 Codex 槽位，Gemini 走原生 `generateContent` 和 `streamGenerateContent` 直连。模拟上游只提供固定协议帧和用量，无需真实凭据、供应商或工作节点。运行结束删除本次创建的容器及匿名卷。
+所有容器共享一个仅有回环接口的网络命名空间，不发布端口。网关在空 PG 上完成自身初始化，载入虚构用户、槽位和端点后启动。客户端经 HAProxy 发送请求，禁用代理重试。Anthropic 走托管槽位和直连，OpenAI Responses 走直连和托管 Codex 槽位，Gemini 走原生 `generateContent` 和 `streamGenerateContent`。模拟上游只提供固定协议帧和用量，无需真实凭据、供应商或工作节点。运行结束删除本次创建的容器及匿名卷。
+
+`claude`、`openai`、`codex`、`gemini` 分别有 `tool`、`resume`、`windows` 的 JSON 与 SSE 组合。续接以实际返回的调用 ID 和参数构造第二轮。SSE 使用 HTTP 分块传输，Windows 用例的 `wire` 记录切入中文、emoji 和转义序列的字节位置及实际写出的块长。检查的是分块边界，TCP 可能合并网络包。
 
 1. 上游收到请求后暂缓响应。记录实际调用，读取 PG 已派发预占中的请求 ID、操作 ID，检查状态 Redis 的执行槽、并发计数及缓存 Redis 的在途记录。
-2. 放行响应，校验客户端正文、流事件顺序和终帧、工具结果、路径出站改写和内嵌 JSON 解码。网关内部写入队列排空后核对 PG、Redis 和调度状态。轮询只读取状态，不重发请求。
+2. 放行响应，校验客户端正文、流事件顺序和终帧、工具结果、路径出站改写和内嵌 JSON 解码。网关内部计数与 Redis 的异步写入共享 5 秒排空预算。`live_pending` 记录计数归零后仍在等待的请求和会话。轮询只读取状态，不重发请求。到期后仍按原条件检查快照中的所有残留。
 3. 独立按样本用量和固定单价计算期望值。逐笔比对 PG 使用记录、派发尝试、结算操作 ID 和所有测试密钥的计数及费用变化，核对 Redis 最近记录、执行代次、剩余占用和托管多轮会话绑定。`retry-veto` 预期 HTTP 500 `api_error`、一次上游、一次失败记录、零结算和零扣费。
 
 耗时包括临时容器创建、网关初始化、逐请求取证与清理。镜像下载和源码编译单独计时。快速档不覆盖真实上游、生产流量、全量故障注入或跨架构发布验收。
