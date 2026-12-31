@@ -71,7 +71,6 @@ _LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 class _StatFS(ctypes.Structure):
-    # On Linux (x86_64/aarch64), f_type is the leading signed long at offset 0.
     _fields_ = [("f_type", ctypes.c_long), ("_pad", ctypes.c_byte * 256)]
 
 
@@ -447,8 +446,6 @@ def _read_process_dumpable(pid: int | None) -> int | None:
                     euid = int(parts[1])
                 except ValueError:
                     pass
-    # Standard Linux kernels omit Dumpable: from /proc/<pid>/status; instead fs/proc/base.c
-    # sets /proc/<pid>/mem ownership to root (0) when a non-root process sets PR_SET_DUMPABLE=0.
     if euid is not None and euid != 0:
         try:
             mem_st = os.stat(f"/proc/{pid}/mem")
@@ -617,7 +614,6 @@ class SlotAgentService:
         except RpcError as exc:
             return {"id": req_id, "ok": False, "error": exc.code, "message": exc.message}
         except Exception as exc:
-            # Never leak payload/credentials contents in error messages.
             return {"id": req_id, "ok": False, "error": "internal_error", "message": type(exc).__name__}
 
     def _resolve_claude_and_home_dirs(self) -> tuple[Path, Path]:
@@ -690,9 +686,6 @@ class SlotAgentService:
                 dir_fd = open_dir_nofollow(self.cfg.state_dir, ("claude",), create_sub=True, mode=0o700)
                 dest_path = self.cfg.state_dir / "claude" / "credentials.json"
             filename = "credentials.json"
-            # Panel SSOT: guest credentials are a read-only projection owned by root
-            # and group-readable by the slot user (0440), so guest processes cannot
-            # mutate or chmod the file in place.
             mode, uid, gid = 0o440, 0, self.cfg.kincli_gid
         elif target == "kernel_config":
             dir_fd = open_dir_nofollow(self.cfg.run_dir)
@@ -738,7 +731,6 @@ class SlotAgentService:
             return True
         if not allow_dir:
             raise RpcError("unsafe_path", f"expected file, found directory: {target.name}")
-        # Restore write/exec bits on subdirectories (e.g. 0o555 sandbox .masks) before unlinking.
         stack: list[Path] = [target]
         dirs: list[Path] = []
         while stack:

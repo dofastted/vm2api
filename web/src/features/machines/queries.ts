@@ -2,7 +2,6 @@ import { queryOptions } from '@tanstack/react-query'
 import type { DockerLogs } from '@/types/panel-cluster'
 import { api } from '@/lib/api'
 
-/** 控制面所在主机；其余宿主机用节点 id。 */
 export const LOCAL_HOST = 'local'
 
 export type MachineKind = 'docker' | 'kvm'
@@ -14,28 +13,22 @@ export type Machine = {
   name: string | null
   image: string
   state: string
-  /** 配置有没有读到。没读到时下面的 null 不代表「没设上限」或「没开端口」。 */
   inspected: boolean
   exit_code: number | null
   created_at: string | null
   started_at: string | null
-  /** 上限；没设为 null。 */
   cpus: number | null
   memory: number | null
-  /** 读不到这台的配置时为 null。 */
   ports: string[] | null
   restart: string | null
   command: string[] | null
-  /** 以下只有 KVM 有。 */
   os: string | null
   disk_gb: number | null
   ssh_port: number | null
 }
 
-/** 后台任务。成功的会直接消失，结果看列表；有提醒的留着，状态是 done。 */
 export type MachineJob = {
   id: string
-  /** 操作的容器；创建任务在容器建出来之前为 null。 */
   machine: string | null
   kind: MachineKind
   name: string
@@ -43,28 +36,23 @@ export type MachineJob = {
   step: string
   status: 'running' | 'failed' | 'done'
   error: string | null
-  /** 做成了，但有事要告诉用户。 */
   notice: string | null
   started_at: string
 }
 
 export type HostMachines = {
-  /** 从外面访问这台宿主机的地址；本机没配置时为 null。 */
   address: string | null
   machines: Machine[]
   jobs: MachineJob[]
 }
 
-/** 正在用的核数和占用宿主机的字节；读不到为 null。 */
 export type MachineUsage = {
   cpu: number | null
   memory: number | null
-  /** 只有 KVM 有：虚拟机内部还剩多少内存，SSH 有没有响应。 */
   free?: number | null
   ssh?: boolean | null
 }
 
-/** 这台宿主机能不能建 KVM 虚拟机。 */
 export type KvmStatus = { ok: boolean; reason: string | null }
 
 export type MachineInput = {
@@ -92,7 +80,6 @@ export function hostMachinesQueryOptions(host: string, enabled: boolean) {
     queryKey: machinesKey(host),
     queryFn: ({ signal }) => api<HostMachines>(base(host), { signal }),
     enabled,
-    // 有任务在跑时跟紧一点，步骤和结果才看得到。
     refetchInterval: (query) =>
       query.state.data?.jobs.some((j) => j.status === 'running')
         ? 1500
@@ -152,7 +139,6 @@ export const powerMachine = (
   action: 'start' | 'stop' | 'restart'
 ) => send(`${base(host)}/${id}/${action}`, 'POST')
 
-/** 带上页面看到的大小：和机器现在的不一致时后端拒绝，免得把别处改过的写回去。 */
 export const resizeMachine = (
   host: string,
   {

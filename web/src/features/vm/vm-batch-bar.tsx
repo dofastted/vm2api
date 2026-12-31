@@ -30,9 +30,7 @@ export function VmBatchBar({
   onExit,
   className,
 }: {
-  /** 全部筛选结果。 */
   visibleVms: readonly Vm[]
-  /** 表格分页时本页的槽位；不分页时不传。 */
   pageIds?: readonly string[]
   selectedVms: readonly Vm[]
   hiddenSelectedCount: number

@@ -32,8 +32,6 @@ def run(machine, probe_body):
 
 class ProbeTests(unittest.TestCase):
     def test_working_handler_is_silent(self):
-        # The probe prints the arguments it was given: the entrypoint discards that output, so it
-        # goes through a file.
         with tempfile.TemporaryDirectory() as tmp:
             args = Path(tmp) / "args"
             result = run("aarch64", f'#!/bin/sh\necho "$@" > "{args}"\necho kin-proxy 0.0.0\n')

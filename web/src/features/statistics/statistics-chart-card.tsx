@@ -41,7 +41,6 @@ import {
 
 const LazyChartTable = lazy(() => import('./statistics-chart-table'))
 
-// 模块加载时静默预热 recharts 分包，既避免阻塞 /statistics 首屏渲染，也不产生未捕获拒绝。
 void warmStatisticsAreaChart()
 
 function ChartChunkFallback({
@@ -207,7 +206,6 @@ export function StatisticsChartCard({
   className,
   dimensionLabels,
 }: {
-  /** 当前角色可用的维度，第一个为默认值。 */
   dimensions: StatsDimension[]
   tz: string
   className?: string
@@ -219,7 +217,6 @@ export function StatisticsChartCard({
   const [metric, setMetric] = useState<StatsMetric>('actualCost')
   const [chartMode, setChartMode] = useState<'overlay' | 'stacked'>('overlay')
   const [viewMode, setViewMode] = useState<'chart' | 'table'>('chart')
-  // 记被隐藏的序列 id（而非已选）：5s 轮询带来的新序列默认可见，且 id 跨刷新稳定。
   const [hidden, setHidden] = useState<Set<string>>(() => new Set())
   const activeDimension = dimensions.includes(dimension)
     ? dimension
@@ -260,7 +257,6 @@ export function StatisticsChartCard({
       sum + visible.reduce((acc, s) => acc + (Number(row[s.dataKey]) || 0), 0),
     0
   )
-  // overlay 时把总量大的画在最底层，避免小序列被盖住。
   const drawOrder =
     chartMode === 'overlay'
       ? [...visible].sort(
@@ -284,7 +280,6 @@ export function StatisticsChartCard({
         next.delete(id)
         return next
       }
-      // 至少保留一条可见；hidden 可能残留已不在当前序列里的 id，按当前序列计数。
       if (series.filter((s) => !next.has(s.id)).length > 1) next.add(id)
       return next
     })
@@ -297,7 +292,6 @@ export function StatisticsChartCard({
 
   const chartWrapperRef = useRef<HTMLDivElement>(null)
   const tooltipScrollRef = useRef<HTMLDivElement>(null)
-  // 序列多时 tooltip 会出现滚动条；鼠标停在图上时把滚轮转交给 tooltip。
   useEffect(() => {
     const wrapper = chartWrapperRef.current
     if (!wrapper) return

@@ -223,7 +223,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-fixture-") as temporary:
         assert result == expected, result
     finally:
         invocation.close()
-    # run_request() must map worker error payloads via _map_worker_error instead of flattening to gemini_inference_failed.
     for req_id, expected_code in (
         ("turn-err-429", "gemini_quota_exhausted"),
         ("turn-err-license", "license_required"),
@@ -243,7 +242,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-fixture-") as temporary:
             assert err.code == expected_code, (err.code, expected_code)
         else:
             raise AssertionError(f"expected NativeFailure for run_request {req_id}")
-    # open_worker_stream() must fast-fail on EligibilityDiagnostic before or while awaiting headers.
     with tempfile.TemporaryDirectory(prefix="gemini-stream-diag-") as sdiag_tmp:
         sdiag = native.EligibilityDiagnostic(Path(sdiag_tmp), os.getuid())
         try:
@@ -284,7 +282,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-fixture-") as temporary:
                 raise AssertionError("expected NativeFailure for turn-hang-diag")
             emitter.join(timeout=2)
 
-            # Already-latched diagnostic fails immediately before opening any HTTP stream.
             t1 = time.monotonic()
             try:
                 native.open_worker_stream(
@@ -307,7 +304,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-fixture-") as temporary:
     server.server_close()
     thread.join(timeout=2)
 
-# EligibilityDiagnostic must classify account verification & generic ineligibility without spoofing.
 with tempfile.TemporaryDirectory(prefix="gemini-diag-fixture-") as diag_tmp:
     diag = native.EligibilityDiagnostic(Path(diag_tmp), os.getuid())
     try:
@@ -334,8 +330,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-diag-generic-") as diag_tmp:
     finally:
         diag.close()
 
-# Regression for dynamic re-import bug: native_module() must return the same module & NativeFailure class
-# across calls so _stream_native_infer catches NativeFailure and maps diagnostics cleanly.
 host_spec = spec_from_file_location("gemini_host_cached_test", ROOT / "scripts/gemini-host.py")
 host_mod = module_from_spec(host_spec)
 host_spec.loader.exec_module(host_mod)
@@ -405,8 +399,6 @@ try:
 finally:
     host_mod.check_root_owned = orig_check
 
-# agy context overflow ("maxMessageTokens must be positive") and craggemini 0.6.12
-# direct HTTP 400 context_length_exceeded are non-failover 400s, whatever the wrapper status says.
 for _ctx_status, _ctx_payload, _expect_substr in (
     (502, {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"}, "maxMessageTokens"),
     (502, {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"}, "maxMessageTokens"),
@@ -422,7 +414,6 @@ for _ctx_status, _ctx_payload, _expect_substr in (
     if _ctx_payload.get("code") == "context_length_exceeded":
         assert _ctx_err.worker_code == "context_length_exceeded", _ctx_err.worker_code
 
-# Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 for status, payload, source in (
     (403, {"code": "permission_denied"}, "worker_http"),
@@ -455,7 +446,6 @@ assert (
     ).code
     == "gemini_account_ineligible"
 )
-# Client terms are not a TOS violation, even when the message says "Terms of service".
 _tos_client = native._map_worker_error(
     502,
     {
@@ -475,7 +465,6 @@ assert (
     )
     == "TOS_VIOLATION"
 )
-# An explicit ban code next to the client-terms signal still bans, whatever its position.
 _terms_msg = "Terms of service are not supported by this client"
 for _ban, _expected in (("TOS_VIOLATION", "gemini_account_ineligible"), ("ACCOUNT_SUSPENDED", "gemini_account_suspended")):
     for _error in (
@@ -493,8 +482,6 @@ assert (_terms_only.code, _terms_only.upstream_reason) == (
     "gemini_client_unsupported",
     "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
 )
-# Regression: 403 ToS violation carrying a Google appeal URL (forms.gle) must NOT be misclassified
-# as validation_required, and must preserve both the real error text and safe appeal URL.
 tos_with_appeal = native._map_worker_error(
     403,
     {
@@ -544,13 +531,11 @@ assert native._map_worker_error(503, {"code": "account_circuit_open"}).code == "
 assert native._map_worker_error(409, {"code": "tool_continuation_aborted"}).code == "gemini_session_conflict"
 assert native._map_worker_error(409, {"code": "tool_continuation_aborted"}).status == 409
 
-# Pool-mode readiness accepts ready=True + pool.enabled=True + pool.ready=True with native_pid=None
 assert native._worker_ready({"ready": True, "native_pid": 12}) is True
 assert native._worker_ready({"ready": True, "native_pid": None, "pool": {"enabled": True, "ready": True}}) is True
 assert native._worker_ready({"ready": True, "native_pid": None, "pool": {"enabled": True, "ready": False}}) is False
 assert native._worker_ready({"ready": True, "native_pid": None}) is False
 
-# Host multi-concurrency (acc1=10 slots), concurrency-set, selective cancel, and strict proxy_sha256 calibration
 with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
     mp_dir = Path(mp_tmp)
     (mp_dir / "maintenance.lock").touch(mode=0o600)
@@ -597,11 +582,9 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
     orig_secrets = host_mod.profile_secrets
     host_mod.profile_secrets = lambda *_a, **_kw: (("tok",), b"tok")
     try:
-        # Scale acc1 to concurrency=10 via concurrency-set
         view = mp_host._request("concurrency-set", {"id": mp_env_id, "max_concurrency": 10})
         assert view["max_concurrency"] == 10 and view["active_slots"] == 0, view
 
-        # Wrong proxy_sha256 MUST fail closed with 409 gemini_proxy_calibration_mismatch
         try:
             mp_host._begin_infer(
                 {
@@ -619,7 +602,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         else:
             raise AssertionError("expected proxy calibration mismatch failure")
 
-        # Admit 10 concurrent infers plus the one extra seat of a returning session on acc1
         for idx in range(11):
             ctx = mp_host._begin_infer(
                 {
@@ -635,7 +617,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
             assert ctx["request_id"] == f"req-slot-{idx}"
         assert mp_host.view(mp_host.environments[mp_env_id])["active_slots"] == 11
 
-        # 12th concurrent infer on acc1 MUST fail with 409 gemini_operation_busy
         try:
             mp_host._begin_infer(
                 {
@@ -653,13 +634,11 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         else:
             raise AssertionError("expected 12th concurrent infer to fail with gemini_operation_busy")
 
-        # Selective cancel cancels ONLY req-slot-3 without cancelling sibling slots
         assert mp_host.cancel_infer(mp_env_id, "req-slot-3") is True
         assert mp_host.active_infers[mp_env_id]["req-slot-3"]["cancel_event"].is_set() is True
         assert mp_host.active_infers[mp_env_id]["req-slot-0"]["cancel_event"].is_set() is False
         assert mp_host.cancel_infer(mp_env_id, "req-missing") is False
 
-        # _extract_native_turn_body defense-in-depth minimal CRAGGemini whitelist checks
         cleaned = host_mod.Host._extract_native_turn_body(
             "gemini-test",
             {
@@ -714,7 +693,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         assert cleaned["contents"][0]["parts"][1] == {"text": "[Attached application/pdf: https://example.test/a.pdf]"}
         assert cleaned["contents"][1]["parts"] == [{"text": "ok"}]
 
-        # Valid image generationConfig is preserved while non-image params are stripped
         img_cleaned = host_mod.Host._extract_native_turn_body(
             "gemini-test",
             {
@@ -735,8 +713,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
     finally:
         host_mod.profile_secrets = orig_secrets
 
-# #1729: early worker exit before handshake must classify invalid config and fast-fail
-# instead of waiting until gemini_native_bridge_timeout.
 with tempfile.TemporaryDirectory(prefix="gemini-native-early-exit-") as early_dir:
     ed = Path(early_dir)
     (ed / "kernel.json").write_text('{"max_accounts": 1}', encoding="utf-8")
@@ -764,7 +740,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-early-exit-") as early_di
     assert native.read_launcher_exit(ed, uid) == ("craggemini", 1)
     assert native.read_launcher_exit_detail(ed, uid) == ("craggemini", 1, "invalid_config")
 
-    # open_worker_stream fast-fails with gemini_native_config_invalid (not bridge timeout).
     t_stream = time.monotonic()
     try:
         native.open_worker_stream(
@@ -784,7 +759,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-early-exit-") as early_di
     else:
         raise AssertionError("open_worker_stream should fast-fail on invalid_config")
 
-    # run_request (NativeInvocation path) also fast-fails on launcher-exit before timeout.
     t_req = time.monotonic()
     try:
         native.run_request(
@@ -804,7 +778,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-early-exit-") as early_di
     else:
         raise AssertionError("run_request should fast-fail on invalid_config")
 
-    # Unclassified stderr exit records no arbitrary text and fast-fails as worker_unavailable.
     (ed / native.LAUNCHER_EXIT_FILE).unlink()
     crash_bin = ed / "fake-craggemini-crash"
     crash_bin.write_text(
@@ -844,9 +817,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-early-exit-") as early_di
     else:
         raise AssertionError("open_worker_stream should fast-fail when worker is dead")
 
-# Regression: NativeAgy.read_exit_detail()/early_exit_code() must honor injected native_exit_reader
-# without invoking native_module() (which checks root ownership on non-root checkouts), and
-# CragDaemonShard.close() must still remove directories if read_exit_detail() raises.
 with tempfile.TemporaryDirectory(prefix="gemini-native-reader-inject-") as inj_tmp:
     inj_dir = Path(inj_tmp)
     orig_native_module = host_mod.native_module
@@ -910,7 +880,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-reader-inject-") as inj_t
     assert not shard.native_dir.exists()
     assert not shard.directory.exists()
 
-# Step 2: 1:1 CRAGGemini error extraction & mapping alignment with src/lib/gemini/direct-client.mjs
 ext_top = native.extractCragErrorFields(
     {
         "code": "prompt_part_too_long",
@@ -966,8 +935,6 @@ assert (mapped_413.status, mapped_413.code, mapped_413.retryable, mapped_413.fai
     False,
 )
 
-# Blast door: any unregistered HTTP 400 / 413 / 422 code maps to non-retryable gemini_invalid_request
-# (never 502/400 gemini_inference_failed).
 for st, payload_in, exp_st in (
     (400, {"code": "future_unregistered_400", "error": "bad input"}, 400),
     (422, {"code": "unprocessable_payload", "error": "schema mismatch"}, 400),
@@ -983,7 +950,6 @@ for st, payload_in, exp_st in (
     assert mapped_catchall.retryable is False
     assert mapped_catchall.failoverable is False
 
-# Explicit boolean flags on invalid_thinking_signature (400) are preserved for cross-account fallback.
 mapped_sig = native.mapCragWorkerError(
     400,
     {"code": "invalid_thinking_signature", "error": "signature mismatch", "retryable": True, "failoverable": True},
@@ -995,7 +961,6 @@ assert (mapped_sig.status, mapped_sig.code, mapped_sig.retryable, mapped_sig.fai
     True,
 )
 
-# partial_output_nonretryable is NOT a session conflict; maps to non-retryable 502 invalid_output.
 assert "partial_output_nonretryable" not in native._SESSION_CONFLICT_WORKER_CODES
 mapped_partial = native.mapCragWorkerError(
     409,
@@ -1009,7 +974,6 @@ assert (
     mapped_partial.failoverable,
 ) == (502, "gemini_inference_invalid_output", "partial_output_nonretryable", False, False)
 
-# acp_models_uninitialized -> 502 retryable=True, failoverable=True
 mapped_uninit = native.mapCragWorkerError(
     502, {"code": "acp_models_uninitialized", "error": "availableModels empty"}
 )
@@ -1021,7 +985,6 @@ assert (
     mapped_uninit.failoverable,
 ) == (502, "gemini_inference_invalid_output", "acp_models_uninitialized", True, True)
 
-# acp_builtin_tool_denied -> 502 retryable=True, failoverable=False
 mapped_denied = native.mapCragWorkerError(
     502, {"code": "acp_builtin_tool_denied", "error": "built-in tool blocked"}
 )
@@ -1033,7 +996,6 @@ assert (
     mapped_denied.failoverable,
 ) == (502, "gemini_inference_invalid_output", "acp_builtin_tool_denied", True, False)
 
-# conversation_not_found / resume_not_found / mcp_slot_not_found -> 404 gemini_invalid_request non-retryable
 for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_found"):
     mapped_nf = native.mapCragWorkerError(404, {"code": nf_code, "error": nf_code})
     assert (mapped_nf.status, mapped_nf.code, mapped_nf.retryable, mapped_nf.failoverable) == (
@@ -1043,8 +1005,6 @@ for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_foun
         False,
     )
 
-# #2436: prompt_part_too_long forwards strict safe-int (limit, actual) from top-level or nested error,
-# rejecting bools, floats, unsafe ints, partial pairs, and non-prompt_part_too_long codes.
 mapped_ppl_top = native.mapCragWorkerError(
     400,
     {
@@ -1085,7 +1045,6 @@ for bad_bounds_payload in (
     bad_mapped = native.mapCragWorkerError(400, bad_bounds_payload)
     assert (bad_mapped.limit, bad_mapped.actual) == (None, None), bad_bounds_payload
 
-# Verify real scripts/gemini-host.py Host._emit_json_error + ControlHandler.send_json_error JSON bytes.
 host_spec = spec_from_file_location("gemini_host_mod_2436", ROOT / "scripts/gemini-host.py")
 host_mod = module_from_spec(host_spec)
 host_spec.loader.exec_module(host_mod)
@@ -1123,8 +1082,6 @@ for bad_emit in (
     emitted_bad = _capture_host_error(worker_code="prompt_part_too_long", **bad_emit)
     assert "limit" not in emitted_bad and "actual" not in emitted_bad, bad_emit
 
-# Verify transport-reset -> *_hr1 reconnect -> cancel_infer targets *_hr1 (mid-stream AND during header wait)
-# across both DaemonShard and NativeSession paths.
 with tempfile.TemporaryDirectory() as _hr1_dir:
     _hr1_sock = os.path.join(_hr1_dir, "kernel.sock")
     _hr1_tok = "b" * 64
@@ -1175,10 +1132,8 @@ with tempfile.TemporaryDirectory() as _hr1_dir:
                 rid = payload.get("request_id")
                 _hr1_seen_posts.append((path, rid))
                 if not str(rid).endswith("_hr1"):
-                    # Simulate transport reset after worker receives initial request_id
                     return
                 if str(rid).startswith("req-hdr-wait"):
-                    # Block BEFORE sending response headers until *_hr1 cancel arrives
                     _hr1_hdr_wait_open.set()
                     _hr1_release_hold.wait(timeout=3.0)
                     return
@@ -1226,7 +1181,6 @@ with tempfile.TemporaryDirectory() as _hr1_dir:
         _hr1_host._redact_bytes = lambda b, _c: b
         _hr1_host._emit_json_error = lambda h, status, code, msg, **_kw: h.send_json_error(status, code, msg)
 
-        # 1) DaemonShard: transport reset -> *_hr1 SSE stream -> cancel_infer cancels *_hr1
         _shard = host_mod.CragDaemonShard.__new__(host_mod.CragDaemonShard)
         _shard.host = _hr1_host
         _shard.shard_id = "s0-test"
@@ -1290,7 +1244,6 @@ with tempfile.TemporaryDirectory() as _hr1_dir:
         ], cancels_1
         assert len(cap_1.chunks) == 1
 
-        # 2) DaemonShard header-wait phase: transport reset -> *_hr1 blocked before headers -> cancel_infer cancels *_hr1
         posts_2, cancels_2, cap_2 = _run_cancel_case("acc1", "req-hdr-wait", _hr1_hdr_wait_open)
         assert [r for _, r in posts_2] == ["req-hdr-wait", "req-hdr-wait_hr1"], posts_2
         assert cancels_2 == [
@@ -1299,7 +1252,6 @@ with tempfile.TemporaryDirectory() as _hr1_dir:
         ], cancels_2
         assert cap_2.json_err[0] == 499 and cap_2.json_err[1] == "gemini_inference_cancelled", cap_2.json_err
 
-        # 3) Resident NativeSession: transport reset -> *_hr1 SSE stream -> cancel_infer cancels *_hr1
         _sess = host_mod.NativeSession.__new__(host_mod.NativeSession)
         _sess.host = _hr1_host
         _sess.native_dir = Path(_hr1_dir)
@@ -1324,7 +1276,6 @@ with tempfile.TemporaryDirectory() as _hr1_dir:
         ], cancels_3
         assert len(cap_3.chunks) == 1
 
-        # 4) NativeSession diagnostic header-wait loop: transport reset -> *_hr1 blocked before headers -> cancel_infer cancels *_hr1
         class _NullDiag:
             def poll(self, *, final=False):
                 return None

@@ -1,19 +1,4 @@
 #!/bin/sh
-# Minimal PID 1 init for Custom Debian 13 (Trixie) EROFS KVM slots.
-# Zero cloud-init, zero systemd, zero virtio-9p, zero kin-crag-apparmor.
-#
-# 8-step boot sequence:
-#   1. mount_early_vfs: /proc, /sys, /dev, /dev/pts, /dev/shm, /sys/fs/cgroup, /run, /tmp
-#   2. mount_state_ext4_early: mount LABEL=kinstate -> /var/lib/kin-slot; zero-eval parse boot.env
-#      (falling back to /proc/cmdline for legacy disks); resolve SLOT_USER / SLOT_UID / SLOT_GID
-#   3. preload_kernel_drivers: modprobe required KVM modules before any UTS release override
-#   4. apply_kernel_uts_once: optional Phase 3 prctl() atomic write-once UTS override (silent EINVAL fallback) + dmesg_restrict=1
-#   5. setup_slot_runtime_dirs: tmpfs + ownership aligned to actual SLOT_UID:SLOT_GID
-#   6. apply_slot_identity_binds: machine-id RO bind, tmpfs /home + /home/$SLOT_USER bind,
-#      filtered /etc/{passwd,group,shadow} RO bind, /etc/{os-release,localtime,timezone} & /usr/lib/os-release RO bind,
-#      managed-settings.d RO bind, hostname
-#   7. configure_locale + mount_shared_store + setup_network
-#   8. start_sshd + start_slot_agent (--slot-uid/--slot-gid/--etc-tz-dir) + start_kernel_relay + supervise_crag_once
 set -eu
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -66,8 +51,6 @@ die() {
   exit 1
 }
 
-# POSIX sh has no `local`: helpers use their own `_<fn>_` prefixed names so a call
-# never overwrites a variable of its caller.
 mount_if_needed() {
   _mi_fstype=$1
   _mi_src=$2
@@ -125,7 +108,6 @@ parse_cmdline() {
   done
 }
 
-# Zero-eval allowlisted KEY=VALUE loader for /var/lib/kin-slot/boot.env (and legacy slot.env).
 load_boot_env() {
   env_file=$1
   [ -f "$env_file" ] && [ ! -L "$env_file" ] || return 0
@@ -192,7 +174,6 @@ mount_early_vfs() {
   mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || true
   mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup 2>/dev/null || true
 
-  # Isolated volatile tmpfs layers (decoupled from /tmp).
   mount_if_needed tmpfs tmpfs /run "mode=0755,nosuid,nodev"
   mount_if_needed tmpfs tmpfs /tmp "mode=1777,nosuid,nodev"
 }
@@ -212,7 +193,6 @@ mount_state_ext4_early() {
   state_dev=$(find_state_dev) || die "exclusive ext4 state disk (kinstate / /dev/vdb) not found"
   mount -t ext4 -o rw,nosuid,nodev "$state_dev" "$STATE_DIR" || die "failed to mount $state_dev on $STATE_DIR"
 
-  # Legacy cmdline first, then boot.env overrides (zero-eval); legacy slot.env provides fallback only if boot.env absent.
   parse_cmdline
   if [ -f "$STATE_DIR/boot.env" ] && [ ! -L "$STATE_DIR/boot.env" ]; then
     load_boot_env "$STATE_DIR/boot.env"
@@ -223,7 +203,6 @@ mount_state_ext4_early() {
 }
 
 preload_kernel_drivers() {
-  # Load required modules before any UTS release override so modprobe finds /lib/modules/$(uname -r).
   krel=$(uname -r 2>/dev/null || true)
   if [ -n "$krel" ] && { [ -d "/lib/modules/$krel" ] || [ -d "/usr/lib/modules/$krel" ]; }; then
     for mod in virtiofs virtio_net vsock vmw_vsock_virtio_transport virtio_console; do
@@ -283,7 +262,6 @@ setup_slot_runtime_dirs() {
   chmod 0700 "$RUN_KIN/crag-native-assets"
   chmod 0770 "$RUN_GUEST"
 
-  # Root-private volatile tmpfs (f_type == 0x01021994) projected RO to /run/kin/crag-{license,host}.
   mkdir -p "$CRAG_TMPFS"
   mount_if_needed tmpfs tmpfs "$CRAG_TMPFS" "mode=0700,uid=0,gid=0,nosuid,nodev,noexec"
   chmod 0700 "$CRAG_TMPFS"
@@ -296,7 +274,6 @@ setup_slot_runtime_dirs() {
 }
 
 synthesize_slot_accounts() {
-  # Filter kincli (when custom user) & colliding uid/gid out of RO /etc/{passwd,group,shadow} and RO-bind back.
   if [ -f /etc/passwd ] && [ ! -L /etc/passwd ]; then
     awk -F: -v user="$SLOT_USER" -v uid="$SLOT_UID" '
       $1 == "kincli" || $1 == user || $3 == uid || (user != "kincli" && $3 == "999") { next }
@@ -338,7 +315,6 @@ synthesize_slot_accounts() {
 
 apply_slot_identity_binds() {
   mkdir -p "$STATE_DIR/home/.claude" "$STATE_DIR/run" "$STATE_DIR/managed-settings.d" "$STATE_DIR/ssh" "$STATE_DIR/etc-override"
-  # Backward-compatible migration if an older slot-state.ext4 stored credentials under $STATE_DIR/claude.
   if [ -d "$STATE_DIR/claude" ] && [ ! -L "$STATE_DIR/claude" ]; then
     cp -a "$STATE_DIR/claude/." "$STATE_DIR/home/.claude/" 2>/dev/null || true
   fi
@@ -357,7 +333,6 @@ apply_slot_identity_binds() {
   chmod 0750 "$STATE_DIR/home" "$STATE_DIR/run"
   chmod 0700 "$STATE_DIR/home/.claude"
 
-  # Immutable machine-id: RO bind to /etc/machine-id and /var/lib/dbus/machine-id (zero drift).
   [ -f "$STATE_DIR/machine-id" ] || die "missing immutable $STATE_DIR/machine-id"
   chmod 0444 "$STATE_DIR/machine-id" 2>/dev/null || true
   if [ -e /etc/machine-id ]; then
@@ -367,8 +342,6 @@ apply_slot_identity_binds() {
     bind_ro "$STATE_DIR/machine-id" /var/lib/dbus/machine-id
   fi
 
-  # Shadow RO EROFS /home with a tiny tmpfs so /home/kincli disappears for custom users,
-  # then bind-mount persistent ext4 $STATE_DIR/home at /home/$SLOT_USER (keeps ext4 exec flags).
   mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs /home
   mkdir -p "$SLOT_HOME"
   chown "${SLOT_UID}:${SLOT_GID}" "$SLOT_HOME"
@@ -377,7 +350,6 @@ apply_slot_identity_binds() {
 
   synthesize_slot_accounts
 
-  # Per-slot /etc/os-release + /usr/lib/os-release RO projection when regular non-symlink targets exist.
   if [ -f "$STATE_DIR/etc-override/os-release" ] && [ ! -L "$STATE_DIR/etc-override/os-release" ]; then
     cp "$STATE_DIR/etc-override/os-release" "$RUN_KIN/os-release"
     chown 0:0 "$RUN_KIN/os-release"
@@ -397,7 +369,6 @@ apply_slot_identity_binds() {
     KIN_TZ='America/Los_Angeles'
   fi
 
-  # Per-slot /etc/localtime + /etc/timezone RO bind backed by writable /run/kin/etc-tz for live agent sync.
   if [ -f "$STATE_DIR/etc-override/localtime" ] && [ ! -L "$STATE_DIR/etc-override/localtime" ]; then
     cp "$STATE_DIR/etc-override/localtime" "$ETC_TZ_DIR/localtime"
   elif [ -n "${KIN_TZ:-}" ] && [ -f "/usr/share/zoneinfo/$KIN_TZ" ]; then
@@ -426,7 +397,6 @@ apply_slot_identity_binds() {
     fi
   fi
 
-  # Read-only per-slot managed-settings.d projection.
   if [ -d /etc/claude-code/managed-settings.d ]; then
     bind_ro "$STATE_DIR/managed-settings.d" /etc/claude-code/managed-settings.d
   fi
@@ -537,13 +507,10 @@ configure_locale() {
   if locale_available "$KIN_LANG"; then
     LANG="$KIN_LANG"
   fi
-  # LC_ALL overrides LANG: an uncompiled value makes bash warn `setlocale: LC_ALL`.
   LC_ALL="$LANG"
   export LANG LC_ALL
 }
 
-# Whether glibc can load locale $1: C/POSIX always; otherwise it must be listed by
-# `locale -a` or compiled under /usr/lib/locale (a bare locale-archive proves nothing).
 locale_available() {
   _want=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d '_-')
   case "$_want" in
@@ -675,7 +642,6 @@ supervise_crag_once() {
   _eff_home=${SLOT_HOME:-/home/$_eff_user}
   _eff_uid=${SLOT_UID:-$KINCLI_UID}
   _eff_gid=${SLOT_GID:-$KINCLI_GID}
-  # Backward-compatible test harness hook: when a caller overrides KINCLI_UID/GID directly without SLOT_UID/GID.
   if [ "$KINCLI_UID" != 999 ] && [ "$SLOT_UID" = 999 ]; then _eff_uid=$KINCLI_UID; fi
   if [ "$KINCLI_GID" != 987 ] && [ "$SLOT_GID" = 987 ]; then _eff_gid=$KINCLI_GID; fi
   HOME="$_eff_home" \
@@ -713,7 +679,6 @@ shutdown_guest() {
   fi
   sleep 1
   sync
-  # Reverse unmount order so $STATE_DIR detaches cleanly without EBUSY.
   umount "$SLOT_HOME" 2>/dev/null || true
   umount /home 2>/dev/null || true
   umount /etc/claude-code/managed-settings.d 2>/dev/null || true

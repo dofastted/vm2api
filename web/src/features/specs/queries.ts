@@ -3,7 +3,6 @@ import type { CustomSpec, SharedDatabase } from '@/types/panel-computer-specs'
 import { api } from '@/lib/api'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 
-/** 全员共享的自定义规格列表。 */
 export function customSpecsQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'computer-specs'] as const,
@@ -14,7 +13,6 @@ export function customSpecsQueryOptions() {
   })
 }
 
-/** 系统唯一的共享真机数据库（统计与条目摘要，不含模板内容）。 */
 export function sharedDatabaseQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'computer-databases'] as const,

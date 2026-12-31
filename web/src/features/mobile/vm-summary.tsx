@@ -10,7 +10,6 @@ import {
 } from '@/features/vm/vm-brief-model'
 import { LeftTrack } from '@/features/vm/vm-brief-parts'
 
-/** 列表上面的整体情况：能用几台、哪些要处理、平均还剩多少额度、现在忙不忙。 */
 export function VmSummary({
   vms,
   summary,
@@ -21,7 +20,6 @@ export function VmSummary({
   vms: Vm[]
   summary: FleetSummary
   showLoad: boolean
-  /** 正在只看需关注的。 */
   focused: boolean
   onFocus: () => void
 }) {

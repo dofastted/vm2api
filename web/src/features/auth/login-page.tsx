@@ -24,7 +24,6 @@ import { resolveSignInDestination } from './sign-in-destination'
 
 const OTP_SLOTS = [0, 1, 2, 3, 4, 5]
 
-/** Standalone sign-in page. */
 export function LoginPage() {
   const search = useSearch({ from: '/login' })
   const navigate = useNavigate()
@@ -36,7 +35,6 @@ export function LoginPage() {
   const [base, setBase] = useState(apiBase())
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
-  // 两步验证：密码通过后留在本页输验证码，密码不再重发。
   const [challenge, setChallenge] = useState('')
   const [code, setCode] = useState('')
   const [recoveryMode, setRecoveryMode] = useState(false)
@@ -51,11 +49,8 @@ export function LoginPage() {
 
   async function completeSignIn(result: { token: string; user: string }) {
     signIn(result.token, result.user)
-    // Cancel in-flight prefetches and drop all previous account caches before navigating.
     await resetPanelQuerySession(queryClient)
-    // Before anything is awaited: a deep link navigates away right below, so the toast has to come first.
     toast.success('登录成功')
-    // A usable `redirect` wins over the welcome guide, so it never waits for the onboarding request.
     const destination = await resolveSignInDestination(
       search.redirect,
       async () => {
@@ -122,8 +117,6 @@ export function LoginPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : '验证失败')
       setCode('')
-      // A spent or expired challenge can never succeed: go back to the
-      // password step instead of leaving the user typing into a dead one.
       if (
         err instanceof ApiError &&
         (err.code === 'totp_challenge_expired' ||

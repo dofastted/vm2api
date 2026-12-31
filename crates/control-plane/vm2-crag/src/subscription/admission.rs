@@ -1,8 +1,3 @@
-//! Admission against the host rights (`crag-subscription.mjs:1088-1318`, `:1862-1918`):
-//! slot-start admission against the running-seat limit (`withRuntimeAdmission`), per-request
-//! admission of a host-bound slot (`admitOnce` / `admitInference`), the expired-entitlement
-//! refresh, and the forced resync of one slot after CRAG reports `license_invalid`.
-
 use super::rights::{Confirmed, Previous};
 use super::{
     HostSubscription, SnapshotArgs, in_exclusive_scope, invalid_rights, is_kvm_runtime, vm_id,
@@ -21,8 +16,6 @@ const OVER_QUOTA_MESSAGE: &str =
     "宿主订阅的运行槽位已满，无法启动此 CRAG 槽位。请释放运行名额或增加订阅额度。";
 const MAX_EXCLUSIVE_WAIT_MS: i64 = 15_000;
 
-/// The admitted start the current task is running (`withCragRuntimeAdmission`'s `lifecycle`
-/// AsyncLocalStorage, slot-runtime-admission.mjs:5).
 #[derive(Clone, Debug)]
 struct AdmittedStart {
     owner: usize,
@@ -39,7 +32,6 @@ const REBINDABLE: [&str; 4] = [
     "license_binding_mismatch",
 ];
 
-/// `usageUnverified({ retryable, retryAfterSeconds })`.
 pub fn usage_unverified(retryable: bool, retry_after: i64) -> Value {
     let mut d = denied_result(
         "license_crag_host_usage_unverified",
@@ -59,23 +51,17 @@ fn over_quota() -> Value {
     denied_result("license_crag_host_over_quota", OVER_QUOTA_MESSAGE)
 }
 
-/// `runtimeDenial(denial)`.
 fn runtime_denial(d: &Value) -> Value {
     json!({ "ok": false, "status": d["status"], "code": d["body"]["error"]["code"], "error": d["body"]["error"]["message"] })
 }
 
-/// Result of `admitOnce`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Admit {
-    /// `null`: the request may proceed.
     Allowed,
-    /// A `cragLicenseDeniedResult`-shaped denial.
     Denied(Value),
-    /// `EXCLUSIVE_BUSY`.
     ExclusiveBusy,
 }
 
-/// `admissionWaiters--` (crag-subscription.mjs:1223 `finally`), cancellation included.
 struct WaiterGuard<'a>(&'a HostSubscription);
 
 impl Drop for WaiterGuard<'_> {
@@ -85,8 +71,6 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
-/// `if (reserved) runtimeReservations.delete(vm.id)` (crag-subscription.mjs:1228 `finally`),
-/// cancellation included. `reserved` is set by `admit_start` once it took the seat.
 struct ReservationGuard<'a> {
     sub: &'a HostSubscription,
     id: String,
@@ -102,7 +86,6 @@ impl Drop for ReservationGuard<'_> {
 }
 
 impl HostSubscription {
-    /// `refreshExpired(hostId, previous, background, { forceStatusCheck })`.
     pub async fn refresh_expired(
         &self,
         host_id: &str,
@@ -158,8 +141,6 @@ impl HostSubscription {
         Ok(Some(confirmed))
     }
 
-    /// `refreshExpiredEntitlement({ forceStatusCheck })` (the 15 s leader loop and the forced
-    /// check before a slot resync). Concurrent callers coalesce onto one probe.
     pub async fn refresh_expired_entitlement(&self, force: bool) -> CragResult<Option<Confirmed>> {
         let Ok(_probe) = self.expiry_probe.try_lock() else {
             let _wait = self.expiry_probe.lock().await;
@@ -207,8 +188,6 @@ impl HostSubscription {
         Ok(confirmed)
     }
 
-    /// A slot that gave its seat back by stopping takes one again when it is started, whoever
-    /// starts it: `code` (its license check) is one a new seat repairs.
     pub fn rebinds_on_start(&self, id: &str, code: &str) -> bool {
         REBINDABLE.contains(&code) && self.released_by_stop(id)
     }
@@ -217,21 +196,6 @@ impl HostSubscription {
         json!({ "ok": false, "status": 403, "code": lic.code(), "error": lic.message() })
     }
 
-    /// `withRuntimeAdmission(vm, { install, bindSubscription }, start)`: start a host-bound CRAG
-    /// slot only while the running seats stay within the signed limit; reserve the seat for the
-    /// duration of `start`.
-    ///
-    /// A slot whose seat was released when it stopped takes a free seat again as if
-    /// `bind_subscription` were set.
-    ///
-    /// Includes `withCragRuntimeAdmission`'s re-entry rule (slot-runtime-admission.mjs:14-29):
-    /// a call made from inside an admitted `start` of the same subscription and the same slot
-    /// (the installer's switch → the slot start → its kernel launch, or the CRAG rollback's
-    /// restart of the original version) runs `start` directly instead of being refused by its
-    /// own reservation (`crag_slot_start_busy`). Only that task's own chain re-enters; any other
-    /// task starting the same slot still meets the reservation, and another slot is admitted
-    /// (seat limit included) as usual. CRAGFIX 12-12: before this, every `crag-update` /
-    /// first CRAG install refused itself and its rollback.
     pub async fn with_runtime_admission<F, Fut>(
         &self,
         vm: &Value,
@@ -269,10 +233,6 @@ impl HostSubscription {
             }
             g.admission_waiters += 1;
         }
-        // Node releases both in `finally` (crag-subscription.mjs:1223 / :1228); here the guards
-        // also release them when this future is dropped (a request whose client went away), or a
-        // cancelled start would keep the slot reserved (`crag_slot_start_busy` for every later
-        // start of it, the watchdog's included) and the waiter count would creep up to 32.
         let waiting = WaiterGuard(self);
         let mut reservation = ReservationGuard {
             sub: self,
@@ -317,13 +277,10 @@ impl HostSubscription {
         out
     }
 
-    /// The identity `withCragRuntimeAdmission` compares (`current.admission === admission`):
-    /// this subscription instance (one per process).
     fn admission_owner(&self) -> usize {
         self as *const Self as usize
     }
 
-    /// `current?.active && current.admission === admission && current.id === vm.id`.
     fn inside_admitted_start(&self, id: &str) -> bool {
         !id.is_empty()
             && ADMITTED_START
@@ -331,10 +288,6 @@ impl HostSubscription {
                 .unwrap_or(false)
     }
 
-    /// `lifecycle.run({ admission, id, active: true }, start)`: run an admitted `start` with the
-    /// re-entry marker set for its own task. A task spawned from inside does not inherit it
-    /// (tokio task-locals are per task), which is the narrower half of Node's rule (its
-    /// `active = false` in `finally` stops detached continuations after the start returns).
     async fn admitted_start<F, Fut>(&self, id: &str, start: F) -> Value
     where
         F: FnOnce() -> Fut,
@@ -470,7 +423,6 @@ impl HostSubscription {
         live || self.host.resolve_dataplane(vm) == "crag"
     }
 
-    /// `admitOnce({ vm, routing, health })`.
     pub async fn admit_once(&self, vm: &Value, health: Option<&Value>) -> Admit {
         if vm_id(vm).is_empty() || !self.live_crag(vm, health) {
             return Admit::Allowed;
@@ -568,7 +520,6 @@ impl HostSubscription {
         }
     }
 
-    /// Wait (bounded) until the in-flight exclusive operation settled the rights.
     async fn rights_settled_within(&self, budget_ms: i64) -> bool {
         let rx = self
             .lock()
@@ -591,8 +542,6 @@ impl HostSubscription {
             .is_ok()
     }
 
-    /// `admitInference({ vm, routing, health, slotWaitDeadlineMs })`: an operation still changing
-    /// the host rights is waited for (bounded by the request's slot budget), once.
     pub async fn admit_inference(
         &self,
         vm: &Value,
@@ -617,7 +566,6 @@ impl HostSubscription {
         }
     }
 
-    /// `resyncSlotBinding({ vm, routing, health, slotWaitDeadlineMs })` → `{ ok, reason }`.
     pub async fn resync_slot_binding(
         &self,
         vm: &Value,

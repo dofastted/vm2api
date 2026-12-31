@@ -1,9 +1,3 @@
-/**
- * Public console landing: floating header, gradient hero with an API demo,
- * bento features, three steps, and a CTA. Tokens are scoped by
- * `.welcome-theme` so the console keeps its own theme. After sign-in the live
- * setup checklist sits under the hero.
- */
 import { useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
@@ -37,8 +31,6 @@ export function WelcomePage() {
     }
   }, [])
 
-  // Sign-in lands here with `?setup=1`. The router resets scroll right after the
-  // navigation commits, so the jump waits a beat to not be overwritten.
   useEffect(() => {
     if (!search.setup || !onboarding.data) return
     const timer = window.setTimeout(() => scrollToSection('welcome-setup'), 120)

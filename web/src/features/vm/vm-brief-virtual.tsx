@@ -5,14 +5,12 @@ import {
   useWindowVirtualizer,
 } from '@/hooks/use-virtualizer'
 
-/** 一组槽位的窗口虚拟化。组头不在里面，由外层 section 负责吸顶。 */
 export function VirtualRows({
   ids,
   rowHeight,
   render,
 }: {
   ids: string[]
-  /** 还没量过的行按这个高度估。 */
   rowHeight: number
   render: (index: number, measure: (el: Element | null) => void) => ReactNode
 }) {

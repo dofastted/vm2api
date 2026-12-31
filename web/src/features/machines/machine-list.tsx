@@ -29,7 +29,6 @@ export type Row = {
   machine: Machine
   job: MachineJob | undefined
   usage: MachineUsage | null | undefined
-  /** 列表没能刷新、显示的是旧数据时的原因。 */
   outdated: string | null
 }
 
@@ -54,7 +53,6 @@ export function KindTag({ kind }: { kind: MachineKind }) {
   )
 }
 
-/** 一项用量：设了上限显示还剩多少，没设或读不到上限只显示用了多少。 */
 function UsageCell({
   label,
   limit,
@@ -67,14 +65,11 @@ function UsageCell({
 }: {
   label: string
   limit: number | null
-  /** 上限没读到，和「没设上限」不是一回事。 */
   unread: boolean
-  /** `undefined` 还没读到，`null` 读不到。 */
   used: number | null | undefined
   running: boolean
   color: string
   format: (n: number, round?: (n: number) => number) => string
-  /** `used` 读不到时改显示占用宿主机多少，不拿它算剩余。 */
   onHost?: number | null
 }) {
   const known = running && used != null
@@ -116,7 +111,6 @@ function UsageCell({
   )
 }
 
-/** 一台机器的 CPU 和内存。KVM 的内存剩余只认虚拟机自己报的数。 */
 export function UsagePair({
   row,
   className,
@@ -190,7 +184,6 @@ const RESOURCE = {
   },
 }
 
-/** 宿主机一项资源还剩多少。`plain` 只有数字，用在新建时的「用满以后还剩」。 */
 export function Left({
   what,
   amount,
@@ -271,7 +264,6 @@ const GO_TEXT = {
   info: '看详情',
 } as const
 
-/** 要处理的机器集中在最上面：一句话说清怎么了，右边就是该点的按钮。 */
 export function Attention({
   rows,
   onOpen,
@@ -288,7 +280,6 @@ export function Attention({
         Number(b.advice.level === 'bad') - Number(a.advice.level === 'bad')
     )
   if (!list.length) return null
-  // 多于 4 台时先列最要紧的 3 台，免得把下面的剩余量挤出第一屏。
   const shown = all || list.length <= 4 ? list : list.slice(0, 3)
   return (
     <section
@@ -347,7 +338,6 @@ export function Attention({
   )
 }
 
-/** 一台宿主机一块：一边是还剩多少，一边是上面的机器。 */
 export function HostBand({
   host,
   rows,
@@ -358,7 +348,6 @@ export function HostBand({
   host: Host
   rows: Row[]
   loading: boolean
-  /** 列表读不到的原因；有旧数据时继续显示旧的。 */
   error: string | null
 } & RowActions) {
   if (host.blocked && !rows.length) {
@@ -414,7 +403,6 @@ export function HostBand({
           <Left what='disk' amount={host.disk} />
         </dl>
       </div>
-      {/* 格子之间共用一条线：每格画右边和下边，多出来的一圈被外框裁掉。 */}
       <ul
         id={`jump-${host.id}-list`}
         aria-label={`${host.name}上的机器`}
@@ -433,7 +421,6 @@ export function HostBand({
   )
 }
 
-/** 从哪里访问：能登录的给登录命令，否则给第一个端口。 */
 function Access({ row }: { row: Row }) {
   const { machine: m, usage, host } = row
   const ssh = sshCommand(m, usage, host.address)
@@ -476,7 +463,6 @@ function Tile({
 }: { row: Row } & Omit<RowActions, 'onDelete'>) {
   const { machine: m, job, usage } = row
   const name = nameOf(m)
-  // 反复重启的机器也要能关掉。
   const up = m.state === 'running' || m.state === 'restarting'
   const busy = job?.status === 'running'
   const source = `${sourceOf(m)}${m.disk_gb ? ` · ${m.disk_gb} GB` : ''}`

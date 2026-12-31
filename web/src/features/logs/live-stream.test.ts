@@ -151,13 +151,11 @@ describe('live-stream SSE parsing and lifecycle', () => {
     expect(statuses[statuses.length - 1]).toBe('polling')
     expect(fetcher).toHaveBeenCalledTimes(1)
 
-    // 1st retry after 1s -> still 404, stays in polling without flickering to reconnecting
     await vi.advanceTimersByTimeAsync(1000)
     await flushMicrotasks()
     expect(fetcher).toHaveBeenCalledTimes(2)
     expect(statuses[statuses.length - 1]).toBe('polling')
 
-    // 2nd retry after 2s -> 200 + : connected -> recovers to live
     await vi.advanceTimersByTimeAsync(2000)
     await flushMicrotasks()
     expect(fetcher).toHaveBeenCalledTimes(3)
@@ -214,7 +212,6 @@ describe('live-stream SSE parsing and lifecycle', () => {
         return new Response('boom', { status: 502 })
       }
       if (attempt === 6) {
-        // Succeeds with a frame, then closes -> next retry should reset back to 1s
         const { stream } = createChunkStream(
           [
             ': connected\n\nid: 2:1\nevent: log\ndata: {"id":"log_1","requestId":"req_1","createdAt":"2026-12-19T10:00:00Z"}\n\n',
@@ -241,33 +238,27 @@ describe('live-stream SSE parsing and lifecycle', () => {
     await flushMicrotasks()
     expect(attempt).toBe(1)
 
-    // 1st failure -> 1s
     await vi.advanceTimersByTimeAsync(1000)
     await flushMicrotasks()
     expect(attempt).toBe(2)
 
-    // 2nd failure -> switches to polling while continuing background retry at 2s
     expect(statuses).toContain('polling')
     await vi.advanceTimersByTimeAsync(2000)
     await flushMicrotasks()
     expect(attempt).toBe(3)
 
-    // 3rd failure -> 4s
     await vi.advanceTimersByTimeAsync(4000)
     await flushMicrotasks()
     expect(attempt).toBe(4)
 
-    // 4th failure -> 8s
     await vi.advanceTimersByTimeAsync(8000)
     await flushMicrotasks()
     expect(attempt).toBe(5)
 
-    // 5th failure -> 15s (capped)
     await vi.advanceTimersByTimeAsync(15000)
     await flushMicrotasks()
     expect(attempt).toBe(6)
 
-    // Attempt 6 succeeded with frame then closed -> backoff reset to 1s
     await vi.advanceTimersByTimeAsync(1000)
     await flushMicrotasks()
     expect(attempt).toBe(7)
@@ -450,7 +441,6 @@ describe('live-stream SSE parsing and lifecycle', () => {
       onSnapshotRequired: () => {},
     })
 
-    // Attempt 1 received id 9:1 but did NOT ack -> reconnect must NOT send after=9:1
     await flushMicrotasks()
     expect(pendingAcks).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1000)
@@ -458,7 +448,6 @@ describe('live-stream SSE parsing and lifecycle', () => {
     expect(calls).toHaveLength(2)
     expect(calls[1]).not.toContain('after=')
 
-    // Attempt 2 received id 9:2 and DOES ack -> reconnect MUST send after=9:2
     expect(pendingAcks).toHaveLength(2)
     expect(typeof pendingAcks[1]).toBe('function')
     pendingAcks[1]?.()
@@ -607,7 +596,6 @@ describe('live-stream SSE parsing and lifecycle', () => {
     await flushMicrotasks()
     expect(attempt).toBe(1)
 
-    // Two : ping comments at 15s and 30s must NOT keep an unestablished stream alive past 40s
     await vi.advanceTimersByTimeAsync(39_999)
     expect(firstAborted).toBe(false)
     expect(onConnected).not.toHaveBeenCalled()
@@ -661,26 +649,22 @@ describe('live-stream SSE parsing and lifecycle', () => {
     await flushMicrotasks()
     expect(attempt).toBe(1)
 
-    // Attempt 1 closes at 1.6s without data/heartbeat -> backoff 1s
     await vi.advanceTimersByTimeAsync(1600 + 1000)
     await flushMicrotasks()
     expect(attempt).toBe(2)
 
-    // Attempt 2 closes at +1.6s -> backoff MUST escalate to 2s (not reset to 1s)
     await vi.advanceTimersByTimeAsync(1600 + 1999)
     expect(attempt).toBe(2)
     await vi.advanceTimersByTimeAsync(1)
     await flushMicrotasks()
     expect(attempt).toBe(3)
 
-    // Attempt 3 closes at +1.6s -> backoff MUST escalate to 4s
     await vi.advanceTimersByTimeAsync(1600 + 3999)
     expect(attempt).toBe(3)
     await vi.advanceTimersByTimeAsync(1)
     await flushMicrotasks()
     expect(attempt).toBe(4)
 
-    // Attempt 4 receives post-connected : ping at 15s -> emits ('live', 'heartbeat') and resets backoff to 1s
     await vi.advanceTimersByTimeAsync(15_000)
     await flushMicrotasks()
     expect(statusCalls).toContainEqual(['live', 'heartbeat'])
@@ -716,7 +700,6 @@ describe('live-stream SSE parsing and lifecycle', () => {
         return new Response(s.stream, { status: 200 })
       }
       const s = createChunkStream([': connected\n\n'], false)
-      // Fragment ': ping\n\n' across two chunks
       setTimeout(() => s.push(': pi'), 15_000)
       setTimeout(() => s.push('ng\n\n'), 15_010)
       return new Response(s.stream, { status: 200 })
@@ -736,26 +719,22 @@ describe('live-stream SSE parsing and lifecycle', () => {
     await flushMicrotasks()
     expect(attempt).toBe(1)
 
-    // Attempt 1 invalid JSON -> closes at 100ms, backoff 1s
     await vi.advanceTimersByTimeAsync(100 + 1000)
     await flushMicrotasks()
     expect(attempt).toBe(2)
 
-    // Attempt 2 empty log array -> backoff MUST escalate to 2s
     await vi.advanceTimersByTimeAsync(100 + 1999)
     expect(attempt).toBe(2)
     await vi.advanceTimersByTimeAsync(1)
     await flushMicrotasks()
     expect(attempt).toBe(3)
 
-    // Attempt 3 empty log_remove -> backoff MUST escalate to 4s
     await vi.advanceTimersByTimeAsync(100 + 3999)
     expect(attempt).toBe(3)
     await vi.advanceTimersByTimeAsync(1)
     await flushMicrotasks()
     expect(attempt).toBe(4)
 
-    // Attempt 4 receives fragmented ': pi' + 'ng\n\n' -> emits ('live', 'heartbeat')
     await vi.advanceTimersByTimeAsync(15_020)
     await flushMicrotasks()
     expect(statusCalls).toContainEqual(['live', 'heartbeat'])

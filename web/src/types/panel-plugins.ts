@@ -97,6 +97,8 @@ export type OpenAiDegradedConfig = {
   passive_detect_enabled: boolean
   scheduled_probe_enabled?: boolean
   restrict_on_degraded: boolean
+  recovery_warmup_concurrency?: number
+  recovery_warmup_hours?: number
   test_question_on_normal?: boolean
   custom_question?: ProbeQuestion | null
   /** Unset on rows saved before the choice existed, which means `digits`. */
@@ -303,6 +305,9 @@ export type PluginSlotState = {
   degraded_threshold?: number
   /** 受限期间生图专属密钥仍可调用该槽位。 */
   image_key_available?: boolean
+  warmup_max_concurrency?: number | null
+  warmup_until?: string | null
+  warmup_until_ms?: number | null
   suspected_recovered?: boolean | null
   automatic_rest?: boolean | null
 }

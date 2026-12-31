@@ -1,8 +1,3 @@
-/**
- * 滚动日志页的纯展示逻辑（不含组件），移植自 claude-code-hub 的
- * `model-audit-display.ts` / `thinking-effort-badge.tsx` / 表格内联计算，
- * 并按 vm2api 的 `ProviderChainItem`（request_attempts 直出）改写供应商链部分。
- */
 import type {
   CacheTtlApplied,
   ProviderChainItem,
@@ -20,9 +15,6 @@ export async function copyText(text: string) {
   }
 }
 
-// ---------- 状态码 ----------
-
-/** 状态 badge 配色（hub `getStatusBadgeClassName`）。null = 无状态码。 */
 const COMMITTED_FAILURE_BADGE =
   'bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700'
 
@@ -33,15 +25,6 @@ const OK_FINAL_STATES = new Set([
   'desktop-connection-probe',
 ])
 
-/**
- * Downstream already committed HTTP 2xx, but the stream ended in a failed
- * terminal — `incomplete`, or a `rejected` the gateway only learned about
- * mid-stream (a local kernel queue timeout, say). Same success/failure cut as
- * `chainItemStatus`: `verified` (plus historical local 200 short-circuits that
- * wrote their `via` tag into `final_state`) passes, any other recorded terminal
- * does not. An unrecorded terminal keeps the plain status colour, so older rows
- * that never stored one are not reclassified as failures.
- */
 export function isCommittedFailure(
   statusCode: number | null,
   finalState: string | null | undefined
@@ -122,8 +105,6 @@ export function isSuccessStatus(statusCode: number | null): boolean {
   return statusCode != null && statusCode >= 200 && statusCode < 300
 }
 
-// ---------- 在飞态（In-Flight）与稳定行键 ----------
-
 const LIVE_PHASE_LABELS: Record<string, string> = {
   routing: '路由中',
   queued: '排队中',
@@ -161,10 +142,6 @@ export type ResolvedLiveMeta = {
   activeProvider: string | null
 }
 
-/**
- * 虚拟列表与行组件共用的稳定键：优先 `requestId`（含兼容蛇形 `request_id`），
- * 防止同一请求从 Redis 在飞临时态切换为 PG 正式记录时因 `id` 变化导致整行卸载闪烁。
- */
 export function logRowKey(
   row: Pick<UsageLogRow, 'id' | 'requestId'> & { request_id?: string | null }
 ): string {
@@ -174,7 +151,6 @@ export function logRowKey(
   return ''
 }
 
-/** 列表展平后按稳定键去重（保留首次/最新出现项）。 */
 export function dedupeUsageLogs(rows: readonly UsageLogRow[]): UsageLogRow[] {
   if (rows.length <= 1) return [...rows]
   const seen = new Set<string>()
@@ -190,7 +166,6 @@ export function dedupeUsageLogs(rows: readonly UsageLogRow[]): UsageLogRow[] {
   return out
 }
 
-/** 判定是否为进行中（在飞）请求行。 */
 export function isInFlightLog(
   row: Pick<UsageLogRow, 'in_flight' | 'inFlight' | 'statusCode' | '_live'>
 ): boolean {
@@ -204,7 +179,6 @@ function finiteNumberOrNull(value: unknown): number | null {
   return value
 }
 
-/** 解析在飞请求的实时元数据（兼容蛇形与驼峰字段）。 */
 export function resolveLiveMeta(
   row: Pick<
     UsageLogRow,
@@ -272,7 +246,6 @@ export function livePhaseBadgeClass(phase: string | null | undefined): string {
   )
 }
 
-/** 在飞请求当前尝试节点展示名：优先槽位短编号。 */
 export function liveProviderName(row: UsageLogRow): string {
   const live = resolveLiveMeta(row)
   if (live.vmCode) return live.vmCode
@@ -296,9 +269,6 @@ export function liveProviderName(row: UsageLogRow): string {
   return '调度中...'
 }
 
-// ---------- 相对时间 ----------
-
-/** hub `common.relativeTimeShort`：刚刚 / N秒前 / N分前 / … / N年前。 */
 export function formatShortDistance(date: Date, now: Date): string {
   if (Number.isNaN(date.getTime())) return '-'
   if (date > now) return '刚刚'
@@ -316,12 +286,6 @@ export function formatShortDistance(date: Date, now: Date): string {
   return '刚刚'
 }
 
-// ---------- 缓存 ----------
-
-/**
- * 缓存写入按 TTL 拆分（表格 tooltip / 详情计费行共用）。
- * 有 5m/1h 明细就用明细；只有合计时按 `cacheTtlApplied` 归到一侧。
- */
 export function cacheWriteSplit(input: {
   total: number | null
   fiveM: number
@@ -340,10 +304,6 @@ export function cacheWriteSplit(input: {
   }
 }
 
-/**
- * 缓存写入费用拆分。后端只给合计 `cacheCreation`：`mixed` 按 token 占比分摊，
- * `1h` 全归 1h，其余归 5m（hub `resolveCacheCreationSplit` 的 legacy 分支）。
- */
 export function cacheCostSplit(
   cost: number | null,
   tokens: { fiveM: number; oneH: number },
@@ -360,7 +320,6 @@ export function cacheCostSplit(
   return { fiveM: cost, oneH: 0 }
 }
 
-/** 单价 `@ $x / 1M`：金额 × 1e6 / token 数，两位小数；无 token 返回 null。 */
 export function unitPricePerMillion(
   amount: number,
   tokens: number
@@ -369,7 +328,6 @@ export function unitPricePerMillion(
   return ((amount * 1e6) / tokens).toFixed(2)
 }
 
-/** 实际缓存率 = 读取 / (输入 + 读取 + 写入)，0-1；无输入侧 token 返回 null。 */
 export function actualCacheRate(row: UsageLogRow): number | null {
   const total =
     row.inputTokens +
@@ -452,7 +410,6 @@ const CACHE_READ_TOKEN_STYLES: Record<CacheReadTokenTier, CacheReadTokenStyle> =
     },
   }
 
-/** 按缓存读取 token 数量返回单调递进的视觉档位（SSOT）。 */
 export function cacheReadTokenTier(
   tokens: number | null | undefined
 ): CacheReadTokenTier {
@@ -468,17 +425,12 @@ export function cacheReadTokenTier(
   return 't2m'
 }
 
-/** 返回缓存读取 token 档位、可读标签及高对比度（明暗双主题 AA）样式类。 */
 export function cacheReadTokenStyle(
   tokens: number | null | undefined
 ): CacheReadTokenStyle {
   return CACHE_READ_TOKEN_STYLES[cacheReadTokenTier(tokens)]
 }
 
-/**
- * 面板展示用「实际输入 Token」：包含未缓存输入、缓存写入、缓存读取，
- * 以及后端从上游原始 usage 还原的注入提示词 token（仅展示，不动计费）。
- */
 export function displayInputTokens(
   row: Pick<
     UsageLogRow,
@@ -500,7 +452,6 @@ export function displayInputTokens(
   return Math.max(fromBilled, fromUpstream)
 }
 
-/** 面板展示用「总令牌数」：在计费 totalTokens 与实际加载总输入 + 输出之间取大值。 */
 export function displayTotalTokens(
   row: Pick<
     UsageLogRow,
@@ -522,16 +473,12 @@ export function displayTotalTokens(
   )
 }
 
-// ---------- 倍率 / 特殊开关 ----------
-
-/** 分组倍率 ≠ 1 才显示；返回有限数或 null。 */
 export function effectiveMultiplier(value: number | null): number | null {
   return value != null && Number.isFinite(value) && value > 0 && value !== 1
     ? value
     : null
 }
 
-/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority/fast。 */
 export function hasFastMode(row: UsageLogRow): boolean {
   return (
     row.speed === 'fast' ||
@@ -548,8 +495,6 @@ const MULTIPLIER_DOWN =
 export function multiplierBadgeClass(multiplier: number): string {
   return multiplier > 1 ? MULTIPLIER_UP : MULTIPLIER_DOWN
 }
-
-// ---------- 模型 ----------
 
 const GEMINI_MODEL_PREFIX_RE = /^gemini-/i
 const GEMINI_PAREN_EFFORT_RE = /\(([^()]+)\)$/
@@ -616,11 +561,6 @@ function parseGeminiModelForAudit(
   return { base: work, effort }
 }
 
-/**
- * Gemini 请求通常带思考档位后缀（如 `gemini-4-neon-high` / `gemini-4-neon(high)`），
- * 上游 `modelVersion` 只回显基础模型名（`gemini-4-neon`）。基础模型一致且未出现显式
- * 档位冲突（如 `high` 降成 `low`）时视为同一模型，不作为响应模型不一致告警。
- */
 export function isGeminiTierEquivalentModel(
   requested: string | null | undefined,
   actual: string | null | undefined
@@ -645,7 +585,6 @@ export function isGeminiTierEquivalentModel(
 }
 
 export type ModelAuditDisplay = {
-  /** 列表主显示 / 计费模型。 */
   primaryBillingModel: string | null
   hasRedirect: boolean
   hasActualMismatch: boolean
@@ -653,10 +592,6 @@ export type ModelAuditDisplay = {
   effectiveRequestModel: string | null
 }
 
-/**
- * hub `resolveModelAuditDisplay`，计费口径固定为「重定向后」：vm2api 的
- * `model` 就是计价用的生效模型（`requested_model` 是客户端原值）。
- */
 export function resolveModelAuditDisplay(row: {
   originalModel: string | null
   model: string | null
@@ -683,8 +618,6 @@ export function resolveModelAuditDisplay(row: {
   }
 }
 
-// ---------- 思考强度 ----------
-
 const THINKING_EFFORT_BADGE_STYLES: Record<string, string> = {
   none: 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900/40 dark:text-zinc-300',
   minimal:
@@ -694,7 +627,6 @@ const THINKING_EFFORT_BADGE_STYLES: Record<string, string> = {
   medium:
     'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300',
   high: 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-300',
-  // xhigh 介于 high 与 max 之间，独立样式维持强度等级的视觉顺序。
   xhigh:
     'border-red-200 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300',
   max: 'border-red-300 bg-red-100 text-red-800 dark:border-red-700 dark:bg-red-950/40 dark:text-red-200',
@@ -713,15 +645,10 @@ export function thinkingEffortBadgeClass(effort: string): string {
 }
 
 export type ThinkingEffortDisplayInfo = {
-  /** 客户端传入（或默认补齐）的思考强度。 */
   requested: string
-  /** 实际发往槽位/上游的思考强度；未映射或未知时等于 requested。 */
   actual: string
-  /** 展示文本：一致时为单值（如 xhigh），映射/夹紧时为「传入/实际」（如 ultra/xhigh）。 */
   label: string
-  /** 徽标着色使用的强度等级（以实际生效强度为准）。 */
   badgeEffort: string
-  /** 是否发生了传入强度与实际强度的映射/夹紧。 */
   isMapped: boolean
 }
 
@@ -729,13 +656,6 @@ function cleanEffortToken(raw: string | null | undefined): string {
   return typeof raw === 'string' ? raw.trim().toLowerCase() : ''
 }
 
-/**
- * 解析日志中的「传入强度 / 实际强度」展示语义：
- * 1. 优先使用后端记录的 `actualReasoningEffort`；
- * 2. 历史行缺该字段且未显式关闭思考（`none`）时，若 `actualResponseModel` 带显式
- *    Gemini 档位后缀（如 `gemini-4-hydrogen-xhigh`、`gemini-4-carbon-high`），回退提取；
- * 3. 二者不同时展示 `requested/actual`（如 `ultra/xhigh`、`ultra/high`），并按实际强度着色。
- */
 export function resolveThinkingEffortDisplay(row: {
   reasoningEffort: string | null | undefined
   actualReasoningEffort?: string | null | undefined
@@ -762,8 +682,6 @@ export function resolveThinkingEffortDisplay(row: {
     isMapped,
   }
 }
-
-// ---------- 供应商链 ----------
 
 const STICKY_SELECTION_REASONS = new Set([
   'sticky',
@@ -795,7 +713,6 @@ const SELECTION_REASON_LABELS: Record<string, string> = {
   failover: '故障切换',
   'rust-scheduler': 'Rust 调度器',
   cooldown_fallback: '冷却兜底',
-  // 预调度之前的轮询策略已删除，但 request_attempts 里的历史行仍带这两个值。
   'round-robin': '轮询',
   'weighted-round-robin': '加权轮询',
 }
@@ -871,11 +788,6 @@ export function viaLabel(via: string | null): string | null {
   return VIA_LABELS[via] ?? via
 }
 
-/**
- * 日志表/链条的槽位短编号（SSOT）：
- * 优先后端 `vmCode`（`vm-a-01` / `vm-c-01` / `g-01`），
- * 缺失时规范化 `vmId`（去除冗余 `gemini:gemini-` 前缀），或回落 `vmName` / `vmId` / `providerName`。
- */
 export function slotCodeFromLog(input: {
   vmCode?: string | null
   vmId?: string | null
@@ -899,10 +811,6 @@ export function slotCodeFromLog(input: {
   return String(input.providerName || '').trim() || '未知'
 }
 
-/**
- * 客户端会话的显示文字。Gemini 请求没带会话时库里为空，这里显示「第三方」；
- * 其它平台返回 null。它不是可筛选的 id，链接只用 `clientSessionId`。
- */
 export function clientSessionLabel(
   row: Pick<UsageLogRow, 'clientSessionId' | 'vmId' | 'model' | 'originalModel'>
 ): string | null {
@@ -915,7 +823,6 @@ export function clientSessionLabel(
   return isGemini ? '第三方' : null
 }
 
-/** 按槽位编号前缀返回平台色点样式，供日志表紧凑区分 Claude / Codex / Gemini。 */
 export function providerDotClass(
   code: string | null | undefined
 ): string | null {
@@ -935,7 +842,6 @@ export function providerDotClass(
 
 export type ChainItemStatus = 'success' | 'failure' | 'pending'
 
-/** 已提交给下游或上游 2xx = 成功；上游 ≥400 或终态非成功 = 失败；其余待定。 */
 export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
   if (item.downstreamCommitted) return 'success'
   if (item.upstreamStatus != null) {
@@ -948,12 +854,10 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
   return 'pending'
 }
 
-/** 尝试的展示名（仅槽位编号）：vmCode → vmName → 槽位 id → 账号。 */
 export function chainItemName(item: ProviderChainItem): string {
   return slotCodeFromLog(item)
 }
 
-/** 最终服务方：已提交下游的那次，否则最后一次。 */
 export function finalChainItem(
   chain: readonly ProviderChainItem[]
 ): ProviderChainItem | null {
@@ -963,7 +867,6 @@ export function finalChainItem(
   return chain.length ? chain[chain.length - 1] : null
 }
 
-/** 行级虚拟机编号：优先最终尝试的编号 → 行上的编号/名称 → 未知。 */
 export function finalProviderName(row: UsageLogRow): string {
   const last = finalChainItem(row.providerChain ?? [])
   if (last) {
@@ -974,9 +877,6 @@ export function finalProviderName(row: UsageLogRow): string {
   return slotCodeFromLog(row)
 }
 
-/** Aggregate measured scheduling time across every attempt, including failed retries.
- * Older Rust rows omit waitMs and store the inclusive total in schedulingMs.
- */
 export function chainTimings(chain: readonly ProviderChainItem[]) {
   const timings = chain.map((item) => {
     const wait = measuredNonNeg(item.waitMs)
@@ -1005,8 +905,6 @@ export function chainTimings(chain: readonly ProviderChainItem[]) {
   }
 }
 
-// ---------- 延迟分解 ----------
-
 export type LatencySegment = {
   key:
     | 'wait'
@@ -1025,11 +923,6 @@ function measuredNonNeg(n: number | null | undefined): number | null {
   return n != null && Number.isFinite(n) && n >= 0 ? n : null
 }
 
-/**
- * 排队 → 上游响应等待（至 TTFB）→ 首 Token 等待（TTFB→TTFT）→ 内容输出 → 收尾。
- * 生成段只用实测 `generationMs`，终点 = firstByteMs + generationMs；
- * 缺窗口不把总耗时减 TTFT 当成生成。越界的排队只丢该段。
- */
 export function latencySegments(input: {
   waitMs: number | null
   queueWaitMs?: number | null
@@ -1113,7 +1006,6 @@ export function latencySegments(input: {
   }))
 }
 
-/** 条宽：真实占比，非零段至少 3%，免得 1ms 段塌成 0 宽却仍出现在图例里。 */
 export function segmentWidth(segment: LatencySegment): number {
   return segment.ms > 0 ? Math.max(segment.percent, 3) : 0
 }

@@ -1,11 +1,3 @@
-//! `slotHost(vm).dockerApi()`: the Docker Engine that runs a slot — the local daemon, or a
-//! cluster node's daemon over its SSH link (vm2-cluster `ClusterManager::docker`). Every port in
-//! this crate reaches containers through [`SlotDocker`], so local and node slots share one path
-//! (as Node's `docker-remote.mjs` does).
-//!
-//! "Not found" is only an Engine 404 that names the object (vm2-slot's Engine client); every
-//! other failure is an error, never "absent".
-
 use crate::BoxFut;
 use bytes::Bytes;
 use serde_json::Value;
@@ -21,7 +13,6 @@ use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::slot_exec::SlotRun;
 
-/// One daemon.
 #[derive(Clone)]
 pub enum SlotDocker {
     Local(Arc<Engine<UnixConnector>>),
@@ -37,16 +28,12 @@ macro_rules! each {
     };
 }
 
-/// A raw TTY / stream exec turned into channels (`TtySession`-like).
 pub struct ExecPipe {
     pub exec_id: String,
     pub output: mpsc::Receiver<Bytes>,
     pub input: mpsc::Sender<Bytes>,
 }
 
-/// Pump a hijacked exec: output chunks into `output` (closed at EOF), `input` into the stream
-/// (dropping the sender half-closes the write side). `frames` = demultiplex Docker's 8-byte
-/// frame headers (non-TTY streams); stderr frames are delivered like stdout.
 fn pump<IO>(exec_id: String, h: Hijacked<IO>, frames: bool) -> ExecPipe
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -86,7 +73,7 @@ where
                 let mut keep = Vec::new();
                 for f in dec.push(&chunk) {
                     if f.stream == 2 {
-                        // `onStderr`: logged, never mixed into the byte stream.
+                        // Log stderr separately; never mix it into the byte stream.
                         let t = String::from_utf8_lossy(&f.data);
                         tracing::warn!(exec = %exec_log, "[exec-stream] {}", t.trim().chars().take(200).collect::<String>());
                     } else if !f.data.is_empty() {
@@ -224,7 +211,6 @@ impl SlotDocker {
         each!(self, e => e.container_action(id, action, t).await)
     }
 
-    /// `removeContainer(connect, id)` (`?force=1`).
     pub async fn remove_container(&self, id: &str) -> Result<(), EngineError> {
         each!(self, e => e.remove_container(id, true, false).await)
     }
@@ -241,7 +227,6 @@ impl SlotDocker {
             })
     }
 
-    /// Raw request (volumes: the Engine client has no helpers for them).
     async fn raw(
         &self,
         method: &str,
@@ -253,7 +238,6 @@ impl SlotDocker {
         each!(self, e => e.request(method, path, b.as_ref(), timeout).await)
     }
 
-    /// `POST /containers/{id}/wait` → `StatusCode`.
     pub async fn wait_container(&self, id: &str, timeout: Duration) -> Result<i64, EngineError> {
         let path = format!(
             "/containers/{}/wait",
@@ -274,7 +258,6 @@ impl SlotDocker {
             .unwrap_or(-1))
     }
 
-    /// `inspectVolumeOrNull(connect, name)`: `None` only on a 404 naming the volume.
     pub async fn inspect_volume(&self, name: &str) -> Result<Option<Value>, EngineError> {
         let path = format!(
             "/volumes/{}",
@@ -291,7 +274,6 @@ impl SlotDocker {
         }
     }
 
-    /// `ensureVolume(connect, name, labels)` (`POST /volumes/create`).
     pub async fn ensure_volume(&self, name: &str, labels: &Value) -> Result<(), EngineError> {
         let body = serde_json::json!({ "Name": name, "Labels": labels });
         let res = self
@@ -312,7 +294,6 @@ impl SlotDocker {
         }
     }
 
-    /// `removeVolume(connect, name)` (204; a 404 naming the volume counts as removed).
     pub async fn remove_volume(&self, name: &str) -> Result<(), EngineError> {
         let path = format!(
             "/volumes/{}",
@@ -343,14 +324,10 @@ fn engine_answer(code: &'static str, status: u16, message: &str) -> EngineError 
     }
 }
 
-/// Which daemon runs a slot (`slotHost(vm).dockerApi()`).
 pub trait DockerHosts: Send + Sync {
-    /// The daemon of `vm` (its `node_id` picks a cluster node). `Err` = the node is not reachable
-    /// (`ClusterError` text).
     fn docker_for<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<SlotDocker, String>>;
 }
 
-/// Production [`DockerHosts`]: the local daemon plus the cluster manager's node daemons.
 pub struct LocalAndNodes {
     pub local: Arc<Engine<UnixConnector>>,
     pub cluster: Option<Arc<vm2_cluster::manager::ClusterManager>>,
@@ -381,7 +358,6 @@ impl DockerHosts for LocalAndNodes {
     }
 }
 
-/// The local daemon only (tests; hosts without cluster nodes).
 pub struct LocalOnly(pub Arc<Engine<UnixConnector>>);
 
 impl DockerHosts for LocalOnly {

@@ -4953,6 +4953,125 @@ pub fn is_compact_flat_request(directives: &[SystemDirective], items: &[FlatItem
     false
 }
 
+pub fn is_compact_json_body(body: &Value) -> bool {
+    let Some(root) = body.as_object() else {
+        return false;
+    };
+    let mut has_compact_sys = false;
+    for sys_key in [
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_instruction",
+    ] {
+        let Some(val) = root.get(sys_key) else {
+            continue;
+        };
+        match val {
+            Value::String(s) => {
+                if is_compact_system_directive_text(s) {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            Value::Array(arr) => {
+                if arr.iter().any(|b| {
+                    b.as_str()
+                        .or_else(|| b.get("text").and_then(Value::as_str))
+                        .is_some_and(is_compact_system_directive_text)
+                }) {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            Value::Object(obj) => {
+                if obj
+                    .get("parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|p| {
+                            p.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_compact_system_directive_text)
+                        })
+                    })
+                {
+                    has_compact_sys = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(Value::String(s)) = root.get("input") {
+        return matches_compact_user_prompt(s, has_compact_sys);
+    }
+
+    let msgs = root
+        .get("messages")
+        .or_else(|| root.get("input"))
+        .or_else(|| root.get("contents"))
+        .and_then(Value::as_array);
+    let Some(msgs) = msgs else {
+        return false;
+    };
+
+    for msg in msgs.iter().rev() {
+        let Some(obj) = msg.as_object() else {
+            if let Some(s) = msg.as_str() {
+                if matches_compact_user_prompt(s, has_compact_sys) {
+                    return true;
+                }
+            }
+            break;
+        };
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+        if matches!(role, "system" | "developer") {
+            continue;
+        }
+        if role != "user" {
+            break;
+        }
+        if let Some(content) = obj.get("content") {
+            match content {
+                Value::String(s) => {
+                    if matches_compact_user_prompt(s, has_compact_sys) {
+                        return true;
+                    }
+                }
+                Value::Array(blocks) => {
+                    for blk in blocks.iter().rev() {
+                        let text = blk.as_str().or_else(|| {
+                            let ty = blk.get("type").and_then(Value::as_str).unwrap_or("text");
+                            matches!(ty, "text" | "input_text")
+                                .then(|| blk.get("text").and_then(Value::as_str))
+                                .flatten()
+                        });
+                        if let Some(t) = text {
+                            if matches_compact_user_prompt(t, has_compact_sys) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
+            for p in parts.iter().rev() {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if matches_compact_user_prompt(t, has_compact_sys) {
+                        return true;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    false
+}
+
 pub fn render_responses_compaction(
     response: &CollectedFlatResponse,
 ) -> Result<RenderedClientResponse, WireError> {

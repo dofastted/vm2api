@@ -104,7 +104,6 @@ export function NotifyEfficiencyPanel({
       )}
 
       <div className='grid gap-4 xl:grid-cols-12'>
-        {/* Left: Trend Chart */}
         <Card className='xl:col-span-7'>
           <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-3'>
             <div>
@@ -147,7 +146,6 @@ export function NotifyEfficiencyPanel({
           </CardContent>
         </Card>
 
-        {/* Right: Interception Breakdown */}
         <Card className='xl:col-span-5'>
           <CardHeader className='pb-3'>
             <CardTitle className='text-sm font-medium'>为什么没有发</CardTitle>
@@ -214,13 +212,11 @@ export function NotifyEfficiencyPanel({
         </Card>
       </div>
 
-      {/* Live Operational Snapshot Matrix */}
       <Card>
         <CardHeader className='pb-3'>
           <CardTitle className='text-sm font-medium'>当前状态</CardTitle>
         </CardHeader>
         <CardContent className='grid gap-4 lg:grid-cols-12'>
-          {/* 3-Pool 2-State Account Matrix */}
           <div className='lg:col-span-6'>
             <div className='mb-2 text-xs font-medium text-muted-foreground'>
               账号
@@ -303,7 +299,6 @@ export function NotifyEfficiencyPanel({
             </div>
           </div>
 
-          {/* Spend, RPM, Anthropic 400 Dual Metrics, and Servers */}
           <div className='grid gap-3 sm:grid-cols-2 lg:col-span-6'>
             <div className='rounded-md border p-3'>
               <div className='text-xs text-muted-foreground'>

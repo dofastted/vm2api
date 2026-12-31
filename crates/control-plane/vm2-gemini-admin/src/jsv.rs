@@ -1,8 +1,4 @@
-//! The JavaScript value semantics the ported panel code leans on: `String#slice` in UTF-16 units,
-//! `Date.parse` (ECMAScript date-time strings), `toISOString`, `Number(x)`, `Number.isSafeInteger`.
-//!
-//! Map deletes must keep insertion order (`delete obj[k]`): always `shift_remove`, never
-//! `serde_json::Map::remove` (that is `swap_remove` with `preserve_order`).
+//! Map deletes must use `shift_remove` (never `serde_json::Map::remove`, which is `swap_remove`) to preserve key order.
 
 use serde_json::{Map, Number, Value};
 
@@ -12,8 +8,6 @@ pub use vm2_catalog::gemini_policy::js::{
 
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 
-/// `s.slice(0, n)` in UTF-16 code units. A cut through a surrogate pair drops the half (Node
-/// would keep a lone surrogate, which JSON cannot carry as UTF-8; DIFFERENCES.md).
 pub fn slice16(s: &str, n: usize) -> String {
     let mut units = 0usize;
     let mut end = 0usize;
@@ -28,12 +22,10 @@ pub fn slice16(s: &str, n: usize) -> String {
     s[..end].to_owned()
 }
 
-/// `s.length` (UTF-16 units).
 pub fn len16(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// The f64 of a JSON number.
 pub fn num(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
@@ -41,24 +33,20 @@ pub fn num(v: &Value) -> Option<f64> {
     }
 }
 
-/// `Number.isSafeInteger(v) ? v : null`.
 pub fn safe_int(v: Option<&Value>) -> Option<i64> {
     let x = num(v?)?;
     (x.fract() == 0.0 && x.abs() <= MAX_SAFE).then_some(x as i64)
 }
 
-/// `Number.isInteger(v)`.
 pub fn is_integer(v: Option<&Value>) -> Option<f64> {
     let x = num(v?)?;
     (x.is_finite() && x.fract() == 0.0).then_some(x)
 }
 
-/// `Number.isFinite(v)` (no coercion).
 pub fn finite(v: Option<&Value>) -> Option<f64> {
     v.and_then(num).filter(|x| x.is_finite())
 }
 
-/// `Number(v)` for a JSON value (`undefined` -> NaN, `null` -> 0).
 pub fn to_number(v: Option<&Value>) -> f64 {
     match v {
         None => f64::NAN,
@@ -82,7 +70,6 @@ pub fn to_number(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Number(a || 0)`: falsy -> 0.
 pub fn num_or0(v: Option<&Value>) -> f64 {
     match v {
         Some(x) if truthy(x) => to_number(Some(x)),
@@ -90,7 +77,6 @@ pub fn num_or0(v: Option<&Value>) -> f64 {
     }
 }
 
-/// A JS number as a JSON value (integers stay integers, NaN/Infinity -> null like JSON.stringify).
 pub fn number(x: f64) -> Value {
     if !x.is_finite() {
         return Value::Null;
@@ -104,7 +90,6 @@ pub fn number(x: f64) -> Value {
     Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
-/// `new Date(ms).toISOString()` (`None` where JS throws).
 pub fn iso(ms: f64) -> Option<String> {
     vm2_jscompat::time::iso_millis(ms)
 }
@@ -127,9 +112,6 @@ fn digits(b: &[u8], i: usize, n: usize) -> Option<i64> {
     std::str::from_utf8(s).ok()?.parse().ok()
 }
 
-/// `Date.parse(s)` for the ECMAScript date-time string format (date-only = UTC, date-time
-/// without offset = local time, taken as UTC; DIFFERENCES.md) plus V8's `YYYY-MM-DD HH:mm`
-/// space form. V8's legacy free-form fallback is not reproduced.
 pub fn date_parse(s: &str) -> Option<f64> {
     let b = s.as_bytes();
     let (year, mut i) = match b.first()? {
@@ -205,7 +187,6 @@ pub fn date_parse(s: &str) -> Option<f64> {
             return None;
         }
     }
-    // Day overflow (Feb 30) is rejected by V8 for this format.
     let dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let max_day = if month == 2 && leap {
@@ -221,17 +202,14 @@ pub fn date_parse(s: &str) -> Option<f64> {
     (t.abs() <= 8.64e15).then_some(t)
 }
 
-/// `Number.isFinite(Date.parse(s))`.
 pub fn date_ok(s: &str) -> bool {
     date_parse(s).is_some()
 }
 
-/// `{}`.
 pub fn empty() -> Value {
     Value::Object(Map::new())
 }
 
-/// `typeof v === 'object' && v !== null && !Array.isArray(v)` view.
 pub fn object(v: Option<&Value>) -> Option<&Map<String, Value>> {
     match v {
         Some(Value::Object(m)) => Some(m),
@@ -239,12 +217,10 @@ pub fn object(v: Option<&Value>) -> Option<&Map<String, Value>> {
     }
 }
 
-/// `v == null` (undefined or null).
 pub fn nullish(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null))
 }
 
-/// `a ?? b` over optional JSON values.
 pub fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     if nullish(a) { b } else { a }
 }

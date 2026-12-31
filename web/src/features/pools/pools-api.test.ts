@@ -594,7 +594,6 @@ describe('listSchedulerPools', () => {
       detailMock.refs = []
     }
 
-    // Also render PoolDetailPage sticky tab (mocked Select renders all SelectItems) to verify '跟随全局' appears first and idle window is shown for 'inherit'
     qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), {
       id: 'pool-draft-1',
       slug: 'pool-draft-1',
@@ -784,7 +783,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
         queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
       },
     })
-    // 与后端 envview 一致：unschedulable_reason 取 account_health 的原因或运行故障。
     const env = (
       id: string,
       reason: string,
@@ -846,7 +844,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
 
     expect(html).toContain('受限 · 模型额度已用完')
     expect(html).toContain('运行故障 · 绑定代理不可用')
-    // 只有 Claude 成员还显示调度器的粗粒度原因。
     expect(html.match(/不可用 · offline/g)).toHaveLength(1)
     expect(html.match(/已离线/g)).toHaveLength(1)
   })
@@ -918,7 +915,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
     } as unknown as SchedulerPool
 
     const qc = new QueryClient()
-    // 1. 仅列表缓存先到：默认在成员页时，不提前挂载粘性与提示词页签，不触发额外粘性请求
     qc.setQueryData(SCHEDULER_POOLS_KEY, [basePool])
 
     detailMock.enabled = true
@@ -958,7 +954,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(initialHtml).not.toContain('（有未保存修改）')
       expect(detailMock.blocker?.enableBeforeUnload).toBe(false)
 
-      // 2. 先切到粘性页签与提示词页签（列表缓存），再让详情到达（无编辑）：应同步到详情值且不亮圆点
       detailMock.onTabChange?.('sticky')
       const stickyListHtml = renderDetail()
       expect(stickyListHtml).toContain('L2 设备粘性')
@@ -982,7 +977,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(syncedPromptHtml).not.toContain('（有未保存修改）')
       expect(detailMock.blocker?.enableBeforeUnload).toBe(false)
 
-      // 3. 真实编辑提示词 -> 亮起未保存圆点，离开拦截激活
       const promptTextarea = detailMock.textareas.find(
         (ta) => ta.id === 'prompt-body-textarea'
       )
@@ -996,7 +990,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(detailMock.blocker?.shouldBlockFn?.()).toBe(true)
       expect(confirmMock).toHaveBeenCalledOnce()
 
-      // 4. 切回成员页签 + 后台轮询更新到达 -> 提示词页签保持保活隐藏，返回后仍是用户草稿
       detailMock.onTabChange?.('members')
       const membersHtml = renderDetail()
       expect(membersHtml).toContain('user-draft')
@@ -1095,7 +1088,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
 
     const originalNext = next
     try {
-      // A. 提示词页签：提交 first，PATCH 未返回前继续输入 second，放行 first 响应及后续 GET 后仍保留 second
       renderDetail()
       detailMock.onTabChange?.('prompt')
       renderDetail()
@@ -1143,7 +1135,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(promptAfterHtml).toContain('（有未保存修改）')
       expect(detailMock.blocker?.enableBeforeUnload).toBe(true)
 
-      // B. 粘性页签（独立实例）：cache_first 空闲窗口提交 300，PATCH 未返回前改为 600，放行 300 响应及后续 GET 后仍保留 600
       const stickyQc = new QueryClient({
         defaultOptions: { queries: { retry: 0 } },
       })
@@ -1338,7 +1329,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(ids).toHaveLength(2)
       expect(new Set(ids).size).toBe(2)
 
-      // 删除按钮打开二次确认，未确认前草稿仍保留两项成员
       const rmBtn = detailMock.buttons.find(
         (b) => b['aria-label'] === '移除成员 Node Colon A'
       )
@@ -1355,7 +1345,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       )?.(false)
       renderMembersDetail()
 
-      // 修改第 1 个成员同级权重 2 -> 3，提交 PUT 挂起期间继续改为 4
       const weightInput = detailMock.inputs.find((el) => el.id === ids[0])
       expect(weightInput).toBeDefined()
       weightInput?.onChange?.({ target: { value: '3' } } as never)
@@ -1510,7 +1499,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
         expect(imePrevent).not.toHaveBeenCalled()
       }
 
-      // 填写名称、清空数字输入并保留空串，关闭时弹出放弃确认且零写请求
       const nameInput = detailMock.inputs.find(
         (el) => el.id === 'pool-form-name'
       )
@@ -1639,7 +1627,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       renderEditDialog(baseEditPool, true)
       await settleLazyTail()
       const firstOpenHtml = renderEditDialog(baseEditPool, true)
-      // 1. inherit 为首选项，inherit 下显示空闲窗口且包含 Google 默认值说明
       const strategyOrder = Array.from(
         firstOpenHtml.matchAll(/data-value="([^"]+)"/g),
         (m) => m[1]
@@ -1652,7 +1639,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(firstOpenHtml).toContain('id="pool-form-idle-first-window"')
       expect(firstOpenHtml).toContain('留空跟随全局（默认 300 秒）')
 
-      // 2. 改名称和队列深度 -> 同池 ID 轮询返回新对象仅改 description -> 不得冲掉编辑及 dirty 状态
       const nameInput = detailMock.inputs.find(
         (el) => el.id === 'pool-form-name'
       )
@@ -1665,7 +1651,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       queueInput?.onChange?.({ target: { value: '37' } } as never)
       renderEditDialog(baseEditPool, true)
 
-      // 模拟 8 秒轮询回包：同一 pool-edit-1 新对象引用，description 改变
       const polledHtml = renderEditDialog(
         { ...baseEditPool, description: 'polled v2' } as SchedulerPool,
         true
@@ -1674,7 +1659,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(polledHtml).toContain('id="pool-form-gate-max"')
       expect(polledHtml).toContain('value="37"')
 
-      // Esc / 关闭应触发放弃确认而不是直接关闭
       detailMock.dialogOnOpenChange?.(false)
       renderEditDialog(
         { ...baseEditPool, description: 'polled v2' } as SchedulerPool,
@@ -1684,7 +1668,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(detailMock.confirmProps[0]?.title).toBe('放弃未保存的改动？')
       expect(onOpenChange).not.toHaveBeenCalled()
 
-      // 关闭确认并切换到另一个池 ID 时应重新初始化
       ;(
         detailMock.confirmProps[0]?.onOpenChange as
           ((v: boolean) => void) | undefined
@@ -1698,7 +1681,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
         } as SchedulerPool,
         true
       )
-      // effect 更新 refs 后再渲染一次观察新池初始值
       const switchedAfterEffect = renderEditDialog(
         {
           ...baseEditPool,
@@ -1713,7 +1695,6 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       )
       expect(switchedAfterEffect).toContain('value="24"')
 
-      // 3. sort_order 边界与越界测试：[-10000, 10000] + 临时空串
       const cases: Array<[string, number]> = [
         ['-10000', -10000],
         ['10000', 10000],

@@ -72,7 +72,6 @@ def rustc_version_probe(proc, home=Path.home()):
 
 
 def private_locks(home=Path.home(), temp=Path("/tmp")):
-    # Only existing locks in known worktree and isolated release caches.
     for root, pattern in ((home / "build", "*/.git/verify-cargo"),
                           (home / "build", "gwpg-*-cache"), (home / "build", "vm2*-cargo"),
                           (home / "build", "img-json-cargo-*.*"),
@@ -148,8 +147,6 @@ def guard_waiters(raw):
 
 
 def guard_panel(raw):
-    # Keep the original pre-reservation deadline. Allow for gaps between
-    # consecutive direct test binaries without holding anyone else's locks.
     start = b"    while time.monotonic() < until:\n"
     probe = b"        busy = bool(cargo or work or leases or waiters)\n"
     if raw.count(start) != 1 or raw.count(probe) != 1:
@@ -170,8 +167,6 @@ def wait_reserved(driver, deadline, held, meta, registry, cache, log):
     busy = set()
     switched = False
     while True:
-        # The paired controller may transition once, only after the short
-        # capture drains. An overdue or future marker cannot extend the lock.
         if not switched and (flag := Path("long.begin")).is_file():
             transition = float(flag.read_text())
             if not 0 < transition <= min(deadline, time.monotonic()):
@@ -199,8 +194,6 @@ def wait_reserved(driver, deadline, held, meta, registry, cache, log):
             held.update(extra)
             record = {"path": str(path), "key": extra[path][1]}
             meta["locks"].append(record)
-            # Readers always see a complete registry. The holder closes all
-            # extra descriptors via the same finally block as the initial set.
             tmp = registry.with_suffix(".next")
             with tmp.open("x") as stream:
                 json.dump(meta, stream)

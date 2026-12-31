@@ -37,7 +37,6 @@ def report(folder):
     if len(actual) != len(sends) or len(table) != len(sends) or {r["id"] for r in table.values()} != actual.keys():
         raise ValueError("missing or duplicate sends")
     stamps, _, _ = trace(out, table)
-    # The older trace reader predates the separate checkout event.
     if not any("pg_checkout" in r for r in stamps.values()):
         for log in (out / "gw").glob("gw-*.log"):
             with log.open() as stream:

@@ -1,38 +1,20 @@
-//! The slot terminal's three shell texts, byte for byte from `src/lib/vm/slot-shell.mjs`
-//! (goldens: `tests/shell_texts_golden.rs` against the real Node module):
-//!
-//! * **startup**: [`panel_shell_launch`] (`panelShellLaunch`) — the `/bin/sh -c` launcher and the
-//!   session rcfile;
-//! * **boot info**: [`SYSTEM_FACTS_RC`] — the live 系统特征 block the rcfile prints (stored as
-//!   `system_facts.sh`, the exact `SYSTEM_FACTS_RC` string);
-//! * **cleanup**: [`REAP_SCRIPT`] — HUP/KILL every process carrying the session marker.
-//!
-//! The native login launcher and its read-back are vm2-oauth's `native_login` (already ported).
-
-/// `SESSION_ENV`.
 pub const SESSION_ENV: &str = "KIN_PANEL_SHELL";
-/// `RC_ENV`.
 pub const RC_ENV: &str = "KIN_PANEL_RC";
 
-/// `SYSTEM_FACTS_RC` (slot-shell.mjs:73-251).
 pub const SYSTEM_FACTS_RC: &str = include_str!("system_facts.sh");
 
-/// `REAP_SCRIPT` (slot-shell.mjs:300): `$1` = session token, `$2` = the session's CLI path.
 pub const REAP_SCRIPT: &str = r#"for d in /proc/[0-9]*; do tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx "KIN_PANEL_SHELL=$1" || continue; cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true); case "$cmd" in *cli-node*|*"$2"*) kill -KILL "${d#/proc/}" 2>/dev/null || true ;; *) kill -HUP "${d#/proc/}" 2>/dev/null || true ;; esac; done; exit 0"#;
 
-/// `panelShellLaunch` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellLaunch {
     pub cmd: Vec<String>,
     pub rc: String,
 }
 
-/// `panelShellLaunch(cliBin, { homeDir })`; `Err` = Node's thrown message.
 pub fn panel_shell_launch(cli_bin: &str, home_dir: Option<&str>) -> Result<ShellLaunch, String> {
     if !cli_bin.starts_with('/') || cli_bin.contains(['\n', '\r', '\0']) {
         return Err("invalid Claude CLI path".into());
     }
-    // `String(homeDir || DEFAULT_SLOT_HOME)`.
     let safe_home = home_dir
         .filter(|h| !h.is_empty())
         .unwrap_or(vm2_slot::kind::DEFAULT_SLOT_HOME);
@@ -74,7 +56,6 @@ pub fn panel_shell_launch(cli_bin: &str, home_dir: Option<&str>) -> Result<Shell
     })
 }
 
-/// The reap argv (`['/bin/sh', '-c', REAP_SCRIPT, 'reap', token, sessionCli]`).
 pub fn reap_argv(token: &str, session_cli: &str) -> Vec<String> {
     vec![
         "/bin/sh".into(),

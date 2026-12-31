@@ -1,13 +1,3 @@
-//! Boot-time revive (vm/slot-recovery.mjs `reviveDownSlots` :727-765, leader-only one-shot after
-//! activation, only when the watchdog is enabled): a slot recorded `running` whose container is gone or
-//! exited is booted once, serially, under a watchdog hold.
-//!
-//! The boot goes through [`BootPort`], i.e. the lifecycle's `power_on(.., StartBy::Auto, ..)` → exit
-//! port `boot(BootKind::Revive)`: the bound exit is kept, an unusable one refuses the boot with
-//! `proxy_unavailable` (D13: a probe-dead but still-enabled proxy boots as usual), an exit-less slot is
-//! refused with `proxy_required` and marked so (SAFEFIX M1: the exit controller never allocates on a
-//! boot; Node's revive would). Revive never rebinds and never assigns.
-
 use std::sync::Arc;
 
 use vm2_slot::env::SlotEnv;
@@ -34,7 +24,6 @@ pub struct ReviveDeps {
     pub env: SlotEnv,
 }
 
-/// `reviveDownSlots({ vms, powerOn, watchdog })`.
 pub async fn revive_down_slots(d: &ReviveDeps, vms: &[Arc<JsObject>]) -> Vec<Revived> {
     let pending = d.records.pending_deletes();
     let mut out = Vec::new();
@@ -42,8 +31,7 @@ pub async fn revive_down_slots(d: &ReviveDeps, vms: &[Arc<JsObject>]) -> Vec<Rev
         if status_of(vm) != "running" {
             continue;
         }
-        // Align with slot-recovery.mjs:823: only host-runtime Codex slots have no container
-        // to revive; Docker/KVM Codex slots (when KIN_CODEX_REQUIRE_VM=1) must be revived.
+        // Only host-runtime Codex slots lack a container; Docker/KVM Codex slots must be revived.
         if uses_host_codex_runtime(&JsValue::Object((**vm).clone()), &d.env) {
             continue;
         }
@@ -181,7 +169,6 @@ mod tests {
             slot("vm-claude-docker", "anthropic", "docker"),
         ];
 
-        // With KIN_CODEX_REQUIRE_VM=1: skip host Codex, revive Docker Codex & Docker Claude.
         let boot_req = Arc::new(RecordingBoot::default());
         let env_req = SlotEnv::empty().with("KIN_CODEX_REQUIRE_VM", "1");
         let deps_req = ReviveDeps {
@@ -201,7 +188,6 @@ mod tests {
             vec!["vm-codex-docker".to_owned(), "vm-claude-docker".to_owned()]
         );
 
-        // With default env (KIN_CODEX_REQUIRE_VM unset): both Codex slots use host runtime and are skipped.
         let boot_def = Arc::new(RecordingBoot::default());
         let deps_def = ReviveDeps {
             records: Arc::new(StubRecords),

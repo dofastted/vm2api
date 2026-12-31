@@ -32,19 +32,11 @@ const STATE_TEXT: Record<DesktopStatus['state'], string> = {
   unsupported: '不支持',
 }
 
-/**
- * Browser desktop that shares this slot's egress. Admin-only (server ACL);
- * the companion container is started on slot start when enabled.
- */
 export function VmDesktopCard({
   vm,
   active,
 }: {
   vm: Vm
-  /**
-   * 「桌面」页签当前是否选中。页签改为 forceMount 保活连接后本卡片在任意
-   * 详情页都已挂载，没有这个闸门状态轮询会在从未打开桌面的页面上常驻。
-   */
   active: boolean
 }) {
   const id = vm.id
@@ -69,7 +61,6 @@ export function VmDesktopCard({
     queryFn: () =>
       api<DesktopStatus>(`/api/panel/vms/${encodeURIComponent(id)}/desktop`),
     enabled: active,
-    // 打开 noVNC 后状态不再轮询（连接本身即活性信号）；页签未选中时不请求也不轮询。
     refetchInterval: active && !open ? 15_000 : false,
   })
   const toggle = useMutation({

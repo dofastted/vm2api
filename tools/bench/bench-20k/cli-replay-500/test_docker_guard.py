@@ -12,7 +12,6 @@ def fixtures(count):
 
 class DockerGuardTest(unittest.TestCase):
     def test_slow_answer_inside_the_budget_is_used(self):
-        # The old two second request timeout discarded this answer every cycle.
         given = []
 
         class Slow:

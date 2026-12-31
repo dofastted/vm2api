@@ -3,7 +3,6 @@ import type { NoVncViewer as NoVncViewerImpl } from '@/components/novnc-viewer'
 
 export type { NoVncHandle } from '@/components/novnc-viewer'
 
-// noVNC 只在打开槽位桌面时需要，按需加载，避免进入首屏包。
 const LazyNoVncViewer = lazy(() =>
   import('@/components/novnc-viewer').then((m) => ({ default: m.NoVncViewer }))
 )

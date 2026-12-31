@@ -1,8 +1,3 @@
-//! `lastGoodInventory` (routes.mjs:3372, :4437, :6909-6925): the last inventory each owner /
-//! supplier filter was shown, so a slow or restarting host does not blank a list the panel
-//! already shows. Only the transient host errors qualify, for at most a minute; anything else
-//! (denied socket, incompatible host) is shown at once.
-
 use crate::answer::{PanelAnswer, ok};
 use crate::error::{FAILURE_MESSAGE, PanelError};
 use crate::gemini_host::host_tables::host_error;
@@ -12,24 +7,19 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 pub const STALE_INVENTORY_TTL_MS: i64 = 60_000;
-/// At most this many owner / supplier filters keep a last-good inventory (oldest dropped first).
 pub const LAST_GOOD_MAX_ENTRIES: usize = 64;
 
-/// `TRANSIENT_HOST_ERRORS`.
 pub const TRANSIENT_HOST_ERRORS: [&str; 3] = [
     "gemini_host_timeout",
     "gemini_host_socket_refused",
     "gemini_host_socket_missing",
 ];
 
-/// `normalizeOwnerId(id)` (admin/resource-owner.mjs:79): `String(id || '').trim() || null`.
 pub fn normalize_owner_id(id: Option<&str>) -> Option<String> {
     let s = vm2_catalog::gemini_policy::js::trim(id.unwrap_or(""));
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// `inventoryKeyOf(req)`: `<owner>` or `<owner>|s:<supplier>`. A blank-after-trim owner keeps
-/// Node's `String(null)` = `"null"`.
 pub fn inventory_key_of(raw_url: &str) -> String {
     let owner = query_param(raw_url, "owner_user_id");
     let supplier = query_param(raw_url, "supplier_id");
@@ -60,9 +50,6 @@ impl LastGoodInventory {
         Self::default()
     }
 
-    /// `lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })`. Entries that can no
-    /// longer be served (older than [`STALE_INVENTORY_TTL_MS`]) are dropped, and the map keeps at
-    /// most [`LAST_GOOD_MAX_ENTRIES`] filters, so arbitrary owner / supplier queries cannot grow it.
     pub fn remember(&self, key: String, at: i64, inventory: Value) {
         let mut map = self.map.lock();
         map.retain(|_, (t, _)| at - *t < STALE_INVENTORY_TTL_MS);
@@ -83,8 +70,7 @@ impl LastGoodInventory {
         self.map.lock().get(key).cloned()
     }
 
-    /// A timeout immediately after a successful delete or disable must not resurrect a
-    /// credential in any filter. Keep the original expiry of the other rows.
+    /// Prevent a post-delete/disable timeout from resurrecting a credential from stale cache.
     pub(crate) fn revoke(&self, id: &str, deleted: bool) {
         for (_, inventory) in self.map.lock().values_mut() {
             let Some(rows) = inventory
@@ -115,8 +101,6 @@ impl LastGoodInventory {
         self.len() == 0
     }
 
-    /// The `GET /api/panel/gemini` branch of the catch block: the remembered inventory marked
-    /// stale, or the empty "host unavailable" inventory.
     pub fn failure_answer(&self, key: &str, error: &PanelError, now: i64) -> PanelAnswer {
         let code = error.host_code();
         let message = host_error(code).map(|(_, m)| m);
@@ -171,8 +155,6 @@ mod tests {
         }
     }
 
-    /// Round 25 P1-3: the last-good map stays bounded under arbitrary filters and drops entries
-    /// that can no longer be served.
     #[test]
     fn r25_p1_3_last_good_is_bounded_and_sweeps_expired_filters() {
         let lg = LastGoodInventory::new();
@@ -182,7 +164,6 @@ mod tests {
         assert_eq!(lg.len(), LAST_GOOD_MAX_ENTRIES);
         assert!(lg.get("owner-999").is_some(), "newest kept");
         assert!(lg.get("owner-0").is_none(), "oldest evicted");
-        // A minute later every earlier filter is past its TTL and goes on the next insert.
         lg.remember(
             "fresh".into(),
             1_000 + 999 + STALE_INVENTORY_TTL_MS,

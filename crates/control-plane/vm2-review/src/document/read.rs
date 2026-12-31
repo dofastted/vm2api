@@ -1,5 +1,3 @@
-//! policy-document.mjs:165 `readPolicyDocument`, :183 `mapPolicyDocument`.
-
 use vm2_jscompat::json::{self, Object, Value};
 use vm2_jscompat::string::{JsString, eq_str, starts_with, w};
 
@@ -11,9 +9,6 @@ fn string_array(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Array(items)) if items.iter().all(|t| matches!(t, Value::String(_))))
 }
 
-/// `readPolicyDocument(value)`: the parsed document object, or `None` when `value` is not a
-/// well-formed `vm2api-policy-v1` document. Like Node, a missing or null `adopted_reference`
-/// becomes `""` (appended at the end when it was missing).
 pub fn read_policy_document(value: &[u16]) -> Option<Object> {
     if !starts_with(value, &w(PREFIX)) {
         return None;
@@ -49,7 +44,6 @@ pub fn read_policy_document(value: &[u16]) -> Option<Object> {
     {
         return None;
     }
-    // `doc.adopted_reference ||= ''`
     if !doc.get("adopted_reference").is_some_and(Value::truthy) {
         doc.set("adopted_reference", Value::String(Vec::new()));
     }
@@ -70,12 +64,6 @@ pub(crate) fn list_field(doc: &Object, key: &str) -> Vec<JsString> {
     }
 }
 
-/// `mapPolicyDocument(doc, transform)`: every text field passed through `transform`, all other
-/// keys kept in place; returns the JSON text. Node spreads `doc` and overwrites the text fields;
-/// every overwritten key already exists in a document `readPolicyDocument` accepted (the two lists
-/// and `current_user_request` are required, `adopted_reference` is filled in, `assistant_context`
-/// / `tool_evidence` are only mapped when present), so the keys keep `doc`'s order and the object
-/// is built in one pass without first copying the texts it replaces.
 pub fn map_policy_document(
     doc: &Object,
     mut transform: impl FnMut(&[u16]) -> JsString,
@@ -124,7 +112,6 @@ pub fn map_policy_document(
         ("current_user_request", true),
         ("adopted_reference", true),
     ] {
-        // Not reachable for a document `readPolicyDocument` accepted; kept for exactness.
         if required && !doc.has(key) {
             let v = match key {
                 "current_user_request" | "adopted_reference" => Value::String(transform(&[])),

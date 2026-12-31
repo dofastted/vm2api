@@ -11,19 +11,15 @@ const VmBatchBar = lazy(() =>
   import('./vm-batch-bar').then((m) => ({ default: m.VmBatchBar }))
 )
 
-/** 列表页的批量勾选：开关、已选、连选锚点和正在确认的操作。 */
 export function useVmBatch({
   enabled,
   slotById,
   visible,
   orderedIds,
 }: {
-  /** 当前账号能不能批量操作。 */
   enabled: boolean
   slotById: ReadonlyMap<string, Vm>
-  /** 全部筛选结果。 */
   visible: Vm[]
-  /** 屏幕上从上到下的顺序，Shift 连选按它走。 */
   orderedIds: readonly string[]
 }) {
   const [on, setOn] = useState(false)
@@ -122,7 +118,6 @@ export function useVmBatch({
       return next
     })
   }
-  /** 做完的从已选里去掉，失败的留着好重试。 */
   const drop = (ids: readonly string[]) => {
     if (!ids.length) return
     const done = new Set(ids)
@@ -139,7 +134,6 @@ export function useVmBatch({
     enter: () => setOn(true),
     exit,
     clear,
-    /** 勾选状态下才有，传给行和方格。 */
     selection,
     selectedVms,
     hiddenSelectedCount,

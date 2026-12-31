@@ -1,16 +1,9 @@
-//! `normalizeTiers` (quota-tiers.mjs:90), the only routing-config normalizer the scheduler
-//! topology builder reads. Lifted from vm2-panel `routing/config.rs` (tiers section) so vm2-schedcfg
-//! does not depend on the panel crate; output key order is Node's.
-
 use super::js::*;
 use serde_json::{Value, json};
-
-// ------------------------------------------------------------------------------ tiers
 
 const TIER_KEYS: [&str; 3] = ["default", "pro", "max"];
 
 fn tier_default(key: &str) -> (f64, f64, f64, f64) {
-    // (max_concurrency, limit_5h, limit_7d, warn_ratio)
     match key {
         "max" => (
             vm2_core::routing::capacity::STANDARD["anthropic_max"]["max_concurrency"]
@@ -31,7 +24,6 @@ fn tier_default(key: &str) -> (f64, f64, f64, f64) {
     }
 }
 
-/// quota-tiers.mjs:48 `clampRatio`.
 fn clamp_ratio(v: Js<'_>, fb: f64) -> f64 {
     let n = to_number(v);
     if !n.is_finite() {
@@ -48,12 +40,10 @@ fn clamp_capped(v: Js<'_>, fb: f64, cap: f64) -> f64 {
     cap.min(round(n))
 }
 
-/// `a ?? b` over property reads.
 fn coalesce<'a>(a: Js<'a>, b: Js<'a>) -> Js<'a> {
     if is_nullish(a) { b } else { a }
 }
 
-/// quota-tiers.mjs:90 `normalizeTiers(raw)`.
 pub fn normalize_tiers(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| is_objlike(Some(v)));
     let mut out = Obj::new();

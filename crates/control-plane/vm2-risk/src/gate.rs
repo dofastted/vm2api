@@ -1,17 +1,3 @@
-//! The gate steps that read or write risk state, with the Node decision objects field for field.
-//!
-//! Ports:
-//! - core/refusal-guard.mjs:1246 `matchStoredRefusal` (device ban, then exact fingerprint, then
-//!   the MinHash near match) against the [`RiskIndex`].
-//! - protocol/intercept-gate.mjs: `activeCooldownBlock` :449, `storedRefusalBlock` :470, the
-//!   stored-refusal stage :702-717 (own JEV/regex block memories ignored), the auto-mode
-//!   classifier hold :588-597, `commitProtocolBlock` :238 (hit / remember / local cooldown ladder /
-//!   timed device ban, and the disposition reported to Sub2), `commitAndStamp` :417,
-//!   `jevPenaltyEnabled` :107 (`KIN_JEV_PENALTY=1`; default off = a JEV or JEV hard-rule finding
-//!   only blocks: no strike, no cooldown, no ban).
-//! - protocol/handle-protocol.mjs: `rememberRefusal` :1284 and `coolUpstreamRefusalDevice` :1238
-//!   (an upstream content refusal: remember the prompt, 30-minute device cooldown).
-
 use crate::copy::{
     Disposition, DispositionInput, ErrorResult, RefusalMatch, gate_verdict, policy_disposition,
     refusal_guard_error, with_policy_disposition,
@@ -38,8 +24,6 @@ use sha2::{Digest, Sha256};
 use vm2_jscompat::json::Value;
 use vm2_review::refusal::is_low_signal_request;
 
-/// The request as the gate sees it (`inbound`, the converted `body` when it differs, lower-cased
-/// `headers` object).
 #[derive(Clone, Copy, Debug)]
 pub struct RequestView<'a> {
     pub inbound: &'a Value,
@@ -48,25 +32,18 @@ pub struct RequestView<'a> {
 }
 
 impl RequestView<'_> {
-    /// `body ?? inbound`.
     pub fn body(&self) -> &Value {
         self.body.unwrap_or(self.inbound)
     }
-    /// `inboundRefusalDeviceId({ inbound, body, headers })`.
     pub fn device_id(&self) -> String {
         inbound_refusal_device_id(self.inbound, self.body, self.headers)
     }
 }
 
-/// `process.env.KIN_JEV_PENALTY === '1'`.
 pub fn jev_penalty_enabled() -> bool {
     std::env::var("KIN_JEV_PENALTY").is_ok_and(|v| v == "1")
 }
 
-/// Configurable rollout switch for strict multi-turn-safe MinHash signature extraction
-/// (`vm2_review::refusal::refusal_prompt_signature_strict`).
-/// Checks `policy.risk_audit.refusal_minhash_strict` when `policy` is provided, falling back to
-/// `KIN_REFUSAL_MINHASH_STRICT=1|true`.
 pub fn refusal_minhash_strict_enabled(policy: Option<&RefusalPolicy>) -> bool {
     if let Some(p) = policy {
         if let Some(Value::Bool(b)) = p.risk_audit.get("refusal_minhash_strict") {
@@ -77,8 +54,6 @@ pub fn refusal_minhash_strict_enabled(policy: Option<&RefusalPolicy>) -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-/// Compute the MinHash prompt signature, using [`crate::fingerprint::refusal_prompt_signature_strict`]
-/// when `strict` is enabled to prevent multi-turn Agent MinHash degradation false positives.
 pub fn compute_refusal_prompt_signature(
     inbound: &Value,
     body: Option<&Value>,
@@ -91,7 +66,6 @@ pub fn compute_refusal_prompt_signature(
     }
 }
 
-/// `sha256Hex(str)`: `''` for an empty string.
 pub fn sha256_hex(text: &str) -> String {
     if text.is_empty() {
         String::new()
@@ -100,7 +74,6 @@ pub fn sha256_hex(text: &str) -> String {
     }
 }
 
-/// The strike identity of a JEV / hard-rule block (`decision.strike`, policy-strike.mjs).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StrikeIdentity {
     pub fingerprint: Option<String>,
@@ -111,19 +84,14 @@ pub struct StrikeIdentity {
     pub session_title: bool,
 }
 
-/// Which Node constructor made a block (fixes the object's key order).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockShape {
-    /// `activeCooldownBlock`.
     Cooldown,
-    /// `storedRefusalBlock`.
     Stored,
-    /// Built elsewhere (distill / hard regex / JEV: R2, R4, R5).
     #[default]
     Other,
 }
 
-/// A blocking gate decision (`{ action: 'block', ... }`), the fields `commitProtocolBlock` reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GateBlock {
     pub shape: BlockShape,
@@ -133,7 +101,6 @@ pub struct GateBlock {
     pub error: Option<ErrorResult>,
     pub error_message: Option<String>,
     pub intercept: String,
-    /// `decision.deviceId` (`''` = none).
     pub device_id: String,
     pub cooldown: Option<CooldownRecord>,
     pub source_request_id: Option<String>,
@@ -150,17 +117,13 @@ pub struct GateBlock {
     pub strike: Option<StrikeIdentity>,
     pub strike_skip: Option<String>,
     pub strike_exempt: Option<String>,
-    /// `decision.rawVerdict?.reason`.
     pub raw_verdict_reason: Option<String>,
-    /// `decision.rawVerdict?.policyAudit?.unavailable === true`.
     pub raw_verdict_unavailable: bool,
     pub document_hash: Option<String>,
-    /// Set by [`commit_and_stamp`].
     pub disposition: Option<Disposition>,
 }
 
 impl GateBlock {
-    /// The Node block object (for `Cooldown` / `Stored` shapes, in constructor key order).
     pub fn to_value(&self) -> Value {
         let error = self
             .error
@@ -202,26 +165,15 @@ impl GateBlock {
     }
 }
 
-/// Options of `matchStoredRefusal`.
 #[derive(Clone, Debug)]
 pub struct MatchOptions {
     pub similarity_enabled: bool,
-    /// Ratio (0.8 – 0.95).
     pub similarity: f64,
     pub device_block_enabled: bool,
-    /// `repo` present (fingerprints consulted).
     pub use_fingerprints: bool,
-    /// `refusalFingerprint(body, inbound)` when the caller already has it.
     pub fingerprint: Option<String>,
 }
 
-/// `matchStoredRefusal(...)`, read-only.
-///
-/// Allowed difference (DIFFERENCES.md R3-1): Node's `repo.get` deletes an expired fingerprint row
-/// only while its 60 s snapshot still holds it (after a reload the row is simply skipped), and
-/// nothing else ever prunes `refusal_guards`. Rust never deletes on lookup — the row is skipped
-/// exactly like Node after a reload; a later `remember` of the same prompt then merges into the
-/// old row as Node does in that case.
 pub fn match_stored_refusal(
     index: &(impl RiskReads + ?Sized),
     req: &RequestView<'_>,
@@ -240,8 +192,7 @@ pub fn match_stored_refusal(
             });
         }
     }
-    // Device enforcement above does not depend on stored prompt guards.
-    // Avoid normalizing the entire request when nothing can match it.
+    // Device enforcement above is independent of stored guards; skip normalizing if empty.
     if !opts.use_fingerprints || !index.has_guard_records() {
         return None;
     }
@@ -281,8 +232,6 @@ pub fn match_stored_refusal(
     })
 }
 
-/// intercept-gate.mjs:449 `activeCooldownBlock`: a running local cooldown on this device (enforce
-/// mode, device blocks on).
 pub fn active_cooldown_block(
     index: &(impl RiskReads + ?Sized),
     enforce_mode: bool,
@@ -311,8 +260,6 @@ pub fn active_cooldown_block(
     })
 }
 
-/// intercept-gate.mjs:470 `storedRefusalBlock(match, requestId, rawDocument)`: a device ban or a
-/// resend of a refused prompt — stopped, never a further offence.
 pub fn stored_refusal_block(
     m: &RefusalMatch,
     request_id: Option<&str>,
@@ -351,15 +298,11 @@ pub fn stored_refusal_block(
     }
 }
 
-/// jev-intercept.mjs:29 `isPolicyBlockMemory(message)`: our own JEV / regex block text.
 pub fn is_policy_block_memory(message: Option<&Value>) -> bool {
     let t = rs(vm2_jscompat::string::trim(&js::string_or_empty(message)));
     t == "请求被协议拦截" || t.starts_with("请求被协议拦截:")
 }
 
-/// intercept-gate.mjs:702-717: stored refusal / device ban match (only when the guard is on).
-/// `raw_document` is only read to build a block (the caller's UTF-8 copy of the whole document is
-/// made on a match, not on every request).
 pub fn stored_refusal_stage(
     index: &(impl RiskReads + ?Sized),
     req: &RequestView<'_>,
@@ -386,8 +329,6 @@ pub fn stored_refusal_stage(
     m.map(|m| stored_refusal_block(&m, request_id, &raw_document()))
 }
 
-/// intercept-gate.mjs:588-597: Claude Code's auto-mode classifier side request only answers to a
-/// running cooldown or device ban (it never starts a strike).
 pub fn classifier_hold(
     index: &(impl RiskReads + ?Sized),
     req: &RequestView<'_>,
@@ -427,8 +368,6 @@ fn opt(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// intercept-gate.mjs:238 `commitProtocolBlock(decision, { repo, devices, cooldowns, policy, requestId })`:
-/// apply the decision's writes and return the disposition actually persisted for the device.
 pub async fn commit_protocol_block(
     writer: &(impl RiskWrites + ?Sized),
     decision: &mut GateBlock,
@@ -628,8 +567,6 @@ pub async fn commit_protocol_block(
     }
 }
 
-/// intercept-gate.mjs:417 `commitAndStamp(decision, ctx)`: commit, fill a missing device id with
-/// the inbound one (report-only), stamp the error body and keep the disposition on the decision.
 pub async fn commit_and_stamp(
     writer: &(impl RiskWrites + ?Sized),
     decision: &mut GateBlock,
@@ -657,40 +594,26 @@ pub async fn commit_and_stamp(
     d
 }
 
-/// Inputs of handle-protocol.mjs:1284 `rememberRefusal`.
 pub struct RememberRefusal<'a> {
     pub req: RequestView<'a>,
-    /// The hop result (`status`, `body`, `stopReason`, `finalState`, `policy.rememberRefusal`,
-    /// `policy.refusalTtlMs`, …).
     pub result: &'a Value,
-    /// `logBag` (`refusal_fingerprint`, `error_message`, `stop_reason`, `error_code`, …).
     pub log_bag: Option<&'a Value>,
     pub request_id: Option<&'a str>,
-    /// `isRefusalGuardEnabled(settings)`.
     pub refusal_enabled: bool,
-    /// `refusalPolicy().device_block_enabled`.
     pub device_block_enabled: bool,
 }
 
-/// What `rememberRefusal` did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RememberRefusalOutcome {
-    /// `logBag.upstream_refusal = true` (a content refusal, independent of the settings).
     pub upstream_refusal: bool,
-    /// The device cooldown this refusal started (`null` otherwise).
     pub disposition: Option<Disposition>,
-    /// The `refusal_guards` key this call wrote, so a later false-positive verdict removes the
-    /// same row (`None` when nothing was written).
     pub guard_fingerprint: Option<String>,
-    /// The cooldown marker this call wrote, so the same verdict can take it back.
     pub cooldown: Option<UpstreamMarkerReceipt>,
 }
 
-/// Default provisional TTL (2h) for heuristic upstream `stop_reason="refusal"` hits so a single
-/// transient false positive does not permanently lock a prompt globally.
+/// Provisional 2h TTL for heuristic upstream refusals to avoid permanent false-positive locks.
 pub const PROVISIONAL_REFUSAL_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 
-/// handle-protocol.mjs:1284 `rememberRefusal(...)`.
 pub async fn remember_refusal(
     writer: &RiskWriter,
     input: &RememberRefusal<'_>,
@@ -781,7 +704,6 @@ pub async fn remember_refusal(
     }
 }
 
-/// handle-protocol.mjs:1238 `coolUpstreamRefusalDevice(deviceId, { fingerprint })`.
 pub async fn cool_upstream_refusal_device(
     writer: &RiskWriter,
     device_id: &str,
@@ -806,7 +728,6 @@ pub async fn cool_upstream_refusal_device(
     Some((disposition, cooled.receipt))
 }
 
-/// `{ kind, deviceId, fingerprint?, score?, row }` as the Node match object (tests / logs).
 pub fn match_value(m: &RefusalMatch) -> Value {
     let mut o = Obj::new()
         .str("kind", &m.kind)

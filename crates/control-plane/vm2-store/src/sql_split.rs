@@ -1,6 +1,3 @@
-//! `splitSqlStatements` from `src/lib/db/pg/sql-compat.mjs:856`: split a migration file on
-//! top-level `;`, skipping quotes, `E''` strings, dollar quoting, line and nested block comments.
-
 use crate::jscompat_local::js_trim;
 
 fn is_ident_cont(c: char) -> bool {
@@ -15,7 +12,6 @@ fn is_tag_cont(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || (c as u32) >= 0x80
 }
 
-/// `^\$(?:[a-zA-Z_\x80-￿][a-zA-Z0-9_\x80-￿]*)?\$` at `chars[i..]`; returns the tag length.
 fn dollar_tag_len(chars: &[char], i: usize) -> Option<usize> {
     if chars.get(i) != Some(&'$') {
         return None;

@@ -1,17 +1,3 @@
-//! Sign in with ChatGPT (SIWC) onboarding for GPT slots: authorization code + PKCE with dynamic
-//! client registration, token rotation and the 7-day keep-alive.
-//!
-//! The protocol part ([`authorization_url`], [`parse_callback`], [`Keys`], [`Tokens`],
-//! [`Failure::from_token_response`]) is adapted from codex-proxy-rs
-//! (<https://github.com/zyycn/codex-proxy-rs>, `backend/crates/providers/openai/src/credential/siwc/`,
-//! added in commit `2bc2aab4c`, taken from the parent of `f287348ed`), licensed under the Apache
-//! License 2.0; see `THIRD_PARTY_NOTICES.txt`. Modified for vm2api: `ring` instead of
-//! `jsonwebtoken`, one credential file per slot, slot exits and explicit pool admission.
-//!
-//! A SIWC token is issued for `https://api.openai.com/v1`, not for the Codex backend. It lives only
-//! in `vms/<id>/siwc-credentials.json`; `vm.codex.siwc` carries metadata without tokens. An
-//! administrator explicitly enables the slot before it enters the OpenAI pool.
-
 use super::CpRoutesState;
 use super::codex_cred_runtime::{
     credential_proxy, normalize_proxy_url, random_b64url_32, sha256_b64url, topology_resync,
@@ -49,7 +35,6 @@ const REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
 const RESOURCE: &str = "https://api.openai.com/v1";
 const SHARING_SCOPE: &str = "chatgpt.tokens.use.direct";
 const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
-/// Client id of the first sign-in; the callback returns the one issued to this installation.
 const BOOTSTRAP_CLIENT: &str = "dynamic_agent_client";
 const DEFAULT_AGENT_NAME: &str = "vm2api";
 const MAX_AGENT_NAME_BYTES: usize = 512;
@@ -59,12 +44,9 @@ const SESSION_TTL_MS: i64 = 10 * 60 * 1000;
 const MAX_SESSIONS: usize = 1000;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const CLOCK_LEEWAY_SEC: i64 = 5;
-/// The refresh token dies 30 days after its last rotation.
 const KEEPALIVE_AFTER_MS: i64 = 7 * 24 * 3600 * 1000;
 
-/// `codex.siwc.refresh_error`: the grant is gone, the user has to sign in again.
 const REAUTH_REQUIRED: &str = "reauth_required";
-/// `codex.siwc.refresh_error`: the last refresh did not get through; the credential is kept.
 const UNAVAILABLE: &str = "unavailable";
 
 pub(super) fn is_siwc_flavor(body: &Value) -> bool {
@@ -74,7 +56,6 @@ pub(super) fn is_siwc_flavor(body: &Value) -> bool {
         .is_some_and(|f| f.trim().eq_ignore_ascii_case("siwc"))
 }
 
-/// An account document of a SIWC sign-in (codex-proxy-rs export or this module's own file).
 pub(super) fn is_siwc_document(doc: &Value) -> bool {
     match doc {
         Value::Object(map) => map.iter().any(|(k, v)| match k.as_str() {
@@ -89,21 +70,14 @@ pub(super) fn is_siwc_document(doc: &Value) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------- protocol
-
-/// Why a token request did not produce a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
-    /// Network, 5xx or an answer that says nothing about the grant.
     Unavailable,
-    /// OpenAI refused the grant, or its identity does not verify.
     Rejected,
-    /// Signed in, but the use of ChatGPT tokens was not granted.
     SharingDisabled,
 }
 
 impl Failure {
-    /// Only a structured OAuth error code ends a grant; never a status or free text.
     fn from_token_response(body: &[u8]) -> Self {
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
             return Self::Unavailable;
@@ -258,7 +232,6 @@ impl Keys {
             .ok_or(Failure::Unavailable)
     }
 
-    /// Verify an ID token issued to `client_id`; `nonce` is known only at sign-in.
     fn verify(
         &self,
         token: &str,
@@ -346,7 +319,6 @@ struct Tokens {
     earliest_refresh_at: Option<Value>,
 }
 
-/// The checked token part of an answer.
 struct Grant {
     token_type: String,
     access_token: String,
@@ -470,21 +442,17 @@ fn host_id(data_dir: &Path) -> std::io::Result<Uuid> {
     }
 }
 
-// ---------------------------------------------------------------------------- runtime
-
 #[derive(Clone)]
 struct Session {
     vm_id: String,
     state: String,
     nonce: String,
     code_verifier: String,
-    /// The saved client id of a re-authorization.
     client_id: Option<String>,
     host_id: Uuid,
     created_at_ms: i64,
 }
 
-/// Sign-ins waiting for their callback, by session id.
 #[derive(Clone, Default)]
 pub(super) struct Sessions(Arc<Mutex<HashMap<String, Session>>>);
 
@@ -525,19 +493,16 @@ impl Default for Endpoints {
     }
 }
 
-/// The account already bound to the slot.
 struct Account {
     client_id: String,
     subject: String,
 }
 
-/// A cheap handle over the shared state of `GatewaySlotCredRuntime`. Every call that spends an
-/// authorization code or a refresh token runs in its own task ([`detached`]): a closed browser tab
-/// must not drop a rotated refresh token between the answer and the file.
 #[derive(Clone)]
 pub(crate) struct SiwcRuntime {
     pub(super) project_root: PathBuf,
     pub(super) vm_store: Arc<VmStore>,
+    pub(super) engine: Arc<scheduler_core::SchedulerEngine>,
     pub(super) routing: Arc<RoutingRuntime>,
     pub(super) gateway_store: Arc<gateway_store::GatewayStore>,
     pub(super) resync_wake: Option<Arc<Notify>>,
@@ -578,13 +543,11 @@ impl SiwcRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))
     }
 
-    /// The slot holds a SIWC account.
     pub(super) fn holds(&self, vm_id: &str) -> bool {
         self.read_vm(vm_id)
             .is_ok_and(|vm| holds_credential(&self.slot_dir(vm_id), &vm))
     }
 
-    /// Codex and SIWC are separate credentials and may coexist on one GPT slot.
     pub(super) fn refuse_codex(&self, vm_id: &str) -> Result<(), CodexCredError> {
         let _ = vm_id;
         Ok(())
@@ -611,7 +574,6 @@ impl SiwcRuntime {
             != Some(false)
     }
 
-    /// Resolve one SIWC request credential without exposing the token to the runtime snapshot.
     pub(crate) async fn inference_credential(
         &self,
         vm_id: &str,
@@ -767,7 +729,6 @@ impl SiwcRuntime {
         }
     }
 
-    /// The account a new sign-in has to match, or `None` for an empty slot.
     fn bound_account(&self, vm_id: &str, vm: &JsObject) -> Result<Option<Account>, CodexCredError> {
         if !vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
             return Err(conflict("SIWC 只能用于 GPT 槽"));
@@ -779,7 +740,6 @@ impl SiwcRuntime {
                 subject: c.subject,
             }));
         }
-        // The file is gone but the record still names the account: only that one may come back.
         let text = |k: &str| {
             record
                 .pointer(&format!("/codex/siwc/{k}"))
@@ -795,7 +755,6 @@ impl SiwcRuntime {
         Some(self.locks.as_ref()?.slot_lock(vm_id).lock_owned().await)
     }
 
-    /// The slot's own exit; a slot without one never falls back to the host network.
     fn http(vm: &JsObject) -> Result<reqwest::Client, CodexCredError> {
         let proxy =
             credential_proxy(&to_serde(&JsValue::Object(vm.clone())))?.ok_or_else(|| {
@@ -968,8 +927,6 @@ impl SiwcRuntime {
             ),
         };
         let http = Self::http(&vm)?;
-        // The keys come first: the code works once, so nothing that can still fail for an unrelated
-        // reason may happen after it is spent.
         let keys = self.fetch_keys(&http).await.map_err(failed)?;
         if self.sessions.0.lock().remove(session_id).is_none() {
             return Err(session_expired());
@@ -1002,7 +959,7 @@ impl SiwcRuntime {
                 "登录的 ChatGPT 账号与该槽已有账号不一致，请先清除凭证",
             ));
         }
-        self.save(
+        let answer = self.save(
             vm_id,
             &Credential {
                 schema_version: SCHEMA_VERSION,
@@ -1020,7 +977,11 @@ impl SiwcRuntime {
                 earliest_refresh_at: grant.earliest_refresh_at,
                 refreshed_at: now_ms,
             },
-        )
+            true,
+        )?;
+        self.engine
+            .clear_identity_drift_after_reauth(format!("codex_vm:{vm_id}").into());
+        Ok(answer)
     }
 
     pub(super) async fn refresh(&self, vm_id: &str) -> Result<Value, CodexCredError> {
@@ -1039,8 +1000,6 @@ impl SiwcRuntime {
         detached(async move { rt.refresh_locked(&vm_id, &seen.refresh_token, force).await }).await
     }
 
-    /// `seen` is the refresh token the caller decided on: a refresh that waited for another one of
-    /// the same slot reports that result instead of rotating again.
     async fn refresh_locked(
         &self,
         vm_id: &str,
@@ -1069,7 +1028,7 @@ impl SiwcRuntime {
         let http = Self::http(&vm)?;
         match self.rotate(&http, cred).await {
             Ok(next) => {
-                let mut out = self.save(vm_id, &next)?;
+                let mut out = self.save(vm_id, &next, false)?;
                 out["refreshed"] = json!(true);
                 Ok(out)
             }
@@ -1118,7 +1077,6 @@ impl SiwcRuntime {
             .await?;
         let now_ms = CpRoutesState::now_ms();
         // From here on the old refresh token is spent: an answer that does not check out cannot be
-        // retried, so every failure is `Rejected`.
         let (id_token, email) = match &tokens.id_token {
             Some(token) => {
                 let id = keys.verify(token, &cred.client_id, None, now_ms / 1000)?;
@@ -1148,9 +1106,12 @@ impl SiwcRuntime {
         })
     }
 
-    /// Tokens to the file first, then the metadata: a crash in between leaves a slot that is still
-    /// recognized as SIWC and signs in again with the same client.
-    fn save(&self, vm_id: &str, cred: &Credential) -> Result<Value, CodexCredError> {
+    fn save(
+        &self,
+        vm_id: &str,
+        cred: &Credential,
+        reauthorized: bool,
+    ) -> Result<Value, CodexCredError> {
         let write = || -> std::io::Result<()> {
             let dir = self.slot_dir(vm_id);
             std::fs::create_dir_all(&dir)?;
@@ -1188,7 +1149,7 @@ impl SiwcRuntime {
                         matches!(
                             *reason,
                             "oauth_revoked" | "subscription_sharing_user_not_eligible"
-                        )
+                        ) || (reauthorized && *reason == "identity_drift")
                     });
                 if stop_reason.is_none() {
                     return Patch::Skip;
@@ -1260,8 +1221,6 @@ impl SiwcRuntime {
         })
     }
 
-    /// One pass of `siwc-keepalive`: refresh, one slot at a time, every credential that has not
-    /// rotated for 7 days. Returns `(refreshed, failed)`.
     pub(super) async fn keepalive(
         &self,
         now_ms: i64,
@@ -1331,7 +1290,6 @@ fn session_expired() -> CodexCredError {
     )
 }
 
-/// `(2xx, body)`; transport errors carry no detail, they can quote the proxy URL.
 async fn send(request: reqwest::RequestBuilder) -> Result<(bool, Vec<u8>), Failure> {
     let mut response = request.send().await.map_err(|_| Failure::Unavailable)?;
     let ok = response.status().is_success();

@@ -1,11 +1,3 @@
-//! The Gemini panel on vm2-panel's router: `(method, path) -> MethodRouter` pairs for the panel's
-//! handler registry (P1 `handlers::registry()`), one shared [`GeminiPanel`].
-//!
-//! Integration: `vm2_panel::handlers::registry()` extends with [`handlers`] when a Gemini panel is
-//! configured (the panel's ACL / auth / tenant gate runs before; the Gemini routes only see
-//! authorized callers, as in Node). The terminal WebSocket stays on the panel's own upgrade
-//! handler with [`crate::terminal_ws::GeminiTerminalWs`] as its `WsAttach`.
-
 use crate::answer::PanelAnswer;
 use crate::panel::GeminiPanel;
 use crate::request::{PanelIdentity, PanelRequest};
@@ -20,11 +12,8 @@ use vm2_panel::handlers::RequestMeta;
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
 
-/// Largest body any Gemini route reads (`POST /package`: 2 MiB); a route applies its own
-/// smaller limit through `readBody`.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024 + 1;
 
-/// Renders a handler answer the way the panel's `json()` does.
 pub fn render(answer: PanelAnswer) -> Response {
     let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut res = match &answer.body {
@@ -62,8 +51,6 @@ fn identity_of(ctx: Option<&AuthContext>) -> PanelIdentity {
     }
 }
 
-/// Dispatches a pre-buffered HTTP request into `panel` under the given `method` and `path`
-/// (shared by the Gemini route handlers and `POST /api/panel/vms/package` delegation).
 pub async fn dispatch_buffered(
     panel: &Arc<GeminiPanel>,
     meta: &RequestMeta,
@@ -123,7 +110,6 @@ async fn dispatch(
     .await
 }
 
-/// The 47 HTTP routes of the Gemini group (the terminal WebSocket is the panel's).
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let g = || get(dispatch);
     let p = || post(dispatch);
@@ -302,9 +288,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-/// The Gemini CRAG subscription routes (route table group CRAG/内核, handler: the Gemini panel,
-/// routes.mjs:4151-4237 / :6062-6085). Registered by whoever owns that group's registry (P8 /
-/// integration) next to [`handlers`].
 pub fn crag_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let g = || get(dispatch);
     let p = || post(dispatch);

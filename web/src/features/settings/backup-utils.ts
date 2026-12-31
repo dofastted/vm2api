@@ -21,7 +21,7 @@ export function parseBackupFilename(
       const clean = decoded.replace(/[\\/]/g, '').trim()
       if (clean) return clean
     } catch {
-      // Fallback to plain filename= parsing below.
+      // ignore
     }
   }
   const quoted = /filename\s*=\s*"([^"\r\n]+)"/i.exec(contentDisposition)

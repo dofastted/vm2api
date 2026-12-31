@@ -1,11 +1,3 @@
-//! Per-slot CRAG licenses (`vm/crag-license.mjs`, `vm/kvm-crag-license.mjs`): token
-//! verification ([`token`]), the slot license directory and device keys ([`slot`]), and the
-//! seam the host subscription uses ([`LicenseBackend`]).
-//!
-//! Package trust — which public key / payload key a slot's installed CRAG package carries — is
-//! decided by `verifyCragV2Tree` (wrap-cli-runtime.mjs, not part of this package) and enters
-//! through [`PackageTrust`].
-
 pub mod slot;
 pub mod token;
 
@@ -16,7 +8,6 @@ use std::path::PathBuf;
 
 pub use token::{HostClaims, LicenseError, RosterEntry, SlotLimit};
 
-/// `{ publicKey, keyId, issuerId }` of a trusted package (`trust()` in crag-license.mjs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageAuthority {
     pub public_key: VerifyingKey,
@@ -24,30 +15,24 @@ pub struct PackageAuthority {
     pub issuer_id: String,
 }
 
-/// `cragTargetIds(projectRoot, vm, opts)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetIds {
     pub payload_key_id: String,
     pub issuer_id: String,
 }
 
-/// Package trust (`slotAuthority` / `trust` / `cragV2PackageRoot`).
 pub trait PackageTrust: Send + Sync {
-    /// `slotAuthority(projectRoot, vm, preferInstalled)`; `vm = None` = the host target arch.
     fn slot_authority(
         &self,
         vm: Option<&Value>,
         prefer_installed: bool,
     ) -> Result<PackageAuthority, LicenseError>;
-    /// `trust(projectRoot)` (the downloaded package, no installed tree).
     fn download_authority(&self) -> Result<PackageAuthority, LicenseError> {
         self.slot_authority(None, false)
     }
-    /// `<cragV2PackageRoot(projectRoot)>/manifest.json`, when a package is present.
     fn package_manifest(&self) -> Option<PathBuf>;
 }
 
-/// The public `license` object (`getCragLicense(...).license`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LicenseView(pub Value);
 
@@ -70,7 +55,6 @@ impl LicenseView {
     pub fn expires_at(&self) -> Option<&Value> {
         self.0.get("expires_at")
     }
-    /// `publicFailure(vm, error)`.
     pub fn failure(vm_id: &str, code: &str) -> Self {
         let mut m = Map::new();
         m.insert(
@@ -87,7 +71,6 @@ impl LicenseView {
     }
 }
 
-/// Options of `activateCragSubscriptionBinding`.
 #[derive(Clone, Debug, Default)]
 pub struct ActivateOpts {
     pub seat: Option<u64>,
@@ -96,9 +79,7 @@ pub struct ActivateOpts {
     pub candidate_entitlement: Option<String>,
 }
 
-/// What the host subscription needs from the license layer.
 pub trait LicenseBackend: Send + Sync {
-    /// `verifyCragHostEntitlement(projectRoot, code, hostId, { allowExpired, vm })`.
     fn verify_host_entitlement(
         &self,
         code: &str,
@@ -106,37 +87,28 @@ pub trait LicenseBackend: Send + Sync {
         allow_expired: bool,
         vm: Option<&Value>,
     ) -> Result<HostClaims, LicenseError>;
-    /// `cragTargetIds(projectRoot, vm, { preferInstalled })`.
     fn target_ids(
         &self,
         vm: Option<&Value>,
         prefer_installed: bool,
     ) -> Result<TargetIds, LicenseError>;
-    /// `getCragLicense(projectRoot, vm, { preferInstalled }).license`.
     fn get_license(&self, vm: &Value, prefer_installed: bool) -> LicenseView;
-    /// `prepareCragSubscriptionBinding(projectRoot, vm, { preferInstalled })` → machine code.
     fn prepare_binding(&self, vm: &Value, prefer_installed: bool) -> Result<String, LicenseError>;
-    /// `activateCragSubscriptionBinding(projectRoot, vm, permit, opts)` → license.
     fn activate_binding(
         &self,
         vm: &Value,
         permit: &str,
         opts: &ActivateOpts,
     ) -> Result<LicenseView, LicenseError>;
-    /// `readCragSubscriptionReleaseCandidate(projectRoot, vm, hostId, opts)` → permit digest.
     fn release_candidate(
         &self,
         vm: &Value,
         host_id: Option<&str>,
         prefer_installed: bool,
     ) -> Result<Option<String>, LicenseError>;
-    /// `removeReclaimedCragPermit(projectRoot, vm, digest)`.
     fn remove_reclaimed_permit(&self, vm: &Value, digest: &str) -> CragResult<bool>;
-    /// `hostPackageDigest(projectRoot)`: sha256 of the verified package manifest, read twice
-    /// around a package check (`crag_subscription_host_package_unready` otherwise).
+    /// SHA-256 of the verified package manifest, read twice around the package check (TOCTOU guard).
     fn host_package_digest(&self) -> CragResult<String>;
-    /// `standardEnrollment(projectRoot, ids, strict)`: `deploy/payload.json`'s
-    /// `crag_authorization` when it names exactly these ids, else `{}` (strict: refuse).
     fn standard_enrollment(&self, ids: &TargetIds, strict: bool) -> CragResult<Map<String, Value>>;
 }
 
@@ -146,7 +118,6 @@ impl From<LicenseError> for CragError {
     }
 }
 
-/// `cragLicenseDeniedResult(check)`.
 pub fn denied_result(code: &str, message: &str) -> Value {
     serde_json::json!({
         "ok": false,

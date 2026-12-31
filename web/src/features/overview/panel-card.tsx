@@ -2,10 +2,6 @@ import type { ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
 
-/**
- * 总览页统一的面板壳：标题行（title + meta + 右侧动作）+ 自排内容。
- * 取代此前「一堆同尺寸散卡」的做法——分区标题挂在面板上，说明跟动作走。
- */
 export function PanelCard({
   title,
   meta,
@@ -35,10 +31,6 @@ export function PanelCard({
   )
 }
 
-/**
- * 面板内的指标格。配合 `gap-px bg-border/60` 的网格用：格与格之间露出
- * 1px 底色即 hairline，无需在每格上手排 border。
- */
 export function StatCell({
   label,
   value,

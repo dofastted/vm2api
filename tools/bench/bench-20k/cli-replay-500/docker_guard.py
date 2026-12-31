@@ -12,9 +12,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# A sample stays valid for FRESH_MS after it completes. A cycle shares one
-# deadline, and period plus budget stay below that line. A slow engine answer
-# is used rather than abandoned and requested again every two seconds.
 FRESH_MS = 6000
 PERIOD = 2.0
 CYCLE_BUDGET = 3.9
@@ -36,8 +33,6 @@ class Engine(http.client.HTTPConnection):
         response = self.getresponse()
         data = response.read(8 * 1024 * 1024 + 1)
         if response.status in (404, 409) and "/top?" in path:
-            # May have exited since enumeration. sample() requires a fresh
-            # enumeration to tell that race from an unavailable top endpoint.
             return None
         if response.status != 200 or len(data) > 8 * 1024 * 1024:
             raise ValueError("unavailable Docker process sample")
@@ -124,8 +119,6 @@ def sample(read, compiler, turn, seen=None):
     row.update(count=len(ids), list_ms=int((time.monotonic() - start) * 1000))
     seen.intersection_update(ids)
 
-    # Scan every independent workload every cycle, and first. Stagger known
-    # synthetic fixtures to avoid hundreds of ps invocations per second.
     independent, fixtures = [], []
     for cid, c in zip(ids, containers):
         names = c.get("Names") or []
@@ -212,7 +205,6 @@ def classify(row, now):
     if not row or not 0 <= now - row["t"] <= FRESH_MS:
         return ["docker_unobserved"]
     flags = {"docker:" + job[2] for job in row["jobs"]}
-    # A partial scan can prove a compiler is running, never that none is.
     if "error" in row:
         flags.add("docker_unobserved")
     return sorted(flags)

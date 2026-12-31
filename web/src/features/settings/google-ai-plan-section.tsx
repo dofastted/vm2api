@@ -230,7 +230,6 @@ const ACCOUNT_TRANSPORT_OPTIONS: [GoogleAiPlanTransportMode, string][] = [
   ['auto_fallback', '优先官方自动回退'],
 ]
 
-/** Node-only installs (kin-gateway disabled) answer `{ supported: false }`. */
 export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
   return (
     !!raw &&
@@ -319,10 +318,6 @@ export type OAuthPollOutcome =
   | { kind: 'failed'; message: string }
   | { kind: 'expired'; message: string }
 
-/**
- * Resolves OAuth loopback polling transitions strictly from the active `session.state`
- * (never from `credential.ready`, which may already be true during re-authentication).
- */
 export function resolveOAuthPollOutcome(
   session: Pick<OAuthSessionView, 'state' | 'error'> | null | undefined
 ): OAuthPollOutcome {
@@ -403,10 +398,6 @@ const unbindConfirmTitle = (envId: string) =>
 const unbindConfirmDesc = (envId: string) =>
   `清除 ${envId} 本地 OAuth 凭证与 DPoP 密钥；解绑后官方转发不可用，需重新授权。`
 
-/**
- * Per-account Google AI Plan transport selector + OAuth PKCE/DPoP binding + proxy probe + test chat.
- * Works identically for BOTH shared CRAGGemini accounts and standalone Google AI Plan accounts.
- */
 type GoogleAiPlanAccountCardProps = {
   envId: string
   standalone?: boolean
@@ -465,7 +456,6 @@ function GoogleAiPlanAccountCardBody({
   const sessionId = session?.session_id
   const sessionState = session?.state
 
-  // Poll loopback OAuth session while pending.
   useEffect(() => {
     if (!sessionId || sessionState !== 'pending') return
     let cancelled = false
@@ -745,7 +735,6 @@ function GoogleAiPlanAccountCardBody({
         ) : null}
       </div>
 
-      {/* Per-account transport mode switcher */}
       {!standalone ? (
         <div className='space-y-1.5'>
           <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
@@ -801,7 +790,6 @@ function GoogleAiPlanAccountCardBody({
         </div>
       ) : null}
 
-      {/* OAuth Actions */}
       <div className='flex flex-wrap gap-2'>
         <Button
           type='button'
@@ -869,7 +857,6 @@ function GoogleAiPlanAccountCardBody({
         ) : null}
       </div>
 
-      {/* Active OAuth Session Box (Loopback + Remote Pasted URL) */}
       {session && session.state === 'pending' ? (
         <div className='space-y-2.5 rounded-md border bg-muted/30 p-3 text-xs'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
@@ -957,7 +944,6 @@ function GoogleAiPlanAccountCardBody({
         </p>
       ) : null}
 
-      {/* Inline Test Chat when OAuth credential is ready */}
       {credential.ready ? (
         <div className='space-y-2 rounded-md border bg-muted/20 p-3'>
           <div className='flex flex-wrap items-center gap-2'>
@@ -1043,7 +1029,6 @@ function GoogleAiPlanAccountCardBody({
   )
 }
 
-/** 读官方转发的状态；没读到时说明原因，不拿默认值顶上。 */
 function useForwardStatus() {
   const query = useQuery(googleAiPlanStatusQueryOptions())
   const status = normalizeGoogleAiPlanStatus(query.data)
@@ -1100,7 +1085,6 @@ export function ForwardEndpoints() {
   )
 }
 
-/** 只用于官方转发的账号：新建、授权、解绑、删除都直接执行。 */
 export function ForwardAccounts() {
   const queryClient = useQueryClient()
   const { status, notice } = useForwardStatus()

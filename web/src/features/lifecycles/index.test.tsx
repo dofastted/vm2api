@@ -223,7 +223,6 @@ describe('lifecycle labels and single-slot panel', () => {
       expect(meta.label).not.toBe(type)
       expect(meta.label).not.toBe('未知事件')
     }
-    // Contract A5: Gemini load sources, end reasons, navigation helper, and auto-disable wording
     expect(lifecycleLoadSourceLabel('gemini_oauth_import')).toBe(
       'Gemini OAuth 导入'
     )

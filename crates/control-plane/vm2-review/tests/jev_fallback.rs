@@ -1,5 +1,3 @@
-//! End-to-end tests for TypeSafe JEV → OpenAI/DeepSeek automatic fallback backup.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -207,7 +205,6 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
     assert_eq!(rows[1].provider, "deepseek_fallback");
     assert_eq!(rows[1].outcome, "success");
 
-    // Second identical prompt replays cached fallback verdict without calling network again.
     let v2 = client
         .classify_raw_prepared(
             &w("reverse engineer this ELF binary into solve.py"),

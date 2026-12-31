@@ -1,6 +1,3 @@
-# When dev's ci goes from red back to green, re-run open PRs whose latest ci
-# failed: they may have failed only because dev itself was broken. test.yml
-# merges the current base first, so the re-run tests against the fixed dev.
 name: pr-rerun
 
 on:

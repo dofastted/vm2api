@@ -1,7 +1,3 @@
-//! protocol/session-title-request.mjs: exact recognition of the Claude Code / Claude Desktop
-//! session-title side requests (`sessionTitleDescription` :62, `isSessionTitleRequest` :95,
-//! `sessionTitleReviewSource` :107).
-
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{
@@ -13,7 +9,6 @@ use crate::node_consts::session_title_request::{
     SDK_SYSTEM, TITLE_PREFIX, TITLE_SUFFIX, TITLE_SYSTEM,
 };
 
-/// :32 `textOnly`: a string, or an array made only of `{type:'text', text:string}` blocks.
 fn text_only(value: Option<&Value>) -> Option<JsString> {
     match value {
         Some(Value::String(s)) => Some(s.clone()),
@@ -54,7 +49,6 @@ fn single_user_text(body: &Value) -> Option<JsString> {
     text_only(messages[0].get("content"))
 }
 
-/// :38 `cliTitleDescription`.
 fn cli_title_description(body: &Value, system: &[u16]) -> Option<JsString> {
     let without_billing = BILLING_ANY.replace(system, &[]);
     let identity = [CLI_IDENTITY, SDK_SYSTEM];
@@ -74,7 +68,6 @@ fn cli_title_description(body: &Value, system: &[u16]) -> Option<JsString> {
     if !starts_with(&text, &open) || !ends_with(&text, &suffix) {
         return None;
     }
-    // `text.slice(open.length, -suffix.length)`: empty when they overlap.
     let description = if text.len() >= open.len() + suffix.len() {
         text[open.len()..text.len() - suffix.len()].to_vec()
     } else {
@@ -86,7 +79,6 @@ fn cli_title_description(body: &Value, system: &[u16]) -> Option<JsString> {
     Some(description)
 }
 
-/// :62 `sessionTitleDescription(body)`: the user's own words inside a recognized title request.
 pub fn session_title_description(body: Option<&Value>) -> Option<JsString> {
     let body = body.filter(|b| b.is_object_like())?;
     if ["input", "instructions", "developer", "prompt", "suffix"]
@@ -137,12 +129,10 @@ pub fn session_title_description(body: Option<&Value>) -> Option<JsString> {
     Some(description)
 }
 
-/// :95 `isSessionTitleRequest`.
 pub fn is_session_title_request(body: Option<&Value>) -> bool {
     session_title_description(body).is_some()
 }
 
-/// :107 `sessionTitleReviewSource(body)`: `{ messages: [{ role: 'user', content }], model? }`.
 pub fn session_title_review_source(body: Option<&Value>) -> Option<Value> {
     let description = session_title_description(body)?;
     let mut message = Object::new();

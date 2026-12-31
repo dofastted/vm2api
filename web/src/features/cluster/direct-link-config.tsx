@@ -11,11 +11,9 @@ import { directLinkText } from './model'
 import { CLUSTER_NODES_KEY } from './queries'
 
 const DEFAULT_PORT = 7790
-// 只用来预填：SSH 地址本身是 IP 时直接沿用，主机名留空让人填（服务端只收 IP）。
 const looksLikeIp = (s: string) =>
   /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || s.includes(':')
 
-/** 槽位流量经 TLS 直连节点上的 kin-slot-gate，每个请求一条 TCP；不通时自动走 SSH。 */
 export function DirectLinkConfig({ node }: { node: ClusterApiNode }) {
   if (node.platform === 'darwin') {
     return (

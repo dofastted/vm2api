@@ -49,7 +49,6 @@ import { userVmDirectoryQueryOptions } from '@/features/users/queries'
 import { roleLabel } from '@/features/users/role-options'
 import { USER_VM_PAGE_SIZES } from '@/features/users/user-vm-search'
 
-/** VMs shown before a row collapses the rest behind `+N`. */
 export const VM_CHIP_LIMIT = 20
 
 const COARSE_HIT =
@@ -234,7 +233,6 @@ function RoleCell({ row }: { row: UserVmRow }) {
   )
 }
 
-/** One row per user; that user's VMs sit side by side in the last cell. */
 export function UserVmRowsTable({ rows }: { rows: UserVmRow[] }) {
   return (
     <div

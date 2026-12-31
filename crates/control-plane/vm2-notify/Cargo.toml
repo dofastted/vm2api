@@ -7,10 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# No new third-party crates (all already in the workspace / Cargo.lock):
-# - vm2-panel: JS helpers, notify config normalisation, time zones (tz), NotifyService / NotifyBackend.
-# - vm2-monitors: the croner port (`cron::CronSpec`, `next_run`) the report scheduler needs.
-# - vm2-store: notify_deliveries / notify_incident_state (NotifyAuditRepo) for the PG audit store.
 [dependencies]
 async-trait.workspace = true
 parking_lot.workspace = true

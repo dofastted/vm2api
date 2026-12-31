@@ -285,7 +285,7 @@ function createControllableSseStream() {
       try {
         controller?.close()
       } catch {
-        // already closed
+        // ignore
       }
     },
   }
@@ -478,7 +478,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
           hasMore: false,
         }
       }
-      // Snapshot 2: ghost in-flight has already vanished on server
       return {
         logs: [makeRow('log_snap2', '2026-12-19T10:00:05.000Z'), baseRow],
         nextCursor: null,
@@ -499,14 +498,12 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
     })
 
-    // Connection 1 connects and finishes handshake 1
     await flushMicrotasks()
     streams[0].push(': connected\n\n')
     await flushMicrotasks()
     flushRaf()
     expect(hook.current.status).toBe('live')
 
-    // User pauses; connection 1 delivers an in-flight row with cursor 1:1 (buffered, NOT ACKed)
     hook.current.setPaused(true)
     const ghostInFlight = makeRow('live_ghost', '2026-12-19T10:00:04.000Z', {
       statusCode: null,
@@ -516,7 +513,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     streams[0].push(makeSseFrame('1:1', ghostInFlight))
     await flushMicrotasks()
 
-    // Connection 1 drops before 1:1 is ACKed -> reconnects WITHOUT after=
     streams[0].close()
     await flushMicrotasks()
     await vi.advanceTimersByTimeAsync(1000)
@@ -525,13 +521,11 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     expect(paths).toHaveLength(2)
     expect(paths[1]).not.toContain('after=')
 
-    // Connection 2 connects cursorless -> triggers new-generation handshake
     streams[1].push(': connected\n\n')
     const conn2Row = makeRow('log_conn2', '2026-12-19T10:00:10.000Z')
     streams[1].push(makeSseFrame('2:1', conn2Row))
     await flushMicrotasks()
 
-    // Unpause and flush -> ghostInFlight must NOT resurrect; cache must only have gen-2 rows
     hook.current.setPaused(false)
     await vi.advanceTimersByTimeAsync(300)
     flushRaf()
@@ -549,7 +543,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       'req_log_base',
     ])
 
-    // Next reconnect must resume from 2:1 (NEVER stale 1:1)
     streams[1].close()
     await flushMicrotasks()
     await vi.advanceTimersByTimeAsync(1000)
@@ -608,7 +601,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
     })
 
-    // 1. Initial connect -> commit cursor 1:1
     await flushMicrotasks()
     streams[0].push(': connected\n\n')
     await flushMicrotasks()
@@ -626,7 +618,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         ?.pages[0].logs.map((r) => r.requestId)
     ).toContain('req_log_1')
 
-    // 2. Drop -> reconnects with after=1:1 -> server replays 301 rows!
     streams[0].close()
     await flushMicrotasks()
     await vi.advanceTimersByTimeAsync(1000)
@@ -646,16 +637,13 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     streams[1].push(replayChunk)
     await flushMicrotasks()
 
-    // 3. Overflow must actively clear cursor and trigger a single-flight cursorless re-handshake
     await vi.advanceTimersByTimeAsync(1500)
     await flushMicrotasks()
 
     expect(paths.length).toBeGreaterThanOrEqual(3)
     expect(paths[2]).not.toContain('after=')
-    // Single-flight: should NOT spam extra connections while re-handshaking
     expect(paths.length).toBe(3)
 
-    // 4. Cursorless connection completes handshake and receives fresh live row
     streams[2].push(': connected\n\n')
     const postRow = makeRow('log_post_overflow', '2026-12-19T10:30:00.000Z')
     streams[2].push(makeSseFrame('1:500', postRow))
@@ -737,7 +725,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     hook.current.flush()
     flushRaf()
 
-    // Compacted: only 1 ACK invoked (the latest cursor 1:12000), NOT 12,000
     expect(totalAckCalls).toBe(1)
     expect(lastAckedCursor).toBe('1:12000')
     const hotRow = qc
@@ -794,7 +781,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     hook.current.flush()
     expect(rafMap.size).toBeGreaterThan(0)
 
-    // Unmount before rAF executes -> must cancel scheduled rAF and never write cache
     hook.unmount()
     expect(cancelledRafIds.length).toBeGreaterThan(0)
     expect(rafMap.size).toBe(0)
@@ -871,19 +857,16 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       startStream,
     })
 
-    // Trigger page 2 fetch that fails
     await observer.fetchNextPage()
     await flushMicrotasks()
     expect(qc.getQueryState(QUERY_KEY)?.error?.message).toBe(
       'page 2 backend 500'
     )
 
-    // SSE row arrives and commits via setQueryData (TanStack clears query.state.error)
     const sseRow = makeRow('log_sse_keep', '2026-12-19T10:00:20.000Z')
     capturedOnRows([sseRow], '7:1', vi.fn())
     flushRaf()
 
-    // SSE row is kept in cache AND paginationError is separately preserved!
     expect(
       qc
         .getQueryData<
@@ -893,7 +876,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     ).toEqual(['req_log_sse_keep', 'req_log_p1'])
     expect(hook.current.paginationError?.message).toBe('page 2 backend 500')
 
-    // Retry fetchNextPage succeeds -> paginationError clears and both SSE row & page 2 exist
     await observer.fetchNextPage()
     await flushMicrotasks()
     expect(hook.current.paginationError).toBeNull()
@@ -952,7 +934,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
     })
 
-    // 1. Initial connect & commit cursor 1:1
     await flushMicrotasks()
     streams[0].push(': connected\n\n')
     await flushMicrotasks()
@@ -969,7 +950,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         ?.pages[0].logs.map((r) => r.requestId)
     ).toEqual(['req_log_applied', 'req_log_base'])
 
-    // 2. Hide tab; receive an uncommitted frame 1:2 before 30s disconnect
     fakeDoc.visibilityState = 'hidden'
     fakeDoc.dispatch('visibilitychange')
     streams[0].push(
@@ -988,12 +968,9 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         ?.pages[0].logs.map((r) => r.requestId)
     ).toEqual(['req_log_applied', 'req_log_base'])
 
-    // 3. Advance 31s (> HIDDEN_DISCONNECT_MS) so SSE disconnects
     await vi.advanceTimersByTimeAsync(HIDDEN_DISCONNECT_MS + 1000)
     await flushMicrotasks()
 
-    // 4. Return to visible: old uncommitted buffer must NOT flush early, and
-    // reconnect MUST preserve applied cursor 1:1 (not cleared, not 1:2)
     fakeDoc.visibilityState = 'visible'
     fakeDoc.dispatch('visibilitychange')
     await flushMicrotasks()
@@ -1009,7 +986,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     expect(paths).toHaveLength(2)
     expect(paths[1]).toContain('after=1%3A1')
 
-    // 5. Server replays from 1:1 cleanly
     streams[1].push(': connected\n\n')
     streams[1].push(
       makeSseFrame('1:2', makeRow('log_replayed', '2026-12-19T10:00:12.000Z'))
@@ -1063,7 +1039,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     expect(evalRefetch(activeOpts.refetchOnReconnect, populatedQuery)).toBe(
       false
     )
-    // When no cached pages exist yet, initial mount/reconnect fetch is still allowed
     expect(evalRefetch(activeOpts.refetchOnMount, emptyQuery)).toBe(true)
     expect(evalRefetch(activeOpts.refetchOnReconnect, emptyQuery)).toBe(true)
 
@@ -1117,8 +1092,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     })
     expect(subscribedFilters).toEqual([{ model: 'm1' }])
 
-    // Switch filters to m2 while parent snapshotReady still lags at true:
-    // key2 has no cached data yet, so SSE must NOT subscribe prematurely.
     hook.rerender({
       filters: { model: 'm2' },
       queryKey: key2,
@@ -1126,8 +1099,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     })
     expect(subscribedFilters).toEqual([{ model: 'm1' }])
 
-    // Building key2 in QueryCache (emits 'added') must NOT trigger state updates
-    // or subscribe SSE before key2 has data.
     const setExitedSpy = vi.fn()
     const prevRerender = harnessState.onRerender
     harnessState.onRerender = () => {
@@ -1139,7 +1110,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     expect(subscribedFilters).toEqual([{ model: 'm1' }])
     harnessState.onRerender = prevRerender
 
-    // Once key2 receives its first page, SSE subscribes exactly once for m2.
     qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
       key2,
       {
@@ -1198,9 +1168,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       expect(hook.current.status).toBe('live')
       expect(hook.current.pollingFallback).toBe(false)
 
-      // 10s transient network outage: even after consecutive failures emit
-      // transient polling status from live-stream, hook must stay reconnecting
-      // and keep pollingFallback=false until the 45s cumulative threshold.
       onStatus('reconnecting')
       await vi.advanceTimersByTimeAsync(2000)
       onStatus('polling', 'transient:network')
@@ -1208,13 +1175,11 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       expect(hook.current.status).toBe('reconnecting')
       expect(hook.current.pollingFallback).toBe(false)
 
-      // Recovery at 10s returns to live without ever entering polling fallback.
       onStatus('live')
       await vi.advanceTimersByTimeAsync(2000)
       expect(hook.current.status).toBe('live')
       expect(hook.current.pollingFallback).toBe(false)
 
-      // Sustained transient outage past 45s DOES activate pollingFallback.
       onStatus('polling', 'transient:network')
       await vi.advanceTimersByTimeAsync(45_000)
       expect(hook.current.status).toBe('polling')
@@ -1288,7 +1253,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       flushRaf()
       expect(streamOpts.getCursor?.()).toBe('ul-a:2')
 
-      // Enter fallback polling (e.g. 404 or >45s non-live) and run a single-page poll refetch
       streamOpts.onStatus('polling', '日志流端点尚未启用 (404)')
       expect(hook.current.pollingFallback).toBe(true)
 
@@ -1301,7 +1265,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       await refetchPromise
       await vi.advanceTimersByTimeAsync(50)
 
-      // Single-page fallback poll must NOT have restarted SSE or cleared cursor
       expect(startStream).toHaveBeenCalledTimes(1)
       expect(streamOpts.getCursor?.()).toBe('ul-a:2')
 
@@ -1345,17 +1308,14 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         startStream,
       })
 
-      // Accumulate 40s of non-live time
       await vi.advanceTimersByTimeAsync(40_000)
       expect(hook.current.pollingFallback).toBe(false)
 
-      // Explicit resetQueries clears data -> must restart the 45s clock from 0
       void qc.resetQueries({ queryKey: key, exact: true })
       hook.rerender({ snapshotReady: false })
       await vi.advanceTimersByTimeAsync(10_000)
       expect(hook.current.pollingFallback).toBe(false)
 
-      // Only after a full new 45s from the reset (35s more) does fallback engage
       await vi.advanceTimersByTimeAsync(35_000)
       expect(hook.current.pollingFallback).toBe(true)
 
@@ -1462,7 +1422,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
       expect(signals[1]?.aborted ?? false).toBe(false)
       expect(r2.logs[0]?.id).toBe('slow_body')
 
-      // External AbortSignal still cancels cleanly (e.g. explicit reset / filter switch)
       const ac = new AbortController()
       const p3 = fetchUsageLogsPage({}, null, ac.signal).catch(
         (e: unknown) => e
@@ -1534,11 +1493,9 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         fetchSnapshot: async () => freshSnapPage,
       })
 
-      // Start an in-flight fallback poll while in 503 polling fallback
       const pollPromise = observer.refetch()
       await vi.advanceTimersByTimeAsync(10)
 
-      // SSE reconnects and takes ownership -> cancels superseded fallback poll
       streamOpts.onConnected?.({ resumed: false })
       streamOpts.onStatus('live')
       await vi.advanceTimersByTimeAsync(50)
@@ -1551,7 +1508,6 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
           ?.pages[0]?.logs.map((r) => r.id)
       ).toEqual(['log_fresh', 'log_base'])
 
-      // Late superseded poll finally resolves with stale rows -> must NOT overwrite fresh snapshot
       deliverLatePoll({
         logs: [makeRow('log_stale', '2026-12-19T09:59:00.000Z')],
         nextCursor: null,
@@ -1567,10 +1523,8 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
           >(key)
           ?.pages[0]?.logs.map((r) => r.id)
       ).toEqual(['log_fresh', 'log_base'])
-      // TanStack Query v5 must return fetchStatus to idle after cancelling superseded poll
       expect(qc.getQueryState(key)?.fetchStatus).toBe('idle')
 
-      // Subsequent live SSE row must auto-insert immediately (not stay paused/fetching)
       streamOpts.onRows(
         [makeRow('log_live_after_handoff', '2026-12-19T10:02:00.000Z')],
         'e1:10'
@@ -1625,22 +1579,18 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
         startStream,
       })
 
-      // Wait 36s in reconnecting
       await vi.advanceTimersByTimeAsync(36_000)
       expect(hook.current.pollingFallback).toBe(false)
 
-      // Explicit reset + immediate refill within the same commit (snapshotReady stays true)
       qc.removeQueries({ queryKey: key, exact: true })
       qc.setQueryData<
         InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
       >(key, { pages: [page1], pageParams: [null] })
       hook.rerender({ snapshotReady: true })
 
-      // Must NOT fire at old 45s deadline (9s later)
       await vi.advanceTimersByTimeAsync(44_999)
       expect(hook.current.pollingFallback).toBe(false)
 
-      // Must fire at fresh 45s deadline (1ms later) — timer was NOT lost
       await vi.advanceTimersByTimeAsync(1)
       expect(hook.current.pollingFallback).toBe(true)
 

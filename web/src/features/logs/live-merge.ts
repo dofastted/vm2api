@@ -6,40 +6,30 @@ import type {
 } from '@/types/panel-usage-logs'
 import { isCommittedFailure, isInFlightLog, logRowKey } from './log-display'
 
-/** 列表分页单批条数（与 queries.ts 共享，避免循环依赖）。 */
 export const USAGE_LOGS_BATCH_SIZE = 50
 
-/** 实时单页模式下最多保留的行数（超出时以尾行游标锚定裁剪）。 */
 export const MAX_LIVE_ROWS = USAGE_LOGS_BATCH_SIZE * 10
 
-/** 桌面端合帧窗口（一秒最多 4 次 React 提交）。 */
 export const BATCH_WINDOW_MS = 250
 
-/** 移动端合帧窗口（放宽以降低弱设备 CPU 压力）。 */
 export const MOBILE_BATCH_WINDOW_MS = 400
 
-/** 单窗口超过该行数触发高频熔断，暂停逐行插入改走计数提示。 */
 export const BURST_THRESHOLD = 40
 
-/** 暂停/握手/活跃缓冲区默认上限。 */
 export const MAX_PAUSED_BUFFER = 300
 
-/** 页签隐藏超过该时长后断开 SSE 连接，切回时带游标续传。 */
 export const HIDDEN_DISCONNECT_MS = 30_000
 
 export type LiveMergeOptions = {
   maxRows?: number
   allowTrim?: boolean
-  /** 需删除的行键（`req:<requestId>`、`id:<id>` 或裸 `requestId`）。 */
   removeKeys?: readonly string[]
 }
 
 export type LiveSettleKind = 'settle' | 'warn' | 'fail'
 
 export type LiveMergeMeta = {
-  /** 本批新插入的行键（播放淡入 + 入场高亮）。 */
   enteredKeys: string[]
-  /** 本批由在飞转为终态的行键（仅播终态高亮）。 */
   settledKeys: Array<{ key: string; kind: LiveSettleKind }>
 }
 
@@ -47,7 +37,6 @@ export type LiveMergeResult<TPageParam = UsageLogCursor | null> = {
   data: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined
   enteredKeys: string[]
   settledKeys: Array<{ key: string; kind: LiveSettleKind }>
-  /** 极端情况（超过 maxRows 的全量在飞行无法锚定游标）提示上层重拉首页。 */
   needsSnapshotReset?: boolean
 }
 
@@ -58,7 +47,6 @@ function normalizeRemovalKey(raw: string): string {
   return `req:${trimmed}`
 }
 
-/** 仅在单页实时态下移除首页全部在飞行（用于 409 / snapshot_required 时防残留）。 */
 export function removeInFlightLogRows<TPageParam = UsageLogCursor | null>(
   prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined
 ): InfiniteData<UsageLogsBatchResult, TPageParam> | undefined {
@@ -106,7 +94,6 @@ function createdAtMs(row: Pick<UsageLogRow, 'createdAt'>): number {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-/** 比较两行在降序列表中的先后：> 0 表示 `a` 排在 `b` 之前（更新）。 */
 function compareLogOrderDesc(a: UsageLogRow, b: UsageLogRow): number {
   const diff = createdAtMs(a) - createdAtMs(b)
   if (diff !== 0) return diff
@@ -133,7 +120,6 @@ function canBeFetchedViaNextCursor(
   return compareRowToCursorDesc(row, page0.nextCursor) < 0
 }
 
-/** 终态行（inFlight=false）禁止被乱序到达的进行中帧（inFlight=true）回退。 */
 export function shouldPreserveExistingLogRow(
   existing: UsageLogRow,
   incoming: UsageLogRow
@@ -200,7 +186,6 @@ function isFirstPagePartitioned(logs: readonly UsageLogRow[]): boolean {
   return true
 }
 
-/** 将首页按「在飞行（DESC）」+「终态行（DESC）」分区排序；已满足则返回原引用。 */
 export function partitionFirstPageLogs(
   logs: readonly UsageLogRow[]
 ): UsageLogRow[] {
@@ -218,13 +203,6 @@ export function partitionFirstPageLogs(
   return [...inFlight, ...settled]
 }
 
-/**
- * 仅在单页状态（`prev.pages.length === 1`）下将实时批次合入第 1 页：
- * - 非单页或空缓存直接原样返回 `prev`（不跨页写入或去重）；
- * - 按 `requestId`（回退 `id`）upsert，终态行不被乱序在飞帧回退；
- * - 在飞行分区置顶，终态行按 `(createdAt DESC, id DESC)` 有序插入；
- * - 整批无变化返回原引用；超 `maxRows` 时裁剪尾部终态行并锚定 `nextCursor`。
- */
 export function applyLiveLogBatchWithMeta<TPageParam = UsageLogCursor | null>(
   prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined,
   incoming: readonly UsageLogRow[],
@@ -325,7 +303,6 @@ export function applyLiveLogBatchWithMeta<TPageParam = UsageLogCursor | null>(
     if (recordEnter) enteredKeys.push(key)
   }
 
-  // 先处理显式移除键（仅移除本批未被新行覆盖的键）。
   const rawRemoveKeys = options?.removeKeys
   if (rawRemoveKeys && rawRemoveKeys.length > 0) {
     const seen = new Set<string>()

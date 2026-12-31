@@ -1,13 +1,9 @@
-//! The pieces of `src/lib/core/refusal-similarity.mjs` the risk repositories need to compare
-//! stored signatures: `decodeSignature`, `signatureSimilarity`, `gramSimilarity`.
-
 use std::collections::HashSet;
 
 pub const REFUSAL_SIMILARITY: f64 = 0.9;
 pub const SHORT_ASK_SIMILARITY: f64 = 0.8;
 const SLOTS: usize = 128;
 
-/// `Number(part) >>> 0` (ToUint32) for an all-digit string.
 fn to_uint32(digits: &str) -> u32 {
     let n: f64 = digits.parse().unwrap_or(0.0);
     if !n.is_finite() {
@@ -16,7 +12,6 @@ fn to_uint32(digits: &str) -> u32 {
     n.trunc().rem_euclid(4_294_967_296.0) as u32
 }
 
-/// `decodeSignature(raw)`: 128 comma-separated unsigned integers, else `None`.
 pub fn decode_signature(raw: Option<&str>) -> Option<Vec<u32>> {
     let raw = raw?;
     if raw.is_empty() {
@@ -36,7 +31,6 @@ pub fn decode_signature(raw: Option<&str>) -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// `signatureSimilarity(left, right)`: estimated Jaccard.
 pub fn signature_similarity(left: Option<&[u32]>, right: Option<&[u32]>) -> f64 {
     match (left, right) {
         (Some(l), Some(r)) if l.len() == r.len() && !l.is_empty() => {
@@ -47,7 +41,6 @@ pub fn signature_similarity(left: Option<&[u32]>, right: Option<&[u32]>) -> f64 
     }
 }
 
-/// `gramSimilarity(a, b)`: Dice overlap of two `askGrams` strings.
 pub fn gram_similarity(a: Option<&str>, b: Option<&str>) -> f64 {
     let (Some(a), Some(b)) = (a.filter(|s| !s.is_empty()), b.filter(|s| !s.is_empty())) else {
         return 0.0;

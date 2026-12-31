@@ -1,26 +1,5 @@
-//! JavaScript-compatible JSON values.
-//!
-//! Every file the Node control plane hands to a slot (vm.json, kernel.json,
-//! worker.json, credentials.json, …) is `JSON.stringify(x, null, 2)` output, and
-//! the slot side compares bytes, so the Rust control plane has to reproduce the
-//! exact ECMAScript behaviour rather than serde_json's:
-//!
-//! * object key order follows `OrdinaryOwnPropertyKeys`: array-index keys
-//!   (`"0"`..`"4294967294"`, canonical form) first in ascending numeric order,
-//!   then every other key in insertion order; re-assigning an existing key keeps
-//!   its position (`Object.assign` / spread semantics), `delete` shifts;
-//! * numbers are IEEE doubles printed with `Number.prototype.toString`
-//!   (`1e+21`, `1e-7`, `0.000001`, never `5.0`); non-finite numbers print `null`;
-//! * strings escape only `"`, `\`, `\b \f \n \r \t`, other C0 controls as
-//!   lowercase `\u00xx`; `/`, DEL, U+2028/2029 and non-ASCII stay literal;
-//! * `JSON.parse` keeps the first position and the last value of a duplicate key.
-//!
-//! Divergence: a lone UTF-16 surrogate escape (`"\ud800"`) cannot live in a Rust
-//! `String`; the parser maps it to U+FFFD. Node never writes one into slot files.
-
 use std::fmt::Write as _;
 
-/// A parsed or constructed JSON value with JS semantics.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum JsValue {
     #[default]
@@ -32,7 +11,6 @@ pub enum JsValue {
     Object(JsObject),
 }
 
-/// Ordered property bag with ECMAScript enumeration order.
 #[derive(Clone, Debug, Default)]
 pub struct JsObject {
     entries: Vec<(String, JsValue)>,
@@ -46,7 +24,6 @@ impl PartialEq for JsObject {
     }
 }
 
-/// `true` when `key` is an ECMAScript array index (canonical numeric string < 2^32-1).
 pub fn is_array_index(key: &str) -> Option<u32> {
     let bytes = key.as_bytes();
     if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(u8::is_ascii_digit) {
@@ -91,7 +68,6 @@ impl JsObject {
         self.entries.iter().any(|(k, _)| k == key)
     }
 
-    /// `obj[key] = value`: replace in place, otherwise append.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<JsValue>) {
         let key = key.into();
         let value = value.into();
@@ -102,26 +78,22 @@ impl JsObject {
         }
     }
 
-    /// Builder form of [`JsObject::set`].
     pub fn with(mut self, key: impl Into<String>, value: impl Into<JsValue>) -> Self {
         self.set(key, value);
         self
     }
 
-    /// `delete obj[key]` (order of the remaining keys is kept).
     pub fn remove(&mut self, key: &str) -> Option<JsValue> {
         let idx = self.entries.iter().position(|(k, _)| k == key)?;
         Some(self.entries.remove(idx).1)
     }
 
-    /// `Object.assign(this, other)`.
     pub fn assign(&mut self, other: &JsObject) {
         for (k, v) in other.iter() {
             self.set(k.to_string(), v.clone());
         }
     }
 
-    /// Properties in ECMAScript enumeration order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &JsValue)> {
         let mut index_keys: Vec<(u32, usize)> = self
             .entries
@@ -202,12 +174,10 @@ impl JsValue {
         matches!(self, JsValue::Null)
     }
 
-    /// `obj?.key` on any value (non-objects yield `None`).
     pub fn get(&self, key: &str) -> Option<&JsValue> {
         self.as_object().and_then(|o| o.get(key))
     }
 
-    /// JS truthiness.
     pub fn truthy(&self) -> bool {
         match self {
             JsValue::Null => false,
@@ -218,7 +188,6 @@ impl JsValue {
         }
     }
 
-    /// `String(value)` for the primitive cases the control plane relies on.
     pub fn to_js_string(&self) -> String {
         match self {
             JsValue::Null => "null".into(),
@@ -294,10 +263,6 @@ impl<T: Into<JsValue>> From<Option<T>> for JsValue {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Number formatting
-
-/// `Number.prototype.toString()` (radix 10) for a finite or non-finite double.
 pub fn js_number_to_string(x: f64) -> String {
     if x.is_nan() {
         return "NaN".into();
@@ -315,11 +280,8 @@ pub fn js_number_to_string(x: f64) -> String {
     if x < 0.0 {
         return format!("-{}", js_number_to_string(-x));
     }
-    // Rust's `{:e}` gives the shortest round-trip digit count k. When two k-digit
-    // strings are equally close to x, V8 (bignum-dtoa) rounds the last digit to
-    // even while Rust's shortest mode may not; the exact k-digit rounding
-    // (`{:.*e}`, Dragon4 with ties-to-even) is V8's pick whenever it still
-    // round-trips, which it does except at asymmetric power-of-two boundaries.
+    // Prefer exact k-digit Dragon4 rounding (ties-to-even) over shortest `{:e}` to match V8's
+    // bignum-dtoa whenever it still round-trips.
     let shortest = format!("{x:e}");
     let k_digits = shortest
         .split_once('e')
@@ -361,8 +323,6 @@ pub fn js_number_to_string(x: f64) -> String {
     }
 }
 
-/// `Number(string)` (ToNumber on a string): trims JS whitespace, `""` is 0,
-/// accepts decimal, `0x`/`0o`/`0b` and `Infinity`; anything else is NaN.
 pub fn js_string_to_number(s: &str) -> f64 {
     let t = s.trim_matches(is_js_whitespace);
     if t.is_empty() {
@@ -387,7 +347,6 @@ pub fn js_string_to_number(s: &str) -> f64 {
         _ => {}
     }
     let body = t.strip_prefix(['+', '-']).unwrap_or(t);
-    // StrDecimalLiteral: digits [. digits] [e[+-]digits] or .digits
     let valid = {
         let b = body.as_bytes();
         let mut i = 0;
@@ -424,7 +383,6 @@ pub fn js_string_to_number(s: &str) -> f64 {
     t.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// ECMAScript WhiteSpace + LineTerminator (what `String.prototype.trim` strips).
 pub fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
@@ -447,13 +405,9 @@ pub fn is_js_whitespace(c: char) -> bool {
     )
 }
 
-/// `String.prototype.trim`.
 pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_whitespace)
 }
-
-// ---------------------------------------------------------------------------
-// Serialization
 
 fn quote_into(out: &mut String, s: &str) {
     out.push('"');
@@ -545,22 +499,17 @@ fn write_value(out: &mut String, v: &JsValue, gap: &str, indent: &mut String) {
     }
 }
 
-/// `JSON.stringify(v, null, 2)`.
 pub fn stringify_pretty(v: &JsValue) -> String {
     let mut out = String::new();
     write_value(&mut out, v, "  ", &mut String::new());
     out
 }
 
-/// `JSON.stringify(v)`.
 pub fn stringify(v: &JsValue) -> String {
     let mut out = String::new();
     write_value(&mut out, v, "", &mut String::new());
     out
 }
-
-// ---------------------------------------------------------------------------
-// Parsing
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("JSON parse error at byte {pos}: {msg}")]
@@ -651,7 +600,6 @@ impl<'a> Parser<'a> {
             }
         }
         let text = &self.s[start..self.i];
-        // str::parse is correctly rounded, like JSON.parse.
         Ok(JsValue::Number(text.parse::<f64>().unwrap_or(f64::NAN)))
     }
 
@@ -798,7 +746,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// `JSON.parse(text)`.
 pub fn parse(text: &str) -> Result<JsValue, ParseError> {
     let mut p = Parser {
         b: text.as_bytes(),
@@ -814,7 +761,6 @@ pub fn parse(text: &str) -> Result<JsValue, ParseError> {
     Ok(v)
 }
 
-/// Build a [`JsObject`] literal: `js_obj! { "a" => 1, "b" => "x" }`.
 #[macro_export]
 macro_rules! js_obj {
     () => { $crate::slot::jscompat_local::json::JsObject::new() };

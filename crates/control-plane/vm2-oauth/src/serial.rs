@@ -1,16 +1,9 @@
-//! Per-slot serialization of credential operations (`withCredentialRefreshLock`'s local chain,
-//! oauth-credentials.mjs:121). Queue semantics like Node: later callers wait, nobody is refused.
-//!
-//! vm2-slot can route these through its slot actor by implementing [`SlotSerial`]; [`KeyedSerializer`] is the
-//! in-process default.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::OwnedMutexGuard;
 
-/// A held per-slot turn; the next caller runs when it is dropped.
 pub trait SerialTurn: Send {}
 
 #[async_trait]

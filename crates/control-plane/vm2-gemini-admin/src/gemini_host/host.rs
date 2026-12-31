@@ -1,18 +1,3 @@
-//! Gemini host control socket (`/run/vm2api-gemini/control.sock`, Python `gemini-host.py`).
-//!
-//! Protocol: HTTP/1.1 over a Unix socket, `POST /<op>`, JSON body, JSON answer of at most
-//! 16 MiB (high-density deployments with 120+ Gemini environments easily exceed 1.3 MiB on `/list`);
-//! errors are `{code?, message?, stage?}` with a status.
-//!
-//! Two Node clients speak it and both are ported:
-//! - [`HostFlavor::Panel`]: `hostRequest` in routes.mjs:604 — what the panel, the scheduler
-//!   and every background job use in production.
-//! - [`HostFlavor::Standalone`]: `callGeminiHostOp` in host-client.mjs:116 (the dead-slot
-//!   reaper's fallback). Same request bytes, different error mapping.
-//!
-//! Shared: the pre-connect retry `withHostConnectRetry` (host-client.mjs:48) and the
-//! env-payload helpers of `createGeminiHostClient` (host-client.mjs:209-258).
-
 use super::error::{CancelToken, GeminiError};
 use super::host_tables::{is_auth_stage, is_auth_stage_code, is_host_error};
 use super::http1::{self, BodyError};
@@ -25,7 +10,6 @@ use vm2_catalog::gemini_policy::js;
 pub const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 pub const MAX_HOST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CONNECT_RETRY_DELAYS_MS: [u64; 4] = [150, 350, 700, 1000];
-/// How long a broken write still waits for an answer the host sent before closing.
 pub const EARLY_RESPONSE_GRACE: Duration = Duration::from_secs(2);
 
 const FAILURE: &str = "gemini_host_unavailable";
@@ -33,7 +17,6 @@ const PROTOCOL_ERROR: &str = "gemini_host_protocol_error";
 
 macro_rules! host_ops {
     ($($variant:ident => $name:literal),* $(,)?) => {
-        /// The operations the control plane sends to `gemini-host.py` on control.sock.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum HostOp { $($variant),* }
 
@@ -95,7 +78,6 @@ host_ops! {
 }
 
 impl HostOp {
-    /// Request body cap the host enforces before reading (gemini-host.py:13956-13962).
     pub fn max_request_bytes(self) -> usize {
         match self {
             HostOp::Create
@@ -108,7 +90,6 @@ impl HostOp {
         }
     }
 
-    /// Operations the host only serves to uid 0 (`SO_PEERCRED`); vm2d gets 403 like Node.
     pub fn requires_root(self) -> bool {
         matches!(
             self,
@@ -119,20 +100,17 @@ impl HostOp {
         )
     }
 
-    /// routes.mjs:607-612.
     fn panel_timeout_ms(self) -> u64 {
         match self {
             HostOp::Models | HostOp::Refresh => 45_000,
             HostOp::Create | HostOp::Redeem | HostOp::TerminalStart => 60_000,
-            // One onboarding step: an account read, `agy models` or one real turn (host caps
-            // the turn at 75 s and the request socket at 180 s).
+            // Host caps onboarding turns at 75 s and the request socket at 180 s.
             HostOp::OnboardingStep => 150_000,
             _ => 30_000,
         }
     }
 }
 
-/// host-client.mjs:84-89 (`defaultTimeoutFor`).
 fn standalone_timeout_ms(op: &str) -> u64 {
     match op {
         "models" => 40_000,
@@ -144,24 +122,18 @@ fn standalone_timeout_ms(op: &str) -> u64 {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostFlavor {
-    /// routes.mjs `hostRequest` (production).
     #[default]
     Panel,
-    /// host-client.mjs `callGeminiHostOp`.
     Standalone,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct HostCallOptions {
     pub cancel: Option<CancelToken>,
-    /// Transport timeout. Standalone: clamped to 1-120 s like Node. Panel: Node ignores it
-    /// and uses its per-op table; Rust honours it for `usage-probe` only (DIFFERENCES.md).
     pub timeout_ms: Option<f64>,
-    /// Overrides the client's pre-connect retry schedule for this call.
     pub connect_retry_delays_ms: Option<Vec<u64>>,
 }
 
-/// `hostConnectRetryDelaysMs` (host-client.mjs:27): `KIN_GEMINI_HOST_CONNECT_RETRY_MS`.
 pub fn connect_retry_delays_from(raw: Option<&str>) -> Vec<u64> {
     let raw = js::trim(raw.unwrap_or(""));
     if raw.is_empty() {
@@ -184,7 +156,6 @@ pub fn connect_retry_delays_from(raw: Option<&str>) -> Vec<u64> {
     }
 }
 
-/// Node's `setTimeout` treats delays above 2^31-1 ms as 1 ms.
 fn node_timer_ms(ms: u64) -> u64 {
     if ms > 2_147_483_647 { 1 } else { ms }
 }
@@ -202,7 +173,6 @@ pub struct HostClient {
 }
 
 impl HostClient {
-    /// Panel flavour on an explicit socket, retry schedule from the environment.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
@@ -216,8 +186,6 @@ impl HostClient {
         }
     }
 
-    /// `process.env.KIN_GEMINI_HOST_SOCKET ?? '/run/vm2api-gemini/control.sock'` (an empty
-    /// variable stays empty and fails the absolute-path check, as in routes.mjs:2020).
     pub fn from_env() -> Self {
         let path = std::env::var("KIN_GEMINI_HOST_SOCKET")
             .unwrap_or_else(|_| DEFAULT_GEMINI_HOST_SOCKET.to_owned());
@@ -229,8 +197,6 @@ impl HostClient {
         self
     }
 
-    /// Node refuses non linux-x64 (the panel flavour always, standalone without an explicit
-    /// socket). Tests on other hosts turn the check off.
     pub fn with_platform_check(mut self, check: bool) -> Self {
         self.check_platform = check;
         self
@@ -249,7 +215,6 @@ impl HostClient {
         self.flavor
     }
 
-    /// One JSON operation.
     pub async fn call(
         &self,
         op: HostOp,
@@ -259,9 +224,6 @@ impl HostClient {
         self.call_inner(op.name(), Some(op), payload, opts).await
     }
 
-    /// By name, as Node's string-typed callers do. Standalone strips leading slashes and
-    /// rejects an empty name (host-client.mjs:124-125). A name outside the allow-list is
-    /// answered locally the way the host answers it (404 `{}`) without a round trip.
     pub async fn call_named(
         &self,
         op: &str,
@@ -314,7 +276,6 @@ impl HostClient {
             },
         };
         let body = js::stringify(payload);
-        // What the host would answer without reading the body (size cap, then allow-list).
         let local_status = match op {
             Some(op) if body.is_empty() || body.len() > op.max_request_bytes() => Some(400),
             Some(_) => None,
@@ -394,8 +355,6 @@ impl HostClient {
         }
     }
 
-    /// The caller's signal fired: panel maps `ABORT_ERR` like any socket error
-    /// (`gemini_host_timeout`), standalone rejects with the raw `AbortError`.
     fn abort_error(&self) -> GeminiError {
         match self.flavor {
             HostFlavor::Panel => GeminiError::coded("gemini_host_timeout", 503),
@@ -410,7 +369,6 @@ impl HostClient {
         }
     }
 
-    /// `request.once('error')` mapping (routes.mjs:671-680, host-client.mjs:190-202).
     fn socket_error(&self, code: &'static str) -> GeminiError {
         let mapped = match self.flavor {
             HostFlavor::Panel => match code {
@@ -434,7 +392,6 @@ impl HostClient {
         err
     }
 
-    /// Status/body mapping of a complete answer.
     pub fn map_response(&self, op: &str, status: u16, data: &Value) -> Result<(), GeminiError> {
         match self.flavor {
             HostFlavor::Panel => map_panel_response(op, status, data),
@@ -442,7 +399,6 @@ impl HostClient {
         }
     }
 
-    /// `createGeminiHostClient().refreshAccount`.
     pub async fn refresh_account(
         &self,
         id: &str,
@@ -453,7 +409,6 @@ impl HostClient {
         self.call(HostOp::Refresh, &payload, &opts).await
     }
 
-    /// `createGeminiHostClient().pullModels`.
     pub async fn pull_models(
         &self,
         id: &str,
@@ -464,8 +419,6 @@ impl HostClient {
         self.call(HostOp::Models, &payload, &opts).await
     }
 
-    /// `createGeminiHostClient().usageProbe`: payload `timeout_ms` clamped to 5-60 s and a
-    /// transport timeout 5 s longer.
     pub async fn usage_probe(
         &self,
         id: &str,
@@ -477,7 +430,6 @@ impl HostClient {
     }
 }
 
-/// `{ 'Content-Type', 'Content-Length' }` + Node's `Host: localhost`, `Connection: keep-alive`.
 pub fn request_head(op: &str, content_length: usize) -> Vec<u8> {
     http1::encode_head(
         "POST",
@@ -491,7 +443,6 @@ pub fn request_head(op: &str, content_length: usize) -> Vec<u8> {
     )
 }
 
-/// routes.mjs:637-667 — answer mapping of the production (panel) client.
 pub fn map_panel_response(op: &str, status: u16, data: &Value) -> Result<(), GeminiError> {
     let terminal = op.starts_with("terminal-");
     let code = js::prop(Some(data), "code");
@@ -538,7 +489,6 @@ pub fn map_panel_response(op: &str, status: u16, data: &Value) -> Result<(), Gem
     Ok(())
 }
 
-/// The stages host-client.mjs:105 recognises (same set as routes' AUTH_STAGE_MESSAGES).
 pub const KNOWN_HOST_STAGES: &[&str] = &[
     "network_prepare",
     "relay_start",
@@ -550,7 +500,6 @@ pub const KNOWN_HOST_STAGES: &[&str] = &[
     "challenge_wait",
 ];
 
-/// `/^gemini_[a-z0-9_]{1,80}$/`.
 pub fn sanitize_gemini_code(v: Option<&Value>) -> Option<&str> {
     let s = js::str_of(v)?;
     let rest = s.strip_prefix("gemini_")?;
@@ -562,7 +511,6 @@ pub fn sanitize_gemini_code(v: Option<&Value>) -> Option<&str> {
     .then_some(s)
 }
 
-/// host-client.mjs:159-182 — answer mapping of the standalone client.
 pub fn map_standalone_response(status: u16, data: &Value) -> Result<(), GeminiError> {
     if status == 200 {
         return Ok(());
@@ -592,9 +540,6 @@ pub fn map_standalone_response(status: u16, data: &Value) -> Result<(), GeminiEr
     })
 }
 
-/// `withHostConnectRetry` (host-client.mjs:48): retries an attempt whose error carries a
-/// pre-connect `ENOENT`/`ECONNREFUSED` (zero bytes sent) along the delay schedule. A cancel
-/// during the wait rejects with the raw abort; the deadline rethrows the socket error.
 pub async fn with_connect_retry<T, F, Fut>(
     delays_ms: &[u64],
     cancel: Option<&CancelToken>,
@@ -631,7 +576,6 @@ where
     }
 }
 
-/// Arguments of the env-scoped helpers (`{ proxyUrl, egressOptions, timeoutMs }`).
 #[derive(Clone, Debug, Default)]
 pub struct EnvCallArgs {
     pub proxy_url: Option<String>,
@@ -639,7 +583,6 @@ pub struct EnvCallArgs {
     pub timeout_ms: Option<f64>,
 }
 
-/// `buildEnvPayload` (host-client.mjs:209).
 pub fn build_env_payload(
     id: &str,
     args: &EnvCallArgs,
@@ -671,7 +614,6 @@ pub fn build_env_payload(
     Ok(Value::Object(payload))
 }
 
-/// refresh / models: payload without `timeout_ms`, the raw `timeoutMs` as transport option.
 pub fn env_call_refresh_or_models(
     id: &str,
     args: &EnvCallArgs,
@@ -688,7 +630,6 @@ pub fn env_call_refresh_or_models(
     ))
 }
 
-/// usage-probe: payload with the clamped `timeout_ms`, transport `min(120 s, timeout + 5 s)`.
 pub fn env_call_usage_probe(
     id: &str,
     args: &EnvCallArgs,

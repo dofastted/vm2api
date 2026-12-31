@@ -1,16 +1,3 @@
-//! HTTP/1.1 over the slot kernel's Unix socket (`vms/<id>/run/kernel.sock`), lifted out of
-//! vm2-dataplane `kernel::uds` so control-plane callers (credential sync, cancel, health) do not
-//! need vm2-dataplane.
-//!
-//! Modeled on gateway-upstream `crag_uds.rs` (`CragUdsClient` / `CragBodyStream`): a small pool of
-//! keep-alive HTTP/1.1 connections per socket, body frames handed out as `Bytes` (zero copy), an
-//! idle timeout per frame, trailers kept (`x-usage`, `x-model`, `x-stop-reason`,
-//! `x-kin-provider-result`), and a dirty connection dropped on timeout / cancel. No license check
-//! (the slot control plane owns CRAG licensing) and no cluster direct dialer.
-//! go-worker-client.mjs:126 `workerRequest` is the Node side: `content-type: application/json`,
-//! `content-length`, both token headers, a first-byte timer for streams and an overall timer
-//! otherwise, `/internal/v1/cancel` on abort (`cancelOnAbort`, 3 s).
-
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -24,7 +11,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
-/// Transport failure kinds (Node: `worker_timeout`, `ECONNREFUSED`, reset, …).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Connect,
@@ -47,9 +33,6 @@ impl TransportError {
             message: message.into(),
         }
     }
-    /// The Node error `code` this maps to (`error.code || 'worker_transport_error'`). A kernel
-    /// connection that drops is `ECONNRESET` in Node's http client (`socket hang up` before the
-    /// response head, `aborted` mid-body).
     pub fn code(&self) -> &'static str {
         match self.kind {
             TransportKind::FirstByteTimeout | TransportKind::IdleTimeout => "worker_timeout",
@@ -73,7 +56,6 @@ struct Pooled {
 
 type Pool = DashMap<PathBuf, VecDeque<Pooled>>;
 
-/// Pooled kernel client.
 #[derive(Clone)]
 pub struct KernelClient {
     pool: Arc<Pool>,
@@ -93,14 +75,12 @@ impl Default for KernelClient {
     }
 }
 
-/// A response whose body is still on the wire.
 pub struct KernelResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: BodyStream,
 }
 
-/// Streaming body reader with a per-frame idle timeout.
 pub struct BodyStream {
     incoming: Incoming,
     idle: Option<Duration>,
@@ -113,7 +93,6 @@ pub struct BodyStream {
 }
 
 impl BodyStream {
-    /// Next data frame. `None` at the end of the body (trailers are then in [`Self::trailers`]).
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, TransportError>> {
         if self.finished {
             return None;
@@ -148,7 +127,6 @@ impl BodyStream {
                 Some(Err(_)) => {
                     self.finished = true;
                     self.sender = None;
-                    // Node's IncomingMessage on a dropped connection: `aborted` / ECONNRESET.
                     return Some(Err(TransportError::new(TransportKind::Reset, "aborted")));
                 }
                 None => {
@@ -160,7 +138,6 @@ impl BodyStream {
         }
     }
 
-    /// Read the rest of the body (at most `limit` bytes; more → `TooLarge`).
     pub async fn collect(&mut self, limit: usize) -> Result<Bytes, TransportError> {
         let mut out: Vec<u8> = Vec::new();
         while let Some(c) = self.next_chunk().await {
@@ -233,8 +210,6 @@ impl KernelClient {
         Ok(sender)
     }
 
-    /// `POST`/`GET` one request. `first_byte` bounds the wait for the response head (Node
-    /// `timeoutMode: 'first-byte'` / `'overall'`); `idle` bounds the gap between body frames.
     #[allow(clippy::too_many_arguments)]
     pub async fn request(
         &self,
@@ -272,7 +247,6 @@ impl KernelClient {
                 )
             })?,
         }
-        // Node's ClientRequest when the socket closes before the response head.
         .map_err(|_| TransportError::new(TransportKind::Reset, "socket hang up"))?;
         let (parts, incoming) = resp.into_parts();
         Ok(KernelResponse {
@@ -291,8 +265,6 @@ impl KernelClient {
         })
     }
 
-    /// `POST /internal/v1/cancel` (`cancelOnAbort`, 3 s, best effort; body `{request_id[,
-    /// session_id]}`).
     pub async fn cancel(
         &self,
         socket: &Path,
@@ -338,7 +310,6 @@ impl KernelClient {
             })
     }
 
-    /// `GET /internal/health` → parsed JSON.
     pub async fn health(
         &self,
         socket: &Path,
@@ -367,13 +338,11 @@ impl KernelClient {
         Ok(v)
     }
 
-    /// Idle pooled connections for `socket` (tests / metrics).
     pub fn pooled(&self, socket: &Path) -> usize {
         self.pool.get(socket).map(|q| q.len()).unwrap_or(0)
     }
 }
 
-/// `x-kin-internal-token` and the legacy `x-internal-token`.
 pub fn token_headers(token: Option<&str>) -> Vec<(&'static str, String)> {
     match token.filter(|t| !t.is_empty()) {
         Some(t) => vec![

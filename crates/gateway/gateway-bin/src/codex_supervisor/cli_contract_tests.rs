@@ -285,6 +285,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/internal/v1/codex/responses' and mode == 'shared':
+            body = self.read_json_body()
+            ref = body['account']['ref']
+            with state_lock:
+                acct = self.managed(ref)
+                if acct is None:
+                    return
+                if body['options']['installation_id'] != acct['device_id']:
+                    return self.send_err(409, 'account_generation_mismatch', f'account {{ref}}: request installation_id differs from the registered account')
+                return self.send_json(200, {{'ok': True}})
         if path == '/internal/v1/accounts/reconcile' and mode == 'shared':
             body = self.read_json_body()
             if not isinstance(body, dict) or not isinstance(body.get('accounts'), list):
@@ -896,6 +906,44 @@ async fn package_import_credential_goes_through_the_shared_kernel() {
     let doc: Value = serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
     assert_eq!(doc["kin_credential_generation"], json!(1));
     assert_eq!(doc["accounts"][0]["access_token"], json!("at-pkg"));
+
+    let profile = root.join("data/computers/vm-pkg-01");
+    fs::create_dir_all(&profile).unwrap();
+    let new_id = "4c92e628-7087-4714-9851-0a13c670eff1";
+    fs::write(
+        profile.join("computer-profile.json"),
+        json!({"device":{"installation_id":new_id}}).to_string(),
+    )
+    .unwrap();
+    let handle = supervisor
+        .ensure_shared_codex_kernel(&routing)
+        .await
+        .unwrap();
+    let infer = || async {
+        let sent = gateway_upstream::resolve_codex_slot_identity(&root, "vm-pkg-01")
+            .unwrap()
+            .device_id
+            .unwrap();
+        assert_eq!(sent, new_id);
+        codex_uds_json_request(
+            &handle.socket_path,
+            Method::POST,
+            gateway_platform::codex_oauth::CODEX_KERNEL_RESPONSES_PATH,
+            handle.token.as_deref(),
+            Some(&json!({"account":{"ref":"vm-pkg-01"}, "options":{"installation_id":sent}})),
+            Duration::from_secs(3),
+        )
+        .await
+        .status
+    };
+    assert_eq!(infer().await, 409);
+    assert!(
+        supervisor
+            .import_package_credential(&vm, &routing, &test_credential("at-new"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(infer().await, 200);
 
     let mut bad = test_credential("x");
     bad.remove("access_token");

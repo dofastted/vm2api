@@ -1,11 +1,4 @@
 //! Built-in `pelican-bicycle` plugin monitor based on `iwyxdxl/gpttesticu` (MIT).
-//!
-//! Sends the classic "pelican riding a bicycle" SVG 2D animation prompt to OpenAI/Codex slots
-//! (scheduled or manual, full pool or single slot), samples the opening paragraphs/characters,
-//! scores dumbed vs normal keywords, extracts the generated HTML/SVG for sandboxed preview, and
-//! records results in the existing `plugins`, `plugin_slot_states`, and `plugin_runs` tables.
-//!
-//! Observation-only: never alters scheduling restrictions or proxy bindings.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -255,7 +248,6 @@ pub struct KeywordHit {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PelicanJudgeResult {
-    /// `"normal"` | `"degraded"` | `"unknown"`
     pub verdict: &'static str,
     pub dumbed_score: usize,
     pub normal_score: usize,
@@ -280,8 +272,6 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-/// Port of `takeSample` from `iwyxdxl/gpttesticu` (`web/src/lib/judge.ts`).
-/// Operates on Unicode scalar (char) counts to avoid splitting multibyte UTF-8.
 pub fn take_sample(text: &str, paragraphs: usize, max_chars: usize) -> (String, &'static str) {
     let total_chars = text.chars().count();
     let max_byte_end = match text.char_indices().nth(max_chars) {
@@ -347,7 +337,6 @@ fn count_occurrences_ci(haystack_lower: &str, needle: &str) -> usize {
     count
 }
 
-/// Port of `judge` from `iwyxdxl/gpttesticu` (`web/src/lib/judge.ts`).
 pub fn judge_pelican(
     sample: &str,
     dumbed_words: &[String],
@@ -425,7 +414,6 @@ fn rfind_ci(s: &str, needle: &str) -> Option<usize> {
         .rposition(|w| w.eq_ignore_ascii_case(nb))
 }
 
-/// Port of `extractHtml` from `iwyxdxl/gpttesticu` (`web/src/lib/render.ts`).
 pub fn extract_html(text: &str) -> Option<String> {
     if text.trim().is_empty() {
         return None;
@@ -498,7 +486,6 @@ pub fn extract_html(text: &str) -> Option<String> {
     None
 }
 
-/// External world port for [`PelicanBicycleMonitor`].
 pub trait PelicanBicycleWorld: Send + Sync {
     fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>>;
     fn probe_slot_pelican<'a>(
@@ -955,7 +942,7 @@ impl PelicanBicycleMonitor {
                 "pelican-bicycle 正在执行测试，请稍后重试",
             ));
         };
-        // Cleared on drop: the run future is dropped when a client disconnects or a job aborts.
+        // Cleared on drop so client disconnect or job abort never leaves `running` stuck true.
         struct RunningGuard<'a>(&'a AtomicBool);
         impl Drop for RunningGuard<'_> {
             fn drop(&mut self) {

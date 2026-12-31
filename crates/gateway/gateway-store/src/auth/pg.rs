@@ -343,14 +343,13 @@ pub(super) async fn load_api_key_pg_with_schema(
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let read = load_api_key_pg_with_client_schema(&client, lookup, by_id, full_schema);
-    match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await {
-        Ok(record) => record,
-        Err(_) => {
-            crate::db::abandon(client);
-            Err(StoreError::Database("api key read timed out".into()))
-        }
-    }
+    let client = crate::db::InUse::new(client);
+    let read = load_api_key_pg_with_client_schema(&*client, lookup, by_id, full_schema);
+    let record = tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read)
+        .await
+        .map_err(|_| StoreError::Database("api key read timed out".into()))??;
+    drop(client.release());
+    Ok(record)
 }
 
 pub(super) async fn load_api_key_pg_with_client(

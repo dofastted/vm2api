@@ -1,19 +1,3 @@
-//! `POST /api/panel/dataplane` (admin/panel-routes.mjs:5741-5912): the batch data-plane switch.
-//!
-//! With `restart !== false` (the default): every running target is taken under maintenance
-//! first (Node nests `withSlotMaintenance` over all of them, outermost = first id), then
-//! `switchAll` runs — publish every KVM CRAG grant before anything changes
-//! (`projectKvmCragSwitchLicense`), pin inherited selections before the default moves (`all`),
-//! persist the routing default (`all`), then `applySlotPolicyWithRuntimeLocked` per slot with
-//! `{ maintenance, previousRouting, cragLicenseProjected, releaseBinding, bindSubscription }`.
-//! With `restart === false`: seed the slots whose resolved plane changes, persist the routing
-//! or the per-slot selection, then the kernel sync (`runKernelSync`, vm2-slot fleet).
-//!
-//! The per-slot switch is vm2-slot's `apply_slot_policy` (S6b) on the slot's serial queue; the
-//! exit is never touched. Locks: Node takes `withKernelVmLocks` (every target's vm lock in id
-//! order) around the whole operation, then the kernel-sync tail; here each slot's work is a job
-//! on that slot's queue and the whole batch is serialized by a process-wide batch lock.
-
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
@@ -21,43 +5,33 @@ use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;
 use vm2_slot::lifecycle::kernel_switch::{PolicyPatch, PolicyResult, SwitchCtx};
 
-/// The routing side of the switch (`ctx.routingConfig` + `persistRoutingPatch`).
 pub trait RoutingStore: Send + Sync {
     fn get(&self) -> Value;
-    /// `persistRoutingPatch({ inference })` → `Err(message)` when it throws.
     fn persist_inference(&self, inference: Value) -> Result<(), String>;
-    /// `ctx.routingConfig = previous` (rollback after a failed switch before publication).
     fn restore(&self, previous: Value);
 }
 
-/// What the batch needs from the execution layer besides the per-slot switch runtime.
 pub trait DataplaneOps: Send + Sync {
-    /// `projectCragUniversalVm(projectRoot, desired)` → `Err(message)`.
     fn project_crag_license<'a>(
         &'a self,
         desired: &'a Value,
     ) -> vm2_crag::subscription::BoxFut<'a, Result<(), String>>;
-    /// `initializeSlotSeedFiles(projectRoot, desired, slotHost(desired), { routing })` (restart=false path).
     fn initialize_seed<'a>(
         &'a self,
         desired: &'a Value,
         routing: &'a Value,
     ) -> vm2_crag::subscription::BoxFut<'a, Result<(), String>>;
-    /// `checkCragLicense(projectRoot, desired, routing).ok`.
     fn license_ok(&self, desired: &Value, routing: &Value) -> bool;
-    /// `runKernelSync({ ...syncArgs, routingConfig })` → its report.
     fn kernel_sync<'a>(
         &'a self,
         ids: &'a [String],
         routing: &'a Value,
     ) -> vm2_crag::subscription::BoxFut<'a, Value>;
-    /// `isNativeNodeVm(desired)` (macOS native nodes: never in vm2d).
     fn is_native_node(&self, _vm: &Value) -> bool {
         false
     }
 }
 
-/// Which slots (`parseSlotPolicyTargets`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Targets {
     All,
@@ -68,7 +42,6 @@ pub struct DataplaneSwitch {
     pub lifecycle: Arc<SlotLifecycle>,
     pub routing: Arc<dyn RoutingStore>,
     pub ops: Arc<dyn DataplaneOps>,
-    /// One batch at a time (`kernelSyncTail` + `withKernelVmLocks`).
     pub batch_lock: tokio::sync::Mutex<()>,
 }
 
@@ -88,7 +61,6 @@ fn crag_version(vm: &Value, routing: &Value) -> String {
         .to_string()
 }
 
-/// `vmWithSlotPolicyPatch(vm, { dataplane })`.
 fn with_dataplane(vm: &Value, dataplane: &str) -> Value {
     let mut o = match from_serde(vm) {
         JsValue::Object(o) => o,
@@ -107,7 +79,6 @@ fn err(status: u16, code: &str, message: &str) -> (u16, Value) {
     )
 }
 
-/// `panel.ok(data)`.
 fn ok_body(data: Value) -> Value {
     json!({ "ok": true, "data": data })
 }
@@ -116,7 +87,6 @@ fn item(r: &PolicyResult) -> Value {
     let mut o = serde_json::Map::new();
     o.insert("id".into(), json!(r.id));
     o.insert("ok".into(), json!(r.ok));
-    // `code: switched.code, error: switched.error`: `undefined` drops out of the JSON.
     if let Some(c) = &r.code {
         o.insert("code".into(), json!(c));
     }
@@ -153,7 +123,6 @@ impl DataplaneSwitch {
             .map(|r| to_serde(&JsValue::Object(r)))
     }
 
-    /// `kernelSyncIds(project, { ids })`: every slot record, filtered by the explicit ids.
     fn sync_ids(&self, targets: &Targets) -> Vec<String> {
         let all = vm2_slot::vm_file::list_slot_ids(&self.lifecycle.deps.store.vms_dir());
         match targets {
@@ -162,7 +131,6 @@ impl DataplaneSwitch {
         }
     }
 
-    /// `persistSlotEnginePolicy(projectRoot, id, { dataplane })`.
     async fn persist_policy(&self, id: &str, dataplane: &str) -> Result<bool, String> {
         let mut p = JsObject::new();
         p.set("dataplane", dataplane);
@@ -175,7 +143,6 @@ impl DataplaneSwitch {
             .map(|o| o.is_some())
     }
 
-    /// The route body after validation: `(status, body)`.
     pub async fn run(
         &self,
         value: &str,
@@ -210,8 +177,6 @@ impl DataplaneSwitch {
                     return err(400, "remote_unsupported", "CRAG 切核暂不支持 macOS 原生槽");
                 }
             }
-            // Maintenance around every running target, outermost first (Node builds the
-            // `switchAll` wrapper chain from the reversed id list).
             let mut held: Vec<(String, String, Option<JsValue>)> = Vec::new();
             let mut failure: Option<(u16, Value)> = None;
             for id in &ids {
@@ -251,7 +216,6 @@ impl DataplaneSwitch {
                 }
             }
             let out = match failure {
-                // A maintenance step refused: Node returns its result object as the report.
                 Some((_, r)) => (
                     503,
                     ok_body({
@@ -283,7 +247,6 @@ impl DataplaneSwitch {
             }
             return out;
         }
-        // restart === false
         for id in &ids {
             let Some(vm) = self.read(id) else { continue };
             if vm2_slot::kind::is_codex_vm(&from_serde(&vm)) {

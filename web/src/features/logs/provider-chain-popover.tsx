@@ -77,7 +77,6 @@ function attemptMeta(item: ProviderChainItem): string[] {
 
 const ATTEMPT_BTN_CLASS = `relative z-10 flex min-h-6 w-full min-w-0 cursor-help items-center rounded-xs text-left ${LOG_FOCUS_RING}`
 
-/** 单次请求：表格仅展示短编号（带平台色点），邮箱/展示名/ID 放悬停 tooltip。 */
 function SingleAttempt({
   name,
   row,
@@ -170,10 +169,6 @@ function SingleAttempt({
   )
 }
 
-/**
- * 虚拟机单元格 + 决策链 popover（hub `ProviderChainPopover` 的串行重试分支）。
- * vm2api 的每条 request_attempts 都是一次真实上游请求，按 attemptNumber 排序。
- */
 export function ProviderChainPopover({
   row,
   onChainItemClick,
@@ -325,7 +320,6 @@ function MultiplierBadge({ multiplier }: { multiplier: number | null }) {
   )
 }
 
-/** 供应商列：被拦截 chip → 进行中实时节点 → 决策链 + 分组倍率 chip。 */
 export function ProviderCell({
   row,
   onChainItemClick,

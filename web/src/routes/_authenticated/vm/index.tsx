@@ -8,7 +8,6 @@ import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { parsePlatform, type VmPlatform } from '@/features/vm/vm-platform'
 
-// 组件里直接用 Route 会让路由文件单独成块，每个页面都要多下载一次。
 const vmRoute = getRouteApi('/_authenticated/vm/')
 
 const MobileVmPage = lazy(() =>

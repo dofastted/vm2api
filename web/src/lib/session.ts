@@ -14,7 +14,6 @@ export function apiBase(): string {
   if (sameOriginPanel(host)) return ''
   const saved = (localStorage.getItem(LS_BASE) || '').replace(/\/$/, '')
   if (saved) return saved
-  // No saved base: talk to the backend that served this page.
   return ''
 }
 
@@ -52,18 +51,15 @@ function bumpSessionEpoch() {
   for (const listener of panelSessionChangedListeners) listener()
 }
 
-/** Monotonic counter incremented on every login, logout, or session change. */
 export function sessionEpoch(): number {
   return currentSessionEpoch
 }
 
-/** Register handler invoked whenever the panel session token changes or clears. */
 export function onPanelSessionChanged(listener: PanelSessionChangedListener) {
   panelSessionChangedListeners.add(listener)
   return () => panelSessionChangedListeners.delete(listener)
 }
 
-/** Register UI handler: toast + redirect after panel 401 (see panelFetch). */
 export function onPanelSessionExpired(listener: PanelSessionExpiredListener) {
   panelSessionExpiredListeners.add(listener)
   return () => panelSessionExpiredListeners.delete(listener)

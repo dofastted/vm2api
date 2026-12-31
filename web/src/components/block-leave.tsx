@@ -1,7 +1,6 @@
 import { useBlocker } from '@tanstack/react-router'
 import { toast } from 'sonner'
 
-/** 只在写请求在途时挂载：拦住路由跳转、后退和刷新，等结果出来再走。 */
 export function BlockLeave() {
   useBlocker({
     enableBeforeUnload: true,

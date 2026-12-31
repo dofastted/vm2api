@@ -1,7 +1,3 @@
-//! `POST /api/panel/gemini/environments` (routes.mjs:4852-5096) and `POST
-//! /environments/:id/import` (:5487-5762): create an environment (OAuth start or imported OAuth
-//! credentials) and re-import credentials into a replacement environment. API keys are refused.
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use super::proxy::{normalize_explicit_geo, normalize_explicit_ip};
@@ -25,7 +21,6 @@ fn telemetry_mode(v: Option<bool>) -> &'static str {
     }
 }
 
-/// `normalizeExplicitPlatform(raw)`.
 fn explicit_platform(v: Option<&Value>) -> Option<&'static str> {
     match trim(v?.as_str()?).to_lowercase().as_str() {
         "windows" | "win" | "win32" => Some("windows"),
@@ -34,7 +29,6 @@ fn explicit_platform(v: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// Only a single-seat pool requires an unused egress IP.
 pub fn pick_auto_proxy(
     pool: &dyn crate::collab::ProxyPoolView,
     owner: Option<&str>,
@@ -146,7 +140,6 @@ pub fn pick_auto_proxy(
     select(list_for(None), &mut ips).first().map(id_of)
 }
 
-/// `account` for a native identity built from an import.
 fn identity_account(n: Option<&Value>) -> Value {
     let Some(n) = n else {
         return crate::jsv::empty();
@@ -176,7 +169,6 @@ fn identity_account(n: Option<&Value>) -> Value {
 }
 
 impl GeminiPanel {
-    /// `buildNativeIdentity` for a new environment id; `Ok(None)` when no identity is built.
     fn native_identity(&self, candidate: &str, args: Value) -> Result<Option<Value>, PanelError> {
         let Some(i) = self.deps.identity.as_ref() else {
             return Ok(None);
@@ -190,9 +182,6 @@ impl GeminiPanel {
         i.create(candidate, &args).map(Some)
     }
 
-    /// The automatic proxy pick of the create / package-import routes (routes.mjs:4568-4616 /
-    /// :4903-4941): count the host's environments per proxy (or the scheduler's when the host
-    /// list fails), the in-flight reservations and pending seats, then reserve a free seat.
     pub(super) async fn reserve_auto_proxy(
         &self,
         owner: Option<&str>,
@@ -237,7 +226,6 @@ impl GeminiPanel {
                 }
             }
             Err(_) => {
-                // Host list failed: count the scheduler's known environments instead.
                 for env in self.deps.scheduler.list_environments() {
                     if env.get("auth_state").and_then(Value::as_str).map(trim) == Some("disabled") {
                         continue;
@@ -295,8 +283,7 @@ impl GeminiPanel {
                 normalize_explicit_ip(v)
             })
         };
-        // Selection reads the pool without holding reservation locks. A concurrent manual
-        // or automatic create may have claimed the last seat in the meantime.
+        // Pool selection runs unlocked; re-check under lock in case a concurrent create claimed the last seat.
         let mut auto = self.auto_reservations.lock();
         let pending = self.pending_seats.lock();
         let used = active
@@ -315,7 +302,6 @@ impl GeminiPanel {
         Some((picked, reserved_ip))
     }
 
-    /// Drops an automatic proxy reservation (`finally` of the create / import routes).
     pub(super) fn release_auto_proxy(&self, id: Option<&str>, ip: Option<&str>) {
         let mut auto = self.auto_reservations.lock();
         if let Some(r) = id
@@ -330,7 +316,6 @@ impl GeminiPanel {
         }
     }
 
-    /// `POST /api/panel/gemini/environments`.
     pub(super) async fn create_environment(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -653,7 +638,6 @@ impl GeminiPanel {
         Ok(ok(view))
     }
 
-    /// `POST /environments/:id/import`.
     pub(super) async fn import_environment(
         self: &Arc<Self>,
         req: &PanelRequest,

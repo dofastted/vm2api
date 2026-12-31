@@ -1,6 +1,5 @@
 import type { KernelInstallItem, KernelTarget } from './queries'
 
-// Keep this in sync with the backend's default kernel install concurrency.
 const INSTALL_CONCURRENCY = 16
 
 export function createInstallBatch() {

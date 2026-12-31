@@ -1,10 +1,3 @@
-//! Plain KVM machines: a container that runs QEMU on a disk of its own (a named volume).
-//!
-//! The machine is what QEMU makes it: no serial number, model, UUID or MAC is set anywhere, and
-//! there is no way to ask for one. The container has no privilege beyond the mapped `/dev/kvm`;
-//! `assets/plain-kvm/plain-kvm` opens the device as root and hands the descriptor to an ordinary
-//! user, so the device's mode and group on the host do not matter and are never changed.
-
 use super::*;
 use crate::node_images::{build_image, image_present};
 use crate::slot_image::{PayloadData, PayloadFile, write_tar};
@@ -13,43 +6,31 @@ use sha2::{Digest, Sha256};
 use vm2_slot::docker_engine::{ExecSpec, docker_message};
 
 pub(super) const LABEL_OS: &str = "vm2api.machine.os";
-/// The name as the operator gave it: a disk left without its container still says whose it was.
 pub(super) const LABEL_NAME: &str = "vm2api.machine.name";
 const LABEL_CACHE: &str = "vm2api.machine.cache";
 
 const DOCKERFILE: &str = include_str!("../../assets/plain-kvm/Dockerfile");
 pub(super) const SCRIPT: &str = include_str!("../../assets/plain-kvm/plain-kvm");
-/// The runtime's own base image, so probing a host downloads nothing it would not need anyway.
 const PROBE_IMAGE: &str = "debian:13-slim";
 
-/// `<prefix><machine id>`: the volume with a machine's disk.
 pub(super) const VOLUME_PREFIX: &str = "vm2api-machine-";
-/// The verified system images of a host, shared by its machines (each owns a full copy).
 const CACHE_VOLUME: &str = "vm2api-machines-cache";
 const DISK_DIR: &str = "/vm";
 
 const DEVICE: &str = concat!("/dev", "/kvm");
 const SSH: &str = "22/tcp";
-/// Clear of the slots' ports (20000 and up) and of the ephemeral range.
+/// Clear of slot ports (20000+) and the ephemeral range.
 const SSH_PORTS: std::ops::Range<u32> = 12_200..13_000;
-/// What QEMU itself needs on top of the guest's memory.
 const OVERHEAD_MB: f64 = 256.0;
-/// How long a guest has to shut down before it is cut off.
 const STOP_SECONDS: u32 = 90;
-/// What the container ends with when the guest did not shut down in time, whether the script cut it
-/// off or Docker did.
 const CUT_OFF: i64 = 137;
-/// A helper that did not say how it ended: what it worked on may be half done.
 const UNCLEAR: &str = "helper_unclear";
 const GIB: f64 = 1024.0 * MIB;
 const MIN_MEMORY_MB: f64 = 512.0;
 const MIN_DISK_GB: f64 = 5.0;
-/// A stalled download gives up by itself; this only bounds the whole preparation.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a host that can run KVM is not asked again. One that cannot is asked every time.
 const PROBE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Guest figures older than this are not shown (it reports every 5 seconds).
 const GUEST_STALE_SECONDS: f64 = 30.0;
 
 pub(super) struct System {
@@ -59,7 +40,6 @@ pub(super) struct System {
     image_url: &'static str,
 }
 
-/// Official cloud images only; the operator cannot name another address.
 pub(super) const SYSTEMS: [System; 2] = [
     System {
         id: "debian-12",
@@ -75,7 +55,6 @@ pub(super) const SYSTEMS: [System; 2] = [
     },
 ];
 
-/// What the host has, for a virtual machine.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct KvmHost {
     pub totals: HostTotals,
@@ -89,7 +68,6 @@ pub(super) struct KvmSize {
     pub disk_gb: f64,
 }
 
-/// Validates `{ cpus, memory_mb, disk_gb }`; `disk_now` = the disk of an existing machine.
 pub(super) fn kvm_size(
     body: &Value,
     host: &KvmHost,
@@ -122,7 +100,6 @@ pub(super) fn kvm_size(
     })
 }
 
-/// The container's limits: the guest's memory plus QEMU's own.
 fn kvm_limits(size: &KvmSize) -> Map<String, Value> {
     limits(&Size {
         cpus: Some(size.cpus),
@@ -130,12 +107,10 @@ fn kvm_limits(size: &KvmSize) -> Map<String, Value> {
     })
 }
 
-/// The guest's memory, from the container's limit.
 pub(super) fn guest_memory(limit: f64) -> f64 {
     limit - OVERHEAD_MB * MIB
 }
 
-/// Exactly one OpenSSH public key, as `ssh-keygen` prints it.
 pub(super) fn ssh_key(body: &Value) -> ClusterResult<String> {
     const KINDS: [&str; 7] = [
         "ssh-ed25519",
@@ -152,7 +127,6 @@ pub(super) fn ssh_key(body: &Value) -> ClusterResult<String> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(data)
         .unwrap_or_default();
-    // The key's own first field names its kind.
     let named = raw
         .get(..4)
         .map(|n| u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize)
@@ -178,8 +152,6 @@ fn system(body: &Value) -> ClusterResult<&'static System> {
         .ok_or_else(|| bad("invalid_os", "没有这个系统，请选 Debian 12 或 Ubuntu 24.04"))
 }
 
-/// `vm2api-plain-kvm:<hash of what it is built from>`: a changed runtime is a new image, and the
-/// machines made with the old one keep it.
 fn runtime_image() -> String {
     let mut h = Sha256::new();
     h.update(DOCKERFILE);
@@ -196,7 +168,6 @@ fn device() -> Value {
     json!([{ "PathOnHost": DEVICE, "PathInContainer": DEVICE, "CgroupPermissions": "rw" }])
 }
 
-/// The create request of a KVM machine. Name and extra ports go through the cluster page's checks.
 pub(super) fn kvm_spec(
     id: &str,
     body: &Value,
@@ -240,12 +211,11 @@ pub(super) fn kvm_spec(
     let host = &mut spec.body["HostConfig"];
     host["Devices"] = device();
     host["CapDrop"] = json!(["ALL"]);
-    // Only to become the ordinary user QEMU runs as.
+    // Only to drop privileges to the ordinary user QEMU runs as.
     host["CapAdd"] = json!(["SETUID", "SETGID"]);
     host["SecurityOpt"] = json!(["no-new-privileges"]);
-    // The machine reads its size from its own cgroup.
+    // The machine reads its limits from its own cgroup.
     host["CgroupnsMode"] = json!("private");
-    // The serial console goes to the log for as long as the machine lives.
     host["LogConfig"] =
         json!({ "Type": "json-file", "Config": { "max-size": "10m", "max-file": "2" } });
     host["Mounts"] = json!([volume_mount(id, &labels)]);
@@ -256,8 +226,6 @@ pub(super) fn kvm_spec(
     Ok(spec)
 }
 
-/// A helper on a machine's disk (`prepare` / `grow`): an ordinary user, no device, no capability.
-/// Only `prepare` gets the shared images.
 fn helper_body(image: &str, id: &str, command: &str, env: Vec<String>) -> Value {
     let mut mounts = vec![json!({
         "Type": "volume", "Source": format!("{VOLUME_PREFIX}{id}"), "Target": DISK_DIR,
@@ -277,7 +245,6 @@ fn helper_body(image: &str, id: &str, command: &str, env: Vec<String>) -> Value 
     })
 }
 
-/// What `prepare` needs. cloud-init reads JSON as YAML; the login is the image's own default user.
 fn prepare_env(system: &System, id: &str, name: &str, key: &str, size: &KvmSize) -> Vec<String> {
     let host: String = name
         .to_ascii_lowercase()
@@ -300,8 +267,6 @@ fn prepare_env(system: &System, id: &str, name: &str, key: &str, size: &KvmSize)
     ]
 }
 
-/// The output of `plain-kvm status`: whether SSH answers, and the bytes the guest itself says are
-/// available. `None` = not known.
 pub(super) fn guest_status(text: &str) -> (Option<bool>, Option<f64>) {
     let docs: Vec<Value> = text
         .lines()
@@ -313,7 +278,7 @@ pub(super) fn guest_status(text: &str) -> (Option<bool>, Option<f64>) {
     let free = docs.iter().find_map(|d| {
         let r = d.get("return")?;
         let at = r.get("last-update")?.as_f64()?;
-        // The balloon's "not reported" is the largest u64.
+        // QEMU balloon uses u64::MAX to mean "not reported".
         let free = r.pointer("/stats/stat-available-memory")?.as_u64()?;
         (at > 0.0 && now? - at <= GUEST_STALE_SECONDS && free != u64::MAX).then_some(free as f64)
     });
@@ -324,8 +289,6 @@ fn unavailable(reason: impl Into<String>) -> ClusterError {
     ClusterError::new(409, "kvm_unavailable", reason)
 }
 
-/// Whether this host can run a KVM machine, and what it has. The answer comes from a container
-/// with the device mapped, the way a machine will use it — not from the panel's own access.
 async fn kvm_host(docker: &HostEngine) -> ClusterResult<KvmHost> {
     let info = docker_info(docker).await?;
     let arch = info.get("arch").and_then(Value::as_str).unwrap_or("");
@@ -341,7 +304,7 @@ async fn kvm_host(docker: &HostEngine) -> ClusterResult<KvmHost> {
     }
     let totals = totals_of(&info)?;
     ensure_image(docker, PROBE_IMAGE, &mut |_| {}).await?;
-    // Its own task: a closed page must not leave the probe's container behind.
+    // Detached task so a dropped request cannot orphan the probe container.
     let docker = docker.clone();
     let disk_bytes = tokio::spawn(async move { probe(&docker).await })
         .await
@@ -349,7 +312,6 @@ async fn kvm_host(docker: &HostEngine) -> ClusterResult<KvmHost> {
     Ok(KvmHost { totals, disk_bytes })
 }
 
-/// Opens `/dev/kvm` in a throwaway container; → the size of the filesystem Docker lives on.
 async fn probe(docker: &HostEngine) -> ClusterResult<f64> {
     let script = format!("exec 3<>{DEVICE} && df -B1 --output=size / | tail -n1");
     let body = json!({
@@ -377,10 +339,6 @@ async fn probe(docker: &HostEngine) -> ClusterResult<f64> {
         .ok_or_else(|| ClusterError::new(502, "docker_api_error", "读不到宿主机的磁盘总量"))
 }
 
-/// Runs a throwaway container to its end and removes it in every case → its exit code and last
-/// lines. `on_lines` sees the output while it runs. A read of its state that fails is tried again
-/// until `timeout`: it may be in the middle of writing a disk. The error is [`UNCLEAR`] when it
-/// started, or may have, and its end was not seen.
 async fn run_helper(
     docker: &HostEngine,
     body: &Value,
@@ -414,7 +372,7 @@ async fn run_helper(
                     continue;
                 }
             };
-            // Read after the state: a finished container's output is complete.
+            // Read logs after inspecting state so a finished container's output is complete.
             let lines = last_lines(docker, &id, 20, Some(false)).await;
             on_lines(&lines);
             if doc.pointer("/State/Running").and_then(Value::as_bool) != Some(true) {
@@ -432,7 +390,6 @@ async fn run_helper(
     out
 }
 
-/// `prepare` / `grow` on a machine's disk, with its `@step` lines as the job's step.
 async fn disk_job(docker: &HostEngine, body: &Value, step: &Step) -> ClusterResult<()> {
     let show = step.clone();
     let (code, lines) = run_helper(docker, body, PREPARE_TIMEOUT, &mut |lines| {
@@ -450,15 +407,13 @@ async fn disk_job(docker: &HostEngine, body: &Value, step: &Step) -> ClusterResu
         .find_map(|l| l.strip_prefix("@fail "))
         .or(lines.last().map(String::as_str))
         .unwrap_or("没有说明原因");
-    // The script's own `fail` ends with 1. Anything else (killed, say) cut it short somewhere.
+    // Helper script exits 1 on explicit fail; other codes mean interrupted/unclear disk state.
     Err(match code {
         1 => ClusterError::new(502, "machine_disk_failed", why),
         _ => ClusterError::new(502, UNCLEAR, format!("{why}（退出码 {code}）")),
     })
 }
 
-/// Refuses a volume that only has the name of the shared image cache. None yet is fine: the
-/// helper's mount makes it, with the label.
 async fn own_cache(docker: &HostEngine) -> ClusterResult<()> {
     match volume(docker, CACHE_VOLUME).await? {
         Some(doc) if label(&doc, LABEL_CACHE) != Some("1") => Err(ClusterError::new(
@@ -475,7 +430,6 @@ async fn own_cache(docker: &HostEngine) -> ClusterResult<()> {
 async fn ensure_runtime(docker: &HostEngine, lock: &BuildLock, step: &Step) -> ClusterResult<()> {
     step.set("检查 KVM 运行环境");
     let tag = runtime_image();
-    // Two first machines at once build it once.
     let _one = lock.lock().await;
     if image_present(docker, &tag).await? {
         return Ok(());
@@ -493,7 +447,6 @@ async fn ensure_runtime(docker: &HostEngine, lock: &BuildLock, step: &Step) -> C
     let mut tar = Vec::new();
     write_tar(&files, 0, &mut tar).await?;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    // The channel holds one piece: this never waits.
     let _ = tx.send(Ok(tar)).await;
     drop(tx);
     build_image(docker, &tag, rx, &mut |_| {}).await
@@ -514,7 +467,6 @@ pub(super) fn ssh_port(inspect: &Value) -> Option<u32> {
     inspect.pointer(path)?.as_str()?.parse().ok()
 }
 
-/// A port for SSH nobody has: not published now, and not kept by a machine that is switched off.
 async fn free_port(docker: &HostEngine, taken: &[u32]) -> ClusterResult<u32> {
     let all = docker_json(docker, "/containers/json?all=1", LIST_TIMEOUT).await?;
     let all = all.as_ref().map(to_serde).unwrap_or(Value::Null);
@@ -542,7 +494,6 @@ async fn free_port(docker: &HostEngine, taken: &[u32]) -> ClusterResult<u32> {
         .ok_or_else(|| ClusterError::new(409, "no_free_port", "没有空闲的 SSH 端口了"))
 }
 
-/// The disk's size in GB, from the note next to it (readable whether or not the machine runs).
 pub(super) async fn disk_gb(docker: &HostEngine, container: &str) -> Option<f64> {
     let path = format!(
         "/containers/{}/archive?path={DISK_DIR}/disk-gb",
@@ -552,7 +503,6 @@ pub(super) async fn disk_gb(docker: &HostEngine, container: &str) -> Option<f64>
         .request("GET", &path, None, INSPECT_TIMEOUT)
         .await
         .ok()?;
-    // A tar with one small file: its header, then the digits.
     let digits = res.body.get(512..).filter(|_| res.status == 200)?;
     let text: String = digits
         .iter()
@@ -562,14 +512,13 @@ pub(super) async fn disk_gb(docker: &HostEngine, container: &str) -> Option<f64>
     text.parse().ok()
 }
 
-/// Asks the machine itself: whether SSH answers, and how much memory the guest still has.
 pub(super) async fn guest(docker: &HostEngine, id: &str) -> (Option<bool>, Option<f64>) {
     let spec = ExecSpec {
         cmd: vec!["plain-kvm".into(), "status".into()],
         user: "vm".into(),
         ..ExecSpec::default()
     };
-    // Shorter than the whole reading: a guest that hangs does not take the host's figures with it.
+    // Shorter than USAGE_TIMEOUT so a hung guest never drops the host's stats.
     let timeout = USAGE_TIMEOUT - Duration::from_secs(1);
     match docker.exec_capture(id, &spec, timeout, 64 * 1024).await {
         Ok(out) => guest_status(&out.stdout_text()),
@@ -594,7 +543,6 @@ async fn volume(docker: &HostEngine, name: &str) -> ClusterResult<Option<Value>>
     }
 }
 
-/// `None` = already gone. A volume that is not the disk of machine `id` is refused.
 async fn own_volume(docker: &HostEngine, name: &str, id: &str) -> ClusterResult<Option<Value>> {
     let Some(doc) = volume(docker, name).await? else {
         return Ok(None);
@@ -609,7 +557,6 @@ async fn own_volume(docker: &HostEngine, name: &str, id: &str) -> ClusterResult<
     Ok(Some(doc))
 }
 
-/// Deletes a machine's disk after checking once more that it is that machine's.
 pub(super) async fn remove_disk(docker: &HostEngine, name: &str, id: &str) -> ClusterResult<()> {
     if own_volume(docker, name, id).await?.is_none() {
         return Ok(());
@@ -629,7 +576,6 @@ pub(super) async fn remove_disk(docker: &HostEngine, name: &str, id: &str) -> Cl
     }
 }
 
-/// The machines' disks that have no container (a create or delete cut short), as list rows.
 pub(super) async fn stray_disks(docker: &HostEngine, known: &[&str]) -> Vec<Value> {
     let filters = encode_uri_component(&json!({ "label": [LABEL_KIND] }).to_string());
     let path = format!("/volumes?filters={filters}");
@@ -669,7 +615,6 @@ impl Machines {
         Ok(h)
     }
 
-    /// `{ ok, reason, disk_total }`: whether KVM machines can be made on this host.
     pub async fn kvm(&self, host: &str) -> ClusterResult<Value> {
         let docker = self.engine(host).await?;
         match self.kvm_host(host, &docker).await {
@@ -690,7 +635,6 @@ impl Machines {
         let (system, key) = (system(body)?, ssh_key(body)?);
         let size = kvm_size(body, &self.kvm_host(host, &docker).await?, None)?;
         let id = new_id()?;
-        // Everything the operator can get wrong is refused here, before the job starts.
         let wanted = host_ports(&kvm_spec(&id, body, system, &size, 0)?.body);
         let port = free_port(&docker, &wanted).await?;
         let spec = kvm_spec(&id, body, system, &size, port)?;
@@ -707,18 +651,16 @@ impl Machines {
             "create",
             move |step| async move {
                 let made = async {
-                    // First: building the runtime takes minutes.
                     own_cache(&docker).await?;
                     ensure_runtime(&docker, &me.build, &step).await?;
                     step.set("创建机器");
-                    // The container first: from here on a panel restart leaves something the list shows.
+                    // Create container before disk prep so a crash leaves a visible row in the list.
                     let mut cid = create_named(&docker, &spec, &step).await?;
                     let env = prepare_env(system, &jid, &name, &key, &size);
                     let helper = helper_body(&spec.image, &jid, "prepare", env);
                     disk_job(&docker, &helper, &step).await?;
                     let (mut port, mut taken) = (port, wanted);
                     while let Err(e) = first_start(&docker, &cid, &step).await {
-                        // Something outside Docker holds the port we picked: take the next one.
                         let ours =
                             e.code == "port_in_use" && e.message.contains(&format!(" {port} "));
                         if !ours {
@@ -743,8 +685,6 @@ impl Machines {
         )
     }
 
-    /// Shut down, change, start: QEMU takes its size when it starts, and a running guest must not
-    /// have its memory limit pulled from under it.
     pub(super) async fn resize_kvm(
         self: &Arc<Self>,
         host: &str,
@@ -760,8 +700,7 @@ impl Machines {
         let (me, seen) = (self.clone(), body.clone());
         self.machine_job(host, doc, "resize", move |cid, step| async move {
             step.set("正在核对大小");
-            // Another job may have changed the machine since the reads above. From here on none can
-            // start: what this one goes by is read now, before the guest is shut down.
+            // Re-check under the machine job lock before stopping the guest in case another job resized it.
             let doc = me.machine(&docker, &cid).await?;
             check_kvm_current(&docker, &doc, &seen).await?;
             let was_up = doc.pointer("/State/Running").and_then(Value::as_bool) == Some(true);
@@ -773,7 +712,6 @@ impl Machines {
                 if size.disk_gb > now {
                     step.set("正在扩大磁盘");
                     let env = vec![format!("DISK_GB={}", size.disk_gb)];
-                    // The machine's own image: the current one may never have been built here.
                     let image = doc.pointer("/Config/Image").and_then(Value::as_str);
                     let helper = helper_body(image.unwrap_or(""), &id, "grow", env);
                     disk_job(&docker, &helper, &step).await?;
@@ -785,7 +723,7 @@ impl Machines {
             if let Err(e) = &changed
                 && e.is(UNCLEAR)
             {
-                // The disk may be half changed: whether to boot from it is the operator's call.
+                // Disk may be half-grown; do not auto-boot it.
                 return Err(ClusterError::new(
                     e.status,
                     &e.code,
@@ -796,7 +734,6 @@ impl Machines {
                 ));
             }
             if was_up {
-                // Also after a failed change: the machine was running.
                 step.set("正在开机");
                 start(&docker, &cid).await?;
             }
@@ -828,7 +765,6 @@ impl Machines {
                 .remove_container(&cid, true, true)
                 .await
                 .map_err(engine_err)?;
-            // A helper of an interrupted create still holds the disk.
             sweep(&docker, &id).await?;
             match disk {
                 Some(name) => remove_disk(&docker, &name, &id).await,
@@ -837,7 +773,6 @@ impl Machines {
         })
     }
 
-    /// Deletes a disk that has no container any more.
     pub(super) async fn remove_stray(
         self: &Arc<Self>,
         host: &str,
@@ -853,21 +788,18 @@ impl Machines {
         let row = json!({ "Id": name, "Name": title, "Labels": doc.get("Labels") });
         self.machine_job(host, &row, "delete", move |name, step| async move {
             step.set("正在删除");
-            // From here on no other job of this machine can start: what is there now stays.
             for helper in no_machine(&docker, &id).await? {
                 docker
                     .remove_container(&helper, true, true)
                     .await
                     .map_err(engine_err)?;
             }
-            // Without force: Docker refuses while any container still has it.
+            // Remove without force so Docker refuses if any container still mounts the volume.
             remove_disk(&docker, &name, &id).await
         })
     }
 }
 
-/// The helpers left on the disk of machine `id`. Refused while the machine itself is there: the page
-/// that called its disk a leftover is outdated.
 async fn no_machine(docker: &HostEngine, id: &str) -> ClusterResult<Vec<String>> {
     let rows = containers_with(docker, &format!("{LABEL_ID}={id}")).await?;
     let helper = |r: &Value| label(r, LABEL_KIND) == Some(HELPER) && label(r, LABEL_ID) == Some(id);
@@ -883,7 +815,6 @@ async fn no_machine(docker: &HostEngine, id: &str) -> ClusterResult<Vec<String>>
         .collect()
 }
 
-/// [`check_current`] for a KVM machine → its disk in GB.
 async fn check_kvm_current(docker: &HostEngine, doc: &Value, body: &Value) -> ClusterResult<f64> {
     let disk = disk_gb(docker, full_id(doc)?).await.ok_or_else(|| {
         ClusterError::new(502, "docker_api_error", "读不到这台机器现在的磁盘大小")
@@ -896,7 +827,6 @@ async fn check_kvm_current(docker: &HostEngine, doc: &Value, body: &Value) -> Cl
     Ok(disk)
 }
 
-/// A machine whose create was cut short has no usable disk.
 pub(super) fn complete(doc: &Value) -> ClusterResult<()> {
     if doc.pointer("/State/Status").and_then(Value::as_str) == Some("created") {
         return Err(ClusterError::new(
@@ -915,7 +845,6 @@ pub(super) async fn start(docker: &HostEngine, id: &str) -> ClusterResult<()> {
         .map_err(start_error)
 }
 
-/// Asks the guest to shut down; it is cut off only after [`STOP_SECONDS`], and the operator is told.
 pub(super) async fn stop(docker: &HostEngine, id: &str, step: &Step) -> ClusterResult<()> {
     docker
         .container_action(id, "stop", Some(STOP_SECONDS))

@@ -1,15 +1,4 @@
-//! Docker slot cgroup capacity (vm/docker-slot-memory.mjs, 2.0.148.2): the live cgroup counters of a
-//! running Docker slot (`readSlotCgroupStats`), the online memory raise with verify / no-shrink
-//! rollback (`raiseDockerSlotMemory` :190-278, `failAfterUpdate` :101-160) and the online pids raise
-//! (`raiseDockerSlotPids` :353-394), behind vm2-slotjobs' [`CgroupPort`] (slot-capacity-reconciler).
-//!
-//! Every Docker call goes through `slotHost(vm).dockerApi()` = I2's [`DockerHosts`] (local daemon or a
-//! node's daemon over SSH). Results are Node's result objects (serde values) so the golden test can
-//! compare them field by field; [`DockerCgroups`] turns them into the port's [`Raised`].
-//!
-//! Raise-only: memory is never lowered on a running container (a rollback only restores a smaller
-//! *swap* after a failed verify, exactly when Node does), pids only go up. Nothing here recreates,
-//! restarts or stops a container, and nothing touches the slot's exit.
+//! Raise-only: never lower container memory (except swap rollback after failed verify), never recreate/stop.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,18 +15,15 @@ use vm2_slot::vm_file::Patch;
 use vm2_slotjobs::capacity::{CgroupPort, CgroupStats, Raised, format_docker_memory_bytes};
 use vm2_slotjobs::world::{BoxFut, PatchFn, SlotRecords};
 
-/// `execCapture` defaults (cluster/docker-remote.mjs:237).
 pub const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 pub const EXEC_MAX_OUTPUT: usize = 65_536;
 
-/// cgroup v1 "no limit" sentinel (`CGROUP_V1_UNLIMITED`).
 const CGROUP_V1_UNLIMITED: u128 = 9_223_372_036_854_771_712;
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 
 pub const CGROUP_STAT_MARK: &str = "===KIN_CG:";
 pub const CGROUP_STAT_MISSING: &str = "__KIN_CG_MISSING__";
 
-/// `CGROUP_STAT_FILES` (cgroup v2, read inside the container).
 pub const CGROUP_STAT_FILES: [(&str, &str); 5] = [
     ("memEvents", concat!("/sys", "/fs/cgroup/memory.events")),
     ("pidsEvents", concat!("/sys", "/fs/cgroup/pids.events")),
@@ -46,16 +32,6 @@ pub const CGROUP_STAT_FILES: [(&str, &str); 5] = [
     ("memCurrent", concat!("/sys", "/fs/cgroup/memory.current")),
 ];
 
-/// The same five fields on a cgroup v1 host, read inside the container under the per-controller
-/// mounts: `(key, file, controller)`. A v1 host has none of the unified files above, so without
-/// these `readSlotCgroupStats` answers `null` and the capacity reconciler skips every slot
-/// (`stats_unreadable`): the slot keeps its creation-time limits and never reaches its plan
-/// target. Keys carry a `V1` suffix; a field present under both hierarchies is taken from v2.
-/// Docker mounts the container's own controller directory there, but a container that mounts the
-/// host's `/sys/fs/cgroup` (the default on a v1 host: no cgroup namespace) reads the host's (or a
-/// parent's) limits and counters instead. [`read_slot_cgroup_stats`] therefore trusts v1 values
-/// only for the controllers whose mount is the container's own cgroup
-/// ([`v1_controllers_are_own`]).
 const CGROUP_STAT_FILES_V1: [(&str, &str, &str); 5] = [
     (
         "memEventsV1",
@@ -84,13 +60,11 @@ const CGROUP_STAT_FILES_V1: [(&str, &str, &str); 5] = [
     ),
 ];
 
-/// The two files `readContainerCgroupMemoryLimit` tries (v2, then v1).
 pub const CGROUP_MEMORY_LIMIT_FILES: [&str; 2] = [
     concat!("/sys", "/fs/cgroup/memory.max"),
     concat!("/sys", "/fs/cgroup/memory/memory.limit_in_bytes"),
 ];
 
-/// How the container sees its own cgroups: `(section key, file)`.
 const CGROUP_OWNERSHIP_FILES: [(&str, &str); 2] = [
     ("procCgroup", "/proc/self/cgroup"),
     ("procMountinfo", "/proc/self/mountinfo"),
@@ -102,7 +76,6 @@ fn cat_section_script(key: &str, file: &str) -> String {
     )
 }
 
-/// `CGROUP_STAT_SCRIPT`.
 pub fn cgroup_stat_script() -> String {
     CGROUP_STAT_FILES
         .iter()
@@ -116,8 +89,6 @@ pub fn cgroup_stat_script() -> String {
         .join("; ")
 }
 
-/// `/proc/self/cgroup` + `/proc/self/mountinfo` in the same section format, read inside the
-/// container only when a field came from a v1 file.
 pub fn cgroup_ownership_script() -> String {
     CGROUP_OWNERSHIP_FILES
         .iter()
@@ -126,7 +97,6 @@ pub fn cgroup_ownership_script() -> String {
         .join("; ")
 }
 
-/// `parseCgroupMemoryLimit(raw)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MemLimit {
     Unreadable,
@@ -145,7 +115,6 @@ pub fn parse_cgroup_memory_limit(raw: Option<&str>) -> MemLimit {
     if !text.bytes().all(|b| b.is_ascii_digit()) {
         return MemLimit::Unreadable;
     }
-    // BigInt(text) >= CGROUP_V1_UNLIMITED - 1024 → unlimited.
     let digits = text.trim_start_matches('0');
     let big = if digits.len() > 38 {
         None
@@ -166,11 +135,9 @@ pub fn parse_cgroup_memory_limit(raw: Option<&str>) -> MemLimit {
     }
 }
 
-/// `parseCgroupEvents(text)`: `key value` lines with an all-digit value.
 pub fn parse_cgroup_events(text: Option<&str>) -> Vec<(String, f64)> {
     let mut out: Vec<(String, f64)> = Vec::new();
     for line in text.unwrap_or("").split('\n') {
-        // `line.trim().split(/\s+/)`: runs of whitespace separate, a trimmed line has no empty piece.
         let mut parts = js_trim(line).split(js_ws_run).filter(|p| !p.is_empty());
         let key = parts.next().unwrap_or("");
         let value = parts.next().unwrap_or("");
@@ -189,27 +156,20 @@ fn event(events: &[(String, f64)], key: &str) -> Option<f64> {
     events.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
 }
 
-/// JS `String.prototype.trim` whitespace (ASCII + the Unicode spaces a cgroup file never has).
 fn js_trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
-/// `split(/\s+/)` on an already trimmed line.
 fn js_ws_run(c: char) -> bool {
     c.is_whitespace() || c == '\u{feff}'
 }
 
-/// `parseBundledCgroupStats(stdout)`: sections keyed by the marker lines; a section whose trimmed
-/// body is the missing sentinel is `None` (Node `null`), an absent section is not in the list.
 pub fn parse_bundled_cgroup_stats(stdout: &str) -> Vec<(String, Option<String>)> {
-    // /(?:^|\r?\n)===KIN_CG:([a-zA-Z0-9_]+)===(?:\r?\n|$)/g, matchAll (non-overlapping, leftmost).
     let b = stdout.as_bytes();
     let mark = CGROUP_STAT_MARK.as_bytes();
     let try_at = |i: usize| -> Option<(usize, String, usize)> {
-        // returns (matchStart, key, bodyStart)
         let mut p = i;
         if i == 0 && b.starts_with(mark) {
-            // `^` alternative
         } else if b.get(i) == Some(&b'\r') && b.get(i + 1) == Some(&b'\n') {
             p = i + 2;
         } else if b.get(i) == Some(&b'\n') {
@@ -218,7 +178,6 @@ pub fn parse_bundled_cgroup_stats(stdout: &str) -> Vec<(String, Option<String>)>
             return None;
         }
         if !b[p..].starts_with(mark) {
-            // `^` failed to lead into a marker at 0: the regex retries `\r?\n` at 0 (already handled).
             return None;
         }
         let mut q = p + mark.len();
@@ -279,26 +238,18 @@ fn section<'a>(s: &'a [(String, Option<String>)], key: &str) -> Option<&'a str> 
         .and_then(|(_, v)| v.as_deref())
 }
 
-/// Which v1 controllers supplied at least one field of a parsed stats bundle.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct V1Controllers {
     memory: bool,
     pids: bool,
 }
 
-/// One parse of `cgroup_stat_script()` output.
 #[derive(Clone, Debug, PartialEq)]
 struct CgroupStatsRead {
-    /// `readSlotCgroupStats` as Node's object: `{ oomKills, pidsMaxHits, pidsLimit, memoryBytes,
-    /// memoryCurrentBytes }`.
     stats: Value,
-    /// The controllers whose v1 files the stats were taken from (none on a v2 host).
     v1: V1Controllers,
 }
 
-/// One field of a stats bundle: the unified (v2) file first, the v1 mount of the same field
-/// second. A v2 section that is present but blank counts as absent; `used` says whether the v1
-/// file supplied the field.
 fn field_from_v1<'a>(
     sections: &'a [(String, Option<String>)],
     key: &str,
@@ -315,12 +266,10 @@ fn field_from_v1<'a>(
     legacy
 }
 
-/// `readSlotCgroupStats` as Node's object (`null` = unreadable).
 pub fn cgroup_stats_from_stdout(stdout: &str) -> Option<Value> {
     parse_stats_bundle(stdout).map(|read| read.stats)
 }
 
-/// [`cgroup_stats_from_stdout`] with the v1 controllers the fields came from.
 fn parse_stats_bundle(stdout: &str) -> Option<CgroupStatsRead> {
     let sections = parse_bundled_cgroup_stats(stdout);
     let mut v1 = V1Controllers::default();
@@ -349,7 +298,6 @@ fn parse_stats_bundle(stdout: &str) -> Option<CgroupStatsRead> {
     })
 }
 
-/// A JS number as JSON (integers stay integers, like `JSON.stringify`).
 pub fn json_num(n: f64) -> Value {
     if n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE {
         json!(n as i64)
@@ -360,7 +308,6 @@ pub fn json_num(n: f64) -> Value {
     }
 }
 
-/// Node stats object → the port's [`CgroupStats`] (`null` fields are NaN: "unknown").
 pub fn to_port_stats(v: &Value) -> CgroupStats {
     let f = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
     CgroupStats {
@@ -372,9 +319,6 @@ pub fn to_port_stats(v: &Value) -> CgroupStats {
     }
 }
 
-// ---------------------------------------------------------------------------------------- Docker
-
-/// The few Engine calls this module makes, on one daemon (I2's [`SlotDocker`]).
 async fn inspect(d: &SlotDocker, id: &str) -> Result<Option<Value>, EngineError> {
     d.inspect_container(id).await
 }
@@ -393,8 +337,6 @@ async fn exec(
         .map(|r| (r.exit_code, r.stdout_text()))
 }
 
-/// `updateContainerMemory(connect, id, { memory, memorySwap })` (15 s; `docker_api_error` when the
-/// daemon answered an error).
 async fn update_memory(
     d: &SlotDocker,
     id: &str,
@@ -414,8 +356,6 @@ async fn update_pids(d: &SlotDocker, id: &str, pids: i64) -> Result<Vec<String>,
     }
 }
 
-/// The process's own cgroup path for a v1 controller, from `/proc/self/cgroup`
-/// (`hierarchy-ID:controller-list:cgroup-path`; the v2 line `0::/path` lists no controller).
 fn own_cgroup_path<'a>(proc_cgroup: &'a str, controller: &str) -> Option<&'a str> {
     proc_cgroup.lines().find_map(|line| {
         let mut parts = line.splitn(3, ':');
@@ -429,20 +369,14 @@ fn own_cgroup_path<'a>(proc_cgroup: &'a str, controller: &str) -> Option<&'a str
     })
 }
 
-/// One mount from `/proc/self/mountinfo`, whatever its filesystem.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MountEntry<'a> {
-    /// The part of the filesystem this mount shows (`/` = its root).
     root: &'a str,
     mount_point: &'a str,
     fstype: &'a str,
-    /// The mount's super options, which list the controllers of a v1 cgroup hierarchy.
     super_options: &'a str,
 }
 
-/// `mount ID, parent ID, major:minor, root, mount point, mount options, [optional fields], -,
-/// fstype, source, super options`. Paths are taken as written (octal escapes such as `\040` are
-/// not decoded: an escaped path simply never equals the plain one, which rejects).
 fn mount_entry(line: &str) -> Option<MountEntry<'_>> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let separator = fields.iter().skip(6).position(|field| *field == "-")? + 6;
@@ -454,7 +388,6 @@ fn mount_entry(line: &str) -> Option<MountEntry<'_>> {
     })
 }
 
-/// Whether `dir` is `prefix` itself or lies below it (on a path boundary).
 fn is_path_prefix(prefix: &str, dir: &str) -> bool {
     prefix == "/"
         || dir == prefix
@@ -463,12 +396,8 @@ fn is_path_prefix(prefix: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether the v1 files of a controller under `/sys/fs/cgroup` are the container's own: the
-/// directory must be backed by exactly one mount, of that controller's cgroup hierarchy, showing
-/// exactly the cgroup path the process itself is in. Sizing a slot by a parent's limit or
-/// reacting to a parent's OOM / pids counters is worse than not reconciling at all, so anything
-/// that could hide or replace that mount rejects: a second mount on the directory, a later mount
-/// on one of its ancestors, or a mount on one of the files themselves.
+/// Verify v1 controller files belong to this container's own cgroup mount (no host/parent mount
+/// or shadowing overlay), otherwise sizing reacts to host/parent limits and counters.
 fn v1_controller_is_own(proc_cgroup: &str, mountinfo: &str, controller: &str) -> bool {
     let Some(own) = own_cgroup_path(proc_cgroup, controller) else {
         return false;
@@ -488,8 +417,6 @@ fn v1_controller_is_own(proc_cgroup: &str, mountinfo: &str, controller: &str) ->
             }
             candidate = Some(mount);
         } else {
-            // Mounted later on an ancestor directory: it covers the directory. Or one of the
-            // files is itself a mount.
             let covers_candidate = candidate.is_some() && is_path_prefix(mount.mount_point, &dir);
             let is_stat_file = CGROUP_STAT_FILES_V1
                 .iter()
@@ -502,8 +429,6 @@ fn v1_controller_is_own(proc_cgroup: &str, mountinfo: &str, controller: &str) ->
     candidate.is_some_and(|mount| mount.root == own)
 }
 
-/// [`v1_controller_is_own`] for every controller a field was taken from. Output of
-/// [`cgroup_ownership_script`].
 fn v1_controllers_are_own(procfs: &str, v1: V1Controllers) -> bool {
     let sections = parse_bundled_cgroup_stats(procfs);
     let proc_cgroup = section(&sections, "procCgroup").unwrap_or("");
@@ -512,10 +437,8 @@ fn v1_controllers_are_own(procfs: &str, v1: V1Controllers) -> bool {
         && (!v1.pids || v1_controller_is_own(proc_cgroup, mountinfo, "pids"))
 }
 
-/// `readSlotCgroupStats(vm, { connect, id })`.
 pub async fn read_slot_cgroup_stats(d: &SlotDocker, container: &str) -> Option<Value> {
-    // Both execs must run in the same container: resolve the name to the container ID once, so
-    // that a container created under the same name in between cannot answer for the other.
+    // Resolve container name to ID once so both execs hit the same container.
     let id = match inspect(d, container).await {
         Ok(Some(data)) => data.get("Id")?.as_str()?.to_string(),
         _ => return None,
@@ -536,7 +459,6 @@ pub async fn read_slot_cgroup_stats(d: &SlotDocker, container: &str) -> Option<V
     if v1_controllers_are_own(&procfs, read.v1) {
         return Some(read.stats);
     }
-    // The reconciler already reports the unreadable slot once per hour (`stats_unreadable`).
     tracing::debug!(
         target: "slot-capacity",
         memory = read.v1.memory,
@@ -546,7 +468,6 @@ pub async fn read_slot_cgroup_stats(d: &SlotDocker, container: &str) -> Option<V
     None
 }
 
-/// `readContainerCgroupMemoryLimit(vm, containerId, connect)`.
 async fn read_container_memory_limit(d: &SlotDocker, container: &str) -> MemLimit {
     for file in CGROUP_MEMORY_LIMIT_FILES {
         match exec(d, container, vec!["cat".into(), file.into()]).await {
@@ -562,7 +483,6 @@ async fn read_container_memory_limit(d: &SlotDocker, container: &str) -> MemLimi
     MemLimit::Unreadable
 }
 
-/// `inspectDockerContainerMemory(vm, { connect, id })`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MemInspect {
     Ok {
@@ -639,7 +559,6 @@ fn fail_obj(code: &str, message: impl Into<String>) -> Value {
     json!({ "ok": false, "code": code, "message": message.into() })
 }
 
-/// `validateDockerMemoryRaise(vm, requestedMemory, routing)` → `Ok((target, previous))`.
 pub fn validate_docker_memory_raise(
     vm: &JsObject,
     requested: &str,
@@ -672,7 +591,6 @@ pub fn validate_docker_memory_raise(
     Ok((target, configured))
 }
 
-/// Writes the vm record (`patchVmRecord`): `Ok(None)` = no record, `Err` = the write threw.
 pub trait RecordWriter: Send + Sync {
     fn patch<'a>(&'a self, id: &'a str, f: PatchFn)
     -> BoxFut<'a, Result<Option<JsObject>, String>>;
@@ -694,7 +612,6 @@ fn vm_value(vm: &Option<JsObject>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `failAfterUpdate(vm, connect, before, observed, failure, updateUncertain)`.
 async fn fail_after_update(
     d: &SlotDocker,
     before: (&str, f64, f64, Option<String>),
@@ -806,8 +723,6 @@ async fn fail_after_update(
     Value::Object(r)
 }
 
-/// `raiseDockerSlotMemory(projectRoot, vm, requestedMemory, { routing, connect })`, called on the
-/// slot's queue with a fresh record (the caller owns the lock, like Node's `withVmLock`).
 pub async fn raise_docker_slot_memory(
     hosts: &dyn DockerHosts,
     writer: &dyn RecordWriter,
@@ -1021,7 +936,6 @@ pub async fn raise_docker_slot_memory(
     }
 }
 
-/// `raiseDockerSlotPids(projectRoot, vm, requested, { connect })`.
 pub async fn raise_docker_slot_pids(
     hosts: &dyn DockerHosts,
     writer: &dyn RecordWriter,
@@ -1049,7 +963,6 @@ pub async fn raise_docker_slot_pids(
     if data.pointer("/State/Running") != Some(&Value::Bool(true)) {
         return json!({ "ok": false, "code": "container_not_running" });
     }
-    // `Number(data.HostConfig?.PidsLimit) || 0`.
     let current = match data.pointer("/HostConfig/PidsLimit") {
         Some(Value::Number(n)) => n.as_f64().filter(|x| !x.is_nan()).unwrap_or(0.0),
         Some(Value::String(s)) => js_trim(s).parse::<f64>().unwrap_or(0.0),
@@ -1115,8 +1028,6 @@ fn raised(v: &Value) -> Raised {
     }
 }
 
-/// `readLocalHostMemory()` (slot-capacity-reconciler.mjs:65): `/proc/meminfo` MemTotal /
-/// MemAvailable (`… kB` lines) in bytes.
 pub fn read_local_host_memory_from(text: &str) -> Option<(f64, f64)> {
     let kb = |key: &str| -> Option<f64> {
         text.lines().find_map(|l| {
@@ -1134,7 +1045,6 @@ pub fn read_local_host_memory_from(text: &str) -> Option<(f64, f64)> {
     (total > 0.0 && avail >= 0.0).then_some((total * 1024.0, avail * 1024.0))
 }
 
-/// `/proc/meminfo` path (Linux host).
 pub const PROC_MEMINFO: &str = concat!("/proc", "/meminfo");
 
 pub fn read_local_host_memory() -> Option<(f64, f64)> {
@@ -1143,11 +1053,8 @@ pub fn read_local_host_memory() -> Option<(f64, f64)> {
         .and_then(|t| read_local_host_memory_from(&t))
 }
 
-/// `activeCragManifestForSlot(...).capabilities` (the CRAG package owner provides it).
 pub type CragCapabilities = Arc<dyn Fn(&JsObject) -> Option<JsValue> + Send + Sync>;
 
-/// The production [`CgroupPort`]: Engine API on the slot's daemon, raises on the slot's queue with a
-/// fresh record.
 pub struct DockerCgroups {
     pub hosts: Arc<dyn DockerHosts>,
     pub records: Arc<dyn SlotRecords>,
@@ -1157,7 +1064,6 @@ pub struct DockerCgroups {
 }
 
 impl DockerCgroups {
-    /// Run `job` on the slot queue with the fresh record (`withVmLock` + `getVm(...) || vm`).
     async fn on_queue(
         &self,
         vm_id: &str,
@@ -1167,8 +1073,7 @@ impl DockerCgroups {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = vm_id.to_string();
         let fut: BoxFut<'static, ()> = Box::pin(async move {
-            // A record deleted since the listing is not raised (Node would inspect a container of a
-            // slot that is gone; DIFFERENCES JP-1).
+            // Skip raising a slot record deleted since listing.
             let out = match me.records.get(&id) {
                 Some(fresh) => job(me.clone(), fresh).await,
                 None => json!({ "ok": false, "code": "vm_not_found" }),
@@ -1183,8 +1088,6 @@ impl DockerCgroups {
     }
 }
 
-/// [`CgroupPort`] needs `&self`; the queue job needs an owned handle, so the port is implemented on
-/// `Arc<DockerCgroups>` through this wrapper.
 pub struct CgroupPortImpl(pub Arc<DockerCgroups>);
 
 impl CgroupPort for CgroupPortImpl {
@@ -1269,7 +1172,6 @@ mod tests {
 
     const MISSING: &str = CGROUP_STAT_MISSING;
 
-    /// stdout of `cgroup_stat_script()` for the given `(key, body)` sections.
     fn bundle(sections: &[(&str, &str)]) -> String {
         let mut out = String::new();
         for (key, body) in sections {
@@ -1278,7 +1180,6 @@ mod tests {
         out
     }
 
-    /// The five unified files, all missing: what a cgroup v1 container answers.
     fn v2_missing() -> Vec<(&'static str, &'static str)> {
         CGROUP_STAT_FILES
             .iter()
@@ -1290,12 +1191,10 @@ mod tests {
         stats.get(key).cloned().unwrap_or(Value::Null)
     }
 
-    /// The stats object of a `cgroup_stat_script()` output.
     fn stats(stdout: &str) -> Value {
         cgroup_stats_from_stdout(stdout).expect("stats")
     }
 
-    /// The v1 controllers a `cgroup_stat_script()` output takes its fields from.
     fn v1_used(sections: &[(&str, &str)]) -> V1Controllers {
         parse_stats_bundle(&bundle(sections)).expect("stats").v1
     }
@@ -1322,7 +1221,6 @@ mod tests {
 
     #[test]
     fn v1_output_is_read() {
-        // cgroup v1 host, slot container: only the per-controller files exist.
         let mut sections = v2_missing();
         sections.extend_from_slice(&[
             ("memEventsV1", "oom_kill_disable 0\nunder_oom 0\noom_kill 0"),
@@ -1383,7 +1281,6 @@ mod tests {
         ]);
         let s = stats(&bundle(&sections));
         assert_eq!(field(&s, "oomKills"), json!(1));
-        // pids.events / pids.max are absent under v2, so those fields come from v1.
         assert_eq!(field(&s, "pidsMaxHits"), json!(9));
         assert_eq!(field(&s, "pidsLimit"), json!(448));
     }
@@ -1416,7 +1313,6 @@ mod tests {
 
     #[test]
     fn script_reads_both_hierarchies() {
-        // Expected key -> path pairs written out here, not taken from the constants under test.
         let expected = [
             ("memEvents", "/sys/fs/cgroup/memory.events"),
             ("pidsEvents", "/sys/fs/cgroup/pids.events"),
@@ -1502,7 +1398,6 @@ mod tests {
         };
         assert_eq!(v1_used(&v2_all("x")), none);
         assert_eq!(v1_used(&v1_all("x")), both);
-        // The three memory files under v2, the pids files only under v1: only pids has to be proven.
         let mut mixed = v2_all(MISSING);
         for i in [0, 3, 4] {
             mixed[i] = (mixed[i].0, "x");
@@ -1515,16 +1410,13 @@ mod tests {
                 pids: true
             }
         );
-        // memory.events alone under v2 still leaves memory.max / memory.current to v1.
         let mut events_only = v2_all(MISSING);
         events_only[0] = ("memEvents", "oom_kill 0");
         events_only.extend(v1_all("x"));
         assert_eq!(v1_used(&events_only), both);
-        // v2 supplies every field, although the v1 files exist too.
         let mut all = v2_all("x");
         all.extend(v1_all("x"));
         assert_eq!(v1_used(&all), none);
-        // A blank v2 section counts as missing: pids.max alone comes from v1.
         let mut blank = v2_all("x");
         blank[2] = ("pidsMax", "");
         blank.extend(v1_all("x"));
@@ -1561,7 +1453,6 @@ mod tests {
         }
     }
 
-    /// The slot container on the cgroup v1 host this was measured on.
     const CID: &str = "65159ab46a404425a0618667e3ef2c22fbc26e3c337605b8cc3fd2688f2d9d51";
 
     fn proc_cgroup(own: &str) -> String {
@@ -1570,15 +1461,12 @@ mod tests {
         )
     }
 
-    /// A mount line with `root` as field 4 and `controller` as the only controller.
     fn cgroup_mount_line(root: &str, mount_point: &str, controller: &str) -> String {
         format!(
             "9334 9328 0:36 {root} {mount_point} ro,nosuid,nodev,noexec,relatime master:17 - cgroup cgroup rw,{controller}"
         )
     }
 
-    /// What the slot container answered there: tmpfs on `/sys/fs/cgroup`, then each controller
-    /// bind-mounted from the container's own cgroup (lines shortened, with two unrelated mounts).
     fn docker_mountinfo(own: &str) -> String {
         [
             "9305 6489 0:715 / / ro,relatime master:684 - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/3TMK".to_string(),
@@ -1600,7 +1488,6 @@ mod tests {
         assert_eq!(own_cgroup_path(&proc, "pids"), Some(own.as_str()));
         assert_eq!(own_cgroup_path(&proc, "cpu"), Some(own.as_str()));
         assert_eq!(own_cgroup_path(&proc, "cpuacct"), Some(own.as_str()));
-        // Not a controller of this process, and a v2-only process.
         assert_eq!(own_cgroup_path(&proc, "blkio"), None);
         assert_eq!(own_cgroup_path("0::/docker/abc\n", "memory"), None);
         assert_eq!(own_cgroup_path("", "memory"), None);
@@ -1618,7 +1505,6 @@ mod tests {
                 super_options: "rw,memory",
             })
         );
-        // No optional fields.
         assert_eq!(
             mount_entry("36 35 0:36 / /sys/fs/cgroup rw - cgroup cgroup rw,memory"),
             Some(MountEntry {
@@ -1628,7 +1514,6 @@ mod tests {
                 super_options: "rw,memory",
             })
         );
-        // Any filesystem, not only cgroup.
         assert_eq!(
             mount_entry(
                 "9328 9327 0:818 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,mode=755,inode64"
@@ -1640,7 +1525,6 @@ mod tests {
                 super_options: "rw,mode=755,inode64",
             })
         );
-        // Not a mountinfo line at all.
         assert_eq!(mount_entry("36 35 0:36 / /sys/fs/cgroup rw - cgroup"), None);
         assert_eq!(mount_entry("36 35 0:36 / /sys/fs/cgroup -"), None);
         assert_eq!(mount_entry(""), None);
@@ -1654,14 +1538,11 @@ mod tests {
         let is_own = |mountinfo: &str| v1_controller_is_own(&proc, mountinfo, "memory");
 
         assert!(is_own(&own_line));
-        // Not on the directory itself: `/sys/fs/cgroup/memory` would then be a child cgroup of
-        // the container's own, not the container's.
         assert!(!is_own(&cgroup_mount_line(
             &own,
             "/sys/fs/cgroup",
             "memory"
         )));
-        // A second mount on the directory, before or after the first.
         assert!(!is_own(
             &[
                 own_line.clone(),
@@ -1676,7 +1557,6 @@ mod tests {
             ]
             .join("\n")
         ));
-        // Something else on the directory.
         assert!(!is_own(
             "9375 9371 253:0 /opt/x/memory /sys/fs/cgroup/memory rw,relatime - ext4 /dev/sda1 rw"
         ));
@@ -1690,14 +1570,12 @@ mod tests {
             "/sys/fs/cgroup/memory",
             "name=systemd"
         )));
-        // Another filesystem that claims the controller and shows the same path.
         assert!(!is_own(&format!(
             "9403 9334 253:0 {own} /sys/fs/cgroup/memory rw,relatime - ext4 /dev/sda1 rw,memory"
         )));
         assert!(!is_own(
             "25 30 0:24 / /sys/fs/cgroup/memory rw,nosuid - cgroup2 cgroup2 rw"
         ));
-        // Mounted later on an ancestor directory: it covers the directory.
         assert!(!is_own(
             &[
                 own_line.clone(),
@@ -1713,7 +1591,6 @@ mod tests {
             ]
             .join("\n")
         ));
-        // One of the files is itself a mount.
         for file in [
             "/sys/fs/cgroup/memory/memory.oom_control",
             "/sys/fs/cgroup/memory/memory.limit_in_bytes",
@@ -1728,8 +1605,6 @@ mod tests {
             .join("\n");
             assert!(!is_own(&with_file), "{file}");
         }
-        // A file of another controller, and a mount point that is a string prefix of the
-        // directory rather than a path prefix, leave it alone.
         assert!(is_own(
             &[
                 own_line.clone(),
@@ -1742,7 +1617,6 @@ mod tests {
             "/sys/fs/cgroup/mem",
             "memory"
         )));
-        // Another controller's mount, and a cgroup mount of other controllers only.
         assert!(!is_own(&cgroup_mount_line(
             &own,
             "/sys/fs/cgroup/pids",
@@ -1766,7 +1640,6 @@ mod tests {
                 "{controller}"
             );
         }
-        // The host's root cgroup mounted as a whole (`-v /sys/fs/cgroup:/sys/fs/cgroup`).
         let host = [
             cgroup_mount_line("/", "/sys/fs/cgroup", "memory"),
             cgroup_mount_line("/", "/sys/fs/cgroup", "pids"),
@@ -1774,7 +1647,6 @@ mod tests {
         .join("\n");
         assert!(!v1_controller_is_own(&proc, &host, "memory"));
         assert!(!v1_controller_is_own(&proc, &host, "pids"));
-        // A parent cgroup mounted in place of the container's own.
         let parent = [
             cgroup_mount_line("/docker", "/sys/fs/cgroup/memory", "memory"),
             cgroup_mount_line("/docker", "/sys/fs/cgroup/pids", "pids"),
@@ -1782,7 +1654,6 @@ mod tests {
         .join("\n");
         assert!(!v1_controller_is_own(&proc, &parent, "memory"));
         assert!(!v1_controller_is_own(&proc, &parent, "pids"));
-        // One controller own, the other one from the host: each is judged on its own.
         let half = [
             cgroup_mount_line("/", "/sys/fs/cgroup", "pids"),
             cgroup_mount_line(&own, "/sys/fs/cgroup/memory", "memory"),
@@ -1790,13 +1661,11 @@ mod tests {
         .join("\n");
         assert!(v1_controller_is_own(&proc, &half, "memory"));
         assert!(!v1_controller_is_own(&proc, &half, "pids"));
-        // A private cgroup namespace shows the container's cgroup as `/` on both sides.
         assert!(v1_controller_is_own(
             &proc_cgroup("/"),
             &docker_mountinfo("/"),
             "memory"
         ));
-        // The controller is not in `/proc/self/cgroup`, or nothing backs the directory.
         assert!(!v1_controller_is_own("0::/docker/abc\n", &docker, "memory"));
         assert!(!v1_controller_is_own(&proc, "", "memory"));
     }
@@ -1824,7 +1693,6 @@ mod tests {
         assert!(v1_controllers_are_own(&procfs, pids_only));
         assert!(v1_controllers_are_own(&procfs, both));
         assert!(v1_controllers_are_own(&procfs, V1Controllers::default()));
-        // Only pids came from v1 and its mount is the host's: rejected, although memory is fine.
         let half = [
             cgroup_mount_line("/", "/sys/fs/cgroup", "pids"),
             cgroup_mount_line(&own, "/sys/fs/cgroup/memory", "memory"),
@@ -1834,7 +1702,6 @@ mod tests {
         assert!(v1_controllers_are_own(&half_procfs, memory_only));
         assert!(!v1_controllers_are_own(&half_procfs, pids_only));
         assert!(!v1_controllers_are_own(&half_procfs, both));
-        // `/proc` unreadable.
         let missing = bundle(&[("procCgroup", MISSING), ("procMountinfo", MISSING)]);
         assert!(!v1_controllers_are_own(&missing, pids_only));
         assert!(v1_controllers_are_own(&missing, V1Controllers::default()));

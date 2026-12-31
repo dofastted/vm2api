@@ -10,7 +10,6 @@ import {
   splitStatements,
 } from '../../deploy/bluegreen/migration-guard.mjs'
 
-// Releases up to v2.0.251 ship no `kin-gateway migration-guard`; bg-deploy.sh pipes this script to node for them.
 const PG_MIG_DIR = path.resolve(import.meta.dirname, '../../migrations')
 
 const pgFiles = (name, sql) => ({ engine: 'postgres', files: [{ name, sql }] })
@@ -61,12 +60,10 @@ test('CREATE TABLE IF NOT EXISTS on an existing table cannot bypass UNIQUE INDEX
     { name: '026_a.sql', sql: 'CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY);' },
     { name: '027_b.sql', sql: 'CREATE UNIQUE INDEX IF NOT EXISTS idx_k ON api_keys (id);' },
   ]
-  // 默认 tableExists 应为 fail-closed（视为已存在）
   const def = checkAdditive({ engine: 'postgres', files: uniqueBypass, rowCount: () => 0 })
   assert.equal(def.additive, false)
   assert.match(def.reasons[0], /UNIQUE INDEX on existing table api_keys/)
 
-  // 已有表建普通索引不能跳过行数检查
   const largeBypass = checkAdditive({
     engine: 'postgres',
     files: [
@@ -161,7 +158,6 @@ test('checkAdditive rejects invalid indexMaxRows', () => {
 })
 
 test('postgres additive classifier allows safe DDL and CONCURRENTLY *_notx indexes while blocking locking/destructive DDL', () => {
-  // 1. CREATE TABLE + literal DEFAULT (including ::jsonb cast) ADD COLUMN allowed
   const ok = checkAdditive({
     engine: 'postgres',
     files: [
@@ -183,7 +179,6 @@ test('postgres additive classifier allows safe DDL and CONCURRENTLY *_notx index
   })
   assert.equal(ok.additive, true, JSON.stringify(ok.reasons))
 
-  // 2. CONCURRENTLY inside a transactional file (not *_notx.sql) must be rejected
   const badTxConcurrent = checkAdditive({
     engine: 'postgres',
     files: [{ name: '027_idx.sql', sql: 'CREATE INDEX CONCURRENTLY idx_a ON api_keys (id);' }],
@@ -192,7 +187,6 @@ test('postgres additive classifier allows safe DDL and CONCURRENTLY *_notx index
   assert.equal(badTxConcurrent.additive, false)
   assert.match(badTxConcurrent.reasons[0], /\*_notx\.sql/)
 
-  // 3. UNIQUE INDEX CONCURRENTLY on existing table must be rejected
   const badUniqueConcurrent = checkAdditive({
     engine: 'postgres',
     files: [{ name: '027_u_notx.sql', sql: 'CREATE UNIQUE INDEX CONCURRENTLY idx_u ON api_keys (name);' }],
@@ -202,7 +196,6 @@ test('postgres additive classifier allows safe DDL and CONCURRENTLY *_notx index
   assert.equal(badUniqueConcurrent.additive, false)
   assert.match(badUniqueConcurrent.reasons[0], /UNIQUE INDEX on existing table/)
 
-  // 4. Non-concurrent INDEX on large existing PG table must be rejected with hint
   const badLargeIdx = checkAdditive({
     engine: 'postgres',
     files: [{ name: '027_big.sql', sql: 'CREATE INDEX idx_big ON usage_logs (created_at);' }],
@@ -213,7 +206,6 @@ test('postgres additive classifier allows safe DDL and CONCURRENTLY *_notx index
   assert.equal(badLargeIdx.additive, false)
   assert.match(badLargeIdx.reasons[0], /CREATE INDEX CONCURRENTLY/)
 
-  // 5. Volatile DEFAULT now() and multi-action ALTER TABLE must be rejected
   for (const [label, sql] of [
     ['volatile now()', 'ALTER TABLE api_keys ADD COLUMN ts TIMESTAMPTZ NOT NULL DEFAULT now();'],
     ['multi-action ALTER', "ALTER TABLE api_keys ADD COLUMN a TEXT DEFAULT 'x', DROP COLUMN name;"],
@@ -264,7 +256,6 @@ test('030_cluster_node_creator.sql adds three nullable creator columns and is bl
   for (const col of ['created_by_user_id', 'created_by_username', 'created_by_source']) {
     assert.match(sql, new RegExp(`ADD COLUMN IF NOT EXISTS ${col} TEXT;`), `missing nullable column ${col}`)
   }
-  // The guard classifies ADD COLUMN ... CHECK as non-additive (bg-deploy.sh would need --restart).
   assert.doesNotMatch(stmts.join('\n'), /\bCHECK\b/i)
   const verdict = checkAdditive({
     engine: 'postgres',
@@ -306,7 +297,6 @@ test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no 
   assert.deepEqual(verdict.reasons, [])
 })
 
-// The pipe-to-node path reads the driver rule from the config module of the image it runs in.
 test('resolveEngine asks the image config module and fails closed without one', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-mig-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

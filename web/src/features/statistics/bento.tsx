@@ -1,7 +1,6 @@
 import type { ComponentPropsWithoutRef, ReactNode, Ref } from 'react'
 import { cn } from '@/lib/utils'
 
-/** hub bento 网格：手机单列、平板两列、桌面四列。 */
 export function BentoGrid({
   children,
   className,
@@ -25,7 +24,6 @@ export function BentoGrid({
   )
 }
 
-/** hub bento 玻璃卡：半透明底 + 模糊 + 顶部内高光。 */
 export function BentoCard({
   children,
   className,
@@ -52,7 +50,6 @@ export function BentoCard({
         className
       )}
     >
-      {/* hub 外层的 flex 类落不到子元素上，这里让内层自己成为列布局，flex-1 才生效。 */}
       <div className='relative z-10 flex h-full flex-col'>{children}</div>
     </div>
   )

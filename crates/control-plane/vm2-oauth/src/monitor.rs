@@ -1,13 +1,3 @@
-//! Periodic credential refresh (leader only).
-//!
-//! Ports oauth/credential-refresh-monitor.mjs: `normalizeCredentialRefreshConfig` (:44), `vmHasProxyPath` (:54),
-//! `isCredentialRefreshTarget` (:61), `needsScheduledRefresh` (:94),
-//! `isUpgradeParked` (:103), `isLocalCredentialLinkTarget` (:114), `mapPool` (:121) and `runOnce` (:139).
-//!
-//! `vm2-slotjobs` schedules [`RefreshMonitor::run_once`]. The leader runs at most `concurrency`
-//! refreshes (default 3) through [`RefreshCoordinator::refresh_for_vm`] with the slot locks and
-//! refresh-attempt journal in effect.
-
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,7 +40,6 @@ fn clamp_int(v: Option<&Value>, min: f64, max: f64, fallback: f64) -> f64 {
     js::round(n).max(min).min(max)
 }
 
-/// `normalizeCredentialRefreshConfig(routing.credential_refresh)`.
 pub fn normalize_credential_refresh_config(raw: Option<&Value>) -> CredentialRefreshConfig {
     let src = raw.filter(|v| v.is_object() || v.is_array());
     let d = CredentialRefreshConfig::default();
@@ -65,7 +54,6 @@ pub fn normalize_credential_refresh_config(raw: Option<&Value>) -> CredentialRef
 
 const HARD_DOWN: [&str; 4] = ["stopped", "dead", "error", "disabled"];
 
-/// `isLocalEgressProxy(vm.proxy)` (vm/egress.mjs:243).
 pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
     let Some(p @ Value::Object(_)) = proxy else {
         return false;
@@ -81,7 +69,6 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
     scheme == "local" || host == "local"
 }
 
-/// `socksProxyFamily(proxy)`: 4, 6 or 0.
 pub fn socks_proxy_family(proxy: Option<&Value>) -> u8 {
     let mut host = js::get(proxy, "host")
         .map(|h| js::str_or_empty(Some(h)))
@@ -105,12 +92,10 @@ pub fn socks_proxy_family(proxy: Option<&Value>) -> u8 {
     0
 }
 
-/// `proxyBlockedReason(proxy, ipv6Enabled)`.
 pub fn proxy_blocked_reason(proxy: Option<&Value>, ipv6_enabled: bool) -> Option<&'static str> {
     (socks_proxy_family(proxy) == 6 && !ipv6_enabled).then_some("ipv6_disabled")
 }
 
-/// `vmHasProxyPath`.
 pub fn vm_has_proxy_path(vm: &Value, ipv6_enabled: bool) -> bool {
     let proxy = vm.get("proxy");
     if proxy_blocked_reason(proxy, ipv6_enabled).is_some() {
@@ -155,7 +140,6 @@ pub fn has_credential_presence(claude: Option<&Value>) -> bool {
     has_access_presence(claude) || has_refresh_presence(claude)
 }
 
-/// `isCredentialRefreshTarget` accepts both nested and top-level refresh flags.
 pub fn is_credential_refresh_target(vm: &Value, ipv6_enabled: bool) -> bool {
     if !truthy(vm.get("id")) {
         return false;
@@ -169,7 +153,6 @@ pub fn is_credential_refresh_target(vm: &Value, ipv6_enabled: bool) -> bool {
     vm_has_proxy_path(vm, ipv6_enabled)
 }
 
-// Legacy usage parks can auto-close before the normal early refresh window.
 fn needs_grant_verification(vm: &Value) -> bool {
     let park = vm.get("unschedulable");
     or(&[js::get(park, "reason"), vm.get("schedule_disabled_reason")])
@@ -177,7 +160,7 @@ fn needs_grant_verification(vm: &Value) -> bool {
         && !truthy(js::get(js::get(park, "detail"), "grant_rejected"))
 }
 
-/// `needsScheduledRefresh`: due 15 minutes ahead so the host always beats the in-slot CLI's 5-minute refresh.
+/// Due 15 minutes ahead so the host beats the in-slot CLI's 5-minute refresh.
 pub fn needs_scheduled_refresh(vm: &Value, now_ms: f64, skew_ms: f64) -> bool {
     let errors = [
         vm.get("refresh_error"),
@@ -205,12 +188,10 @@ pub fn needs_scheduled_refresh(vm: &Value, now_ms: f64, skew_ms: f64) -> bool {
         )
 }
 
-/// `isUpgradeParked`.
 pub fn is_upgrade_parked(vm: &Value) -> bool {
     js::get(vm.get("claude"), "refresh_error") == Some(&json!("worker_upgrade_required"))
 }
 
-/// `isLocalCredentialLinkTarget`.
 pub fn is_local_credential_link_target(vm: &Value) -> bool {
     if !truthy(vm.get("id")) || truthy(vm.get("node_id")) {
         return false;
@@ -221,17 +202,12 @@ pub fn is_local_credential_link_target(vm: &Value) -> bool {
     has_credential_presence(vm.get("claude")) || has_credential_presence(Some(vm))
 }
 
-/// Slot inventory and credential links supplied by the gateway.
 #[async_trait::async_trait]
 pub trait MonitorHost: Send + Sync {
-    /// Every slot's vm.json view (with `last_probe` merged in, as server.mjs does).
     fn list_targets(&self) -> Vec<Value>;
-    /// The slot's refresh handle (home dir, exit).
     fn slot_ref(&self, vm: &Value) -> Option<SlotRef>;
-    /// `proxy_pool_config.ipv6_enabled`.
     fn ipv6_enabled(&self) -> bool;
     fn dead_slot_reap(&self) -> DeadSlotReapConfig;
-    /// Cluster-node slots: relink `.credentials.json` on the node (`ensureRemoteOfficialCredentialLink`).
     async fn ensure_remote_link(&self, _vm: &Value) -> Result<bool, String> {
         Ok(true)
     }
@@ -245,8 +221,6 @@ pub struct MonitorRun {
     pub revived: Vec<String>,
     pub suspended: Vec<String>,
     pub link_failures: Vec<Value>,
-    /// Slots the startup self-check suspended on this (first leader) pass: their journal names the
-    /// current refresh token, i.e. an earlier send never resolved (V4c).
     pub self_check_flagged: Vec<String>,
 }
 
@@ -258,7 +232,6 @@ pub struct RefreshMonitor {
     records: Arc<dyn SlotRecordWriter>,
     lifecycle: Arc<dyn LifecycleSink>,
     running: tokio::sync::Mutex<()>,
-    /// The startup self-check ran (first leader pass of this process).
     self_checked: std::sync::atomic::AtomicBool,
 }
 
@@ -283,7 +256,6 @@ impl RefreshMonitor {
         }
     }
 
-    /// One pass (`runOnce`); overlapping calls wait for the pass in flight (single flight).
     pub async fn run_once(&self) -> MonitorRun {
         let _single = self.running.lock().await;
         if !self.leader.is_leader() {
@@ -295,10 +267,6 @@ impl RefreshMonitor {
         let started = js::now_ms() as f64;
         let vms = self.host.list_targets();
         let ipv6 = self.host.ipv6_enabled();
-        // Startup self-check (architecture.md §4.3), once per process before its first refresh: a
-        // journal naming the current refresh token means a send of an earlier process (killed mid-
-        // refresh) never resolved; that slot is suspended until re-authorization instead of
-        // replaying the same token (V4c: SIGKILL + restart).
         let mut self_check_flagged = Vec::new();
         if !self
             .self_checked
@@ -351,7 +319,6 @@ impl RefreshMonitor {
             let reap = self.host.dead_slot_reap();
             tasks.push(tokio::spawn(async move {
                 let _permit = permit_src.acquire_owned().await;
-                // Node's monitor leaves the worker at its 45 s default (config.timeout_ms is not passed down).
                 let opts = EnsureOptions { force: needs_grant_verification(&vm), skew_ms: PROACTIVE_REFRESH_SKEW_MS, ..Default::default() };
                 let schedulable = vm.get("schedulable") != Some(&json!(false));
                 // Only bounds the wait: the refresh itself runs detached and always finishes (see ensure()).
@@ -392,8 +359,7 @@ impl RefreshMonitor {
                 run.items.push(item);
             }
         }
-        // The in-process executor always journals refreshes. Recheck the old marker under
-        // the slot writer in case a different refresh error arrived since list_targets().
+        // Recheck the marker under the slot writer in case a different refresh error arrived since list_targets().
         for vm in vms
             .iter()
             .filter(|vm| is_credential_refresh_target(vm, ipv6) && is_upgrade_parked(vm))

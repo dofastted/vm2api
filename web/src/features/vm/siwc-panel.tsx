@@ -66,7 +66,6 @@ function LinkCountdown({ expiresAt }: { expiresAt: number }) {
   )
 }
 
-/** 单台槽用 ChatGPT 登录：生成链接 → 粘贴完整回调地址 → 完成。 */
 export function SiwcPanel({
   vm,
   onCommitted,
@@ -89,7 +88,6 @@ export function SiwcPanel({
     setShowReauthTerms(false)
   }, [vm.id])
 
-  // SIWC 账号不读额度，这里只更新槽位信息。
   const invalidate = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),

@@ -487,7 +487,7 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
-    el.scrollTop = 20 // > 36 / 2 = 18
+    el.scrollTop = 20
     el.dispatch('scroll')
 
     expect(hook.current.status).toBe('paused')
@@ -522,13 +522,11 @@ describe('useLiveUsageLogs', () => {
 
     expect(hook.current.status).toBe('live')
 
-    // focus-within
     el.dispatch('focusin', { target: insideNode })
     expect(hook.current.status).toBe('paused')
     el.dispatch('focusout', { relatedTarget: null })
     expect(hook.current.status).toBe('live')
 
-    // text selection inside table
     currentSelection = {
       isCollapsed: false,
       rangeCount: 1,
@@ -546,7 +544,6 @@ describe('useLiveUsageLogs', () => {
     fakeDoc.dispatch('selectionchange')
     expect(hook.current.status).toBe('live')
 
-    // detail dialog open
     hook.rerender({ detailOpen: true })
     expect(hook.current.status).toBe('paused')
     hook.rerender({ detailOpen: false })
@@ -621,7 +618,6 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
-    // Mouse focus (:focus-visible is false) must NOT pause
     const mouseTarget = {
       matches: (selector: string) => selector !== ':focus-visible',
     }
@@ -629,7 +625,6 @@ describe('useLiveUsageLogs', () => {
     expect(hook.current.status).toBe('live')
     expect(hook.current.pauseReason).toBeNull()
 
-    // Keyboard focus (:focus-visible is true) MUST pause with reason 'focus'
     const keyboardTarget = {
       matches: (selector: string) => selector === ':focus-visible',
     }
@@ -638,19 +633,16 @@ describe('useLiveUsageLogs', () => {
     expect(hook.current.pauseReason).toBe('focus')
     expect(observe).toHaveBeenCalledWith(el, { childList: true, subtree: true })
 
-    // Document pointerdown clears keyboard focus pause
     fakeDoc.dispatch('pointerdown')
     expect(hook.current.status).toBe('live')
     expect(hook.current.pauseReason).toBeNull()
 
-    // Document focusin outside el clears focus pause
     el.dispatch('focusin', { target: keyboardTarget })
     expect(hook.current.status).toBe('paused')
     fakeDoc.dispatch('focusin', { target: { __outside: true } })
     expect(hook.current.status).toBe('live')
     expect(hook.current.pauseReason).toBeNull()
 
-    // Focused child unmounted without firing focusout clears focus pause via MutationObserver
     el.dispatch('focusin', { target: insideNode })
     expect(hook.current.status).toBe('paused')
     fakeDoc.activeElement = null
@@ -683,7 +675,6 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
-    // Single-page scroll + focus + selection pause
     el.scrollTop = 48
     el.dispatch('scroll')
     const blur = vi.fn()
@@ -714,7 +705,6 @@ describe('useLiveUsageLogs', () => {
     )
     expect(hook.current.pendingCount).toBe(1)
 
-    // Resuming via badge clears all single-page auto-pause blockers and flushes
     hook.current.setPaused(false)
     flushRaf()
 
@@ -791,7 +781,6 @@ describe('useLiveUsageLogs', () => {
     hook.rerender({ detailOpen: false })
     expect(hook.current.pauseReason).toBeNull()
 
-    // Multi-page triggers exitedLive -> pauseReason 'multi-page'
     cache = {
       pages: [
         ...cache.pages,
@@ -920,7 +909,6 @@ describe('useLiveUsageLogs', () => {
     expect(hook.current.pendingCount).toBe(1)
 
     hook.current.flush()
-    // scrollTop is reset synchronously before rAF commits cache
     expect(el.scrollTop).toBe(0)
     expect(qc.setQueryData).not.toHaveBeenCalled()
 
@@ -989,17 +977,13 @@ describe('useLiveUsageLogs', () => {
       fetchSnapshot,
     })
 
-    // Server sends : connected on initial (non-resumed) connect
     streamOpts.onConnected?.({ resumed: false })
     expect(fetchSnapshot).toHaveBeenCalledTimes(1)
 
-    // Two events arrive while snapshot fetch is still in flight:
-    // req_dup is also in snapshot, req_after is strictly newer
     const dupRow = makeRow('log_dup', '2026-12-19T10:00:05.000Z')
     const afterRow = makeRow('log_after', '2026-12-19T10:00:08.000Z')
     streamOpts.onRows([dupRow, afterRow], '1:2')
 
-    // Still buffering during handshake -> cache not written yet
     expect(qc.setQueryData).not.toHaveBeenCalled()
 
     resolveSnapshot({
@@ -1047,7 +1031,6 @@ describe('useLiveUsageLogs', () => {
       fetchSnapshot,
     })
 
-    // Start handshake and receive an uncommitted row with cursor 1:5
     started[0].onConnected?.({ resumed: false })
     const ack1 = vi.fn()
     ;(
@@ -1059,15 +1042,12 @@ describe('useLiveUsageLogs', () => {
     )([makeRow('log_uncommitted', '2026-12-19T10:00:05.000Z')], '1:5', ack1)
     expect(ack1).not.toHaveBeenCalled()
 
-    // Toggle off during handshake, then toggle back on
     hook.rerender({ enabled: false })
     hook.rerender({ enabled: true })
 
-    // Second stream must start with NO uncommitted cursor (initialCursor === undefined)
     expect(started).toHaveLength(2)
     expect(started[1].initialCursor).toBeUndefined()
 
-    // Late resolution of first snapshot must be ignored
     resolveFirst({
       logs: [makeRow('log_stale', '2026-12-19T10:00:01.000Z')],
       nextCursor: null,
@@ -1075,7 +1055,6 @@ describe('useLiveUsageLogs', () => {
     })
     for (let i = 0; i < 6; i++) await Promise.resolve()
 
-    // Second stream completes handshake cleanly and ACKs only after cache write
     started[1].onConnected?.({ resumed: false })
     const ack2 = vi.fn()
     ;(
@@ -1144,12 +1123,10 @@ describe('useLiveUsageLogs', () => {
     )
     for (let i = 0; i < 6; i++) await Promise.resolve()
 
-    // First snapshot failed: must NOT enter live yet and must NOT flush buffer
     expect(hook.current.status).toBe('reconnecting')
     expect(hook.current.liveActive).toBe(false)
     expect(qc.setQueryData).not.toHaveBeenCalled()
 
-    // Advance timer for handshake retry
     await vi.advanceTimersByTimeAsync(2000)
     for (let i = 0; i < 6; i++) await Promise.resolve()
     flushRaf()
@@ -1233,14 +1210,12 @@ describe('useLiveUsageLogs', () => {
         startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
     })
 
-    // Initial connect + handshake + commit (ACKs 1:1)
     for (let i = 0; i < 10; i++) await Promise.resolve()
     flushRaf()
     expect(qc.getCache()?.pages[0].logs.map((r) => r.requestId)).toContain(
       'req_log_1'
     )
 
-    // Reconnect sends after=1:1 -> gets 409 -> clears cursor -> retries without after=
     await vi.advanceTimersByTimeAsync(1000)
     for (let i = 0; i < 10; i++) await Promise.resolve()
     expect(paths[1]).toContain('after=1%3A1')
@@ -1249,7 +1224,6 @@ describe('useLiveUsageLogs', () => {
     for (let i = 0; i < 12; i++) await Promise.resolve()
     flushRaf()
 
-    // Same stream instance must release new handshake buffer and commit post-409 row
     expect(paths[2]).not.toContain('after=')
     expect(hook.current.status).toBe('live')
     expect(qc.getCache()?.pages[0].logs.map((r) => r.requestId)).toEqual([
@@ -1361,7 +1335,6 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
-    // 1. Start frame arrives while NOT paused (queued in pending before rAF)
     const startFrame: UsageLogRow = {
       ...makeRow('live_x', '2026-12-19T10:00:10.000Z'),
       requestId: 'req_x',
@@ -1371,10 +1344,8 @@ describe('useLiveUsageLogs', () => {
     }
     streamOpts.onRows([startFrame], '1:1')
 
-    // 2. User pauses before rAF fires
     hook.current.setPaused(true)
 
-    // 3. Terminal frame arrives while paused
     const terminalFrame: UsageLogRow = {
       ...makeRow('log_x', '2026-12-19T10:00:12.000Z'),
       requestId: 'req_x',
@@ -1384,13 +1355,10 @@ describe('useLiveUsageLogs', () => {
     }
     streamOpts.onRows([terminalFrame], '1:2')
 
-    // 4. Scheduled rAF fires while paused (must NOT overwrite terminalFrame with startFrame)
     flushRaf()
 
-    // 5. Out-of-order late start frame arrives while paused (must NOT regress terminalFrame)
     streamOpts.onRows([startFrame], '1:3')
 
-    // 6. Flush back to live -> cache must have terminalFrame (inFlight: false, statusCode: 200)
     hook.current.flush()
     flushRaf()
 
@@ -1467,7 +1435,6 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
-    // Trigger bursting (>40 rows)
     const burstRows = Array.from({ length: BURST_THRESHOLD + 5 }, (_, i) =>
       makeRow(
         `b_${i}`,
@@ -1478,12 +1445,10 @@ describe('useLiveUsageLogs', () => {
     flushRaf()
     expect(hook.current.bursting).toBe(true)
 
-    // Pause while bursting, let existing burst timer fire & exit early
     hook.current.setPaused(true)
     vi.advanceTimersByTime(300)
     flushRaf()
 
-    // Unpause -> cooldown timer MUST restart and exit bursting after 2 calm windows
     hook.current.setPaused(false)
     vi.advanceTimersByTime(300)
     flushRaf()
@@ -1519,7 +1484,6 @@ describe('useLiveUsageLogs', () => {
       startStream,
     })
 
-    // Pause el1 via focusin and scroll, then switch container
     el1.dispatch('focusin', { target: insideNode })
     el1.scrollTop = 40
     el1.dispatch('scroll')
@@ -1527,7 +1491,6 @@ describe('useLiveUsageLogs', () => {
 
     hook.rerender({ scrollRef: { current: el2 }, scrollElement: el2 })
 
-    // Rebinding must resample focus/scroll=false instead of staying stuck in paused
     expect(hook.current.status).toBe('live')
     expect(hook.current.pauseReason).toBeNull()
     hook.unmount()

@@ -4,14 +4,12 @@ export function kernelVersionOf(health?: VmKernelHealth | null): string {
   return String(health?.worker_version || health?.version || '').trim()
 }
 
-/** wrap 进程是否在。不要用 `reachable`：那还要求 ready_slots>=1。 */
 export function kernelProcessUp(health?: VmKernelHealth | null): boolean {
   if (!health) return false
   if (health.process_up != null) return !!health.process_up
   return !!health.reachable
 }
 
-/** cli-hop 现在能否接推理。`reachable === process_up && ready_slots>=1`。 */
 export function kernelHopReady(health?: VmKernelHealth | null): boolean {
   return !!health?.reachable
 }

@@ -1,12 +1,3 @@
-//! The Gemini terminal bridge (gemini/terminal.mjs `createGeminiTerminalBridge` and routes.mjs
-//! :2742-2783 `createGeminiTerminal`): one-time tickets, at most 8 sessions (one per
-//! environment), and a poll loop that relays browser keystrokes to the host's `terminal-io` and
-//! the PTY output back as binary frames.
-//!
-//! Transport-agnostic: [`TerminalBridge::run_session`] talks to a [`TerminalSocket`]; the panel's
-//! WebSocket (`vm2-panel` `WsAttach`) adapts axum's socket to it. Tickets live here, like Node's
-//! own `tickets` map, because the bridge enforces capacity at issue and at upgrade.
-
 use crate::envview::{ProxyForOpts, proxy_for};
 use crate::error::PanelError;
 use crate::gemini_host::host_tables::host_error;
@@ -35,7 +26,6 @@ pub const HEARTBEAT: Duration = Duration::from_secs(20);
 pub const BACKLOG_MESSAGE: &str = "终端输入积压过多，请重新打开后分段粘贴";
 pub const SLOW_READER_MESSAGE: &str = "浏览器未能及时接收终端输出，请重新打开";
 
-/// `size(cols, rows)`: digit strings or safe integers, clamped; anything else -> 80 x 24.
 pub fn size(cols: Option<&Value>, rows: Option<&Value>) -> (i64, i64) {
     let clamp = |v: Option<&Value>, min: i64, max: i64, fallback: i64| -> i64 {
         let n = match v {
@@ -55,8 +45,6 @@ pub fn size(cols: Option<&Value>, rows: Option<&Value>) -> (i64, i64) {
     (clamp(cols, 10, 500, 80), clamp(rows, 5, 200, 24))
 }
 
-/// `errorMessage(code, stage)` of `createGeminiTerminal`. `stage` is the host error's own stage
-/// when it has one (`error?.stage || stage`), else the bridge stage.
 pub fn error_message(code: &str, stage: &str) -> String {
     match code {
         "gemini_proxy_unavailable" => return "需要绑定可用的 SOCKS5 / HTTP 代理".into(),
@@ -64,7 +52,6 @@ pub fn error_message(code: &str, stage: &str) -> String {
         "gemini_environment_conflict" => return "Gemini 环境状态已变化，请刷新后重试".into(),
         _ => {}
     }
-    // routes.mjs:3122-3124: an authorization-stage failure keeps the host's stage text.
     if crate::gemini_host::host_tables::is_auth_stage_code(code)
         && let Some(m) = crate::error::auth_stage_message(stage)
     {
@@ -82,7 +69,6 @@ pub fn error_message(code: &str, stage: &str) -> String {
     }
 }
 
-/// A frame from the browser.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InFrame {
     Text(String),
@@ -91,42 +77,32 @@ pub enum InFrame {
     Close,
 }
 
-/// The browser end of a session.
 #[async_trait]
 pub trait TerminalSocket: Send {
-    /// Next frame; `None` = the socket closed or errored.
     async fn recv(&mut self) -> Option<InFrame>;
     async fn send_text(&mut self, text: String) -> bool;
     async fn send_binary(&mut self, data: Vec<u8>) -> bool;
     async fn ping(&mut self) -> bool;
     async fn close(&mut self, code: u16);
-    /// `ws.terminate()` (drop without a close handshake).
     async fn terminate(&mut self) {
         self.close(1006).await;
     }
-    /// `ws.bufferedAmount` (bytes queued but not yet written).
     fn buffered_amount(&self) -> usize {
         0
     }
 }
 
-/// `resolveTarget(id, { login })`: `{ proxy_id, proxy_url, egress_options?, proxy_sha256?,
-/// request_ip_address? }` of an environment the terminal may start in.
 #[async_trait]
 pub trait TargetResolver: Send + Sync {
     async fn resolve(&self, id: &str, login: bool) -> Result<Map<String, Value>, PanelError>;
 }
 
-/// Runs after the host committed a login (`setOnLoginComplete`): returns the environment view
-/// the browser gets in its `login` frame (`None` = keep the host's view). Errors never mask a
-/// committed login.
 #[async_trait]
 pub trait LoginComplete: Send + Sync {
     async fn on_login_start(&self, _id: &str) {}
     async fn on_login_complete(&self, id: &str, committed: Option<Value>) -> Option<Value>;
 }
 
-/// `OAUTH_ISSUES`: host runtime issues that make an OAuth login impossible.
 pub const OAUTH_ISSUES: &[&str] = &[
     "gemini_oauth_tools_missing",
     "gemini_egress_unavailable",
@@ -137,7 +113,6 @@ pub const OAUTH_ISSUES: &[&str] = &[
     "gemini_crag_host_dir_missing",
 ];
 
-/// The panel's resolver (`createGeminiTerminal({ proxyPool, geminiOwnersRepo, callHost })`).
 pub struct PanelTargets(pub Arc<GeminiPanel>);
 
 #[async_trait]
@@ -170,7 +145,6 @@ impl TargetResolver for PanelTargets {
             let status = host_error(issue).map_or(503, |(s, _)| s);
             return Err(PanelError::host(issue, status));
         }
-        // `(environment.auth_method || 'oauth') !== 'oauth' || (!login && auth_state !== 'authorized')`.
         let method = env
             .get("auth_method")
             .and_then(Value::as_str)
@@ -221,7 +195,6 @@ impl TargetResolver for PanelTargets {
     }
 }
 
-/// `crypto.createHash('sha256').update(proxyUrl).digest('hex')`.
 pub fn proxy_sha256(url: &str) -> String {
     use sha2::Digest as _;
     hex::encode(sha2::Sha256::digest(url.as_bytes()))
@@ -238,7 +211,6 @@ const PAYLOAD_ISSUES: &[&str] = &[
     "gemini_release_payload_mismatch",
 ];
 
-/// Why an upgrade is refused (`401 Unauthorized` / `429 Too Many Requests`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpgradeRejection {
     Unauthorized,
@@ -260,13 +232,11 @@ pub struct TerminalBridge {
     tickets: Mutex<HashMap<String, Ticket>>,
     sessions: Mutex<Vec<String>>,
     stopping: Mutex<bool>,
-    /// `loginHandler` (`setOnLoginComplete`).
     login_hook: Mutex<Option<Arc<dyn LoginComplete>>>,
     poll: Duration,
     heartbeat: Duration,
 }
 
-/// `terminalLimit()`: code only (the panel maps it to 429 through `HOST_ERRORS`).
 fn limit() -> PanelError {
     let mut e = crate::gemini_host::GeminiError::coded("gemini_terminal_limit", 0);
     e.status = None;
@@ -301,12 +271,10 @@ impl TerminalBridge {
         })
     }
 
-    /// `setOnLoginComplete(fn)`.
     pub fn set_on_login_complete(&self, hook: Option<Arc<dyn LoginComplete>>) {
         *self.login_hook.lock() = hook;
     }
 
-    /// Shorter poll / heartbeat for tests driving a scripted host.
     pub fn with_timing(mut self: Arc<Self>, poll: Duration, heartbeat: Duration) -> Arc<Self> {
         if let Some(me) = Arc::get_mut(&mut self) {
             me.poll = poll;
@@ -330,15 +298,12 @@ impl TerminalBridge {
         Ok(())
     }
 
-    /// `issueTicket(id, { login })`'s checks without minting: capacity, target, capacity again.
-    /// A transport with its own ticket store mints after this succeeds.
     pub async fn check_ticket(&self, id: &str, login: bool) -> Result<(), PanelError> {
         self.check_capacity(id)?;
         self.targets.resolve(id, login).await?;
         self.check_capacity(id)
     }
 
-    /// `issueTicket(id, { login })` -> `{ ticket, expires_in, login? }`.
     pub async fn issue_ticket(&self, id: &str, login: bool) -> Result<Value, PanelError> {
         self.check_ticket(id, login).await?;
         let now = self.now();
@@ -361,9 +326,6 @@ impl TerminalBridge {
         Ok(ticket_answer(ticket, TICKET_TTL_MS / 1000, login))
     }
 
-    /// The ticket check of `handleUpgrade`: burns the ticket, then admits or refuses. On
-    /// admission the session slot is taken (released when [`Self::run_session`] ends); the
-    /// ticket's `login` flag is returned for [`Self::run_session`].
     pub fn admit(&self, id: &str, ticket: &str) -> Result<bool, UpgradeRejection> {
         let entry = self.tickets.lock().remove(ticket);
         let Some(entry) = entry.filter(|e| e.id == id && e.expires_at > self.now()) else {
@@ -373,8 +335,6 @@ impl TerminalBridge {
         Ok(entry.login)
     }
 
-    /// The capacity half of [`Self::admit`], for a transport that already burned and checked a
-    /// ticket of its own (the panel's `TicketStore`).
     pub fn claim_session(&self, id: &str) -> Result<(), UpgradeRejection> {
         let mut sessions = self.sessions.lock();
         if *self.stopping.lock()
@@ -387,7 +347,6 @@ impl TerminalBridge {
         Ok(())
     }
 
-    /// `close()`: no new tickets or sessions.
     pub fn close(&self) {
         *self.stopping.lock() = true;
         self.tickets.lock().clear();
@@ -397,8 +356,6 @@ impl TerminalBridge {
         self.sessions.lock().len()
     }
 
-    /// `attach(ws, id, size, { login })` for an admitted session; `query` is the upgrade's query
-    /// string (`cols`, `rows`), `login` the ticket's flag.
     pub async fn run_session(
         self: &Arc<Self>,
         id: &str,
@@ -457,8 +414,6 @@ impl TerminalBridge {
                     }
                 }
                 done = pending.wait() => {
-                    // Node runs the socket's 'message' handlers as frames arrive, so a frame that
-                    // came with this reply is queued before the next request is built.
                     st.drain_now(ws).await;
                     match self
                         .advance(done, ws, &mut stage, &session, (cols, rows), login, &mut st)
@@ -475,7 +430,7 @@ impl TerminalBridge {
                 }
             }
             if !st.active {
-                // A request in flight settles first (the host may be registering the session).
+                // Let an in-flight start/io request settle first since the host may be registering the session.
                 if matches!(pending, Pending::Start(_) | Pending::Io(_)) {
                     let done = pending.wait().await;
                     if let Err(e) = self
@@ -491,7 +446,6 @@ impl TerminalBridge {
         if let Some(e) = error
             && st.active
         {
-            // `errorMessage(error?.code, error?.stage || stage)`.
             let err_stage = e.inner.stage.as_deref().filter(|s| !s.is_empty());
             let msg = error_message(e.code(), err_stage.unwrap_or(stage));
             fail(ws, &mut st.active, &msg).await;
@@ -501,7 +455,6 @@ impl TerminalBridge {
         }
     }
 
-    /// One settled step -> the next one (`None` = the session is over).
     #[allow(clippy::too_many_arguments)]
     async fn advance(
         &self,
@@ -626,9 +579,6 @@ impl TerminalBridge {
         }
     }
 
-    /// terminal.mjs:205-232: the host committed the login. The last output frame (if valid) goes
-    /// out, the login hook runs (its failure never masks a committed login), then the browser gets
-    /// `{"t":"login","ok":true,"environment":...}` and a normal close.
     async fn finish_login(
         &self,
         ws: &mut dyn TerminalSocket,
@@ -672,7 +622,6 @@ impl TerminalBridge {
     }
 }
 
-/// `{ ticket, expires_in, ...(login ? { login: true } : {}) }`.
 pub fn ticket_answer(ticket: String, expires_in: i64, login: bool) -> Value {
     let mut m = Map::new();
     m.insert("ticket".into(), Value::from(ticket));
@@ -683,8 +632,6 @@ pub fn ticket_answer(ticket: String, expires_in: i64, login: bool) -> Value {
     Value::Object(m)
 }
 
-/// The ticket metadata a shared ticket store keeps for a Gemini terminal (`{ login: true }` or
-/// `null`) and its reading at upgrade.
 pub fn ticket_data(login: bool) -> Value {
     if login {
         crate::answer::obj([("login", Value::Bool(true))])
@@ -697,14 +644,12 @@ pub fn ticket_login(data: &Value) -> bool {
     data.get("login") == Some(&Value::Bool(true))
 }
 
-/// `readBody(req, 4096).catch(() => ({}))` then `body?.login === true`.
 pub fn login_requested(req: &crate::request::PanelRequest) -> bool {
     req.read_body(4096)
         .ok()
         .is_some_and(|b| b.get("login") == Some(&Value::Bool(true)))
 }
 
-/// The browser side of a session: queued input, liveness.
 struct SessionState {
     queue: VecDeque<Item>,
     queued_bytes: usize,
@@ -722,7 +667,6 @@ impl Default for SessionState {
 }
 
 impl SessionState {
-    /// The socket's 'message' / 'close' handlers.
     async fn on_frame(&mut self, ws: &mut dyn TerminalSocket, frame: Option<InFrame>) {
         if !self.active {
             return;
@@ -731,7 +675,6 @@ impl SessionState {
             None | Some(InFrame::Close) => self.cancel(),
             Some(InFrame::Pong) | Some(InFrame::Binary(_)) => {}
             Some(InFrame::Text(raw)) if raw.len() > MAX_QUEUE_BYTES => {
-                // ws `maxPayload`: the library closes the socket (1009).
                 ws.close(1009).await;
                 self.cancel();
             }
@@ -751,7 +694,6 @@ impl SessionState {
         }
     }
 
-    /// Frames already received, without waiting.
     async fn drain_now(&mut self, ws: &mut dyn TerminalSocket) {
         while self.active {
             let Some(frame) = futures_util::FutureExt::now_or_never(ws.recv()) else {
@@ -761,7 +703,6 @@ impl SessionState {
         }
     }
 
-    /// `cancel()`.
     fn cancel(&mut self) {
         self.active = false;
         self.queue.clear();
@@ -772,7 +713,6 @@ impl SessionState {
 type HostFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, PanelError>> + Send>>;
 
-/// The one host step a session waits on.
 enum Pending {
     Resolve(HostFuture<Map<String, Value>>),
     Start(HostFuture<Value>),
@@ -802,7 +742,6 @@ impl Pending {
 }
 
 fn invalid() -> PanelError {
-    // Node throws a plain Error (no code): errorMessage falls back to the stage message.
     let mut e = crate::gemini_host::GeminiError::coded("", 0);
     e.status = None;
     e.into()
@@ -817,7 +756,6 @@ impl Item {
     }
 }
 
-/// A browser text frame: `{t:'d', d:'<keys>'}` or `{t:'r', c, r}`; anything else is ignored.
 fn parse_frame(raw: &str) -> Option<Item> {
     let frame: Value = serde_json::from_str(raw).ok()?;
     match frame.get("t").and_then(Value::as_str) {
@@ -837,7 +775,6 @@ fn parse_frame(raw: &str) -> Option<Item> {
     }
 }
 
-/// `nextInput()`: a resize, or up to 1024 input bytes cut at a UTF-8 boundary.
 fn next_input(queue: &mut VecDeque<Item>, queued_bytes: &mut usize, io: &mut Map<String, Value>) {
     let mut pop_front = false;
     match queue.front_mut() {
@@ -875,7 +812,6 @@ fn next_input(queue: &mut VecDeque<Item>, queued_bytes: &mut usize, io: &mut Map
     }
 }
 
-/// `fail(message)`: an error frame, close 1011.
 async fn fail(ws: &mut dyn TerminalSocket, active: &mut bool, message: &str) {
     if *active {
         let frame = crate::answer::obj([
@@ -889,7 +825,7 @@ async fn fail(ws: &mut dyn TerminalSocket, active: &mut bool, message: &str) {
 }
 
 fn fill_random(buf: &mut [u8]) {
-    // A ticket must be unguessable; without an OS RNG no ticket is issued that could be guessed.
+    // Fail closed: never issue predictable terminal tickets if OS RNG fails.
     if getrandom::getrandom(buf).is_err() {
         buf.fill(0);
     }

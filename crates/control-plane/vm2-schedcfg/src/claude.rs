@@ -1,6 +1,3 @@
-//! One `claude_vm` node + its virtual-pool member (scheduler-runtime.mjs:3243-3394, v2.0.203), the
-//! loop body of `buildConfigSnapshot` for a Claude slot summary.
-
 use crate::js::{
     Js, clamp_int, coalesce, is_nullish, n, opt_num, optional_positive_int, path, prop,
     to_js_string, truthy,
@@ -14,7 +11,6 @@ use vm2_sched_helpers::slot::env::SlotEnv;
 use vm2_sched_helpers::slot::jscompat_local::json::JsValue;
 use vm2_sched_helpers::slot::json_bridge::from_serde;
 
-/// `formatNodeKey(type, id)`.
 pub fn format_node_key(node_type: &str, node_id: &str) -> String {
     let t = js_trim(node_type);
     let id = js_trim(node_id);
@@ -24,16 +20,13 @@ pub fn format_node_key(node_type: &str, node_id: &str) -> String {
     format!("{t}:{id}")
 }
 
-/// What the loop body needs besides the summary itself.
 pub struct SlotCtx<'a> {
     pub routing: &'a Value,
     pub routing_js: &'a JsValue,
     pub env: &'a SlotEnv,
     pub project_root: &'a str,
     pub process_arch: &'a str,
-    /// Filesystem reader for the CRAG manifest cold-start fallback (injected; this crate does no IO).
     pub manifest_fs: &'a dyn vm2_sched_helpers::slot::kernel_config::ManifestFs,
-    /// Cached kernel health per slot id (`peekRustHealth`), when the caller has one.
     pub health: Option<&'a Map<String, Value>>,
     pub now: f64,
     pub reset_priority: bool,
@@ -42,15 +35,12 @@ pub struct SlotCtx<'a> {
     pub default_subagents: Option<f64>,
 }
 
-/// The node, the member and the auto-tier part (`Some` in auto mode).
 pub struct SlotOut {
     pub node: Value,
     pub member: Value,
     pub auto_tier_part: Option<String>,
 }
 
-/// `findAccountForVm(vm, lookup)` (:1078): by `claude.account_uuid`, `account_uuid`, `id`, then the
-/// first account whose `vm_id` is this slot.
 pub fn find_account_for_vm<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a Value> {
     let v = Some(vm);
     let id_of = |a: &Value| {
@@ -65,7 +55,7 @@ pub fn find_account_for_vm<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a 
         })
         .to_owned()
     };
-    // byId keeps the last account with a given id (Map#set overwrites).
+    // byId keeps the last account with a given id.
     let key = resolve_account_session_key(vm);
     if scoped_identity(&key).is_some() {
         let id = vm["id"].as_str().unwrap_or_default();
@@ -102,14 +92,9 @@ pub fn find_account_for_vm<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a 
     })
 }
 
-/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only).
 pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
-/// CRAG aligns `# Memory` to `caller_cwd` instead of the legacy slot `effective_work_root`.
 pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
-/// CRAG (vm2api#4806) shows the caller cwd exactly as forwarded on every OS pairing, never
-/// re-roots it under the slot work root, and takes `# Memory` from a forwarded client memory dir.
 pub const CAP_CALLER_PATHS_VERBATIM_V1: &str = "caller_paths_verbatim_v1";
-/// Capabilities for which the current worker can withdraw an installed feature.
 pub const CRAG_WORKER_CAPS: [&str; 3] = [
     CAP_REQUEST_CACHE_TTL_NONE,
     CAP_CALLER_CWD_MEMORY_ALIGN_V1,
@@ -124,9 +109,6 @@ fn cached_health<'a>(id: &str, ctx: &'a SlotCtx<'_>) -> Option<&'a Value> {
     }
 }
 
-/// `collectVmHealthCapabilities(vm, projectRoot, null, routing)` (:1413): the cached kernel health
-/// (`peekRustHealth`, 60 s), the record's capability lists, the headless transport, then the
-/// installed CRAG manifest.
 pub fn collect_vm_health_capabilities(vm: &Value, ctx: &SlotCtx<'_>) -> Vec<String> {
     let v = Some(vm);
     let id = to_js_string(prop(v, "id"));
@@ -202,8 +184,6 @@ pub fn collect_vm_health_capabilities(vm: &Value, ctx: &SlotCtx<'_>) -> Vec<Stri
     caps
 }
 
-/// `buildVmRuntimeCapabilities(vm, { projectRoot, routing })` (:1463): health capabilities as
-/// `true`, the custom-OS flags, then the record's explicit boolean map; `None` when empty.
 pub fn build_vm_runtime_capabilities(
     vm: &Value,
     ctx: &SlotCtx<'_>,
@@ -244,8 +224,7 @@ pub fn build_vm_runtime_capabilities(
             }
         }
     }
-    // A topology snapshot can seed a new scheduler before its first direct probe. Keep
-    // omissions in an actual worker report distinct from a missing report (#4718).
+    // Keep omissions in a live worker report distinct from a missing report.
     if !is_codex
         && let Some(live) = cached_health(&to_js_string(prop(Some(vm), "id")), ctx)
             .and_then(|h| h.get("capabilities"))
@@ -256,13 +235,11 @@ pub fn build_vm_runtime_capabilities(
             caps.insert(key.into(), Value::Bool(supported));
         }
     }
-    // vm2api#4806: verbatim caller paths come only from the running worker's fresh probe answer
-    // (`apply_probe_answer`), never from install records, persisted lists or replayed health.
+    // Verbatim caller paths come only from a fresh worker probe, never persisted or replayed health.
     caps.remove(CAP_CALLER_PATHS_VERBATIM_V1);
     (!caps.is_empty()).then_some(Value::Object(caps))
 }
 
-/// Carry the seat decision in both the snapshot and live updates without changing plan_tier.
 pub(crate) fn claude_quota_override(vm: &Value) -> Value {
     use vm2_sched_helpers::panel::slots::quota::{fable_plan_eligible, vm_quota_override_of};
     let mut quota = vm_quota_override_of(Some(vm)).unwrap_or_else(|| json!({}));
@@ -270,7 +247,6 @@ pub(crate) fn claude_quota_override(vm: &Value) -> Value {
     quota
 }
 
-/// `normalizeModelAllowlist(vm)` (:747).
 pub fn normalize_model_allowlist(vm: &Value) -> Vec<String> {
     let raw = coalesce(&[
         path(Some(vm), &["policy", "allowed_models"]),
@@ -293,7 +269,6 @@ pub fn normalize_model_allowlist(vm: &Value) -> Vec<String> {
     out
 }
 
-/// `buildActiveHoursWindow(vm, now)` (:753).
 pub fn build_active_hours_window(vm: &Value, now: f64) -> Option<Value> {
     let ah = vm2_sched_helpers::panel::slots::summary::active_hours_of(vm);
     if !ah.is_object() {
@@ -321,7 +296,6 @@ pub fn build_active_hours_window(vm: &Value, now: f64) -> Option<Value> {
     Some(Value::Object(m))
 }
 
-/// Proleptic Gregorian day number of `y-m-d` (Howard Hinnant's algorithm), `Date.UTC` compatible.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -332,12 +306,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// `resolveAccountSessionKey(vm)` (pool/daily-session-gate.mjs:206).
 pub fn resolve_account_session_key(vm: &Value) -> String {
     vm2_sched_helpers::claude::account_session_key_for_vm(vm)
 }
 
-/// `isQuotaParkReason || isQuotaWindowReason` (`isSoftQuotaTempParkReason`, :717).
 pub fn is_soft_quota_temp_park_reason(reason: &str) -> bool {
     if reason.is_empty() {
         return false;
@@ -352,7 +324,6 @@ pub fn is_soft_quota_temp_park_reason(reason: &str) -> bool {
     PARK.is_match(reason) || WINDOW.is_match(reason)
 }
 
-/// `tempUnschedulableState(vm, now)` (:722) → `(active, until, reason)`.
 pub fn temp_unschedulable_state(vm: &Value, now: f64) -> (bool, Option<f64>, Option<String>) {
     let (until, reason) = vm2_sched_helpers::panel::slots::summary::read_vm_temp_park(vm, now);
     let until = until.as_f64();
@@ -364,10 +335,6 @@ pub fn temp_unschedulable_state(vm: &Value, now: f64) -> (bool, Option<f64>, Opt
     )
 }
 
-/// The loop body for one Claude slot summary (scheduler-runtime.mjs:3243-3394, v2.0.203): `i` = its
-/// index in `listVms` (Claude and Codex slots interleaved, Node's `member_order`);
-/// `live_reset_7d_ms` = `liveResetByKey.get(node_key)` (the engine's `/internal/v1/live`
-/// `quota_reset_7d_at_ms` when `> 0`, else `None`).
 pub fn build_claude_node(
     vm: &Value,
     i: usize,
@@ -460,7 +427,6 @@ pub fn build_claude_node(
     } else {
         optional_positive_int(rpm_src)
     };
-    // `clampInt(vm?.policy?.weight ?? vm?.weight, 1, 1000, 10)` (v2.0.203: no effectiveSlotWeight).
     let sub_weight = clamp_int(
         coalesce(&[prop(policy, "weight"), prop(v, "weight")]),
         1.0,
@@ -486,7 +452,6 @@ pub fn build_claude_node(
     node.insert("protocol".into(), json!("anthropic"));
     node.insert("owner_id".into(), json!(owner));
     node.insert("plan_tier".into(), json!(plan_tier));
-    // `schedInfo.mode === 'auto' && resetPriority` gates both (v2.0.203).
     let auto_reset = auto && ctx.reset_priority;
     node.insert(
         "weight_tier_mode".into(),
@@ -569,7 +534,6 @@ mod tests {
 
     #[test]
     fn active_hours_window_uses_the_configured_non_utc_zone() {
-        // 2026-12-17T16:00:00Z = 2026-12-18 00:00 Asia/Shanghai.
         let now = 1_797_523_200_000.0;
         let w = build_active_hours_window(&vm_with_active_hours("Asia/Shanghai"), now).unwrap();
         assert_eq!(w["timezone"], "Asia/Shanghai");
@@ -578,7 +542,6 @@ mod tests {
         assert_eq!(w["end"], "18:00");
         assert_eq!(w["days"], json!([1, 2, 3, 4, 5]));
 
-        // DST-observing zone: EST in winter, EDT in summer (2026-07-01T12:00:00Z).
         let ny = vm_with_active_hours("America/New_York");
         let winter = build_active_hours_window(&ny, now).unwrap();
         assert_eq!(winter["utc_offset_minutes"].as_f64(), Some(-300.0));

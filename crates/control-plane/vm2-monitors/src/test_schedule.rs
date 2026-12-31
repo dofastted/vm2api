@@ -1,15 +1,3 @@
-//! The VM test schedule (admin/vm-test-schedule.mjs `VmTestScheduleRunner`) and the Claude side of
-//! its preheat gates (admin/vm-test-preheat-window.mjs).
-//!
-//! Plans live in the settings table (`vm_test_schedule:<id>`, `vm_test_schedule_default`,
-//! `vm_test_renew_claim:<id>`) behind [`ScheduleSettings`]; slots, the test request, the window
-//! probes and the model list come from [`ScheduleWorld`]. Each enabled plan is a croner job (here a
-//! next-run instant from [`crate::cron`]); `due_runs` fires the ones whose instant passed and
-//! re-arms them from now, like croner's timer. The auto-renew sweep runs once a minute while
-//! `nextWindowEnd` is wired. A run never overlaps itself (`running`), a preheat never fires into a
-//! live window or a parked slot, and a result is recorded only if the plan was not re-saved
-//! meanwhile (`revision`).
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -34,7 +22,6 @@ const SCHEDULE_MODES: [&str; 2] = ["test", "preheat"];
 const DEFAULT_PROMPT: &str = "hello";
 const DEFAULT_MAX_TOKENS: f64 = 64.0;
 const DEFAULT_REASONING_EFFORT: &str = "medium";
-/// `PREHEAT_RENEW_SWEEP_SEC`.
 pub const PREHEAT_RENEW_SWEEP_SEC: i64 = 60;
 
 pub fn renew_claim_key(vm_id: &str) -> String {
@@ -45,13 +32,11 @@ fn key_for(vm_id: &str) -> String {
     format!("{VM_TEST_SCHEDULE_PREFIX}{vm_id}")
 }
 
-/// `VmTestScheduleError` (status / code) or another thrown error (`status` 500, empty `code`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleError {
     pub status: u16,
     pub code: String,
     pub message: String,
-    /// `error instanceof VmTestScheduleError`.
     pub typed: bool,
 }
 
@@ -67,7 +52,6 @@ impl ScheduleError {
             typed: true,
         }
     }
-    /// A plain `TypeError` (Node answers 500 with the route's fallback code).
     pub fn type_error(message: impl Into<String>) -> Self {
         Self {
             status: 500,
@@ -96,17 +80,14 @@ fn utf16_prefix(s: &str, n: usize) -> String {
     vm2_core::jscompat_local::utf16_prefix(s, n).to_owned()
 }
 
-/// `String(x || '')`.
 fn str_or_empty(v: Option<&Value>) -> String {
     if truthy(v) { string(v) } else { String::new() }
 }
 
-/// `String(x ?? '')`.
 fn str_nullish(v: Option<&Value>) -> String {
     if present(v) { string(v) } else { String::new() }
 }
 
-/// `x ?? null`.
 fn or_null(v: Option<&Value>) -> Value {
     v.filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null)
 }
@@ -115,7 +96,6 @@ fn is_plain_object(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::Object(_)))
 }
 
-/// `Object.hasOwn(input, k)` on an object value.
 fn has_own(v: Option<&Value>, k: &str) -> bool {
     v.and_then(Value::as_object)
         .is_some_and(|m| m.contains_key(k))
@@ -142,7 +122,6 @@ fn format_time(hour: i64, minute: i64) -> String {
     format!("{hour:02}:{minute:02}")
 }
 
-/// `Number.isInteger(Number(raw))`.
 fn int_of(v: &Value) -> Option<i64> {
     let n = number(Some(v));
     (n.is_finite() && n.fract() == 0.0).then_some(n as i64)
@@ -178,7 +157,6 @@ fn normalize_weekdays(values: Option<&Value>) -> R<Vec<i64>> {
     Ok(out)
 }
 
-/// `normalizeScheduleStructure(input)`.
 pub fn normalize_schedule_structure(input: Option<&Value>) -> R<Value> {
     let input = match input {
         None => &Value::Null,
@@ -224,7 +202,6 @@ pub fn normalize_schedule_structure(input: Option<&Value>) -> R<Value> {
     )
 }
 
-/// `compileStructuredSchedule(structure)`.
 pub fn compile_structured_schedule(structure: Option<&Value>) -> R<String> {
     let n = normalize_schedule_structure(structure)?;
     if n["frequency"] == "hourly" {
@@ -245,7 +222,6 @@ fn token_is_int(v: &str) -> bool {
     !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `tryParseStructuredCron(cron)`.
 fn try_parse_structured_cron(cron: &str) -> Option<Value> {
     let parts: Vec<&str> = trim(cron)
         .split(crate::js::is_ws)
@@ -298,7 +274,6 @@ fn try_parse_structured_cron(cron: &str) -> Option<Value> {
     None
 }
 
-/// `assertCron(cron, timezone)`.
 fn assert_cron(cron: &str, timezone: &str, now: i64) -> R<()> {
     let fields = trim(cron)
         .split(crate::js::is_ws)
@@ -312,7 +287,6 @@ fn assert_cron(cron: &str, timezone: &str, now: i64) -> R<()> {
         .map_err(|e| ScheduleError::new(format!("invalid cron: {}", utf16_prefix(&e, 180))))
 }
 
-/// `{ ...a, ...b }` of two plain objects.
 fn spread(parts: &[&Value]) -> Value {
     let mut m = Map::new();
     for p in parts {
@@ -329,7 +303,6 @@ fn is_codex(vm: &Value) -> bool {
     vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm))
 }
 
-/// `explicitScheduleModeFields(input)`.
 pub fn explicit_schedule_mode_fields(input: Option<&Value>) -> Value {
     let mut out = Map::new();
     if let Some(Value::Object(m)) = input {
@@ -342,7 +315,6 @@ pub fn explicit_schedule_mode_fields(input: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
-/// `mergeVmTestSchedulePreserve(input, previous)`.
 pub fn merge_vm_test_schedule_preserve(input: Option<&Value>, previous: Option<&Value>) -> Value {
     let prev = previous.filter(|p| is_plain_object(Some(p)));
     let mut out = match input {
@@ -373,7 +345,6 @@ pub fn merge_vm_test_schedule_preserve(input: Option<&Value>, previous: Option<&
     Value::Object(out)
 }
 
-/// `normalizeVmTestSchedule(input, vm)`.
 pub fn normalize_vm_test_schedule(input: Option<&Value>, vm: &Value, now: i64) -> R<Value> {
     let input = match input {
         Some(v @ Value::Object(_)) => v,
@@ -487,7 +458,6 @@ pub fn normalize_vm_test_schedule(input: Option<&Value>, vm: &Value, now: i64) -
     Ok(Value::Object(out))
 }
 
-/// `normalizeSyncTest(test, structure)`.
 struct SyncTest {
     enabled: bool,
     codex: bool,
@@ -561,7 +531,6 @@ fn replace_ctl(s: &str) -> String {
         .collect()
 }
 
-/// `compactError(error)`: `code: message`, 300 UTF-16 units.
 pub fn compact_error(error: Option<&Value>) -> String {
     let code_raw = error
         .and_then(|e| e.get("code"))
@@ -578,7 +547,6 @@ pub fn compact_error(error: Option<&Value>) -> String {
     utf16_prefix(&format!("{code}: {message}"), MAX_ERROR_LENGTH)
 }
 
-/// `nullableIso(value)`.
 fn nullable_iso(v: Option<&Value>) -> Value {
     match v {
         Some(Value::String(s)) => match date_parse(s) {
@@ -591,12 +559,10 @@ fn nullable_iso(v: Option<&Value>) -> Value {
     }
 }
 
-/// `Number.isSafeInteger(v)` (no coercion).
 fn is_safe_int(v: Option<&Value>) -> bool {
     is_integer(v) && number(v).abs() <= 9_007_199_254_740_991.0
 }
 
-/// `savedResult(raw)`.
 fn saved_result(raw: Option<&Value>) -> Value {
     let g = |k: &str| raw.and_then(|r| r.get(k));
     let dur = g("last_duration_ms");
@@ -609,7 +575,6 @@ fn saved_result(raw: Option<&Value>) -> Value {
     })
 }
 
-/// `structureFromStored(raw)` → `Err(())` = `{ parse_error: true }`.
 fn structure_from_stored(raw: &Value) -> Result<Value, ()> {
     let freq = raw.get("frequency");
     if truthy(freq) && FREQUENCIES.contains(&string(freq).as_str()) {
@@ -640,9 +605,6 @@ fn public_structure(s: &Result<Value, ()>) -> Value {
     }
 }
 
-// ---- preheat window (Claude) -----------------------------------------------------------------
-
-/// The account row of a slot (`accountQuota.snapshot().accounts.find(...)`).
 pub fn find_account<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a Value> {
     let id = vm.get("id");
     let key = vm2_sched_helpers::claude::account_session_key_for_vm(vm);
@@ -659,7 +621,6 @@ pub fn find_account<'a>(vm: &Value, accounts: &'a [Value]) -> Option<&'a Value> 
         .find(|row| row.get("vm_id") == id || row.get("account_id") == uuid)
 }
 
-/// `unified5hFromAccount(acc)` / `unified7dFromAccount(acc)`.
 fn unified_window(acc: Option<&Value>, key: &str) -> Value {
     let u = acc.and_then(|a| a.get("unified"));
     let h = crate::js::path(u, &["headers", key]).filter(|v| truthy(Some(v)));
@@ -672,13 +633,11 @@ fn parse_reset_ms(v: Option<&Value>) -> f64 {
     vm2_sched_helpers::dataplane::window::parse_reset_ms(v)
 }
 
-/// `truncateResetSec(reset)`.
 fn truncate_reset_sec(v: Option<&Value>) -> Option<f64> {
     let ms = parse_reset_ms(v);
     ms.is_finite().then(|| (ms / 1000.0).floor())
 }
 
-/// `preheatRenewEpisodeKey(vm, { accountQuota })` (Claude).
 pub fn preheat_renew_episode_key(vm: &Value, accounts: &[Value]) -> Value {
     if !truthy(vm.get("id")) {
         return Value::Null;
@@ -719,7 +678,6 @@ pub fn preheat_renew_episode_key(vm: &Value, accounts: &[Value]) -> Value {
     })
 }
 
-/// `extraIsLiveOpen(window, now)`.
 fn extra_is_live_open(w: &Value, now: f64) -> bool {
     use vm2_sched_helpers::dataplane::window::{is_limited, window_has_data};
     if !window_has_data(Some(w)) {
@@ -732,7 +690,6 @@ fn extra_is_live_open(w: &Value, now: f64) -> bool {
     !is_limited(w.get("status"), w.get("utilization"))
 }
 
-/// `preheatWindowState(vm, { accountQuota, now })` (Claude; Codex slots are not ported).
 pub fn preheat_window_state(vm: &Value, accounts: &[Value], now: f64) -> Value {
     let has_credential = truthy(vm.get("has_token"))
         || truthy(crate::js::path(Some(vm), &["claude", "has_access"]))
@@ -753,49 +710,33 @@ pub fn preheat_window_state(vm: &Value, accounts: &[Value], now: f64) -> Value {
     })
 }
 
-/// `preheatNextWindowEnd(vm, { accountQuota })`.
 pub fn preheat_next_window_end(vm: &Value, accounts: &[Value]) -> Option<f64> {
     let w5 = unified_window(find_account(vm, accounts), "5h");
     let ms = parse_reset_ms(w5.get("reset"));
     ms.is_finite().then_some(ms)
 }
 
-// ---- the runner --------------------------------------------------------------------------------
-
-/// The settings table rows the runner owns (synchronous view, like Node's `SettingsRepo`).
 pub trait ScheduleSettings: Send + Sync {
     fn get(&self, key: &str) -> Option<Value>;
     fn set(&self, key: &str, value: &Value);
     fn remove(&self, key: &str);
-    /// Every row (the runner filters by prefix), in key order.
     fn all(&self) -> Vec<(String, Value)>;
 }
 
-/// The world outside the settings table.
 pub trait ScheduleWorld: Send + Sync {
-    /// `listVms()` (slot records / summaries with `id`).
     fn list(&self) -> Vec<Value>;
-    /// `runTest(vmId, params)` → the result object (`Err` = thrown: `{ code?, message }`).
     fn run_test<'a>(&'a self, vm_id: &'a str, params: Value) -> BoxFut<'a, Result<Value, Value>>;
-    /// `windowState(vmId)` (`Err` = it threw; `None` = no gate wired).
     fn window_state(&self, vm_id: &str) -> Option<Result<Value, ()>>;
-    /// `nextWindowEnd(vmId)` (`None` = not wired: no auto-renew sweep).
     fn next_window_end(&self, vm_id: &str) -> Option<Result<Value, ()>>;
-    /// `renewEpisodeKey(vmId)`.
     fn renew_episode_key(&self, vm_id: &str) -> Value;
-    /// `onRenewGateSkip(event)`.
     fn renew_gate_skip(&self, _event: Value) {}
-    /// `listTestableModels(platform)[0]?.id`.
     fn default_test_model(&self, codex: bool) -> Option<String>;
-    /// Whether `nextWindowEnd` is wired (the renew sweep exists).
     fn has_window_end(&self) -> bool;
-    /// `crypto.randomUUID()` for plan revisions.
     fn new_revision(&self) -> String;
 }
 
 #[derive(Default)]
 struct State {
-    /// vm id → next run (ms) of its croner job.
     jobs: HashMap<String, Job>,
     running: HashSet<String>,
     started: bool,
@@ -846,7 +787,6 @@ impl VmTestScheduleRunner {
         self.st.lock().started
     }
 
-    /// `this._vm(vmId)`.
     fn vm(&self, vm_id: &str) -> Option<Value> {
         self.world
             .list()
@@ -871,7 +811,6 @@ impl VmTestScheduleRunner {
         })
     }
 
-    /// `_stored(vmId)`.
     fn stored(&self, vm_id: &str) -> Option<Value> {
         let raw = self
             .settings
@@ -949,7 +888,6 @@ impl VmTestScheduleRunner {
         next.map_or(Value::Null, |ms| json!(iso_ms(ms)))
     }
 
-    /// `_public(vmId, schedule, raw)`.
     fn public_view(&self, vm_id: &str, schedule: Option<&Value>, raw: Option<&Value>) -> Value {
         let running = self.st.lock().running.contains(vm_id);
         if let (None, Some(raw)) = (schedule, raw) {
@@ -1032,7 +970,6 @@ impl VmTestScheduleRunner {
         Value::Object(m)
     }
 
-    /// `get(vmId)`.
     pub fn get(&self, vm_id: &str) -> Value {
         let raw = self.settings.get(&key_for(vm_id));
         if let Some(s) = self.stored(vm_id) {
@@ -1067,7 +1004,6 @@ impl VmTestScheduleRunner {
         self.settings.set(&key_for(vm_id), &Value::Object(row));
     }
 
-    /// `save(vmId, input)`.
     pub fn save(&self, vm_id: &str, input: &Value) -> R<Value> {
         if !vm2_slot::vm_file::is_valid_vm_id(vm_id) {
             return Err(ScheduleError::coded("invalid vm id", "invalid_vm_id", 400));
@@ -1085,7 +1021,6 @@ impl VmTestScheduleRunner {
         Ok(self.get(vm_id))
     }
 
-    /// `applyScheduleStructure(vmId, structure, { preserveDialog, modeSource })`.
     pub fn apply_schedule_structure(
         &self,
         vm_id: &str,
@@ -1134,7 +1069,6 @@ impl VmTestScheduleRunner {
         Ok(self.get(vm_id))
     }
 
-    /// `syncSchedules({ scope, vmIds, schedule, test })` (`body` is the route body).
     pub fn sync_schedules(&self, body: &Value) -> R<Value> {
         let schedule = body.get("schedule");
         let structure = normalize_schedule_structure(schedule)?;
@@ -1236,14 +1170,12 @@ impl VmTestScheduleRunner {
         Ok(())
     }
 
-    /// `remove(vmId)`.
     pub fn remove(&self, vm_id: &str) {
         self.st.lock().jobs.remove(vm_id);
         self.settings.remove(&key_for(vm_id));
         self.settings.remove(&renew_claim_key(vm_id));
     }
 
-    /// `getDefaultTemplate()`.
     pub fn get_default_template(&self) -> Value {
         let Some(raw) = self
             .settings
@@ -1268,7 +1200,6 @@ impl VmTestScheduleRunner {
         ])
     }
 
-    /// `saveDefaultTemplate(input)`.
     pub fn save_default_template(&self, input: &Value) -> R<Value> {
         let structure = normalize_schedule_structure(Some(input))?;
         compile_structured_schedule(Some(&structure))?;
@@ -1291,19 +1222,16 @@ impl VmTestScheduleRunner {
         Ok(saved)
     }
 
-    /// `clearDefaultTemplate()`.
     pub fn clear_default_template(&self) {
         self.settings.remove(VM_TEST_SCHEDULE_DEFAULT_KEY);
     }
 
-    /// `start()`.
     pub fn start(&self) {
         self.st.lock().started = true;
         self.reload();
         self.st.lock().sweep = self.world.has_window_end();
     }
 
-    /// `stop()`.
     pub fn stop(&self) {
         let mut st = self.st.lock();
         st.started = false;
@@ -1311,7 +1239,6 @@ impl VmTestScheduleRunner {
         st.sweep = false;
     }
 
-    /// `reload()`.
     pub fn reload(&self) {
         self.st.lock().jobs.clear();
         for (key, _) in self.settings.all() {
@@ -1330,7 +1257,6 @@ impl VmTestScheduleRunner {
         }
     }
 
-    /// `_syncJob(vmId, schedule)`.
     fn sync_job(&self, vm_id: &str, schedule: &Value) {
         self.st.lock().jobs.remove(vm_id);
         if !self.is_started() || schedule["enabled"] != true || self.vm(vm_id).is_none() {
@@ -1351,7 +1277,6 @@ impl VmTestScheduleRunner {
         );
     }
 
-    /// The jobs whose next run passed (each re-armed from `now`, croner's `schedule()`).
     pub fn due_runs(&self, now: i64) -> Vec<String> {
         let mut st = self.st.lock();
         let mut due = Vec::new();
@@ -1365,7 +1290,6 @@ impl VmTestScheduleRunner {
         due
     }
 
-    /// Every job's next run (ISO), for tests and the panel.
     pub fn jobs(&self) -> Vec<(String, Option<String>)> {
         let now = self.now();
         let st = self.st.lock();
@@ -1383,7 +1307,6 @@ impl VmTestScheduleRunner {
         out
     }
 
-    /// Include disabled schedules that have no active job.
     pub fn saved_vm_ids(&self) -> Vec<String> {
         let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (key, _) in self.settings.all() {
@@ -1471,7 +1394,6 @@ impl VmTestScheduleRunner {
         self.note_skip(vm_id, normalized);
     }
 
-    /// `_sweepElapsedWindows()`.
     pub async fn sweep_elapsed_windows(&self) {
         if !self.is_started() {
             return;
@@ -1527,13 +1449,11 @@ impl VmTestScheduleRunner {
         }
     }
 
-    /// Whether the auto-renew sweep is armed (started with `nextWindowEnd` wired).
     pub fn sweep_armed(&self) -> bool {
         let st = self.st.lock();
         st.started && st.sweep
     }
 
-    /// `_preheatGate(vmId, { autoRenew })` → `(fire, reason)`.
     fn preheat_gate(&self, vm_id: &str, auto_renew: bool) -> (bool, String) {
         let probe = match self.world.window_state(vm_id) {
             Some(Ok(v)) => Some(v).filter(|v| truthy(Some(v))),
@@ -1566,7 +1486,6 @@ impl VmTestScheduleRunner {
         (true, String::new())
     }
 
-    /// `_run(vmId, opts)`.
     pub async fn run(&self, vm_id: &str, opts: RunOpts) {
         {
             let st = self.st.lock();
@@ -1616,7 +1535,6 @@ impl VmTestScheduleRunner {
         self.record_run(vm_id, &schedule, started_at, &result);
     }
 
-    /// `_recordRun(vmId, schedule, startedAt, result)`.
     fn record_run(&self, vm_id: &str, schedule: &Value, started_at: i64, result: &Value) {
         let Some(Value::Object(current)) = self.settings.get(&key_for(vm_id)) else {
             return;
@@ -1666,7 +1584,6 @@ impl VmTestScheduleRunner {
     }
 }
 
-/// The S9 port: per-plan cron fires and the once-a-minute renew sweep.
 pub struct TestSchedulePort {
     pub runner: Arc<VmTestScheduleRunner>,
 }

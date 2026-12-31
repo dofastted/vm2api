@@ -6,7 +6,6 @@ const LOW_COLOR = {
   critical: 'var(--status-bad-solid)',
 } as const
 
-/** 剩余条：填充的是还剩多少，快用完时变色。读不到用量时是空槽。 */
 export function LeftBar({
   amount,
   color,

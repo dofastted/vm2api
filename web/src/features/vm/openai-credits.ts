@@ -3,7 +3,6 @@ import { expiresAtToMs } from '@/lib/fable-status'
 import { fmtAgo } from '@/lib/format'
 import { isCodexVm } from '@/lib/vm-kind'
 
-/** Matches backend `CODEX_CREDITS_TTL_MS` in `scheduler-proto/src/config.rs`. */
 export const CODEX_CREDITS_TTL_MS = 10 * 60_000
 
 export type OpenaiQuotaPayload = {
@@ -39,10 +38,6 @@ export type CodexCreditsView = {
   agoText: string
 }
 
-/**
- * Format credit balance string/number with thousands separators while preserving
- * arbitrary decimal precision (never round long decimals through IEEE-754 float).
- */
 export function formatCodexCreditBalance(
   balance: string | number | null | undefined
 ): string | null {

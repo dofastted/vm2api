@@ -39,13 +39,11 @@ function jsonResponse(body: unknown, status = 200) {
 
 describe('P1: account switch isolates query cache and cancels in-flight prefetches', () => {
   it('cancels A in-flight /keys prefetch on logout and never serves A cached or late data to B', async () => {
-    // 1. Account A signs in
     setSession('token-account-a', 'alice')
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
     })
 
-    // Seed A's /api/panel/me cache and simulate an in-flight hover prefetch of /keys
     queryClient.setQueryData(['panel', 'me'], {
       user: 'alice',
       role: 'user',
@@ -92,7 +90,6 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    // Hover prefetch /keys as A (slow request stays in-flight)
     const { Route: KeysRoute } = await import('@/routes/_authenticated/keys')
     const keysLoader = (
       KeysRoute.options as {
@@ -101,7 +98,6 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
     ).loader!
     void keysLoader({ context: { queryClient } })
 
-    // Wait a tick so dynamic import in keys loader triggers the /api/panel/api-keys fetch
     await vi.waitFor(() => {
       expect(
         fetchMock.mock.calls.some(([u]) =>
@@ -110,15 +106,12 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
       ).toBe(true)
     })
 
-    // 2. Account A logs out and resets query session
     const { resetPanelQuerySession } = await import('@/lib/query-session')
     clearSession()
     await resetPanelQuerySession(queryClient)
 
-    // A's in-flight request must be aborted immediately
     expect(capturedSignalA?.aborted).toBe(true)
 
-    // Even if A's late response tries to settle after logout, it must not poison cache
     deferred.resolve?.(
       jsonResponse({
         keys: [{ id: 'key-a-1', name: 'Account A Secret Key' }],
@@ -129,7 +122,6 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
       queryClient.getQueryData(apiKeysQueryOptions().queryKey)
     ).toBeUndefined()
 
-    // 3. Account B logs in
     setSession('token-account-b', 'bob')
     await resetPanelQuerySession(queryClient)
 
@@ -174,14 +166,12 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
     const dataA = await queryClient.ensureQueryData(apiKeysQueryOptions())
     expect(dataA.keys?.[0]?.name).toBe('Alice Key')
 
-    // Switch account via resetPanelQuerySession
     const { resetPanelQuerySession } = await import('@/lib/query-session')
     clearSession()
     await resetPanelQuerySession(queryClient)
     setSession('token-account-b', 'bob')
     await resetPanelQuerySession(queryClient)
 
-    // Cache must be completely empty for B before fetching
     expect(
       queryClient.getQueryData(apiKeysQueryOptions().queryKey)
     ).toBeUndefined()
@@ -240,18 +230,15 @@ describe('P1: account switch isolates query cache and cancels in-flight prefetch
         expect(meSignal).toBeDefined()
       })
 
-      // Same-tab account switch: logout A and login B
       const { resetPanelQuerySession } = await import('@/lib/query-session')
       clearSession()
       await resetPanelQuerySession(queryClient)
       setSession('token-account-b', 'bob')
       await resetPanelQuerySession(queryClient)
 
-      // Both in-flight requests were aborted before any 401 response could be processed by panelFetch
       expect(prefetchSignal?.aborted).toBe(true)
       expect(meSignal?.aborted).toBe(true)
 
-      // Late 401 settlement attempts after abort are no-ops and cannot expire B's session
       resolveLatePrefetch?.(
         jsonResponse({ error: { message: 'expired' } }, 401)
       )

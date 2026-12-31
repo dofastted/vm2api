@@ -38,11 +38,17 @@ impl ProxyDirectory {
         proxy_ids: impl Iterator<Item = &'a str>,
     ) -> Result<Self, StoreError> {
         let StoreDatabase::Postgres(pool) = db;
-        let client = pool
-            .get()
+        let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+        let client = tokio::time::timeout_at(deadline, pool.get())
             .await
+            .map_err(|_| StoreError::Timeout("proxy directory PG checkout timed out".into()))?
             .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-        Self::load_with(&client, proxy_ids).await
+        let client = crate::db::InUse::new(client);
+        let dir = tokio::time::timeout_at(deadline, Self::load_with(&client, proxy_ids))
+            .await
+            .map_err(|_| StoreError::Timeout("proxy directory PG query timed out".into()))??;
+        drop(client.release());
+        Ok(dir)
     }
 
     pub(crate) async fn load_with<'a>(

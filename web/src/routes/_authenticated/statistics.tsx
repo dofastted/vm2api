@@ -48,8 +48,6 @@ export const Route = createFileRoute('/_authenticated/statistics')({
         .ensureQueryData(activeSessionsQueryOptions())
         .catch(() => undefined)
     }
-    // 父路由 `_authenticated` 的 `beforeLoad` 已先等待 `guardPanelRoute` 完成 ACL 校验并写入 `me` 缓存；
-    // 此处仅在 ACL 通过后并发预取四路页面查询（直接调用 loader 的兜底路径同样先等 `me`）。
     const cachedMe = qc.getQueryData(meQueryOptions().queryKey)
     if (cachedMe) {
       prefetchForRole(cachedMe)

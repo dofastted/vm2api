@@ -197,7 +197,6 @@ describe('logs performance optimizations', () => {
       clearInterval: globalThis.clearInterval.bind(globalThis),
     })
 
-    // 1. 3-hour-old timestamp: 10s tick returns identical string reference ("3时前").
     mockState.captureHooks = true
     mockState.effects = []
     mockState.stateValues = []
@@ -218,7 +217,6 @@ describe('logs performance optimizations', () => {
     ).toBe(true)
     for (const c of oldCleanups) c()
 
-    // 2. 10-second-old timestamp: 10s tick advances from "10秒前" to "20秒前".
     vi.setSystemTime(baseMs)
     mockState.effects = []
     mockState.stateValues = []
@@ -368,7 +366,6 @@ describe('logs performance optimizations', () => {
     expect(html).toContain('data-logs-table=""')
     expect(html).not.toContain('transition-colors')
 
-    // Inject fake root element into `tableRootRef` (first ref in VirtualizedLogsTable).
     mockState.refs[0].current = rootEl
 
     const cleanups = mockState.effects
@@ -376,7 +373,6 @@ describe('logs performance optimizations', () => {
       .filter((c): c is () => void => typeof c === 'function')
     expect(busListener).not.toBeNull()
 
-    // Drain any mount-time rAFs (remeasure).
     for (const [id, cb] of [...rafQueue.entries()]) {
       rafQueue.delete(id)
       cb(16)
@@ -385,13 +381,11 @@ describe('logs performance optimizations', () => {
     const beforeCount = rafQueue.size
     busListener!({ enteredKeys: ['req:r2'], settledKeys: [] })
     expect(rootEl.dataset.liveShifting).toBe('true')
-    // Exactly 1 rAF scheduled (for data-live-enter); no extra rAF for data-live-shifting.
     expect(rafQueue.size - beforeCount).toBe(1)
 
     vi.advanceTimersByTime(220)
     expect(rootEl.dataset.liveShifting).toBeUndefined()
 
-    // Re-trigger and verify unmount cleanup clears it immediately.
     busListener!({ enteredKeys: ['req:r3'], settledKeys: [] })
     expect(rootEl.dataset.liveShifting).toBe('true')
     for (const c of cleanups) c()

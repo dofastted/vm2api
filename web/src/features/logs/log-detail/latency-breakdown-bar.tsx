@@ -2,10 +2,6 @@ import { formatDuration } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
 import { latencySegments, segmentWidth } from '../log-display'
 
-/**
- * 延迟分解条：排队 → 上游响应等待 → 首 Token 等待 → 内容输出 → 收尾。
- * 生成段来自实测 generationMs，不把收尾算进生成。
- */
 export function LatencyBreakdownBar({
   waitMs,
   queueWaitMs,

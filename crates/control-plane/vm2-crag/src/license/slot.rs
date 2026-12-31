@@ -1,9 +1,3 @@
-//! The slot license directory and the [`super::LicenseBackend`] over it (`vm/crag-license.mjs`):
-//! `run/crag-license/{device.json, registration.code}` (0600 in a 0700 directory owned by the
-//! slot), the device X25519 key and machine code, CRAGL1 / CRAGU1 / CRAGS1 resolution
-//! (`getCragLicense`), host-permit activation / release / removal, the files guest publication
-//! exports, the shared installation grant, and the device-voucher calls.
-
 use super::token::{self, DeviceRecord, LResult, LicenseError, SJson, sha_hex};
 use super::{ActivateOpts, LicenseBackend, LicenseView, PackageAuthority, PackageTrust, TargetIds};
 use crate::env::HostEnv;
@@ -29,7 +23,6 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `CRAG_LICENSE_VM_ID`.
 fn license_vm_id(id: &str) -> bool {
     let b = id.as_bytes();
     !b.is_empty()
@@ -38,7 +31,6 @@ fn license_vm_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
 }
 
-/// `slotRuntimeOwner(vm)` (uid = `KIN_VM_UID_BASE` + slot index, gid = `KIN_VM_GID`).
 pub fn default_slot_owner(vm: &Value) -> (u32, u32) {
     let idx = |t: &str| -> Option<u64> {
         let digits = if t.len() > 3
@@ -67,20 +59,14 @@ pub fn default_slot_owner(vm: &Value) -> (u32, u32) {
     ((base + n) as u32, gid)
 }
 
-/// `slotRuntimeOwner(vm)` → (uid, gid).
 pub type OwnerFn = Arc<dyn Fn(&Value) -> (u32, u32) + Send + Sync>;
 
-/// Construction parameters of [`FsLicense`].
 #[derive(Clone)]
 pub struct FsLicenseConfig {
     pub project_root: PathBuf,
-    /// `KIN_SLOT_RUN_ROOT`.
     pub run_root: Option<PathBuf>,
-    /// `KIN_DATA_DIR` (host subscription public directory).
     pub kin_data_dir: Option<PathBuf>,
-    /// `slotRuntimeOwner(vm)` → (uid, gid).
     pub owner: OwnerFn,
-    /// `listVms` + `getVm` (for the shared universal grant scan).
     pub list_vms: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub device_activation_url: String,
 }
@@ -122,7 +108,6 @@ impl UniversalScan {
     }
 }
 
-/// The file-backed license layer.
 pub struct FsLicense {
     cfg: FsLicenseConfig,
     env: HostEnv,
@@ -133,7 +118,6 @@ pub struct FsLicense {
     universal_scan: Mutex<Option<UniversalScan>>,
 }
 
-/// `deviceContext()` result.
 #[derive(Clone, Debug)]
 pub struct DeviceContext {
     pub dir: PathBuf,
@@ -167,7 +151,6 @@ impl FsLicense {
         self.env.uid == 0
     }
 
-    /// The uid that must own a slot's private files (`runtimeFileOwner(vm).uid` as root, else us).
     fn owner_uid(&self, vm: &Value) -> u32 {
         if self.running_as_root() {
             (self.cfg.owner)(vm).0
@@ -180,7 +163,6 @@ impl FsLicense {
         self.trust.slot_authority(vm, prefer_installed)
     }
 
-    /// `cragLicenseDirectory(projectRoot, vm)`.
     pub fn license_directory(&self, vm: &Value) -> LResult<PathBuf> {
         let id = s(vm, "id");
         if !token::is_text(id) || !license_vm_id(id) {
@@ -201,7 +183,6 @@ impl FsLicense {
         Ok(run_dir.join("crag-license"))
     }
 
-    /// `cragUniversalDirectory(projectRoot)`.
     pub fn universal_directory(&self) -> PathBuf {
         match &self.cfg.run_root {
             Some(r) if !r.as_os_str().is_empty() => r.join("crag-universal"),
@@ -209,7 +190,6 @@ impl FsLicense {
         }
     }
 
-    /// `checkDirectory(dir, create, vm)`.
     fn check_directory(&self, dir: &Path, create: bool, vm: &Value) -> CragResult<()> {
         if !self.env.linux {
             return Err(LicenseError::new("license_unconfigured").into());
@@ -253,7 +233,6 @@ impl FsLicense {
         Ok(())
     }
 
-    /// `readPrivate(file)`.
     fn read_private(&self, file: &Path) -> CragResult<String> {
         let mut f = fsx::open_read_nofollow(file)?;
         let st = fsx::fstat(&f)?;
@@ -265,7 +244,6 @@ impl FsLicense {
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
 
-    /// `writePrivate(dir, name, data, vm, replace)`.
     fn write_private(
         &self,
         dir: &Path,
@@ -315,7 +293,6 @@ impl FsLicense {
         result
     }
 
-    /// `storedRegistration(dir)`: the trimmed registration code, `""` when absent.
     fn stored_registration(&self, dir: &Path) -> CragResult<String> {
         match self.read_private(&dir.join("registration.code")) {
             Ok(t) => Ok(crate::host_id::js_trim(&t).to_string()),
@@ -328,7 +305,6 @@ impl FsLicense {
         self.root().join("vms").join(s(vm, "id")).join("machine-id")
     }
 
-    /// `kvmSubscriptionMachineId(vm)`.
     fn kvm_subscription_machine_id(vm: &Value) -> LResult<String> {
         let m = vm
             .get("fingerprint")
@@ -346,7 +322,6 @@ impl FsLicense {
         Ok(m.to_string())
     }
 
-    /// `readKvmSubscriptionMachineId(projectRoot, vm)`.
     pub fn read_kvm_subscription_machine_id(
         &self,
         vm: &Value,
@@ -398,7 +373,6 @@ impl FsLicense {
             .to_lowercase()
     }
 
-    /// `deviceContext(projectRoot, vm, initialize, subscription)`.
     pub fn device_context(
         &self,
         vm: &Value,
@@ -496,7 +470,6 @@ impl FsLicense {
         })
     }
 
-    /// `subscriptionSlot(vm)`.
     fn subscription_slot(&self, vm: &Value) -> LResult<()> {
         let kvm = is_kvm_runtime(vm);
         let runtime = vm
@@ -523,8 +496,6 @@ impl FsLicense {
         Ok(())
     }
 
-    /// `subscriptionStorage(dir, vm, action)`: pin the directory, read files through it, and let
-    /// `current()` prove nothing moved.
     fn with_storage<T>(
         &self,
         dir: &Path,
@@ -593,7 +564,6 @@ impl FsLicense {
             .public_dir
     }
 
-    /// `subscriptionBinding(projectRoot, vm, slotPermit, opts)`.
     fn subscription_binding(
         &self,
         vm: &Value,
@@ -708,7 +678,6 @@ impl FsLicense {
         })
     }
 
-    /// `readCragSubscriptionFiles(projectRoot, vm)` → `{ device, permit, hostId, entitlement }`.
     pub fn read_subscription_files(&self, vm: &Value) -> CragResult<Option<Value>> {
         let permit = self.stored_registration(&self.license_directory(vm)?)?;
         if !selects_subscription(&permit) {
@@ -727,7 +696,6 @@ impl FsLicense {
         }
     }
 
-    /// `readKvmCragLicense(projectRoot, vm)` → the files a guest receives, or `None`.
     pub fn read_kvm_license(&self, vm: &Value) -> CragResult<Option<Value>> {
         let permit = self.stored_registration(&self.license_directory(vm)?)?;
         if selects_subscription(&permit) {
@@ -764,8 +732,6 @@ impl FsLicense {
         Ok(None)
     }
 
-    /// `readUniversalCode(projectRoot)`: the installation grant, else the one code every local
-    /// slot agrees on.
     pub fn read_universal_code(&self) -> CragResult<Option<String>> {
         match self.stored_registration(&self.universal_directory()) {
             Ok(c) if c.starts_with("CRAGU1.") => return Ok(Some(c)),
@@ -875,8 +841,6 @@ impl FsLicense {
         }
     }
 
-    /// `getCragLicense(projectRoot, vm, { initialize, preferInstalled })` →
-    /// (license, machine_code, payload_key_id).
     pub fn get_crag_license(
         &self,
         vm: &Value,
@@ -969,7 +933,6 @@ impl FsLicense {
         }
     }
 
-    /// `activateCragSubscriptionBinding(projectRoot, vm, permit, opts)` → (license, machine_code).
     pub fn activate_subscription_binding(
         &self,
         vm: &Value,
@@ -1001,7 +964,6 @@ impl FsLicense {
         }
     }
 
-    /// `prepareCragSubscriptionBinding(projectRoot, vm, { preferInstalled })` → machine code.
     pub fn prepare_subscription_binding(&self, vm: &Value, prefer: bool) -> CragResult<String> {
         let r: CragResult<String> = (|| {
             self.subscription_slot(vm)?;
@@ -1039,7 +1001,6 @@ impl FsLicense {
         })
     }
 
-    /// `ensureGuestMachineIdFile(projectRoot, vm)`.
     fn ensure_guest_machine_id_file(&self, vm: &Value, guest: &str) -> CragResult<()> {
         let id = crate::host_id::js_trim(guest);
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || s(vm, "id").is_empty() {
@@ -1073,7 +1034,6 @@ impl FsLicense {
         Ok(())
     }
 
-    /// `activateCragLicense(projectRoot, vm, code)` (CRAGL1 device code or CRAGU1 grant).
     pub fn activate_license(
         &self,
         vm: &Value,
@@ -1134,8 +1094,6 @@ impl FsLicense {
         })
     }
 
-    /// `projectLocalGrant(projectRoot, vm, code)`: copy the installation grant without replacing
-    /// a device-bound L1 or host-bound S1.
     pub fn project_local_grant(&self, vm: &Value, code: &str) -> CragResult<bool> {
         if s(vm, "id").is_empty() || js::truthy(vm.get("node_id")) {
             return Ok(false);
@@ -1164,7 +1122,6 @@ impl FsLicense {
         }
     }
 
-    /// `checkCragLicense(projectRoot, vm, routing)` given the resolved data plane.
     pub fn check_license(&self, vm: &Value, dataplane: &str, prefer: bool) -> Value {
         if dataplane != "crag" {
             return json!({ "ok": true });
@@ -1177,7 +1134,6 @@ impl FsLicense {
         }
     }
 
-    /// `requestVoucher(action, body)` against the device-activation endpoint.
     async fn request_voucher(&self, action: &str, body: Value) -> Result<Value, LicenseError> {
         let req = FetchRequest {
             method: "POST".into(),
@@ -1238,7 +1194,6 @@ impl FsLicense {
             })
     }
 
-    /// `resolveCragVoucherKind(projectRoot, vm, voucher)` → `device` | `host`.
     pub async fn resolve_voucher_kind(
         &self,
         vm: &Value,
@@ -1258,7 +1213,6 @@ impl FsLicense {
         Ok(v.as_str().unwrap_or("").to_string())
     }
 
-    /// `redeemCragDeviceVoucher(projectRoot, vm, voucher, { getTarget })`.
     pub async fn redeem_device_voucher(
         &self,
         vm: &Value,
@@ -1397,7 +1351,6 @@ fn public_int(n: u64) -> Value {
     }
 }
 
-/// `selectsSubscription(code)`.
 pub fn selects_subscription(code: &str) -> bool {
     code == "CRAGS1" || code.starts_with("CRAGS1.")
 }
@@ -1417,7 +1370,6 @@ enum BindingOut {
     Files(Value),
 }
 
-/// `subscriptionDirectory(dir)`: open each component without following links; refuse 9p / WSL.
 fn open_pinned(absolute: &Path, env: &HostEnv) -> CragResult<OwnedFd> {
     let fd = fsx::walk_dirs(absolute, |_| Ok(()))?;
     if matches!((env.fs_magic)(absolute), Some(NINE_P | WSL)) {
@@ -1433,7 +1385,6 @@ fn stamp(m: &Meta) -> String {
     )
 }
 
-/// A pinned private directory (`subscriptionStorage`).
 pub struct Storage {
     pub dir: PathBuf,
     fd: OwnedFd,
@@ -1444,7 +1395,6 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// `read(name, limit)`.
     pub fn read(&mut self, name: &str, limit: u64) -> CragResult<Vec<u8>> {
         let fd = fsx::openat(
             &self.fd,
@@ -1482,7 +1432,6 @@ impl Storage {
         Ok(())
     }
 
-    /// `current()`: the directory and every file read are still the same objects.
     pub fn current(&self) -> CragResult<()> {
         self.ready()?;
         let again = open_pinned(&self.dir, &self.env)?;
@@ -1663,7 +1612,6 @@ impl LicenseBackend for FsLicense {
     }
 }
 
-/// A fixed package authority (tests, and hosts whose package trust is resolved elsewhere).
 pub struct FixedTrust {
     pub authority: PackageAuthority,
     pub manifest: Option<PathBuf>,

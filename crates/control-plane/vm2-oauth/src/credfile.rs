@@ -1,16 +1,3 @@
-//! `vms/<id>/cli-home/.claude/credentials.json`: the panel-owned credential store.
-//!
-//! Ports `src/lib/oauth/oauth-credentials.mjs` (file half): `slotWorkerCredentialPath`,
-//! `assertSafeSlotCredentialPaths` (:441), `stripSlotCredentialEmailBytes` (:407),
-//! `stripWorkerCredentialEmail` (:464), `regularOauthGrant`/`officialGrantWins` (:497-533),
-//! `ensureOfficialCredentialLink` (:547), `readWorkerCredentialFile` (:621), `slotRuntimeOwner` (:700),
-//! `ensureSlotClaudeOwnership` (:761), `sealWorkerCredentialFile` (:809), `writeWorkerCredentialFile` (:1055),
-//! `wipeSlotSessionAndTelemetryState` (:1015), and `toPublicSlotMachineProfile` (identity/slot-machine-profile.mjs:1468).
-//!
-//! Byte format, modes (0444 sealed), the relative `.credentials.json -> credentials.json` symlink and the
-//! slot uid/gid are identical to Node (tests/golden/credfile.json). Differences: every write is fsync'd
-//! before rename (Node does not fsync); chown is best-effort exactly like Node.
-
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -30,7 +17,6 @@ pub const OFFICIAL_ALIAS: &str = ".credentials.json";
 pub const LOCK_SUFFIX: &str = ".lock";
 pub const ATTEMPT_SUFFIX: &str = ".refresh-attempt";
 
-/// `slotWorkerCredentialPath`.
 pub fn slot_worker_credential_path(home_dir: &Path) -> PathBuf {
     home_dir.join(".claude").join(CREDENTIAL_FILE)
 }
@@ -48,7 +34,6 @@ fn unsafe_path(message: &str) -> CodedError {
     CodedError::new("unsafe_credential_path", message)
 }
 
-/// `assertSafeSlotCredentialPaths`: no symlink traversal on slot-writable paths.
 pub fn assert_safe_slot_credential_paths(home_dir: &Path) -> Result<PathBuf, CodedError> {
     let io = |e: std::io::Error| CodedError::new("unsafe_credential_path", &e.to_string());
     if let Some(st) = lstat(home_dir).map_err(io)?
@@ -91,7 +76,6 @@ fn delete_email_keys(target: Option<&mut Value>) -> bool {
     removed
 }
 
-/// `stripSlotCredentialEmail` on a parsed document.
 pub fn strip_slot_credential_email(doc: &mut Value) -> bool {
     if !doc.is_object() {
         return false;
@@ -106,7 +90,6 @@ pub fn strip_slot_credential_email(doc: &mut Value) -> bool {
     changed
 }
 
-/// `stripSlotCredentialEmailBytes`: `Some(new bytes)` only when an email was removed.
 pub fn strip_slot_credential_email_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(raw).ok()?;
     if !strip_slot_credential_email(&mut doc) {
@@ -115,7 +98,6 @@ pub fn strip_slot_credential_email_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     Some(format!("{}\n", js::stringify_pretty(&doc)).into_bytes())
 }
 
-/// Slot owner `{uid, gid}` (`slotRuntimeOwner`): 10000 + slot number, gid 987; non-numeric ids share index 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotOwner {
     pub uid: u32,
@@ -140,7 +122,6 @@ fn slot_index_from_text(s: &str) -> Option<u64> {
     }
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() {
-        // `Number('0')` is 0, which `|| 1` turns into index 1 at the caller.
         return Some(0);
     }
     trimmed.parse().ok()
@@ -156,7 +137,6 @@ fn env_number(name: &str, fallback: f64) -> f64 {
     }
 }
 
-/// `slotRuntimeOwner(vm)` from the slot id (and optional display name).
 pub fn slot_runtime_owner(vm_id: &str, vm_name: Option<&str>) -> SlotOwner {
     let n = slot_index_from_text(vm_id)
         .filter(|n| *n != 0)
@@ -170,7 +150,6 @@ pub fn slot_runtime_owner(vm_id: &str, vm_name: Option<&str>) -> SlotOwner {
     }
 }
 
-/// `slotUidGidFromHomeDir`: `<...>/<id>/cli-home`.
 pub fn slot_uid_gid_from_home_dir(home_dir: &Path) -> Option<SlotOwner> {
     let s = home_dir.to_string_lossy().replace('\\', "/");
     let s = s.strip_suffix('/').unwrap_or(&s);
@@ -198,7 +177,6 @@ fn chown_path(p: &Path, owner: SlotOwner, follow: bool) {
     }
 }
 
-/// `ensureSlotClaudeOwnership(homeDir)` (owner from the path when not given).
 pub fn ensure_slot_claude_ownership(
     home_dir: &Path,
     owner: Option<SlotOwner>,
@@ -251,7 +229,6 @@ fn random_hex(n: usize) -> String {
         .collect()
 }
 
-/// Temp + fsync + rename + chmod (Node `atomicWriteJson` / `writeAtomicText`, plus fsync).
 pub fn atomic_write(file: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     let dir = file.parent().unwrap_or(Path::new("."));
     let base = file
@@ -304,7 +281,6 @@ fn replace_file(file: &Path, tmp: &Path, data: &[u8], mode: u32) -> std::io::Res
     result
 }
 
-/// `stripWorkerCredentialEmail(homeDir, {uid, gid})`.
 pub fn strip_worker_credential_email(home_dir: &Path, owner: Option<SlotOwner>) -> bool {
     let file = slot_worker_credential_path(home_dir);
     let (raw, prev_mode) = (|| {
@@ -372,7 +348,6 @@ fn regular_oauth_grant(file: &Path) -> Option<Grant> {
     })
 }
 
-/// `officialGrantWins`: a different refresh token in the official file wins only when it is the later grant.
 fn official_grant_wins(official: Option<&Grant>, worker: Option<&Grant>) -> bool {
     let Some(official) = official.filter(|g| !g.refresh.is_empty()) else {
         return false;
@@ -401,13 +376,10 @@ fn official_grant_wins(official: Option<&Grant>, worker: Option<&Grant>) -> bool
     official.mtime_ms > worker.mtime_ms
 }
 
-/// `adoptOfficial` option of `ensureOfficialCredentialLink`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptOfficial {
-    /// Panel SSOT: never adopt a slot-written `.credentials.json` (every vm2d caller).
     No,
     Yes,
-    /// Adopt only over an existing worker grant.
     Rotation,
 }
 
@@ -419,7 +391,6 @@ pub struct LinkResult {
     pub error: Option<String>,
 }
 
-/// `ensureOfficialCredentialLink(homeDir, { uid, gid, create, adoptOfficial })`.
 pub fn ensure_official_credential_link(
     home_dir: &Path,
     owner: Option<SlotOwner>,
@@ -544,7 +515,6 @@ pub fn ensure_official_credential_link(
     }
 }
 
-/// `sealWorkerCredentialFile`: strip email, slot ownership, 0444, relink without adopting.
 pub fn seal_worker_credential_file(home_dir: &Path) -> Result<bool, CodedError> {
     let file = slot_worker_credential_path(home_dir);
     assert_safe_slot_credential_paths(home_dir)?;
@@ -564,12 +534,6 @@ pub fn seal_worker_credential_file(home_dir: &Path) -> Result<bool, CodedError> 
     Ok(true)
 }
 
-/// `ensureSlotSubscriptionType(homeDir, accountTier, { source })` (oauth-credentials.mjs:1170):
-/// make `claudeAiOauth.subscriptionType` of the slot's credentials.json name the identified plan
-/// (a present type is kept unless it is `pro` under an identified `max`, or an authoritative
-/// `profile` / `usage` source says otherwise). Writes only that field (and strips the email keys,
-/// like Node); the caller holds the slot's credential turn ([`crate::refresh::RefreshCoordinator::
-/// ensure_subscription_type`]). Returns Node's `{ wrote, reason | subscriptionType }`.
 pub fn ensure_slot_subscription_type(
     home_dir: &Path,
     account_tier: Option<&Value>,
@@ -608,7 +572,6 @@ pub fn ensure_slot_subscription_type(
     json!({ "wrote": true, "subscriptionType": tier })
 }
 
-/// `readWorkerCredentialFile`: the JS object shape (secrets included; callers never log it).
 pub fn read_worker_credential_file(home_dir: &Path) -> Option<Value> {
     let file = slot_worker_credential_path(home_dir);
     assert_safe_slot_credential_paths(home_dir).ok()?;
@@ -619,13 +582,10 @@ pub fn read_worker_credential_file(home_dir: &Path) -> Option<Value> {
     Some(worker_credential_view(&doc)).flatten()
 }
 
-/// `readSlotCredentialIdentity(homeDir)` (oauth-credentials.mjs:1230): the slot credential file's
-/// identity and presence flags (never the secrets); `None` when there is no readable file.
 pub fn read_slot_credential_identity(home_dir: &Path) -> Option<Value> {
     read_worker_credential_file(home_dir).map(|c| slot_credential_identity_view(&c))
 }
 
-/// The pure half of [`read_slot_credential_identity`] (credential view → identity).
 pub fn slot_credential_identity_view(cred: &Value) -> Value {
     let or_null = |k: &str| {
         cred.get(k)
@@ -645,7 +605,6 @@ pub fn slot_credential_identity_view(cred: &Value) -> Value {
     })
 }
 
-/// The pure half of `readWorkerCredentialFile` (document → credential view).
 pub fn worker_credential_view(doc: &Value) -> Option<Value> {
     let api = doc
         .get("anthropicApiKey")
@@ -837,7 +796,6 @@ pub fn worker_credential_view(doc: &Value) -> Option<Value> {
 
 const SECRET_SEED_KEYS: [&str; 4] = ["tool_id_seed", "session_id_seed", "cwd_seed", "account_key"];
 
-/// identity/slot-machine-profile.mjs `toPublicSlotMachineProfile`.
 pub fn to_public_slot_machine_profile(profile: &Value) -> Value {
     let Value::Object(src) = profile else {
         return if profile.is_array() {
@@ -868,23 +826,14 @@ pub fn to_public_slot_machine_profile(profile: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Where `writeWorkerCredentialFile` takes the public machine profile from
-/// (`resolveCredentialPublicMachineProfile`, oauth-credentials.mjs:822). The CRAG-manifest checks are the
-/// slot package's; it passes their verdicts in.
 #[derive(Debug, Clone, Default)]
 pub enum MachineProfileSource {
-    /// `includeMachineProfile: false`.
     #[default]
     Exclude,
-    /// `options.machineProfile` / `options.vm.machine_profile` / `cred.machineProfile` (raw; projected here).
     Explicit(Value),
-    /// No explicit profile: keep the previous file's profile, else the vm.json one, subject to the kernel.
     Resolve {
-        /// `slotManifest != null && !supportsSlotMachineProfileKernel(...)`.
         slot_explicitly_unsupported: bool,
-        /// `supportsSlotMachineProfileKernel(...)` (false when no manifest).
         kernel_supports: bool,
-        /// vm.json of the slot, when `<project>/vms/<id>.json` exists.
         vm_doc: Option<Value>,
     },
 }
@@ -945,13 +894,10 @@ fn resolve_machine_profile(
     }
 }
 
-/// Options of `writeWorkerCredentialFile`.
 #[derive(Debug, Clone)]
 pub struct WriteOptions {
     pub machine_profile: MachineProfileSource,
-    /// `inheritSubscriptionType !== false`.
     pub inherit_subscription_type: bool,
-    /// Generation used when the credential carries none (`Date.now()` in Node); injectable for tests.
     pub now_ms: Option<i64>,
 }
 
@@ -965,13 +911,8 @@ impl Default for WriteOptions {
     }
 }
 
-/// SAFEFIX M3: the slot's credential on disk is newer than `incoming` (same account; the caller
-/// decides that). `disk` is the [`read_worker_credential_file`] view, `incoming` any
-/// `{ refresh_token, expires_at }` shape (snake or camel case). Newer = a different, non-empty
-/// refresh token on disk whose expiry is later than the incoming one: writing `incoming` would put
-/// an older grant — whose refresh token may already have been rotated (`refresh_token_reused`) —
-/// over the live one. The same refresh token, a missing expiry on either side, or an API key is
-/// never "newer".
+/// True when disk holds a different refresh token with a later expiry than `incoming`,
+/// so writing `incoming` would overwrite a live grant with an already-rotated token.
 pub fn credential_newer_on_disk(disk: &Value, incoming: &Value) -> bool {
     let rt = |v: &Value| {
         js::str_or_empty(or(&[v.get("refresh_token"), v.get("refreshToken")]))
@@ -987,7 +928,6 @@ pub fn credential_newer_on_disk(disk: &Value, incoming: &Value) -> bool {
     d_exp > 0.0 && i_exp > 0.0 && d_exp > i_exp
 }
 
-/// expiresAtToMs: seconds below 1e10 become milliseconds.
 pub fn expires_at_to_ms(v: Option<&Value>) -> f64 {
     let n = js::num_or_zero(v);
     if n == 0.0 {
@@ -996,7 +936,6 @@ pub fn expires_at_to_ms(v: Option<&Value>) -> f64 {
     if n < 10_000_000_000.0 { n * 1000.0 } else { n }
 }
 
-/// `normalizeOauth` (oauth-credentials.mjs:328), as the JS object.
 pub fn normalize_oauth(cred: &Value, now_ms: i64) -> Value {
     let empty = json!("");
     let access = or(&[
@@ -1017,7 +956,6 @@ pub fn normalize_oauth(cred: &Value, now_ms: i64) -> Value {
     let mut exp = or(&[cred.get("expires_at"), cred.get("expiresAt"), Some(&zero)])
         .cloned()
         .unwrap_or(zero.clone());
-    // `exp > 10_000_000_000` uses JS relational coercion.
     let exp_n = js::to_number(Some(&exp));
     if truthy(Some(&exp)) && exp_n > 10_000_000_000.0 {
         exp = js::num((exp_n / 1000.0).floor());
@@ -1068,8 +1006,6 @@ pub fn normalize_oauth(cred: &Value, now_ms: i64) -> Value {
     })
 }
 
-/// `writeWorkerCredentialFile(homeDir, cred, options)`: the import / commit writer. Returns the file path,
-/// `Ok(None)` when the credential has nothing to write (Node returns null).
 pub fn write_worker_credential_file(
     home_dir: &Path,
     cred: &Value,
@@ -1248,7 +1184,6 @@ pub fn write_worker_credential_file(
     Ok(Some(file))
 }
 
-/// `wipeSlotSessionAndTelemetryState(slotDir)`: per-account caches on account swap / clear / reset.
 pub fn wipe_slot_session_and_telemetry_state(slot_dir: &Path) -> Vec<String> {
     let mut removed = Vec::new();
     match lstat(slot_dir) {

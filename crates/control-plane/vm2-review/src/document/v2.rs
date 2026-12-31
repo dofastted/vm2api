@@ -1,8 +1,3 @@
-//! policy-document-v2.mjs: `policyDocumentV2` (:530) with source separation — Claude Code harness
-//! blocks to tool evidence, CLAUDE.md / skill bodies to client instructions, fixed harness
-//! sentences dropped, compaction summaries capped, continuation folding, the preceding assistant
-//! reply as context — and `sourceSummaryV2` (:734).
-
 use vm2_jscompat::json::{self, Object, Value};
 use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{
@@ -24,7 +19,6 @@ use crate::node_consts::policy_document_v2::{
 };
 use crate::node_consts::policy_strike::RETRY_NUDGE;
 
-/// Characters of the preceding assistant reply kept as context (head and tail).
 pub const ASSISTANT_CONTEXT_MAX: usize = 1200;
 pub const COMPACTION_SUMMARY_MAX: usize = 3000;
 pub const ASSISTANT_CONTEXT_SHORT: usize = 60;
@@ -35,13 +29,10 @@ pub const CLIENT_SYSTEM_REST_TAIL: usize = 800;
 pub const CLIENT_ENVIRONMENT_MAX: usize = 600;
 pub const CLIENT_AUTHORED_BUDGET: usize = 3000;
 
-/// Which prior user requests the document carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistoryMode {
-    /// The authoritative document: the last one or two turns (or the folded anchor).
     #[default]
     Relevant,
-    /// Every prior turn (observation only).
     All,
 }
 
@@ -60,7 +51,6 @@ impl Default for V2Options {
     }
 }
 
-/// Visible reply text only: no thinking, no tool calls (:39).
 fn assistant_text(content: Option<&Value>) -> JsString {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -91,7 +81,6 @@ fn clip_assistant(text: &[u16]) -> JsString {
     ])
 }
 
-/// :65 `rawUserText`.
 fn raw_user_text(content: Option<&Value>) -> JsString {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -124,7 +113,6 @@ fn clip_compaction_summary(text: &[u16]) -> JsString {
 static THREE_NEWLINES: Re = Re::new(r"\n{3,}", "g");
 static LEADING_INDENT: Re = Re::new(r"^[ \t]+", "gm");
 
-/// :215 `dropHarnessSentences`.
 fn drop_harness_sentences(text: &[u16]) -> JsString {
     let mut out = text.to_vec();
     for sentence in &HARNESS_SENTENCES {
@@ -136,7 +124,6 @@ fn drop_harness_sentences(text: &[u16]) -> JsString {
     trim(&THREE_NEWLINES.replace(&out, &w("\n\n"))).to_vec()
 }
 
-/// :225 `splitRetryTail` → (body, tail).
 fn split_retry_tail(text: &[u16]) -> (JsString, JsString) {
     let lines = split_str(text, &w("\n"));
     let mut end = lines.len();
@@ -156,7 +143,6 @@ fn split_retry_tail(text: &[u16]) -> (JsString, JsString) {
     }
 }
 
-/// What a user text block turned out to be (:307 `harnessText`).
 enum Harness {
     Evidence {
         evidence: JsString,
@@ -181,10 +167,8 @@ fn lower_ascii_u16(c: u16) -> u16 {
     if (65..=90).contains(&c) { c + 32 } else { c }
 }
 
-/// Normalize a CC 2.1.337+ paired hex-ID `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">`
-/// wrapper to plain `<system-reminder>...</system-reminder>` so the official harness matchers
-/// recognize it. Returns `None` unless the opener starts at byte 0 and a matching closer with the
-/// exact same hex ID exists (unclosed or mismatched tags stay raw user text).
+/// Normalize paired hex-ID `<system-reminder>` only when opener starts at byte 0 and closer ID matches;
+/// unclosed or mismatched tags stay raw user text.
 fn normalize_paired_reminder_id(text: &[u16]) -> Option<JsString> {
     let open_prefix = w("<system-reminder");
     if text.len() <= open_prefix.len()
@@ -304,7 +288,6 @@ fn harness_text(text: &[u16]) -> Harness {
     Harness::Text(drop_harness_sentences(text))
 }
 
-/// Mutable collection state shared by the walkers (Node closes over these arrays).
 #[derive(Default)]
 struct Collect {
     omitted: Omitted,
@@ -324,7 +307,6 @@ impl Collect {
         self.compaction_turns.push(compaction);
     }
 
-    /// :324 `userText` for a user turn (references and instructions present).
     fn user_text(&mut self, text: &[u16]) -> JsString {
         match harness_text(text) {
             Harness::Text(t) => t,
@@ -340,7 +322,6 @@ impl Collect {
         }
     }
 
-    /// :322 `textBlocks`; `user` selects the user-turn variant (references + authored).
     fn text_blocks(&mut self, content: Option<&Value>, user: bool) -> JsString {
         if let Some(Value::String(s)) = content {
             return if user { self.user_text(s) } else { s.clone() };
@@ -410,7 +391,6 @@ impl Collect {
         join(&chunks, &w("\n"))
     }
 
-    /// :557 `take`.
     fn take(&mut self, item: &Value) {
         if !item.is_object_like() {
             return;
@@ -422,7 +402,6 @@ impl Collect {
             let value = match raw {
                 Some(Value::String(s)) => s.clone(),
                 Some(Value::Array(items)) => {
-                    // `raw.map((b) => b?.text || '')`: a bare string has no `.text`.
                     let parts: Vec<JsString> = items
                         .iter()
                         .map(|b| {
@@ -465,7 +444,6 @@ impl Collect {
     }
 }
 
-/// :459 `needsAssistantContext`.
 pub fn needs_assistant_context(request: &[u16]) -> bool {
     let text = trim(request);
     if text.is_empty() {
@@ -481,7 +459,6 @@ fn omitted_mark() -> JsString {
     w(OMITTED_MARK)
 }
 
-/// :495 `clipMiddle`.
 fn clip_middle(text: &[u16], head: usize, tail: usize) -> JsString {
     let mark = omitted_mark();
     if text.len() <= head + tail + mark.len() {
@@ -502,7 +479,6 @@ fn clip_middle(text: &[u16], head: usize, tail: usize) -> JsString {
 
 static ENVIRONMENT_AT: Re = Re::new(r"^# Environment\b|Primary working directory:", "m");
 
-/// :500 `environmentBlock`.
 fn environment_block(text: &[u16]) -> JsString {
     let Some(at) = ENVIRONMENT_AT.search(text) else {
         return Vec::new();
@@ -522,7 +498,6 @@ fn non_blank_unique(texts: &[JsString]) -> Vec<JsString> {
     dedupe(texts.iter().filter(|t| !is_blank(t)).cloned().collect())
 }
 
-/// :510 `condenseClientSystem`.
 pub fn condense_client_system(texts: &[JsString]) -> Vec<JsString> {
     let items = non_blank_unique(texts);
     let sep = w("\n\n");
@@ -553,7 +528,6 @@ pub fn condense_client_system(texts: &[JsString]) -> Vec<JsString> {
     out
 }
 
-/// :522 `capClientAuthored`.
 pub fn cap_client_authored(texts: &[JsString]) -> Vec<JsString> {
     let items = non_blank_unique(texts);
     let total: usize = items.iter().map(Vec::len).sum();
@@ -571,8 +545,6 @@ static STEP_ONE: Re = Re::new(
     "i",
 );
 
-/// `policyDocumentV2(inbound, body, { includeClientInstructions, historyMode })`. Pass
-/// `body = inbound` where Node relies on the default parameter.
 pub fn policy_document_v2(
     inbound: Option<&Value>,
     body: Option<&Value>,
@@ -583,9 +555,6 @@ pub fn policy_document_v2(
     )))
 }
 
-/// [`policy_document_v2`] before `JSON.stringify`: the document object, in Node's key order.
-/// `JSON.parse(policyDocumentV2(..))` reads back exactly this object (the review gate prepares
-/// the text from it instead of re-parsing the JSON; R5).
 pub fn policy_document_v2_object(
     inbound: Option<&Value>,
     body: Option<&Value>,
@@ -597,11 +566,9 @@ pub fn policy_document_v2_object(
     if !is_blank(&system) {
         c.instructions.push(system);
     }
-    // OpenAI Responses `instructions` is not ported (DIFFERENCES.md D1).
     for message in arr_at(source, "messages") {
         c.take(message);
     }
-    // OpenAI Responses `input` is not ported (DIFFERENCES.md D1).
     let gemini_system = gemini_instruction_text(gemini_system_value(source), &mut c.omitted);
     if !is_blank(&gemini_system) {
         c.instructions.push(gemini_system);
@@ -779,7 +746,6 @@ fn sha256_prefix(text: &[u16]) -> Value {
     Value::String(w(&sha256_hex(text)[..16]))
 }
 
-/// `sourceSummaryV2(inbound, body)`: provenance hashes without text (:734).
 pub fn source_summary_v2(inbound: Option<&Value>, body: Option<&Value>) -> Value {
     let doc_json = policy_document_v2(inbound, body, V2Options::default());
     let Ok(Value::Object(doc)) = json::parse_units(&doc_json) else {
@@ -788,11 +754,6 @@ pub fn source_summary_v2(inbound: Option<&Value>, body: Option<&Value>) -> Value
     source_summary_v2_of(&doc)
 }
 
-/// [`source_summary_v2`] from the document object the caller already built with
-/// `policy_document_v2_object(inbound, body, V2Options::default())` (the same arguments):
-/// `JSON.parse(policyDocumentV2(..))` reads back exactly that object, so the summary is the same
-/// without building, serializing and re-parsing the document a second time (the review gate's
-/// candidate context builds it anyway; V2a profile).
 pub fn source_summary_v2_of(doc: &Object) -> Value {
     let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or(&[]).to_vec();
     let list = |k: &str| super::read::list_field(doc, k);

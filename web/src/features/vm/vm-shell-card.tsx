@@ -16,7 +16,6 @@ const BAR = 20
 
 type UsageWindow =
   | {
-      /** 0–1 比例；后端已把官方 0–100 归一。 */
       utilization?: number | null
       resets_at?: string | number | null
       status?: string | null
@@ -105,10 +104,6 @@ function postVm<T>(id: string, path: string) {
   })
 }
 
-/**
- * 运维 tab 的实例容器终端。默认不连：每次打开都会在容器里起一个 bash，
- * 只在运维真要用时才建。快捷指令走面板接口，与按钮同一条后端路径。
- */
 export function VmShellCard({
   vm,
   onChanged,

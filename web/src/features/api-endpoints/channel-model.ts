@@ -111,17 +111,13 @@ export function checkConnection(form: {
   return err
 }
 
-// ── 上游密钥输入 ────────────────────────────────────────────────
-
 export type ParsedKeys = {
   list: string[]
   blank: number
   dup: number
-  /** 不像密钥的行号，从 1 开始。 */
   bad: number[]
 }
 
-/** 一行一把：去掉空行和重复，坏的行说清是第几行。 */
 export function parseKeys(text: string): ParsedKeys {
   const out: ParsedKeys = { list: [], blank: 0, dup: 0, bad: [] }
   if (!text.trim()) return out
@@ -150,29 +146,21 @@ export function keysError(p: ParsedKeys): string {
   return p.list.length ? '' : '先粘贴上游给你的 API Key'
 }
 
-// ── 代理 ───────────────────────────────────────────────────────
-
 export const DIRECT = '__direct__'
 export const CUSTOM = '__custom__'
 
-/** 这把密钥走哪里。和真实请求同一条规则：先看 proxy_id，再看旧的地址，都没有就直连。 */
 export type KeyProxy =
   | { kind: 'direct' }
   | { kind: 'custom'; address: string }
   | { kind: 'proxy'; id: string; label: string }
   | { kind: 'gone'; id: string }
   | { kind: 'off'; id: string; label: string }
-  /** 代理列表还没读到，不能说它被删了。 */
   | { kind: 'unknown'; id: string }
 
 export function shortProxyLabel(prx: VmProxySnap): string {
   return prx.label?.trim() || proxyLabel(prx)
 }
 
-/**
- * 人工停用的。探测连续失败也会把 `enabled` 关掉，但会留下 `last_error`；
- * 那只是探测的判断，真实请求仍按它的地址试。
- */
 function proxyIsOff(prx: VmProxySnap): boolean {
   return prx.enabled === false && !prx.last_error
 }
@@ -202,14 +190,12 @@ export function proxyValue(p: KeyProxy): string {
   return p.id
 }
 
-/** 测试结果里写的「走哪里」。 */
 export function proxyRoute(p: KeyProxy): string {
   if (p.kind === 'direct') return '直连'
   if (p.kind === 'custom') return '走自定义代理地址'
   return 'label' in p ? `走 ${p.label}` : ''
 }
 
-/** 能选的代理：停用的不列，直连由「直连」这一项代表。 */
 export function selectableProxies(proxies: VmProxySnap[] | undefined) {
   return (proxies ?? [])
     .filter((p) => p.id && !proxyIsOff(p) && !proxyIsLocal(p))
@@ -221,21 +207,15 @@ export function selectableProxies(proxies: VmProxySnap[] | undefined) {
     }))
 }
 
-// ── 状态 ───────────────────────────────────────────────────────
-
-/** 一次测试的结果。只有不含上游原话的部分会记到浏览器里。 */
 export type TestResult = {
   ok: boolean
   kind?: FailKind
   status?: number
   ms?: number
   model: string
-  /** 当时走了哪里。 */
   route: string
   at: number
-  /** 用的是没保存的地址或认证。 */
   trial?: boolean
-  /** 上游原话，只在内存里。 */
   raw?: string
   text?: string
 }
@@ -269,7 +249,6 @@ export function cooldownUntil(key: ApiKeyEntry, now: number): number | null {
   return until != null && until > now ? until : null
 }
 
-/** 一把上游密钥现在怎样。 */
 export function keyStatus(key: ApiKeyEntry, ctx: StatusContext): Status {
   const running = ctx.testing[key.id]
   if (running)
@@ -289,7 +268,6 @@ export function keyStatus(key: ApiKeyEntry, ctx: StatusContext): Status {
   const r = ctx.results[key.id]
   if (!r) return { id: 'untested', tone: 'none', label: '还没测过' }
   if (!r.ok) {
-    // 代理的状态以代理页现在的为准，上次测试时的说法已经过时。
     const kind = r.kind ?? 'other'
     if (kind === 'proxy_gone' || kind === 'proxy_off')
       return { id: 'untested', tone: 'none', label: '还没测过' }
@@ -316,7 +294,6 @@ export function countText(ep: ApiEndpoint, ctx: StatusContext): string {
 
 export type Health = Status & { group: 'fix' | 'watch' | 'ok' }
 
-/** 整个渠道现在怎样。只坏一把不算渠道坏。 */
 export function channelHealth(
   ep: ApiEndpoint,
   ctx: StatusContext,
@@ -383,8 +360,6 @@ export function agoText(at: number, now: number): string {
   return `${Math.floor(m / 1440)} 天前`
 }
 
-// ── 分组池和调用密钥 ────────────────────────────────────────────
-
 function poolMember(pool: SchedulerPool, epId: string) {
   return pool.members?.find(
     (m) => m.node_type === 'api_endpoint' && m.node_id === epId
@@ -395,7 +370,6 @@ export function poolsWith(pools: SchedulerPool[], epId: string) {
   return pools.filter((p) => poolMember(p, epId))
 }
 
-/** 渠道正在处理几个请求。不在任何池里时没有这个数。 */
 export function inflightOf(
   pools: SchedulerPool[] | undefined,
   epId: string
@@ -416,7 +390,6 @@ export function keyPoolIds(key: ApiKeyItem): string[] {
   return [...new Set(ids.filter(Boolean))]
 }
 
-/** 现在能走这个渠道的调用密钥；停用、过期、额度用完的不算。 */
 export function callersOf(
   epId: string,
   keys: ApiKeyItem[],
@@ -430,7 +403,6 @@ export function callersOf(
   return keys.filter((k) => {
     if (k.key_mode === 'image_only' || keyIsDead(k)) return false
     if (keyPoolIds(k).some((id) => ids.has(id))) return true
-    // 旧配置：密钥直接指定渠道，没指定就是全部渠道。
     if (k.access_mode || (k.category !== 'api' && k.category !== 'all'))
       return false
     const pinned = [k.api_endpoint_id, ...(k.allowed_endpoints ?? [])].filter(
@@ -440,7 +412,6 @@ export function callersOf(
   })
 }
 
-/** 只放了这一个渠道的池。上次建了池、没建成密钥时，重试要接着用它。 */
 export function soloPool(
   pools: SchedulerPool[],
   epId: string
@@ -453,21 +424,16 @@ export function soloPool(
   )
 }
 
-// ── 模型 ───────────────────────────────────────────────────────
-
-/** 客户端用的名字。 */
 export function modelNames(ep: Pick<ApiEndpoint, 'models'>): string[] {
   return (ep.models ?? [])
     .map((m) => (m.alias || m.name || '').trim())
     .filter(Boolean)
 }
 
-/** 面板测试直接问上游，要用上游的名字。 */
 export function upstreamModel(ep: ApiEndpoint, name: string): string {
   return ep.models?.find((m) => m.alias === name)?.name || name
 }
 
-/** 保存时整张替换：留下的保持原样（别名、图片标记不丢），新加的名字和别名相同。 */
 export function modelEntries(
   ep: Pick<ApiEndpoint, 'models'>,
   names: string[]

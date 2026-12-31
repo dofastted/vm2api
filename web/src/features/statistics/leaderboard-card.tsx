@@ -37,7 +37,6 @@ const RANKS = [
   },
 ]
 
-// 后端按 totalActualCost 降序返回，第 1 名即满格参照，前 3 条就够。
 const MAX_ITEMS = 3
 
 function RankBadge({ rank }: { rank: number }) {
@@ -94,7 +93,6 @@ export function LeaderboardCard({
   title: string
   scope: LeaderboardScope
   tz: string
-  /** 首张卡片传入与下方完整榜相同的 limit 以复用缓存并避免首屏重复请求。 */
   queryLimit?: number
   accentColor?: Accent
   onViewAll?: () => void

@@ -1,16 +1,3 @@
-//! `catalog-monitor` (admin/catalog-monitor.mjs:319-379): boot + every 24 h `syncModelsDev()`
-//! (admin/price-catalog.mjs:391-430), boot + every 6 h the upstream catalogs (Claude, Gemini; the GPT
-//! catalog is gone with Codex). Each job is logged like Node: one JSON line
-//! `{"event":"catalog-sync","job":"models.dev","status":"ok"}` (status from the job's result, `error` +
-//! message when it threw).
-//!
-//! The models.dev pull itself is here (D4 left it to "the vm2d background job / panel route",
-//! vm2-dataplane DIFFERENCES D4-04): GET <https://models.dev/api.json>, 30 s for the whole exchange
-//! (`AbortSignal.timeout`), a 64 MiB cap (declared length or streamed), JSON; the outcome goes to the
-//! caller's `apply` (D4's `PriceCatalog::apply_models_dev` + the settings write), which returns the
-//! status document. Error texts are Node's (`models.dev HTTP 503`, `models.dev invalid JSON`,
-//! `models.dev response exceeds 64 MiB`, `fetch failed`, `The operation was aborted due to timeout`).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,7 +40,6 @@ async fn fetch_inner(client: &reqwest::Client, url: &str, max: usize) -> Result<
                 body.extend_from_slice(&c);
             }
             Ok(None) => break,
-            // undici surfaces a broken body as `terminated` (a TypeError).
             Err(_) => return Err("terminated".into()),
         }
     }
@@ -61,7 +47,6 @@ async fn fetch_inner(client: &reqwest::Client, url: &str, max: usize) -> Result<
     serde_json::from_str(&text).map_err(|_| "models.dev invalid JSON".to_string())
 }
 
-/// The models.dev pull of `syncModelsDev` (everything but the snapshot / persist step).
 pub async fn fetch_models_dev(
     client: &reqwest::Client,
     url: &str,
@@ -74,10 +59,8 @@ pub async fn fetch_models_dev(
     }
 }
 
-/// Applies a pull outcome and persists the snapshot; returns the status document (`statusOf(snap)`).
 pub type ApplyModelsDev =
     Arc<dyn Fn(Result<Value, String>) -> BoxFut<'static, Value> + Send + Sync>;
-/// One upstream catalog sync (`syncClaudeCatalog` / `syncGeminiCatalog`) → its result object.
 pub type UpstreamSync = Arc<dyn Fn() -> BoxFut<'static, Value> + Send + Sync>;
 
 pub struct CatalogSync {
@@ -86,11 +69,8 @@ pub struct CatalogSync {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub apply: ApplyModelsDev,
-    /// `syncClaudeCatalog({ projectRoot })` — its result is the upstream job's status.
     pub claude: Option<UpstreamSync>,
-    /// `syncGeminiCatalog({ ... })` (result not used for the status, like Node).
     pub gemini: Option<UpstreamSync>,
-    /// The log line sink (`console.log(JSON.stringify(event))`).
     pub log: Arc<dyn Fn(Value) + Send + Sync>,
 }
 
@@ -108,13 +88,11 @@ impl CatalogSync {
         }
     }
 
-    /// `syncModelsDev()` → status (`{ fetched_at, status, error, models }`).
     pub async fn models_dev(&self) -> Value {
         let fetched = fetch_models_dev(&self.client, &self.url, self.timeout, self.max_bytes).await;
         (self.apply)(fetched).await
     }
 
-    /// `out?.status ?? (out?.ok === false ? 'error' : 'ok')`.
     fn job_status(out: &Value) -> Value {
         match out.get("status") {
             Some(s) if !s.is_null() => s.clone(),
@@ -143,7 +121,6 @@ impl CatalogPort for CatalogSync {
         Box::pin(async move {
             let claude = match &self.claude {
                 Some(f) => f().await,
-                // No production `syncClaudeCatalog` wired (P10 `ModelCatalog`): say so in the log.
                 None => json!({ "status": "unwired" }),
             };
             if let Some(g) = &self.gemini {

@@ -491,6 +491,22 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         Value::Bool(states.get(&id) == Some(&true)),
                     );
                 }
+                if let (Some(warmups), Value::Object(m)) =
+                    (input.openai_recovery_warmup.as_ref(), &mut u)
+                {
+                    let now_u64 = now.max(0.0) as u64;
+                    let val = warmups
+                        .get(&id)
+                        .filter(|w| w.max_concurrency > 0 && w.until_ms > now_u64)
+                        .map(|w| {
+                            json!({
+                                "max_concurrency": w.max_concurrency,
+                                "until_ms": w.until_ms,
+                            })
+                        })
+                        .unwrap_or(Value::Null);
+                    m.insert("openai_recovery_warmup".into(), val);
+                }
                 if let (Some(used), Value::Object(m)) = (l.daily_images_used, &mut u) {
                     m.insert("daily_images_used".into(), json!(used));
                 }
@@ -645,9 +661,39 @@ mod tests {
             assert_eq!(row.quota_reset_7d_at_ms, None);
         }
         input.openai_degraded = None;
+        input.openai_recovery_warmup = None;
         let unknown = build_telemetry_batch(&input, &live).remove(0);
         assert!(unknown.get("openai_degraded").is_none());
         assert!(unknown.get("openai_degraded_restricted").is_none());
+        assert!(unknown.get("openai_recovery_warmup").is_none());
+
+        let active_warmup = scheduler_proto::RecoveryWarmupTelemetry {
+            max_concurrency: 1,
+            until_ms: now + 3_600_000,
+        };
+        input.openai_degraded = Some(std::collections::HashMap::new());
+        input.openai_recovery_warmup =
+            Some([("c".to_string(), active_warmup)].into_iter().collect());
+        let warming_cfg = crate::build_config_snapshot(&input).snapshot;
+        assert_eq!(warming_cfg["nodes"][0]["weight_tier"], 6);
+        let warming_row: scheduler_proto::NodeTelemetryUpdate =
+            serde_json::from_value(build_telemetry_batch(&input, &live).remove(0)).unwrap();
+        assert_eq!(warming_row.openai_degraded, Some(false));
+        assert_eq!(warming_row.openai_degraded_restricted, Some(false));
+        assert_eq!(
+            warming_row.openai_recovery_warmup,
+            Some(Some(active_warmup))
+        );
+
+        let expired_warmup = scheduler_proto::RecoveryWarmupTelemetry {
+            max_concurrency: 1,
+            until_ms: now,
+        };
+        input.openai_recovery_warmup =
+            Some([("c".to_string(), expired_warmup)].into_iter().collect());
+        let expired_row: scheduler_proto::NodeTelemetryUpdate =
+            serde_json::from_value(build_telemetry_batch(&input, &live).remove(0)).unwrap();
+        assert_eq!(expired_row.openai_recovery_warmup, Some(None));
     }
 
     #[test]

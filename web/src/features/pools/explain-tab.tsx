@@ -150,7 +150,6 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
 
   return (
     <div className='space-y-5'>
-      {/* 模拟沙箱表单 */}
       <section className='space-y-4 rounded-xl border bg-card p-4'>
         <div>
           <h3 className='flex items-center gap-1.5 text-sm font-semibold'>
@@ -275,7 +274,6 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
           </Button>
         </div>
 
-        {/* 模拟结果可视化面板 */}
         {result && formatted ? (
           <div className='space-y-4 border-t pt-4'>
             {result.error ? (
@@ -362,7 +360,6 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
               ) : null}
             </div>
 
-            {/* 排序队列 order */}
             <div className='space-y-2'>
               <div className='text-xs font-semibold'>
                 入围排序（order · {formatted.orderCount}）
@@ -466,7 +463,6 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
               )}
             </div>
 
-            {/* 淘汰列表 excluded */}
             <div className='space-y-2'>
               <div className='text-xs font-semibold'>
                 淘汰节点与原因码（excluded · {formatted.excludedCount}）
@@ -498,7 +494,6 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
         ) : null}
       </section>
 
-      {/* SSE 实时路由事件流 */}
       <section className='space-y-3 rounded-xl border bg-card p-4'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div className='flex items-center gap-2'>

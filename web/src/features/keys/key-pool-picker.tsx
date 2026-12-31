@@ -11,7 +11,6 @@ import { ProviderScopeBadge } from '@/features/pools/pool-badges'
 
 type PoolCount = KeyScopePreview['pools'][number]
 
-/** 这个池相对其余选择能多出什么。 */
 function extraText(count: PoolCount): string {
   if (!count.account_count && !count.channel_count)
     return '没有这把密钥能用的资源'

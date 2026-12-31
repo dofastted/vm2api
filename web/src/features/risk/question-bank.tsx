@@ -30,10 +30,6 @@ function nextId(label: string, rows: PolicyQuestion[]) {
   return id.slice(0, 32)
 }
 
-/**
- * Questions the decision model answers in one call. Edits stay in the
- * parent's draft; nothing is saved until the stage's save bar.
- */
 export function QuestionBank({
   rows,
   onChange,

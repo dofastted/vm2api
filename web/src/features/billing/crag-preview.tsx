@@ -83,10 +83,6 @@ function readPreviewTheme(): 'light' | 'dark' | null {
   return null
 }
 
-/**
- * 后台改了折叠区里的内容，或选中了折叠区里的项目时，画布要自己展开，
- * 否则编辑的人看不到变化。返回要展开的折叠区和要切到的页面状态。
- */
 export function revealFor(
   previous: DraftMessage | null,
   next: DraftMessage
@@ -145,7 +141,6 @@ export function CragPreviewPage() {
   const parentSource = useRef<Window | null>(null)
   const latestSeq = useRef<number | undefined>(undefined)
   const latest = useRef<DraftMessage | null>(null)
-  /** 刚用键盘移动过的套餐。等后台回传新顺序后播报，并把焦点还给它。 */
   const moved = useRef<string | null>(null)
 
   useLayoutEffect(() => {
@@ -247,7 +242,6 @@ export function CragPreviewPage() {
       parentSource.current.postMessage(data, parentOrigin.current)
   }
 
-  /** 会改草稿的消息只在编辑模式下发。 */
   function sendEdit(data: object) {
     if (message?.edit) send(data)
   }
@@ -316,7 +310,6 @@ export function CragPreviewPage() {
   )
 }
 
-/** 拖动时按指针位置算插到谁前面；落在原位返回 undefined。 */
 export function dropBefore(
   order: readonly string[],
   sku: string,
@@ -332,7 +325,6 @@ export function dropBefore(
   return order[target] ?? null
 }
 
-/** 键盘移动：方向键挪一位，Home/End 到头尾。到边了返回 undefined。 */
 export function keyBefore(
   order: readonly string[],
   sku: string,
@@ -404,7 +396,6 @@ export function PreviewCanvas({
   product?: CragProduct
   selected: string | null
   edit?: boolean
-  /** 父页声明过对应能力才显示排版和排序控件。 */
   canLayout?: boolean
   canReorder?: boolean
   folds?: OpenFolds

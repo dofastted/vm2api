@@ -1,17 +1,4 @@
-//! Claude onboarding flags inside a node Docker slot (`NODE_CLAUDE_SETUP_PY`).
-//!
-//! A cluster-node slot bakes its kernel into the image, so the start path skips
-//! `acceptNativeClaudeSetup` (it edits host files; the node's cli-home is not on this host).
-//! Without these flags the TUI sits on the onboarding page and CRAG refuses every prompt with
-//! a 502, so the control plane merges them inside the container instead, from two places:
-//!
-//! * the kernel supervisor's hop reconcile (`acceptNodeClaudeSetup`,
-//!   `transport/rust-kernel-supervisor.mjs:357`): captured exec, 8 s budget, at most once per
-//!   10 minutes per slot → [`supervisor_setup_argv`] + [`SetupMemo`];
-//! * the cli-node guard (`vm/cli-node-guard.mjs:116`): detached exec every 60 s →
-//!   [`guard_setup_cmd`] (vm2-slotjobs `SlotShell::baked_kernel_setup`).
-//!
-//! The script is Node's byte for byte (golden `node_setup.json`).
+//! Merges Claude onboarding flags inside node Docker slots (baked kernels skip host-side setup, and CRAG 502s without them).
 
 use std::collections::HashMap;
 
@@ -22,7 +9,6 @@ use vm2_slot::kind::{ModeOpts, is_codex_vm, is_kvm_runtime, slot_home};
 use vm2_slot::owner::official_cc_uid_gid;
 use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_argv, slot_exec_cmd};
 
-/// `NODE_CLAUDE_SETUP_PY` (rust-kernel-supervisor.mjs:311), the JS template literal's value.
 pub const NODE_CLAUDE_SETUP_PY: &str = concat!(
     "\n",
     "import json, os\n",
@@ -66,26 +52,20 @@ pub const NODE_CLAUDE_SETUP_PY: &str = concat!(
     "    print(\"patched\", f)\n",
 );
 
-/// `NODE_SETUP_RECHECK_MS` (supervisor: once per 10 minutes per slot).
 pub const NODE_SETUP_RECHECK_MS: i64 = 10 * 60_000;
-/// `NODE_SETUP_INTERVAL_MS` (cli-node guard: every 60 s).
 pub const NODE_SETUP_INTERVAL_MS: i64 = 60_000;
 fn str_field(v: Option<&JsValue>) -> Option<&str> {
     v.and_then(JsValue::as_str).filter(|s| !s.is_empty())
 }
 
-/// `vmNodeId(vm)`: a non-empty `node_id` string.
 pub fn vm_node_id(vm: &JsValue) -> Option<&str> {
     str_field(vm.get("node_id"))
 }
 
-/// `slotHost(vm).bakedKernel && !host.native`: a slot on a (Linux) cluster node.
-/// macOS native nodes are not supported (S10-05), so every node slot qualifies.
 pub fn baked_kernel(vm: &JsValue) -> bool {
     vm_node_id(vm).is_some()
 }
 
-/// The node host's `execUser(vm)`: `vm.runtime.user || officialCcUidGid(vm.id)`.
 pub fn node_exec_user(vm: &JsValue, env: &SlotEnv) -> String {
     if let Some(u) = str_field(vm.get("runtime").and_then(|r| r.get("user"))) {
         return u.to_string();
@@ -103,9 +83,6 @@ fn setup_argv() -> Vec<String> {
     vec!["python3".into(), "-c".into(), NODE_CLAUDE_SETUP_PY.into()]
 }
 
-/// cli-node guard tick (`cli-node-guard.mjs:116`): `host.bakedKernel && !isKvmRuntime(vm)` →
-/// `slotExecCmd(vm, ['python3', '-c', NODE_CLAUDE_SETUP_PY], { detach: true, user:
-/// host.execUser(vm) })` as `(Cmd, User)`. The 60 s cadence is the guard's.
 pub fn guard_setup_cmd(vm: &JsValue, env: &SlotEnv) -> Option<(Vec<String>, String)> {
     if !baked_kernel(vm) || is_kvm_runtime(vm) {
         return None;
@@ -118,9 +95,6 @@ pub fn guard_setup_cmd(vm: &JsValue, env: &SlotEnv) -> Option<(Vec<String>, Stri
     Some(slot_exec_cmd(vm, &setup_argv(), &opts))
 }
 
-/// Supervisor hop reconcile (`acceptNodeClaudeSetup`): `None` when Node returns `null` before
-/// exec'ing (headless bridge, not a node slot, Codex, KVM); else the `docker` argv
-/// `execArgv(exec, ['python3', '-c', NODE_CLAUDE_SETUP_PY], { user, env: [HOME=slotHome(vm)] })`.
 pub fn supervisor_setup_argv(
     vm: &JsValue,
     headless_bridge: bool,
@@ -138,14 +112,10 @@ pub fn supervisor_setup_argv(
     Some(slot_exec_argv(vm, &setup_argv(), &opts))
 }
 
-/// Result of one supervisor setup attempt (`acceptNodeClaudeSetup`'s return value).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupOutcome {
-    /// `null`: skipped, or ran without patching anything.
     None,
-    /// `'node_claude_setup'`: a file was patched.
     Patched,
-    /// `'node_claude_setup_failed'`: the exec failed.
     Failed,
 }
 
@@ -159,21 +129,17 @@ impl SetupOutcome {
     }
 }
 
-/// `nodeSetupAcceptedAt`: per-slot time of the last successful setup (supervisor path).
 #[derive(Default)]
 pub struct SetupMemo {
     at: Mutex<HashMap<String, i64>>,
 }
 
 impl SetupMemo {
-    /// `Date.now() - last < NODE_SETUP_RECHECK_MS` → skip.
     pub fn due(&self, vm_id: &str, now_ms: i64) -> bool {
         let last = self.at.lock().get(vm_id).copied().unwrap_or(0);
         now_ms - last >= NODE_SETUP_RECHECK_MS
     }
 
-    /// Map the exec result like Node: `!ok` → failed (memo untouched); else remember the time
-    /// and report `patched` when stdout contains it.
     pub fn record(&self, vm_id: &str, now_ms: i64, ok: bool, stdout: &str) -> SetupOutcome {
         if !ok {
             return SetupOutcome::Failed;

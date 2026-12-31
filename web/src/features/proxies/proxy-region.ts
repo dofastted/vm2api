@@ -8,12 +8,9 @@ import {
   proxyIsLocal,
 } from './proxy-sort'
 
-/** 本地代理按所在机器出网，控制面测出的地理不代表节点槽，单独一档。 */
 export const REGION_LOCAL = 'local'
-/** 还没测地理（或测失败）的代理。 */
 export const REGION_NONE = 'none'
 
-/** 地区筛选：`country` 为空表示不限；`city` 为空表示整个国家。 */
 export type ProxyRegionFilter = { country: string; city: string }
 
 export const REGION_ANY: ProxyRegionFilter = { country: '', city: '' }
@@ -40,7 +37,6 @@ export function proxyInRegion(
 
 let regionNames: Intl.DisplayNames | null | undefined
 
-/** 国家代码转中文名；不是两位代码（网关只回了英文国名）就原样显示。 */
 export function regionLabel(country: string): string {
   if (country === REGION_LOCAL) return '本地出口'
   if (country === REGION_NONE) return '未测地理'
@@ -59,7 +55,6 @@ export function regionLabel(country: string): string {
   }
 }
 
-/** 收起的地区栏里用的短名：国家代码原样，本地 / 未测用两个字，其余截前 3 个字符。 */
 export function regionShort(country: string): string {
   if (country === REGION_LOCAL) return '本地'
   if (country === REGION_NONE) return '未测'
@@ -68,9 +63,7 @@ export function regionShort(country: string): string {
 }
 
 export type RegionTally = {
-  /** 当前其它筛选（槽位绑定 / 健康 / 搜索）下命中的条数。 */
   count: number
-  /** 命中项里可绑代理的空位合计。 */
   free: number
 }
 
@@ -79,9 +72,7 @@ export type RegionCity = RegionTally & { city: string }
 export type RegionGroup = RegionTally & {
   country: string
   label: string
-  /** 池里该地区的总条数，不受筛选影响：分组不会因为打字而跳动消失。 */
   total: number
-  /** 只有一个城市时为空 —— 再拆一层没有信息量。 */
   cities: RegionCity[]
 }
 
@@ -90,10 +81,6 @@ function freeSeats(prx: VmProxySnap, poolLimit: number): number {
   return Math.max(0, proxyBindLimit(prx, poolLimit) - proxyBoundIds(prx).length)
 }
 
-/**
- * 地区分面：本地出口第一，未测地理最后，其余按池内条数降序。
- * `matches` 是除地区之外的全部筛选，用来算每档「现在能看到几条、还剩几个空位」。
- */
 export function regionGroups(
   list: VmProxySnap[],
   poolLimit: number,

@@ -15,7 +15,6 @@ export function GeneralError({
 }: GeneralErrorProps) {
   const navigate = useNavigate()
   const { history } = useRouter()
-  // 分包没取到时没有 HTTP 状态码可言，不要借 500 来表示它。
   const asset = routeErrorKind(error) === 'asset'
   return (
     <div className={cn('h-svh w-full', className)}>

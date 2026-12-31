@@ -8,7 +8,6 @@ const CORE_ROLE_LABELS: Record<string, string> = {
   user: '租户',
 }
 
-/** 主干三个角色加上扩展认领的角色，按登记顺序。 */
 export function roleOptions(
   exts: readonly WebExtension[] = extensions
 ): { value: PanelRole; label: string }[] {
@@ -24,7 +23,6 @@ export function roleOptions(
   return options
 }
 
-/** 角色的显示名；不认识的角色原样显示。 */
 export function roleLabel(
   role: string,
   exts: readonly WebExtension[] = extensions
@@ -32,10 +30,6 @@ export function roleLabel(
   return roleOptions(exts).find((o) => o.value === role)?.label ?? role
 }
 
-/**
- * 角色下拉的选项。编辑一个角色不在列表里的账号（例如扩展已移除）时保留它现有的角色，
- * 避免保存时被静默改掉。
- */
 export function selectableRoles(
   current?: PanelRole,
   exts: readonly WebExtension[] = extensions

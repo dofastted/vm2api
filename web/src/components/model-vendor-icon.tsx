@@ -56,7 +56,6 @@ function StaticVendorIcon({
   fallbackSeed: string
   className: string
 }) {
-  // 记录失败的具体文件而非布尔值：file 变化后自动重试新图标。
   const [failedFile, setFailedFile] = useState<string | null>(null)
   if (failedFile === file) {
     return <MonogramIcon seed={fallbackSeed} className={className} />
@@ -108,12 +107,6 @@ class VendorIconErrorBoundary extends Component<
   }
 }
 
-/**
- * 模型厂商图标。
- * 解析顺序：按模型名推断 vendor -> 按需加载的 @lobehub/icons 组件
- * （加载前优先用 public/model-icons 静态 SVG 或 monogram 同尺寸占位）
- * -> public/model-icons 静态 SVG -> 字母 monogram。
- */
 export function ModelVendorIcon({
   modelId,
   className,

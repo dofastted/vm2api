@@ -18,18 +18,13 @@ permissions:
   contents: read
 
 jobs:
-  linux-amd64:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: write
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
       - name: verify tag is on main
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -48,6 +43,18 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
             exit 1
           }
+
+  linux-amd64:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
       - name: stage pinned payload
         run: |
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
@@ -74,16 +81,53 @@ jobs:
             升级见 [CHANGELOG.md](https://github.com/dofastted/vm2api/blob/main/CHANGELOG.md)、[docs/DEPLOY.md](https://github.com/dofastted/vm2api/blob/main/docs/DEPLOY.md) 与 [docs/ARM64.md](https://github.com/dofastted/vm2api/blob/main/docs/ARM64.md)。
           files: dist/*
 
-  image-amd64:
+  build-amd64:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: linux-amd64
+    outputs:
+      artifact: ${{ steps.candidate.outputs.artifact-id }}
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - name: control plane image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ github.server_url }}/${{ github.repository }}.git#${{ github.sha }}
+          platforms: linux/amd64
+          provenance: false
+          no-cache: true
+          build-args: |
+            SOURCE_REVISION=${{ github.sha }}
+            OFFICIAL_RELEASE=${{ github.ref_type == 'tag' && format('{0}@{1}', github.repository, github.ref_name) || '' }}
+          outputs: type=oci,dest=${{ runner.temp }}/amd64,tar=false
+      - uses: actions/upload-artifact@v7
+        id: candidate
+        with:
+          name: candidate-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/amd64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  image-amd64:
+    needs: [linux-amd64, build-amd64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build-amd64.outputs.artifact || 'missing-artifact-id' }}
+          path: ${{ runner.temp }}/amd64
+          digest-mismatch: error
+      - name: verify candidate revision and platform
+        shell: bash
+        run: |
+          skopeo inspect --config "oci:$RUNNER_TEMP/amd64" | jq -e '
+            .os == "linux" and .architecture == "amd64" and
+            .config.Labels["org.opencontainers.image.revision"] == env.GITHUB_SHA'
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -98,18 +142,20 @@ jobs:
           ref=edge
           if [ "${{ github.ref_type }}" = "tag" ]; then ref="${GITHUB_REF_NAME}"; fi
           echo "image=ghcr.io/${owner}/vm2api:${ref}-amd64" >> "$GITHUB_OUTPUT"
-      - name: control plane image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64
-          provenance: false
-          push: true
-          build-args: |
-            OFFICIAL_RELEASE=${{ github.ref_type == 'tag' && format('{0}@{1}', github.repository, github.ref_name) || '' }}
-          tags: ${{ steps.meta.outputs.image }}
-          cache-from: type=gha,scope=vm2api
-          cache-to: type=gha,scope=vm2api,mode=max,ignore-error=true
+      - name: push image
+        shell: bash
+        run: |
+          set -euo pipefail
+          for delay in 0 15 30; do
+            if [ "$delay" -gt 0 ]; then
+              echo "::warning::AMD64 push failed, retrying in ${delay}s"
+              sleep "$delay"
+            fi
+            if skopeo copy --preserve-digests "oci:$RUNNER_TEMP/amd64" "docker://${{ steps.meta.outputs.image }}"; then
+              exit 0
+            fi
+          done
+          exit 1
       - name: extract static amd64 kin-proxy as release asset
         shell: bash
         run: |
@@ -140,17 +186,57 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: gh release upload "${GITHUB_REF_NAME}" dist-amd64/kin-proxy-linux-amd64 --clobber
 
-  image-arm64:
+  build-arm64:
+    needs: verify
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
-    needs: linux-amd64
+    outputs:
+      artifact: ${{ steps.candidate.outputs.artifact-id }}
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - name: build native control plane
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ github.server_url }}/${{ github.repository }}.git#${{ github.sha }}
+          file: deploy/Dockerfile.arm64-control
+          platforms: linux/arm64
+          provenance: false
+          no-cache: true
+          build-args: |
+            SOURCE_REVISION=${{ github.sha }}
+          outputs: type=oci,dest=${{ runner.temp }}/arm64,tar=false
+      - uses: actions/upload-artifact@v7
+        id: candidate
+        with:
+          name: candidate-arm64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  image-arm64:
+    needs: [linux-amd64, build-arm64]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     permissions:
       contents: write
       packages: write
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build-arm64.outputs.artifact || 'missing-artifact-id' }}
+          path: ${{ runner.temp }}/arm64
+          digest-mismatch: error
+      - name: verify candidate revision and platform
+        shell: bash
+        run: |
+          skopeo inspect --config "oci:$RUNNER_TEMP/arm64" | jq -e '
+            .os == "linux" and .architecture == "arm64" and
+            .config.Labels["org.opencontainers.image.revision"] == env.GITHUB_SHA'
       - name: prepare pinned x86 QEMU handler for the smoke test
         run: |
           python3 deploy/prepare-arm64.py
@@ -164,16 +250,6 @@ jobs:
           ref=edge
           if [ "${{ github.ref_type }}" = "tag" ]; then ref="${GITHUB_REF_NAME}"; fi
           echo "image=ghcr.io/${owner}/vm2api:${ref}-arm64" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v4
-      - name: build native control plane
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/Dockerfile.arm64-control
-          platforms: linux/arm64
-          provenance: false
-          # Load and publish the same single-platform OCI image, even on retries.
-          outputs: type=oci,dest=${{ runner.temp }}/arm64,tar=false
       - name: load candidate for local checks
         run: skopeo copy "oci:$RUNNER_TEMP/arm64" "docker-daemon:${{ steps.meta.outputs.image }}"
       - name: verify native runtime and emulated payloads

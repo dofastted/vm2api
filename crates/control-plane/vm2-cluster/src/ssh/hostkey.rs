@@ -1,17 +1,12 @@
-//! Host-key digests (`ssh-link.mjs:39 hostKeyDigest`, `:43 hostKeyAlgorithm`).
-
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
-/// OpenSSH-style `SHA256:<base64 without padding>` of a raw host key blob.
 pub fn host_key_digest(key_blob: &[u8]) -> String {
     let d = Sha256::digest(key_blob);
     let b = base64::engine::general_purpose::STANDARD.encode(d);
     format!("SHA256:{}", b.trim_end_matches('='))
 }
 
-/// The key type named inside an SSH public key blob (`string type` first field), or
-/// `unknown` when the blob does not parse (`hostKeyAlgorithm`).
 pub fn host_key_algorithm(key_blob: &[u8]) -> String {
     if key_blob.len() < 4 {
         return "unknown".into();
@@ -26,7 +21,6 @@ pub fn host_key_algorithm(key_blob: &[u8]) -> String {
     }
 }
 
-/// Key types ssh2's `parseKey` accepts for a public blob.
 const KNOWN_KEY_TYPES: &[&str] = &[
     "ssh-ed25519",
     "ssh-rsa",

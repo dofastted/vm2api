@@ -29,7 +29,6 @@ describe('vmPermsFor follows panel-acl roles', () => {
     expect(p.dashboard).toBe(false)
     expect(p.power).toBe(true)
     expect(p.test).toBe(true)
-    // The backend only serves GET /api/panel/test-models to admins.
     expect(p.testModels).toBe(false)
     expect(p.usageQuery).toBe(true)
     expect(p.credential).toBe(false)
