@@ -1332,6 +1332,10 @@ async fn read_applied_ops(
         .map_err(|e| StoreError::Database(e.to_string()))
 }
 
+pub fn effective_group_rate(rate: f64) -> f64 {
+    if rate == 0.0 { 1.0 } else { rate }
+}
+
 fn decode_cached_api_key(raw_json: &str) -> Option<ApiKeyAuthRecord> {
     let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
     decode_cached_api_key_value(&val)
@@ -1341,7 +1345,8 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
     if val.get("v")?.as_u64()? != u64::from(CACHE_SCHEMA_VERSION) {
         return None;
     }
-    let record: ApiKeyAuthRecord = serde_json::from_value(val.get("data")?.clone()).ok()?;
+    let mut record: ApiKeyAuthRecord = serde_json::from_value(val.get("data")?.clone()).ok()?;
+    record.rate_multiplier = effective_group_rate(record.rate_multiplier);
     record.valid_key_policy().then_some(record)
 }
 
@@ -1349,7 +1354,11 @@ fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthReco
 fn auth_cache_requires_v4_and_explicit_consistent_mode() {
     use serde_json::json;
     let mut data = json!(ApiKeyAuthRecord::default());
-    assert!(decode_cached_api_key_value(&json!({"v":4,"data":data})).is_some());
+    for (stored, expected) in [(0.0, 1.0), (0.25, 0.25), (1.5, 1.5)] {
+        data["rate_multiplier"] = json!(stored);
+        let cached = decode_cached_api_key_value(&json!({"v":4,"data":data})).unwrap();
+        assert_eq!(cached.rate_multiplier, expected);
+    }
     assert!(decode_cached_api_key_value(&json!({"v":3,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
     assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());

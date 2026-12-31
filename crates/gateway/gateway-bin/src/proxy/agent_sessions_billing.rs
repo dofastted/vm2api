@@ -439,15 +439,9 @@ impl AgentSessionBillingCtx {
         }
         let has_official_cost = official_cost.is_some_and(|c| c.is_finite() && c > 0.0);
         if let Some(off) = official_cost.filter(|c| c.is_finite() && *c > 0.0) {
-            let mult = if self.api_key.rate_multiplier.is_finite()
-                && self.api_key.rate_multiplier >= 0.0
-            {
-                self.api_key.rate_multiplier
-            } else {
-                1.0
-            };
             cost.total_cost = off;
-            cost.actual_cost = (off * mult * 1_000_000.0).round() / 1_000_000.0;
+            cost.actual_cost =
+                (off * cost.effective_rate_multiplier * 1_000_000.0).round() / 1_000_000.0;
         }
 
         let has_billable = in_tok > 0
