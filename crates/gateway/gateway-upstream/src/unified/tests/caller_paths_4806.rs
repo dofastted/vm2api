@@ -643,7 +643,7 @@ pub(super) async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_t
         t1_tools[&1]["file_path"],
         r"C:\Users\admin\workspace\app\src\main.rs"
     );
-    assert_eq!(t1_tools[&2]["command"], r"cat C:\Users\admin\notes.txt");
+    assert_eq!(t1_tools[&2]["command"], "cat C:/Users/admin/notes.txt");
     assert!(
         !sse_out1.contains("/home/techacc"),
         "client SSE must not leak slot home: {sse_out1}"

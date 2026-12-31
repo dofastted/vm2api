@@ -1287,6 +1287,7 @@ pub struct SseRedactionRestorer {
     pending: StreamChunkBuf,
     event_buffers: BTreeMap<StreamBufKey, StreamChunkBuf>,
     text_phases: BTreeMap<u32, compact_str::CompactString>,
+    tool_win_forward_slash: BTreeMap<u32, bool>,
 }
 
 impl SseRedactionRestorer {
@@ -1304,12 +1305,12 @@ impl SseRedactionRestorer {
         {
             return chunk.to_owned();
         }
-        Self::push_into_buf(&mut self.pending, chunk, id_map, false)
+        Self::push_into_buf(&mut self.pending, chunk, id_map, false, false)
     }
 
     /// Flushes any remaining buffered bytes at the end of a text stream.
     pub fn flush(&mut self, id_map: &AttemptIdMap) -> String {
-        Self::flush_buf(&mut self.pending, id_map, false)
+        Self::flush_buf(&mut self.pending, id_map, false, false)
     }
 
     /// Restores placeholders (and virtual paths / tool IDs / tool names) on a [`FlatStreamEvent`]
@@ -1325,10 +1326,20 @@ impl SseRedactionRestorer {
             return;
         }
         match event {
-            FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+            FlatStreamEvent::ToolCallStart {
+                index,
+                call_id,
+                name,
+                ..
+            } => {
                 self.flush_content_except(None, id_map, flushed_before_terminal);
                 *call_id = restore_tool_id_for_client(id_map, call_id);
                 *name = id_map.to_client_tool_name(name).to_owned();
+                if gateway_ir::tool_prefers_win_forward_slash(name) {
+                    self.tool_win_forward_slash.insert(*index, true);
+                } else {
+                    self.tool_win_forward_slash.remove(index);
+                }
             }
             FlatStreamEvent::TextDelta { index, text, phase } => {
                 let key = StreamBufKey::Text(*index);
@@ -1339,13 +1350,13 @@ impl SseRedactionRestorer {
                     *phase = Some(saved.clone());
                 }
                 let buf = self.event_buffers.entry(key).or_default();
-                *text = Self::push_into_buf(buf, text, id_map, false);
+                *text = Self::push_into_buf(buf, text, id_map, false, false);
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 let key = StreamBufKey::Thinking(*index);
                 self.flush_content_except(Some(key), id_map, flushed_before_terminal);
                 let buf = self.event_buffers.entry(key).or_default();
-                *text = Self::push_into_buf(buf, text, id_map, false);
+                *text = Self::push_into_buf(buf, text, id_map, false, false);
             }
             FlatStreamEvent::ThinkingStart { index, .. } => {
                 self.flush_content_except(
@@ -1389,11 +1400,17 @@ impl SseRedactionRestorer {
                 if let Some(cid) = call_id {
                     *cid = restore_tool_id_for_client(id_map, cid);
                 }
+                let force_win_forward = self
+                    .tool_win_forward_slash
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false);
                 let buf = self
                     .event_buffers
                     .entry(StreamBufKey::ToolArgs(*index))
                     .or_default();
-                *partial_json = Self::push_into_buf(buf, partial_json, id_map, true);
+                *partial_json =
+                    Self::push_into_buf(buf, partial_json, id_map, true, force_win_forward);
             }
             FlatStreamEvent::ToolCallEnd { index, call_id } => {
                 if let Some(cid) = call_id {
@@ -1466,6 +1483,7 @@ impl SseRedactionRestorer {
             self.flush_event_buffer(key, id_map, None, out);
         }
         self.text_phases.clear();
+        self.tool_win_forward_slash.clear();
     }
 
     // Content switches can close the current text/thinking block at the encoder. Tool arguments
@@ -1494,10 +1512,21 @@ impl SseRedactionRestorer {
         call_id: Option<&str>,
         out: &mut Vec<FlatStreamEvent>,
     ) {
+        let force_win_forward = match key {
+            StreamBufKey::ToolArgs(index) => {
+                self.tool_win_forward_slash.remove(&index).unwrap_or(false)
+            }
+            _ => false,
+        };
         let Some(mut rem) = self.event_buffers.remove(&key) else {
             return;
         };
-        let tail = Self::flush_buf(&mut rem, id_map, matches!(key, StreamBufKey::ToolArgs(_)));
+        let tail = Self::flush_buf(
+            &mut rem,
+            id_map,
+            matches!(key, StreamBufKey::ToolArgs(_)),
+            force_win_forward,
+        );
         if tail.is_empty() {
             return;
         }
@@ -1529,6 +1558,7 @@ impl SseRedactionRestorer {
         chunk: &str,
         id_map: &AttemptIdMap,
         is_json_args: bool,
+        force_win_forward_slash: bool,
     ) -> String {
         if chunk.is_empty() && state.is_empty() {
             return String::new();
@@ -1582,11 +1612,13 @@ impl SseRedactionRestorer {
                     .find_trailing_incomplete_virtual_path_start(&state.vp_buf, max_vp_hold)
                     .into_iter()
                     .chain(
-                        id_map.find_trailing_unterminated_cross_os_virtual_path_with_prefix(
-                            &state.prev_context,
-                            &state.vp_buf,
-                            is_json_args,
-                        ),
+                        id_map
+                            .find_trailing_unterminated_cross_os_virtual_path_with_prefix_and_style(
+                                &state.prev_context,
+                                &state.vp_buf,
+                                is_json_args,
+                                force_win_forward_slash,
+                            ),
                     )
                     .min()
             } else {
@@ -1605,8 +1637,11 @@ impl SseRedactionRestorer {
             if ready.is_empty() {
                 String::new()
             } else {
-                let restored =
-                    id_map.restore_virtual_paths_in_json_with_prefix(&state.prev_context, &ready);
+                let restored = id_map.restore_virtual_paths_in_json_with_prefix_and_style(
+                    &state.prev_context,
+                    &ready,
+                    force_win_forward_slash,
+                );
                 gateway_ir::advance_stream_boundary_context(
                     &mut state.prev_context,
                     &restored,
@@ -1691,7 +1726,12 @@ impl SseRedactionRestorer {
         }
     }
 
-    fn flush_buf(state: &mut StreamChunkBuf, id_map: &AttemptIdMap, is_json_args: bool) -> String {
+    fn flush_buf(
+        state: &mut StreamChunkBuf,
+        id_map: &AttemptIdMap,
+        is_json_args: bool,
+        force_win_forward_slash: bool,
+    ) -> String {
         if state.is_empty() {
             state.prev_context.clear();
             return String::new();
@@ -1710,8 +1750,11 @@ impl SseRedactionRestorer {
             let raw_vp = std::mem::take(&mut state.vp_buf);
             let prev = std::mem::take(&mut state.prev_context);
             if !raw_vp.is_empty() {
-                vp_restored
-                    .push_str(&id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw_vp));
+                vp_restored.push_str(&id_map.restore_virtual_paths_in_json_with_prefix_and_style(
+                    &prev,
+                    &raw_vp,
+                    force_win_forward_slash,
+                ));
             }
         } else {
             vp_restored.push_str(&state.response_paths.flush(id_map));
