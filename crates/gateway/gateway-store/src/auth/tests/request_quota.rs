@@ -43,6 +43,117 @@ fn store(pg: &IsolatedPgSchema) -> Arc<GatewayAuthStore> {
     )
 }
 
+async fn waiting_store(pg: &IsolatedPgSchema) -> (GatewayAuthStore, String) {
+    let key = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "UPDATE api_keys SET id=current_schema()::text WHERE id='k' RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let mut enabled = store(pg).clone_handle();
+    enabled.reservation_lanes = Arc::new(request_quota::ReservationLanes::new(true));
+    (enabled, key)
+}
+
+#[tokio::test]
+async fn bounded_quota_wait_releases_pool_and_rechecks_the_last_unit() {
+    let Some(pg) = fixture().await else { return };
+    let (enabled, key) = waiting_store(&pg).await;
+    let original = store(&pg);
+    let mut db = pg.pool.get().await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:'||$1::text,0))",
+        &[&key],
+    )
+    .await
+    .unwrap();
+    let mut first = Box::pin(enabled.reserve_request_quota(&key, "live"));
+    let mut second = Box::pin(enabled.reserve_request_quota(&key, "peer"));
+    let mut cancelled = Box::pin(enabled.reserve_request_quota(&key, "cancelled"));
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => panic!("lock bypassed"),
+        _ = &mut first => panic!("did not wait"),
+        _ = &mut second => panic!("peer did not wait"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    drop(cancelled);
+    tokio::select! {
+        _ = &mut first => panic!("reservation failed while lock was held"),
+        _ = &mut second => panic!("peer failed while lock was held"),
+        result = original.reserve_request_quota(&key, "off") => assert!(matches!(result, Err(StoreError::Database(_)))),
+    }
+    assert!(
+        tx.query_opt("SELECT 1 FROM request_quota_holds", &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let blocked = tx.query_one(
+        "SELECT count(*) FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+        &[],
+    ).await.unwrap();
+    assert_eq!(blocked.get::<_, i64>(0), 0);
+    tx.commit().await.unwrap();
+    let (a, b) = tokio::join!(first, second);
+    let held = [a.unwrap(), b.unwrap()];
+    assert_eq!(held.iter().flatten().count(), 1);
+    let row = db.query_one(
+        "SELECT request_id,dispatch_intent_at IS NOT NULL,pg_visible_in_snapshot(hold_xid,intent_snapshot)
+         FROM request_quota_holds",
+        &[],
+    ).await.unwrap();
+    assert_ne!(row.get::<_, String>(0), "cancelled");
+    assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2));
+    drop((held, db));
+    released_for_key(&pg, &key).await;
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn bounded_quota_wait_expires_without_replaying_after_unlock() {
+    let Some(pg) = fixture().await else { return };
+    let (enabled, key) = waiting_store(&pg).await;
+    let mut db = pg.pool.get().await.unwrap();
+    let tx = db.transaction().await.unwrap();
+    tx.query_one("SELECT id FROM api_keys WHERE id=$1 FOR UPDATE", &[&key])
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(14),
+        enabled.reserve_request_quota(&key, "expired"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(StoreError::Database(_))));
+    assert!(start.elapsed() >= Duration::from_secs(12));
+    tx.rollback().await.unwrap();
+    let next = tokio::time::timeout(
+        Duration::from_secs(1),
+        enabled.reserve_request_quota(&key, "next"),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let row = db
+        .query_one("SELECT request_id FROM request_quota_holds", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "next");
+    drop((next, db));
+    released_for_key(&pg, &key).await;
+    pg.cleanup().await;
+}
+
 async fn live_op(pg: &IsolatedPgSchema) -> Option<String> {
     pg.pool
         .get()
@@ -509,6 +620,10 @@ async fn process_exit_leaves_unknown_held_and_terminal_recoverable() {
 }
 
 async fn released(pg: &IsolatedPgSchema) {
+    released_for_key(pg, "k").await;
+}
+
+async fn released_for_key(pg: &IsolatedPgSchema, key: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while pg
             .pool
@@ -516,8 +631,8 @@ async fn released(pg: &IsolatedPgSchema) {
             .await
             .unwrap()
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM request_quota_holds WHERE api_key_id='k')",
-                &[],
+                "SELECT EXISTS (SELECT 1 FROM request_quota_holds WHERE api_key_id=$1)",
+                &[&key],
             )
             .await
             .unwrap()

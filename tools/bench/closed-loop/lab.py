@@ -372,6 +372,8 @@ def start(binary, log, profile, board, scheduler, port=13800):
     if scheduler:
         env["VM2API_ADMIN_PASSWORD"] = scheduler.password
         scheduler.token = None
+    if os.environ.get("VM2API_QUOTA_WAIT") == "1":
+        env["VM2API_QUOTA_WAIT"] = "1"
     if profile == "blue-green":
         env["KIN_STANDBY"] = "1"
         marker = ROOT / f"active-{port}"
