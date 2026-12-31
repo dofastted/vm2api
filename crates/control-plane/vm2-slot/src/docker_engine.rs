@@ -1,29 +1,3 @@
-//! Docker Engine API client over the daemon's Unix socket — the execution
-//! side of [`crate::docker_api::DockerApi`] (plan S3/S4).
-//!
-//! Port of Node's own Engine API client `cluster/docker-remote.mjs`
-//! (2.0.148.2; the control plane uses it through `localDocker()` for memory
-//! raises, slot shells and the CRAG zombie guard, and through SSH
-//! `direct-streamlocal` for cluster nodes): request heads byte for byte
-//! (`Host: docker`, `Connection: close`, `Content-Length: 0` on empty POSTs,
-//! JSON bodies as `JSON.stringify`), the per-call timeouts, the 8 MiB response
-//! cap, `dockerMessage`, the status → `ClusterError` mapping, `execCapture`'s
-//! output limits and exit-code verification, and the hijacked
-//! (`Upgrade: tcp`) exec start of `openExecStream` / `openExecTty`.
-//!
-//! Where Node runs the docker CLI instead (`vm-runtime.mjs` inspect/run/stop/
-//! rm/update), the [`DockerApi`] implementation reproduces what the CLI does:
-//! the 13-field `INSPECT_FORMAT` line is rendered from the inspect document
-//! and parsed by the same [`parse_inspect_stdout`]; `docker run` argv becomes
-//! the create body the CLI would send ([`crate::engine_create`]).
-//!
-//! Error contract (D12/X13 in DIFFERENCES.md): [`DockerError::NotFound`] only
-//! for an Engine **404 whose message names the missing object** ("No such
-//! container" / "No such image" / "network … not found") — exactly the texts
-//! Node's CLI path matches (`isDockerInspectNotFound`). A 404 of an unknown
-//! route, a refused/missing socket, a timeout or a broken connection is never
-//! "gone".
-
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,41 +14,26 @@ use crate::naming::parse_inspect_stdout;
 use crate::recreate::InspectedContainer;
 use crate::spec::ContainerSpec;
 
-/// `DOCKER_SOCKET_PATH` (`cluster/ssh-link.mjs:23`).
 pub const DOCKER_SOCKET_PATH: &str = concat!("/var", "/run", "/docker.sock");
-/// `MAX_RESPONSE_BYTES`: bytes of a response body kept (the rest is read and dropped).
 pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
-/// `PUBLIC_HOST || '166.88.96.199'` (`vm-runtime.mjs`), the `ip` of host-network containers.
 pub const DEFAULT_PUBLIC_IP: &str = "166.88.96.199";
 
-/// `const PUBLIC_IP = process.env.PUBLIC_HOST || '166.88.96.199'` (vm-runtime.mjs:143): unset or
-/// empty falls back to Node's default (prod sets no `PUBLIC_HOST`, so Node writes `166.88.96.199`
-/// into `vm.json` `runtime.ip`; vm2d must write the same on boot / reload). The value is used as is
-/// (Node does not trim it).
 pub fn public_ip(public_host: Option<&str>) -> &str {
     public_host
         .filter(|v| !v.is_empty())
         .unwrap_or(DEFAULT_PUBLIC_IP)
 }
-/// `execCapture` defaults.
 pub const EXEC_DEFAULT_TIMEOUT: Duration = Duration::from_millis(10_000);
 pub const EXEC_DEFAULT_MAX_OUTPUT: usize = 65_536;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
-// ---------------------------------------------------------------------------
-// Errors
-
-/// A failed Engine call, shaped like Node's `ClusterError(status, code, message)`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct EngineError {
-    /// `ClusterError.status` (404 / 409 pass through, other answers 502, timeouts 504, bad input 400).
     pub status: u16,
-    /// `ClusterError.code` (`docker_api_error`, `docker_timeout`, …).
     pub code: &'static str,
     pub message: String,
-    /// The HTTP status when the daemon answered (`None`: no answer or refused locally).
     pub http_status: Option<u16>,
 }
 
@@ -88,7 +47,6 @@ impl EngineError {
         }
     }
 
-    /// An error answer (`dockerJson`: 404 / 409 keep their status, the rest is 502).
     fn answer(code: &'static str, res: &RawResponse) -> Self {
         Self {
             status: match res.status {
@@ -102,17 +60,14 @@ impl EngineError {
         }
     }
 
-    /// Whether the daemon answered 404 and the message names the missing object.
     pub fn is_missing(&self, what: Missing) -> bool {
         self.http_status == Some(404) && what.matches(&self.message)
     }
 
-    /// Whether the daemon never answered (socket missing/refused, timeout, broken stream).
     pub fn is_unreachable(&self) -> bool {
         self.http_status.is_none() && self.status != 400
     }
 
-    /// Map onto the trait's error, `NotFound` only for `what`'s 404 text.
     pub fn into_docker(self, what: Missing) -> DockerError {
         if self.is_missing(what) {
             return DockerError::NotFound;
@@ -131,7 +86,6 @@ impl EngineError {
     }
 }
 
-/// Which object a 404 must name to count as "does not exist".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missing {
     Container,
@@ -144,7 +98,6 @@ impl Missing {
     fn matches(self, message: &str) -> bool {
         let m = message.to_lowercase();
         match self {
-            // dockerd: "No such container: <id>"; the CLI path also accepts "No such object".
             Missing::Container => m.contains("no such container") || m.contains("no such object"),
             Missing::Image => m.contains("no such image"),
             Missing::Network => m.starts_with("network ") && m.contains("not found"),
@@ -153,7 +106,6 @@ impl Missing {
     }
 }
 
-/// `dockerMessage(res)`: the JSON body's `message`, else the raw text, else `HTTP <status>`.
 pub fn docker_message(res: &RawResponse) -> String {
     let text = String::from_utf8_lossy(&res.body).into_owned();
     match jsjson::parse(&text) {
@@ -166,7 +118,6 @@ pub fn docker_message(res: &RawResponse) -> String {
     }
 }
 
-/// libuv-style errno name of an I/O error (`err.code` in Node).
 pub fn errno_name(err: &io::Error) -> &'static str {
     if let Some(code) = err.raw_os_error() {
         return match code {
@@ -196,16 +147,11 @@ pub fn errno_name(err: &io::Error) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Transport
-
-/// Opens one connection to a Docker daemon (one-shot, like Node's `keepAlive: false` agent).
 pub trait DockerConnector: Send + Sync {
     type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn connect(&self) -> impl Future<Output = Result<Self::Io, EngineError>> + Send;
 }
 
-/// `localDocker(socketPath)`: the daemon's Unix socket on this host.
 #[derive(Clone, Debug)]
 pub struct UnixConnector {
     pub path: PathBuf,
@@ -216,7 +162,6 @@ impl UnixConnector {
         Self { path: path.into() }
     }
 
-    /// `/var/run/docker.sock`.
     pub fn local() -> Self {
         Self::new(DOCKER_SOCKET_PATH)
     }
@@ -237,11 +182,9 @@ impl DockerConnector for UnixConnector {
     }
 }
 
-/// One HTTP answer (`{ status, headers, body }` of `dockerRequest`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RawResponse {
     pub status: u16,
-    /// Header names lower-cased, in arrival order.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -259,7 +202,6 @@ impl RawResponse {
     }
 }
 
-/// The request head `http.request` writes for `dockerRequest` / `hijackExecStart`.
 pub fn request_head(method: &str, path: &str, body_len: Option<usize>, upgrade: bool) -> Vec<u8> {
     let mut h = format!("{method} {path} HTTP/1.1\r\n");
     if let Some(n) = body_len {
@@ -272,7 +214,7 @@ pub fn request_head(method: &str, path: &str, body_len: Option<usize>, upgrade: 
         return h.into_bytes();
     }
     h.push_str("Host: docker\r\nConnection: close\r\n");
-    // Node adds `Content-Length: 0` to a body-less request whose method normally carries one.
+    // Send Content-Length: 0 on body-less mutating requests.
     if body_len.is_none() && !matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS" | "TRACE") {
         h.push_str("Content-Length: 0\r\n");
     }
@@ -282,15 +224,11 @@ pub fn request_head(method: &str, path: &str, body_len: Option<usize>, upgrade: 
 
 #[derive(Debug)]
 enum HttpFail {
-    /// The connector failed (`docker_unavailable`).
     Connect(EngineError),
-    /// Closed before a complete response head (`socket hang up`).
     HangUp,
-    /// Closed before the declared end of the body.
     Premature,
     Io(io::Error),
     Malformed,
-    /// The body sink asked to stop (output limit).
     Stopped,
 }
 
@@ -350,7 +288,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> HttpConn<IO> {
         }
     }
 
-    /// Reads the body, handing each piece to `sink` (false = stop reading).
     async fn read_body(
         &mut self,
         head: &Head,
@@ -391,7 +328,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> HttpConn<IO> {
                 };
                 self.buf.drain(..used);
                 if size == 0 {
-                    // Trailers up to the empty line.
                     loop {
                         if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
                             self.buf.drain(..pos + 2);
@@ -437,7 +373,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> HttpConn<IO> {
             }
             return Ok(());
         }
-        // Read until the daemon closes (hijacked exec streams answer this way).
         loop {
             if !self.buf.is_empty() {
                 let piece = std::mem::take(&mut self.buf);
@@ -455,14 +390,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> HttpConn<IO> {
     }
 }
 
-/// The raw stream of a hijacked exec (`101 Switching Protocols`), bytes the
-/// daemon already sent after the head first.
 pub struct Hijacked<IO> {
     pub io: IO,
     pub leftover: Vec<u8>,
 }
 
-/// `encodeURIComponent` (path segments and query values).
 pub fn encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -475,7 +407,6 @@ pub fn encode_uri_component(s: &str) -> String {
     out
 }
 
-/// `CONTAINER_ID_RE`: `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`.
 pub fn valid_container_ref(id: &str) -> bool {
     let b = id.as_bytes();
     !b.is_empty()
@@ -485,7 +416,6 @@ pub fn valid_container_ref(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
 }
 
-/// `NAME_RE`: `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$` (rename).
 pub fn valid_container_name(name: &str) -> bool {
     valid_container_ref(name) && name.len() <= 63
 }
@@ -497,7 +427,6 @@ fn container_path(id: &str) -> Result<String, EngineError> {
     Ok(format!("/containers/{}", encode_uri_component(id)))
 }
 
-/// `EXEC_ID_RE`: 64 lower-case hex.
 fn exec_path(exec_id: &str) -> Result<String, EngineError> {
     let ok = exec_id.len() == 64
         && exec_id
@@ -513,17 +442,12 @@ fn deadline_error() -> EngineError {
     EngineError::new(504, "docker_timeout", "Docker API 操作超时（含连接建立）")
 }
 
-// ---------------------------------------------------------------------------
-// Exec output
-
-/// One frame of Docker's multiplexed stream (`[type,0,0,0,size BE]` + payload).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub stream: u8,
     pub data: Vec<u8>,
 }
 
-/// `createDockerFrameDecoder`: frames may straddle chunks; empty frames are skipped.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     pending: Vec<u8>,
@@ -554,7 +478,6 @@ impl FrameDecoder {
     }
 }
 
-/// `captureDockerOutput(buf, maxOutputBytes)`: strict framing, payload total ≤ the limit.
 pub fn capture_docker_output(
     buf: &[u8],
     max_output: usize,
@@ -596,19 +519,15 @@ fn output_limit() -> EngineError {
     EngineError::new(502, "docker_exec_output_limit", "Docker exec 输出超过上限")
 }
 
-/// What [`Engine::exec_capture`] runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecSpec {
     pub cmd: Vec<String>,
-    /// Empty = the image's user (`User` omitted, like `...(user ? { User } : {})`).
     pub user: String,
     pub env: Vec<String>,
     pub workdir: Option<String>,
-    /// Bytes for the process's stdin (`AttachStdin`, hijacked start, then half-close).
     pub stdin: Option<Vec<u8>>,
 }
 
-/// A finished exec: demuxed output and the verified exit code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecCaptured {
     pub stdout: Vec<u8>,
@@ -617,7 +536,6 @@ pub struct ExecCaptured {
 }
 
 impl ExecCaptured {
-    /// `Buffer.concat(stdout).toString('utf8')`.
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
@@ -627,10 +545,6 @@ impl ExecCaptured {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Client
-
-/// A Docker Engine API client on one daemon.
 #[derive(Clone, Debug)]
 pub struct Engine<C> {
     connector: C,
@@ -638,7 +552,6 @@ pub struct Engine<C> {
 }
 
 impl Engine<UnixConnector> {
-    /// The local daemon (`/var/run/docker.sock`).
     pub fn local(public_ip: &str) -> Self {
         Self::new(UnixConnector::local(), public_ip)
     }
@@ -648,8 +561,6 @@ impl Engine<UnixConnector> {
     }
 }
 
-/// Strict Docker network delete result (`P1-3`): distinguishes `204` (removed) and `404`
-/// (confirmed absent) from `403` / `409` (in-use / forbidden — NEVER reported as removed!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkDeleteOutcome {
     Removed,
@@ -673,7 +584,6 @@ impl<C: DockerConnector> Engine<C> {
         &self.connector
     }
 
-    /// `dockerRequest(connect, { method, path, body, timeoutMs, onChunk })`.
     pub async fn request(
         &self,
         method: &str,
@@ -761,7 +671,6 @@ impl<C: DockerConnector> Engine<C> {
         }
     }
 
-    /// `dockerJson(connect, opts, okStatuses)` with the caller's error code.
     async fn json(
         &self,
         method: &str,
@@ -792,9 +701,6 @@ impl<C: DockerConnector> Engine<C> {
             .unwrap_or_else(|_| Err(deadline_error()))
     }
 
-    // -- system ------------------------------------------------------------
-
-    /// `dockerPing`.
     pub async fn ping(&self) -> Result<(), EngineError> {
         let res = self
             .request("GET", "/_ping", None, Duration::from_secs(10))
@@ -810,9 +716,6 @@ impl<C: DockerConnector> Engine<C> {
         Ok(())
     }
 
-    // -- containers --------------------------------------------------------
-
-    /// `inspectContainerOrNull`: the inspect document, `None` on 404.
     pub async fn inspect_container(&self, id: &str) -> Result<Option<JsValue>, EngineError> {
         let path = format!("{}/json", container_path(id)?);
         let res = self
@@ -820,7 +723,7 @@ impl<C: DockerConnector> Engine<C> {
             .await?;
         if res.status == 404 {
             let err = EngineError::answer("docker_api_error", &res);
-            // Only a 404 that names the container means "absent" (DIFFERENCES.md X13).
+            // Only a 404 naming the missing container counts as absent, never an unknown-route 404.
             return if err.is_missing(Missing::Container) {
                 Ok(None)
             } else {
@@ -835,7 +738,6 @@ impl<C: DockerConnector> Engine<C> {
             .ok_or_else(|| EngineError::new(502, "docker_io_failed", "Docker API 返回的不是 JSON"))
     }
 
-    /// `listContainers` (raw rows of `GET /containers/json?all=1`).
     pub async fn list_containers(&self) -> Result<Vec<JsValue>, EngineError> {
         let v = self
             .json(
@@ -850,7 +752,6 @@ impl<C: DockerConnector> Engine<C> {
         Ok(v.as_array().cloned().unwrap_or_default())
     }
 
-    /// `createContainerRaw(connect, name, body)`: the new container's ID.
     pub async fn create_container(
         &self,
         name: &str,
@@ -880,7 +781,6 @@ impl<C: DockerConnector> Engine<C> {
             .ok_or_else(|| EngineError::new(502, "docker_create_failed", "Docker 未返回容器 ID"))
     }
 
-    /// `containerAction(connect, id, 'start' | 'stop' | 'restart', { t })` (304 = already there).
     pub async fn container_action(
         &self,
         id: &str,
@@ -894,8 +794,6 @@ impl<C: DockerConnector> Engine<C> {
             ("stop", Some(t)) => format!("?t={t}"),
             _ => String::new(),
         };
-        // docker-remote.mjs gives every action 60 s; the local `docker stop -t <grace>` runs
-        // under the CLI default of 90 s (vm-runtime.mjs:2475) — grace + 60 s covers both.
         let timeout = Duration::from_secs(60.max(u64::from(t.unwrap_or(0)) + 60));
         let path = format!("{}/{action}{q}", container_path(id)?);
         self.json(
@@ -910,7 +808,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    /// `signalContainer(connect, id, signal)` (`docker kill -s`).
     pub async fn kill(&self, id: &str, signal: &str) -> Result<(), EngineError> {
         if signal.is_empty()
             || !signal
@@ -932,8 +829,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    /// `DELETE /containers/{id}`: `removeContainer` (cluster nodes) sends `?force=1&v=1`; the
-    /// local slot path is the CLI's `docker rm -f <id>` = `?force=1` (anonymous volumes kept).
     pub async fn remove_container(
         &self,
         id: &str,
@@ -959,7 +854,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    /// `renameContainer`.
     pub async fn rename_container(&self, id: &str, name: &str) -> Result<(), EngineError> {
         if !valid_container_name(name) {
             return Err(EngineError::new(400, "invalid_name", "容器名不合法"));
@@ -981,7 +875,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    /// `POST /containers/{id}/update` with a raw body (warnings returned).
     pub async fn update_container(
         &self,
         id: &str,
@@ -1008,7 +901,6 @@ impl<C: DockerConnector> Engine<C> {
         self.within(timeout, op).await
     }
 
-    /// `updateContainerMemory(connect, id, { memory, memorySwap })` (15 s, whole operation).
     pub async fn update_memory(
         &self,
         id: &str,
@@ -1030,7 +922,6 @@ impl<C: DockerConnector> Engine<C> {
             .await
     }
 
-    /// `updateContainerPids(connect, id, pidsLimit)`.
     pub async fn update_pids(&self, id: &str, pids_limit: i64) -> Result<Vec<String>, EngineError> {
         if !(1..=(1 << 53) - 1).contains(&pids_limit) {
             return Err(EngineError::new(
@@ -1044,11 +935,6 @@ impl<C: DockerConnector> Engine<C> {
             .await
     }
 
-    // -- exec --------------------------------------------------------------
-
-    /// Exec create body. `stream`: `openExecStream`'s shape (`Env` always present); otherwise
-    /// `execCapture`'s, with `Env` only when given and `AttachStdin` when stdin is attached
-    /// (what `docker exec [-i]` sends).
     fn exec_create_body(spec: &ExecSpec, attach_stdin: bool, stream: bool) -> JsValue {
         let mut b = JsObject::new();
         b.set(
@@ -1056,7 +942,6 @@ impl<C: DockerConnector> Engine<C> {
             JsValue::Array(spec.cmd.iter().cloned().map(JsValue::from).collect()),
         );
         if attach_stdin {
-            // openExecStream: { Cmd, Env, Tty, AttachStdin, AttachStdout, AttachStderr, User? }
             if stream || !spec.env.is_empty() {
                 b.set(
                     "Env",
@@ -1066,7 +951,6 @@ impl<C: DockerConnector> Engine<C> {
             b.set("Tty", false);
             b.set("AttachStdin", true);
         } else {
-            // execCapture: { Cmd, Tty, AttachStdout, AttachStderr, User? } (+ Env when given)
             if !spec.env.is_empty() {
                 b.set(
                     "Env",
@@ -1086,7 +970,6 @@ impl<C: DockerConnector> Engine<C> {
         JsValue::Object(b)
     }
 
-    /// `POST /containers/{id}/exec` → the exec ID.
     pub async fn exec_create(
         &self,
         id: &str,
@@ -1110,7 +993,6 @@ impl<C: DockerConnector> Engine<C> {
             .ok_or_else(|| EngineError::new(502, "docker_api_error", "Docker 未返回 exec ID"))
     }
 
-    /// `inspectExec`.
     pub async fn inspect_exec(
         &self,
         exec_id: &str,
@@ -1121,10 +1003,6 @@ impl<C: DockerConnector> Engine<C> {
             .await
     }
 
-    /// `execCapture(connect, id, cmd, { user, timeoutMs, maxOutputBytes })`, plus stdin:
-    /// with `spec.stdin` the start is hijacked (`openExecStream`'s body), the bytes are
-    /// written and the write side half-closed. Finite non-TTY commands only; a timeout
-    /// closes the stream but does not kill the process (as in Node).
     pub async fn exec_capture(
         &self,
         id: &str,
@@ -1181,8 +1059,7 @@ impl<C: DockerConnector> Engine<C> {
                 Some(input) => {
                     let s = self.exec_start_hijacked(&created, false, None).await?;
                     let (mut rd, mut wr) = tokio::io::split(s.io);
-                    // Write stdin and read the output at the same time: a process may answer
-                    // before it consumed its whole input.
+                    // Write stdin and read output concurrently; the process may reply before consuming all stdin.
                     let write = async {
                         wr.write_all(input).await?;
                         wr.shutdown().await
@@ -1209,8 +1086,7 @@ impl<C: DockerConnector> Engine<C> {
                     };
                     let (written, wire) = tokio::join!(write, read);
                     let wire = wire?;
-                    // A process that exits without reading all of its stdin closes the pipe;
-                    // that is the process's business (its exit code says so), not a transport error.
+                    // A process exiting early closes stdin; ignore write errors when stdout/stderr arrived.
                     if let Err(e) = written {
                         if wire.is_empty() {
                             return Err(EngineError::new(
@@ -1244,8 +1120,6 @@ impl<C: DockerConnector> Engine<C> {
         self.within(timeout, op).await
     }
 
-    /// `execDetached` (`docker exec -d`): fire and forget. `Env` / `WorkingDir` only when given
-    /// (Node's `execDetached` never sets them; `docker exec -d -e … -w …` does).
     pub async fn exec_detached(&self, id: &str, spec: &ExecSpec) -> Result<(), EngineError> {
         let mut b = JsObject::new();
         b.set(
@@ -1282,8 +1156,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    /// `hijackExecStart`: `POST /exec/{id}/start` with `Upgrade: tcp`; anything but 101 is a
-    /// refusal (`docker_exec_failed`). 30 s until the upgrade.
     pub async fn exec_start_hijacked(
         &self,
         exec_id: &str,
@@ -1346,8 +1218,6 @@ impl<C: DockerConnector> Engine<C> {
         }
     }
 
-    /// `openExecStream`: binary-safe exec (no TTY); demux the stream with [`FrameDecoder`],
-    /// write stdin raw, half-close to end it.
     pub async fn open_exec_stream(
         &self,
         id: &str,
@@ -1373,8 +1243,6 @@ impl<C: DockerConnector> Engine<C> {
         Ok((created, stream))
     }
 
-    /// `openExecTty(connect, id, { cmd, env, user, workingDir, cols, rows })`: `docker exec -it`
-    /// (raw stream, no frames).
     pub async fn open_exec_tty(
         &self,
         id: &str,
@@ -1410,7 +1278,6 @@ impl<C: DockerConnector> Engine<C> {
         Ok((created, stream))
     }
 
-    /// `resizeExec`.
     pub async fn resize_exec(
         &self,
         exec_id: &str,
@@ -1430,9 +1297,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    // -- images ------------------------------------------------------------
-
-    /// `imageIdOrNull`: the local image ID of a reference, `None` on 404.
     pub async fn image_id_or_null(&self, reference: &str) -> Result<Option<String>, EngineError> {
         self.image_id_for_platform(reference, None).await
     }
@@ -1466,7 +1330,6 @@ impl<C: DockerConnector> Engine<C> {
         }))
     }
 
-    /// `pullImage`: `POST /images/create?fromImage=`, NDJSON progress, an `error` line fails.
     pub async fn pull_image(&self, image: &str) -> Result<(), EngineError> {
         self.pull_image_for_platform(image, None).await
     }
@@ -1521,12 +1384,7 @@ impl<C: DockerConnector> Engine<C> {
         Ok(())
     }
 
-    // -- networks ----------------------------------------------------------
-
-    /// `listNetworks`.
-    /// P1-2 (P1-B): Fail closed with `Err` if HTTP 200 returns malformed, non-array, or
-    /// structurally invalid network entries (e.g. `[{}]` with missing/empty `Id` or `Name`),
-    /// so live egress bridges/rundirs can NEVER look orphaned due to a truncated/corrupt response.
+    /// Fail closed on malformed/incomplete HTTP 200 entries so live egress bridges never look orphaned.
     pub async fn list_networks(&self) -> Result<Vec<JsValue>, EngineError> {
         let res = self
             .request("GET", "/networks", None, Duration::from_secs(20))
@@ -1570,10 +1428,7 @@ impl<C: DockerConnector> Engine<C> {
         Ok(arr)
     }
 
-    /// `inspectNetworkOrNull`.
-    /// P1-2 (P1-B): Return `Ok(None)` ONLY on HTTP 404; fail closed with `Err` on HTTP 200 with
-    /// malformed, non-object, incomplete (`{Id, Name}` without `Driver`, or owned `kin-eg-*`
-    /// missing `Options["com.docker.network.bridge.name"]`), or identity-mismatched JSON!
+    /// Return `Ok(None)` only on 404; fail closed on malformed, incomplete, or identity-mismatched 200 JSON.
     pub async fn inspect_network(&self, name: &str) -> Result<Option<JsValue>, EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
         let res = self
@@ -1635,7 +1490,6 @@ impl<C: DockerConnector> Engine<C> {
         }
     }
 
-    /// `createNetwork` (409 = a concurrent create won; the caller re-inspects).
     pub async fn create_network(&self, body: &JsValue) -> Result<(), EngineError> {
         let res = self
             .request(
@@ -1656,8 +1510,7 @@ impl<C: DockerConnector> Engine<C> {
         Ok(())
     }
 
-    /// Strict network delete (`P1-3`) for B4 deferred remote cleanup: never collapses HTTP 403 or
-    /// 409 into `Ok(())`.
+    /// Never collapse HTTP 403/409 (in-use/forbidden) into `Ok` during deferred remote cleanup.
     pub async fn remove_network_strict(
         &self,
         id_or_name: &str,
@@ -1679,7 +1532,6 @@ impl<C: DockerConnector> Engine<C> {
         }
     }
 
-    /// `removeNetwork` (404 gone; 403/409 still in use — kept).
     pub async fn remove_network(&self, name: &str) -> Result<(), EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
         let res = self
@@ -1696,7 +1548,6 @@ impl<C: DockerConnector> Engine<C> {
         })
     }
 
-    /// `connectContainerToNetwork`.
     pub async fn connect_network(
         &self,
         network: &str,
@@ -1718,7 +1569,6 @@ impl<C: DockerConnector> Engine<C> {
         .map(|_| ())
     }
 
-    /// `disconnectContainerFromNetwork` (404 = already detached).
     pub async fn disconnect_network(
         &self,
         network: &str,
@@ -1738,11 +1588,6 @@ impl<C: DockerConnector> Engine<C> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// `docker inspect --format INSPECT_FORMAT` from the inspect document
-
-/// `{{.Field}}` of a typed Go field: a missing key prints the zero value (`""`, `0`, `false`),
-/// a nil pointer `<nil>`.
 #[derive(Clone, Copy)]
 enum GoType {
     Str,
@@ -1771,10 +1616,6 @@ fn path<'a>(doc: &'a JsValue, keys: &[&str]) -> Option<&'a JsValue> {
     keys.iter().try_fold(doc, |v, k| v.get(k))
 }
 
-/// The line `docker inspect --format INSPECT_FORMAT` prints (without the newline) for an
-/// inspect document: the CLI decodes into typed structs, so absent fields print their zero
-/// value, a nil `*bool` (`HostConfig.Init`) `<nil>`, `{{json …}}` of a nil list `null`, a
-/// missing label `""`.
 pub fn render_inspect_line(doc: &JsValue) -> String {
     let label = |k: &str| {
         path(doc, &["Config", "Labels", k])
@@ -1805,11 +1646,9 @@ pub fn render_inspect_line(doc: &JsValue) -> String {
     .join("|")
 }
 
-/// [`ContainerDetails`] from an inspect document (name = what the caller inspected).
 pub fn container_details(name: &str, doc: &JsValue, public_ip: &str) -> ContainerDetails {
     let line = render_inspect_line(doc);
     let info = parse_inspect_stdout(name, &line, public_ip);
-    // `{{json .Config.Env}}` → JSON.parse: a nil list is `null` (= no rows).
     let env = match path(doc, &["Config", "Env"]) {
         Some(JsValue::Array(a)) => Some(a.iter().map(JsValue::to_js_string).collect()),
         _ => Some(Vec::new()),
@@ -1859,15 +1698,12 @@ impl<C: DockerConnector> DockerApi for Engine<C> {
             .map_err(|e| e.into_docker(Missing::Container))
     }
 
-    /// `docker rm [-f] <id>` (no `-v`, as Node's local teardown).
     async fn remove(&self, id: &str, force: bool) -> Result<(), DockerError> {
         self.remove_container(id, force, false)
             .await
             .map_err(|e| e.into_docker(Missing::Container))
     }
 
-    /// `execCapture` defaults (10 s, 64 KiB); callers with their own budget use
-    /// [`crate::slot_exec::run_in_slot`] / [`Engine::exec_capture`].
     async fn exec(&self, id: &str, req: &ExecRequest) -> Result<ExecOutput, DockerError> {
         if req.tty {
             return Err(DockerError::Api {
@@ -1902,7 +1738,6 @@ impl<C: DockerConnector> DockerApi for Engine<C> {
             body.set("MemorySwap", m);
         }
         if let Some(p) = &req.restart_policy {
-            // `docker update --restart <p>`
             body.set(
                 "RestartPolicy",
                 JsObject::new()
@@ -1970,13 +1805,10 @@ mod p1_2_network_json_tests {
                 let (status, body) = if req.starts_with("GET /networks/kin-eg-bad ") {
                     ("200 OK", "{not-valid-json")
                 } else if req.starts_with("GET /networks/kin-eg-empty ") {
-                    // Valid JSON object `{}` missing Id/Name/Driver!
                     ("200 OK", "{}")
                 } else if req.starts_with("GET /networks/kin-eg-px-live ") {
-                    // Valid JSON `{Id, Name}` without Driver or bridge!
                     ("200 OK", r#"{"Id":"net-1","Name":"kin-eg-px-live"}"#)
                 } else if req.starts_with("GET /networks/kin-eg-mismatch ") {
-                    // Inspect returns a DIFFERENT network Name/Id than requested!
                     (
                         "200 OK",
                         r#"{"Id":"net-other","Name":"kin-eg-other","Driver":"bridge","Options":{"com.docker.network.bridge.name":"kegother"}}"#,
@@ -1986,10 +1818,8 @@ mod p1_2_network_json_tests {
                 } else {
                     list_calls += 1;
                     if list_calls == 1 {
-                        // HTTP 200 returning a JSON object instead of an array!
                         ("200 OK", "{\"unexpected\":\"object\"}")
                     } else {
-                        // Valid JSON array containing unnamed/driverless object `[{}]`!
                         ("200 OK", "[{}]")
                     }
                 };

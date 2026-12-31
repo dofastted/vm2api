@@ -1,5 +1,3 @@
-//! Small fixed-answer slot routes.
-
 use crate::response::json;
 use crate::routes::spec::Method;
 use crate::state::PanelState;
@@ -16,8 +14,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     )]
 }
 
-/// `POST /api/panel/vms/:id/update-claude-code` (panel-routes.mjs:7479-7488): the Claude CLI
-/// runtime was removed; the route answers a fixed 410 for every slot id.
 async fn update_claude_code() -> Response {
     json(
         StatusCode::GONE,

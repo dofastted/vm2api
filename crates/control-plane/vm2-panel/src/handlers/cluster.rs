@@ -1,17 +1,3 @@
-//! Cluster routes (`/api/panel/cluster/*`, `cluster/cluster-routes.mjs:149-330`) and the slot
-//! migration route (`/api/panel/vms/:id/migration`, `panel-routes.mjs:3227-3265`).
-//!
-//! The routes talk to a [`ClusterApi`]: vm2d implements it over `vm2_cluster::ClusterManager`
-//! (`list` → `repo.list` + `view`, `probe`, `add` (StoreRepo `created_by` per request), `remove`,
-//! `reconnect`, `start_docker_install` / `install_job`, direct link set / clear,
-//! `preflight::preflight_node`, the node's Engine client for the Docker sub-routes) and over
-//! `vm2_cluster::migration` (`start_slot_migration` on the slot's serial executor, `job_view`).
-//!
-//! **Never the session-expiry status.** Every failure is Node's `fail(res, err)` envelope
-//! `{ ok:false, error:{ type:'cluster', code, message } }` with the error's own status; an SSH
-//! authentication failure is 422 `auth_failed` (vm2-cluster maps it so). A `ClusterFailure` with
-//! that status is answered 422 (defence in depth: the console treats it as an expired session).
-
 use super::RequestMeta;
 use super::p7util::deps_or_500;
 use crate::auth::AuthContext;
@@ -145,9 +131,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-// ----------------------------------------------------------------------------- port
-
-/// Node's `ClusterError(status, code, message)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClusterFailure {
     pub status: u16,
@@ -167,7 +150,6 @@ impl ClusterFailure {
 
 pub type ClusterResult<T> = Result<T, ClusterFailure>;
 
-/// Who added a node (`creatorFromRequest`), stored in `cluster_nodes.created_by_*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Creator {
     pub source: String,
@@ -175,54 +157,33 @@ pub struct Creator {
     pub username: Option<String>,
 }
 
-/// What the cluster routes need from vm2-cluster (implemented in vm2d over `ClusterManager`).
 #[async_trait]
 pub trait ClusterApi: Send + Sync {
-    /// `manager.listAsync({ includeCreatedBy })`: node views in `created_at, id` order.
     async fn list(&self, include_created_by: bool) -> ClusterResult<Vec<Value>>;
-    /// `manager.localStatus({ refresh })`.
     async fn local_status(&self, refresh: bool) -> ClusterResult<Value>;
-    /// `manager.add(body, createdBy)`: the view with `created_by`.
     async fn add(&self, body: &Value, creator: Option<Creator>) -> ClusterResult<Value>;
-    /// `manager.probe(body)`.
     async fn probe(&self, body: &Value) -> ClusterResult<Value>;
-    /// `manager.get(id)` (404 `node_not_found`).
     async fn get(&self, id: &str) -> ClusterResult<Value>;
-    /// `manager.update(id, body)`.
     async fn update(&self, id: &str, body: &Value) -> ClusterResult<Value>;
-    /// `manager.probeUpdate(id, body)`.
     async fn probe_update(&self, id: &str, body: &Value) -> ClusterResult<Value>;
-    /// `manager.remove(id)`.
     async fn remove(&self, id: &str) -> ClusterResult<()>;
-    /// `manager.reconnect(id)` → the node view.
     async fn reconnect(&self, id: &str) -> ClusterResult<Value>;
-    /// `manager.setDirectLink(id, body)` → the node view.
     async fn set_direct_link(&self, id: &str, body: &Value) -> ClusterResult<Value>;
-    /// `manager.clearDirectLink(id)` → the node view.
     async fn clear_direct_link(&self, id: &str) -> ClusterResult<Value>;
-    /// `dockerInfo(manager.docker(id))`.
     async fn docker_info(&self, id: &str) -> ClusterResult<Value>;
-    /// `preflightNode(id, { kernel, runtime })`.
     async fn preflight(&self, id: &str, kernel: &str, runtime: &str) -> ClusterResult<Value>;
-    /// `startSlotImageBuild(id, kernel, { runtime })` (after `manager.get(id)`).
     async fn start_slot_image(&self, id: &str, kernel: &str, runtime: &str)
     -> ClusterResult<Value>;
-    /// `slotImageJob(id, kernel, runtime_type)` (after `manager.get(id)`).
     async fn slot_image_job(
         &self,
         id: &str,
         kernel: &str,
         runtime: Option<&str>,
     ) -> ClusterResult<Value>;
-    /// `manager.startDockerInstall(id)`.
     async fn start_docker_install(&self, id: &str) -> ClusterResult<Value>;
-    /// `listContainers(manager.docker(id))`.
     async fn list_containers(&self, id: &str) -> ClusterResult<Vec<Value>>;
-    /// `createAndStartContainer(manager.docker(id), body)`.
     async fn create_container(&self, id: &str, body: &Value) -> ClusterResult<Value>;
-    /// `removeContainer(manager.docker(id), cid)`.
     async fn remove_container(&self, id: &str, cid: &str) -> ClusterResult<()>;
-    /// `containerLogs(manager.docker(id), cid, { tail, tty })` → `{ ..., tty }`.
     async fn container_logs(
         &self,
         id: &str,
@@ -230,13 +191,9 @@ pub trait ClusterApi: Send + Sync {
         tail: i64,
         tty: Option<bool>,
     ) -> ClusterResult<Value>;
-    /// `containerAction(manager.docker(id), cid, action)`.
     async fn container_action(&self, id: &str, cid: &str, action: &str) -> ClusterResult<()>;
-    /// `getVm(projectRoot, id)` exists.
     async fn slot_exists(&self, vm_id: &str) -> bool;
-    /// `slotMigrationJob(projectRoot, id)` (`null` = no journal).
     async fn migration_job(&self, vm_id: &str) -> ClusterResult<Value>;
-    /// `startSlotMigration(...)` → the initial job (202).
     async fn start_migration(
         &self,
         vm_id: &str,
@@ -245,15 +202,11 @@ pub trait ClusterApi: Send + Sync {
     ) -> ClusterResult<Value>;
 }
 
-// ----------------------------------------------------------------------------- read cache
-
 const READ_CACHE_FRESH_MS: i64 = 3_000;
 const READ_CACHE_STALE_MS: i64 = 6_000;
 const TTY_CACHE_TTL_MS: i64 = 10 * 60_000;
 const TTY_CACHE_MAX_ENTRIES: usize = 512;
 
-/// `cachedRead` (cluster-routes.mjs:83-120): 3 s fresh; up to 6 s the stale value is served and
-/// refreshed once in the background; `?refresh=1` bypasses. Plus the container TTY cache.
 #[derive(Default)]
 pub struct ClusterCache {
     reads: parking_lot::Mutex<HashMap<String, (i64, Value)>>,
@@ -302,7 +255,6 @@ impl ClusterCache {
     }
 }
 
-/// Serves `key` from the cache (fresh, or stale with one background refresh), else loads it.
 async fn cached_read<F, Fut>(
     state: &PanelState,
     cache: &Arc<ClusterCache>,
@@ -348,11 +300,7 @@ where
     Ok(value)
 }
 
-// ----------------------------------------------------------------------------- helpers
-
-/// The console reads an authentication status from `/api/panel/*` as an expired session; a
-/// cluster failure carrying it (an SSH auth error that bypassed vm2-cluster's own 422 mapping) is
-/// answered 422 `auth_failed`-style instead. `response::json` refuses that status anyway.
+/// Map 401 cluster errors to 422; the console treats 401 from /api/panel/* as an expired session.
 fn not_session_expiry(status: u16) -> u16 {
     if StatusCode::from_u16(status).is_ok_and(|s| s.as_u16() == 400 + 1) {
         422
@@ -361,7 +309,6 @@ fn not_session_expiry(status: u16) -> u16 {
     }
 }
 
-/// `fail(res, err)` (never the session-expiry status, see module docs).
 pub(super) fn fail(e: &ClusterFailure) -> Response {
     let status = not_session_expiry(e.status);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -388,8 +335,6 @@ fn ctx(state: &PanelState) -> Result<Ctx, Box<Response>> {
     })
 }
 
-/// `readBody(req, MAX_BODY)` failures inside `handle()`: an error with `status` that is not a
-/// `ClusterError` → `{ type:'cluster', code:'bad_request', message }` (cluster-routes.mjs:321-327).
 pub(super) async fn body(body: Body) -> Result<Value, Box<Response>> {
     read_json_body(body, 64 * 1024).await.map_err(|e| {
         let message = e
@@ -406,7 +351,6 @@ pub(super) async fn body(body: Body) -> Result<Value, Box<Response>> {
 }
 
 fn node_id(meta: &RequestMeta) -> Result<String, Box<Response>> {
-    // NODE_RE: `[a-z0-9-]{1,64}`; anything else falls through to the cluster 404.
     let id = meta.path.split('/').nth(5).unwrap_or("").to_owned();
     let valid = (1..=64).contains(&id.len())
         && id
@@ -419,7 +363,6 @@ fn node_id(meta: &RequestMeta) -> Result<String, Box<Response>> {
     }
 }
 
-/// The cluster handler's own 404 (`route` returned false).
 pub fn cluster_not_found() -> Response {
     json(
         StatusCode::NOT_FOUND,
@@ -437,7 +380,6 @@ fn bypass(meta: &RequestMeta) -> bool {
     query(meta, "refresh").as_deref() == Some("1")
 }
 
-/// `kernelOf(value)`: `/^[a-z0-9.-]{1,32}$/` after trim.
 fn kernel_of(v: Option<&Value>) -> ClusterResult<String> {
     let s = match v {
         None | Some(Value::Null) => String::new(),
@@ -458,7 +400,6 @@ fn kernel_of(v: Option<&Value>) -> ClusterResult<String> {
     }
 }
 
-/// `runtimeKind({ runtime_type })`.
 fn runtime_of(v: Option<&Value>) -> String {
     let s = v
         .and_then(Value::as_str)
@@ -471,7 +412,6 @@ fn runtime_of(v: Option<&Value>) -> String {
     }
 }
 
-/// `clampInt(v, lo, hi, dflt)` (`Number.parseInt(v, 10)`).
 pub(super) fn clamp_int(v: Option<&str>, lo: i64, hi: i64, dflt: i64) -> i64 {
     let Some(s) = v else { return dflt };
     let t = s.trim_start();
@@ -489,7 +429,6 @@ pub(super) fn clamp_int(v: Option<&str>, lo: i64, hi: i64, dflt: i64) -> i64 {
     n.clamp(lo, hi)
 }
 
-/// `creatorFromRequest(req)`.
 fn creator(auth: &AuthContext) -> Option<Creator> {
     let id = auth.identity();
     if id.source == "master_key" {
@@ -524,9 +463,6 @@ macro_rules! try_cluster {
     };
 }
 
-// ----------------------------------------------------------------------------- routes
-
-/// `GET /api/panel/cluster/nodes[?include_created_by=1][&refresh=1]`.
 async fn list(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -557,7 +493,6 @@ async fn list(
     json(StatusCode::OK, &ok(json!({ "items": items })))
 }
 
-/// `GET /api/panel/cluster/local`.
 async fn local(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -567,7 +502,6 @@ async fn local(
     json(StatusCode::OK, &ok(v))
 }
 
-/// `POST /api/panel/cluster/nodes`.
 async fn add(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -580,7 +514,6 @@ async fn add(
     json(StatusCode::CREATED, &ok(created))
 }
 
-/// `POST /api/panel/cluster/nodes/probe`.
 async fn probe(State(state): State<PanelState>, b: Body) -> Response {
     let c = try_ctx!(ctx(&state));
     let b = try_ctx!(body(b).await);
@@ -608,7 +541,7 @@ async fn node_update(
     let b = try_ctx!(body(b).await);
     let v = try_cluster!(c.api.update(&id, &b).await);
     c.cache.invalidate_node(&id);
-    // cluster-manager.mjs:878: an adopted connection edit revokes the node's unused shell tickets.
+    // Non-label connection edits revoke the node's unused shell tickets.
     if !vm2_cluster::node_edit::is_label_only(&b) {
         state
             .tickets
@@ -754,7 +687,6 @@ async fn docker_install_start(
     json(StatusCode::ACCEPTED, &ok(v))
 }
 
-/// `GET .../docker/install` → `manager.get(id).install`.
 async fn docker_install_job(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -806,7 +738,6 @@ async fn containers_create(
     json(StatusCode::CREATED, &ok(v))
 }
 
-/// `decodeURIComponent(cm[1])` → 400 `invalid_container` on a bad escape.
 fn container_id(meta: &RequestMeta) -> ClusterResult<String> {
     let raw = meta.path.split('/').nth(8).unwrap_or("");
     crate::jscompat_local::decode_uri_component(raw)
@@ -870,9 +801,6 @@ async fn container_action(
     json(StatusCode::OK, &ok(json!({ "id": cid, "action": action })))
 }
 
-// ----------------------------------------------------------------------------- migration
-
-/// `isValidVmId(id)`: `/^[A-Za-z0-9_-]+$/` and not reserved.
 fn valid_vm_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -934,7 +862,7 @@ async fn migration_start(
             && meta.same_origin_post(state.config.base_url.as_deref()));
     match c.api.start_migration(&id, &b, bind_subscription).await {
         Ok(job) => json(StatusCode::ACCEPTED, &ok(job)),
-        // vm2-cluster already redacts (`migration::redact_secrets`) the messages it produces.
+        // vm2-cluster already redacts secrets from migration error messages.
         Err(e) => migration_error(e.status, &e.code, &e.message),
     }
 }

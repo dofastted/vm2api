@@ -1,19 +1,3 @@
-//! PANELSLOT: the slot drawer's usage-log reads (`GET /api/panel/vms/:id` → `buildAccountBilling`)
-//! and onboarding's first-request fact, ported from usage-logs-repo.mjs on the PostgreSQL path:
-//!
-//! - `costByModel({ vmId, accountId })` (:1690) → [`cost_by_model`];
-//! - `vmUsageStats({ vmId, days })` (:1746 → `_usageWindow` :1929) → [`vm_usage_stats`];
-//! - `costBetween({ since, until, vmId, accountId })` (:1625 → `_costSelect` / `_formatCostSelectRow`
-//!   :1583-1622, `cacheHitStats` admin/cache-metrics.mjs:7) → [`cost_between`];
-//! - `hasSuccessfulRequest({ owner_user_id })` (:581, `ownerPred` usage-log-preds.mjs) →
-//!   [`has_successful_request`].
-//!
-//! `filterCond` / `timeCond` / `vmIdMatchCond` (:350 / :449 / :463) build the same `WHERE`; the SQL
-//! text is Node's after `translateSqliteToPg` (`?` → `$n`, `strftime('%Y-%m-%d', x, '+8 hours')` →
-//! `to_char((x)::timestamptz AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')`), every parameter bound as
-//! text like node-postgres. Rows go through [`crate::pgrow`] (Node's INT8 / NUMERIC parsers) and
-//! Node's `Number(x || 0)` shaping. Golden: tests/panelslot_detail.rs (gen/panelslot_detail.mjs).
-
 use crate::usage_stats;
 use serde_json::{Map, Value, json};
 use vm2_store::Store;
@@ -21,7 +5,6 @@ use vm2_store::jscompat_local::{iso_from_ms, number_value, to_js_string, to_numb
 
 const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
-/// `new Date(v).toISOString()` (`None` = Node's `RangeError`).
 fn iso_of(v: &Value) -> Option<String> {
     let ms = match v {
         Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
@@ -30,19 +13,15 @@ fn iso_of(v: &Value) -> Option<String> {
         Value::Null => 0.0,
         _ => f64::NAN,
     };
-    // `toISOString` throws outside ±8.64e15 ms too.
     if !ms.is_finite() || ms.abs() > 8.64e15 {
         return None;
     }
     Some(iso_from_ms(ms.trunc() as i64))
 }
 
-/// A usage-log read that Node would have thrown on (the callers' `try/catch` → `null` / `[]`).
 #[derive(Debug)]
 pub struct ReadFailed(pub String);
 
-/// `filterCond({ since, until, vmId, accountId })` with `$n` placeholders → `(cond, params)`.
-/// `owner_since_ms`: only requests started since the slot's last change of tenant.
 fn filter_cond(
     since: Option<&Value>,
     until: Option<&Value>,
@@ -105,7 +84,6 @@ async fn query(store: &Store, sql: &str, params: &[String]) -> Result<Vec<Value>
     Ok(crate::pgrow::rows_json(&rows))
 }
 
-/// `Number(r.k || 0)`.
 fn n0(r: &Value, k: &str) -> Value {
     number_value(match r.get(k) {
         Some(v) if truthy(v) => to_number(v),
@@ -113,7 +91,6 @@ fn n0(r: &Value, k: &str) -> Value {
     })
 }
 
-/// `costByModel({ vmId, accountId })`.
 pub async fn cost_by_model(
     store: &Store,
     vm_id: Option<&str>,
@@ -125,8 +102,6 @@ pub async fn cost_by_model(
     Ok(rows.iter().map(usage_stats::cost_row).collect())
 }
 
-/// `vmUsageStats({ vmId, days })` = `_usageWindow({ vmId, days, rankExpr: path, rankKey:
-/// 'endpoints', rankLimit: 8 })`; `now_ms` is the clock `shanghaiDayStartIso()` reads.
 pub async fn vm_usage_stats(
     store: &Store,
     vm_id: Option<&str>,
@@ -139,7 +114,6 @@ pub async fn vm_usage_stats(
             json!({ "days": 0, "since": null, "history": [], "models": [], "endpoints": [] }),
         );
     };
-    // `Math.max(1, Math.min(90, Math.floor(Number(days)) || 30))`.
     let d = to_number(days).floor();
     let d = if d == 0.0 || d.is_nan() { 30.0 } else { d };
     let span = d.clamp(1.0, 90.0) as i64;
@@ -156,9 +130,7 @@ pub async fn vm_usage_stats(
     let hist_sql = usage_stats::history_sql(&cond);
     let models_sql = usage_stats::group_sql(usage_stats::MODEL_EXPR, &cond, 12);
     let ep_sql = usage_stats::group_sql("COALESCE(NULLIF(path, ''), '—')", &cond, 8);
-    // One after another like Node: the drawer holds at most one connection of the shared `heavy`
-    // pool (4 connections, also used by the slot list's billing), so opening a drawer can never
-    // queue a `/api/panel/vms` build behind it.
+    // Sequential so a slot drawer holds at most one `heavy` pool conn and never starves `/api/panel/vms`.
     let h = query(store, &hist_sql, &params).await;
     let m = query(store, &models_sql, &params).await;
     let e = query(store, &ep_sql, &params).await;
@@ -173,7 +145,6 @@ pub async fn vm_usage_stats(
     Ok(Value::Object(out))
 }
 
-/// `costBetween({ since, until, vmId, accountId })`.
 pub async fn cost_between(
     store: &Store,
     since: Option<&Value>,
@@ -220,7 +191,6 @@ pub async fn cost_between(
     ] {
         out.insert(k.into(), n0(&row, k));
     }
-    // `{ ...out, ...cacheHitStats(out) }`.
     let hit = crate::p10::dashboard::cache_hit_stats(&Value::Object(out.clone()));
     for (k, v) in hit {
         out.insert(k, v);
@@ -228,7 +198,6 @@ pub async fn cost_between(
     Ok(Value::Object(out))
 }
 
-/// `hasSuccessfulRequest({ owner_user_id })`.
 pub async fn has_successful_request(
     store: &Store,
     owner_user_id: Option<&str>,
@@ -251,26 +220,11 @@ pub async fn has_successful_request(
     Ok(!query(store, &sql, &params).await?.is_empty())
 }
 
-/// `String(v)` of a JSON value for the id parameters (`vmId` / `accountId`).
 pub fn id_text(v: Option<&Value>) -> Option<String> {
     v.filter(|x| truthy(x)).map(to_js_string)
 }
 
-/// PANELSLOT 3: onboarding's two live facts (panel-routes.mjs:562-584 `collectOnboardingFacts`):
-///
-/// - `egress`: `proxyPool.panelSnapshot({ role, ownerUserId, vms: listVms(...), nodes })
-///   .proxies.length` over the live exit controller (same snapshot `GET /api/panel/proxies` shows);
-/// - `first_request`: `requestLog.hasSuccessfulRequest({ owner_user_id })` (usage-logs-repo.mjs
-///   :581, one `SELECT 1 ... LIMIT 1`).
-///
-/// The default `NoOnboardingFacts` answered 0 proxies / no traffic, so the guide never ticked
-/// these two steps. Usage profiles stay with P5 (the route applies them through `P5Deps` first).
-///
-/// `hasSuccessfulRequest` for a tenant without traffic finds no row and reads the whole
-/// `usage_logs` table (the `ownerPred` OR has no index path; Node runs the same statement on every
-/// guide load). Here the answer is kept per owner: a `true` for good (the step stays done), a
-/// `false` for [`FIRST_REQUEST_MISS_TTL`], so a tenant reloading the page costs at most one scan
-/// per 30 s (vm2-panel DIFFERENCES PANELSLOT-3).
+/// Caches `true` permanently and `false` for `FIRST_REQUEST_MISS_TTL` to avoid repeated full `usage_logs` scans.
 pub struct LiveOnboardingFacts {
     pub proxies: std::sync::Arc<crate::handlers::proxies::ProxyService>,
     pub slots: std::sync::Arc<dyn crate::services::SlotDirectory>,
@@ -278,17 +232,14 @@ pub struct LiveOnboardingFacts {
     pub first_request: FirstRequestCache,
 }
 
-/// How long a "no successful request yet" answer is reused.
 pub const FIRST_REQUEST_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Per-owner `hasSuccessfulRequest` answers (`""` = the unscoped admin / super view).
 #[derive(Default)]
 pub struct FirstRequestCache(
     parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>,
 );
 
 impl FirstRequestCache {
-    /// The cached answer for `owner`, if still valid.
     pub fn get(&self, owner: &str) -> Option<bool> {
         self.get_at(owner, std::time::Instant::now())
     }
@@ -297,10 +248,8 @@ impl FirstRequestCache {
         let (at, hit) = g.get(owner)?;
         (*hit || now.saturating_duration_since(*at) < FIRST_REQUEST_MISS_TTL).then_some(*hit)
     }
-    /// Remember a successful read (failed reads are not cached).
     pub fn put(&self, owner: &str, hit: bool) {
         let mut g = self.0.lock();
-        // Bounded: tenants are few; drop stale misses if it ever grows.
         if g.len() > 4096 {
             g.retain(|_, (at, hit)| *hit || at.elapsed() < FIRST_REQUEST_MISS_TTL);
         }
@@ -338,8 +287,6 @@ impl crate::services::OnboardingFacts for LiveOnboardingFacts {
         if let Some(hit) = self.first_request.get(&key) {
             return hit;
         }
-        // `ctx.requestLog.hasSuccessfulRequest(...)` throws through Node's route on a DB error;
-        // the guide then shows the step as not done here instead of failing the whole page.
         match has_successful_request(&self.store, owner_user_id).await {
             Ok(hit) => {
                 self.first_request.put(&key, hit);
@@ -353,15 +300,6 @@ impl crate::services::OnboardingFacts for LiveOnboardingFacts {
     }
 }
 
-/// PANELSLOT 3: `slotRegistry.resolveSlotIdentity(id)` (vm/slot-code.mjs:304) over PG
-/// `slot_identities`: `getBySlotId(key) || getByRawId(key) || (key.startsWith('gemini:') ?
-/// getByRawId(rawIdFromSlotId(key)) : null)` with `key = cleanStr(id)`, each row through
-/// `decodeSlotIdentityRow` (slot-identities-repo.mjs:98; vm2-store `slot_identities::decode`),
-/// as the same `{ slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active,
-/// created_at, updated_at }` object. A failed read is `None` (Node's `|| null`).
-///
-/// Node answers from its in-process maps (filled at boot and by every write), so a row written
-/// by another process shows up after the next reload; vm2d reads PG every time (always current).
 pub async fn resolve_slot_identity(store: &Store, id: &str) -> Option<Value> {
     let key = vm2_store::jscompat_local::js_trim(id);
     if key.is_empty() {
@@ -374,8 +312,6 @@ pub async fn resolve_slot_identity(store: &Store, id: &str) -> Option<Value> {
     }
     if hit.is_none() {
         if let Some(raw) = key.strip_prefix("gemini:") {
-            // `rawIdFromSlotId`: `String(slotId).trim()` then drop the prefix (no second trim);
-            // `getByRawId` then cleans it again.
             let raw = vm2_store::jscompat_local::js_trim(raw);
             if !raw.is_empty() {
                 hit = repo.get_by_raw_id(raw).await.ok().flatten();
@@ -396,16 +332,11 @@ fn ceil_hour_ms(ms: i64) -> i64 {
     if f == ms { ms } else { f + ROLLUP_HOUR_MS }
 }
 
-/// Exact partitioning of `[since_ms, until_ms]` across pruned hourly rollups and surviving raw
-/// `usage_logs`, guaranteeing that pre-window minutes `[floor_hour(since), since)` and post-window
-/// minutes `(until, ceil_hour(until))` are NEVER silently overcounted.
+/// Partitions `[since_ms, until_ms]` across pruned rollups and raw logs without overcounting sub-hour edges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RollupPartition {
-    /// Full hourly rollup range `[start, end)` strictly inside `[since_ms, min(pruned_ms, until_ms + 1))`.
     rollup_range: Option<(i64, i64)>,
-    /// Start of raw `usage_logs` query `[raw_start, until_ms]`, if unpruned window tail remains.
     raw_start_ms: Option<i64>,
-    /// True iff no portion of `[since_ms, until_ms]` was lost to pruning or sub-hour truncation.
     coverage_complete: bool,
 }
 
@@ -435,8 +366,6 @@ fn plan_rollup_partition(since_ms: i64, until_ms: i64, pruned_ms: i64) -> Rollup
     }
 }
 
-/// Sums sealed hourly account rollup buckets in `[since, until)` for hours already pruned from
-/// raw `usage_logs`. Returns `None` when the query fails or yields no rows.
 async fn hourly_rollup_between(
     store: &Store,
     since_iso: &str,
@@ -524,12 +453,6 @@ fn sum_cost_rows(a: &Value, b: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `cost_between` supplemented by sealed `usage_dashboard_hourly_accounts` buckets for full hours
-/// strictly contained inside the pruned prefix `[since, min(pruned, until + 1))` (when
-/// `owner_since_ms` is absent). Never pulls pre-window minutes `[floor_hour(since), since)` or
-/// post-window minutes `(until, ceil_hour(until))`, never double-counts surviving raw logs, and
-/// returns `(row, coverage_complete)` where `coverage_complete` is `false` whenever any sub-hour
-/// or pruned slice could not be reconstructed without overcounting.
 async fn cost_between_with_rollups(
     store: &Store,
     since: Option<&Value>,
@@ -555,10 +478,8 @@ async fn cost_between_with_rollups(
         .filter(|f| f.is_finite())
         .map(|f| f.trunc() as i64);
 
-    // Only bypass hourly rollups when `owner_since_ms` is close enough to `[since_ms, until_ms]`
-    // that an hourly bucket could contain requests started before the tenant change (conservative
-    // 1-hour buffer covers max LLM request duration). A tenant change strictly >1 hour before the
-    // window starts cannot affect sealed rollup buckets inside `[ceil_hour(since_ms), ...)`.
+    // Only bypass rollups when `owner_since_ms` is within 1h of `since_ms` (max request duration)
+    // so an earlier tenant's in-flight request cannot leak into sealed hourly buckets.
     let owner_blocks_rollups = match (owner_since_ms, since_ms) {
         (Some(oms), Some(sms)) => oms > sms.saturating_sub(ROLLUP_HOUR_MS),
         (Some(_), None) => true,
@@ -731,9 +652,6 @@ fn upsert_cached_summary(
     }
 }
 
-/// Returns `true` when an already-persisted matching cycle row in `existing` strictly dominates
-/// `incoming` (no status promotion, no counter/cost/ratio/unpriced growth, no coverage upgrade),
-/// allowing read-only detail views to skip redundant PG write transactions.
 fn persisted_summary_dominates(
     existing: &[vm2_store::repos::credential_window_summaries::WindowSummaryRecord],
     incoming: &vm2_store::repos::credential_window_summaries::WindowSummaryRecord,
@@ -769,12 +687,6 @@ fn persisted_summary_dominates(
         && cur.used_ratio >= incoming.used_ratio
 }
 
-/// The drawer's usage-log reads (`buildAccountBilling`, panel-api.mjs:1833-1846 + :3768) written
-/// into `facts`, augmented with persisted statistical-result-only `credential_window_summaries` so
-/// single-credential 5H / 7D cycle comparisons survive raw `usage_logs` retention pruning.
-///
-/// One statement at a time, as Node: a drawer holds at most one connection of the `heavy` pool
-/// (shared with the slot list's billing aggregate), so `/api/panel/vms` never waits behind it.
 pub async fn fill_detail_usage(
     store: &Store,
     scope: &crate::handlers::slots::detail::BillingScope,
@@ -785,7 +697,6 @@ pub async fn fill_detail_usage(
     let owner_since = match scope.owner_change {
         None => None,
         Some(Some(ms)) => Some(ms),
-        // Nothing can be told apart: show nothing.
         Some(None) => return,
     };
     let owner_since_iso = owner_since.map(iso_from_ms);
@@ -841,8 +752,7 @@ pub async fn fill_detail_usage(
             .filter(|f| f.is_finite())
             .map(|f| f.trunc() as i64);
         let until_ms = until.is_finite().then(|| until.trunc() as i64);
-        // On a reused slot, never read raw `usage_logs` (or rollups) predating the active
-        // credential lifecycle's `loaded_at`.
+        // On a reused slot, never read logs or rollups predating the active lifecycle's `loaded_at`.
         let mut effective_since = start.clone();
         let mut clamped_by_loaded_at = false;
         if let Some(loaded_ms) = scope.credential_loaded_at_ms {
@@ -939,12 +849,9 @@ pub async fn fill_detail_usage(
     }
 }
 
-// --------------------------------------------------------------------------- Background sealing
-
 const WINDOW_5H_MS_I64: i64 = 5 * 3_600_000;
 const WINDOW_7D_MS_I64: i64 = 7 * 86_400_000;
 
-/// Summary of one background `credential_window_summaries` sealing sweep.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SealSweepReport {
     pub claude_slots: usize,
@@ -1108,8 +1015,7 @@ fn lc_owned_by_another(row_owner: Option<&str>, slot_owner: Option<&str>) -> boo
     row.is_some() && row != clean_opt(slot_owner)
 }
 
-/// Slot IDs can be reused after deletion: an `owner_changed` event predating `vm.created_at`
-/// belongs to an earlier slot and must not clamp this slot's window summaries.
+/// Ignore `owner_changed` predating `vm.created_at` (belongs to a deleted slot with a reused ID).
 fn effective_owner_since_ms(
     owner_change_iso: Option<&str>,
     vm: Option<&vm2_store::repos::vms::VmMirror>,
@@ -1196,9 +1102,8 @@ fn build_claude_seal_target(
         l.provider == "anthropic"
             && (vm.is_none() || !lc_owned_by_another(l.owner_user_id.as_deref(), vm_owner))
     });
-    // Always cross-check `active_lc` (even when `vm` is present) so a stale `accounts` row can
-    // never be sealed under a newly swapped credential's `credential_key` if the `vms` mirror
-    // temporarily lags behind `credential_lifecycles`.
+    // Cross-check `active_lc` even when `vm` is present so a lagged `vms` mirror never seals
+    // a stale account under a newly swapped credential's `credential_key`.
     if let Some(l) = active_lc {
         if let Some(ext) = clean_opt(l.external_account_id.as_deref())
             && base_uuid != ext.as_str()
@@ -1388,7 +1293,6 @@ async fn seal_target_windows(
         ("5h", WINDOW_5H_MS_I64, target.open_5h),
         ("7d", WINDOW_7D_MS_I64, target.open_7d),
     ] {
-        // 1. Collect closed cycles from `window_history[kind].prev` and any elapsed `current`.
         let mut closed_candidates: Vec<(i64, i64, f64, String)> = Vec::new();
         let slot_hist = target.window_history.get(kind);
         if let Some(prev) = slot_hist
@@ -1487,8 +1391,6 @@ async fn seal_target_windows(
             }
         }
 
-        // 2. Seal active open cycle (`current`) so long 7D cycles preserve early-cycle totals
-        //    even when `usage_logs` retention is shorter than 7 days.
         let open_pair = open_hint.or_else(|| {
             let cur = slot_hist?.get("current")?.as_object()?;
             let cur_ms = vm2_sched_helpers::dataplane::window::parse_reset_ms(cur.get("reset"));
@@ -1559,9 +1461,6 @@ async fn seal_target_windows(
     Ok(sealed)
 }
 
-/// Sweeps all active Claude (`accounts`) and Codex (`codex_slot_runtime`) slots and seals their
-/// per-credential 5H / 7D statistical summaries (`prev` + `current`) into
-/// `credential_window_summaries` BEFORE raw `usage_logs` retention pruning runs.
 pub async fn seal_all_active_window_summaries(
     store: &Store,
     now_ms: i64,
@@ -1670,7 +1569,6 @@ pub async fn seal_all_active_window_summaries(
     Ok(report)
 }
 
-/// Seals a single Claude account's `window_history` right after a quota window rollover.
 pub async fn seal_single_claude_account(
     store: &Store,
     acc: &Map<String, Value>,
@@ -1737,7 +1635,6 @@ pub async fn seal_single_claude_account(
     seal_target_windows(store, &target, &cov, now_ms).await
 }
 
-/// Seals a single Codex slot's `window_history` right after a quota window rollover.
 pub async fn seal_single_codex_runtime(
     store: &Store,
     rec: &vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
@@ -1773,7 +1670,6 @@ pub async fn seal_single_codex_runtime(
     seal_target_windows(store, &target, &cov, now_ms).await
 }
 
-/// Best-effort non-blocking spawn for Claude quota window rollover sealing.
 pub fn spawn_seal_claude_account(store: Store, acc: Map<String, Value>, now_ms: i64) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1785,7 +1681,6 @@ pub fn spawn_seal_claude_account(store: Store, acc: Map<String, Value>, now_ms: 
     });
 }
 
-/// Best-effort non-blocking spawn for Codex quota window rollover sealing.
 pub fn spawn_seal_codex_runtime(
     store: Store,
     rec: vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
@@ -1856,8 +1751,6 @@ mod pg_tests {
             vm2_store::secure::SecretBox::new(None),
         );
 
-        // Seed 1 sealed hourly rollup bucket in [05:00, 06:00) (pruned) + 1 live usage_log in [08:00, 09:00)
-        // for a closed 5H window [05:00, 10:00), with usage_logs_pruned_through = 07:00Z.
         let w = store.db().write().await.unwrap();
         w.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES ('usage_logs_pruned_through', '\"2026-12-20T07:00:00Z\"', '2026-12-20T07:00:00.000Z')",
@@ -1931,14 +1824,12 @@ mod pg_tests {
             now,
         };
 
-        // Pass 1: combines pruned rollup ($7, 12 req) + live usage_logs ($11, 1 req) = $18, 13 req.
         let mut facts1 = DetailFacts::default();
         fill_detail_usage(&store, &scope, &mut facts1).await;
         assert_eq!(facts1.prev_window_costs["5h"]["requests"], json!(13));
         assert_eq!(facts1.prev_window_costs["5h"]["total_cost"], json!(18));
         assert_eq!(facts1.persisted_window_summaries.len(), 2);
 
-        // Pass 2: delete ALL usage_logs and hourly rollups, re-run fill_detail_usage -> persisted summaries MUST survive!
         let w = store.db().write().await.unwrap();
         w.execute("DELETE FROM usage_logs", &[]).await.unwrap();
         w.execute("DELETE FROM usage_dashboard_hourly_accounts", &[])
@@ -1966,7 +1857,6 @@ mod pg_tests {
     #[test]
     fn plan_rollup_partition_never_overcounts_sub_hour_boundaries() {
         let ts = |iso: &str| vm2_core::jscompat_local::time::date_parse(iso).unwrap() as i64;
-        // 1. Exact hour boundaries -> full rollup + raw tail, coverage_complete = true.
         assert_eq!(
             plan_rollup_partition(
                 ts("2026-12-20T05:00:00.000Z"),
@@ -1983,8 +1873,6 @@ mod pg_tests {
             }
         );
 
-        // 2. Mid-hour window start inside pruned range -> rollup starts at ceil_hour(05:23) = 06:00
-        //    (never drags in [05:00, 05:23) pre-window traffic!) and coverage_complete = false.
         assert_eq!(
             plan_rollup_partition(
                 ts("2026-12-20T05:23:00.000Z"),
@@ -2001,8 +1889,6 @@ mod pg_tests {
             }
         );
 
-        // 3. Mid-hour pruned_through inside [05:23, 06:00) -> no rollup bucket fits strictly inside;
-        //    queries raw tail and marks coverage_complete = false.
         assert_eq!(
             plan_rollup_partition(
                 ts("2026-12-20T05:23:00.000Z"),
@@ -2016,8 +1902,6 @@ mod pg_tests {
             }
         );
 
-        // 4. Entire mid-hour window pruned -> rollup stops at floor_hour(10:23) = 10:00
-        //    (never pulls post-window [10:23, 11:00) traffic) and coverage_complete = false.
         assert_eq!(
             plan_rollup_partition(
                 ts("2026-12-20T05:00:00.000Z"),
@@ -2034,7 +1918,6 @@ mod pg_tests {
             }
         );
 
-        // 5. Unpruned window (pruned <= since) -> raw only, coverage_complete = true.
         assert_eq!(
             plan_rollup_partition(
                 ts("2026-12-20T05:23:00.000Z"),
@@ -2097,10 +1980,6 @@ mod pg_tests {
             vm2_store::secure::SecretBox::new(None),
         );
 
-        // Seed rollup buckets at 05:00 ($50 pre-window traffic!) and 06:00 ($10 in-window),
-        // pruned_through = 07:00Z, and two live usage_logs:
-        //   - 07:30Z ($20, BEFORE Credential B was loaded onto reused slot vm-reuse)
-        //   - 09:00Z ($15, AFTER Credential B was loaded at 08:00Z)
         let w = store.db().write().await.unwrap();
         w.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES ('usage_logs_pruned_through', '\"2026-12-20T07:00:00Z\"', '2026-12-20T07:00:00.000Z')",
@@ -2143,8 +2022,6 @@ mod pg_tests {
 
         let now = vm2_core::jscompat_local::time::date_parse("2026-12-20T12:00:00.000Z").unwrap();
 
-        // Case 1: Mid-hour window [05:23, 10:23) must skip bucket 05:00 ($50 pre-window!),
-        // sum only bucket 06:00 ($10) + live 08:30 ($5) = $15, and mark coverage_complete = false.
         let end_mid =
             vm2_core::jscompat_local::time::date_parse("2026-12-20T10:23:00.000Z").unwrap();
         let scope_mid = BillingScope {
@@ -2182,8 +2059,6 @@ mod pg_tests {
         assert!(!mid_rec.coverage_complete);
         assert_eq!(mid_rec.estimated_total_usd, None);
 
-        // Case 2: Reused slot where Credential B was loaded at 08:00Z MUST NOT absorb
-        // Credential A's 07:30Z ($20) row from closed window [05:00, 10:00).
         let end_reuse =
             vm2_core::jscompat_local::time::date_parse("2026-12-20T10:00:00.000Z").unwrap();
         let loaded_b =
@@ -2220,7 +2095,6 @@ mod pg_tests {
         assert_eq!(reuse_rec.requests, 1);
         assert!(!reuse_rec.coverage_complete);
 
-        // Case 3: Credential C loaded at 10:30Z (AFTER [05:00, 10:00) closed) MUST skip entirely.
         let loaded_c =
             vm2_core::jscompat_local::time::date_parse("2026-12-20T10:30:00.000Z").unwrap() as i64;
         let scope_c = BillingScope {
@@ -2348,7 +2222,6 @@ mod pg_tests {
             "5h": { "prev": { "start": "2026-12-20T05:00:00.000Z", "end": "2026-12-20T10:00:00.000Z", "used_ratio": 0.7 } }
         });
 
-        // 1. Codex Team member swap: runtime still holds Alice while vm & lifecycle belong to Bob -> MUST reject.
         let rec_alice = vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
             vm_id: "vm-team".into(),
             chatgpt_account_id: Some("org-team-1".into()),
@@ -2382,7 +2255,6 @@ mod pg_tests {
             "stale Codex runtime row for Alice must never seal into Bob's credential_key"
         );
 
-        // 2. Repurposed slot (Codex runtime leftover on a Claude slot) -> MUST reject.
         let vm_claude_repurposed = mk_vm_mirror(
             "vm-team",
             json!({
@@ -2397,7 +2269,6 @@ mod pg_tests {
             "leftover codex_slot_runtime on Claude slot must be rejected"
         );
 
-        // 3. Scoped Claude account (`claude:<uuid>:<org-old>`) with NULL `org_uuid` column while vm moved to `org-new` -> MUST reject.
         let acc_scoped_old = vm2_store::repos::accounts::AccountRecord {
             account_id: "claude:11111111-1111-4111-8111-222222222222:org-old".into(),
             vm_id: Some("vm-cc".into()),
@@ -2442,8 +2313,6 @@ mod pg_tests {
             "scoped uuid::org-old row must be rejected against org-new even when acc.org_uuid is None"
         );
 
-        // 4. Lagged `vms` mirror: vm still shows old `acct-a`, while active `credential_lifecycles`
-        //    already switched to `acct-b` -> MUST reject sealing stale `acc_a` under `acct-b`'s key!
         let acc_a = vm2_store::repos::accounts::AccountRecord {
             account_id: "acct-a".into(),
             vm_id: Some("vm-lag".into()),
@@ -2475,7 +2344,6 @@ mod pg_tests {
             "stale accounts row must never be sealed under newly swapped credential_key when vms mirror lags"
         );
 
-        // 5. Foreign lifecycle (owned by previous tenant) is ignored and owner_changed before vm.created_at is ignored.
         let vm_tenant_2 = mk_vm_mirror(
             "vm-lag",
             json!({
@@ -2529,13 +2397,11 @@ mod pg_tests {
             None,
             "2026-12-20T08:00:00.000Z",
         );
-        // Identical or smaller open row is dominated.
         assert!(persisted_summary_dominates(
             std::slice::from_ref(&base),
             &base
         ));
 
-        // Status promotion open -> closed MUST write.
         let mut closed = base.clone();
         closed.status = vm2_store::repos::credential_window_summaries::WINDOW_STATUS_CLOSED.into();
         assert!(!persisted_summary_dominates(
@@ -2543,7 +2409,6 @@ mod pg_tests {
             &closed
         ));
 
-        // Coverage upgrade false -> true MUST write.
         let mut cov_up = base.clone();
         cov_up.coverage_complete = true;
         assert!(!persisted_summary_dominates(
@@ -2551,7 +2416,6 @@ mod pg_tests {
             &cov_up
         ));
 
-        // Cost growth MUST write.
         let mut grown = base.clone();
         grown.total_cost = 12.0;
         assert!(!persisted_summary_dominates(

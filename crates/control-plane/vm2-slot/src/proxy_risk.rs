@@ -1,18 +1,11 @@
-//! Risk-control helpers for proxy `/24` exclusivity, datacenter ISP tiering,
-//! same-`/24` cascade alerting, and legacy `official_full` -> `zero` persona switch guards.
-
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use serde_json::Value;
 
-/// Default minimum account age (in days) treated as a "legacy" account for
-/// `official_full` -> `zero` persona switch protection.
 pub const LEGACY_ACCOUNT_MIN_AGE_DAYS: i64 = 3;
 pub const LEGACY_ACCOUNT_MIN_AGE_MS: i64 = LEGACY_ACCOUNT_MIN_AGE_DAYS * 86_400_000;
 
-/// High-risk datacenter / transit ISP substrings
-/// (`geo_isp`, `geo_v6_isp`, `label`, `host`). Matched case-insensitively.
 const HIGH_RISK_DC_ISP_PATTERNS: &[(&str, &str)] = &[
     ("cogent", "Cogent Communications"),
     ("dmit", "DMIT Cloud Services"),
@@ -41,7 +34,6 @@ const HIGH_RISK_DC_ISP_PATTERNS: &[(&str, &str)] = &[
     ("colocrossing", "ColoCrossing"),
 ];
 
-/// Known residential / consumer broadband ISP patterns prioritized during allocation.
 const RESIDENTIAL_ISP_PATTERNS: &[&str] = &[
     "at&t",
     "att ",
@@ -100,8 +92,6 @@ impl ProxyIspTier {
     }
 }
 
-/// Extract the IPv4 `/24` CIDR prefix (e.g. `192.0.2.217` -> `192.0.2.0/24`).
-/// Returns `None` for hostnames, IPv6, empty strings, or invalid IPv4 addresses.
 pub fn ipv4_slash24(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -112,7 +102,6 @@ pub fn ipv4_slash24(raw: &str) -> Option<String> {
     Some(format!("{a}.{b}.{c}.0/24"))
 }
 
-/// Extract the effective exit `/24` from a proxy JSON row (`geo_ip` first, then `host`).
 pub fn proxy_slash24(proxy: &Value) -> Option<String> {
     for key in ["geo_ip", "host"] {
         if let Some(s) = proxy.get(key).and_then(Value::as_str) {
@@ -124,8 +113,6 @@ pub fn proxy_slash24(proxy: &Value) -> Option<String> {
     None
 }
 
-/// Match a proxy's ISP metadata (`geo_isp`, `geo_asn`, `label`, `host`) against the
-/// high-risk datacenter/transit list. Returns the canonical matched label if flagged.
 pub fn match_high_risk_datacenter_isp(
     geo_isp: Option<&str>,
     geo_asn: Option<&str>,
@@ -146,8 +133,7 @@ pub fn match_high_risk_datacenter_isp(
     None
 }
 
-/// Returns `true` if the ISP string looks like a consumer/residential broadband carrier.
-/// Explicitly excludes entries that match `HIGH_RISK_DC_ISP_PATTERNS` (e.g. "AT&T Hosting").
+/// Excludes entries matching `HIGH_RISK_DC_ISP_PATTERNS` (e.g. "AT&T Hosting").
 pub fn is_residential_isp(geo_isp: Option<&str>) -> bool {
     let Some(isp) = geo_isp.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -161,7 +147,6 @@ pub fn is_residential_isp(geo_isp: Option<&str>) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-/// Classify a proxy row into residential / unknown / datacenter_high_risk.
 pub fn classify_proxy_isp_tier(
     geo_isp: Option<&str>,
     geo_asn: Option<&str>,
@@ -177,7 +162,6 @@ pub fn classify_proxy_isp_tier(
     (ProxyIspTier::Unknown, None)
 }
 
-/// Helper working directly on a serde JSON proxy object (`geo_isp`, `geo_asn`, `label`, `host`).
 pub fn classify_proxy_value(proxy: &Value) -> (ProxyIspTier, Option<&'static str>) {
     let get_s = |k: &str| proxy.get(k).and_then(Value::as_str);
     classify_proxy_isp_tier(
@@ -188,7 +172,6 @@ pub fn classify_proxy_value(proxy: &Value) -> (ProxyIspTier, Option<&'static str
     )
 }
 
-/// Same-pool `/24` conflict descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubnetConflict {
     pub pool_id: String,
@@ -200,7 +183,6 @@ pub struct SubnetConflict {
     pub peer_proxy_id: Option<String>,
 }
 
-/// Find whether `target_subnet` collides with any active peer Claude VM in the same pool.
 pub fn find_same_pool_subnet_conflicts(
     pool_id: &str,
     pool_name: &str,
@@ -229,7 +211,6 @@ pub fn find_same_pool_subnet_conflicts(
     out
 }
 
-/// Check an entire pool's active Claude VM member set for duplicate `/24` subnets.
 pub fn audit_pool_member_subnets(
     pool_id: &str,
     pool_name: &str,
@@ -270,11 +251,8 @@ pub fn audit_pool_member_subnets(
     conflicts
 }
 
-/// Default minimum distinct A-class banned accounts within 24h on the same `/24` before
-/// auto-pausing surviving peers.
 pub const SUBNET_CASCADE_DEFAULT_MIN_BANS: usize = 2;
 
-/// Same-`/24` cascade risk alert emitted when a live VM hits real-time `auth_dead`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubnetCascadeAlert {
     pub event_type: &'static str,
@@ -287,8 +265,6 @@ pub struct SubnetCascadeAlert {
     pub mark_pending_rebind: bool,
 }
 
-/// Scan all live Claude VMs sharing the dead VM's `/24` subnet and construct a cascade alert.
-/// Returns `None` if no surviving peers share the `/24`.
 pub fn build_subnet_cascade_alert(
     dead_vm_id: &str,
     dead_proxy_id: Option<&str>,
@@ -318,9 +294,6 @@ pub fn build_subnet_cascade_alert(
     })
 }
 
-/// Policy-gated wrapper over [`build_subnet_cascade_alert`]: only sets `auto_paused = true` when
-/// `distinct_bans_24h >= min_bans_in_24h` (typically 2), `dry_run` is false, and the platform
-/// `FleetBreaker` has not tripped.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_subnet_cascade_alert(
     dead_vm_id: &str,
@@ -343,7 +316,6 @@ pub fn evaluate_subnet_cascade_alert(
     )
 }
 
-/// Guard outcome when switching a legacy `official_full` account to `zero` / `zero_inject`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyPersonaSwitchCheck {
     pub vm_id: String,
@@ -355,12 +327,6 @@ pub struct LegacyPersonaSwitchCheck {
     pub message: String,
 }
 
-/// Evaluates whether moving a VM to `zero` / `zero_inject` crosses the legacy-account guardrail.
-///
-/// Legacy threshold: account age >= `LEGACY_ACCOUNT_MIN_AGE_DAYS` (3 days) and previously
-/// running under an official preset (`official`, `official_full`, `official_303`, or inherited
-/// `official_full`). Returns `Some(check)` whenever the guard triggers (either blocked or
-/// explicitly confirmed override so callers can log/warn).
 pub fn check_legacy_persona_zero_switch(
     vm_id: &str,
     created_at_ms: Option<i64>,
@@ -411,7 +377,6 @@ pub fn check_legacy_persona_zero_switch(
     })
 }
 
-/// Parse an RFC3339 / ISO-8601 timestamp string or epoch ms number into epoch ms.
 pub fn parse_timestamp_ms(val: Option<&Value>) -> Option<i64> {
     let v = val?;
     if let Some(n) = v.as_i64() {
@@ -523,7 +488,6 @@ mod tests {
         assert_eq!(conflicts[0].peer_vm_id, "cf-0001");
         assert_eq!(conflicts[0].subnet, "192.0.2.0/24");
 
-        // Self-binding the same VM does not conflict with itself.
         let self_check = find_same_pool_subnet_conflicts(
             "pool_zero",
             "零注入池",
@@ -573,7 +537,6 @@ mod tests {
             build_subnet_cascade_alert("cf-safe", None, "198.18.0.0/24", &peers, false).is_none()
         );
 
-        // Policy-gated evaluation: requires >=2 bans in 24h, not dry_run, and FleetBreaker clear.
         let single_ban = evaluate_subnet_cascade_alert(
             "cf-0001",
             Some("px-a1"),
@@ -658,7 +621,6 @@ mod tests {
         assert!(!confirmed.blocked);
         assert!(confirmed.confirmed_override);
 
-        // Fresh account (<3 days) is allowed.
         assert!(
             check_legacy_persona_zero_switch(
                 "cf-new",
@@ -671,13 +633,11 @@ mod tests {
             .is_none()
         );
 
-        // Already-zero account stays allowed.
         assert!(
             check_legacy_persona_zero_switch("cf-zero", old_created, now_ms, "zero", true, false)
                 .is_none()
         );
 
-        // Switching to official_full is allowed.
         assert!(
             check_legacy_persona_zero_switch(
                 "cf-old",
@@ -690,7 +650,6 @@ mod tests {
             .is_none()
         );
 
-        // Timestamp helper (2026-12-14T03:30:00Z)
         assert_eq!(
             parse_timestamp_ms(Some(&json!("2026-12-14T03:30:00Z"))),
             Some(1_797_219_000_000)

@@ -1,17 +1,3 @@
-//! Server-sent events infrastructure for the panel (data sources are wired by later packages).
-//!
-//! * [`PanelStreams`] — the `panelStreams` registry (`server.mjs:2589-2600,2756-2763`): every
-//!   `/api/panel/pool/stream`, `/api/panel/scheduler/events` and any `/api/panel/*` request with
-//!   `Accept: text/event-stream` is registered; [`PanelStreams::close_all`] ends them on handover
-//!   or shutdown so the browser reconnects to the new leader.
-//! * [`EventHub`] — replayable broadcast with `epoch:seq` cursors (`?after=` / `Last-Event-ID`),
-//!   same validation as `scheduler-core::events::EventRingBuffer::subscribe` (409 `snapshot_required`
-//!   on a foreign epoch, a cursor ahead of the ring, or one evicted from it).
-//! * [`VisibleSetCache`] — the 5-second per-tenant visible-slot cache of
-//!   `pool-seat-stream.mjs:82-97` (256 entries, expired entries swept first).
-//! * [`sse_response`] — the streaming body: optional preamble, frames, `: <comment>` heartbeats,
-//!   ends on source end, client disconnect, or `close_all`.
-
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use http::{HeaderValue, StatusCode, header};
@@ -22,9 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
-// ------------------------------------------------------------------------------------ registry
-
-/// Registry of open panel streams.
 #[derive(Debug)]
 pub struct PanelStreams {
     generation: watch::Sender<u64>,
@@ -37,7 +20,6 @@ impl Default for PanelStreams {
     }
 }
 
-/// Held by one open stream; dropping it unregisters the stream.
 #[derive(Debug)]
 pub struct StreamTicket {
     rx: watch::Receiver<u64>,
@@ -46,7 +28,6 @@ pub struct StreamTicket {
 }
 
 impl StreamTicket {
-    /// Resolves once [`PanelStreams::close_all`] runs after this stream registered.
     pub async fn closed(&mut self) {
         loop {
             if *self.rx.borrow_and_update() != self.start {
@@ -86,7 +67,6 @@ impl PanelStreams {
         }
     }
 
-    /// `endPanelStreams()`.
     pub fn close_all(&self) {
         self.generation.send_modify(|g| *g += 1);
     }
@@ -96,7 +76,6 @@ impl PanelStreams {
     }
 }
 
-/// Requests that count as panel streams (`server.mjs:2756-2760`).
 pub fn is_panel_stream_request(path: &str, accept: &str) -> bool {
     path == "/api/panel/pool/stream"
         || path == "/api/panel/scheduler/events"
@@ -104,9 +83,6 @@ pub fn is_panel_stream_request(path: &str, accept: &str) -> bool {
         || (path.starts_with("/api/panel/") && accept.contains("text/event-stream"))
 }
 
-// ------------------------------------------------------------------------------------ frames
-
-/// One SSE frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SseFrame {
     Event {
@@ -114,7 +90,6 @@ pub enum SseFrame {
         event: Option<String>,
         data: String,
     },
-    /// `: <text>\n\n`.
     Comment(String),
 }
 
@@ -154,23 +129,14 @@ impl SseFrame {
     }
 }
 
-/// Options for [`sse_response`].
 #[derive(Clone)]
 pub struct SseOptions {
-    /// Written first (`: connected` for scheduler events; none for pool/stream).
     pub preamble: Option<String>,
-    /// Heartbeat period and comment text (`ping` every 15 s for pool/stream, `keep-alive` for events).
     pub heartbeat: Duration,
     pub heartbeat_comment: String,
-    /// Optional per-frame send deadline for slow consumers; when exceeded, the stream emits
-    /// `timeout_frame` (best-effort non-blocking) and closes so the connection cannot stall.
     pub send_timeout: Option<Duration>,
-    /// Optional frame attempted (non-blocking) when `send_timeout` expires before closing.
     pub timeout_frame: Option<SseFrame>,
-    /// Optional callback invoked when a slow consumer exceeds `send_timeout`.
     pub on_send_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Optional revocation/abort signal (`true` = terminate immediately, interrupting in-flight
-    /// slow sends and discarding any buffered frames not yet flushed to the client).
     pub abort_rx: Option<watch::Receiver<bool>>,
 }
 
@@ -254,7 +220,6 @@ async fn send_sse_bytes(
     }
 }
 
-/// Build a streaming `text/event-stream` response (`writeSSEHeaders`, respond.mjs:510-524).
 pub fn sse_response<S>(
     mut ticket: StreamTicket,
     frames: S,
@@ -319,8 +284,6 @@ where
     )))
 }
 
-/// A stream whose chunks are already SSE-encoded (the pool hub writes its own frames and pings);
-/// ends on source end, client disconnect, or [`PanelStreams::close_all`].
 pub fn sse_raw_response<S>(mut ticket: StreamTicket, chunks: S) -> axum::response::Response
 where
     S: Stream<Item = Bytes> + Send + 'static,
@@ -347,8 +310,6 @@ where
     sse_headers(axum::body::Body::from_stream(tokio_stream_from(rx)))
 }
 
-/// Any other panel response registered as a stream (`Accept: text/event-stream`): its body ends
-/// on [`PanelStreams::close_all`] (`res.end()` in `endPanelStreams`).
 pub fn guard_body(mut ticket: StreamTicket, body: axum::body::Body) -> axum::body::Body {
     let mut data = body.into_data_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, axum::Error>>(16);
@@ -372,7 +333,6 @@ pub fn guard_body(mut ticket: StreamTicket, body: axum::body::Body) -> axum::bod
     axum::body::Body::from_stream(tokio_stream_from(rx))
 }
 
-/// `writeSSEHeaders(res)` (respond.mjs:510-524).
 fn sse_headers(body: axum::body::Body) -> axum::response::Response {
     let mut res = axum::response::Response::new(body);
     *res.status_mut() = StatusCode::OK;
@@ -408,12 +368,8 @@ fn tokio_stream_from_abortable<T: Send + 'static>(
     })
 }
 
-// ------------------------------------------------------------------------------------ hub
-
-/// A published event.
 #[derive(Debug)]
 pub struct HubEvent<T> {
-    /// `"<epoch>:<seq>"`.
     pub cursor: String,
     pub epoch: String,
     pub seq: u64,
@@ -431,7 +387,6 @@ impl<T> Clone for HubEvent<T> {
     }
 }
 
-/// 409 `snapshot_required` details (`scheduler-pools-routes.mjs:2387-2397`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRequired {
     pub message: String,
@@ -441,7 +396,6 @@ pub struct SnapshotRequired {
 }
 
 impl SnapshotRequired {
-    /// The panel's 409 body.
     pub fn body(&self) -> serde_json::Value {
         serde_json::json!({
             "ok": false,
@@ -462,7 +416,6 @@ struct Ring<T> {
     buffer: VecDeque<HubEvent<T>>,
 }
 
-/// Replayable broadcast hub.
 pub struct EventHub<T> {
     capacity: usize,
     ring: Mutex<Ring<T>>,
@@ -484,7 +437,6 @@ impl<T: Send + Sync + 'static> EventHub<T> {
         }
     }
 
-    /// New epoch: cursors from the old one become invalid.
     pub fn set_epoch(&self, epoch: impl Into<String>) {
         let epoch = epoch.into();
         let mut g = self.ring.lock();
@@ -523,7 +475,6 @@ impl<T: Send + Sync + 'static> EventHub<T> {
         ev
     }
 
-    /// Validate `after` and return `(replay, live receiver)`.
     #[allow(clippy::type_complexity)]
     pub fn subscribe(
         &self,
@@ -572,8 +523,6 @@ impl<T: Send + Sync + 'static> EventHub<T> {
         Ok((replay, self.tx.subscribe()))
     }
 
-    /// Replay + live events as one stream, each rendered by `render` (return `None` to skip, e.g. a
-    /// tenant filter or `?pool_id=`). A lagging subscriber gets one `snapshot_required` event and ends.
     pub fn stream<F>(
         &self,
         after: Option<&str>,
@@ -590,7 +539,6 @@ impl<T: Send + Sync + 'static> EventHub<T> {
         })
     }
 
-    /// [`Self::stream`] with a custom frame for a lagging subscriber.
     pub fn stream_with_lag<F, L>(
         &self,
         after: Option<&str>,
@@ -635,13 +583,10 @@ impl<T: Send + Sync + 'static> EventHub<T> {
     }
 }
 
-// ------------------------------------------------------------------------------------ tenants
-
 pub const TENANT_VISIBLE_VM_CACHE_TTL_MS: i64 = 5_000;
 
 type VisibleEntries = HashMap<String, (Arc<HashSet<String>>, i64)>;
 
-/// Per-tenant visible-slot cache (`resolveSubscriberVisible`).
 #[derive(Default)]
 pub struct VisibleSetCache {
     entries: Mutex<VisibleEntries>,
@@ -652,7 +597,6 @@ impl VisibleSetCache {
         Self::default()
     }
 
-    /// Cached set for `key`, computing it with `load` when missing or expired.
     pub fn get_or_load(
         &self,
         key: &str,
@@ -679,7 +623,6 @@ impl VisibleSetCache {
     }
 }
 
-/// `scopeByVisible(byVm, visible)`: keep only the keys a tenant may see (`None` = everything).
 pub fn scope_by_visible(
     by_vm: &serde_json::Map<String, serde_json::Value>,
     visible: Option<&HashSet<String>>,

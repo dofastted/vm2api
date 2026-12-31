@@ -1,5 +1,3 @@
-//! Route table: 密钥（API Key + 集成 token） (14 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

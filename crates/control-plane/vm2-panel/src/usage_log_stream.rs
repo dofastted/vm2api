@@ -1,21 +1,3 @@
-//! Real-time usage-logs SSE hub (`GET /api/panel/usage-logs/stream`).
-//!
-//! Architecture (audit §4):
-//! - Single publisher task batches incoming committed `request_id`s by **50 ms or 64 IDs** and
-//!   hydrates each batch ONCE from PostgreSQL (`usage_logs` + `request_attempts` + `api_keys`
-//!   owners + `logview::lookup_names` + `logview::load_tool_continuations`), sharing both PG
-//!   queries and pre-serialized single-row JSON across all subscribers.
-//! - Bounded per-process event ring (default 2,000 events + 120 s age cap + 16 MiB byte cap)
-//!   with opaque `<epoch>:<seq>` cursors (`?after=` taking precedence over `Last-Event-ID`).
-//! - Pre-header invalid/stale/evicted/ahead cursors return HTTP 409 `{"ok":false,"code":"snapshot_required",...}`.
-//! - Mid-stream lag or epoch reset emits `event: snapshot_required` (`data: {"code":"snapshot_required"}`,
-//!   no `id:`) and closes the stream.
-//! - In-flight requests (`mark_inflight`) emit `event: log` with `inFlight: true` (projected via
-//!   `live_logs::live_entry_to_row`); PG commits emit `event: log` with `inFlight: false`
-//!   (projected via `logview::hydrate_with_names`, identical field-for-field to `GET /api/panel/usage-logs`).
-//! - Content-fingerprint deduplication suppresses duplicate hints/ZSET rescans while allowing
-//!   legitimate upserts (in-flight -> completed, late attempts, tool-continuation merges).
-
 use crate::live_logs::{LiveLogs, live_entry_to_row, normalize_live_raw_entry};
 use crate::logview;
 use crate::sse::{SnapshotRequired, SseFrame};
@@ -50,17 +32,10 @@ const DEFAULT_PENDING_MAX_ENTRIES: usize = 4_096;
 const DEFAULT_PENDING_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_INFLIGHT_TRACKER_MAX_ENTRIES: usize = 8_192;
 const DEFAULT_INFLIGHT_TRACKER_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Default safety cap on lightweight evicted-active tombstones (`request_id -> first_seq`)
-/// before triggering a coalesced epoch reset.
 pub const DEFAULT_EVICTED_ACTIVE_MAX_TOMBSTONES: usize = 65_536;
-/// Default per-SSE-connection cap on distinct learned `(alias, scope)` session pairs.
-/// Normal sessions correlate 1-to-1 or 1-to-few; 1,024 leaves generous headroom while keeping
-/// long-lived SSE memory strictly bounded.
 pub const DEFAULT_SESSION_ALIAS_MAX_ENTRIES: usize = 1_024;
-/// Default per-SSE-connection byte cap on learned session aliases (`clients` + `outbound`).
 pub const DEFAULT_SESSION_ALIAS_MAX_BYTES: usize = 256 * 1024;
 
-/// Tuning parameters for [`UsageLogStreamHub`].
 #[derive(Clone, Debug)]
 pub struct UsageLogStreamConfig {
     pub ring_capacity: usize,
@@ -112,8 +87,6 @@ impl Default for UsageLogStreamConfig {
     }
 }
 
-/// Metrics counters exposed via [`UsageLogStreamHub::metrics_snapshot`] and
-/// `GET /api/panel/database/metrics`.
 #[derive(Default)]
 pub struct UsageLogStreamMetrics {
     pub published_events: AtomicU64,
@@ -171,7 +144,6 @@ impl UsageLogStreamMetrics {
     }
 }
 
-/// One hydrated log row ready for SSE delivery and replay.
 #[derive(Clone, Debug)]
 pub struct UsageLogStreamEvent {
     pub request_id: String,
@@ -179,17 +151,10 @@ pub struct UsageLogStreamEvent {
     pub in_flight: bool,
     pub created_at_ms: i64,
     pub row_id: String,
-    /// Enriched raw row (exact shape produced by `ec::enrich_log_row` or `normalize_live_raw_entry`),
-    /// used to evaluate any subscriber's filter predicates without re-querying PG.
     pub raw_row: Arc<Value>,
-    /// Authoritative `api_keys.user_id` owner at publish time (for tenant ownership checks).
     pub api_key_owner: Option<String>,
-    /// Display `keyName` embedded in `projected_json` at publish time (enables zero-parse replay
-    /// fast path when key display name is unchanged).
     pub published_key_name: Option<String>,
-    /// Pre-serialized single-row JSON matching `GET /api/panel/usage-logs` `logs[]` item.
     pub projected_json: Arc<String>,
-    /// Approximate memory footprint in bytes for bounded ring accounting.
     pub approx_bytes: usize,
 }
 
@@ -202,7 +167,6 @@ impl UsageLogStreamEvent {
     }
 }
 
-/// Sequenced item inside the event ring.
 #[derive(Clone, Debug)]
 pub struct PublishedLogEvent {
     pub cursor: String,
@@ -221,9 +185,6 @@ impl PublishedLogEvent {
         }
     }
 
-    /// Emit an SSE `log` frame for replay, re-projecting `keyName` against current `api_keys`
-    /// state so renamed or deleted keys match `GET /api/panel/usage-logs` field-for-field.
-    /// Zero JSON parsing when `key_names` is absent or the key's display name is unchanged.
     pub fn to_sse_frame_with_key_names(
         &self,
         key_names: Option<&HashMap<String, String>>,
@@ -257,14 +218,12 @@ impl PublishedLogEvent {
     }
 }
 
-/// Broadcast channel payload delivered to live subscribers.
 #[derive(Clone, Debug)]
 pub enum BroadcastItem {
     Event(PublishedLogEvent),
     SnapshotRequired,
 }
 
-/// Exact HTTP 409 body for pre-header `snapshot_required` rejections (strictly two fields).
 pub fn snapshot_required_409_body(_err: &SnapshotRequired) -> Value {
     json!({
         "ok": false,
@@ -272,7 +231,6 @@ pub fn snapshot_required_409_body(_err: &SnapshotRequired) -> Value {
     })
 }
 
-/// Exact mid-stream SSE frame when a subscriber lags or the server resets the epoch (no `id:`).
 pub fn snapshot_required_sse_frame() -> SseFrame {
     SseFrame::Event {
         id: None,
@@ -281,8 +239,6 @@ pub fn snapshot_required_sse_frame() -> SseFrame {
     }
 }
 
-/// Exact mid-stream SSE frame emitted when a previously-delivered in-flight row finishes into a
-/// terminal state that is muted or no longer matches the subscriber's filter.
 pub fn log_remove_sse_frame(cursor: &str, request_id: &str) -> SseFrame {
     SseFrame::Event {
         id: Some(cursor.to_owned()),
@@ -295,8 +251,6 @@ pub fn log_remove_sse_frame(cursor: &str, request_id: &str) -> SseFrame {
     }
 }
 
-/// Parse `?after=` (taking precedence when non-empty) else `Last-Event-ID`, matching
-/// `P/streams.rs::scheduler_events_params`.
 pub fn usage_logs_stream_after(search: &str, last_event_id: &str) -> Option<String> {
     let q = search.strip_prefix('?').unwrap_or(search);
     let raw_after = url::form_urlencoded::parse(q.as_bytes())
@@ -308,10 +262,6 @@ pub fn usage_logs_stream_after(search: &str, last_event_id: &str) -> Option<Stri
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-// ------------------------------------------------------------------------------ compiled filter
-
-/// Compiled stream filter delegating directly to `vm2_store::usage_logs_view::Built` so SSE
-/// filtering shares one single source of truth with `GET /api/panel/usage-logs` SQL + `keep()`.
 pub struct CompiledStreamFilter {
     pub owner_user_id: Option<String>,
     built: Built,
@@ -319,33 +269,21 @@ pub struct CompiledStreamFilter {
     session_alias_max_bytes: usize,
 }
 
-/// How [`CompiledStreamFilter::matches`] evaluates `api_key_id` tenant ownership.
-///
-/// Never uses `Option` so callers cannot accidentally fall back to publish-time ownership when a
-/// PG lookup errors (fail-closed tenant isolation).
+/// Avoids `Option` so PG lookup failures cannot fall back to publish-time ownership (fail-closed).
 #[derive(Clone, Copy, Debug)]
 pub enum KeyOwnerCheck<'a> {
-    /// Authoritative current owners from PG (`SELECT id, user_id FROM api_keys WHERE deleted_at IS NULL`).
     /// NEVER falls back to publish-time `ev.api_key_owner`.
     Authoritative(&'a HashMap<String, String>),
-    /// Trust `ev.api_key_owner` populated by the publisher from PG (which itself fails closed to
-    /// `None` whenever owner lookup fails or times out).
     PublishTime,
-    /// Fail-closed: deny all rows that rely solely on `api_key_id` ownership.
     FailClosed,
 }
 
 impl CompiledStreamFilter {
-    /// Compile `filters` (from `usage_log_filters`) with `default_muted` via `build_filter`.
-    /// Explicitly ignores `limit`, `cursor_created_at`, and `cursor_id`.
     pub fn compile(fl: &Map<String, Value>, default_muted: &[String]) -> Self {
         let sessions = SessionFilter::from_filters(fl);
         Self::compile_with_sessions(fl, default_muted, &sessions)
     }
 
-    /// Compile `filters` with a pre-resolved tenant-scoped [`SessionFilter`] (matching
-    /// `handlers/logs.rs::session_context` so SSE and `GET /api/panel/usage-logs` share identical
-    /// dual-side session correlation) using default SSE alias caps.
     pub fn compile_with_sessions(
         fl: &Map<String, Value>,
         default_muted: &[String],
@@ -360,8 +298,6 @@ impl CompiledStreamFilter {
         )
     }
 
-    /// Compile `filters` with a pre-resolved [`SessionFilter`] and explicit per-connection
-    /// session alias entry/byte caps.
     pub fn compile_with_sessions_and_limits(
         fl: &Map<String, Value>,
         default_muted: &[String],
@@ -379,32 +315,24 @@ impl CompiledStreamFilter {
         }
     }
 
-    /// Whether this filter has an active dual-side session predicate.
     pub fn session_filter_active(&self) -> bool {
         self.built.session_filter_active()
     }
 
-    /// Current learned `(alias_entries, alias_approx_bytes)` on this stream filter.
     pub fn session_alias_stats(&self) -> (usize, usize) {
         self.built.session_alias_stats()
     }
 
-    /// Configured `(max_entries, max_bytes)` for learned session aliases on this stream filter.
     pub fn session_alias_limits(&self) -> (usize, usize) {
         (self.session_alias_max_entries, self.session_alias_max_bytes)
     }
 
-    /// Returns `true` when `ev` belongs directly to `self.owner_user_id` via `user_id` or
-    /// `vm_owner_user_id` (without needing an `api_keys` ownership lookup).
     pub fn is_directly_owned(&self, ev: &UsageLogStreamEvent) -> bool {
         self.built
             .is_directly_owned(ev.raw_row.as_ref(), ev.in_flight)
     }
 
-    /// Learn a tenant-scoped `(session_id, outbound_session_id)` alias pair when `ev` belongs to
-    /// the subscriber's owner scope, strictly respecting per-connection entry and byte caps.
-    /// Returns `false` (without mutating the alias maps) if adding a new pair would exceed limits
-    /// so the caller can fail closed via `snapshot_required` without dropping or leaking rows.
+    /// Returns `false` without mutating maps if caps would be exceeded (caller fails closed via `snapshot_required`).
     #[must_use]
     pub fn learn_session_if_owned(
         &mut self,
@@ -439,7 +367,6 @@ impl CompiledStreamFilter {
         )
     }
 
-    /// Evaluate whether `ev` is visible and matches all filters using `Built::matches_row`.
     pub fn matches(&self, ev: &UsageLogStreamEvent, key_owners: KeyOwnerCheck<'_>) -> bool {
         let owner = self.owner_user_id.as_deref();
         self.built
@@ -457,8 +384,6 @@ impl CompiledStreamFilter {
             })
     }
 }
-
-// ------------------------------------------------------------------------------ bounded ring & dedup
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -488,8 +413,6 @@ struct DedupState {
 }
 
 impl DedupState {
-    /// Returns `Some(next_version)` if the event should be published, or `None` if it is a
-    /// duplicate or stale regression (e.g., late in-flight event after a committed row).
     fn accept(&mut self, request_id: &str, in_flight: bool, projected_json: &str) -> Option<u64> {
         let hash = fnv1a_64(projected_json.as_bytes());
         let len = projected_json.len();
@@ -534,9 +457,6 @@ impl DedupState {
     }
 }
 
-/// Maximum distinct in-flight versions retained per active request before falling back to an
-/// evicted tombstone (prevents unbounded per-request memory growth while keeping exact
-/// intermediate filter-match reconstruction for normal requests).
 const MAX_VERSIONS_PER_INFLIGHT: usize = 32;
 
 #[derive(Clone)]
@@ -559,33 +479,20 @@ struct RingState {
     latest_seq: u64,
     total_bytes: usize,
     buffer: VecDeque<PublishedLogEvent>,
-    /// Separate from `buffer` so long-running in-flight requests whose start frames were evicted
-    /// from the bounded event ring can still trigger `log_remove` on cursor resume.
+    /// Separate from `buffer` so long-running in-flight rows evicted from the ring still emit `log_remove` on resume.
     active_inflight: IndexMap<String, TrackedInflight>,
     active_inflight_bytes: usize,
-    /// Transitions from in-flight -> terminal whose `finish_seq` is still inside the replayable
-    /// ring window (pruned once `finish_seq < oldest_ring_seq`).
     finished_inflight: VecDeque<FinishedInflight>,
     finished_inflight_bytes: usize,
-    /// Lightweight tombstones (`request_id -> first_seq`) for in-flight requests evicted from
-    /// `active_inflight` due to capacity or per-request version limit. Removed as soon as each
-    /// request finishes (`in_flight == false`), advancing `inflight_incomplete_until_seq` so
-    /// subsequent cursors recover cleanly instead of returning HTTP 409 forever.
+    /// Tombstones for evicted active in-flight rows; cleared on completion to advance
+    /// `inflight_incomplete_until_seq` so newer cursors recover instead of 409ing forever.
     evicted_active_inflight: IndexMap<String, u64>,
-    /// True only if `evicted_active_inflight` itself exceeded `MAX_EVICTED_ACTIVE_TOMBSTONES`.
     evicted_active_overflowed: bool,
-    /// Highest `finish_seq` of an evicted/untracked in-flight request whose completion is still
-    /// inside the replayable ring window; any cursor with `seq < inflight_incomplete_until_seq`
-    /// fails closed with HTTP 409, while cursors `>= inflight_incomplete_until_seq` succeed.
     inflight_incomplete_until_seq: u64,
-    /// Per-epoch key mutation watermark; zeroed on every epoch reset so new-epoch events do not
-    /// trigger spurious `api_keys` owner SELECTs.
+    /// Zeroed on epoch reset so new-epoch events do not trigger spurious `api_keys` owner SELECTs.
     last_key_mutation_seq: u64,
-    /// True after an epoch reset until either a new subscriber connects or a new event publishes;
-    /// coalesces burst queue-overflow resets into a single epoch rotation.
     reset_coalesce_active: bool,
-    /// Set when the worker skipped PG hydration while idle (no subscribers past ring window);
-    /// forces an epoch rotation before serving any subsequent cursor resume.
+    /// Forces an epoch rotation before cursor resume after events were skipped while idle.
     idle_gap: bool,
 }
 
@@ -648,7 +555,6 @@ impl RingState {
         let max_tombstones = cfg.evicted_active_max_tombstones.max(1);
         if ev.event.in_flight {
             if self.evicted_active_inflight.contains_key(req_id) {
-                // Already tombstoned as evicted; wait for terminal `!in_flight` to reclaim.
                 return;
             }
             let ev_bytes = ev.event.approx_bytes;
@@ -690,8 +596,7 @@ impl RingState {
                 }
             }
         } else if self.evicted_active_inflight.shift_remove(req_id).is_some() {
-            // The previously evicted in-flight request has now completed: cursors `< ev.seq`
-            // cannot prove whether they saw it in-flight, while cursors `>= ev.seq` are clean.
+            // Cursors `< ev.seq` cannot prove whether they saw this evicted in-flight row; `>= ev.seq` are clean.
             self.inflight_incomplete_until_seq = self.inflight_incomplete_until_seq.max(ev.seq);
         } else if let Some(tracked) = self.active_inflight.shift_remove(req_id) {
             self.active_inflight_bytes = self
@@ -747,8 +652,6 @@ impl RingState {
                 }
             }
         }
-        // Any finished in-flight transition whose `finish_seq` fell behind `oldest_ring_seq`
-        // can never be replayed by a valid cursor (cursors before `oldest - 1` return 409).
         if let Some(oldest) = self.buffer.front().map(|e| e.seq) {
             while let Some(front) = self.finished_inflight.front() {
                 if front.finish_seq < oldest {
@@ -797,10 +700,6 @@ impl RingState {
     }
 }
 
-// ------------------------------------------------------------------------------ ingest worker
-
-/// Typed row locator separating `usage_logs.request_id` from primary-key `usage_logs.id`
-/// (used when a committed row has `request_id IS NULL`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum LogRowLocator {
     RequestId(String),
@@ -862,12 +761,10 @@ fn approx_value_bytes(val: &Value) -> usize {
 struct PendingRecheck {
     attempts: u8,
     due_at: Instant,
-    /// `Some` ONLY for entries explicitly marked `_live_recent_only: true`.
     live_recent: Option<Value>,
     approx_bytes: usize,
 }
 
-/// Active subscription guard; keeps `active_subscribers` accurate on drop.
 pub struct SubscriberGuard {
     metrics: Arc<UsageLogStreamMetrics>,
     last_seen: Arc<AtomicI64>,
@@ -883,19 +780,14 @@ impl Drop for SubscriberGuard {
     }
 }
 
-/// Result of [`UsageLogStreamHub::subscribe`].
 pub struct UsageLogSubscription {
     pub replay: Vec<PublishedLogEvent>,
-    /// In-flight events published at or before the resumed `?after=` cursor that had not yet
-    /// transitioned to a terminal event at `<= after_seq`, so the subscriber can initialize its
-    /// `sent_inflight_ids` set without cross-tenant leaks.
     pub prior_inflight: Vec<PublishedLogEvent>,
     pub rx: broadcast::Receiver<BroadcastItem>,
     pub auth_rev_rx: watch::Receiver<u64>,
     pub guard: SubscriberGuard,
 }
 
-/// Shared per-process usage-logs SSE hub.
 pub struct UsageLogStreamHub {
     cfg: UsageLogStreamConfig,
     ring: Mutex<RingState>,
@@ -950,7 +842,6 @@ impl UsageLogStreamHub {
         hub
     }
 
-    /// Explicitly cancel the background batching/hydration worker.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.worker_handle.lock().take() {
@@ -958,8 +849,6 @@ impl UsageLogStreamHub {
         }
     }
 
-    /// Spawn the single background batching/hydration worker if a Tokio runtime is active and it
-    /// has not been started yet.
     pub fn ensure_worker_started(self: &Arc<Self>, store: Store, live: Arc<LiveLogs>) {
         if self.worker_started.load(Ordering::Acquire) {
             return;
@@ -1017,15 +906,10 @@ impl UsageLogStreamHub {
         (self.clock)()
     }
 
-    /// Wake active session streams to re-verify session/role validity immediately (e.g. after
-    /// `POST /api/panel/logout` or `/api/panel/users*` mutations).
     pub fn bump_auth_revision(&self) {
         self.auth_rev_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Record that an `api_keys` mutation occurred at the current ring sequence (scoped to the
-    /// current epoch) so any live tenant subscriber delivering an event published at or before
-    /// that seq re-verifies current key ownership against PG (fail-closed on error).
     pub fn notify_key_ownership_changed(&self) {
         let mut g = self.ring.lock();
         g.last_key_mutation_seq = g.last_key_mutation_seq.max(g.latest_seq);
@@ -1035,8 +919,6 @@ impl UsageLogStreamHub {
         self.ring.lock().last_key_mutation_seq
     }
 
-    /// Returns `true` when `(ev_epoch, ev_seq)` must re-verify `api_keys` ownership against PG.
-    /// Scoped per epoch so an epoch reset clears stale mutation watermarks from prior epochs.
     pub fn needs_key_owner_recheck(&self, ev_epoch: &str, ev_seq: u64) -> bool {
         let g = self.ring.lock();
         if g.epoch != ev_epoch {
@@ -1066,21 +948,14 @@ impl UsageLogStreamHub {
         rotated
     }
 
-    /// Rotate the hub epoch, clear the ring, zero per-epoch key mutation seq, and push
-    /// `snapshot_required` to every currently connected subscriber so clients re-fetch the
-    /// first page snapshot.
     pub fn reset_epoch(&self, reason: &str) -> String {
         self.reset_epoch_inner(reason, false)
     }
 
-    /// Coalesced epoch reset for burst queue-overflow paths: executes at most once until a new
-    /// event is published or a new subscriber connects, avoiding reset storms under backpressure.
     pub fn reset_epoch_coalesced(&self, reason: &str) -> String {
         self.reset_epoch_inner(reason, true)
     }
 
-    /// Notify that Redis Pub/Sub reconnected; if cross-process continuity could not be proven
-    /// (`gap_uncovered`), rotate epoch so clients resync cleanly.
     pub fn on_redis_reconnect(&self, gap_uncovered: bool) {
         self.metrics
             .redis_reconnects
@@ -1090,7 +965,6 @@ impl UsageLogStreamHub {
         }
     }
 
-    /// Validate `after` cursor and atomically snapshot `(replay, live rx)` under the ring lock.
     pub fn subscribe(
         &self,
         after: Option<&str>,
@@ -1183,8 +1057,7 @@ impl UsageLogStreamHub {
             .fetch_add(1, Ordering::SeqCst);
         self.last_subscriber_seen_ms.store(now_ms, Ordering::SeqCst);
         drop(g);
-        // Pair with `has_recent_subscribers_or_mark_idle`'s `SeqCst` fence so any concurrent
-        // producer write + interest check is linearly ordered with this subscribe + snapshot.
+        // Pairs with `has_recent_subscribers_or_mark_idle`'s `SeqCst` fence for linearizable subscribe + snapshot.
         std::sync::atomic::fence(Ordering::SeqCst);
         let guard = SubscriberGuard {
             metrics: Arc::clone(&self.metrics),
@@ -1200,8 +1073,6 @@ impl UsageLogStreamHub {
         })
     }
 
-    /// Non-blocking publish of one pre-hydrated event into the ring and broadcast channel.
-    /// Returns `Some(PublishedLogEvent)` if published, or `None` if suppressed by deduplication.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_event(
         &self,
@@ -1321,8 +1192,6 @@ impl UsageLogStreamHub {
     }
 
     #[cfg(test)]
-    /// Non-blocking enqueue of committed request IDs (from local PG commit callback or remote
-    /// Redis Pub/Sub hint / journal backfill). NEVER blocks PG flush.
     pub fn notify_committed_ids(
         &self,
         ids: Vec<String>,
@@ -1332,8 +1201,6 @@ impl UsageLogStreamHub {
         self.notify_committed_locators(ids, Vec::new(), from_remote, live_recent_fallbacks);
     }
 
-    /// Non-blocking enqueue of committed `request_id` and primary-key `row_id` locators (for rows
-    /// written with `request_id IS NULL`). NEVER blocks PG flush.
     pub fn notify_committed_locators(
         &self,
         request_ids: Vec<String>,
@@ -1368,7 +1235,6 @@ impl UsageLogStreamHub {
         }
     }
 
-    /// Non-blocking enqueue of an in-flight request update (from local `mark_inflight`).
     pub fn notify_inflight(&self, request_id: String, raw_entry: Value, now_ms: i64) {
         if request_id.is_empty() {
             return;
@@ -1387,7 +1253,6 @@ impl UsageLogStreamHub {
         }
     }
 
-    /// Non-blocking enqueue of a non-persisted terminal `record_live_recent` summary.
     pub fn notify_live_recent(&self, request_id: String, raw_entry: Value, now_ms: i64) {
         if request_id.is_empty() {
             return;
@@ -1406,7 +1271,6 @@ impl UsageLogStreamHub {
         }
     }
 
-    /// Flush any pending batched IDs in the background worker (primarily for deterministic tests).
     pub async fn flush_pending(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.ingest_tx.send(IngestMsg::FlushNow(tx)).await.is_ok() {
@@ -1414,8 +1278,6 @@ impl UsageLogStreamHub {
         }
     }
 
-    /// Returns `true` when at least one SSE subscriber is currently connected OR one disconnected
-    /// within `ring_max_age_ms` (so its `?after=` cursor can still resume without a gap).
     pub fn has_recent_subscribers(&self, now_ms: i64) -> bool {
         if self.subscriber_count() > 0 {
             return true;
@@ -1424,13 +1286,8 @@ impl UsageLogStreamHub {
         last > 0 && now_ms.saturating_sub(last) <= self.cfg.ring_max_age_ms
     }
 
-    /// Synchronized check-or-mark-idle paired with [`Self::subscribe`]:
-    /// - Executes a `SeqCst` fence before reading subscriber state so prior producer writes
-    ///   (e.g. `GatewayLogSink.inflight.insert`) are globally visible first.
-    /// - Returns `true` when a subscriber is active or within `ring_max_age_ms`.
-    /// - On the transition to idle, acquires `ring.lock()` and re-checks `has_recent_subscribers`
-    ///   so a concurrent `subscribe()` can never have its cleared `idle_gap` clobbered back to
-    ///   `true`. Subsequent idle checks stay lock-free via `idle_gap_hint`.
+    /// Pairs `SeqCst` fence with `subscribe()`; re-checks under `ring.lock()` on idle transition
+    /// so a concurrent `subscribe()` cannot have its cleared `idle_gap` clobbered.
     pub fn has_recent_subscribers_or_mark_idle(&self) -> bool {
         self.has_recent_subscribers_or_mark_idle_at((self.clock)())
     }
@@ -1452,9 +1309,6 @@ impl UsageLogStreamHub {
         false
     }
 
-    /// Record that events were skipped while no recent subscribers existed so the next
-    /// `subscribe()` rotates the epoch before serving any resumed cursor.
-    /// Serializes with `subscribe()` under `ring.lock()` and stays lock-free once marked.
     pub fn mark_idle_gap(&self) {
         let _ = self.has_recent_subscribers_or_mark_idle();
     }
@@ -1764,8 +1618,6 @@ impl UsageLogStreamHub {
                     }
                 },
                 None => {
-                    // Deadline fired: flush in two-phase order (inflight -> recent -> committed),
-                    // then process any due PG rechecks.
                     let now_inst = Instant::now();
                     if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         if !pending_inflight.is_empty() {
@@ -2147,7 +1999,7 @@ impl UsageLogStreamHub {
                             )
                             .await;
                         } else {
-                            // Never emit a fake terminal frame for normal PG-bound rows!
+                            // Never emit a fake terminal frame for normal PG-bound rows.
                             self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
                             need_reset = true;
                         }
@@ -2191,8 +2043,6 @@ impl UsageLogStreamHub {
     }
 
     #[cfg(test)]
-    /// Hydrate `request_ids` from PG using the EXACT same projection pipeline as
-    /// `GET /api/panel/usage-logs` (`P/handlers/logs.rs::list_batch`) and publish each row.
     pub async fn hydrate_and_publish_pg_ids(
         &self,
         store: &Store,
@@ -2402,7 +2252,6 @@ impl UsageLogStreamHub {
     }
 }
 
-/// Event provenance for metrics accounting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishSource {
     Inflight,

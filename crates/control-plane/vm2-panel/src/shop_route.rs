@@ -1,7 +1,3 @@
-//! CRAG shop route classification, ported from `src/lib/admin/crag-shop.mjs:23-28,115-169`
-//! (`cragShopRoute`, `geminiCragShopRoute`, `isCragShopPath`, `isGeminiCragShopPath`,
-//! `isCragDeviceShopPath`). Used by the ACL and by the auth layer (buyer sessions).
-
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -23,22 +19,18 @@ static GEMINI_ORDER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     .expect("gemini order path regex")
 });
 
-/// `isCragShopPath`.
 pub fn is_crag_shop_path(pathname: &str) -> bool {
     pathname == ROOT || pathname.starts_with("/api/panel/crag-shop/")
 }
 
-/// `isGeminiCragShopPath`.
 pub fn is_gemini_crag_shop_path(pathname: &str) -> bool {
     pathname == GEMINI_ROOT || pathname.starts_with("/api/panel/gemini/crag-shop/")
 }
 
-/// `isCragDeviceShopPath`.
 pub fn is_crag_device_shop_path(pathname: &str) -> bool {
     pathname.starts_with("/api/panel/crag-shop/device/")
 }
 
-/// `geminiCragShopRoute(method, pathname)`; `method` must already be the request method string.
 pub fn gemini_crag_shop_route(method: &str, pathname: &str) -> Option<&'static str> {
     if method == "GET" && pathname == "/api/panel/gemini/crag-shop/plans" {
         return Some("plans");
@@ -70,7 +62,6 @@ pub fn gemini_crag_shop_route(method: &str, pathname: &str) -> Option<&'static s
     }
 }
 
-/// `cragShopRoute(method, pathname)`.
 pub fn crag_shop_route(method: &str, pathname: &str) -> Option<&'static str> {
     let device = is_crag_device_shop_path(pathname);
     let root = if device { DEVICE_ROOT } else { ROOT };

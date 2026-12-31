@@ -1,7 +1,3 @@
-//! RFC 4226 (HOTP) / RFC 6238 (TOTP), a port of `src/lib/core/totp.mjs` (lines 11-197, 249-260:
-//! `normalizeSecret`, `decodeSecret`, `encodeSecret`, `generateSecret`, `hotp`, `counterFor`,
-//! `generateCode`, `matchCounter`, `validate`, `timeRemaining`, `buildOtpauthUri`).
-
 use crate::jscompat_local::{encode_uri_component, form_urlencode, random_bytes, timing_safe_eq};
 use hmac::{Hmac, Mac};
 
@@ -28,7 +24,6 @@ impl Algorithm {
     }
 }
 
-/// `TotpError` (`code` + message).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TotpError {
     pub code: &'static str,
@@ -53,7 +48,6 @@ fn invalid_secret(detail: Option<String>) -> TotpError {
     }
 }
 
-/// `parseAlgorithm(value)`.
 pub fn parse_algorithm(value: Option<&str>) -> Result<Algorithm, TotpError> {
     let raw = value.unwrap_or("");
     let name = crate::jscompat_local::js_trim(raw).to_uppercase();
@@ -71,7 +65,6 @@ pub fn parse_algorithm(value: Option<&str>) -> Result<Algorithm, TotpError> {
     }
 }
 
-/// Options as accepted by `normalizeOptions` (JS numbers; validated on use).
 #[derive(Clone, Debug, Default)]
 pub struct TotpOptions {
     pub digits: Option<f64>,
@@ -92,7 +85,6 @@ fn is_integer(v: f64) -> bool {
     v.is_finite() && v.fract() == 0.0
 }
 
-/// `normalizeOptions(opts)`.
 pub fn normalize_options(opts: &TotpOptions) -> Result<Normalized, TotpError> {
     let digits = opts.digits.unwrap_or(f64::from(DEFAULT_DIGITS));
     let period = opts.period.unwrap_or(DEFAULT_PERIOD as f64);
@@ -123,7 +115,6 @@ pub fn normalize_options(opts: &TotpOptions) -> Result<Normalized, TotpError> {
     })
 }
 
-/// `normalizeSecret(secret)`: strips space, dash, `=`, tab, CR, LF; upper-cases a-z.
 pub fn normalize_secret(secret: &str) -> String {
     secret
         .chars()
@@ -132,7 +123,6 @@ pub fn normalize_secret(secret: &str) -> String {
         .collect()
 }
 
-/// `decodeSecret(secret)`.
 pub fn decode_secret(secret: &str) -> Result<Vec<u8>, TotpError> {
     let norm = normalize_secret(secret);
     if norm.is_empty() {
@@ -151,7 +141,7 @@ pub fn decode_secret(secret: &str) -> Result<Vec<u8>, TotpError> {
                 serde_json::to_string(&ch.to_string()).unwrap_or_default()
             ))));
         };
-        // JS: `value = (value << 5) | idx` on int32; only the low bits are ever read back.
+        // Only the low bits are read back; overflow matches 32-bit shift behavior.
         value = (value << 5) | idx as u32;
         bits += 5;
         if bits >= 8 {
@@ -168,7 +158,6 @@ pub fn decode_secret(secret: &str) -> Result<Vec<u8>, TotpError> {
     Ok(bytes)
 }
 
-/// `encodeSecret(key)`: unpadded base32.
 pub fn encode_secret(key: &[u8]) -> String {
     let mut out = String::with_capacity(key.len().div_ceil(5) * 8);
     let mut bits = 0u32;
@@ -187,7 +176,6 @@ pub fn encode_secret(key: &[u8]) -> String {
     out
 }
 
-/// `generateSecret(bytes = 20)`.
 pub fn generate_secret() -> String {
     encode_secret(&random_bytes::<20>())
 }
@@ -212,7 +200,6 @@ fn hmac_digest(algorithm: Algorithm, key: &[u8], msg: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `hotp(key, counter, digits, algorithm)`.
 pub fn hotp(key: &[u8], counter: u64, digits: u32, algorithm: Algorithm) -> String {
     let sum = hmac_digest(algorithm, key, &counter.to_be_bytes());
     let offset = (sum[sum.len() - 1] & 0x0f) as usize;
@@ -228,14 +215,11 @@ pub fn hotp(key: &[u8], counter: u64, digits: u32, algorithm: Algorithm) -> Stri
     )
 }
 
-/// `counterFor(at, period)`: `None` for a negative step (JS then throws in `hotp`).
 pub fn counter_for(at_ms: i64, period: u64) -> i64 {
     let seconds = at_ms.div_euclid(1000);
     seconds.div_euclid(period.max(1) as i64)
 }
 
-/// `matchCounter(code, secret, at, opts)`: the matching time step, or `None`.
-/// `code` is the JS value already stringified (`String(code ?? '')`).
 pub fn match_counter(
     code: &str,
     secret: &str,
@@ -264,7 +248,6 @@ pub fn match_counter(
     Ok(None)
 }
 
-/// `buildOtpauthUri({ secret, issuer, account, ...opts })`.
 pub fn build_otpauth_uri(
     secret: &str,
     issuer: &str,

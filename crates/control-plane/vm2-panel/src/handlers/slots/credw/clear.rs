@@ -1,8 +1,3 @@
-//! `POST /vms/:id/credential/clear` (panel-routes.mjs:7729-7944, local patch clear-credential):
-//! drop the account, keep the slot and its container exactly as they are so a new account can be
-//! imported into the same slot. The file removals and the vm.json rewrite run on the slot's queue
-//! (Node `withVmLock(vmPath)`); kernel / scheduler / tracker effects go through [`SlotCredRuntime`].
-
 use super::commit::CommitCtx;
 use super::{actor_of, commit_ctx, err, ok, seg4, vm_not_found};
 use crate::IntegrationTokenId;
@@ -22,14 +17,12 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::vm_file::Patch;
 
-/// `path.relative(project, file)` for a file under the project.
 fn rel(project: &Path, file: &Path) -> String {
     file.strip_prefix(project)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| file.to_string_lossy().into_owned())
 }
 
-/// The record transform of the clear (`patchVmRecord(project, id, record => ...)`).
 fn clear_record(record: &mut JsObject, now: i64) {
     let is_codex = vm2_slot::kind::is_codex_vm(&JsValue::Object(record.clone()));
     for k in ["email", "account_uuid", "org_uuid", "expires_at"] {
@@ -113,7 +106,6 @@ fn clear_record(record: &mut JsObject, now: i64) {
     let _ = vm2_slot::schedule_state::apply_unschedulable(record, "no_credential", None, now);
 }
 
-/// Strip the account from a `.claude.json` (`oauthAccount`, `userID`, `machineID`).
 fn scrub_claude_json(file: &Path) {
     let Ok(raw) = std::fs::read(file) else {
         return;
@@ -128,7 +120,6 @@ fn scrub_claude_json(file: &Path) {
     let _ = vm2_slot::vm_file::write_atomic_text(&file.to_string_lossy(), &text, Some(0o600));
 }
 
-/// `POST /api/panel/vms/:id/credential/clear`.
 pub async fn clear(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -268,9 +259,7 @@ pub(super) async fn clear_locked(
         }
     }
     rt.invalidate_live_credentials();
-    // The kernel still holds the old token in memory: stop it, then bring a credential-less kernel
-    // back so the slot matches an empty slot. For Codex slots, `host_wipe_credentials` already
-    // removed the account from the shared Codex kernel supervisor.
+    // Stop and restart the non-Codex kernel so it drops the old token from memory; Codex already wiped it.
     let mut kernel = json!({ "stopped": is_codex, "restarted": false, "error": null });
     if !is_codex {
         if !native {

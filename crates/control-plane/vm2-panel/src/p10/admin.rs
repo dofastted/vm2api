@@ -1,12 +1,3 @@
-//! The legacy `/admin/*` routes (admin only; the web console does not call them, the Node e2e
-//! suite and old scripts do) and `POST /api/panel/debug/cpu-profile`.
-//!
-//! Ports panel-routes.mjs:2778-2904 (routing, quota, vms, activate / deactivate, probe,
-//! probe-all, usage summary), :1864-1893 (`deactivateVmSlot` / `activateVmSlot`), :2398-2410
-//! (`oauthStatusWithWorker`), :12146-12191 (intercept rules, worker OAuth status / refresh) and
-//! panel-api.mjs:2098-2128 (`buildProbeAll`). The heavy parts (usage probe, worker health,
-//! account quota tracker, scheduler snapshot) are the [`super`] ports.
-
 use super::{P10Deps, ProbeFailure, deps};
 use crate::body::{read_finite_json_body, read_json_body, read_json_body_or_empty};
 use crate::handlers::RequestMeta;
@@ -65,7 +56,6 @@ macro_rules! deps_or_return {
     };
 }
 
-/// `{ error: { message } }` 404 of the legacy slot routes.
 fn vm_not_found() -> Response {
     json(
         StatusCode::NOT_FOUND,
@@ -73,7 +63,6 @@ fn vm_not_found() -> Response {
     )
 }
 
-/// `p.split('/')[3]` — the raw (undecoded) slot id segment.
 fn raw_id(meta: &RequestMeta) -> String {
     meta.path.split('/').nth(3).unwrap_or("").to_owned()
 }
@@ -87,15 +76,11 @@ fn io_failed(e: &std::io::Error) -> Response {
     crate::response::internal_error()
 }
 
-// ------------------------------------------------------------------------- intercept rules
-
-/// `GET /admin/intercept/rules` → `{ rules: reloadRules() }`.
 async fn rules_get(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     json(StatusCode::OK, &json!({ "rules": d.intercept.reload() }))
 }
 
-/// `PUT /admin/intercept/rules` (body: array or `{ rules }`, 256 KiB).
 async fn rules_put(State(state): State<PanelState>, body: Body) -> Response {
     let d = deps_or_return!(state);
     let body = match read_json_body(body, 256 * 1024).await {
@@ -122,7 +107,6 @@ async fn rules_put(State(state): State<PanelState>, body: Body) -> Response {
     )
 }
 
-/// `DELETE /admin/intercept/rules`.
 async fn rules_delete(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     if let Err(e) = d.intercept.clear() {
@@ -134,9 +118,6 @@ async fn rules_delete(State(state): State<PanelState>) -> Response {
     )
 }
 
-// ------------------------------------------------------------------------- quota / routing
-
-/// `GET /admin/quota` → `accountQuota.snapshot()`.
 async fn quota(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     json(StatusCode::OK, &d.accounts.snapshot().await)
@@ -150,7 +131,6 @@ fn routing_rt(
         .ok_or_else(|| Box::new(crate::p5::unavailable()))
 }
 
-/// `GET /admin/routing`: public routing, sticky stats (with sessions), pool snapshot, runtime rows.
 async fn routing_get(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let rt = match routing_rt(&d) {
@@ -171,8 +151,6 @@ async fn routing_get(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `PUT` / `POST /admin/routing`: `applyValidatedRoutingPatch` (the `PUT /api/panel/routing`
-/// implementation), answered with the legacy shape.
 async fn routing_put(State(state): State<PanelState>, body: Body) -> Response {
     let d = deps_or_return!(state);
     let rt = match routing_rt(&d) {
@@ -198,9 +176,6 @@ async fn routing_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-// ------------------------------------------------------------------------- slots
-
-/// `GET /admin/vms`.
 async fn vms_list(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let active = d.slots.active_vm_id();
@@ -225,7 +200,6 @@ async fn vms_list(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `GET /admin/vms/:id` (panel-routes.mjs:2820; missing from the inventory, DIFFERENCES P10-02).
 async fn vm_get(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -239,7 +213,6 @@ async fn vm_get(
     json(StatusCode::OK, &json!({ "vm": vm, "active": active }))
 }
 
-/// `activateVmSlot(id)`.
 async fn activate(d: &P10Deps, id: &str) -> Value {
     d.slots.set_active(id);
     let vm = d.slots.record(id).await.unwrap_or(Value::Null);
@@ -298,7 +271,6 @@ async fn activate(d: &P10Deps, id: &str) -> Value {
     json!({ "ok": true, "active_vm": id, "runtime": "docker-container", "kernel": "mixed-os-docker" })
 }
 
-/// `POST /admin/vms/:id/activate`.
 async fn vm_activate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -311,7 +283,6 @@ async fn vm_activate(
     json(StatusCode::OK, &activate(&d, &id).await)
 }
 
-/// `POST /admin/vms/:id/deactivate` (`deactivateVmSlot`).
 async fn vm_deactivate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -330,7 +301,6 @@ async fn vm_deactivate(
     )
 }
 
-/// `POST /admin/vms/:id/probe` (`hop` defaults to true).
 async fn vm_probe(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -345,7 +315,6 @@ async fn vm_probe(
         Ok(data) => {
             let mut o = Map::new();
             o.insert("vm_id".into(), json!(id));
-            // `account_uuid: result.data?.account_uuid` (undefined → omitted).
             if let Some(a) = data.get("account_uuid") {
                 o.insert("account_uuid".into(), a.clone());
             }
@@ -355,7 +324,6 @@ async fn vm_probe(
     }
 }
 
-/// `String(x)` of a JS value as `${err}` would print it (objects → `[object Object]`).
 fn js_string(v: &Value) -> String {
     match v {
         Value::Object(_) => "[object Object]".into(),
@@ -374,7 +342,6 @@ fn js_string(v: &Value) -> String {
     }
 }
 
-/// `POST /admin/vms/probe-all` (`hop` defaults to false; `buildProbeAll` with `force: true`).
 async fn vm_probe_all(State(state): State<PanelState>, body: Body) -> Response {
     let d = deps_or_return!(state);
     let body = read_json_body_or_empty(body, 4096).await;
@@ -385,7 +352,6 @@ async fn vm_probe_all(State(state): State<PanelState>, body: Body) -> Response {
         match d.probe.probe_one(&id, hop, true).await {
             Ok(data) => items.push(data),
             Err(f) => {
-                // `const err = one.body?.error || one`; `err?.message || err?.code || String(err || 'probe_failed')`.
                 let whole = json!({ "ok": false, "status": f.status, "body": f.body });
                 let err = f
                     .body
@@ -408,7 +374,6 @@ async fn vm_probe_all(State(state): State<PanelState>, body: Body) -> Response {
     )
 }
 
-/// `Number(x || 0)`.
 fn num_or0(v: Option<&Value>) -> f64 {
     match v {
         Some(x) if truthy(x) => to_number(x),
@@ -416,7 +381,6 @@ fn num_or0(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Math.max(0, ...xs)` (NaN poisons, like JS).
 fn js_max0(xs: impl Iterator<Item = f64>) -> f64 {
     let mut m = 0.0_f64;
     for x in xs {
@@ -437,7 +401,6 @@ fn util(a: &Value, window: &str) -> f64 {
     )
 }
 
-/// `s + (a.field || 0)` over the accounts.
 fn sum(accounts: &[Value], field: &str) -> Value {
     let mut s = 0.0;
     for a in accounts {
@@ -446,7 +409,6 @@ fn sum(accounts: &[Value], field: &str) -> Value {
     vm2_store::jscompat_local::number_value(s)
 }
 
-/// `GET /admin/usage/summary`.
 async fn usage_summary(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let snap = d.accounts.snapshot().await;
@@ -459,7 +421,6 @@ async fn usage_summary(State(state): State<PanelState>) -> Response {
     let max5 = js_max0(accounts.iter().map(|a| util(a, "5h")));
     let max7 = js_max0(accounts.iter().map(|a| util(a, "7d")));
     let ratio = snap.get("safety_ratio");
-    // `x >= undefined` is false; `x >= null` compares with 0.
     let ge = |x: f64| match ratio {
         None => false,
         Some(r) => x >= to_number(r),
@@ -491,9 +452,6 @@ async fn usage_summary(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &Value::Object(out))
 }
 
-// ------------------------------------------------------------------------- worker OAuth
-
-/// `GET /admin/vm/oauth` (`oauthStatusWithWorker()` for the active slot).
 async fn oauth_status(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let vm_id = d.slots.active_vm_id();
@@ -523,7 +481,6 @@ async fn oauth_status(State(state): State<PanelState>) -> Response {
     json(StatusCode::OK, &body)
 }
 
-/// `POST /admin/vm/oauth/refresh` (`vm_id` or the active slot).
 async fn oauth_refresh(State(state): State<PanelState>, body: Body) -> Response {
     let d = deps_or_return!(state);
     let body = read_json_body_or_empty(body, 4096).await;
@@ -549,10 +506,6 @@ async fn oauth_refresh(State(state): State<PanelState>, body: Body) -> Response 
     json(status, &data)
 }
 
-// ------------------------------------------------------------------------- cpu profile
-
-/// `POST /api/panel/debug/cpu-profile`: Node's inspector sampler of its main thread has no
-/// counterpart in vm2d (DIFFERENCES P10-01) → 410.
 async fn cpu_profile() -> Response {
     json(
         StatusCode::GONE,

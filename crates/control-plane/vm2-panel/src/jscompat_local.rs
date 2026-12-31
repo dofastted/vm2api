@@ -1,17 +1,12 @@
-//! JavaScript / Node semantics used by the panel port (local copy; merges into the shared vm2-jscompat crate).
-
-/// `String.prototype.trim()` whitespace: ECMAScript WhiteSpace + LineTerminator.
-/// Differs from Rust's `char::is_whitespace` on U+0085 (not trimmed by JS) and U+FEFF (trimmed by JS).
+/// ECMAScript whitespace: differs from `char::is_whitespace` on U+0085 (excluded) and U+FEFF (included).
 pub fn is_js_whitespace(c: char) -> bool {
     c == '\u{FEFF}' || (c != '\u{85}' && c.is_whitespace())
 }
 
-/// `String(x).trim()`.
 pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_whitespace)
 }
 
-/// `s.slice(0, n)` on UTF-16 code units, rounded down to a char boundary (never splits a char).
 pub fn js_slice_utf16(s: &str, n: usize) -> &str {
     let mut units = 0usize;
     for (idx, ch) in s.char_indices() {
@@ -24,7 +19,6 @@ pub fn js_slice_utf16(s: &str, n: usize) -> &str {
     s
 }
 
-/// `decodeURIComponent(s)`; `None` where JS throws `URIError`.
 pub fn decode_uri_component(s: &str) -> Option<String> {
     if !s.contains('%') {
         return Some(s.to_owned());
@@ -73,7 +67,6 @@ fn percent_encode_with(s: &str, keep: impl Fn(u8) -> bool, space_plus: bool) -> 
     out
 }
 
-/// `encodeURIComponent(s)`.
 pub fn encode_uri_component(s: &str) -> String {
     percent_encode_with(
         s,
@@ -88,7 +81,6 @@ pub fn encode_uri_component(s: &str) -> String {
     )
 }
 
-/// One `name=value` pair as serialized by `URLSearchParams.prototype.toString()`.
 pub fn form_urlencode(s: &str) -> String {
     percent_encode_with(
         s,
@@ -97,9 +89,6 @@ pub fn form_urlencode(s: &str) -> String {
     )
 }
 
-/// `Buffer.from(s, 'base64')`: Node's lenient decoder. Accepts both the standard and URL-safe
-/// alphabets, skips characters outside them, stops at the first `=`, and drops a dangling
-/// trailing sextet.
 pub fn node_base64_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let mut acc: u32 = 0;
@@ -124,7 +113,6 @@ pub fn node_base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// `Buffer.from(s, 'hex')`: decodes byte pairs up to the first invalid pair; an odd tail is dropped.
 pub fn node_hex_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -137,7 +125,6 @@ pub fn node_hex_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// `new Date(ms).toISOString()` for years 0000-9999.
 pub fn iso_from_ms(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let rem = ms.rem_euclid(86_400_000);
@@ -149,7 +136,6 @@ pub fn iso_from_ms(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{milli:03}Z")
 }
 
-/// Howard Hinnant's days-from-civil inverse.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -163,7 +149,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Wall-clock milliseconds since the Unix epoch (`Date.now()`).
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -171,14 +156,12 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Cryptographically secure random bytes.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
     getrandom::getrandom(&mut buf).expect("OS randomness unavailable");
     buf
 }
 
-/// Uniform random integer in `0..n` (`crypto.randomInt(n)`), rejection sampled.
 pub fn random_below(n: u32) -> u32 {
     assert!(n > 0);
     let zone = u32::MAX - (u32::MAX % n);
@@ -190,7 +173,6 @@ pub fn random_below(n: u32) -> u32 {
     }
 }
 
-/// RFC 4122 v4 UUID string (`crypto.randomUUID()`).
 pub fn random_uuid() -> String {
     let mut b = random_bytes::<16>();
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -206,7 +188,6 @@ pub fn random_uuid() -> String {
     )
 }
 
-/// JS truthiness of a JSON value (`undefined`/`null`/`false`/`0`/`NaN`/`''` are falsy).
 pub fn truthy(v: Option<&serde_json::Value>) -> bool {
     use serde_json::Value;
     match v {
@@ -218,7 +199,6 @@ pub fn truthy(v: Option<&serde_json::Value>) -> bool {
     }
 }
 
-/// `String(n)` for a JSON number.
 pub fn js_number_string(n: &serde_json::Number) -> String {
     if let Some(i) = n.as_i64() {
         return i.to_string();
@@ -229,7 +209,6 @@ pub fn js_number_string(n: &serde_json::Number) -> String {
     crate::config::js_number_to_string(n.as_f64().unwrap_or(f64::NAN))
 }
 
-/// `String(value)` for a JSON value (`undefined` -> `"undefined"`).
 pub fn js_string(v: Option<&serde_json::Value>) -> String {
     use serde_json::Value;
     match v {
@@ -250,7 +229,6 @@ pub fn js_string(v: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// `obj.a || obj.b || ... || ''` coerced with `String()`, as the Node handlers read body fields.
 pub fn body_field(body: &serde_json::Value, keys: &[&str]) -> String {
     for k in keys {
         let v = body.as_object().and_then(|o| o.get(*k));
@@ -261,13 +239,11 @@ pub fn body_field(body: &serde_json::Value, keys: &[&str]) -> String {
     String::new()
 }
 
-/// Constant-time byte comparison that, like Node's `timingSafeEqual` wrappers, is false on length mismatch.
 pub fn timing_safe_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-/// Parse an ISO-8601 timestamp string into Unix epoch milliseconds (`Date.parse`).
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
     let f = crate::handlers::slots::js::date_parse(s)?;
     f.is_finite().then_some(f as i64)

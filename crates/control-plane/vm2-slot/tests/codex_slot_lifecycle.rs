@@ -1,6 +1,3 @@
-//! Regression tests for Codex/GPT slot lifecycle in pure-Rust `vm2-slot`:
-//! create (`host` and legacy `docker`), spec/recreate/teardown, delete, and package export.
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -413,7 +410,6 @@ async fn codex_host_slot_create_export_stop_and_delete_lifecycle() {
     assert_eq!(policy.get("maxRpm"), Some(&JsValue::Number(120.0)));
     assert_eq!(policy.get("maxSessions"), Some(&JsValue::Number(8.0)));
 
-    // Unified computer identity initialized under data/computers/<id>/
     let comp_dir = tmp.0.join("data").join("computers").join(&id);
     assert!(comp_dir.join("computer-profile.json").is_file());
     assert!(comp_dir.join("identity.json").is_file());
@@ -429,14 +425,12 @@ async fn codex_host_slot_create_export_stop_and_delete_lifecycle() {
     );
     assert!(done.extra.get("computer_profile").is_some());
 
-    // Host Codex stop_slot must skip Docker and return Absent.
     let docker = MemoryDocker::new();
     let stop_out = stop_slot(&docker, &JsValue::Object(vm.clone()))
         .await
         .expect("host Codex stop_slot must succeed without Docker");
     assert_eq!(stop_out, StopOutcome::Absent);
 
-    // Export package with Codex credentials.
     let slot_dir = tmp.0.join("vms").join(&id);
     fs::create_dir_all(&slot_dir).unwrap();
     fs::write(
@@ -504,7 +498,6 @@ async fn codex_host_slot_create_export_stop_and_delete_lifecycle() {
         Some("codex@example.com")
     );
 
-    // Delete host Codex slot: succeeds, moves record to trash, cleans up data/computers/<id>.
     let del = lc
         .execute(
             &id,
@@ -536,7 +529,6 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
     let lc = make_lifecycle(&root, runtime.clone(), scheduler);
     let env = StubCreateEnv::new();
 
-    // 1. Reject dataplane=crag on Codex
     let mut bad_dp = JsObject::new();
     bad_dp.set("platform", "openai");
     bad_dp.set("dataplane", "crag");
@@ -559,7 +551,6 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_create_dataplane");
 
-    // 2. Reject invalid runtime_type on Codex with host/docker/kvm message
     let mut bad_rt = JsObject::new();
     bad_rt.set("platform", "openai");
     bad_rt.set("runtime_type", "bogus");
@@ -583,7 +574,6 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
     assert_eq!(err.code, "invalid_runtime_type");
     assert!(err.message.contains("host"));
 
-    // 3. Create legacy docker Codex slot and verify spec::build_spec + recreate::evaluate
     let mut docker_body = JsObject::new();
     docker_body.set("platform", "openai");
     docker_body.set("runtime_type", "docker");
@@ -663,7 +653,6 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
         "docker Codex spec must label kin.vm.role=codex"
     );
 
-    // Existing container without kin.vm.role=codex triggers CodexContainerStale.
     let mut stale = InspectedContainer {
         info: InspectInfo {
             name: "vm2-slot".into(),

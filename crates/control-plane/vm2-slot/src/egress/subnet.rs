@@ -1,9 +1,4 @@
-//! Egress subnet allocation — port of `vm/subnet-pool.mjs`.
-//!
-//! Stateless and deterministic: the index is `sha1(id)` modulo the pool size,
-//! linearly probed past whatever docker networks and host routes already hold.
-//! A rebuilt network therefore lands on its previous subnet (same id → same
-//! first choice), which is what keeps an exit's bridge stable.
+//! Deterministic `sha1(id)`-indexed subnet allocation with linear probing so rebuilt networks reuse their subnet.
 
 use sha1::{Digest as _, Sha1};
 
@@ -14,7 +9,6 @@ pub const DEFAULT_SUBNET_POOL: &str = "100.64.0.0/10";
 pub const DEFAULT_SUBNET_PREFIX: u32 = 28;
 const MAX_PROBE: u64 = 4096;
 
-/// A parsed IPv4 CIDR (`parseCidr`): network address, prefix, size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cidr {
     pub network: u32,
@@ -30,7 +24,6 @@ fn mask_for(prefix: u32) -> u32 {
     }
 }
 
-/// `parseCidr(value)`: `a.b.c.d/n` (1–3 digit octets ≤ 255, n ≤ 32).
 pub fn parse_cidr(value: &str) -> Option<Cidr> {
     let v = crate::jscompat_local::json::js_trim(value);
     let (addr, prefix) = v.split_once('/')?;
@@ -64,7 +57,6 @@ pub fn parse_cidr(value: &str) -> Option<Cidr> {
     })
 }
 
-/// `formatIp(addr)`.
 pub fn format_ip(addr: u32) -> String {
     let [a, b, c, d] = addr.to_be_bytes();
     format!("{a}.{b}.{c}.{d}")
@@ -74,7 +66,6 @@ pub fn format_cidr(network: u32, prefix: u32) -> String {
     format!("{}/{prefix}", format_ip(network))
 }
 
-/// `gatewayOf(subnet)`: first usable address; `""` for /31, /32 or garbage.
 pub fn gateway_of(subnet: &str) -> String {
     match parse_cidr(subnet) {
         Some(c) if c.size >= 4 => format_ip(c.network.wrapping_add(1)),
@@ -82,25 +73,21 @@ pub fn gateway_of(subnet: &str) -> String {
     }
 }
 
-/// `overlaps(a, b)`.
 pub fn overlaps(a: &Cidr, b: &Cidr) -> bool {
     let m = mask_for(a.prefix.min(b.prefix));
     a.network & m == b.network & m
 }
 
-/// `subnetAt(pool, prefix, index)`.
 pub fn subnet_at(pool: &Cidr, prefix: u32, index: u64) -> u32 {
     let step = 1u64 << (32 - prefix);
     (u64::from(pool.network) + index * step) as u32
 }
 
-/// `hashIndex(id, total)`: first 4 bytes of sha1(id) (big endian) mod total.
 pub fn hash_index(id: &str, total: u64) -> u64 {
     let d = Sha1::digest(id.as_bytes());
     u64::from(u32::from_be_bytes([d[0], d[1], d[2], d[3]])) % total.max(1)
 }
 
-/// `probeIndex(id, total, isTaken, maxProbe)`: `None` when every probed index is taken.
 pub fn probe_index(
     id: &str,
     total: u64,
@@ -114,7 +101,6 @@ pub fn probe_index(
         .find(|i| !is_taken(*i))
 }
 
-/// Allocation errors (`subnet_pool_exhausted`, invalid pool/prefix).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SubnetError {
     #[error("subnet_pool_exhausted: {used}/{total} allocated in {pool}")]
@@ -138,7 +124,6 @@ impl SubnetError {
     }
 }
 
-/// `createSubnetAllocator({ pool, prefix, taken, maxProbe })`.
 #[derive(Clone, Debug)]
 pub struct SubnetAllocator {
     pool: Cidr,
@@ -206,14 +191,12 @@ impl SubnetAllocator {
         self.used.len()
     }
 
-    /// `reserve(value)`.
     pub fn reserve(&mut self, value: &str) {
         if let Some(c) = parse_cidr(value) {
             self.mark(&c);
         }
     }
 
-    /// `isTaken(value)`.
     pub fn is_taken(&self, value: &str) -> bool {
         let Some(c) = parse_cidr(value) else {
             return false;
@@ -226,7 +209,6 @@ impl SubnetAllocator {
             .contains(&((start - u64::from(self.pool.network)) / self.step))
     }
 
-    /// `allocate(id)`: deterministic subnet for `id`, marked used before returning.
     pub fn allocate(&mut self, id: &str) -> Result<String, SubnetError> {
         let used = &self.used;
         let index = probe_index(id, self.total, |i| used.contains(&i), self.max_probe).ok_or_else(
@@ -244,7 +226,6 @@ impl SubnetAllocator {
     }
 }
 
-/// `parseRouteSubnets(text)`: first token of each `ip route` line (bare address = /32).
 pub fn parse_route_subnets(text: &str) -> Vec<Cidr> {
     let mut out = Vec::new();
     for line in text.split('\n') {
@@ -264,8 +245,6 @@ pub fn parse_route_subnets(text: &str) -> Vec<Cidr> {
     out
 }
 
-/// `collectTakenSubnets({ runDocker, runIp })`: every docker network's IPv4
-/// subnets plus host routes. A failed listing contributes nothing (as in Node).
 pub async fn collect_taken_subnets<D: EgressDocker, H: HostNet>(docker: &D, host: &H) -> Vec<Cidr> {
     let mut out: Vec<Cidr> = match docker.network_subnets().await {
         Ok(list) => list.iter().filter_map(|s| parse_cidr(s)).collect(),
@@ -278,7 +257,6 @@ pub async fn collect_taken_subnets<D: EgressDocker, H: HostNet>(docker: &D, host
     out
 }
 
-/// `subnetPoolConfig()` from `proxy_pool_config` (`egress_subnet_pool`, `egress_subnet_prefix`).
 pub fn subnet_pool_config(config: Option<&JsObject>) -> (String, u32) {
     let fallback = (DEFAULT_SUBNET_POOL.to_string(), DEFAULT_SUBNET_PREFIX);
     let Some(cfg) = config else {

@@ -1,10 +1,3 @@
-//! The four ticketed WebSockets (`/api/panel/vms/:id/shell`, `/api/panel/vms/:id/desktop/ws`,
-//! `/api/panel/gemini/environments/:id/terminal/ws`, `/api/panel/cluster/nodes/:id/shell`).
-//!
-//! The framework burns the one-time ticket and upgrades; what happens on the socket belongs to
-//! the slot / cluster / gemini packages behind [`WsAttach`]. A plain GET (no upgrade) falls through
-//! to the panel 404 like in Node, where these paths only exist on `server.on('upgrade')`.
-
 use super::RequestMeta;
 use crate::auth::ws_ticket_rejected;
 use crate::routes::spec::Method;
@@ -19,11 +12,8 @@ use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 
-/// Attaches an upgraded Gemini environment terminal socket to its backend (G4).
 #[async_trait]
 pub trait WsAttach: Send + Sync {
-    /// Called after the ticket was accepted and before upgrading; `Err(status)` refuses the
-    /// upgrade (`rejectUpgrade(socket, 404|409|429, ...)`).
     async fn admit(&self, _entry: &TicketEntry, _query: &str) -> Result<(), http::StatusCode> {
         Ok(())
     }
@@ -31,7 +21,6 @@ pub trait WsAttach: Send + Sync {
     async fn attach(&self, entry: TicketEntry, query: String, socket: WebSocket);
 }
 
-/// Default: close immediately (no backend wired yet).
 pub struct NoWsBackend;
 
 #[async_trait]
@@ -79,7 +68,6 @@ async fn upgrade(
     let Some((kind, resource_id)) = classify_upgrade(&meta.path) else {
         return crate::routes::not_found_for(&meta.path);
     };
-    // `if (gracefulShutdown.isShuttingDown()) socket.destroy()` (server.mjs:3228-3231).
     if state.lifecycle.is_shutting_down() {
         return reject_upgrade(http::StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -107,7 +95,6 @@ async fn upgrade(
                 .on_upgrade(move |socket| desktop::attach(desktop, state, resource_id, socket))
         }
         WsKind::ClusterShell => {
-            // `manager.consumeShellTicket(ticket, id)` only; node state is checked on open.
             let ticket = ticket_from_query(Some(&query));
             if state
                 .tickets

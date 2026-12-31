@@ -1,13 +1,3 @@
-//! Version / changelog / self-update: `GET /api/panel/version`, `GET /api/panel/changelog`,
-//! `POST /api/panel/update` (panel-routes.mjs:3408-3416, :3432-3453).
-//!
-//! Ports release.mjs `readLocalVersion` / `parseReleaseTag` / `normalizeVersion` / `normalizeTag` /
-//! `isReleaseTag` / `compareSemver` / `parseChangelog` / `loadChangelog` / `changelogSince` /
-//! `upgradeCommand` / `publicRelease` / `buildUpdateStatus` and
-//! the validation half of `startHostUpgrade` (:30-365, :478-560). The latest-release lookup
-//! (GitHub, 5 min cache) and the Docker helper that performs the upgrade are behind
-//! [`ReleaseSource`]; vm2d provides it. The database engine is always PostgreSQL in vm2d.
-
 use super::RequestMeta;
 use crate::body::read_json_body_or_empty;
 use crate::response::{json, ok};
@@ -36,37 +26,26 @@ pub const GITHUB_REPO: &str = "dofastted/vm2api";
 pub const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh";
 
-/// `fetchLatestRelease()` result (`{ release, error }`); `release` = `publicRelease(payload)`.
 #[derive(Clone, Debug, Default)]
 pub struct LatestRelease {
     pub release: Option<Value>,
     pub error: Option<String>,
 }
 
-/// Result of starting the host upgrade helper.
 pub enum UpgradeStart {
-    /// Not a recognisable Compose deployment (`host_upgrade_required`).
     NoDeployment,
-    /// A helper is already running (`upgrade_in_progress`), with its status.
     InProgress(Value),
-    /// Started; the helper container name (`log_command: docker logs <helper>`).
     Started { helper: String },
-    /// `docker run` failed (`upgrade_start_failed`, 502).
     Failed,
 }
 
-/// External effects of the release routes.
 #[async_trait]
 pub trait ReleaseSource: Send + Sync {
-    /// `fetchLatestRelease({ cacheMs })` (`cache_ms = 0` bypasses the 5 min cache).
     async fn latest(&self, cache_ms: Option<u64>) -> LatestRelease;
-    /// `readHostUpgradeStatus()`.
     async fn upgrade_status(&self) -> Option<Value>;
-    /// Docker helper launch of `startHostUpgrade` for `target` / `command`.
     async fn start_upgrade(&self, target: &str, command: &str) -> UpgradeStart;
 }
 
-/// No GitHub access, no Docker (tests / isolated runs): the check fails like an offline Node.
 pub struct OfflineRelease;
 
 #[async_trait]
@@ -85,22 +64,16 @@ impl ReleaseSource for OfflineRelease {
     }
 }
 
-/// Paths and the release source.
 pub struct ReleaseDeps {
     pub project_root: PathBuf,
-    /// `MODULE_PROJECT` fallback (the install tree).
     pub module_root: PathBuf,
-    /// `VM2API_HOST_ROOT` / `KIN_HOST_ROOT` (or the host path of `project_root`).
     pub host_root: String,
     pub source: Arc<dyn ReleaseSource>,
-    /// `runningVersion`: the version read once at boot.
     pub running_version: String,
-    /// Control-plane architecture (`amd64` / `arm64`; `process.arch` in Node).
     pub arch: String,
 }
 
 impl ReleaseDeps {
-    /// `projectRoot` + env (host root).
     pub fn new(
         project_root: PathBuf,
         module_root: PathBuf,
@@ -128,7 +101,6 @@ impl ReleaseDeps {
     }
 }
 
-/// `readLocalVersion(root)`.
 pub fn read_local_version(root: &Path, module: &Path) -> String {
     for file in [
         root.join("VERSION"),
@@ -159,7 +131,6 @@ pub fn read_local_version(root: &Path, module: &Path) -> String {
     "0.0.0".into()
 }
 
-/// `parseReleaseTag(value)` → (version, tag, arch).
 pub fn parse_release_tag(value: &str) -> Option<(String, String, String)> {
     let s = vm2_store::jscompat_local::js_trim(value);
     let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
@@ -192,7 +163,6 @@ pub fn normalize_tag(v: &str) -> String {
     parse_release_tag(v).map(|p| p.1).unwrap_or_default()
 }
 
-/// `isReleaseTag(value)`: `/^v\d+\.\d+\.\d+$/`.
 pub fn is_release_tag(v: &str) -> bool {
     let t = vm2_store::jscompat_local::js_trim(v);
     t.strip_prefix('v').is_some_and(|r| {
@@ -212,7 +182,6 @@ fn semver(v: &str) -> [i64; 3] {
     out
 }
 
-/// `compareSemver(a, b)`.
 pub fn compare_semver(a: &str, b: &str) -> i32 {
     let (pa, pb) = (semver(a), semver(b));
     for i in 0..3 {
@@ -234,7 +203,6 @@ fn bullets_of(body: &str) -> Vec<Value> {
         .collect()
 }
 
-/// `firstParagraph(body)`.
 fn first_paragraph(body: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"\n\s*\n").unwrap_or_else(|_| unreachable!()));
@@ -253,7 +221,6 @@ fn first_paragraph(body: &str) -> String {
     vm2_store::jscompat_local::js_trim(&kept.join("\n")).to_owned()
 }
 
-/// `parseChangelog(markdown)`.
 pub fn parse_changelog(markdown: &str) -> Vec<Value> {
     static HEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let head = HEAD.get_or_init(|| {
@@ -261,7 +228,6 @@ pub fn parse_changelog(markdown: &str) -> Vec<Value> {
             .unwrap_or_else(|_| unreachable!())
     });
     let text = markdown.replace("\r\n", "\n");
-    // `text.split(/^## /m).slice(1)`.
     let mut parts: Vec<&str> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     if text.starts_with("## ") {
@@ -309,7 +275,6 @@ pub fn parse_changelog(markdown: &str) -> Vec<Value> {
     out
 }
 
-/// `loadChangelog(root)`.
 pub fn load_changelog(root: &Path, module: &Path) -> Vec<Value> {
     for f in [root.join("CHANGELOG.md"), module.join("CHANGELOG.md")] {
         if let Ok(t) = std::fs::read_to_string(&f) {
@@ -329,7 +294,6 @@ fn upgrade_command(target: &str) -> String {
     format!("curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade{flag}")
 }
 
-/// `buildUpdateStatus({ projectRoot, currentVersion, upgrade, cacheMs })` with `dbEngine = 'postgres'`.
 pub async fn build_update_status(
     r: &ReleaseDeps,
     upgrade: Option<Value>,
@@ -475,7 +439,6 @@ async fn changelog(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// `startHostUpgrade({ confirm, version })` (arch is the control plane's; PostgreSQL only).
 async fn update(State(state): State<PanelState>, body: Body) -> Response {
     let Some(r) = release_deps(&state) else {
         return no_release();
@@ -491,7 +454,6 @@ async fn update(State(state): State<PanelState>, body: Body) -> Response {
         .map(vm2_store::jscompat_local::js_trim)
         .filter(|s| !s.is_empty());
     let fail = |status: StatusCode, code: &str, message: &str, data: Option<Value>| {
-        // `json(res, result.status, { ok: false, error, data: result.data || null })`.
         json(
             status,
             &json!({ "ok": false, "error": { "message": message, "code": code }, "data": data }),

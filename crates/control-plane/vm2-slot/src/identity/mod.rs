@@ -1,24 +1,3 @@
-//! Slot identity (plan S2): the generators behind a slot's computer identity,
-//! its 3-OS machine profile on the record, and the Gemini unified computer
-//! identity — everything that is drawn at random or derived when a slot is
-//! created, reset or imported.
-//!
-//! | module | Node |
-//! |---|---|
-//! | [`workstation`] | identity/workstation-fingerprint.mjs, workstation-profile.mjs (family / SKU / kernel) |
-//! | [`profile`] | identity/slot-machine-profile.mjs:163-188, 1496-1867 (projection, ensure, restore) |
-//! | `machine_spec::regenerate_machine_identity` | vm/machine-spec.mjs:422 |
-//! | [`computer`] | identity/slot-computer.mjs (kin-computer driving, directory reads, `rememberComputer`), kvm-fingerprint-uuid.mjs, rfc4122-uuid.mjs |
-//! | [`unified`] | identity/unified-identity.mjs (Gemini: sanitize, read, collect, materialize), slot-computer.mjs:573 `syncComputerSystemTimezone` |
-//! | [`native`] | identity/unified-identity.mjs (Gemini: `createUnifiedComputerIdentity`, `syncUnifiedIdentityNetwork`, `deriveDeviceIdentifiers`), slot-computer.mjs:166 `computerWritesIdentity` |
-//! | [`projection`] | slot-computer.mjs:343-505, 537-690 (`10-slot-preset.json`, timezone/localtime, Docker `runtime-etc/{passwd,group}`) |
-//! | [`custom_spec`] | (Rust only) `/specs` hand-filled specs, user computer databases, slot-pinned `kin-computer` input |
-//! | [`source`] | the production `IdentitySource` / `CreateEnv` / `PackageIdentity` identity |
-//!
-//! Every random draw goes through [`crate::machine_spec::MachineRandom`]
-//! (`crypto.randomInt` / `randomBytes` / `randomUUID`) in Node's call order,
-//! so the golden tests replay the exact values a seeded Node run drew.
-
 pub mod computer;
 pub mod custom_spec;
 pub mod native;
@@ -28,7 +7,6 @@ pub mod source;
 pub mod unified;
 pub mod workstation;
 
-/// `fs.mkdirSync(dir, { recursive: true, mode: 0o755 })` (new directories 0755 & ~umask).
 pub(crate) fn mkdir_p_755(dir: &str) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
@@ -41,9 +19,6 @@ use crate::env::SlotEnv;
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::machine_profile::{ProfileInput, derive_slot_machine_profile};
 
-/// The rotated Linux machine profile of a traits reset:
-/// `deriveSlotMachineProfile({ accountUuid: '', email: '', reseedNonce,
-/// fallbackSeed: `${prev.id}:${reseedNonce}`, os_family: 'linux', timezoneHint, locale })`.
 pub fn rotated_machine_profile(
     prev: &JsObject,
     reseed_nonce: &str,

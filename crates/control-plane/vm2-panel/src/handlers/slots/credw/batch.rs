@@ -1,6 +1,3 @@
-//! `POST /codex/batch/preview` and `GET /codex/batch/capacity`: what the batch onboarding page needs
-//! before it creates slots. Slots, credentials and boots go through the single-slot routes.
-
 use super::authlink::codex_err_response;
 use super::port::CodexCredError;
 use super::{commit_ctx, ok};
@@ -14,7 +11,6 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
-/// 200 account files with three JWTs each, JSON-escaped once more.
 const PREVIEW_BODY_MAX: usize = 8 * 1024 * 1024;
 
 fn answer(res: Result<Value, CodexCredError>) -> Response {
@@ -24,7 +20,6 @@ fn answer(res: Result<Value, CodexCredError>) -> Response {
     }
 }
 
-/// `POST /api/panel/codex/batch/preview`.
 pub async fn preview(State(state): State<PanelState>, body: Body) -> Response {
     let cx = match commit_ctx(&state) {
         Ok(c) => c,
@@ -37,7 +32,6 @@ pub async fn preview(State(state): State<PanelState>, body: Body) -> Response {
     answer(cx.rt.codex_batch_preview(&body).await)
 }
 
-/// `GET /api/panel/codex/batch/capacity?proxy_id=`.
 pub async fn capacity(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

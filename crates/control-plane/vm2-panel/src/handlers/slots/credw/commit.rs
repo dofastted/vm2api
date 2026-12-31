@@ -1,10 +1,3 @@
-//! `commitImportedOauth` (oauth/import-commit.mjs:256-736, Claude slots): commit an imported OAuth /
-//! API-key / setup-token grant onto a slot. Node injects it as `ctx.commitImportedOauth`; here the
-//! record and credential-file parts run in the panel (vm.json through the vm2-slot store, the
-//! credential through vm2-oauth's single writer `RefreshCoordinator::import_credential`, which also
-//! holds the host lock and Go's `credentials.json.lock`), and every execution-layer effect is a
-//! [`SlotCredRuntime`] call in Node's order.
-
 use super::port::SlotCredRuntime;
 use crate::handlers::slots::js::{path, truthy};
 use serde_json::{Map, Value, json};
@@ -23,14 +16,12 @@ use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;
 
-/// What the commit needs from the panel.
 #[derive(Clone)]
 pub struct CommitCtx {
     pub rt: Arc<dyn SlotCredRuntime>,
     pub lc: Arc<SlotLifecycle>,
     pub oauth: Arc<RefreshCoordinator>,
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
-    /// Pause between credential import attempts (Node: 100 ms, 30 attempts).
     pub import_retry_ms: u64,
 }
 
@@ -62,7 +53,6 @@ impl CommitCtx {
             _ => false,
         }
     }
-    /// `patchVmRecord(project, id, fields)` → the written record.
     pub fn patch(&self, id: &str, fields: Value) -> Option<Value> {
         let JsValue::Object(f) = from_serde(&fields) else {
             return None;
@@ -75,7 +65,6 @@ impl CommitCtx {
             .flatten()
             .map(|o| to_serde(&JsValue::Object(o)))
     }
-    /// The single writer's view of a slot for a credential write.
     pub fn slot_ref(&self, id: &str) -> SlotRef {
         SlotRef {
             vm_id: id.to_owned(),
@@ -83,7 +72,6 @@ impl CommitCtx {
             egress: EgressView::Unbound,
         }
     }
-    /// `writeWorkerCredentialFile(homeDir, cred, opts)` through the single writer.
     pub async fn write_credential(
         &self,
         id: &str,
@@ -95,8 +83,7 @@ impl CommitCtx {
             .map_err(|e| e.message)
     }
 
-    /// Guarded credential write supporting `refuse_if_newer` (prevents stale external exports from
-    /// overwriting a fresher rotated refresh token on the same account).
+    /// Guarded write with `refuse_if_newer` so stale exports cannot overwrite a fresher rotated refresh token.
     pub async fn write_credential_guarded(
         &self,
         id: &str,
@@ -116,29 +103,21 @@ impl CommitCtx {
     }
 }
 
-/// `commitImportedOauth(options)` arguments.
 #[derive(Clone, Debug, Default)]
 pub struct CommitArgs {
     pub vm_id: String,
     pub oauth: Value,
     pub source: String,
-    /// `body.name` (only applied when it differs from the record).
     pub name: Option<Value>,
     pub skip_official_cc: bool,
     pub actor: String,
     pub load_source: String,
-    /// The guest attempt to settle (`finishOAuthImport`).
     pub attempt: Option<String>,
-    /// `fromNativeLogin` (slot-shell.mjs:650): the grant came from the native `claude auth login`
-    /// terminal, which already authenticated inside the live guest.
     pub from_native_login: bool,
-    /// Explicitly bypass same-account `credential_newer_on_disk` guard (default `false`).
     pub force_overwrite: bool,
-    /// Explicitly bypass cross-slot duplicate `refresh_token` conflict refusal (default `false`).
     pub allow_duplicate_refresh: bool,
 }
 
-/// `commitImportedOauth` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Committed {
     pub ok: bool,
@@ -146,7 +125,6 @@ pub struct Committed {
     pub error: Value,
     pub official_cc_bootstrap: Value,
     pub telemetry_error: Option<Value>,
-    /// Non-fatal dual-write advisory when another active schedulable slot holds the same OAuth account.
     pub dual_write_warning: Option<Value>,
 }
 
@@ -176,7 +154,6 @@ fn lower_trim(v: Option<&Value>) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// `Object.assign(target, src)` for JSON objects.
 pub fn assign(target: &mut Value, src: &Value) {
     if let (Some(t), Some(s)) = (target.as_object_mut(), src.as_object()) {
         for (k, v) in s {
@@ -194,7 +171,6 @@ fn set(target: &mut Value, k: &str, v: Value) {
     }
 }
 
-/// `normalizeWarmupConfig(routing.warmup)` → `(enabled, target_rpm)`.
 fn warmup_config(raw: Option<&Value>) -> (bool, f64) {
     let src = raw.filter(|v| v.is_object());
     let g = |k: &str| src.and_then(|s| s.get(k));
@@ -217,7 +193,6 @@ fn warmup_config(raw: Option<&Value>) -> (bool, f64) {
     (enabled, target)
 }
 
-/// `startWarmup(vm, { targetRpm, config })` (pool/account-warmup.mjs:83).
 fn start_warmup(vm: &mut Value, target: f64, now_iso: &str) {
     let restarted = path(Some(vm), &["policy", "warmup"])
         .is_some_and(|w| w.is_object() && truthy(w.get("started_at")));
@@ -242,7 +217,6 @@ fn start_warmup(vm: &mut Value, target: f64, now_iso: &str) {
     policy.insert("rpmOverride".into(), json!(true));
 }
 
-/// The `ensureVmSlotMachineProfile` call `persistOauthToVm` makes (oauth-credentials.mjs:1343).
 pub fn persist_profile_hook(rt: Arc<dyn SlotCredRuntime>) -> vm2_oauth::import::MachineProfileHook {
     Arc::new(move |vm: &mut Value| {
         let c = vm.get("claude").cloned();
@@ -274,10 +248,6 @@ fn iso(ms: i64) -> String {
     vm2_slot::util::iso_from_ms(ms)
 }
 
-/// `commitImportedOauth({ vmId, vmPath, existing, oauth, ... })` → result; `existing` is updated in
-/// place like Node's (the routes summarize it afterwards).
-/// `prepare_slot` errors of the exit gate (`"proxy_required: …"` / `"proxy_unavailable: …"`):
-/// the boot was refused before any container was touched.
 fn exit_refusal_code(message: &str) -> Option<&'static str> {
     ["proxy_required", "proxy_unavailable"]
         .into_iter()
@@ -299,7 +269,6 @@ pub async fn commit_imported_oauth(
     result
 }
 
-/// SAFEFIX H1: the refusal of an import onto a slot whose exit binding is inconsistent.
 fn desynced_refusal() -> Committed {
     Committed::fail(
         Some(409),
@@ -312,11 +281,11 @@ fn desynced_refusal() -> Committed {
 
 enum CrossSlotConflict {
     None,
-    /// Hard conflict: another live slot holds the exact same single-use `refresh_token` digest.
+    /// Hard conflict: another live slot holds the same single-use `refresh_token`.
     DuplicateRefreshToken {
         conflict_slot_id: String,
     },
-    /// Soft warning: another live schedulable slot holds a refreshable OAuth grant for the same `account_uuid`.
+    /// Soft warning: another live schedulable slot holds an OAuth grant for the same `account_uuid`.
     DuplicateActiveAccount {
         conflict_slot_id: String,
     },
@@ -397,7 +366,7 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
     let rt = &cx.rt;
     let vm_id = args.vm_id.as_str();
     let oauth = &args.oauth;
-    // SAFEFIX H1: refuse before anything is wiped or written (a native login boots nothing).
+    // Refuse desynced exit binding before wiping or writing anything; native login boots nothing.
     if !args.from_native_login && rt.exit_binding_conflict(existing) {
         return desynced_refusal();
     }
@@ -495,9 +464,7 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         rt.sync_claude_profile_json(existing, swapped);
     }
     rt.adopt_pool_proxy(vm_id, existing);
-    // Kernel readiness (KIN_CRS_MOCK is never set in vm2d). import-commit.mjs:335: the native
-    // login terminal already authenticated in the live guest; saving its grant must not depend on
-    // (or restart) an inference worker that may still be waiting for credentials.
+    // Native login already authenticated in the live guest; never depend on or restart an idle inference worker.
     let native_login = args.from_native_login;
     let mut health: Option<Value> = None;
     let (desynced, legacy, ready) = if native_login {
@@ -505,9 +472,7 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
     } else {
         let desynced = rt.proxy_desynced(existing);
         if desynced {
-            // SAFEFIX H1 (vm2d DIFFERENCES P6R-H1): Node reloads here (`reloadSlotReady`), a boot
-            // that skips the exit gate. Nothing is booted: the slot keeps its container and exit;
-            // the operator rebinds explicitly (proxies bind / allocate) and imports again.
+            // Refuse desynced proxy without booting; operator must explicitly rebind before importing.
             return desynced_refusal();
         }
         let legacy = rt.host_native(existing);
@@ -528,7 +493,6 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         let boot = rt.prepare_slot(existing, desynced || legacy).await;
         let runtime = match boot {
             Ok(r) => r,
-            // The exit gate refused the boot (no exit / bound exit unusable): 409 with its code.
             Err(message) if exit_refusal_code(&message).is_some() => {
                 let code = exit_refusal_code(&message).unwrap_or_default();
                 return Committed::fail(Some(409), json!({ "code": code, "message": message }));
@@ -553,8 +517,6 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
             }
         }
     }
-    // import-commit.mjs:373: a native login with no kernel evidence at all (no active CRAG
-    // manifest, no live process, no observed capabilities or version) keeps the slot's profile.
     let no_kernel_evidence = native_login
         && !rt.active_crag_manifest(existing)
         && !rt.kernel_process_up(health.as_ref())
@@ -591,9 +553,7 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         }
         MachineProfileSource::Exclude
     };
-    // importWorkerCredential: up to 30 attempts, 100 ms apart.
-    // Same-account external re-imports enforce `refuse_if_newer` so a stale sub2api / afo export
-    // cannot silently overwrite a fresher rotated refresh_token already sealed on disk.
+    // Same-account external re-imports set `refuse_if_newer` so stale exports cannot overwrite a rotated refresh token.
     let refuse_if_newer = !swapped && !args.from_native_login && !args.force_overwrite;
     let mut imported_ok = false;
     for attempt in 0..30 {
@@ -637,7 +597,6 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
             }),
         );
     }
-    // withVmLock(vmPath): persistOauthToVm, cooldowns, account rebind, warm-up, name.
     let mode_raw = {
         let m = s(imported.get("mode"));
         if m.is_empty() {
@@ -768,7 +727,6 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
     let account_key = truthy(path(Some(existing), &["claude", "account_uuid"]))
         .then(|| vm2_schedcfg::claude::resolve_account_session_key(existing));
     rt.credential_imported(vm_id, account_key.as_deref()).await;
-    // Slot registry + lifecycle.
     let email = opt_str(path(Some(existing), &["claude", "email"]))
         .or_else(|| opt_str(imported.get("email")));
     let ensured_slot = rt.ensure_slot(
@@ -855,7 +813,6 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
     rt.write_seed_files(existing, None, None);
     let native = rt.host_native(existing);
     if !native {
-        // import-commit.mjs:557: `publish: !fromNativeLogin`.
         rt.write_kernel_config(
             existing,
             !native_login,
@@ -906,7 +863,7 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         });
     let live_up = rt.kernel_reachable(swap_health.as_ref()) || rt.kernel_busy(swap_health.as_ref());
     if (swapped || drifted) && !native {
-        // import-commit.mjs:622: a native login only resets a kernel that is up.
+        // Native login only resets a kernel that is already up.
         if live_up || !native_login {
             rt.kernel_slot_reset(existing, swap_health.as_ref()).await;
         }

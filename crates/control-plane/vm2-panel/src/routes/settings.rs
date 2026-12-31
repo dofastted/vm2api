@@ -1,6 +1,3 @@
-//! Route table: 设置 (10 endpoints, inventory/panel-api.json, plus the 10 `/specs` computer-spec
-//! routes that exist only in the Rust control plane: `handlers/computer_specs.rs`).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

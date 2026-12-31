@@ -1,15 +1,3 @@
-//! Wire framing of the slot-side helpers the control plane talks to (compat
-//! point 6, framing only — transports are driver work):
-//!
-//! * kin-slot-agent request line (`vm/kvm-slot-agent-client.mjs:107-160`):
-//!   `{"id","token","op","params"}\n`, token = 64 lower-case hex, line ≤ 2 MiB,
-//!   decoded file content ≤ 1 MiB, default timeout 10 s;
-//! * kin-slot-gate preface (`cluster/direct-link.mjs:38-114`):
-//!   `KSG1 <token> <vm> <kernel|worker|ping>\n`, ≤ 512 bytes, printable ASCII
-//!   tokens, reply `OK\n` / `ERR <code>\n` (≤ 64 bytes);
-//! * kernel UDS auth headers (`x-kin-internal-token` + legacy `x-internal-token`);
-//! * the guest machine-id file (`identity/workstation-fingerprint.mjs:108-122`).
-
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -38,7 +26,6 @@ fn is_agent_token(t: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The exact request line `callAgentRpc` writes (token lower-cased and trimmed).
 pub fn agent_request_line(
     id: &str,
     token: &str,
@@ -66,8 +53,6 @@ pub fn agent_request_line(
     Ok(line)
 }
 
-/// Write `vms/<id>/machine-id` (`writeGuestMachineIdFile`): `<32 lower hex>\n`,
-/// mode 0644, replacing whatever was there (a directory included).
 pub fn write_guest_machine_id(path: &str, machine_id: &str) -> std::io::Result<()> {
     let id = jsjson::js_trim(machine_id).to_lowercase();
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -93,9 +78,7 @@ pub fn write_guest_machine_id(path: &str, machine_id: &str) -> std::io::Result<(
     f.write_all(format!("{id}\n").as_bytes())
 }
 
-/// Compat point 10: `vm.fingerprint.guest_machine_id`, `vms/<id>/machine-id`
-/// and the guest's `/etc/machine-id` must agree (KVM S1 permits check it).
-/// Returns the mismatching sources; an empty list means consistent.
+/// Check consistency across `vm.fingerprint.guest_machine_id`, `vms/<id>/machine-id`, and guest `/etc/machine-id`.
 pub fn machine_id_mismatches(
     record: &str,
     host_file: Option<&str>,

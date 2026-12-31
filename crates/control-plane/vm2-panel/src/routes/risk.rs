@@ -1,6 +1,3 @@
-//! Route table: 风控审计 (20 endpoints, inventory/panel-api.json, + `GET /jev-intercept/health`,
-//! the per judge key health data route the user approved 12-10; no Node counterpart).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

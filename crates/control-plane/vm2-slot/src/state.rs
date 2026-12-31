@@ -1,25 +1,12 @@
-//! Slot state model and transition table (slots.md §3, architecture §8.1).
-//!
-//! A slot's state is several independent fields of vm.json, not one enum:
-//! the run status (`status` + `runtime.stopped`), the scheduling four-state
-//! ([`crate::schedule_state`]), `auto_stop`, `slot_migration`,
-//! `kernel_operation`, plus the in-memory watchdog. This module names them and
-//! encodes which lifecycle operation may move the run status where; the
-//! drivers (later packages) perform the side effects, the per-slot executor
-//! ([`crate::executor`]) serialises them.
-
 use crate::jscompat_local::json::{JsObject, JsValue};
 use crate::kind::str_or_empty;
 
-/// `vm.status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
     Running,
     Stopped,
     Error,
-    /// UI mark of a running slot taken out of the pool (`deriveScheduleFields`).
     Paused,
-    /// Anything else found on disk (`dead`, `disabled`, legacy values).
     Other,
 }
 
@@ -49,14 +36,12 @@ impl RunStatus {
     }
 }
 
-/// Operations that change the run status (slots.md §4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LifecycleOp {
-    /// `POST /vms/create` (start_now = start immediately).
+    /// `start_now` starts the slot immediately on creation.
     Create {
         start_now: bool,
     },
-    /// `POST /vms/:id/start`, the integration restart's power-on half, boot revive.
     Start,
     Stop,
     Recover,
@@ -64,25 +49,18 @@ pub enum LifecycleOp {
     Reload,
     Delete,
     Reset,
-    /// Cold migration / KVM resize job.
     Migrate,
 }
 
-/// What the driver reported for the operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
-    /// Start was skipped because the container already runs with a healthy kernel.
     AlreadyRunning,
-    /// The CRAG licence gate refused to start a new slot (created stopped).
     LicenceDenied,
-    /// Created/reset without an exit (no proxy bound, none allocatable).
     NoExit,
     Failed,
 }
 
-/// Where the record ends up after an operation. `Trashed` = record and slot dir
-/// moved to the recycle bin ([`crate::trash`]); `Unchanged` = no status write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     Status(RunStatus),
@@ -90,10 +68,8 @@ pub enum Next {
     Unchanged,
 }
 
-/// Errors of the transition table.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TransitionError {
-    /// Any non-GET operation on a slot in migration (HTTP 409 `migration_busy`).
     #[error("migration_busy")]
     MigrationBusy,
     #[error("slot does not exist")]
@@ -102,7 +78,6 @@ pub enum TransitionError {
     Exists,
 }
 
-/// Migration journal status (`vm.slot_migration.status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationStatus {
     Running,
@@ -123,7 +98,6 @@ impl MigrationStatus {
     }
 }
 
-/// `vm.slot_migration.status`, if any.
 pub fn migration_status(vm: &JsObject) -> Option<MigrationStatus> {
     vm.get("slot_migration")
         .and_then(|m| m.get("status"))
@@ -131,8 +105,7 @@ pub fn migration_status(vm: &JsObject) -> Option<MigrationStatus> {
         .and_then(MigrationStatus::parse)
 }
 
-/// A slot whose migration is running or interrupted (`needs_attention`): both
-/// copies may exist, so every mutation and every automatic revive must stay away.
+/// Block all mutations and auto-revive while migration is active/`needs_attention` (both copies may exist).
 pub fn migration_blocks(vm: &JsObject) -> bool {
     matches!(
         migration_status(vm),
@@ -140,7 +113,6 @@ pub fn migration_blocks(vm: &JsObject) -> bool {
     )
 }
 
-/// The transition table. `exists` = a record is on disk; `vm` is that record.
 pub fn transition(
     vm: Option<&JsObject>,
     op: &LifecycleOp,
@@ -163,8 +135,7 @@ pub fn transition(
             Ok(match outcome {
                 Outcome::Ok => Next::Status(RunStatus::Running),
                 Outcome::AlreadyRunning => Next::Unchanged,
-                // A failed power-on keeps the record as it was; start failures of a
-                // create are the only path to `error` (vm-runtime/slot-runtime).
+                // Failed power-on leaves status unchanged; only create start failures transition to `error`.
                 Outcome::Failed | Outcome::LicenceDenied | Outcome::NoExit => Next::Unchanged,
             })
         }
@@ -189,6 +160,5 @@ pub fn transition(
     }
 }
 
-/// Docker slot stop grace (`docker stop -t 3`) and KVM runner grace (`-t 30`).
 pub const STOP_GRACE_DOCKER_SECS: u32 = 3;
 pub const STOP_GRACE_KVM_SECS: u32 = 30;

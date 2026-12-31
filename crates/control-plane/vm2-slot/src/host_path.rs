@@ -1,24 +1,12 @@
-//! Container path → host path translation (compat point 11) — port of
-//! `vm/host-path.mjs` (`parseMounts`, `buildHostMap`, `mapHostPath`).
-//!
-//! When the control plane runs inside a container, every `-v` source it hands
-//! to the host Docker engine must be a host path: `VM2API_HOST_ROOT` /
-//! `KIN_HOST_ROOT` maps the whole project, the control container's own mounts
-//! (from `docker inspect --format '{{json .Mounts}}' <self>`) override it, the
-//! longest destination wins, unknown paths pass through. Self-discovery
-//! (`discoverSelfMounts`) is driver work; it feeds [`parse_mounts`].
-
 use crate::jscompat_local::json::{self as jsjson, JsValue};
 use crate::jscompat_local::path as jspath;
 
-/// One mount: container destination → host source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountEntry {
     pub destination: String,
     pub source: String,
 }
 
-/// `parseMounts(raw)`: absolute `Destination`/`Source` pairs, resolved.
 pub fn parse_mounts(raw: &str, cwd: &str) -> Vec<MountEntry> {
     let Ok(JsValue::Array(items)) = jsjson::parse(raw) else {
         return Vec::new();
@@ -48,7 +36,6 @@ fn is_inside(child: &str, parent: &str) -> bool {
     child.starts_with(&p)
 }
 
-/// `buildHostMap({ projectRoot, hostRoot, mounts })`.
 pub fn build_host_map(
     project_root: &str,
     host_root: &str,
@@ -73,12 +60,11 @@ pub fn build_host_map(
         }
         entries.push(m.clone());
     }
-    // Array.prototype.sort is stable: equal lengths keep insertion order.
+    // Stable sort preserves insertion order among equal-length mount prefixes.
     entries.sort_by_key(|e| std::cmp::Reverse(e.destination.len()));
     entries
 }
 
-/// `mapHostPath(p, entries)`.
 pub fn map_host_path(p: &str, entries: &[MountEntry], cwd: &str) -> String {
     if p.is_empty() {
         return String::new();
