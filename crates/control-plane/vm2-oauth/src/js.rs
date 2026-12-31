@@ -1,11 +1,5 @@
-//! JavaScript value semantics the ported Node code relies on (`||`, `String(x)`, `Number(x)`,
-//! `Math.round`, `JSON.stringify(x, null, 2)`), over `serde_json::Value`.
-//!
-//! `None` stands for JS `undefined` (a missing property); `Some(Value::Null)` is JS `null`.
-
 use serde_json::{Map, Number, Value};
 
-/// JS truthiness.
 pub fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
@@ -16,7 +10,6 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `a || b || c ...`: the first truthy operand, else the last operand (JS semantics).
 pub fn or<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
     let mut last = None;
     for v in values {
@@ -28,7 +21,6 @@ pub fn or<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
     last
 }
 
-/// Property access `obj?.key` (only objects have properties here).
 pub fn get<'a>(obj: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     match obj {
         Some(Value::Object(m)) => m.get(key),
@@ -36,7 +28,6 @@ pub fn get<'a>(obj: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// `typeof v === 'object' && v !== null && !Array.isArray(v)`.
 pub fn as_object(v: Option<&Value>) -> Option<&Map<String, Value>> {
     match v {
         Some(Value::Object(m)) => Some(m),
@@ -44,7 +35,6 @@ pub fn as_object(v: Option<&Value>) -> Option<&Map<String, Value>> {
     }
 }
 
-/// JS `Number.prototype.toString()` for finite doubles (and the NaN/Infinity spellings).
 pub fn number_to_string(f: f64) -> String {
     if f.is_nan() {
         return "NaN".into();
@@ -62,7 +52,6 @@ pub fn number_to_string(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e21 {
         return format!("{f:.0}");
     }
-    // Shortest round-trip digits, then JS exponent rules.
     let s = format!("{f:e}");
     let (mantissa, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
@@ -88,7 +77,6 @@ pub fn number_to_string(f: f64) -> String {
     if negative { format!("-{body}") } else { body }
 }
 
-/// JS `String(v)`; `None` is `"undefined"`.
 pub fn to_string(v: Option<&Value>) -> String {
     match v {
         None => "undefined".into(),
@@ -108,7 +96,6 @@ pub fn to_string(v: Option<&Value>) -> String {
     }
 }
 
-/// `String(v || '')`.
 pub fn str_or_empty(v: Option<&Value>) -> String {
     if truthy(v) {
         to_string(v)
@@ -117,7 +104,6 @@ pub fn str_or_empty(v: Option<&Value>) -> String {
     }
 }
 
-/// JS `Number(string)`.
 pub fn string_to_number(s: &str) -> f64 {
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if t.is_empty() {
@@ -162,7 +148,6 @@ pub fn string_to_number(s: &str) -> f64 {
     rest.parse::<f64>().map(|f| sign * f).unwrap_or(f64::NAN)
 }
 
-/// JS `Number(v)`.
 pub fn to_number(v: Option<&Value>) -> f64 {
     match v {
         None => f64::NAN,
@@ -185,13 +170,11 @@ pub fn to_number(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `Number(v) || 0`.
 pub fn num_or_zero(v: Option<&Value>) -> f64 {
     let n = to_number(v);
     if n.is_nan() { 0.0 } else { n }
 }
 
-/// JS `Math.round`.
 pub fn round(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -200,7 +183,6 @@ pub fn round(x: f64) -> f64 {
     if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
-/// A JS number as JSON: integral values print without a fraction, like `JSON.stringify`.
 pub fn num(f: f64) -> Value {
     if !f.is_finite() {
         return Value::Null;
@@ -213,7 +195,6 @@ pub fn num(f: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `JSON.stringify(v, null, 2)`.
 pub fn stringify_pretty(v: &Value) -> String {
     let mut out = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(b"  ");
@@ -224,12 +205,10 @@ pub fn stringify_pretty(v: &Value) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// `JSON.stringify(v)`.
 pub fn stringify(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
-/// `new Date(ms).toISOString()`.
 pub fn iso_from_ms(ms: i64) -> String {
     match chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms) {
         Some(t) => t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
@@ -237,19 +216,16 @@ pub fn iso_from_ms(ms: i64) -> String {
     }
 }
 
-/// JS `Date.parse` for the ISO-8601 shapes the panel writes (and RFC 3339 in general).
 pub fn date_parse(s: &str) -> Option<i64> {
     let t = s.trim();
     if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
         return Some(d.timestamp_millis());
     }
-    // Date-only form is UTC midnight in JS.
     if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d") {
         return d
             .and_hms_opt(0, 0, 0)
             .map(|n| n.and_utc().timestamp_millis());
     }
-    // Date-time without offset is local time in JS; the control plane runs in UTC.
     for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
         if let Ok(n) = chrono::NaiveDateTime::parse_from_str(t, f) {
             return Some(n.and_utc().timestamp_millis());
@@ -258,7 +234,6 @@ pub fn date_parse(s: &str) -> Option<i64> {
     None
 }
 
-/// `Date.now()`.
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -266,8 +241,6 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// `str.slice(0, n)` on UTF-16 code units (never splits a surrogate pair into invalid UTF-8;
-/// a cut through a pair drops the whole pair, which only differs from JS for that one char).
 pub fn slice_utf16(s: &str, n: usize) -> String {
     let mut units = 0usize;
     let mut end = 0usize;

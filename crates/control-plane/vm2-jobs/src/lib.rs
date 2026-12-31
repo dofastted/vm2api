@@ -1,20 +1,3 @@
-//! Background job framework (architecture §2.2 / §9.1 step 10, plan F6).
-//!
-//! Node runs ~60 `setInterval` loops guarded by ad-hoc `running` flags on one event loop. Here every
-//! job is a [`JobSpec`] + a closure, driven by one loop task on the control-plane runtime:
-//!
-//! - **single-flight**: a tick (or a manual [`JobRunner::trigger`]) while a run is in progress is skipped
-//!   and counted, never queued;
-//! - **leader-only**: such jobs run only while the role is `leader` with leader jobs enabled (standby,
-//!   draining, `stopLeaderJobs`, shutdown all pause them — Node's `runAtActivation` / `stopLeaderJobs`);
-//! - **staggered**: the first tick waits a per-job delay (default: name hash mod `stagger_max`, ≤10 s);
-//! - **time-boxed**: a run past its timeout is cancelled and counted;
-//! - **skip, don't burst**: missed ticks are dropped (`MissedTickBehavior::Skip`);
-//! - a panicking run is caught, counted and logged; the loop keeps going;
-//! - **handover** (SIGUSR1): [`JobRunner::cancel_leader_runs`] aborts in-flight leader runs except the
-//!   ones marked [`JobSpec::must_finish`] (credential refresh), which [`JobRunner::wait_must_finish`]
-//!   waits for with a bound; a leader run that has not started when the role gate closes never starts.
-
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::future::Future;
@@ -26,17 +9,14 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 use vm2_core::role::{Role, RoleState};
 
-/// What a run reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobOutcome {
     Done,
-    /// The job decided there was nothing to do (disabled by config, precondition missing …).
     Skipped(String),
 }
 
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<JobOutcome, String>> + Send + 'static>>;
 
-/// Context handed to each run.
 #[derive(Clone)]
 pub struct JobCtx {
     pub name: &'static str,
@@ -44,11 +24,9 @@ pub struct JobCtx {
 }
 
 impl JobCtx {
-    /// True once the runner is stopping or this job's role gate closed; long runs should bail out.
     pub fn should_stop(&self) -> bool {
         *self.stop.borrow()
     }
-    /// Resolves when the runner stops.
     pub async fn stopped(&mut self) {
         while !*self.stop.borrow() {
             if self.stop.changed().await.is_err() {
@@ -76,10 +54,8 @@ pub struct JobSpec {
     pub name: &'static str,
     pub every: Duration,
     pub leader_only: bool,
-    /// First-tick delay; `None` = staggered by name.
     pub initial_delay: Option<Duration>,
     pub timeout: Option<Duration>,
-    /// Handover lets an in-flight run finish (bounded) instead of cancelling it.
     pub must_finish: bool,
 }
 
@@ -112,7 +88,6 @@ impl JobSpec {
         self.initial_delay = Some(d);
         self
     }
-    /// Credential refresh and other runs that must not be cut mid-way by a handover.
     pub fn must_finish(mut self) -> Self {
         self.must_finish = true;
         self
@@ -135,7 +110,6 @@ struct Counters {
     max_ms: AtomicU64,
 }
 
-/// Snapshot for `/internal/metrics` and the panel.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct JobStats {
     pub name: &'static str,
@@ -161,13 +135,11 @@ struct Entry {
     spec: JobSpec,
     job: Arc<dyn Job>,
     running: AtomicBool,
-    /// Abort handle of the run in flight.
     current: Mutex<Option<tokio::task::AbortHandle>>,
     counters: Counters,
     idle: Notify,
 }
 
-/// Result of a manual trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerResult {
     Ran(Result<JobOutcome, String>),
@@ -189,7 +161,6 @@ fn stagger_for(name: &str, max: Duration) -> Duration {
     if max.is_zero() {
         return Duration::ZERO;
     }
-    // FNV-1a: stable across runs, so restarts keep the same spread.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in name.bytes() {
         h ^= u64::from(b);
@@ -222,7 +193,6 @@ impl JobRunner {
         })
     }
 
-    /// Register a job; if the runner already started, its loop starts now.
     pub fn register(self: &Arc<Self>, spec: JobSpec, job: impl Job) {
         let entry = Arc::new(Entry {
             spec,
@@ -263,8 +233,6 @@ impl JobRunner {
             _ = tokio::time::sleep(delay) => {}
             _ = wait_true(&mut stop) => return,
         }
-        // setInterval with a running flag: ticks fall on start + k·every; a tick that arrives while the
-        // previous run is still going is dropped (counted), never run late.
         let every = entry.spec.every.max(Duration::from_millis(1));
         let mut next = tokio::time::Instant::now();
         loop {
@@ -290,7 +258,6 @@ impl JobRunner {
         }
     }
 
-    /// One single-flight run; `None` when a run is already in progress.
     async fn run_entry(&self, entry: &Arc<Entry>) -> Option<Result<JobOutcome, String>> {
         if entry.running.swap(true, Ordering::AcqRel) {
             return None;
@@ -383,7 +350,6 @@ impl JobRunner {
         Some(result)
     }
 
-    /// Run a job now (panel "run now", activation). Same single-flight and role gate as the loop.
     pub async fn trigger(&self, name: &str) -> TriggerResult {
         let entry = self
             .entries
@@ -406,8 +372,6 @@ impl JobRunner {
         }
     }
 
-    /// SIGUSR1 step 1 (after the role gate closed): abort every in-flight leader-only run that is not
-    /// `must_finish`. Returns the names of the runs it aborted.
     pub fn cancel_leader_runs(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for e in self.entries.lock().iter() {
@@ -422,7 +386,6 @@ impl JobRunner {
         out
     }
 
-    /// Names of `must_finish` leader runs still in flight.
     pub fn must_finish_running(&self) -> Vec<&'static str> {
         self.entries
             .lock()
@@ -434,7 +397,6 @@ impl JobRunner {
             .collect()
     }
 
-    /// Wait until no `must_finish` leader run is in flight; false on timeout (the run keeps going).
     pub async fn wait_must_finish(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -461,7 +423,6 @@ impl JobRunner {
         }
     }
 
-    /// Stop every loop; running jobs see `should_stop()`. Waits up to `timeout` for them.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
         let _ = self.stop_tx.send(true);
         let deadline = tokio::time::Instant::now() + timeout;
@@ -528,7 +489,6 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Box a closure-produced future as a [`JobFuture`].
 pub fn job<F, Fut>(f: F) -> impl Job
 where
     F: Fn(JobCtx) -> Fut + Send + Sync + 'static,

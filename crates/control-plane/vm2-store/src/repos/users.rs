@@ -1,7 +1,3 @@
-//! `users`. Port of `src/lib/db/repos/users-repo.mjs` (soft delete; `enabled` ⇔ status 'active').
-//! Lookups by id / username are cached 15 s (`entity:user:id:` / `entity:user:name:`), including
-//! "not found", exactly like the Node EntityCache.
-
 use crate::Store;
 use crate::cache::{Invalidation, USER_ID_PREFIX, USER_NAME_PREFIX};
 use crate::error::Result;
@@ -9,7 +5,6 @@ use crate::jscompat_local::js_trim;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Row;
 
-/// `rowToRec` shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserRecord {
     pub id: String,
@@ -52,7 +47,6 @@ impl UserRecord {
     }
 }
 
-/// Input for insert / full update (`valueForColumn` defaults applied).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UserInput {
     pub id: String,
@@ -64,7 +58,6 @@ pub struct UserInput {
     pub concurrency: Option<i64>,
     pub vm_create_quota: Option<i64>,
     pub status: Option<String>,
-    /// Explicit boolean wins over `status`.
     pub enabled: Option<bool>,
     pub notes: Option<String>,
     pub last_login_at: Option<String>,
@@ -203,7 +196,6 @@ impl UsersRepo {
         Ok(row.as_ref().map(UserRecord::from_row))
     }
 
-    /// Full-row update (all columns except id / balance / deleted_at).
     pub async fn update(&self, rec: &UserInput) -> Result<Option<UserRecord>> {
         let prev = self.get_by_id(&rec.id).await?;
         let c = self.store.db().write().await?;
@@ -238,7 +230,6 @@ impl UsersRepo {
         Ok(row.as_ref().map(UserRecord::from_row))
     }
 
-    /// Record a sign-in time only.
     pub async fn touch_last_login(&self, id: &str, at: Option<&str>) -> Result<Option<UserRecord>> {
         if id.is_empty() {
             return Ok(None);
@@ -265,7 +256,6 @@ impl UsersRepo {
         Ok(Some(rec))
     }
 
-    /// Soft delete.
     pub async fn remove(&self, id: &str) -> Result<bool> {
         let prev = self.get_by_id(id).await?;
         let now = self.store.now_iso();

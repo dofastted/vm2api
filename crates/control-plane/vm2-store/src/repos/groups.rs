@@ -1,6 +1,3 @@
-//! `groups` (fixed dictionary; panel tunes a few columns). Port of
-//! `src/lib/db/repos/groups-repo.mjs`; `rate_multiplier(id)` is cached 30 s (`entity:group:rate:`).
-
 use crate::Store;
 use crate::cache::{GROUP_RATE_PREFIX, Invalidation};
 use crate::error::Result;
@@ -43,7 +40,6 @@ impl GroupRecord {
     }
 }
 
-/// Editable attributes (`EDITABLE`); `None` leaves a column unchanged.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupPatch {
     pub description: Option<String>,
@@ -115,7 +111,6 @@ impl GroupsRepo {
             .map(|rate| parse_rate_multiplier(Some(rate)))
     }
 
-    /// Patch editable attributes only.
     pub async fn update(&self, id: i64, patch: &GroupPatch) -> Result<Option<GroupRecord>> {
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();

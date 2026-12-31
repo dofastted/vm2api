@@ -1,6 +1,3 @@
-//! Pools, quota policies and the global prompt policy of `buildConfigSnapshot`
-//! (scheduler-runtime.mjs:3330-3612).
-
 use crate::js::{
     Js, clamp_int, coalesce, is_finite_number, is_nullish, is_true, n, not_false, prop,
     to_js_string, to_number, truthy,
@@ -18,7 +15,6 @@ fn s(v: &str) -> Value {
     Value::String(v.to_owned())
 }
 
-/// `String(v ?? '').trim().toLowerCase()`.
 fn lower_nullish(v: Js<'_>) -> String {
     if is_nullish(v) {
         String::new()
@@ -27,7 +23,6 @@ fn lower_nullish(v: Js<'_>) -> String {
     }
 }
 
-/// `normalizeProviderScope(scope)` (scheduler-pools-repo.mjs:56; default `mixed`).
 pub fn normalize_provider_scope(scope: Js<'_>) -> String {
     let raw = if is_nullish(scope) {
         "mixed".to_owned()
@@ -40,7 +35,6 @@ pub fn normalize_provider_scope(scope: Js<'_>) -> String {
     if raw.is_empty() { "mixed".into() } else { raw }
 }
 
-/// `mainPoolForProviderScope(scope)` (:818).
 pub fn main_pool_for_provider_scope(scope: &str) -> Option<&'static str> {
     match js_trim(scope).to_lowercase().as_str() {
         "anthropic" | "claude" => Some("anthropic"),
@@ -50,7 +44,6 @@ pub fn main_pool_for_provider_scope(scope: &str) -> Option<&'static str> {
     }
 }
 
-/// `defaultSystemPromptModeForProvider(scope)` (scheduler-pools-repo.mjs:68).
 fn default_system_prompt_mode_for_provider(scope: &str) -> &'static str {
     match normalize_provider_scope(Some(&s(scope))).as_str() {
         "openai" | "google" => "passthrough",
@@ -58,8 +51,6 @@ fn default_system_prompt_mode_for_provider(scope: &str) -> &'static str {
     }
 }
 
-/// Canonical optional strategy parser: `fill`, `cache_first`, and `balanced` aliases return
-/// `Some(canonical)`; `null`, `""`, `"inherit"`, and unrecognized tokens return `None`.
 fn normalize_optional_pool_strategy(raw: Js<'_>) -> Option<String> {
     let v = match raw {
         Some(Value::String(x)) => js_trim(x).to_lowercase(),
@@ -73,13 +64,10 @@ fn normalize_optional_pool_strategy(raw: Js<'_>) -> Option<String> {
     }
 }
 
-/// `normalizePoolStrategy(raw, fallback)` (pool-scheduler.mjs:61).
 pub fn normalize_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
     normalize_optional_pool_strategy(raw).unwrap_or_else(|| fallback.into())
 }
 
-/// `normalizeIntraTierStrategy(raw, fallback)` (:828). `"inherit"` / `""` / `null` fall back to
-/// the caller-resolved scope strategy (`fallback`).
 fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
     let v = match raw {
         Some(Value::String(x)) => js_trim(x).to_lowercase(),
@@ -94,12 +82,10 @@ fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
     normalize_pool_strategy(Some(&s(&v)), fallback)
 }
 
-/// `Boolean(Number(x))`-free reads: pool rows are already typed (`rowToPool`).
 fn bool_of(v: Js<'_>) -> bool {
     truthy(v)
 }
 
-/// One DB pool (`p` = a `rowToPool` object with `members`) → pool config JSON.
 pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value {
     let pv = Some(p);
     let members: Vec<Value> = match prop(pv, "members") {
@@ -125,10 +111,7 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
                     "sub_weight_override": if is_nullish(prop(mv, "sub_weight_override")) { Value::Null } else { n(clamp_int(prop(mv, "sub_weight_override"), 1.0, 1000.0, 10.0)) },
                     "member_order": if order.is_finite() { n(order) } else { n(idx as f64) },
                 });
-                // 032: `...(m.prompt_mask_override === 'on' || m.prompt_mask_override === 'off' ? {..} : {})`
-                // (scheduler-runtime.mjs:3499). Only the member row is read: the slot-level
-                // `vms.prompt_mask_override` is resolved by the data plane after member > pool
-                // (`resolve_effective_prompt_mask_enabled`), never folded into the snapshot.
+                // Only read member `prompt_mask_override` here; slot-level override is resolved in the data plane.
                 if let Some(mask @ ("on" | "off")) =
                     prop(mv, "prompt_mask_override").and_then(Value::as_str)
                 {
@@ -249,7 +232,6 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
         "session_overflow_policy".into(),
         str_or("session_overflow_policy", "wait_then_spill"),
     );
-    // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
     if let Some(vendor) = main_pool {
         for key in STICKY_ESCAPE_KEYS {
             m.insert(key.into(), vcfg.policies[vendor]["session"][key].clone());
@@ -308,7 +290,6 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     if prop(pv, "image_model_rules_invalid") == Some(&Value::Bool(true)) {
         m.insert("image_model_rules_invalid".into(), Value::Bool(true));
     }
-    // 031: `...(Array.isArray(p.allowed_models) ? { allowed_models: trimmed non-empty } : {})`.
     if let Some(Value::Array(models)) = prop(pv, "allowed_models") {
         let list: Vec<Value> = models
             .iter()
@@ -324,7 +305,6 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             .collect();
         m.insert("allowed_models".into(), Value::Array(list));
     }
-    // 032: `prompt_mask_mode: on | off | inherit`.
     m.insert(
         "prompt_mask_mode".into(),
         s(match prop(pv, "prompt_mask_mode").and_then(Value::as_str) {
@@ -332,7 +312,6 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
             _ => "inherit",
         }),
     );
-    // 068: `thinking_signature_replace_mode: on | off | inherit` (effective on `zero_inject` pools).
     m.insert(
         "thinking_signature_replace_mode".into(),
         s(
@@ -346,7 +325,6 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value 
     Value::Object(m)
 }
 
-/// When a session leaves an account that turned slow or failing.
 const STICKY_ESCAPE_KEYS: [&str; 4] = [
     "sticky_escape_enabled",
     "sticky_escape_ttft_ms",
@@ -354,7 +332,6 @@ const STICKY_ESCAPE_KEYS: [&str; 4] = [
     "sticky_escape_cooldown_ms",
 ];
 
-/// Materialized defaults. Mixed user pools retain their migration-time values.
 pub struct VirtualCfg {
     policies: Value,
     mixed: Value,
@@ -405,7 +382,6 @@ impl VirtualCfg {
             .unwrap_or("balanced")
     }
 
-    /// `makeVirtualPool(id, name, providerScope, promptMode, members, overrides)` (:3514).
     fn make(
         &self,
         id: &str,
@@ -473,7 +449,6 @@ impl VirtualCfg {
         Value::Object(m)
     }
 
-    /// The five virtual pools in Node's order (:3718-3752). `all` = claude, codex, gemini, api.
     pub fn virtual_pools(
         &self,
         claude: Vec<Value>,
@@ -528,13 +503,10 @@ impl VirtualCfg {
     }
 }
 
-// ------------------------------------------------------------------- global prompt policy
-
 fn prompt_policy(mode: &str, preset: &str) -> Value {
     json!({ "mode": mode, "preset": preset, "text": "", "client_system_policy": "prepend_pool" })
 }
 
-/// `globalPromptPolicyFromPreset(preset)` (:1090).
 fn policy_from_preset(preset: &str) -> Value {
     match preset {
         "zero" => prompt_policy("zero_inject", "zero"),
@@ -544,7 +516,6 @@ fn policy_from_preset(preset: &str) -> Value {
     }
 }
 
-/// `parsePersonaPreset(value, { fallback, allowCustom: true })` (identity/persona-template.mjs:440).
 fn normalize_unified_preset(raw: &str, fallback: Option<&'static str>) -> Option<&'static str> {
     let r = js_trim(raw).to_lowercase();
     match r.as_str() {
@@ -561,7 +532,6 @@ fn normalize_unified_preset(raw: &str, fallback: Option<&'static str>) -> Option
     }
 }
 
-/// `personaPresetFromLegacyMode(mode)` (identity/persona-template.mjs:514).
 fn persona_preset_from_legacy_mode(mode: &str) -> &'static str {
     match js_trim(mode).to_lowercase().as_str() {
         "" => "official_full",
@@ -571,9 +541,6 @@ fn persona_preset_from_legacy_mode(mode: &str) -> &'static str {
     }
 }
 
-/// `resolveGlobalPromptPolicy(routing)` (:1115). `canonicalPersonaCompat` only rewrites the
-/// `official_303` spellings of `persona_preset` to `official_full`, which `parsePersonaPreset`
-/// already maps the same way.
 pub fn resolve_global_prompt_policy(routing: &Value) -> Value {
     let compat = crate::js::path(Some(routing), &["compatibility"]);
     let read = |k: &str| lower_nullish(prop(compat, k));
@@ -614,12 +581,6 @@ pub fn resolve_global_prompt_policy(routing: &Value) -> Value {
     policy_from_preset("official_full")
 }
 
-// ----------------------------------------------------------------------------- quota policies
-
-/// `normalizeCredentialHealthPolicy(routing)` (scheduler-runtime.mjs:258): `routing.credential_health`
-/// `{ claude, codex, gemini }`, each `off | shadow | enforce` (trimmed, lower-cased), anything else
-/// `enforce`. `api_endpoint` nodes have no axis here: the engine maps them to `Off`
-/// (`CredentialHealthPolicy::mode_for_node_type`).
 pub fn credential_health_policy(routing: &Value) -> Value {
     let raw = match prop(Some(routing), "credential_health") {
         Some(v @ Value::Object(_)) => Some(v),
@@ -641,8 +602,6 @@ pub fn credential_health_policy(routing: &Value) -> Value {
     json!({ "claude": norm("claude"), "codex": norm("codex"), "gemini": norm("gemini") })
 }
 
-/// `normalizeOpenAIQuotaPolicy(routing.codex.quota)` → `{ limit_5h, limit_7d }`
-/// (pool/openai-quota-policy.mjs:55, non-strict).
 pub fn codex_quota(routing: &Value) -> Value {
     let q = crate::js::path(Some(routing), &["codex", "quota"]);
     let src = match q {
@@ -650,7 +609,6 @@ pub fn codex_quota(routing: &Value) -> Value {
         _ => None,
     };
     let limit = |k: &str| -> f64 {
-        // `source[key] ?? default`, then a finite number in [0.3, 1] (clamped), else the default 1.
         match prop(src, k) {
             Some(Value::Number(x)) => match x.as_f64() {
                 Some(f) if f.is_finite() => f.clamp(0.3, 1.0),
@@ -678,8 +636,7 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_image_limit"] = n(value);
     }
-    // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
-    // Absent / invalid = off, which keeps the snapshot byte-identical to before.
+    // Omit `account_max_concurrency` when unset/invalid so serde default (0 = off) applies.
     if let Some(value) = prop(src, "account_max_concurrency")
         .and_then(Value::as_f64)
         .filter(|v| v.fract() == 0.0 && (1.0..=1024.0).contains(v))
@@ -689,7 +646,6 @@ pub fn codex_quota(routing: &Value) -> Value {
     result
 }
 
-/// `buildAnthropicQuotaPolicy(routing, dailyGateOverride)` (:774).
 pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Value>) -> Value {
     let r = Some(routing);
     let scheduler = vm2_core::routing::vendors::scheduler(routing, "anthropic");
@@ -711,7 +667,6 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
             "max_rpm": n(num_or0("max_rpm")),
         })
     };
-    // quotaGuardConfigOf(quota) (pool-scheduler.mjs:208)
     let ratio = |v: Js<'_>, d: f64| {
         let x = to_number(v);
         if x.is_finite() && x > 0.0 && x <= 1.0 {
@@ -753,8 +708,6 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
             "critical_band": n(vm2_sched_helpers::panel::slots::quota::critical_band_of(raw_quota)),
             "large_cold_uncached_tokens": n(large_cold),
             "fable_requires_max": not_false(prop(scheduler, "fable_requires_max")),
-            // #4492 shipped the Fable weekly gate in the scheduler policy but nothing projected
-            // it, so `fable_7d_gate` could never be turned on from routing config.
             "fable_7d_gate": is_true(prop(scheduler, "fable_7d_gate")),
             "weekly_split": { "enabled": split_enabled, "fable_share": n(fable_share) },
             "daily_session_gate": {
@@ -767,8 +720,6 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
     })
 }
 
-/// Trusted JEV downgrade pool ids (:3395-3426): enabled `downgrade` role pools first, then the
-/// configured ids that name an enabled pool.
 pub fn trusted_downgrade_ids(
     pools: &[Value],
     routing: &Value,
@@ -802,7 +753,7 @@ pub fn trusted_downgrade_ids(
         if id.is_empty() {
             continue;
         }
-        // poolsById: the last pool with this id wins (Map#set).
+        // Last pool with the same id wins.
         let enabled = pools
             .iter()
             .rev()
@@ -832,8 +783,6 @@ fn codex_new_session_ratio_survives_panel_normalization_and_snapshot_projection(
 
 #[test]
 fn codex_account_max_concurrency_is_off_by_default_and_projected_when_set() {
-    // Unset (and invalid) = off: the key must not appear, so `CodexQuotaPolicy` keeps its
-    // serde default of 0 and behaviour is unchanged.
     assert_eq!(
         codex_quota(&json!({"codex":{"quota":{}}})).get("account_max_concurrency"),
         None
@@ -885,7 +834,6 @@ fn codex_daily_image_limit_survives_panel_normalization_and_snapshot_projection(
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_image_limit"), expected.as_ref());
     }
-    // Per-slot 3-way override: 0 (unlimited) and positive integer both project; invalid is dropped.
     assert_eq!(
         codex_window_override(&json!({"quota_override": {"daily_image_limit": 0}})),
         Some(json!({"daily_image_limit": 0}))
@@ -1102,8 +1050,6 @@ fn virtual_codex_session_queue_timeout_is_never_shorter_than_the_retry_deadline(
 
 #[test]
 fn fable_7d_gate_is_off_by_default_and_projected_when_set() {
-    // #4492 shipped the gate in the scheduler policy; the projection has to carry it or the
-    // routing switch can never turn it on. Unset or non-boolean stays off.
     let off = anthropic_quota_policy(&json!({}), None);
     assert_eq!(off.pointer("/quota/fable_7d_gate"), Some(&json!(false)));
     let on = anthropic_quota_policy(&json!({"pool": {"fable_7d_gate": true}}), None);
@@ -1120,7 +1066,6 @@ fn fable_7d_gate_is_off_by_default_and_projected_when_set() {
 
 #[test]
 fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance() {
-    // Global = cache_first, Codex = fill override, Gemini = null (inherits global).
     let routing = json!({
         "pool": { "strategy": "cache_first" },
         "codex": { "pool": { "strategy": "fill" } },
@@ -1143,7 +1088,6 @@ fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance()
     assert_eq!(strat_of(&vps, VIRTUAL_API), "cache_first");
     assert_eq!(strat_of(&vps, VIRTUAL_ALL), "cache_first");
 
-    // DB pools with "inherit", null, or "" resolve by provider_scope.
     for (scope, expected) in [
         ("anthropic", "cache_first"),
         ("openai", "fill"),
@@ -1170,7 +1114,6 @@ fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance()
         }
     }
 
-    // Explicit DB pool strategies stay unchanged regardless of global/provider overrides.
     for (raw, expected) in [
         ("balanced", "balanced"),
         ("least_inflight_swrr", "balanced"),
@@ -1195,7 +1138,6 @@ fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance()
         );
     }
 
-    // Explicit gemini override + codex null fallback back to global fill.
     let routing_gem_override = json!({
         "pool": { "strategy": "fill" },
         "codex": { "pool": { "strategy": null } },
@@ -1250,7 +1192,6 @@ fn db_pools_of_one_vendor_follow_its_switch_when_slow_settings() {
             assert_eq!(&mapped[key], value, "{vendor} {key}");
         }
     }
-    // Mixed pools keep their own policy: no vendor's settings, so the scheduler's defaults.
     for scope in ["mixed", "api"] {
         let mapped = map(scope);
         for key in wanted[0].1.as_object().unwrap().keys() {

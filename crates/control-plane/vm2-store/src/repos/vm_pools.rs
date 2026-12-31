@@ -1,9 +1,3 @@
-//! `vm_pools` (+ member ids) including the fork column `claude_client_policy`.
-//! Port of the read / policy / enable parts of `src/lib/db/repos/vm-pools-repo.mjs`.
-//! Node looked the policy up with a synchronous query on every pool-bound request
-//! (`admin/key-scope.mjs:324`, uncached); here it is cached 15 s under `entity:pool:` and dropped
-//! on every `vm_pools` write.
-
 use super::{
     Committed, Invalidation, TxHook, committed, committed_if, committed_tables, with_extra_tables,
 };
@@ -15,8 +9,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use tokio_postgres::Row;
 
-/// Fork: a pool member may be a Gemini (Gemini) host account instead of a slot; their ids are
-/// minted as `gemini-<24 hex>` (`isGeminiEnvId`, vm-pools-repo.mjs:19).
 pub fn is_gemini_env_id(id: &str) -> bool {
     id.strip_prefix("gemini-").is_some_and(|h| {
         h.len() == 24
@@ -25,7 +17,6 @@ pub fn is_gemini_env_id(id: &str) -> bool {
     })
 }
 
-/// `dedupeVmIds`: `String(raw ?? '').trim()`, drop empties and repeats, keep first-seen order.
 pub fn dedupe_vm_ids(vm_ids: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in vm_ids {
@@ -44,7 +35,6 @@ fn vm_in_other_pool(vm_id: &str) -> StoreError {
     StoreError::rejected("vm_in_other_pool", format!("槽位 {vm_id} 已在其他账号池"))
 }
 
-/// `mapConstraint` (vm-pools-repo.mjs:579).
 fn map_constraint(e: StoreError) -> StoreError {
     let detail = e.constraint_detail().to_lowercase();
     if e.is_unique_violation() && (detail.contains("vm_pools") || detail.contains("name")) {
@@ -66,7 +56,6 @@ const ACTIVE_POOL_KEY_COUNT_SQL: &str = "SELECT COUNT(DISTINCT k.id)::int AS n F
 const CONFLICT_SQL: &str = "SELECT pool_id, vm_id FROM vm_pool_members WHERE vm_id = ANY($1::text[]) AND pool_id != $2 LIMIT 1";
 const MEMBERS_SQL: &str = "SELECT vm_id FROM vm_pool_members WHERE pool_id = $1 ORDER BY vm_id";
 
-/// `deleteIfUnused` outcome (`{ ok }`, `{ ok:false, error }`, `{ ok:false, error, keys }`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeleteOutcome {
     pub ok: bool,
@@ -82,7 +71,6 @@ fn sorted_utf16(list: &[String]) -> Vec<String> {
     v
 }
 
-/// Values allowed by the migration-900 CHECK constraint (`NULL` follows the panel default).
 pub const CLIENT_POLICIES: &[&str] = &["off", "claude_code", "claude_code_or_omp"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,7 +156,6 @@ impl VmPoolsRepo {
         )))
     }
 
-    /// `SELECT claude_client_policy FROM vm_pools WHERE id = ?` (missing pool → `None`), cached.
     pub async fn client_policy(&self, id: &str) -> Result<Option<String>> {
         self.store
             .caches()
@@ -186,8 +173,6 @@ impl VmPoolsRepo {
             .await
     }
 
-    /// `setClientPolicyAsync`: `None` follows the panel-wide policy. The CHECK constraint rejects
-    /// unknown values (same error as Node).
     pub async fn set_client_policy(
         &self,
         id: &str,
@@ -209,8 +194,6 @@ impl VmPoolsRepo {
         self.get(id).await
     }
 
-    /// `countKeysAsync(id)`: keys referencing the pool (legacy `vm_pool_id`, `default_pool_id` or
-    /// a binding).
     pub async fn count_keys(&self, id: &str) -> Result<i64> {
         let c = self.store.db().hot().await?;
         Ok(c.query_one(ACTIVE_POOL_KEY_COUNT_SQL, &[&id])
@@ -218,7 +201,6 @@ impl VmPoolsRepo {
             .get::<_, i32>(0) as i64)
     }
 
-    /// `insertAsync({ name, enabled, vmIds, afterTx })` with a fresh `pool_<8 hex>` id.
     pub async fn insert(
         &self,
         name: &str,
@@ -230,7 +212,6 @@ impl VmPoolsRepo {
         self.insert_with_id(&id, name, enabled, vm_ids, hook).await
     }
 
-    /// [`VmPoolsRepo::insert`] with a caller-chosen id (tests, imports).
     pub async fn insert_with_id(
         &self,
         id: &str,
@@ -286,7 +267,6 @@ impl VmPoolsRepo {
         ))
     }
 
-    /// `_rethrowPgWriteError`: name / membership uniqueness → Node's business errors.
     async fn rethrow_write_error(
         &self,
         pool_id: &str,
@@ -310,7 +290,6 @@ impl VmPoolsRepo {
         map_constraint(e)
     }
 
-    /// `renameAsync(id, name)`.
     pub async fn rename(&self, id: &str, name: &str) -> Result<Committed<Option<VmPoolRecord>>> {
         let now = self.store.now_iso();
         let c = self.store.db().write().await?;
@@ -334,8 +313,6 @@ impl VmPoolsRepo {
         ))
     }
 
-    /// `updateAsync(id, { name, enabled, vmIds, afterTx })`: one transaction holding the pool row
-    /// (`FOR UPDATE`); a member already in another pool rejects the whole update.
     pub async fn update(
         &self,
         id: &str,
@@ -420,7 +397,6 @@ impl VmPoolsRepo {
         ))
     }
 
-    /// `setMembersAsync(id, vmIds)`.
     pub async fn set_members(
         &self,
         id: &str,
@@ -429,8 +405,7 @@ impl VmPoolsRepo {
         self.update(id, None, None, Some(vm_ids), None).await
     }
 
-    /// `deleteIfUnusedAsync(id, { afterTx })`: under the `vm2api:vm_pool_ref` advisory lock (same
-    /// key as Node), refuse while any key still references the pool.
+    /// Serializes via `vm2api:vm_pool_ref` advisory lock before checking references.
     pub async fn delete_if_unused(
         &self,
         id: &str,
@@ -489,7 +464,6 @@ impl VmPoolsRepo {
         ))
     }
 
-    /// `removeAsync(id)`.
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
         let c = self.store.db().write().await?;
         let n = c
@@ -498,7 +472,6 @@ impl VmPoolsRepo {
         Ok(committed_if(n > 0, n > 0, &["vm_pools", "vm_pool_members"]))
     }
 
-    /// `removeVmAsync(vmId)`: drop a deleted slot from every pool.
     pub async fn remove_vm(&self, vm_id: &str) -> Result<Committed<u64>> {
         let c = self.store.db().write().await?;
         let n = c
@@ -507,7 +480,6 @@ impl VmPoolsRepo {
         Ok(committed_if(n, n > 0, &["vm_pool_members"]))
     }
 
-    /// `setEnabledAsync`.
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<Option<VmPoolRecord>> {
         let now = self.store.now_iso();
         let n = {

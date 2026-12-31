@@ -1,7 +1,4 @@
-//! `Date.prototype.toISOString` for epoch milliseconds.
-
 fn days_to_civil(z: i64) -> (i64, u32, u32) {
-    // Howard Hinnant's civil_from_days.
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -14,7 +11,6 @@ fn days_to_civil(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// `new Date(ms).toISOString()` (UTC, millisecond precision, `Z`).
 pub fn iso_from_ms(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let rem = ms.rem_euclid(86_400_000);

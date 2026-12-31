@@ -1,5 +1,3 @@
-//! Shared state of the slot loops: watchdog holds, kernel faults, the action log, and the skip rule.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,12 +7,10 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::kind::str_or_empty;
 use vm2_slot::state::migration_blocks;
 
-/// One action of a loop, in the fault-injection golden vocabulary (`tests/golden/gen/gen.mjs`).
 pub trait ActionLog: Send + Sync {
     fn log(&self, action: String);
 }
 
-/// Production: actions go to tracing at debug level only.
 pub struct TraceLog;
 impl ActionLog for TraceLog {
     fn log(&self, action: String) {
@@ -22,7 +18,6 @@ impl ActionLog for TraceLog {
     }
 }
 
-/// Test: actions are collected.
 #[derive(Default)]
 pub struct VecLog(pub Mutex<Vec<String>>);
 impl ActionLog for VecLog {
@@ -36,8 +31,6 @@ impl VecLog {
     }
 }
 
-/// Watchdog holds (`kernelWatchdog.hold/release/isHeld`, owner keyed) and the per-slot in-flight check
-/// that `hold()` waits for.
 #[derive(Default)]
 pub struct Holds {
     held: Mutex<HashMap<String, HashSet<String>>>,
@@ -48,7 +41,7 @@ impl Holds {
     pub fn is_held(&self, vm_id: &str) -> bool {
         self.held.lock().contains_key(vm_id)
     }
-    /// Keep the watchdog off a slot; resolves once a check already running for it has settled.
+    /// Holds watchdog off a slot; waits until any in-flight check settles.
     pub async fn hold(&self, vm_id: &str, owner: &str) {
         self.held
             .lock()
@@ -65,7 +58,6 @@ impl Holds {
             }
         }
     }
-    /// Synchronous hold (no wait), for callers outside an async context.
     pub fn hold_now(&self, vm_id: &str, owner: &str) {
         self.held
             .lock()
@@ -82,17 +74,14 @@ impl Holds {
             }
         }
     }
-    /// All slot IDs currently tracked in watchdog holds (`C2` reconciler check).
     pub fn tracked_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.held.lock().keys().cloned().collect();
         ids.sort();
         ids
     }
-    /// Drop all watchdog holds for a removed slot (`C2` reconciler repair).
     pub fn forget(&self, vm_id: &str) -> bool {
         self.held.lock().remove(vm_id).is_some()
     }
-    /// Mark a check of `vm_id` in flight; [`Holds::hold`] waits until the guard is dropped.
     pub fn begin_check(&self, vm_id: &str) -> CheckGuard<'_> {
         let n = Arc::new(Notify::new());
         self.inflight.lock().insert(vm_id.to_string(), n.clone());
@@ -124,7 +113,6 @@ impl Drop for CheckGuard<'_> {
     }
 }
 
-/// `kernelFaults`: slots whose restart budget is spent (L5). Scheduling skips them.
 #[derive(Default)]
 pub struct KernelFaults(Mutex<HashMap<String, String>>);
 
@@ -144,7 +132,6 @@ impl KernelFaults {
     pub fn clear(&self) {
         self.0.lock().clear();
     }
-    /// All slot IDs currently carrying a kernel fault (`C2` reconciler scan).
     pub fn tracked_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.0.lock().keys().cloned().collect();
         ids.sort();
@@ -152,12 +139,10 @@ impl KernelFaults {
     }
 }
 
-/// `vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)`.
 pub fn migrating(vm: &JsObject) -> bool {
     vm.get("migration_pending").is_some_and(JsValue::truthy) || migration_blocks(vm)
 }
 
-/// Why an automatic loop must leave a slot alone (revive, watchdog, reaper). `None` = may act.
 pub fn auto_skip_reason(
     vm: &JsObject,
     holds: &Holds,
@@ -180,7 +165,6 @@ pub fn status_of(vm: &JsObject) -> String {
     str_or_empty(vm.get("status")).to_lowercase()
 }
 
-/// `HARD_DOWN` of the watchdog / cli-node guard / reaper.
 pub fn hard_down(vm: &JsObject) -> bool {
     matches!(
         status_of(vm).as_str(),
@@ -188,7 +172,6 @@ pub fn hard_down(vm: &JsObject) -> bool {
     )
 }
 
-/// `vm.node_id` (`vmNodeId`).
 pub fn node_id(vm: &JsObject) -> Option<String> {
     vm.get("node_id")
         .filter(|v| v.truthy())
@@ -199,14 +182,12 @@ pub fn vm_id(vm: &JsObject) -> String {
     str_or_empty(vm.get("id"))
 }
 
-/// `Date.parse(s) || 0` for the ISO strings vm2 writes.
 pub fn parse_ms(v: Option<&JsValue>) -> i64 {
     v.and_then(JsValue::as_str)
         .and_then(vm2_slot::lifecycle::parse_iso_ms)
         .unwrap_or(0)
 }
 
-/// Owner tag of a hold: `<prefix>:<n>` (Node uses a random UUID; any unique suffix works).
 pub fn owner_tag(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(1);

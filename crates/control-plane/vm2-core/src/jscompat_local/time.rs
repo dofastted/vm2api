@@ -1,7 +1,3 @@
-//! `Date.parse` for the ISO / IMF-fixdate forms the gateway sees, and `Date#toISOString`.
-//! Date-times without an offset are read as UTC (V8 uses local time; production runs with TZ=UTC).
-//! V8's legacy free-form parser is not reproduced (see DIFFERENCES.md).
-
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -41,7 +37,6 @@ fn days_in_month(y: i64, m: i64) -> i64 {
 
 const MAX_MS: f64 = 8.64e15;
 
-/// `new Date(ms).toISOString()`; `None` for an invalid time value.
 pub fn iso_millis(ms: f64) -> Option<String> {
     if !ms.is_finite() || ms.abs() > MAX_MS {
         return None;
@@ -163,7 +158,6 @@ const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
-/// `Wed, 21 Oct 2015 07:28:00 GMT` (IMF-fixdate, also without the weekday).
 fn parse_imf(s: &str) -> Option<f64> {
     let rest = match s.split_once(',') {
         Some((_, r)) => r,
@@ -207,13 +201,11 @@ fn parse_imf(s: &str) -> Option<f64> {
     )
 }
 
-/// `Date.parse(s)`; `None` is NaN.
 pub fn date_parse(s: &str) -> Option<f64> {
     let t = s.trim();
     parse_iso(t).or_else(|| parse_imf(t))
 }
 
-/// `Date.now()`.
 pub fn now_millis() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

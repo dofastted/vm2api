@@ -4,6 +4,14 @@ import {
   canonicalPath,
   normalizeMeViews,
 } from '@/config/nav'
+import { type ReadState, untilNextPoll } from '@/lib/query-poll'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
+import {
+  geminiInventoryOptions,
+  geminiInventoryRefetchInterval,
+} from '@/features/import/gemini-operations'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { BACKGROUND_POLL_MS } from '@/features/vm/use-vm-slots'
 
 /** 底部导航的五个入口。图标在导航组件里配，这里只管去哪和叫什么。 */
 export const MOBILE_TABS = [
@@ -35,4 +43,45 @@ export function activeTab(pathname: string): MobileTab['to'] {
 
 export function badgeText(count: number): string | null {
   return count <= 0 ? null : count > 99 ? '99+' : String(count)
+}
+
+const DASHBOARD_BACKED_ROUTES = new Set([
+  '/overview',
+  '/proxies',
+  '/cluster',
+  '/machines',
+  '/import',
+  '/models',
+  '/system',
+  '/wrap',
+])
+
+export function shouldReuseDashboardForTodoBadge(
+  pathname: string,
+  role?: string | null
+): boolean {
+  if (role !== 'admin' && role !== 'super') return false
+  const head = `/${canonicalPath(pathname).split('/')[1] ?? ''}`
+  return DASHBOARD_BACKED_ROUTES.has(head)
+}
+
+export function dashboardTodoQueries(isAdmin: boolean) {
+  return {
+    dashboard: dashboardQueryOptions(BACKGROUND_POLL_MS),
+    gemini: {
+      ...geminiInventoryOptions(),
+      enabled: isAdmin,
+      refetchInterval: ({
+        state,
+      }: {
+        state: ReadState & { status: string; data?: GeminiInventory }
+      }) => {
+        const interval = geminiInventoryRefetchInterval(
+          state.status,
+          state.data
+        )
+        return interval ? untilNextPoll(state, BACKGROUND_POLL_MS) : false
+      },
+    },
+  }
 }

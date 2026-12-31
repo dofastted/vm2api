@@ -1,16 +1,3 @@
-//! Pure helpers vm2-panel, vm2-catalog and vm2-monitors use from the Claude model-policy,
-//! public catalog and quota-window logic, plus the small kernel / quota / Gemini tools the control
-//! plane needs, lifted out so no control-plane crate (and never `gateway-bin`) depends on
-//! `vm2-dataplane` or `vm2-gemini`.
-//!
-//! | module | lifted from |
-//! |---|---|
-//! | [`uds`] | vm2-dataplane `kernel::uds` (pooled HTTP/1.1 kernel UDS client) |
-//! | [`quota_oauth`] | vm2-dataplane `quota::oauth` (probe classifiers, reset-window checks, official window, reset generations) |
-//! | [`persona_preview`] | vm2-dataplane `kernel::persona_hide::persona_preview_vars` (+ embedded prompt texts) |
-//! | [`envelope`] | vm2-dataplane `kernel::envelope::gateway_policy_ready` |
-//! | [`gemini`] | vm2-gemini `dispatch::gemini_quota_exhausted_from_explain` |
-
 pub mod catalog;
 pub mod envelope;
 pub mod gemini;

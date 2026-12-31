@@ -1,9 +1,3 @@
-//! Node preflight (`placement.mjs:360 preflightNode`, Linux nodes): SSH, Docker version /
-//! architecture / memory, `/dev/kvm` for KVM slots, the private slot tree `<root>/vms`
-//! (created 0700 — preflight is what makes a fresh node usable), free disk, root / sudo for
-//! iptables, swap, and whether the slot image is present (a missing tag is only a warning:
-//! slot creation builds it).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +15,6 @@ fn gib(bytes: f64) -> String {
     format!("{:.1} GiB", bytes / 1024f64.powi(3))
 }
 
-/// `slotImageCheck(ref, present)`.
 pub fn slot_image_check(r: &str, present: bool) -> Value {
     json!({
         "id": "image", "ok": present, "level": "warn",
@@ -29,24 +22,16 @@ pub fn slot_image_check(r: &str, present: bool) -> Value {
     })
 }
 
-/// What the caller knows about the image and the routing.
 pub struct PreflightInput<'a> {
     pub runtime_kvm: bool,
-    /// `slotImageSpec(projectRoot, kernel, { runtime }).ref`, or the spec error.
     pub image_ref: Result<String, String>,
-    /// `slotMemory(null, routing)`.
     pub slot_memory: &'a str,
-    /// `normalizeVmConfig(routing.vm).allow_tcg`.
     pub allow_tcg: bool,
-    /// Architectures the slot binaries exist for. Node: amd64 only ([`AMD64`]); the
-    /// throwaway test node on an arm64 Mac passes its own (test seam, not a behaviour change).
     pub arches: &'a [&'a str],
 }
 
-/// `arch === 'x86_64' || arch === 'amd64'`.
 pub const AMD64: &[&str] = &["x86_64", "amd64"];
 
-/// `preflightNode(nodeId, { kernel, runtime })` → `{ node_id, ok, image, checks }`.
 pub async fn preflight_node(
     mgr: &Arc<ClusterManager>,
     node_id: &str,
@@ -316,7 +301,6 @@ pub async fn preflight_node(
     result(&checks, &image)
 }
 
-/// A failed preflight as the migration reports it.
 pub fn preflight_failed() -> ClusterError {
     crate::migration::migration_error(
         "migration_preflight_failed",

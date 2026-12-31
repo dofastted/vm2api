@@ -1,9 +1,3 @@
-//! The client-facing error bodies of a JEV decision that could not be made (intercept-gate.mjs:
-//! `policyBlockError` jev-intercept.mjs:1055, the unavailable branch :765-776, `unavailablePrimary`
-//! :962, `withJudgeRetry`'s 529 :935-958, the review-incomplete 400 :742-760). Built as JS values
-//! (`{ error: { type, code, message, … } }` in `makeError`'s key order, core/errors.mjs:562) so the
-//! bytes equal Node's.
-
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, collapse_space, slice_head, trim, w};
 
@@ -12,7 +6,6 @@ use super::config::POLICY_BLOCK_MESSAGE;
 pub const JUDGE_BUSY_MESSAGE: &str = "内容审核繁忙，请稍后重试";
 pub const REVIEW_INCOMPLETE_MESSAGE: &str = "请求未完成内容审核：工具证据或相关上下文不完整。未出站，不计违规；原样重试无法完成，请拆分任务并保留完整相关上下文。";
 
-/// `{ status, body }` plus the gate's `errorMessage`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GateError {
     pub status: u16,
@@ -21,7 +14,6 @@ pub struct GateError {
 }
 
 impl GateError {
-    /// `error.body.error`.
     fn inner(&self) -> Option<&Object> {
         self.body.get("error").and_then(Value::as_object)
     }
@@ -34,7 +26,6 @@ impl GateError {
             .unwrap_or_default()
     }
 
-    /// `error.body.error.details.detail` as `String(… || '')`.
     pub fn details_detail(&self) -> JsString {
         match self
             .inner()
@@ -46,7 +37,6 @@ impl GateError {
         }
     }
 
-    /// `{ status, body }` as Node's error object.
     pub fn to_value(&self) -> Value {
         let mut o = Object::new();
         o.set("status", Value::Number(f64::from(self.status)));
@@ -55,7 +45,6 @@ impl GateError {
     }
 }
 
-/// core/errors.mjs `makeError` (no `param`).
 fn make_error(
     error_type: &str,
     code: &str,
@@ -82,7 +71,6 @@ fn make_error(
     (status, Value::Object(body))
 }
 
-/// jev-intercept.mjs:1055 `policyBlockError(requestId)` (403 `policy_blocked`).
 pub fn policy_block_error(request_id: Option<&[u16]>) -> GateError {
     let (status, body) = make_error(
         "permission_error",
@@ -99,7 +87,6 @@ pub fn policy_block_error(request_id: Option<&[u16]>) -> GateError {
     }
 }
 
-/// `String(verdict.detail || '').replace(/\s+/g, ' ').trim().slice(0, 120)`.
 pub fn clean_detail(detail: Option<&Value>) -> JsString {
     let raw = match detail {
         Some(v) if v.truthy() => vm2_jscompat::json::to_js_string(v),
@@ -108,9 +95,6 @@ pub fn clean_detail(detail: Option<&Value>) -> JsString {
     slice_head(trim(&collapse_space(&raw)), 120).to_vec()
 }
 
-/// The gate's block for an unavailable JEV verdict (intercept-gate.mjs:765-776): a 403 whose
-/// message says the decision model was unavailable and nothing was banned; `details.reason` is
-/// `unavailable` (+ `detail`). `detail` is the verdict's raw `detail`.
 pub fn unavailable_block_error(request_id: Option<&[u16]>, detail: Option<&Value>) -> GateError {
     let mut e = policy_block_error(request_id);
     let detail = clean_detail(detail);
@@ -137,13 +121,10 @@ pub fn unavailable_block_error(request_id: Option<&[u16]>, detail: Option<&Value
     e
 }
 
-/// intercept-gate.mjs:962 `unavailablePrimary(requestId)`: the plain 403.
 pub fn unavailable_primary(request_id: Option<&[u16]>) -> GateError {
     policy_block_error(request_id)
 }
 
-/// `withJudgeRetry`'s final answer after the retries (intercept-gate.mjs:944-957): a retryable 529
-/// `policy_judge_busy` carrying the last unavailable block's detail.
 pub fn judge_busy_error(request_id: Option<&[u16]>, last: &GateError) -> GateError {
     let detail = last.details_detail();
     let mut message = w(JUDGE_BUSY_MESSAGE);
@@ -166,7 +147,6 @@ pub fn judge_busy_error(request_id: Option<&[u16]>, last: &GateError) -> GateErr
         529,
         request_id,
     );
-    // `${JUDGE_BUSY_MESSAGE}: ${last.errorMessage || last.error?.body?.error?.message || ''}`.replace(/: $/, '')
     let inner = if !last.error_message.is_empty() {
         last.error_message.clone()
     } else {
@@ -185,8 +165,6 @@ pub fn judge_busy_error(request_id: Option<&[u16]>, last: &GateError) -> GateErr
     }
 }
 
-/// The review-incomplete 400 (intercept-gate.mjs:742-760); `deferred_tool_review` picks the
-/// `tool_evidence_incomplete` keyword over `context_incomplete`.
 pub fn review_incomplete_error(
     request_id: Option<&[u16]>,
     deferred_tool_review: bool,

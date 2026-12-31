@@ -1,13 +1,3 @@
-//! oauth/usage-probe-monitor.mjs: the periodic official `/usage` reconcile of live Claude credential slots.
-//!
-//! Healthy windows stay on Messages headers; a slot hops `GET /api/oauth/usage` (through the probe the host wires,
-//! `buildProbeOne`) when it was never sampled, an Extra reset elapsed, an in-use account's newest sample is older
-//! than `stale_sec`, or a stale Pro classification needs a Fable recheck. One hop per slot at a time (timer and
-//! events share it), at most `concurrency` hops, 64 queued, exponential backoff on failure (never a 0% sample),
-//! up to 3 timed retries after an import.
-//!
-//! The timer belongs to the leader: vm2d starts it in a leader task and stops it on demotion.
-
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use regex::Regex;
@@ -22,7 +12,6 @@ use crate::js::{self, truthy};
 use crate::monitor::vm_has_proxy_path;
 use crate::usage_probe::{should_probe_fable, usage_probe_backoff_remaining_ms};
 
-/// `DEFAULT_USAGE_PROBE` / `normalizeUsageProbeConfig` result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageProbeConfig {
     pub enabled: bool,
@@ -85,7 +74,6 @@ fn as_bool(v: Option<&Value>, fallback: bool) -> bool {
     }
 }
 
-/// `normalizeUsageProbeConfig(raw)`.
 pub fn normalize_usage_probe_config(raw: Option<&Value>) -> UsageProbeConfig {
     let d = UsageProbeConfig::default();
     let src = raw.filter(|v| v.is_object() || v.is_array());
@@ -129,7 +117,6 @@ fn restarted_organization_at(vm: &Value) -> Option<f64> {
     None
 }
 
-/// `isUsageProbeTarget(vm)` (`ipv6_enabled` is `proxyBlockedReason`'s IPv6 egress switch).
 pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
     static GRANT: OnceLock<Regex> = OnceLock::new();
     if !truthy(vm.get("id")) {
@@ -152,9 +139,7 @@ pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
     if grant.is_match(&grant_err) {
         return false;
     }
-    // `refresh_token_reused` is Rust-only and Codex-only: the data plane's per-slot Codex refresh
-    // records it on the runtime row as a dead grant (`is_grant_dead_oauth_error`). Node's regex
-    // does not have it, so a Claude slot keeps Node's behaviour (#4635 review P2-4).
+    // `refresh_token_reused` is Codex-only; Claude slots keep their existing grant error regex.
     if grant_err
         .to_ascii_lowercase()
         .contains("refresh_token_reused")
@@ -177,7 +162,6 @@ pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
 }
 
 const QUOTA_WINDOWS: [&str; 2] = ["5h", "7d"];
-/// Re-hop a stale window at most this often after a probe that did not refresh it.
 pub const STALE_USAGE_PROBE_GAP_MS: f64 = 15.0 * 60_000.0;
 
 fn has_window_data(w: Option<&Value>) -> bool {
@@ -239,7 +223,6 @@ fn has_complete_quota_sample(unified: Option<&Value>) -> bool {
     })
 }
 
-/// pool/quota-window.mjs `parseResetMs` (NaN → `None`).
 pub fn parse_reset_ms(reset: Option<&Value>) -> Option<f64> {
     static DIGITS: OnceLock<Regex> = OnceLock::new();
     match reset {
@@ -269,7 +252,6 @@ pub fn parse_reset_ms(reset: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// pool/quota-observation.mjs `quotaObservationAt(unified, source, label)`.
 pub fn quota_observation_at(unified: Option<&Value>, source: &str, label: &str) -> Value {
     let times = js::get(js::get(unified, "quota_observed_at"), source);
     if truthy(times) {
@@ -293,7 +275,6 @@ pub fn quota_observation_at(unified: Option<&Value>, source: &str, label: &str) 
     }
 }
 
-/// `String(vm?.account_tier_source ?? vm?.claude?.account_tier_source ?? fallback)`.
 fn tier_source_of(vm: Option<&Value>, fallback: &str) -> String {
     match js::get(vm, "account_tier_source") {
         Some(v) if !v.is_null() => js::to_string(Some(v)),
@@ -341,7 +322,6 @@ fn elapsed_extra_reset_ms(unified: Option<&Value>, now: f64) -> Option<f64> {
     reset_ms
 }
 
-/// `latestUsageSampleMs(account)`: newest real quota sample (a Messages header read or an official hop).
 pub fn latest_usage_sample_ms(account: &Value) -> Option<f64> {
     let empty = json!({});
     let unified = first_truthy(&[account.get("unified")]).unwrap_or(&empty);
@@ -371,14 +351,12 @@ pub fn latest_usage_sample_ms(account: &Value) -> Option<f64> {
     let mut latest: Option<f64> = None;
     for t in &times {
         if let Some(at) = parse_date(Some(t)) {
-            // `Math.max(null, at)`: null is 0.
             latest = Some(latest.unwrap_or(0.0).max(at));
         }
     }
     latest
 }
 
-/// `isUsageProbeDue(account, { now, staleMs, active, vm })` → `(due, reason)`.
 pub fn is_usage_probe_due(
     account: &Value,
     now: f64,
@@ -473,7 +451,6 @@ pub fn is_usage_probe_due(
     (true, "extra_window_elapsed")
 }
 
-/// `resetProbeAt(account, vm, config, now)`: a stable deadline after an elapsed 5h reset (opt-in delay + jitter).
 pub fn reset_probe_at(
     account: Option<&Value>,
     vm: &Value,
@@ -511,24 +488,13 @@ pub fn reset_probe_at(
     Some(reset + ((cfg.reset_delay_sec + jitter) * 1000) as f64)
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// The monitor.
-
-/// What the monitor needs from its host (vm2d).
 #[async_trait]
 pub trait UsageMonitorHost: Send + Sync {
-    /// `listVms(project)` (all slot summaries; the monitor filters targets). Async: a Codex
-    /// summary overlays the slot's `codex_slot_runtime` row (`mergeVmRuntime`).
     async fn list_vms(&self) -> Vec<Value>;
-    /// `accountForUsageProbe(vm)`.
     fn account_for_vm(&self, vm: &Value) -> Option<Value>;
-    /// `usageProbeActive(vm, account)`.
     fn is_active(&self, vm: &Value, account: Option<&Value>) -> bool;
-    /// `accountQuota.persistEffectiveWindows(id)` + `poolScheduler.syncQuotaSchedule(vm, account)`.
     fn reconcile(&self, vm: &Value, account: Option<&Value>);
-    /// `panel.buildProbeOne({ id: vm.id, ... })` → its result object.
     async fn probe_one(&self, vm: &Value) -> Value;
-    /// IPv6 egress switch for `vmHasProxyPath`.
     fn ipv6_enabled(&self) -> bool;
     fn now_ms(&self) -> i64 {
         js::now_ms()
@@ -551,7 +517,6 @@ struct Workers {
     queue: VecDeque<oneshot::Sender<()>>,
 }
 
-/// A detached run's answer, shared by every caller that joined it.
 type Flight = watch::Receiver<Option<Value>>;
 
 async fn await_flight(mut rx: Flight) -> Value {
@@ -575,7 +540,6 @@ struct Inner {
     retry_base_ms: i64,
 }
 
-/// `createUsageProbeMonitor(opts)`.
 #[derive(Clone)]
 pub struct UsageProbeMonitor {
     inner: Arc<Inner>,
@@ -612,7 +576,6 @@ impl UsageProbeMonitor {
         self.inner.config.lock().clone()
     }
 
-    /// `getSnapshot()` (the last `runOnce` result).
     pub fn snapshot(&self) -> Option<Value> {
         self.inner.last_run.lock().clone()
     }
@@ -632,7 +595,6 @@ impl UsageProbeMonitor {
         self.inner.host.now_ms()
     }
 
-    /// `takeWorker()`: `Some(None)` = run now, `Some(Some(rx))` = queued, `None` = queue full.
     fn take_worker(&self) -> Option<Option<oneshot::Receiver<()>>> {
         let concurrency = self.inner.config.lock().concurrency;
         let mut w = self.inner.workers.lock();
@@ -729,7 +691,6 @@ impl UsageProbeMonitor {
         self.inner.retries.lock().insert(vm_id.to_owned(), handle);
     }
 
-    /// `probeVm(vm, reason)`: one hop per slot (joined), backoff, bounded workers, timeout.
     pub async fn probe_vm(&self, vm: &Value, reason: &str) -> Value {
         let id = js::str_or_empty(vm.get("id"));
         let rx = {
@@ -747,7 +708,7 @@ impl UsageProbeMonitor {
                 };
                 let (tx, rx) = watch::channel(None);
                 p.insert(id.clone(), rx.clone());
-                // The hop runs detached: a dropped caller never cancels it (Node cannot either).
+                // The hop runs detached: a dropped caller never cancels it.
                 let me = self.clone();
                 let vm = vm.clone();
                 let reason = reason.to_owned();
@@ -782,7 +743,7 @@ impl UsageProbeMonitor {
                     && result.get("ok") != Some(&Value::Bool(false))
                     && js::get(result.get("data"), "ok") != Some(&Value::Bool(false))
                     && js::get(result.get("body"), "ok") != Some(&Value::Bool(false))
-                    // `!(Number(status) >= 400)`: NaN passes.
+                    // NaN passes (same as `!(status >= 400)`).
                     && js::to_number(result.get("status")).partial_cmp(&400.0)
                         .is_none_or(|o| o == std::cmp::Ordering::Less);
                 if ok {
@@ -812,7 +773,6 @@ impl UsageProbeMonitor {
         }
     }
 
-    /// `probeNow(vmId, reason)`: event-driven hop (unknown 429, post-import), same single flight and bounds.
     pub async fn probe_now(&self, vm_id: &str, reason: &str) -> Value {
         let Some(vm) = self
             .list_targets()
@@ -825,7 +785,6 @@ impl UsageProbeMonitor {
         self.probe_vm(&vm, reason).await
     }
 
-    /// `runOnce()`: one pass over the targets (single flight).
     pub async fn run_once(&self) -> Value {
         let rx = {
             let mut f = self.inner.run_flight.lock();
@@ -901,7 +860,6 @@ impl UsageProbeMonitor {
             due.push((vm.clone(), reason));
         }
         let n_due = due.len();
-        // `Promise.all`: every due hop starts before any is awaited.
         let handles: Vec<_> = due
             .iter()
             .map(|(vm, reason)| {
@@ -923,7 +881,6 @@ impl UsageProbeMonitor {
         })
     }
 
-    /// `stop()`: timer and post-import retries.
     pub fn stop(&self) {
         if let Some(t) = self.inner.timer.lock().take() {
             t.abort();
@@ -933,7 +890,6 @@ impl UsageProbeMonitor {
         }
     }
 
-    /// `start({ immediate })`.
     pub fn start(&self, immediate: bool) -> Value {
         self.stop();
         let cfg = self.config();
@@ -965,7 +921,6 @@ impl UsageProbeMonitor {
         json!({ "started": true, "interval_sec": cfg.interval_sec, "run_on_start": cfg.run_on_start })
     }
 
-    /// `setConfig(next, { restart })`.
     pub fn set_config(&self, next: Option<&Value>, restart: bool) -> UsageProbeConfig {
         let cfg = normalize_usage_probe_config(next);
         *self.inner.config.lock() = cfg.clone();
@@ -975,7 +930,6 @@ impl UsageProbeMonitor {
         cfg
     }
 
-    /// Whether the timer is running (for tests and the leader task).
     pub fn running(&self) -> bool {
         self.inner
             .timer

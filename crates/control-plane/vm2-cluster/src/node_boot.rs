@@ -1,21 +1,6 @@
-//! Boot and reload of a slot on a cluster node (`cluster/remote-slot.mjs` `startRemoteSlot`
-//! :1945 / `startRemoteSlotAdmitted` :1953, `reloadRemoteSlot` :2155, `prepare` :1843,
-//! `ensureNodeSlotImage` :1608, `ensureRemoteEgress` :968, `ensureRemoteNetwork` :545,
-//! `resolveRemoteEgressPorts` :636, `probeRemoteAccel` :1225; `remote-slot-files.mjs`
-//! `pushSlotFiles` / `pushSlotBinaries` / `pushSlotCredentials`; `slot-computer-files.mjs`).
-//!
-//! Hard rules kept here:
-//! * the exit is never chosen here: the slot's own `vm.proxy` is used as bound (the exit
-//!   controller ran before the boot); a blocked or missing proxy fails the boot;
-//! * the old container is renamed aside (not removed) until its replacement is up, and rolled
-//!   back in place on any failure (network endpoints included);
-//! * "not found" is only an Engine 404 that names the object (X13: vm2-slot's Engine client);
-//! * a migration boot runs on the exact pinned image id, refused when it is not on the node.
-//!
-//! What lives outside the cluster crate (routing, the local `vms/<id>/` writers, the slot
-//! payload and CRAG package, the subscription files, the record) comes in through
-//! [`NodeBootEnv`]. Golden: `node_boot.json` (Node's start / reload against the recording
-//! fake ssh2 client and fake Docker daemon).
+//! Invariants: never pick a proxy here (use bound `vm.proxy` or fail); rename old containers aside
+//! and roll back in place on failure; treat only object-naming 404s as not-found; migration boots
+//! require the exact pinned image id on the node.
 #![allow(clippy::result_large_err)]
 
 use std::path::PathBuf;
@@ -62,19 +47,11 @@ fn js_s(vm: &JsValue, k: &str) -> String {
         .unwrap_or_default()
 }
 
-/// What a node boot reads from the rest of vm2d.
 pub trait NodeBootEnv: Send + Sync {
     fn env(&self) -> &SlotEnv;
-    /// The control plane's project root (`vms/<id>/` lives under it).
     fn project_root(&self) -> PathBuf;
-    /// `resolveSlotRouting(projectRoot, routing)`.
     fn routing(&self) -> JsValue;
-    /// `writeWorkerFiles(vm, projectRoot, { transparent: true, routing })`: write run/
-    /// (kernel.json, worker.json, internal.token) for a baked-kernel node host; `Err` = Node's throw.
-    /// `ipv6` is the pool switch this boot read ([`Self::ipv6_enabled`]).
     fn write_worker_files(&self, vm: &JsValue, ipv6: bool) -> Result<(), String>;
-    /// `ensureGuestMachineIdFile(projectRoot, vm)`: `vms/<id>/machine-id` = the record's
-    /// `fingerprint.guest_machine_id` (32 hex), rewritten only when it differs.
     fn ensure_machine_id(&self, vm: &JsValue) {
         let id = vm
             .get("fingerprint")
@@ -108,12 +85,7 @@ pub trait NodeBootEnv: Send + Sync {
                 std::io::Write::write_all(&mut f, format!("{}\n", id.to_lowercase()).as_bytes());
         }
     }
-    /// The wrap payload of `pushLiveWrap(…, { required })` (kin-kernel wrapper + bin, cli-node,
-    /// cc-node, glibc): `Ok(None)` = kernel missing and not required (skipped); `Err((code,
-    /// message))` = `kernel_package_missing` when required (kernel or cli-node missing).
     fn live_wrap_files(&self, required: bool) -> Result<Option<Vec<BinFile>>, (String, String)>;
-    /// `publishKvmCragLicense(projectRoot, vm, { force: true })` (vm2-crag, S8) before a running
-    /// KVM CRAG slot's kernel restart on reload.
     fn publish_kvm_crag_license<'a>(
         &'a self,
         vm: &'a JsValue,
@@ -121,11 +93,7 @@ pub trait NodeBootEnv: Send + Sync {
         let _ = vm;
         Box::pin(async { Err("kvm_crag_license_unwired".to_string()) })
     }
-    /// `cragSlotPayload(projectRoot, { required })` → files (rel under `opt/kin/` stripped) +
-    /// digest; `Ok(None)` = no package and not required.
     fn crag_payload(&self, required: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>>;
-    /// Slot-aware variant of [`Self::crag_payload`] so per-slot custom-OS (`crag-debian13`) slots
-    /// allow unbundled shared-store CRAG packages even without global `KIN_OS_RUNTIME_MODE`.
     fn crag_payload_for(
         &self,
         _vm: &JsValue,
@@ -133,28 +101,21 @@ pub trait NodeBootEnv: Send + Sync {
     ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
         self.crag_payload(required)
     }
-    /// The binaries for slot-bin (missing = skipped): vm2d pushes `kin-egress` only (Node also
-    /// `kin-worker`; vm2-hostports H-22).
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)>;
-    /// `proxy_pool_config` (egress config input).
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         None
     }
-    /// `proxy_pool_config.ipv6_enabled` as the pool holds it now. A boot reads it once, waiting
-    /// for the pool as long as it takes: a guessed "off" would mark the slot as failed to start.
+    /// Wait for the pool switch; guessing false would fail IPv6-bound slots.
     fn ipv6_enabled(&self) -> crate::ssh::session::BoxFut<'_, bool> {
         Box::pin(async { false })
     }
-    /// `readCragClusterSubscription(projectRoot, vm)`.
     fn subscription_files(&self, vm: &JsValue) -> Option<SubscriptionFiles> {
         let _ = vm;
         None
     }
-    /// `projectCragUniversalVm(projectRoot, vm)` (CRAG dataplane slots before boot).
     fn project_crag_universal(&self, vm: &JsValue) {
         let _ = vm;
     }
-    /// `localComputerFiles` + custom-user `runtime-etc` (only Docker, non-codex slots).
     fn computer_files(&self, vm: &JsValue) -> Option<Vec<(String, Vec<u8>)>> {
         let fp = self
             .project_root()
@@ -164,8 +125,6 @@ pub trait NodeBootEnv: Send + Sync {
             .join("fingerprint");
         files::local_computer_files(&fp)
     }
-    /// Local KVM `fingerprint/` assets (`hardware.json`, `qemu-smbios.args`, `system/etc/*`,
-    /// `10-slot-preset.json`) to upload before booting a remote KVM slot.
     fn kvm_fingerprint_files(&self, vm: &JsValue) -> Vec<(String, Vec<u8>)> {
         let fp = self
             .project_root()
@@ -175,24 +134,18 @@ pub trait NodeBootEnv: Send + Sync {
             .join("fingerprint");
         files::local_kvm_fingerprint_files(&fp)
     }
-    /// Persist `vm.machine` (MAC / disk serial backfilled from an existing KVM container).
     fn persist_machine(&self, vm_id: &str, machine: &JsValue) {
         let _ = (vm_id, machine);
     }
-    /// After a credential push: strip a local emailed credential and mirror presence into the record.
     fn after_credentials_push(&self, vm: &JsValue, emailed: bool) {
         let _ = (vm, emailed);
     }
-    /// `Date.now()`.
     fn now_ms(&self) -> i64;
-    /// `routing.vm.allow_tcg`.
     fn allow_tcg(&self) -> bool {
         false
     }
 }
 
-/// `slotHost(vm)` of a (Linux) cluster node as vm2-slot's kernel-config host shape: the kernel
-/// and CLIs are baked into the slot image (`bakedKernel`), cli-node / cc-node at `/opt/kin-live`.
 pub fn node_host_shape() -> vm2_slot::kernel_config::HostShape {
     vm2_slot::kernel_config::HostShape {
         native: false,
@@ -205,7 +158,6 @@ pub fn node_host_shape() -> vm2_slot::kernel_config::HostShape {
     }
 }
 
-/// The node-side session of one boot (`nodeSession(nodeId)` + the random-name source).
 pub struct BootSession<'a> {
     pub ns: &'a crate::remote_slot::NodeSession,
     pub rng: &'a dyn NameRng,
@@ -226,7 +178,6 @@ impl BootSession<'_> {
     }
 }
 
-/// State kept across boots (`prepared`, `srcSha256`, CRAG publications).
 pub struct BootState {
     pub prepared: Prepared,
     pub sha: ShaMemo,
@@ -243,8 +194,6 @@ impl Default for BootState {
     }
 }
 
-/// Images the boot needs: the spec reference and the build job (`slotImageSpec` /
-/// `startSlotImageBuild` + `awaitSlotImageBuild`; [`crate::node_images::SlotImageJobs`]).
 pub trait ImageSource: Send + Sync {
     fn reference(&self, kernel: &str, runtime: &str) -> ClusterResult<String>;
     fn build<'a>(
@@ -255,7 +204,6 @@ pub trait ImageSource: Send + Sync {
     ) -> crate::ssh::session::BoxFut<'a, crate::node_images::ImageJob>;
 }
 
-/// [`ImageSource`] over the node image build jobs.
 pub struct JobsImageSource(pub Arc<crate::node_images::SlotImageJobs>);
 
 impl ImageSource for JobsImageSource {
@@ -284,7 +232,6 @@ impl ImageSource for JobsImageSource {
     }
 }
 
-/// `ensureNodeSlotImage(session, nodeId, projectRoot, kernel, runtime)`.
 pub async fn ensure_node_slot_image(
     bs: &BootSession<'_>,
     images: &dyn ImageSource,
@@ -317,7 +264,6 @@ pub async fn ensure_node_slot_image(
     Ok(r)
 }
 
-/// Relays to the slot's kernel and worker sockets (`clusterManager().ensureSlotRelays`).
 pub trait RelayPort: Send + Sync {
     fn ensure<'a>(
         &'a self,
@@ -326,14 +272,12 @@ pub trait RelayPort: Send + Sync {
     ) -> crate::ssh::session::BoxFut<'a, ClusterResult<(String, String)>>;
 }
 
-/// `{ ok, action, runtime }` / `{ ok: false, code, error }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BootResult {
     pub ok: bool,
     pub action: String,
     pub code: Option<String>,
     pub error: Option<String>,
-    /// The rebuilt `vm.runtime` (also applied to the vm passed in).
     pub runtime: Option<Value>,
 }
 
@@ -359,7 +303,6 @@ impl BootResult {
     }
 }
 
-/// `remoteSlotOwner(host, vm)` as an `Owner` (root SSH: 10000+n; else the SSH user).
 pub fn slot_owner(host: &NodeHost, vm: &JsValue, env: &SlotEnv) -> Owner {
     let o = vm2_slot::owner::slot_runtime_owner(vm, env);
     let (uid, gid) = crate::manager::remote_slot_owner(host, (o.uid as u32, o.gid as u32));
@@ -370,7 +313,6 @@ fn owner_for(host: &NodeHost, vm: &JsValue, env: &SlotEnv) -> Option<Owner> {
     (host.uid == 0).then(|| slot_owner(host, vm, env))
 }
 
-/// `probeRemoteAccel(session, routing)`.
 pub async fn probe_remote_accel(s: &dyn SshSession, allow_tcg: bool) -> Result<String, String> {
     match run_remote(
         s,
@@ -386,8 +328,6 @@ pub async fn probe_remote_accel(s: &dyn SshSession, allow_tcg: bool) -> Result<S
     }
 }
 
-/// `ensureRemoteNetwork(docker, { name, bridge, masquerade, labels, runIp, prefix })` →
-/// `(name, subnet, gateway, bridge)`.
 pub async fn ensure_remote_network(
     bs: &BootSession<'_>,
     name: &str,
@@ -440,7 +380,6 @@ pub async fn ensure_remote_network(
     Ok((name.into(), subnet, gateway, bridge.into()))
 }
 
-/// `resolveRemoteEgressPorts(session, vmId, dir)` → `(tcp, dns)`.
 pub async fn resolve_remote_egress_ports(
     s: &dyn SshSession,
     root: &str,
@@ -488,7 +427,6 @@ pub async fn resolve_remote_egress_ports(
     Ok((pair.tcp, pair.dns))
 }
 
-/// `ensureRemoteEgress(session, vm, { imageRef, binaryDigest, projectRoot })` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Egress {
     pub mode: String,
@@ -497,15 +435,12 @@ pub struct Egress {
     pub ip: String,
 }
 
-/// The pool's IPv6 switch for one boot; only a slot bound to an IPv6 proxy depends on it.
 async fn boot_ipv6(env: &dyn NodeBootEnv, vm: &JsValue) -> bool {
     vm2_slot::socks::proxy_blocked_reason(vm.get("proxy"), false).is_some()
         && env.ipv6_enabled().await
 }
 
-/// `ensureRemoteEgress` (per-VM SOCKS exit or the node's local masquerading bridge). The
-/// shared-helper mode (`runtime.egress_mode === 'shared'`) is not supported on nodes here
-/// (S10-15): it is refused instead of falling back to a per-VM bridge.
+/// Shared egress mode is unsupported on nodes; refuse instead of falling back.
 pub async fn ensure_remote_egress(
     bs: &BootSession<'_>,
     env: &dyn NodeBootEnv,
@@ -730,8 +665,6 @@ pub fn vm_slot_generation(vm: &JsValue) -> Option<String> {
     None
 }
 
-// A cold connection can also encounter an empty directory left by an older
-// deployment, before remote retirement fences existed.
 fn current_slot_generation(
     root: &std::path::Path,
     id: &str,
@@ -755,12 +688,10 @@ fn current_slot_generation(
     Ok(expected)
 }
 
-/// Node slots are linux/amd64 (`preflight::AMD64`), but a control plane on arm64 has aarch64
-/// programs next to it, which a node could not run.
+/// Reject non-amd64 host binaries (e.g. arm64 control plane) before uploading to amd64 nodes.
 fn require_amd64_binaries(binaries: &[(String, Option<Vec<u8>>)]) -> ClusterResult<()> {
     for (name, data) in binaries {
         let Some(data) = data else { continue };
-        // ELF, 64-bit, little-endian, `e_machine` 62 (x86-64).
         let amd64 =
             data.len() >= 64 && data.starts_with(b"\x7fELF\x02\x01") && data[18..20] == [62, 0];
         if !amd64 {
@@ -774,14 +705,12 @@ fn require_amd64_binaries(binaries: &[(String, Option<Vec<u8>>)]) -> ClusterResu
     Ok(())
 }
 
-/// `pushSlotBinaries(vm, projectRoot, session)` → binary digest.
 pub async fn push_slot_binaries(
     bs: &BootSession<'_>,
     st: &BootState,
     env: &dyn NodeBootEnv,
     vm: &JsValue,
 ) -> ClusterResult<String> {
-    // Before anything is written on the node.
     let binaries = env.slot_binaries();
     require_amd64_binaries(&binaries)?;
     let id = js_s(vm, "id");
@@ -804,7 +733,6 @@ pub async fn push_slot_binaries(
         sha2::Digest::update(&mut digest, name.as_bytes());
         sha2::Digest::update(&mut digest, &data);
     }
-    // Node ignores the result here (not required: only a missing kernel, which is skipped).
     let _ = push_live_wrap(
         bs.s(),
         bs.rng,
@@ -832,21 +760,17 @@ pub async fn push_slot_binaries(
     Ok(hex::encode(sha2::Digest::finalize(digest)))
 }
 
-/// What the auth CLI push of a remote slot came to (failures are a [`ClusterError`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthCragPush {
     Pushed,
-    /// The control plane has no CRAG package for this architecture.
     PackageMissing {
         arch: &'static str,
     },
-    /// The slot serves inference from the same tree, so a login must not replace it.
+    /// The slot serves inference from the same tree, so login must not replace it.
     ActiveCrag,
-    /// Not a slot this push applies to (Codex, or no node runtime).
     Unsupported,
 }
 
-/// The payload of an auth CLI push, or why nothing may be pushed. Reads the control plane only.
 pub fn auth_crag_payload(
     env: &dyn NodeBootEnv,
     vm: &JsValue,
@@ -864,9 +788,6 @@ pub fn auth_crag_payload(
         }))
 }
 
-/// Zero-restart push of the verified CRAG v2 tree ([`auth_crag_payload`]) onto a running remote
-/// slot's `slot-bin` mount (`/opt/kin-live/crag-v2`) so Claude Code auth login can self-heal when
-/// the bundled native Claude binary is missing or stale.
 pub async fn push_auth_crag_slot(
     bs: &BootSession<'_>,
     st: &BootState,
@@ -898,7 +819,6 @@ pub async fn push_auth_crag_slot(
     .map(|_| ())
 }
 
-/// `pushSlotFiles(vm, slotDir, sets, session)` → pushed rels.
 pub async fn push_slot_files(
     bs: &BootSession<'_>,
     st: &BootState,
@@ -923,7 +843,7 @@ pub async fn push_slot_files(
             .then(|| serde_json::from_slice::<Value>(&data).ok())
             .flatten();
         if let Some(cfg) = &config {
-            // Publish the payload (wrap kernel and, for CRAG, its package) before the config naming it.
+            // Publish the wrap/CRAG payload before the config that references it.
             let crag = cfg.get("dataplane").and_then(Value::as_str) == Some("crag");
             if !is_codex_vm(vm) {
                 let wrap = push_live_wrap(
@@ -999,7 +919,6 @@ pub async fn push_slot_files(
     Ok(pushed)
 }
 
-/// `reconcileSlotCredentials` = `pushSlotCredentials`.
 pub async fn reconcile_slot_credentials(
     bs: &BootSession<'_>,
     st: &BootState,
@@ -1022,7 +941,6 @@ pub async fn reconcile_slot_credentials(
     Ok(pushed)
 }
 
-/// `clusterComputerPolicy(projectRoot, vm)` → `(computer, required)`.
 pub fn cluster_computer_policy(env: &dyn NodeBootEnv, vm: &JsValue) -> (bool, bool) {
     let computer = !is_kvm_runtime(vm) && !is_codex_vm(vm) && env.computer_files(vm).is_some();
     let required = computer && vm2_slot::kernel_config::slot_telemetry_enabled(vm);
@@ -1080,19 +998,14 @@ fn stamped_vm(vm: &JsValue) -> JsValue {
     v
 }
 
-/// The renamed-aside original: name, was running, network endpoints to restore.
 type Backup = (String, bool, Vec<(String, Value)>);
 
-/// Options of one start.
 #[derive(Clone, Debug, Default)]
 pub struct StartArgs {
     pub recreate: bool,
-    /// A cold migration boots this exact image id.
     pub pinned_image_id: Option<String>,
 }
 
-/// `startRemoteSlotAdmitted(vm, projectRoot, { recreate, routing, pinnedImageId })`. `vm` is
-/// updated in place (kernel / timezone / locale defaults, `machine` backfill, `runtime`).
 #[allow(clippy::too_many_arguments)]
 pub async fn start_remote_slot(
     bs: &BootSession<'_>,
@@ -1106,7 +1019,6 @@ pub async fn start_remote_slot(
     start_with_ipv6(bs, st, env, images, relays, vm, args, None).await
 }
 
-/// [`start_remote_slot`]; `ipv6` is the switch when a reload has already read it.
 #[allow(clippy::too_many_arguments)]
 async fn start_with_ipv6(
     bs: &BootSession<'_>,
@@ -1172,7 +1084,6 @@ async fn start_inner(
     let routing = env.routing();
     let id = js_s(vm, "id");
     let kernel = js_s(vm, "kernel");
-    // prepare(): image (pinned for a migration), the KVM egress image, owner, dirs.
     let image = match &args.pinned_image_id {
         Some(pin) => {
             let ok = pin.len() == 71
@@ -1201,7 +1112,7 @@ async fn start_inner(
             }
         }
     };
-    // Egress helper runs kin-egress at /usr/local/bin; KVM images bake the payload under /opt/kin-guest.
+    // Egress helper needs kin-egress at /usr/local/bin; KVM images bake payload under /opt/kin-guest.
     let egress_image = if kvm {
         match ensure_node_slot_image(bs, images, &kernel, "docker").await {
             Ok(r) => r,
@@ -1461,8 +1372,6 @@ async fn start_inner(
         } else {
             Vec::new()
         };
-        // A cluster patch 4: persona MAC and computer hostname for a node Docker slot with a
-        // computer identity (read only when that slot has one; the body applies the switches).
         let (persona_mac, computer_hostname) = if !kvm && computer {
             let fp = env
                 .project_root()
@@ -1634,7 +1543,6 @@ fn backfill_machine(env: &dyn NodeBootEnv, vm: &mut JsValue, ex: &Value) {
             a
         }
     };
-    // readComputerHardwareMac(projectRoot, vm.id): kvm/fingerprint/hardware.json en0_mac || mac.
     let mac = if mac.is_empty() {
         let hw = env
             .project_root()
@@ -1696,7 +1604,6 @@ fn backfill_machine(env: &dyn NodeBootEnv, vm: &mut JsValue, ex: &Value) {
     }
 }
 
-/// `updateRemoteSlotRestartPolicy(docker, info, policy)` → changed.
 pub async fn update_restart_policy(
     docker: &NodeEngine,
     info: &Value,
@@ -1722,8 +1629,6 @@ pub async fn update_restart_policy(
     Ok(true)
 }
 
-/// `reloadRemoteSlotAdmitted(vm, projectRoot, { routing })`: rewrite + push config, bounce the
-/// container; recreate only through [`start_remote_slot`] when the container no longer matches.
 pub async fn reload_remote_slot(
     bs: &BootSession<'_>,
     st: &BootState,
@@ -1963,15 +1868,8 @@ async fn reload_inner(
     })
 }
 
-/// `docker/kin-kvm/guest/kin-crag-apparmor` (the guest script `kvmCragAppArmorCommand` runs).
 pub const KVM_CRAG_APPARMOR_SCRIPT: &str = include_str!("../assets/kin-crag-apparmor");
 
-/// `pushKernelSelection(vm, projectRoot, kernel)` (cluster/remote-slot-files.mjs:523): the baked
-/// kernel deploy of a node slot during an install — prepare the remote dir, push the live wrap
-/// (required unless CRAG), the CRAG slot payload (required for CRAG / KVM; a non-required failure
-/// is ignored like Node's catch), accept the native Claude setup for CRAG, and the KVM kernel
-/// selector. `Ok(Value)` is Node's answer (`{ ok, … }` / `{ ok: false, code, error }`); a
-/// transport failure of the always-run steps is `Err` (Node throws; the installer maps it).
 pub async fn push_kernel_selection(
     bs: &BootSession<'_>,
     st: &BootState,
@@ -2023,7 +1921,6 @@ pub async fn push_kernel_selection(
     let crag = match pushed {
         Ok(c) => c,
         Err(e) if require_crag => {
-            // `String(error?.message || error).slice(0, 300)` (UTF-16 units).
             let units: Vec<u16> = e.message.encode_utf16().take(300).collect();
             let msg = String::from_utf16_lossy(&units);
             let code = if e.code.is_empty() {
@@ -2035,7 +1932,6 @@ pub async fn push_kernel_selection(
         }
         Err(_) => serde_json::json!({ "ok": true, "pushed": false }),
     };
-    // `isNativeNodeVm(vm)`: the node's platform (the session's probed host).
     let native = bs.host().platform == "darwin";
     if kernel == "crag" && !is_codex_vm(vm) && !native {
         accept_remote_native_claude_setup(bs.s(), bs.rng, &dir, owner, "/run/kin/work").await?;
@@ -2046,12 +1942,6 @@ pub async fn push_kernel_selection(
     Ok(serde_json::json!({ "ok": true, "wrap": wrap, "crag": crag }))
 }
 
-/// `refreshDockerSlotPayload(vm, projectRoot, { routing, recreate })` (cluster/remote-slot.mjs:1657)
-/// for a Docker / KVM node slot (the CRAG runtime admission around a running slot is the
-/// caller's): push the CRAG layer onto the existing slot-bin mount, keep a running container whose
-/// image and command are current, recreate a running one onto the current image (built when
-/// missing), report a stopped one as changed. Node's item `{ id, node_id, ok, image,
-/// kernel_changed, restarted, kernel }` / `{ id, node_id, ok: false, code, error }`.
 #[allow(clippy::too_many_arguments)]
 pub async fn refresh_docker_slot_payload(
     bs: &BootSession<'_>,
@@ -2080,8 +1970,6 @@ pub async fn refresh_docker_slot_payload(
     let routing = env.routing();
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    // Older images have no CRAG layer: publish the tree onto the slot-bin mount first
-    // (`pushCragSlot` prepares the remote dir itself once there is a payload).
     let crag_required = resolve_kernel_dataplane(vm, &routing) == Some("crag");
     let pushed = async {
         let payload = env.crag_payload_for(vm, crag_required)?;
@@ -2208,7 +2096,6 @@ pub async fn refresh_docker_slot_payload(
 mod tests {
     use super::*;
 
-    /// A control plane with the given global routing and no CRAG package.
     struct NoPackageEnv {
         env: SlotEnv,
         routing: JsValue,
@@ -2253,15 +2140,12 @@ mod tests {
                 &wrap,
                 AuthCragPush::ActiveCrag,
             ),
-            // Nothing on the record: the slot runs CRAG through the global routing.
             (json!({}), &crag, AuthCragPush::ActiveCrag),
-            // No dataplane anywhere: the last kernel install decides.
             (
                 json!({ "kernel_installation": { "kernel": "crag" } }),
                 &unset,
                 AuthCragPush::ActiveCrag,
             ),
-            // CRAG once installed, then switched back to `wrap`, by the slot or globally.
             (
                 json!({ "dataplane": "wrap", "kernel_installation": { "kernel": "crag" } }),
                 &crag,

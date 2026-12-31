@@ -24,7 +24,8 @@ import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 
 const LIVE_POLL_MS = 5000
 const LIVE_SSE_RECONCILE_MS = 30_000
-const BACKGROUND_POLL_MS = 60_000
+/** 只要台数、不看细节时隔多久刷新一次。 */
+export const BACKGROUND_POLL_MS = 60_000
 
 export function vmSlotsPollIntervals({
   live,

@@ -1,9 +1,3 @@
-//! core/sensitive-population.mjs (+ population-egress.mjs gate): the local population-data
-//! outbound check — `isValidChineseId18` (:112), `isChineseId15` (:120), `scanPopulationText`
-//! (:174), `scanPopulationRequest` (:233) and `populationBlockMessage` (:343).
-//! population-egress.mjs keeps this switched off (`populationGuardEnabled = false`, 2026-10-22);
-//! [`population_egress_scan`] takes the switch as an argument.
-
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -55,7 +49,6 @@ fn days_in_month(y: u32, m: u32) -> u32 {
     }
 }
 
-/// :98 `validDate`: a real calendar day from 1800 on, not in the future.
 fn valid_date(yyyymmdd: &[u16]) -> bool {
     let (year, month, day) = (
         digits_value(&yyyymmdd[..4]),
@@ -78,7 +71,6 @@ fn is_digit(c: u16) -> bool {
     (48..=57).contains(&c)
 }
 
-/// :112 `isValidChineseId18`.
 pub fn is_valid_chinese_id18(value: &[u16]) -> bool {
     let id = trim(value);
     let shape = id.len() == 18
@@ -94,7 +86,6 @@ pub fn is_valid_chinese_id18(value: &[u16]) -> bool {
     u16::from(ID_CHECK_CODES[(sum % 11) as usize]) == upper
 }
 
-/// :120 `isChineseId15`.
 pub fn is_chinese_id15(value: &[u16]) -> bool {
     let id = trim(value);
     if id.len() != 15
@@ -182,7 +173,6 @@ fn synthetic_value(v: &[u16]) -> bool {
     SYNTHETIC_VALUE.test(v)
 }
 
-/// :125 `dataValue`.
 fn data_value(value: &[u16]) -> bool {
     let text = trim(value);
     !text.is_empty()
@@ -246,7 +236,6 @@ fn address_value(v: &[u16], cn: bool) -> bool {
     ANY_LATIN.test(v) && ANY_DIGIT.test(v) && ANY_SPACE.test(v)
 }
 
-/// The compiled `fieldMatches` regex for one key source.
 fn field_regex(key: &str) -> Regex {
     let pattern = format!(
         r#"(?<![\p{{L}}\p{{N}}_]){key}["'\]]?\s*[:：=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s,，;；}}\]\n]+))"#
@@ -272,7 +261,6 @@ static FIELDS: LazyLock<FieldRegexes> = LazyLock::new(|| FieldRegexes {
     en_address: field_regex(EN_ADDRESS_KEY),
 });
 
-/// :139 `fieldMatches` values (all of them, trimmed).
 fn field_values(re: &Regex, text: &[u16]) -> Vec<JsString> {
     re.iter(text)
         .map(|m| {
@@ -300,7 +288,7 @@ fn field_is_data(re: &Regex, text: &[u16], kind: FieldKind) -> bool {
     })
 }
 
-/// :154 `credentialView`: scalar credential values out of the view (never out of the request).
+/// Masks scalar credential values out of the scan view only (never mutates the request).
 fn credential_view(text: &[u16]) -> JsString {
     let replaced = CREDENTIAL_ASSIGNMENT.replace_with(text, |m| {
         let full = m.text(text);
@@ -318,14 +306,12 @@ fn credential_view(text: &[u16]) -> JsString {
     PRIVATE_KEY.replace(&replaced, &w("[OPERATIONAL_PRIVATE_KEY]"))
 }
 
-/// `{ hit, reasons }` of the text scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PopulationTextScan {
     pub hit: bool,
     pub reasons: Vec<&'static str>,
 }
 
-/// :174 `scanPopulationText`.
 pub fn scan_population_text(text: &[u16]) -> PopulationTextScan {
     let body = credential_view(text);
     let mut reasons: Vec<&'static str> = Vec::new();
@@ -398,7 +384,6 @@ pub fn scan_population_text(text: &[u16]) -> PopulationTextScan {
     }
 }
 
-/// :216 `decodedText`.
 fn decoded_text(data: &[u16]) -> Option<JsString> {
     if data.is_empty() || data.len() > MAX_CHARS * 2 || !BASE64_TEXT.test(data) {
         return None;
@@ -411,8 +396,6 @@ fn decoded_text(data: &[u16]) -> Option<JsString> {
     }
 }
 
-/// One request part to scan. `List` is a JS array literal built by the caller
-/// (`policyBody: [policyBody, policyDocumentOverride]`); its elements keep their identity.
 pub enum ScanSource<'a> {
     One(&'a Value),
     List(Vec<Option<&'a Value>>),
@@ -458,7 +441,6 @@ impl Walk {
         }
     }
 
-    /// Process one stack item; children go onto `stack` (DFS order as Node's single stack).
     fn step<'a>(&mut self, item: Item<'a>, stack: &mut Vec<Item<'a>>) -> Result<(), ()> {
         self.nodes += 1;
         if self.nodes > MAX_NODES || item.depth > MAX_DEPTH {
@@ -479,7 +461,6 @@ impl Walk {
                     return Err(());
                 }
                 for v in items.iter().rev() {
-                    // A missing element is still a node (`value == null → continue` after counting).
                     let node = match v {
                         Some(v) => Node::Borrowed(v),
                         None => Node::Owned(Box::new(Value::Null)),
@@ -514,8 +495,6 @@ impl Walk {
                     }
                     self.container(v, depth, decode_depth, stack, Node::Borrowed)
                 } else if let Node::Owned(v) = node {
-                    // Parsed/decoded values are fresh objects: never seen before. Their children
-                    // are cloned out so the stack owns them (same order, same counts).
                     self.container(&v, depth, decode_depth, stack, |c| {
                         Node::Owned(Box::new(c.clone()))
                     })
@@ -684,7 +663,6 @@ impl Walk {
     }
 }
 
-/// `{ hit, reasons, truncated }`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PopulationScan {
     pub hit: bool,
@@ -692,7 +670,6 @@ pub struct PopulationScan {
     pub truncated: bool,
 }
 
-/// :233 `scanPopulationRequest({ inbound, body, policyBody })`: pass the parts in that order.
 pub fn scan_population_request(sources: &[Option<ScanSource>]) -> PopulationScan {
     let mut stack: Vec<Item> = Vec::new();
     for s in sources.iter().flatten() {
@@ -746,8 +723,6 @@ pub fn scan_population_request(sources: &[Option<ScanSource>]) -> PopulationScan
     }
 }
 
-/// population-egress.mjs:17 `populationEgressError`'s decision: `None` when the guard is off or
-/// nothing was found, else the scan (the caller builds the 403 `sensitive_population_blocked`).
 pub fn population_egress_scan(
     enabled: bool,
     sources: &[Option<ScanSource>],
@@ -759,7 +734,6 @@ pub fn population_egress_scan(
     scan.hit.then_some(scan)
 }
 
-/// :343 `populationBlockMessage`.
 pub fn population_block_message(scan: &PopulationScan) -> &'static str {
     if scan.reasons.contains(&"scan_truncated") {
         SENSITIVE_POPULATION_TRUNCATED_MESSAGE

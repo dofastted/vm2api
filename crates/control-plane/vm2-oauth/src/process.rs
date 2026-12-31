@@ -1,9 +1,3 @@
-//! One-shot child process with captured output: `spawnCapturedProcess` (transport/slot-oauth.mjs:68).
-//!
-//! stdin is written then closed; stdout is capped at 1 MiB (over the cap: SIGKILL + `output_limit`), stderr at
-//! 64 KiB; on timeout the child gets SIGKILL and the call returns at once with `timed_out`. Each complete stdout
-//! line is handed to `on_line` as it arrives (the Node `readline` hook).
-
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
@@ -18,17 +12,14 @@ pub const STDERR_LIMIT: usize = 65536;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Captured {
-    /// Exit code; `None` when killed, timed out or not started.
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
     pub output_limit: bool,
-    /// Spawn failure (`child.once('error')`), already cut to 300 chars.
     pub spawn_error: Option<String>,
 }
 
-/// Spawn `bin argv...`, feed `stdin`, capture output. `env: None` inherits the environment (Node default).
 pub async fn run_captured(
     bin: &Path,
     argv: &[String],
@@ -139,8 +130,7 @@ pub async fn run_captured(
                 spawn_error: None,
             }
         }
-        // The child lived in the timed-out future and was dropped with it: kill_on_drop sends SIGKILL and
-        // tokio reaps it in the background.
+        // Dropping the timed-out future triggers kill_on_drop (SIGKILL) and background reaping.
         Err(_) => Captured {
             timed_out: true,
             ..Default::default()
@@ -148,7 +138,6 @@ pub async fn run_captured(
     }
 }
 
-/// The last non-empty trimmed stdout line parsed as JSON (`lastJsonLine`).
 pub fn last_json_line(stdout: &str) -> Option<serde_json::Value> {
     let last = stdout
         .split('\n')

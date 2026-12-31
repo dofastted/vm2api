@@ -1,8 +1,3 @@
-//! notify.mjs:1819-2570 `createNotifyMonitor`: one check (`runOnce`: snapshot, legacy pool events,
-//! 30 s credential confirmation, digest / cooldown, vm_down retries, operational signals through
-//! the noise engine, delivery audit), reports (`sendReport`, the report crons' watermarks),
-//! `preview` and the status view; snapshot.mjs:1378 `collectOperationalSnapshot` assembly.
-
 use crate::js::*;
 use crate::noise::{AuditStore, NoiseEngine};
 use crate::pool::{detect_pool_notify_events, event_title, format_notify_message};
@@ -12,14 +7,11 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
-/// The raw inputs of `collectOperationalSnapshot` (what its SQL / scheduler / host reads return).
 #[derive(Clone, Debug, Default)]
 pub struct OpsInputs {
-    /// `queryTodayRevokedByPlatformAsync` (`None` = table missing / failed).
     pub today_revoked: Option<Value>,
     pub daily: Value,
     pub recent_5m: Value,
-    /// The anthropic-400 window when it is not 5 minutes.
     pub recent_a400: Option<Value>,
     pub weekly: Option<Value>,
     pub monthly: Option<Value>,
@@ -32,15 +24,12 @@ pub struct OpsInputs {
     pub api_keys: Option<Vec<Value>>,
     pub crag_licenses: Option<Vec<Value>>,
     pub efficiency_24h: Option<Value>,
-    /// #3846 `queryAccountOverloadBursts`: `None` = not queried (key absent), `Some(Null)` = the
-    /// read failed (a missing observation must not resolve a firing incident), else the rows.
+    /// `None` = not queried, `Some(Null)` = query failed (must not resolve a firing incident).
     pub account_overload_bursts: Option<Value>,
 }
 
-/// Internal snapshot keys Node keeps non-enumerable (`raw_vms`, pools' `all_members`).
 pub const RAW_VMS: &str = "__raw_vms";
 
-/// Strip the non-enumerable fields (what `JSON.stringify` of the Node snapshot shows).
 pub fn public_snapshot(s: &Value) -> Value {
     let mut s = s.clone();
     if let Some(m) = s.as_object_mut() {
@@ -70,7 +59,6 @@ fn class_state(c: &VmClass) -> &'static str {
     }
 }
 
-/// `collectOperationalSnapshot({ baseSnapshot, ... })` once its reads are done.
 pub fn build_operational_snapshot(
     base: Option<&Value>,
     inp: &OpsInputs,
@@ -116,7 +104,6 @@ pub fn build_operational_snapshot(
                 "platform": item["platform"], "plan": item["plan"],
                 "email": if truthy(item.get("email")) { item["email"].clone() } else { Value::Null },
             });
-            // classifyGeminiEnv has no `isRevoked`: Gemini rows carry `revoked: undefined` (omitted).
             if let Some(r) = item.get("revoked") {
                 row["revoked"] = r.clone();
             }
@@ -280,33 +267,23 @@ pub fn build_operational_snapshot(
     Value::Object(out)
 }
 
-/// What a check reads and where it sends (Node `opts.*`).
 #[async_trait]
 pub trait Ports: Send + Sync {
-    /// `Date.now()` / `opts.now()`.
     fn now(&self) -> f64;
-    /// `opts.snapshot()`: `summarizePoolAvailability` of the enriched slots, with the slots under
-    /// [`RAW_VMS`]. `None` = no snapshot function.
     async fn snapshot(&self) -> Option<Value>;
-    /// `opts.vmSnapshot()` (`snapshotVmConnectivity`); `None` = not configured.
     async fn vm_snapshot(&self) -> Option<Vec<Value>> {
         None
     }
-    /// `opts.poolSnapshot()` (`createSchedulerPoolSnapshot`, pools with `all_members`).
     async fn pool_snapshot(&self) -> Option<Vec<Value>> {
         None
     }
-    /// The reads of `opts.operationalSnapshot` (`None` = not configured).
     async fn ops(&self, _cfg: &Value, _now: f64, _include_long: bool) -> Option<OpsInputs> {
         None
     }
-    /// `opts.send` (tests) or `dispatchNotify(config, message, { channels })`.
     async fn send(&self, cfg: &Value, message: &Value, channels: Option<&[String]>) -> Value;
-    /// `typeof opts.send === 'function'`.
     fn custom_send(&self) -> bool {
         false
     }
-    /// `opts.confirmCredential(account)` (not wired in production).
     async fn confirm_credential(&self, _account: &Value) -> Option<Value> {
         None
     }
@@ -351,7 +328,6 @@ fn map_del<T>(m: &mut Vec<(String, T)>, k: &str) {
     m.retain(|(x, _)| x != k);
 }
 
-/// The notify monitor.
 pub struct Monitor {
     config: Mutex<Value>,
     state: Mutex<State>,
@@ -360,7 +336,6 @@ pub struct Monitor {
     pub audit: Option<std::sync::Arc<dyn AuditStore>>,
     pub ports: std::sync::Arc<dyn Ports>,
     pub base_url: String,
-    /// `opts.confirmWaitMs` (30 s).
     pub confirm_wait_ms: f64,
 }
 
@@ -391,14 +366,12 @@ fn acc_map(snap: Option<&Value>) -> Vec<(String, Value)> {
     out
 }
 
-/// An account that died this recently is reported even when no check saw it alive.
 const CRED_CATCH_UP_MS: f64 = 86_400_000.0;
 
 fn is_reported(row: Option<&Value>) -> bool {
     row.is_some_and(|r| r["state"] == "firing" && num0(r.get("sent_count")) > 0.0)
 }
 
-/// The incident of one dead account.
 fn cred_signal(kind: &str, a: &Value) -> Value {
     let p = normalize_provider_key(a.get("platform"));
     let label = match kind {
@@ -462,14 +435,12 @@ impl Monitor {
         self.config.lock().clone()
     }
 
-    /// `setConfig(next)` (the caller restarts the timers).
     pub fn set_config(&self, next: &Value) -> Value {
         let n = vm2_panel::routing::config::normalize_notify(Some(next));
         *self.config.lock() = n.clone();
         n
     }
 
-    /// `opts.confirmPollMs` default.
     pub fn confirm_poll_ms(&self) -> f64 {
         if self.confirm_wait_ms > 0.0 {
             (self.confirm_wait_ms / 3.0).floor().clamp(1000.0, 10_000.0)
@@ -478,7 +449,6 @@ impl Monitor {
         }
     }
 
-    /// `scheduleConfirmRecheck`'s delay when credential confirmations are pending.
     pub fn confirm_recheck_delay_ms(&self) -> Option<f64> {
         let st = self.state.lock();
         if st.pending_cred.is_empty() {
@@ -514,7 +484,6 @@ impl Monitor {
         now - prev >= wait * 1000.0
     }
 
-    /// `dispatchWithAudit(message, meta, deliveryOptions)`.
     async fn dispatch_with_audit(
         &self,
         cfg: &Value,
@@ -590,9 +559,6 @@ impl Monitor {
         (ok, result, failed, err)
     }
 
-    /// Dead accounts of this check: the ones to report now, and the incidents that stay open
-    /// without a message. What was reported is read from the stored incidents, so a flap, a
-    /// restart or an upgrade does not repeat it.
     async fn reconcile_creds(
         &self,
         prev: Option<&Value>,
@@ -619,7 +585,6 @@ impl Monitor {
                 to_js_string(row.get("id")),
                 to_js_string_or_empty(row.get("email"))
             );
-            // One dead account is one problem: only its most specific state is reported.
             let kind = if t(row, "usable") || !t(row, "has_token") {
                 None
             } else if on("revoked") && t(row, "revoked") {
@@ -663,7 +628,6 @@ impl Monitor {
                 && if issue.is_finite() {
                     issue <= last_sent
                 } else {
-                    // Rows of older versions were closed right after the message.
                     stored
                         .as_ref()
                         .is_some_and(|r| r.pointer("/meta/rules").is_none())
@@ -674,7 +638,6 @@ impl Monitor {
                 continue;
             }
             if stored.as_ref().is_some_and(|r| r["state"] == "firing") {
-                // Confirmed, but quiet hours or a failed delivery kept the message back.
                 ready.push((kind.into(), row.clone()));
                 continue;
             }
@@ -702,7 +665,6 @@ impl Monitor {
                                 _ => t(o, kind),
                             }
                     });
-            // It may also have died while this process was not running.
             if !seen_alive && !(issue.is_finite() && started - issue < CRED_CATCH_UP_MS) {
                 drop(st);
                 open.push((sig, stored));
@@ -787,7 +749,6 @@ impl Monitor {
         (out, open)
     }
 
-    /// The stored incident of this account (not of an earlier account in the same slot).
     async fn cred_row(&self, sig: &Value) -> Option<Value> {
         let row = self
             .noise()?
@@ -799,7 +760,6 @@ impl Monitor {
         }
     }
 
-    /// `runOnce({ send, force, digest })` → `{ snapshot, events, dispatched, prev }` (snapshot public).
     pub async fn run_once(&self, send: bool, force: bool, digest: bool) -> Value {
         let guard = match self.run_lock.try_lock() {
             Ok(g) => g,
@@ -962,7 +922,6 @@ impl Monitor {
             for e in &events {
                 if e.get("type").and_then(Value::as_str) == Some("vm_down") {
                     let k = crate::pool::id_key(e.get("id"));
-                    // `pendingVmDown.set(id, { event, channels: null })` (Map keeps the first insertion slot).
                     match st.pending_vm_down.iter_mut().find(|(x, _, _)| *x == k) {
                         Some(p) => {
                             p.1 = e.clone();
@@ -973,7 +932,6 @@ impl Monitor {
                 }
             }
         }
-        // `map_set` above stores (key, event) pairs; channels live in the third slot.
         let deliveries: Vec<Value> = {
             let st = self.state.lock();
             let mut d: Vec<Value> = events
@@ -1228,7 +1186,6 @@ impl Monitor {
         })
     }
 
-    /// `buildOperationalSnapshot({ includeLongPeriods })`.
     async fn operational_snapshot(&self, include_long: bool) -> Value {
         let cfg = self.config();
         let stored = self.state.lock().snapshot.clone();
@@ -1243,7 +1200,6 @@ impl Monitor {
         }
     }
 
-    /// `sendReport(type, { force })`.
     pub async fn send_report(&self, kind: &str, force: bool) -> Value {
         let t = if ["daily", "weekly", "monthly"].contains(&kind) {
             kind
@@ -1306,7 +1262,6 @@ impl Monitor {
         json!({ "ok": ok, "type": t, "title": msg["title"], "error": err, "result": result })
     }
 
-    /// The report scheduler's `runReport(type, { force })` (period watermarks).
     pub async fn run_report(&self, kind: &str, force: bool) -> Value {
         let now = self.ports.now();
         let tz = {
@@ -1347,7 +1302,6 @@ impl Monitor {
         r
     }
 
-    /// `preview(type)`.
     pub async fn preview(&self, kind: &str) -> Value {
         let op = self
             .operational_snapshot(kind == "weekly" || kind == "monthly")
@@ -1360,8 +1314,6 @@ impl Monitor {
         render_notify_preview(kind, &op, &self.config(), &self.base_url, now, eff.as_ref())
     }
 
-    /// `sendNotifyTest(trial, channel, { baseUrl, snapshot })`'s message (the panel passes the
-    /// monitor's last snapshot, or a fresh pool snapshot).
     pub fn test_message(
         cfg: &Value,
         channel: &str,
@@ -1386,7 +1338,6 @@ impl Monitor {
         )
     }
 
-    /// Status fields of `buildStatus` that live in the monitor.
     pub fn state_view(&self, next_reports: Value) -> Value {
         let st = self.state.lock();
         json!({
@@ -1398,14 +1349,11 @@ impl Monitor {
         })
     }
 
-    /// The last stored snapshot (with internal fields) for the panel test send.
     pub fn snapshot(&self) -> Option<Value> {
         self.state.lock().snapshot.clone()
     }
 }
 
-/// report-scheduler.mjs `start(cfg)` + `nextRuns()`: the next fire time (ms) of every enabled
-/// report cron (croner, `timezone: cfg.timezone`); invalid patterns are skipped like Node.
 pub fn next_report_runs(cfg: &Value, from_ms: f64) -> Vec<(&'static str, Option<f64>)> {
     let tz = if truthy(cfg.get("timezone")) {
         to_js_string(cfg.get("timezone"))
@@ -1432,7 +1380,6 @@ pub fn next_report_runs(cfg: &Value, from_ms: f64) -> Vec<(&'static str, Option<
         .collect()
 }
 
-/// `nextRuns()` as the status object.
 pub fn next_runs_view(runs: &[(&'static str, Option<f64>)]) -> Value {
     let mut m = Map::new();
     for (t, n) in runs {

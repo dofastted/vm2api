@@ -1,8 +1,3 @@
-//! `notify_deliveries` (delivery audit) + `notify_incident_state` (active incidents). Port of the
-//! async paths of `src/lib/db/repos/notify-audit-repo.mjs`, including the JS-side KPI / efficiency
-//! aggregation (`computeEfficiencyKpi`, `buildEfficiencyResult`) so the panel sees identical
-//! numbers (`Number(x.toFixed(4))` rounding included).
-
 use crate::Store;
 use crate::error::Result;
 use crate::jscompat_local::{iso_from_ms, js_trim, json_stringify, parse_date_ms, utf16_prefix};
@@ -32,7 +27,6 @@ fn is_suppressed(d: &str) -> bool {
     )
 }
 
-/// `(hours, bucketMs, bucketCount, mode is hour)` of `RANGE_SPECS`.
 fn range_spec(range: &str) -> (&'static str, i64, i64, i64, bool) {
     match range {
         "7d" => ("7d", 24 * 7, 86_400_000, 7, false),
@@ -41,7 +35,6 @@ fn range_spec(range: &str) -> (&'static str, i64, i64, i64, bool) {
     }
 }
 
-/// `Number(x.toFixed(4))` (ties go to the larger value, like ECMAScript `toFixed`).
 pub fn to_fixed4(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -59,7 +52,6 @@ pub fn to_fixed4(x: f64) -> f64 {
     if x < 0.0 { -v } else { v }
 }
 
-/// `safeStr(value, maxLen)` (UTF-16 length like `String.slice`).
 fn safe_str(v: Option<&Value>, max: usize) -> Option<String> {
     match v {
         None | Some(Value::Null) => None,
@@ -70,7 +62,6 @@ fn safe_str(v: Option<&Value>, max: usize) -> Option<String> {
     }
 }
 
-/// `String(x || d).slice(0, n)`.
 fn str_or(v: Option<&Value>, d: &str, max: usize) -> String {
     let s = match v.filter(|v| crate::jscompat_local::truthy(v)) {
         Some(v) => crate::jscompat_local::to_js_string(v),
@@ -79,7 +70,6 @@ fn str_or(v: Option<&Value>, d: &str, max: usize) -> String {
     utf16_prefix(&s, max).into_owned()
 }
 
-/// `normalizeFiniteNumber(raw)`.
 fn finite_num(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -171,7 +161,6 @@ impl Delivery {
     }
 }
 
-/// `{ items, next_cursor, has_more }`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryPage {
     pub items: Vec<Delivery>,
@@ -179,7 +168,6 @@ pub struct DeliveryPage {
     pub has_more: bool,
 }
 
-/// `listDeliveries` filter.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct DeliveryFilter {
@@ -190,7 +178,6 @@ pub struct DeliveryFilter {
     pub cursor: Option<String>,
 }
 
-/// Minimal row for the KPI / efficiency reducers.
 #[derive(Clone, Debug, Default)]
 struct KpiRow {
     created_at: String,
@@ -201,8 +188,6 @@ struct KpiRow {
     decision: String,
 }
 
-/// `computeEfficiencyKpi(rows, activeIncidentsCount)` over delivery rows as JSON (NOTIFY3: the
-/// monitor's in-memory audit store for tests).
 pub fn compute_efficiency_kpi(rows: &[Value], active: f64) -> Value {
     let s = |r: &Value, k: &str| {
         r.get(k)
@@ -224,7 +209,6 @@ pub fn compute_efficiency_kpi(rows: &[Value], active: f64) -> Value {
     compute_kpi(&rows, active as i64)
 }
 
-/// `computeEfficiencyKpi(rows, activeIncidentsCount)`.
 fn compute_kpi(rows: &[KpiRow], active: i64) -> Value {
     let (
         mut sent,
@@ -290,7 +274,6 @@ fn compute_kpi(rows: &[KpiRow], active: i64) -> Value {
     })
 }
 
-/// `formatBucketLabel(ms, mode)` (UTC).
 fn bucket_label(ms: i64, hour: bool) -> String {
     let iso = iso_from_ms(ms);
     if hour {
@@ -309,7 +292,6 @@ impl NotifyAuditRepo {
         Self { store }
     }
 
-    /// `recordDeliveryAsync(entry)`: returns the normalized row as stored.
     pub async fn record_delivery(&self, e: &Map<String, Value>) -> Result<Delivery> {
         let id = e
             .get("id")
@@ -383,14 +365,12 @@ impl NotifyAuditRepo {
         Ok(row)
     }
 
-    /// `pruneDeliveriesAsync({ retentionDays, now })` → `(deleted, cutoff)`.
     pub async fn prune_deliveries(
         &self,
         retention_days: Option<f64>,
         now_ms: Option<i64>,
     ) -> Result<(u64, String)> {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
-        // `Math.max(1, Math.min(365, Math.round(Number(retentionDays) || 30)))`.
         let days = match retention_days {
             Some(d) if !d.is_nan() && d != 0.0 => {
                 crate::jscompat_local::math_round(d).clamp(1.0, 365.0) as i64
@@ -423,7 +403,6 @@ impl NotifyAuditRepo {
         .map(Incident::from_row))
     }
 
-    /// `listIncidentStatesAsync({ state })`: newest `last_seen_at` first.
     pub async fn list_incident_states(&self, state: Option<&str>) -> Result<Vec<Incident>> {
         let c = self.store.db().hot().await?;
         let rows = match state.filter(|s| !s.is_empty()) {
@@ -446,7 +425,6 @@ impl NotifyAuditRepo {
         self.list_incident_states(Some("firing")).await
     }
 
-    /// `upsertIncidentStateAsync(state)`: `first_seen_at` is kept unless given explicitly.
     pub async fn upsert_incident_state(&self, s: &Map<String, Value>) -> Result<Option<Incident>> {
         let fp = s
             .get("fingerprint")
@@ -510,10 +488,7 @@ impl NotifyAuditRepo {
         Ok(Some(Incident::from_row(&row)))
     }
 
-    /// `listDeliveriesAsync({ decision, category, channel, limit, cursor })`: keyset pages on
-    /// `(created_at, id)` descending; cursor `"<created_at>|<id>"`.
     pub async fn list_deliveries(&self, f: &DeliveryFilter) -> Result<DeliveryPage> {
-        // `Math.max(1, Math.min(200, Math.round(Number(limit) || 50)))`.
         let limit = match f.limit {
             Some(l) if !l.is_nan() && l != 0.0 => {
                 crate::jscompat_local::math_round(l).clamp(1.0, 200.0) as i64
@@ -597,8 +572,6 @@ impl NotifyAuditRepo {
 
     async fn kpi_rows(&self, since: &str, ordered: bool) -> Result<Vec<KpiRow>> {
         let c = self.store.db().heavy().await?;
-        // Same column list and ORDER BY as Node so ties in created_at come back in the same order
-        // (the event / platform breakdowns keep first-seen order for equal totals).
         let sql = if ordered {
             "SELECT created_at, category, event_type, severity, platform, decision, merged_count FROM notify_deliveries WHERE created_at >= $1 ORDER BY created_at ASC"
         } else {
@@ -618,7 +591,6 @@ impl NotifyAuditRepo {
             .collect())
     }
 
-    /// `getSummaryAsync({ range, now })`.
     pub async fn get_summary(&self, range: &str, now_ms: Option<i64>) -> Result<Value> {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let (_, hours, ..) = range_spec(range);
@@ -636,7 +608,6 @@ impl NotifyAuditRepo {
         Ok(compute_kpi(&rows, active))
     }
 
-    /// `getEfficiencyAsync({ range, now })`.
     pub async fn get_efficiency(&self, range: &str, now_ms: Option<i64>) -> Result<Value> {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let (norm, _, bucket_ms, count, hour) = range_spec(range);

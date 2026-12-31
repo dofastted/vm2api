@@ -1,9 +1,5 @@
-//! telegram-client.mjs text helpers the templates use (`escapeTelegramHtml`, `stripTelegramHtml`,
-//! `splitTelegramMessage`), the same code as vm2d `wire::telegram` (FIX2, golden-tested there).
-
 pub const TELEGRAM_MAX_CHARS: f64 = 4096.0;
 
-/// `escapeTelegramHtml(text)`.
 pub fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -11,7 +7,6 @@ pub fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// `stripTelegramHtml(html)`.
 pub fn strip_html(html: &str) -> String {
     static A: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)<a\s+href="([^"]*)"[^>]*>(.*?)</a>"#).unwrap()
@@ -28,9 +23,7 @@ pub fn strip_html(html: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// `splitTelegramMessage(text, maxLen)`: lengths and cuts in UTF-16 code units like JS.
 pub fn split_message(text: &str, max_len: Option<f64>) -> Vec<String> {
-    // `Math.max(64, Math.floor(Number(maxLen) || 4096))`.
     let limit = max_len
         .filter(|m| *m != 0.0 && !m.is_nan())
         .unwrap_or(TELEGRAM_MAX_CHARS)

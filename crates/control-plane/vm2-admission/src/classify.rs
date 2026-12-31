@@ -1,9 +1,3 @@
-//! Official-client recognition from request features: `src/lib/identity/claude-code-only.mjs`.
-//!
-//! This is feature matching, not program authentication (docs/CLIENT_ADMISSION.md): a request that copies
-//! every feature of an allowed client still passes. The Sub2-signed relay ([`crate::relay`]) is the stronger
-//! path and is never downgraded to this one.
-
 use crate::headers::NodeHeaders;
 use crate::js;
 use crate::patterns::*;
@@ -44,7 +38,6 @@ const DESKTOP_TITLE_MARKER: &str = "Here is the session description:\n<descripti
 const DESKTOP_TITLE_MAX_TOKENS: f64 = 2248.0;
 const DESKTOP_TITLE_MAX_CHARS: usize = 4000 + 4000;
 
-/// The client classes a request can be admitted as (Node strings in [`ClientClass::as_str`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClientClass {
     ClaudeCode,
@@ -86,12 +79,10 @@ fn object_keys_within(body: &Value, allowed: &[&str]) -> bool {
     }
 }
 
-/// `body.stream !== undefined && body.stream !== false` is a rejection.
 fn stream_absent_or_false(body: &Value) -> bool {
     matches!(body_prop(body, "stream"), None | Some(Value::Bool(false)))
 }
 
-/// `isClaudeDesktopConnectionProbe(headers, body)` (:59).
 pub fn is_claude_desktop_connection_probe(headers: &NodeHeaders, body: &Value) -> bool {
     let ua = headers.text("user-agent");
     if !MOZILLA_PREFIX.is_match(ua)
@@ -106,7 +97,6 @@ pub fn is_claude_desktop_connection_probe(headers: &NodeHeaders, body: &Value) -
     if !object_keys_within(body, &["model", "max_tokens", "messages", "stream"]) {
         return false;
     }
-    // /re/.test(body.model || '') converts a non-string model with String().
     let model = body_prop(body, "model");
     let model = if js::truthy(model) {
         js::to_string(model)
@@ -131,8 +121,6 @@ pub fn is_claude_desktop_connection_probe(headers: &NodeHeaders, body: &Value) -
         return false;
     }
     let turn = &messages[0];
-    // `Object.keys(turn).length === 2`: only an object with role 'user' and content '.' can also pass the
-    // property checks below.
     match turn {
         Value::Object(map) => {
             map.len() == 2
@@ -158,7 +146,6 @@ fn ua_version(headers: &NodeHeaders) -> Option<&str> {
         .map(|m| m.as_str())
 }
 
-/// `hasClaudeCodeClientHeaders(headers, { omp, requireCodeBeta })` (:113).
 pub fn has_claude_code_client_headers(
     headers: &NodeHeaders,
     omp: bool,
@@ -195,7 +182,6 @@ pub fn has_claude_code_client_headers(
     UUID_ANY_CASE.is_match(headers.text("x-claude-code-session-id"))
 }
 
-/// `sessionHeaderMatchesUserId(headers, body, { requireDevice })` (:130).
 pub fn session_header_matches_user_id(
     headers: &NodeHeaders,
     body: &Value,
@@ -220,7 +206,6 @@ pub fn session_header_matches_user_id(
     .any(|id| js::truthy(Some(id)) && js::trim(&js::to_string(Some(id))).to_lowercase() == session)
 }
 
-/// `billingVersionMatchesUa(headers, body)` (:141).
 pub fn billing_version_matches_ua(headers: &NodeHeaders, body: &Value) -> bool {
     let ua = ua_version(headers);
     each_system_text(body_prop(body, "system"))
@@ -232,7 +217,6 @@ pub fn billing_version_matches_ua(headers: &NodeHeaders, body: &Value) -> bool {
         })
 }
 
-/// `recognizedOfficialSystem(body)` (:151).
 pub fn recognized_official_system(body: &Value) -> bool {
     let system = body_prop(body, "system");
     if is_official_claude_security_monitor_prompt(system) {
@@ -247,7 +231,6 @@ pub fn recognized_official_system(body: &Value) -> bool {
     })
 }
 
-/// `messageText(content)` (:160): a string, or exactly one text block.
 fn message_text(content: Option<&Value>) -> Option<&str> {
     match content {
         Some(Value::String(s)) => Some(s),
@@ -263,7 +246,6 @@ fn message_text(content: Option<&Value>) -> Option<&str> {
     }
 }
 
-/// `isCliQuotaProbe(headers, body)` (:173).
 pub fn is_cli_quota_probe(headers: &NodeHeaders, body: &Value) -> bool {
     if !js::num_eq(body_prop(body, "max_tokens"), 1.0) || !js::is_nullish(body_prop(body, "system"))
     {
@@ -289,7 +271,6 @@ pub fn is_cli_quota_probe(headers: &NodeHeaders, body: &Value) -> bool {
     session_header_matches_user_id(headers, body, true)
 }
 
-/// `firstText(content)` (:183): a string, or the first block's text.
 fn first_text(content: Option<&Value>) -> &str {
     match content {
         Some(Value::String(s)) => s,
@@ -307,7 +288,6 @@ fn trimmed_starts_with(text: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| t.starts_with(p))
 }
 
-/// `billingLineVersion(text)` (:194).
 fn billing_line_version(text: &str) -> Option<&str> {
     BILLING_LINE
         .captures(js::trim(text))
@@ -315,7 +295,6 @@ fn billing_line_version(text: &str) -> Option<&str> {
         .map(|m| m.as_str())
 }
 
-/// `isBackgroundClassifier(texts, uaVersion, toolCount, first)` (:203).
 fn is_background_classifier(
     texts: &[&str],
     ua_version: &str,
@@ -343,7 +322,6 @@ fn is_background_classifier(
         .all(|t| trimmed_starts_with(t, &CLASSIFIER_ADDENDA))
 }
 
-/// `officialSideQuery(headers, body)` (:229): the named official side query, or "".
 pub fn official_side_query(headers: &NodeHeaders, body: &Value) -> &'static str {
     let Some(ua_version) = ua_version(headers) else {
         return "";
@@ -435,7 +413,6 @@ pub fn official_side_query(headers: &NodeHeaders, body: &Value) -> &'static str 
     ""
 }
 
-/// `isClaudeDesktopTitleRequest(headers, body)` (:266).
 pub fn is_claude_desktop_title_request(headers: &NodeHeaders, body: &Value) -> bool {
     let ua = headers.text("user-agent");
     if !MOZILLA_PREFIX.is_match(ua)
@@ -465,7 +442,6 @@ pub fn is_claude_desktop_title_request(headers: &NodeHeaders, body: &Value) -> b
         Some(model) if TITLE_MODEL.is_match(model) => {}
         _ => return false,
     }
-    // Number.isInteger(max_tokens) && 1 <= max_tokens <= 2248
     let max_ok = matches!(body_prop(body, "max_tokens"), Some(Value::Number(n))
         if n.as_f64().is_some_and(|f| f.fract() == 0.0 && (1.0..=DESKTOP_TITLE_MAX_TOKENS).contains(&f)));
     if !max_ok || !stream_absent_or_false(body) {
@@ -501,7 +477,6 @@ pub fn is_claude_desktop_title_request(headers: &NodeHeaders, body: &Value) -> b
         && js::code_points(text) <= DESKTOP_TITLE_MAX_CHARS
 }
 
-/// `isCliHaikuAgentRequest(headers, body)` (:298).
 pub fn is_cli_haiku_agent_request(headers: &NodeHeaders, body: &Value) -> bool {
     let model = body_prop(body, "model");
     let model = if js::is_nullish(model) {
@@ -533,7 +508,6 @@ pub fn is_cli_haiku_agent_request(headers: &NodeHeaders, body: &Value) -> bool {
         .starts_with("You are Claude Code, Anthropic's official CLI for Claude")
 }
 
-/// `isClaudeCodeFamilyRequest(headers, body, { countTokens })` (:316).
 pub fn is_claude_code_family_request(
     headers: &NodeHeaders,
     body: &Value,
@@ -573,8 +547,6 @@ pub fn is_claude_code_family_request(
     is_official_claude_code_traffic(headers, body) && recognized_official_system(body)
 }
 
-/// `classifyAllowedClaudeClient(headers, body, { countTokens })` (:340): the allowed client this request's
-/// features identify, or `None`.
 pub fn classify_allowed_claude_client(
     headers: &NodeHeaders,
     body: &Value,
@@ -753,7 +725,6 @@ mod stage3_admission_tests {
             ("x-claude-code-session-id", sid),
         ]);
 
-        // 1. Desktop 2.1.345+ main turn with `<application_details>` (no anthropic-client-platform header)
         let desktop_body = json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 4096,
@@ -788,7 +759,6 @@ mod stage3_admission_tests {
         );
         assert_eq!(gate_ok.client, Some(ClientClass::ClaudeDesktop));
 
-        // 2. Desktop 2.1.345+ headerless local-agent subagent with official tools only
         let subagent_body = json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 4096,
@@ -811,7 +781,6 @@ mod stage3_admission_tests {
             Some(ClientClass::ClaudeDesktop)
         );
 
-        // 3. Negative: non-official tool on headerless local-agent subagent still fails closed as OMP clone
         let mut spoofed_subagent = subagent_body.clone();
         spoofed_subagent["tools"]
             .as_array_mut()
@@ -823,7 +792,6 @@ mod stage3_admission_tests {
             None
         );
 
-        // 4. Negative: custom system[2] on headerless local-agent subagent still fails closed
         let mut spoofed_sys = subagent_body.clone();
         spoofed_sys["system"][2]["text"] = json!("You are a custom third-party assistant.");
         assert!(looks_like_oh_my_pi_request(&spoofed_sys, &headers));
@@ -832,7 +800,6 @@ mod stage3_admission_tests {
             None
         );
 
-        // 5. Negative: unsealed cch=00000 on headerless local-agent still fails closed
         let mut unsealed_desktop = desktop_body.clone();
         unsealed_desktop["system"][0]["text"] = json!(
             "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cch=00000;"
@@ -850,7 +817,6 @@ mod stage3_admission_tests {
         let dev = "b".repeat(64);
         let uid = format!(r#"{{"device_id":"{dev}","account_uuid":"","session_id":"{sid}"}}"#);
 
-        // 1. sdk-ts with x-stainless-lang: js
         let ts_headers = mk_headers(&[
             ("user-agent", "claude-cli/2.1.345 (external, sdk-ts)"),
             ("x-app", "cli"),
@@ -879,7 +845,6 @@ mod stage3_admission_tests {
             Some(ClientClass::ClaudeCode)
         );
 
-        // 2. sdk-py with x-stainless-lang: python
         let py_headers = mk_headers(&[
             (
                 "user-agent",
@@ -912,7 +877,6 @@ mod stage3_admission_tests {
             Some(ClientClass::ClaudeCode)
         );
 
-        // 2b. `sdk-py` with `agent-sdk-python/<ver>` UA tag + `x-stainless-lang: python` is accepted
         let py_tag_headers = mk_headers(&[
             (
                 "user-agent",
@@ -939,8 +903,6 @@ mod stage3_admission_tests {
             Some(ClientClass::ClaudeCode)
         );
 
-        // 3. Negative: `x-stainless-lang: python` on non-`sdk-py` UAs (even with substring `python`
-        //    in workload or `agent-sdk-python/...` on `sdk-cli`) must be rejected
         for spoof_ua in [
             "claude-cli/2.1.345 (external, cli)",
             "claude-cli/2.1.345 (external, cli, workload/python-tool)",

@@ -1,18 +1,3 @@
-//! The Claude reset-credit query and redeem flow around the projection in [`crate::reset_credits`]:
-//! oauth/claude-reset-credits.mjs `queryClaudeResetCredits` (:572), `redeemClaudeResetCredit` (:587),
-//! `redeemOnce` (:651), `loadAccount` (:259), `normalizeKey` (:282), `normalizeCard` (:483),
-//! `fenceBlocks` (:491), `persistCredits` / `persistedCredits` (:508/:525), the state file
-//! (`data/claude-reset-state.json`: `readState` / `writeState` / `mutateState`, per-file serial), the
-//! account and organization leases (90 s, in process), `fetchBlock` (:384), `fetchOrg` (:404),
-//! `publicOutcome` / `storedOutcome` (:415/:428).
-//!
-//! "Two kinds of reset card" (fable vs full, 11-13): Node picks `next_grant_id` when no card is given and the
-//! operator's card (`ref`) otherwise; both paths are kept exactly.
-//!
-//! Every upstream call is a [`ResetTransport`] call (`runSlotOauth(exec, op, { timeoutMs: 25000, body })`); in
-//! vm2d that is the [`crate::refresh::RefreshCoordinator`] single writer (refresh-first when due). Slot record
-//! writes (`claude_reset_credits`) go through [`ResetHost::persist_credits`] (the slot's record writer).
-
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -35,7 +20,6 @@ const UNAVAILABLE_FENCE_MS: i64 = 15 * 60 * 1000;
 const KNOWN_WINDOWS: [&str; 3] = ["five_hour", "seven_day", "seven_day_overage_included"];
 const CARD_KINDS: [&str; 4] = ["session", "weekly", "fable", "full"];
 
-/// `fail(code, message, status, extra)`.
 pub fn fail(code: &str, message: &str, status: u16) -> Value {
     json!({ "ok": false, "error": code, "message": message, "status": status })
 }
@@ -44,10 +28,8 @@ fn is_fail(v: &Value) -> bool {
     v.get("ok") == Some(&Value::Bool(false))
 }
 
-/// `runSlotOauth(exec, op, { timeoutMs, body })` for `reset-status` / `profile` / `reset-redeem`.
 #[async_trait]
 pub trait ResetTransport: Send + Sync {
-    /// `Err(())` = the call threw (`{ ok:false, status:0, transportError:true, body:null }`).
     async fn call(
         &self,
         vm_id: &str,
@@ -57,24 +39,16 @@ pub trait ResetTransport: Send + Sync {
     ) -> Result<Value, ()>;
 }
 
-/// What the flow needs from the host besides the transport.
 pub trait ResetHost: Send + Sync {
-    /// `getVm(projectRoot, vmId)`.
     fn vm(&self, vm_id: &str) -> Option<Value>;
-    /// `persistCredits(projectRoot, vmId, credits)`: `vm.claude_reset_credits = persistedCredits(view)`,
-    /// `vm.updated_at = now` under the slot's record writer.
     fn persist_credits(&self, vm_id: &str, persisted: &Value);
-    /// `<project>/data/claude-reset-state.json`.
     fn state_path(&self) -> PathBuf;
-    /// `Date.now()`.
     fn now_ms(&self) -> i64;
-    /// `crypto.randomUUID()` (lease owners).
     fn uuid(&self) -> String {
         uuid::Uuid::new_v4().to_string()
     }
 }
 
-/// `onResetConfirmed({ vmId, accountId, receiptAccountId, operationId, cleared, at, replayed })`.
 pub struct ResetConfirmed {
     pub vm_id: String,
     pub account_id: String,
@@ -85,7 +59,6 @@ pub struct ResetConfirmed {
     pub replayed: bool,
 }
 
-/// The in-process leases (`leases`) and per-state-file serial (`fileLocks`), shared by every call.
 #[derive(Default)]
 pub struct ResetLocks {
     leases: Mutex<HashMap<String, (String, i64)>>,
@@ -118,7 +91,6 @@ impl ResetLocks {
     }
 }
 
-/// The process-wide locks (Node's module-level maps).
 pub static LOCKS: LazyLock<ResetLocks> = LazyLock::new(ResetLocks::default);
 
 fn iso(ms: i64) -> String {
@@ -148,7 +120,6 @@ pub(crate) fn is_codex_vm(vm: &Value) -> bool {
     p == "openai" || f == "openai" || f == "codex"
 }
 
-/// `loadAccount(projectRoot, vmId)` → `(vm, accountId)` or the failure.
 fn load_account(host: &dyn ResetHost, vm_id: &str) -> Result<(Value, String), Value> {
     let Some(vm) = host.vm(vm_id) else {
         return Err(fail("vm_not_found", "VM not found", 404));
@@ -182,7 +153,6 @@ fn load_account(host: &dyn ResetHost, vm_id: &str) -> Result<(Value, String), Va
     Ok((vm, account))
 }
 
-/// `normalizeKey(raw)`.
 pub fn normalize_key(raw: Option<&str>) -> Result<String, Value> {
     let Some(k) = raw else {
         return Err(fail(
@@ -205,7 +175,6 @@ pub fn normalize_key(raw: Option<&str>) -> Result<String, Value> {
     Ok(t.to_owned())
 }
 
-/// `normalizeCard(raw)`.
 pub fn normalize_card(raw: &Value) -> Result<String, Value> {
     match raw {
         Value::Null => Ok(String::new()),
@@ -229,7 +198,6 @@ async fn call_worker(t: &dyn ResetTransport, vm_id: &str, op: &str, body: Option
         )
 }
 
-/// `fetchBlock(transport, exec)` → `Ok(block)` / the failure.
 async fn fetch_block(t: &dyn ResetTransport, vm_id: &str) -> Result<Option<Value>, Value> {
     let res = call_worker(t, vm_id, "reset-status", None).await;
     if let Some((code, msg, st)) = worker_problem(&res) {
@@ -254,7 +222,6 @@ async fn fetch_block(t: &dyn ResetTransport, vm_id: &str) -> Result<Option<Value
         .map_err(|_| fail("CLAUDE_RESET_STATUS_INVALID", "限额重置状态无效", 502))
 }
 
-/// `fetchOrg(transport, exec)`.
 async fn fetch_org(t: &dyn ResetTransport, vm_id: &str) -> Result<String, Value> {
     let res = call_worker(t, vm_id, "profile", None).await;
     if let Some((code, msg, st)) = worker_problem(&res) {
@@ -308,7 +275,6 @@ fn windows(v: Option<&Value>) -> Value {
     )
 }
 
-/// `persistedCredits(view)`.
 pub fn persisted_credits(view: &Value, now_iso: &str) -> Value {
     let nz = |v: Option<&Value>| {
         let n = js::to_number(v);
@@ -392,8 +358,6 @@ pub fn persisted_credits(view: &Value, now_iso: &str) -> Value {
     Value::Object(out)
 }
 
-// ---------------------------------------------------------------------------------------------- state file
-
 fn read_state(file: &Path) -> Option<Value> {
     match std::fs::read_to_string(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -409,7 +373,6 @@ fn read_state(file: &Path) -> Option<Value> {
                 Some(json!({ "operations": pick("operations"), "fences": pick("fences") }))
             }
             Ok(_) => Some(json!({ "operations": {}, "fences": {} })),
-            // JSON.parse threw: not ENOENT → the store is unreadable.
             Err(_) => None,
         },
     }
@@ -423,7 +386,6 @@ fn write_state(file: &Path, state: &Value) -> std::io::Result<()> {
     crate::credfile::atomic_write(file, format!("{text}\n").as_bytes(), 0o600)
 }
 
-/// `mutateState(projectRoot, fn)`: `fn` returns `(write, value)`.
 async fn mutate_state<F>(host: &dyn ResetHost, f: F) -> Result<Value, Value>
 where
     F: FnOnce(&mut Value) -> (bool, Value),
@@ -449,9 +411,6 @@ where
     Ok(value)
 }
 
-// ---------------------------------------------------------------------------------------------- outcomes
-
-/// `publicOutcome(outcome)`.
 fn public_outcome(o: &Value) -> Value {
     let mut out = Map::new();
     out.insert(
@@ -497,7 +456,6 @@ fn with_ok(v: Value) -> Value {
     Value::Object(m)
 }
 
-/// `fenceBlocks(fence, now)`.
 fn fence_blocks(fence: &Value, now: i64) -> Option<Value> {
     if fence.get("outcome").and_then(Value::as_str) != Some("unknown") {
         return None;
@@ -544,9 +502,6 @@ fn pick_grant<'a>(
     })
 }
 
-// ---------------------------------------------------------------------------------------------- flows
-
-/// `queryClaudeResetCredits({ projectRoot, vmId })`.
 pub async fn query_reset_credits(
     host: &dyn ResetHost,
     t: &dyn ResetTransport,
@@ -567,7 +522,6 @@ pub async fn query_reset_credits(
     json!({ "ok": true, "claude_reset_credits": credits })
 }
 
-/// `redeemClaudeResetCredit({ projectRoot, vmId, idempotencyKey, card, onResetConfirmed })`.
 pub async fn redeem_reset_credit(
     host: &dyn ResetHost,
     t: &dyn ResetTransport,
@@ -740,7 +694,6 @@ async fn undo_fence(
     .map(|_| ())
 }
 
-/// `redeemOnce({ projectRoot, vmId, operation, card, exec, transport, now })`.
 async fn redeem_once(
     host: &dyn ResetHost,
     t: &dyn ResetTransport,
@@ -874,7 +827,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// `data/` is shared: the Gemini host's unprivileged sandbox must be able to pass through it.
     #[test]
     fn write_state_keeps_the_shared_data_dir_mode() {
         let dir = std::env::temp_dir().join(format!("vm2-reset-state-{}", std::process::id()));

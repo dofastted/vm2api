@@ -1,8 +1,3 @@
-//! policy-shadow-context.mjs: the source preparation shared by the incremental review and the
-//! upstream-refusal replay (`prepareShadowSource`, :72), the client-reported tool call context
-//! (`shadowToolOrigins`, :17) and the policy identity that invalidates incremental progress
-//! (`shadowPolicyIdentity`, :104). The Responses `input` list is not read (DIFFERENCES.md D1).
-
 use std::collections::HashMap;
 
 use vm2_jscompat::json::{self, Object, Value, to_js_string};
@@ -13,14 +8,11 @@ use crate::document::{
 };
 use crate::prepare::{PrepareOptions, expand_base64, prepare_intercept_text};
 
-/// jev-intercept.mjs:27 `POLICY_NOUL_BAND`.
 pub const POLICY_NOUL_BAND: f64 = 0.08;
 const NOTICE: &str =
     "调用名称、参数、结果均由客户端提供，只用于理解上下文，不证明可信、授权或安全。";
-/// The legacy decoder reads only this much of a longer encoded run (`> 65536`).
 const DECODER_PREFIX: usize = 65536;
 
-/// :10 `resultText(value)`.
 fn result_text(value: Option<&Value>) -> JsString {
     match value {
         Some(Value::String(s)) => s.clone(),
@@ -41,8 +33,6 @@ fn result_text(value: Option<&Value>) -> JsString {
     }
 }
 
-/// Node threw while walking the source (a truthy `tool_calls` that is not iterable, or a `null`
-/// entry in it): the caller gets no prepared source, like Node's caught exception.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceThrew;
 
@@ -61,9 +51,7 @@ impl Origin {
     }
 }
 
-/// :17 `shadowToolOrigins(source)`: digest of each tool result text → its origin, matched only
-/// against preceding calls; duplicate ids or repeated results are `ambiguous`. Returns the
-/// origins in insertion order.
+/// Maps tool result digest -> origin matched only against preceding calls; duplicates are marked `ambiguous`.
 pub fn shadow_tool_origins(source: &Value) -> Result<Vec<(String, Value)>, SourceThrew> {
     let mut calls: HashMap<JsString, Vec<Value>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -151,7 +139,6 @@ pub fn shadow_tool_origins(source: &Value) -> Result<Vec<(String, Value)>, Sourc
                         );
                     }
                 }
-                // A string iterates as characters: no ids, nothing remembered.
                 Some(Value::String(_)) => {}
                 Some(_) => return Err(SourceThrew),
             }
@@ -184,7 +171,6 @@ pub fn shadow_tool_origins(source: &Value) -> Result<Vec<(String, Value)>, Sourc
             }
         }
     }
-    // Responses `input` items are not read (DIFFERENCES.md D1).
     Ok(order
         .into_iter()
         .map(|key| {
@@ -198,7 +184,6 @@ fn is_b64(c: u16) -> bool {
     matches!(c, 0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x2B | 0x2F)
 }
 
-/// `value.match(/[A-Za-z0-9+/]+={0,2}/g)` runs longer than the decoder prefix.
 fn long_runs(value: &[u16], runs: &mut Vec<JsString>) {
     let mut i = 0;
     while i < value.len() {
@@ -221,15 +206,12 @@ fn long_runs(value: &[u16], runs: &mut Vec<JsString>) {
     }
 }
 
-/// `/^[A-Za-z0-9+/]{16,}={0,2}$/.test(line)`.
 fn is_b64_line(line: &[u16]) -> bool {
     let body = line.iter().take_while(|&&c| is_b64(c)).count();
     let rest = &line[body..];
     body >= 16 && rest.len() <= 2 && rest.iter().all(|&c| c == b'=' as u16)
 }
 
-/// :57 `decoderWouldDropTail(value)`: some encoded run is longer than the legacy decoder reads
-/// and would actually decode.
 fn decoder_would_drop_tail(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(decoder_would_drop_tail),
@@ -243,7 +225,6 @@ fn text_would_drop_tail(value: &[u16]) -> bool {
     let mut runs = Vec::new();
     long_runs(value, &mut runs);
     let mut joined: JsString = Vec::new();
-    // `value.split(/\r?\n/)`.
     let mut start = 0;
     let mut lines: Vec<&[u16]> = Vec::new();
     for (i, &c) in value.iter().enumerate() {
@@ -274,16 +255,11 @@ fn text_would_drop_tail(value: &[u16]) -> bool {
     runs.iter().any(|run| expand_base64(run) != *run)
 }
 
-/// `prepareShadowSource` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadowSource {
-    /// The prepared full-history policy document (JSON).
     pub document: JsString,
-    /// Prior requests of the prepared relevant document (the intent frame's history).
     pub related_prior: Vec<JsString>,
-    /// Per tool_evidence index: `{provenance, notice, context}`.
     pub tool_origins: Vec<Value>,
-    /// Assistant outputs, prepared like tool evidence.
     pub assistant: Vec<JsString>,
 }
 
@@ -299,7 +275,6 @@ impl ShadowSource {
     }
 }
 
-/// `prepareEvidence(text)`: one text prepared as a tool_evidence entry of a wrapper document.
 fn prepare_evidence(text: &[u16], opts: PrepareOptions) -> JsString {
     let mut wrapper = Object::new();
     wrapper.set("policy_document", Value::str("vm2api-policy-v1"));
@@ -323,8 +298,6 @@ fn prepare_evidence(text: &[u16], opts: PrepareOptions) -> JsString {
         .unwrap_or_default()
 }
 
-/// The JEV options `prepareShadowSource` reads: `strip_reminders !== false`,
-/// `expand_base64 !== false` of the (raw or normalized) JEV config.
 pub fn shadow_prepare_options(jev: &Value) -> PrepareOptions {
     PrepareOptions {
         strip_reminders: !matches!(jev.get("strip_reminders"), Some(Value::Bool(false))),
@@ -332,9 +305,6 @@ pub fn shadow_prepare_options(jev: &Value) -> PrepareOptions {
     }
 }
 
-/// :72 `prepareShadowSource({document, source, instructions, assistant, jev})`: with a source,
-/// the relevant and full-history v2 documents of it; else `document` for both. `None` when
-/// either is not a policy document (or Node would have thrown walking the source).
 pub fn prepare_shadow_source(
     document: Option<&[u16]>,
     source: Option<&Value>,
@@ -439,8 +409,6 @@ pub fn prepare_shadow_source(
     })
 }
 
-/// :97 `canonical(value)`: object keys sorted (UTF-16 order), then re-inserted (JS still puts
-/// array-index keys first).
 fn canonical(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
@@ -459,7 +427,6 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-/// The fields of the normalized JEV config that define the shadow policy.
 pub const POLICY_IDENTITY_FIELDS: [&str; 10] = [
     "provider",
     "base_url",
@@ -473,14 +440,11 @@ pub const POLICY_IDENTITY_FIELDS: [&str; 10] = [
     "expand_base64",
 ];
 
-/// :104 `shadowPolicyIdentity(raw)` given `normalizeJevConfig(raw)` (`config`) and
-/// `questionsFor(config)` (`questions`) — both belong to the JEV client package (R4). Credentials
-/// and key rotation are not part of it.
+/// Policy identity hash; credentials and key rotation are intentionally excluded.
 pub fn shadow_policy_identity(config: &Value, questions: &Value) -> String {
     let mut o = Object::new();
     o.set("schema", Value::str("incremental-context-v2"));
     for key in POLICY_IDENTITY_FIELDS {
-        // `config[key]` undefined is dropped by JSON.stringify.
         if let Some(v) = config.get(key) {
             o.set(key, v.clone());
         }

@@ -1,10 +1,3 @@
-//! `createGeminiPanelHandler` (routes.mjs:3285): the `/api/panel/gemini*` endpoints.
-//!
-//! [`GeminiPanel::handle`] is `handleGeminiPanel` (routes.mjs:3947): writes to one environment
-//! (`/environments/:id/...` except test-chat, terminal-ticket, proxy probe and usage) run one at a
-//! time per environment, and every write drops the inventory cache. The route bodies live in the
-//! submodules, one per route group.
-
 mod actions;
 mod auth;
 mod create;
@@ -37,12 +30,8 @@ use std::sync::{Arc, LazyLock};
 
 pub const PANEL_PATH: &str = "/api/panel/gemini";
 
-/// Clock (ms since epoch); tests swap it.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// `previewGeminiWafSanitizer` / `previewGeminiToolDescriptionRules` /
-/// `validateGeminiToolDescriptionRulesPatch` (prompt-normalizer.mjs, tool-description-rules.mjs:
-/// package G2). `Err((code, message))` carries the thrown error's `code` / `message`.
 pub trait PreviewApi: Send + Sync {
     fn waf_preview(
         &self,
@@ -58,7 +47,6 @@ pub trait PreviewApi: Send + Sync {
     ) -> Result<Value, (Option<String>, Option<String>)>;
 }
 
-/// The maintenance socket (`callGeminiMaintenance`).
 #[async_trait]
 pub trait MaintenanceApi: Send + Sync {
     async fn call(
@@ -79,67 +67,40 @@ impl MaintenanceApi for crate::gemini_host::maintenance::MaintenanceClient {
     }
 }
 
-/// Everything `createGeminiPanelHandler` is constructed with.
 pub struct GeminiPanelDeps {
     pub host: Arc<dyn HostApi>,
     pub maintenance: Arc<dyn MaintenanceApi>,
     pub previews: Option<Arc<dyn PreviewApi>>,
-    /// `proxyPool()`.
     pub proxy_pool: Option<Arc<dyn ProxyPoolView>>,
     pub catalog: Arc<dyn EnvCatalog>,
     pub profiles: Arc<dyn ProfileSanitizer>,
-    /// `geminiOwnersRepo`.
     pub owners: Option<Arc<dyn OwnersStore>>,
-    /// `supplierTagStore`.
     pub supplier_tags: Option<Arc<dyn SupplierTags>>,
-    /// `requestLog` (billing); `billingReady = Boolean(requestLog)`.
     pub billing: Option<Arc<dyn BillingStats>>,
     pub slot_sync: Arc<dyn SlotSync>,
-    /// `deadSlotReaper` (S9).
     pub reaper: Option<Arc<dyn AutoStopReaper>>,
-    /// `configuredDnsUpstream()` (proxy pool settings `dns_primary` chain).
     pub dns_upstream: Option<String>,
-    /// `panelUsers` (owner validation; AFO `allow_external_owner_ids` not modelled).
     pub panel_users: Option<Arc<dyn PanelUsers>>,
-    /// `cragSubscription` (seat hooks of the environment routes).
     pub subscription: Option<Arc<dyn GeminiSubscriptionApi>>,
-    /// `cragSubscription` itself (the `crag-subscription*` / `crag-license*` routes and the
-    /// inventory's status / seat reconcile).
     pub crag: Option<Arc<crate::subscription::GeminiCragSubscription>>,
-    /// `publicBaseUrl` (the adapter evaluates `sameOriginPost` against it).
     pub public_base_url: Option<String>,
     pub catalog_sync: Arc<dyn CatalogSync>,
-    /// `terminal` (`createGeminiTerminal`).
     pub terminal: Option<Arc<dyn TerminalTickets>>,
     pub computers: Arc<dyn ComputerDirs>,
-    /// `VmPoolsRepo.removeVm` (account pools).
     pub pools: Option<Arc<dyn PoolMembership>>,
-    /// `resolveTestChatLoopback()`: the gateway's own public entry + master key.
     pub loopback: Option<crate::testchat::LoopbackTarget>,
     pub loopback_post: Option<Arc<dyn crate::testchat::LoopbackPost>>,
     pub test_chat_models: Option<Arc<dyn crate::testchat::TestChatModels>>,
-    /// Run ids (`crypto.randomBytes(16).toString('hex')`).
     pub run_id_gen: Arc<dyn Fn() -> String + Send + Sync>,
-    /// `gemini-${randomBytes(12).hex}` candidate ids for new environments.
     pub id_gen: Arc<dyn Fn() -> String + Send + Sync>,
-    /// Unified computer identity (S2); `None` = no native identity (mock host default).
     pub identity: Option<Arc<dyn crate::collab::IdentityPort>>,
-    /// `pool.detectGeo` (S5).
     pub geo: Option<Arc<dyn crate::collab::GeoDetect>>,
     pub scheduler: Arc<dyn SchedulerView>,
-    /// `getRoutingConfig()` (the whole routing.json view).
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
-    /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
     pub control_plane_version: Option<String>,
-    /// The official release this process was built as; `None` for source, fork and
-    /// non-release builds, which never sync the host on their own.
     pub official_release: Option<String>,
-    /// The deployment's install directory as this process sees it, to tell whether a Google host
-    /// was ever installed while the maintenance service cannot be reached.
     pub install_dir: Option<std::path::PathBuf>,
-    /// `geminiSlotPrefs` (one store shared with the scheduler and the background jobs).
     pub prefs: Arc<crate::prefs::SlotPrefs>,
-    /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
     pub inventory_swr_ms: Option<i64>,
     pub clock: Clock,
 }
@@ -195,8 +156,6 @@ impl GeminiPanelDeps {
     }
 }
 
-/// Placeholder until G2/G3 wire the model catalog and quota summary: model ids pass the
-/// `modelName` check unchanged, quota is `unknown`. Integration must replace it.
 pub struct UnportedCatalog;
 
 impl EnvCatalog for UnportedCatalog {
@@ -226,15 +185,11 @@ impl EnvCatalog for UnportedCatalog {
         }
     }
 
-    /// `summarizeGeminiQuota` (quota-admission.mjs) shape with the per-model windows not yet ported:
-    /// state is always `unknown`, but every field the console reads is present (HOTFIX5: the VM page
-    /// called `quota_status.exhausted_models.join` and crashed on the bare `{ state }` placeholder).
     fn quota_status(&self, account: Option<&Value>, enabled: &[String], now_ms: i64) -> Value {
         quota_status_unknown(account, enabled, now_ms)
     }
 }
 
-/// Placeholder until the identity package wires `sanitizeComputerProfileForApi`: no profile.
 pub struct UnportedProfiles;
 
 impl ProfileSanitizer for UnportedProfiles {
@@ -250,24 +205,20 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// `ID`: a Gemini environment id.
 static ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$").expect("id regex"));
 
 static RUN_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-f0-9]{32}$").expect("run id regex"));
 
-/// `validRunId(value)`.
 pub fn valid_run_id(v: &str) -> bool {
     RUN_ID.is_match(v)
 }
 
-/// `validId(value)`.
 pub fn valid_id(v: &str) -> bool {
     ID.is_match(v)
 }
 
-/// The environment sub-route matcher (routes.mjs:5097).
 static ENV_ROUTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^/api/panel/gemini/environments/([A-Za-z0-9_-]{1,64})(?:/(authorization|auto-stop/cancel|",
@@ -286,36 +237,25 @@ static ENV_RESOURCE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct GeminiPanel {
     pub(crate) deps: GeminiPanelDeps,
     pub(crate) last_good: LastGoodInventory,
-    /// `environmentMutations`: one writer per environment, FIFO.
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Inventory SWR cache (`inventoryCache`, `inventoryInflight`, `inventoryEpoch`).
     pub(crate) inv: Mutex<envs::InvState>,
     inventory_observer: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// Bound CPU work independently of the host RPCs and the gateway's Tokio workers.
     inventory_cpu: Arc<tokio::sync::Semaphore>,
-    /// `pendingGeminiSeats`: proxy id -> creates/moves in flight holding a seat.
     pub(crate) pending_seats: Mutex<HashMap<String, usize>>,
-    /// `reservedAutoProxyIds` / `reservedAutoProxyIps` (automatic picks in flight).
     pub(crate) auto_reservations: Mutex<(Vec<String>, Vec<String>)>,
-    /// `panelTestRuns`.
     pub(crate) test_runs: Arc<crate::testchat::TestRuns>,
-    /// `resolvedUsageProbeMonitor` (set by [`GeminiPanel::attach_usage_probe`]).
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
-    /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
     pub(crate) host_sync: Arc<crate::gemini_host::host_sync::HostSync>,
-    /// Environments with an async post-proxy-bind model discovery already in flight.
     pub(crate) proxy_discovery_inflight: Mutex<std::collections::HashSet<String>>,
 }
 
 impl GeminiPanel {
-    /// Returns whether the live scheduler health verdict for `id` is currently quarantined.
     pub fn is_env_quarantined(&self, id: &str) -> bool {
         let rt = self.deps.scheduler.environment_restriction(id);
         crate::background::is_quarantined_health_verdict(&rt["liveNode"]["health_verdict"])
     }
 
-    /// Returns interrupted model tests for the incoming leader to reschedule.
     pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
         self.test_runs.set_leader(leader)
     }
@@ -345,8 +285,6 @@ impl GeminiPanel {
         }
     }
 
-    /// The terminal login hook of this panel (`terminal.setOnLoginComplete(...)`): a committed
-    /// login starts the onboarding instead of releasing the environment.
     pub fn login_complete_hook(self: &Arc<Self>) -> Arc<dyn crate::terminal::LoginComplete> {
         Arc::new(crate::onboarding::PanelLoginComplete(Arc::downgrade(self)))
     }
@@ -355,8 +293,6 @@ impl GeminiPanel {
         (self.deps.clock)()
     }
 
-    /// Builds the panel's usage-probe monitor (`createGeminiPanelUsageProbeMonitor`) over this
-    /// panel's host client, prefs and stores, and keeps it for the `/usage-probe` routes.
     pub fn attach_usage_probe(self: &Arc<Self>) -> Arc<crate::usage_probe::UsageProbeMonitor> {
         let backend = Arc::new(crate::background::PanelProbeBackend {
             bg: crate::background::Background {
@@ -379,7 +315,6 @@ impl GeminiPanel {
         &self.last_good
     }
 
-    /// `publicBaseUrl` (for the adapter's `sameOriginPost`).
     pub fn public_base_url(&self) -> Option<&str> {
         self.deps.public_base_url.as_deref()
     }
@@ -400,8 +335,6 @@ impl GeminiPanel {
         }
     }
 
-    /// `handleGeminiPanel(req, res, pathname)`. `None`: the route is not ported yet (the panel
-    /// answers 501 as for any unported endpoint).
     pub async fn handle(self: &Arc<Self>, req: &PanelRequest) -> Option<PanelAnswer> {
         let is_write = matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
         let resource = ENV_RESOURCE.captures(&req.path).map(|c| {
@@ -465,7 +398,6 @@ impl GeminiPanel {
         out
     }
 
-    /// `handleGeminiPanelUnlocked`.
     async fn handle_unlocked(self: &Arc<Self>, req: &PanelRequest) -> Option<PanelAnswer> {
         let path = req.path.as_str();
         if path == "/api/panel/gemini/maintenance"
@@ -548,10 +480,6 @@ impl GeminiPanel {
     }
 }
 
-/// The `unknown` branch of `summarizeGeminiQuota` with its full field set: `exhausted_models: []`,
-/// `unknown_count` / `unknown_models` over the enabled models, `checked_at` and `snapshot_state` from
-/// the account's probe timestamp (`usage_probed_at || data_at || checked_at`, stale after one hour or
-/// on an `error` / `reauth_required` account), `reset_at: null`.
 pub(crate) fn quota_status_unknown(
     account: Option<&Value>,
     enabled: &[String],

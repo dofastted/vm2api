@@ -1,8 +1,3 @@
-//! Credential kinds, upstream auth scheme and exchange-time identity.
-//!
-//! Ports `src/lib/oauth/credential-mode.mjs`, `auth-scheme.mjs` and the pure half of
-//! `oauth-identity.mjs` (`flattenOauthIdentity`, `normalizeSubscriptionType`, `subscriptionTypeFromOauthRaw`).
-
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -19,7 +14,6 @@ pub const AUTH_SCHEME_X_API_KEY: &str = "x_api_key";
 pub const AUTH_SCHEME_BEARER: &str = "authorization_bearer";
 pub const AUTH_SCHEME_GOOG_API_KEY: &str = "x_goog_api_key";
 
-/// credential-mode.mjs `normalizeCredentialMode`.
 pub fn normalize_credential_mode(raw: &str) -> &'static str {
     let s = raw.trim().to_lowercase().replace('_', "-");
     match s.as_str() {
@@ -32,7 +26,6 @@ pub fn normalize_credential_mode(raw: &str) -> &'static str {
     }
 }
 
-/// `normalizeCredentialMode(v)` where `v` is any JS value (`String(raw || '')`).
 pub fn normalize_mode_value(v: Option<&Value>) -> &'static str {
     normalize_credential_mode(&js::str_or_empty(v))
 }
@@ -49,7 +42,6 @@ pub fn is_official_setup_token_mode(raw: &str) -> bool {
 pub fn is_any_setup_token_mode(raw: &str) -> bool {
     is_setup_token_mode(raw) || is_official_setup_token_mode(raw)
 }
-/// `canRefreshCredential`: only full OAuth and converted setup-token carry a refresh token.
 pub fn can_refresh_credential(raw: &str) -> bool {
     !is_api_key_mode(raw) && !is_official_setup_token_mode(raw)
 }
@@ -79,7 +71,6 @@ fn scope_text(oauth: &Value) -> String {
     js::str_or_empty(oauth.get("scope"))
 }
 
-/// `isOfficialSetupTokenGrant`.
 pub fn is_official_setup_token_grant(oauth: &Value) -> bool {
     let labeled = normalize_mode_value(or(&[
         oauth.get("type"),
@@ -112,7 +103,6 @@ pub fn is_official_setup_token_grant(oauth: &Value) -> bool {
     !scopes.is_empty() && scopes.iter().all(|s| s == "user:inference")
 }
 
-/// `credentialModeFromOauth`.
 pub fn credential_mode_from_oauth(oauth: &Value) -> &'static str {
     let typed = or(&[
         oauth.get("type"),
@@ -155,7 +145,6 @@ pub fn credential_mode_from_oauth(oauth: &Value) -> &'static str {
     labeled.unwrap_or(CREDENTIAL_OAUTH)
 }
 
-/// auth-scheme.mjs `normalizeAuthScheme`; `""` when unrecognised.
 pub fn normalize_auth_scheme(raw: &str) -> &'static str {
     let s = raw.trim().to_lowercase().replace('-', "_");
     match s.as_str() {
@@ -174,7 +163,6 @@ pub fn default_auth_scheme(mode: &str) -> &'static str {
     }
 }
 
-/// `resolveAuthScheme({ mode, auth_scheme })` — `explicit` is the already `||`-combined candidate.
 pub fn resolve_auth_scheme(mode: &str, explicit: Option<&Value>) -> &'static str {
     let e = normalize_auth_scheme(&js::str_or_empty(explicit));
     if e.is_empty() {
@@ -186,7 +174,6 @@ pub fn resolve_auth_scheme(mode: &str, explicit: Option<&Value>) -> &'static str
 
 const SUBSCRIPTION_TYPES: [&str; 5] = ["free", "pro", "max", "team", "enterprise"];
 
-/// oauth-identity.mjs `normalizeSubscriptionType`.
 pub fn normalize_subscription_type(v: Option<&Value>) -> Option<&'static str> {
     let key = js::str_or_empty(v).trim().to_lowercase();
     SUBSCRIPTION_TYPES.iter().copied().find(|t| *t == key)
@@ -268,7 +255,6 @@ fn plan_from_profile(profile: &Value) -> Option<&'static str> {
     None
 }
 
-/// `subscriptionTypeFromOauthRaw`.
 pub fn subscription_type_from_oauth_raw(raw: Option<&Value>) -> Option<&'static str> {
     match raw {
         None | Some(Value::Null) => None,
@@ -309,7 +295,6 @@ fn first_text(values: &[Option<&Value>]) -> Option<String> {
     None
 }
 
-/// Flattened identity (`flattenOauthIdentity`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OauthIdentity {
     pub email: Option<String>,
@@ -343,7 +328,6 @@ fn obj_or_empty(v: Option<&Value>) -> Value {
     }
 }
 
-/// oauth-identity.mjs `flattenOauthIdentity`.
 pub fn flatten_oauth_identity(raw: &Value) -> OauthIdentity {
     let account = obj_or_empty(raw.get("account"));
     let organization = obj_or_empty(raw.get("organization"));
@@ -404,7 +388,6 @@ pub fn flatten_oauth_identity(raw: &Value) -> OauthIdentity {
     }
 }
 
-/// Errors raised by the pure conversions (`err.code` + message in Node).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct CodedError {
@@ -421,7 +404,6 @@ impl CodedError {
     }
 }
 
-/// credential-mode.mjs `liveOauthToSetupToken` (panel 「转为 Setup Token」: relabel only, keep refresh and expiry).
 pub fn live_oauth_to_setup_token(oauth: &Value) -> Result<Value, CodedError> {
     let access = js::str_or_empty(or(&[oauth.get("access_token"), oauth.get("accessToken")]))
         .trim()
@@ -478,7 +460,6 @@ pub fn live_oauth_to_setup_token(oauth: &Value) -> Result<Value, CodedError> {
         "scopes": scopes,
         "source": "oauth-to-setup-token",
     });
-    // `auth_scheme: x || y || undefined` — undefined keys vanish from JSON.
     if let Some(v) =
         or(&[oauth.get("auth_scheme"), oauth.get("authScheme")]).filter(|v| truthy(Some(v)))
         && let Some(m) = out.as_object_mut()

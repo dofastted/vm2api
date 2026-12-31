@@ -1,14 +1,4 @@
-//! `jev_usage_events` (with the additive `phase` column of PG migration `037`) +
-//! `jev_usage_totals` (upstream `(period)` primary key and `017` `fillfactor = 70`, never altered).
-//! Port of `src/lib/db/repos/jev-usage-repo.mjs`; the SQL is the same as
-//! `gateway_store::vm2_risk_repo::jev_usage` (M2).
-//!
-//! Node recorded each JEV call with a synchronous 5-round-trip transaction on the main thread.
-//! `record` here is one statement: a data-modifying CTE inserts the event and the same
-//! statement adds the amounts to the `'all'` and Asia/Shanghai day rows with
-//! `ON CONFLICT (period) DO UPDATE SET x = t.x + EXCLUDED.x` (row-locked additions, so
-//! concurrent calls never lose counts). Totals merge both phases, exactly like Node; the
-//! primary / shadow split is aggregated from `jev_usage_events` (detail retention window).
+//! Single-statement CTE inserts event and atomically increments `'all'` + Shanghai-day totals.
 
 use crate::Store;
 use crate::error::{Result, StoreError};
@@ -24,7 +14,6 @@ use tokio_postgres::Row;
 pub const DETAIL_RETENTION_DAYS: i64 = 30;
 const PRUNE_EVERY_MS: i64 = 60_000;
 
-/// One JEV call (`FIELDS` in Node).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JevUsageEvent {
     pub id: String,
@@ -33,7 +22,6 @@ pub struct JevUsageEvent {
     pub provider: String,
     pub model: String,
     pub key_fingerprint: String,
-    /// `primary` | `shadow` (CHECK constraint).
     pub phase: String,
     pub http_status: Option<i32>,
     pub outcome: String,
@@ -69,7 +57,6 @@ impl JevUsageEvent {
     }
 }
 
-/// The seven counters (`COUNTS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevTotals {
     pub requests: i64,
@@ -82,7 +69,6 @@ pub struct JevTotals {
 }
 
 impl JevTotals {
-    /// Amounts one event adds (Node `record`'s `amounts`).
     pub fn of_event(e: &JevUsageEvent) -> Self {
         JevTotals {
             requests: 1,
@@ -105,14 +91,12 @@ impl JevTotals {
     }
 }
 
-/// Per-phase counters over the retained `jev_usage_events` detail rows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JevPhases {
     pub primary: JevTotals,
     pub shadow: JevTotals,
 }
 
-/// `overview()`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JevOverview {
     pub started_at: Option<String>,
@@ -130,7 +114,6 @@ pub struct JevCursor {
     pub id: String,
 }
 
-/// `list()` page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JevPage {
     pub rows: Vec<JevUsageEvent>,
@@ -138,7 +121,6 @@ pub struct JevPage {
     pub next_cursor: Option<JevCursor>,
 }
 
-/// Per-key aggregated totals over retained `jev_usage_events` rows (`PG_CONFIGURED_KEYS_TOTALS_SQL`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevKeyTotals {
     pub requests: i64,
@@ -147,7 +129,6 @@ pub struct JevKeyTotals {
     pub unknown_cost_requests: i64,
 }
 
-/// Most recent `jev_usage_events` row for one configured key (`PG_CONFIGURED_KEYS_LATEST_SQL`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevKeyLatest {
     pub created_at: String,
@@ -155,7 +136,6 @@ pub struct JevKeyLatest {
     pub outcome: String,
 }
 
-/// Aggregated per-key totals + latest attempt keyed by `key_fingerprint`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JevKeyUsageStats {
     pub totals: HashMap<String, JevKeyTotals>,
@@ -189,7 +169,6 @@ ON CONFLICT (period) DO UPDATE SET
   estimated_cost_nano_usd = t.estimated_cost_nano_usd + excluded.estimated_cost_nano_usd,
   unknown_cost_requests = t.unknown_cost_requests + excluded.unknown_cost_requests";
 
-/// Primary / shadow split over the retained detail rows (`jev_usage_totals` has no phase).
 const PHASES_SQL: &str = "SELECT phase,
   COUNT(*)::bigint AS requests,
   COUNT(*) FILTER (WHERE outcome = 'success')::bigint AS successful,
@@ -237,8 +216,6 @@ impl JevUsageRepo {
         Self { store }
     }
 
-    /// Record one JEV call (event + both totals rows, one statement), then the bounded prune
-    /// at most once a minute per process.
     pub async fn record(&self, e: &JevUsageEvent) -> Result<()> {
         let day = shanghai_usage_day(&e.created_at)
             .filter(|d| !d.is_empty() && d != "all")
@@ -285,7 +262,6 @@ impl JevUsageRepo {
         self.maybe_prune().await
     }
 
-    /// The bounded prune, at most once a minute per process (`nextPruneAt`).
     pub async fn maybe_prune(&self) -> Result<()> {
         let now = self.store.now_ms();
         let next = &self.store.inner.jev_next_prune_at;
@@ -305,7 +281,6 @@ impl JevUsageRepo {
         Ok(())
     }
 
-    /// Both bounded deletes (≤500 events older than 30 days, ≤32 day rows older than 90 days).
     pub async fn prune(&self, now_ms: i64) -> Result<(u64, u64)> {
         let c = self.store.db().log().await?;
         let a = c
@@ -325,7 +300,6 @@ impl JevUsageRepo {
         Ok((a, b))
     }
 
-    /// `overview()`.
     pub async fn overview(&self) -> Result<JevOverview> {
         let today = shanghai_usage_day(&self.store.now_iso()).unwrap_or_default();
         let c = self.store.db().hot().await?;
@@ -367,7 +341,6 @@ impl JevUsageRepo {
         })
     }
 
-    /// Keyset page, newest first (`list()`); invalid cursors / fingerprints are rejected.
     pub async fn list(&self, q: &JevListQuery) -> Result<JevPage> {
         let limit = match q.limit {
             Some(l) if l != 0 => l.clamp(1, 100),
@@ -439,7 +412,6 @@ impl JevUsageRepo {
         })
     }
 
-    /// Per-key totals + latest attempt for the configured key fingerprints (`configuredKeysAsync`).
     pub async fn key_usage_stats(&self, fingerprints: &[String]) -> Result<JevKeyUsageStats> {
         if fingerprints.is_empty() {
             return Ok(JevKeyUsageStats::default());

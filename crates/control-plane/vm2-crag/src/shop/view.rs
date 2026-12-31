@@ -1,7 +1,3 @@
-//! Pure parts of `admin/crag-shop.mjs`: routing, `sameOriginPost`, buyer identity, request
-//! validation (`purchaseInput` / `createInput`), the order projection (`view`), catalog hashing and
-//! ETag matching, and the activation-failure sanitizers.
-
 use super::repo::OrderRow;
 use super::supplier::{
     ORDER_STATES, ShopError, is_amount, is_payment_method, is_quantity, is_reference_order_id,
@@ -25,7 +21,6 @@ pub fn is_crag_device_shop_path(p: &str) -> bool {
     p.starts_with(&format!("{DEVICE_ROOT}/"))
 }
 
-/// `ORDER_PATH` / `GEMINI_ORDER_PATH` match → (order id, action).
 pub fn match_order_path(path: &str, gemini: bool) -> Option<(String, Option<String>)> {
     let rest = if gemini {
         path.strip_prefix("/api/panel/gemini/crag-shop/orders/")?
@@ -67,7 +62,6 @@ pub fn match_order_path(path: &str, gemini: bool) -> Option<(String, Option<Stri
     }
 }
 
-/// `geminiCragShopRoute(method, pathname)`.
 pub fn gemini_crag_shop_route(method: &str, path: &str) -> Option<&'static str> {
     if method == "GET" && path == format!("{GEMINI_ROOT}/plans") {
         return Some("plans");
@@ -105,7 +99,6 @@ fn static_action(a: &str) -> Option<&'static str> {
     })
 }
 
-/// `cragShopRoute(method, pathname)`.
 pub fn crag_shop_route(method: &str, path: &str) -> Option<&'static str> {
     let device = is_crag_device_shop_path(path);
     let root = if device { DEVICE_ROOT } else { ROOT };
@@ -150,21 +143,14 @@ pub fn crag_shop_route(method: &str, path: &str) -> Option<&'static str> {
     }
 }
 
-/// The parts of a panel request the shop reads.
 #[derive(Clone, Debug, Default)]
 pub struct ShopRequest {
     pub method: String,
-    /// `url.pathname`.
     pub path: String,
-    /// `url.searchParams` (decoded).
     pub query: Vec<(String, String)>,
-    /// Lower-case names.
     pub headers: Vec<(String, String)>,
-    /// `readRawBody(req, 4096)`; `body_status = Some(413)` when it was too large, `Some(400)` on
-    /// a read failure.
     pub body: Vec<u8>,
     pub body_status: Option<u16>,
-    /// `req.socket.encrypted`.
     pub encrypted: bool,
     pub api_key_kind: Option<String>,
     pub panel_user: Option<String>,
@@ -187,8 +173,6 @@ impl ShopRequest {
     }
 }
 
-/// `panelCookieSecure(req)` (core/security.mjs:1381): `PUBLIC_SCHEME`, then the first
-/// `x-forwarded-proto`, then the socket.
 pub fn panel_cookie_secure(req: &ShopRequest, public_scheme: Option<&str>) -> bool {
     match public_scheme
         .map(|s| crate::host_id::js_trim(s).to_lowercase())
@@ -210,7 +194,6 @@ pub fn panel_cookie_secure(req: &ShopRequest, public_scheme: Option<&str>) -> bo
     }
 }
 
-/// `buyerOwner(req)`.
 pub fn buyer_owner(req: &ShopRequest) -> Option<String> {
     if req.api_key_kind.as_deref().is_some_and(|k| !k.is_empty())
         || req.panel_user.as_deref().is_none_or(str::is_empty)
@@ -220,7 +203,6 @@ pub fn buyer_owner(req: &ShopRequest) -> Option<String> {
     req.panel_buyer_owner.clone().filter(|o| !o.is_empty())
 }
 
-/// `sessionBuyerOwner(session, record, configuredAdmin)`.
 pub fn session_buyer_owner(
     session_user: &str,
     session_buyer_id: Option<&str>,
@@ -248,13 +230,11 @@ fn valid_host_header(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'[' | b']' | b'-'))
 }
 
-/// WHATWG `new URL(x).origin` (`None` when it throws).
 fn url_origin(s: &str) -> Option<String> {
     let u = url::Url::parse(s).ok()?;
     Some(u.origin().ascii_serialization())
 }
 
-/// `sameOriginPost(req, publicBaseUrl)`.
 pub fn same_origin_post(req: &ShopRequest, public_base_url: Option<&str>) -> bool {
     let origin = req.header("origin");
     let host = req.header("host");
@@ -319,7 +299,6 @@ pub fn unavailable_storage() -> ShopError {
     )
 }
 
-/// `deviceApplyErrors`.
 fn device_apply_error(code: &str) -> Option<(u16, &'static str)> {
     Some(match code {
         "crag_subscription_invalid_redemption_receipt" => (
@@ -370,7 +349,6 @@ fn device_apply_error(code: &str) -> Option<(u16, &'static str)> {
     })
 }
 
-/// `deviceApplyFailure(error)`.
 pub fn device_apply_failure(e: &crate::CragError) -> Option<ShopError> {
     let (status, msg) = device_apply_error(&e.code)?;
     let mut r = failure(status, &e.code, msg);
@@ -384,7 +362,6 @@ pub fn device_apply_failure(e: &crate::CragError) -> Option<ShopError> {
     Some(r)
 }
 
-/// `hostCheckoutError(error)`.
 pub fn host_checkout_error(e: &crate::CragError) -> Option<ShopError> {
     match e.code.as_str() {
         "crag_subscription_host_identity_unavailable" => Some(unavailable_device()),
@@ -430,7 +407,6 @@ fn is_code_shape(v: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
-/// `isActivationErrorCode(value)`.
 pub fn is_activation_error_code(v: &str) -> bool {
     if !is_code_shape(v) {
         return false;
@@ -458,7 +434,6 @@ pub fn is_activation_error_code(v: &str) -> bool {
     false
 }
 
-/// `sanitizeActivationFailure(error)` → (code, recovery, request id).
 pub fn sanitize_activation_failure(
     code: &str,
     recovery: Option<&str>,
@@ -476,7 +451,6 @@ pub fn sanitize_activation_failure(
     (code, recovery, rid)
 }
 
-/// `purchaseInput(body, order)` → the purchase object (insertion order as Node builds it).
 pub fn purchase_input(
     body: &Map<String, Value>,
     order: bool,
@@ -539,7 +513,6 @@ pub fn purchase_input(
     Ok(p)
 }
 
-/// `createInput(body)`.
 #[derive(Clone, Debug)]
 pub struct CreateInput {
     pub sku: String,
@@ -612,7 +585,6 @@ pub fn is_unpaid(status: &str) -> bool {
     unpaid(status)
 }
 
-/// `normalizeSlotLimit(value)`.
 pub fn normalize_slot_limit(v: Option<&str>) -> Value {
     match v {
         None => Value::Null,
@@ -640,7 +612,6 @@ fn opt_s(v: &Option<String>) -> Value {
     v.clone().map(Value::String).unwrap_or(Value::Null)
 }
 
-/// `view(row, activationEnabled)`.
 pub fn view(row: &OrderRow, activation_enabled: bool) -> Value {
     let closed = row.is_closed();
     let mut r = Map::new();
@@ -700,14 +671,12 @@ pub fn view(row: &OrderRow, activation_enabled: bool) -> Value {
     let state = if active {
         "active"
     } else if row.owner.starts_with("device:") {
-        // The device checkout retries with its own apply action.
         if row.status == "fulfilled" {
             "ready_to_apply"
         } else {
             "awaiting_fulfillment"
         }
     } else if row.activation_vm_id.is_none() {
-        // A credit that did not reach this host is reported, even while a retry is scheduled.
         if failed { "needs_attention" } else { "manual" }
     } else if row.activation_next_at.is_none() {
         "needs_attention"
@@ -745,7 +714,6 @@ pub fn view(row: &OrderRow, activation_enabled: bool) -> Value {
             a.insert("authority_request_id".into(), Value::String(id.into()));
         }
     }
-    // `retryable`: `retry-activation` (device checkout: `apply`) can be sent now.
     let retryable = if row.activation_vm_id.is_some() {
         activation_enabled && state == "needs_attention"
     } else {
@@ -760,7 +728,6 @@ pub fn view(row: &OrderRow, activation_enabled: bool) -> Value {
     Value::Object(r)
 }
 
-/// `canonicalJson(value)`: sorted keys, `undefined` dropped.
 pub fn canonical_json(v: &Value) -> String {
     match v {
         Value::Array(a) => format!(
@@ -782,12 +749,10 @@ pub fn canonical_json(v: &Value) -> String {
     }
 }
 
-/// `catalogHash(catalog)`.
 pub fn catalog_hash(catalog: &Value) -> String {
     hex::encode(Sha256::digest(canonical_json(catalog).as_bytes()))
 }
 
-/// `etagMatches(header, hash)`.
 pub fn etag_matches(header: Option<&str>, hash: &str) -> bool {
     let Some(h) = header.filter(|h| !crate::host_id::js_trim(h).is_empty()) else {
         return false;

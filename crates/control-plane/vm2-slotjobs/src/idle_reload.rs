@@ -1,11 +1,3 @@
-//! Kernel reload when idle (transport/rust-kernel-supervisor.mjs `requestKernelReloadWhenIdle` :738,
-//! `tryKernelReload` :769, `KERNEL_RELOAD_POLL_MS` 15 s; any role).
-//!
-//! Node arms one `setTimeout` per slot; here pending requests sit in one map and a single 1 s sweep job
-//! polls the entries that are due, so 350 pending slots cost one timer. A request is tried at once; while
-//! the kernel has jobs (or, with `require_live`, is not up) it is polled again every `poll_ms`; a newer
-//! request for the same slot supersedes the older one, and both callers get the newer result.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -64,8 +56,6 @@ impl IdleReload {
         self.pending.lock().contains_key(vm_id)
     }
 
-    /// `requestKernelReloadWhenIdle(exec, { pollMs, requireLiveKernel })`: the receiver gets the result
-    /// (`{ ok, reason? }` or the restart's result).
     pub fn request(
         self: &Arc<Self>,
         vm: JsObject,
@@ -108,7 +98,6 @@ impl IdleReload {
         rx
     }
 
-    /// `endWrapHop` → retry a pending reload of this slot now.
     pub fn on_hop_end(self: &Arc<Self>, vm_id: &str) {
         if self.is_pending(vm_id) {
             let me = self.clone();
@@ -117,7 +106,6 @@ impl IdleReload {
         }
     }
 
-    /// The 1 s sweep: try every entry that is due.
     pub async fn sweep(self: &Arc<Self>) {
         let now = (self.now)();
         let due: Vec<String> = self
@@ -148,7 +136,6 @@ impl IdleReload {
         }
     }
 
-    /// `tryKernelReload(id)`.
     async fn try_reload(&self, id: &str) {
         let (vm, epoch) = {
             let mut map = self.pending.lock();
@@ -195,8 +182,6 @@ impl IdleReload {
         let jobs = health::jobs_running(st, self.kernel.configured_slots(&vm));
         let live_ok = st.is_some_and(|h| health::truthy(h.get("ok")));
         if hop_busy || (require_live && !live_ok) || jobs > 0.0 {
-            // Node waits for endWrapHop when a hop is in flight; the poll below is a safety net
-            // (DIFFERENCES S9-3).
             let next = (self.now)() + poll_ms;
             if let Some(e) = self.pending.lock().get_mut(id) {
                 if e.epoch == epoch {

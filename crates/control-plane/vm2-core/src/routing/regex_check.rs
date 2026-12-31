@@ -1,15 +1,9 @@
-//! `assertSafeToolDescriptionRegex` (gemini/tool-description-rules.mjs:131): the static ReDoS scan,
-//! then `new RegExp(pattern, flags)`. The compile step uses `regress` (ECMAScript syntax); swap to
-//! `vm2-jscompat::regexp` once it is merged (see DIFFERENCES.md).
-
 struct Quant {
     end: usize,
     repeating: bool,
     possessive: bool,
 }
 
-/// `readQuantifierInfo(pattern, index)`; `p` is the pattern as UTF-16-ish units (chars suffice: every
-/// comparison is against ASCII).
 fn read_quantifier(p: &[char], index: usize) -> Option<Quant> {
     let at = |i: usize| p.get(i).copied();
     match at(index)? {
@@ -30,7 +24,6 @@ fn read_quantifier(p: &[char], index: usize) -> Option<Quant> {
             })
         }
         '{' => {
-            // /^\{(\d+)(?:,(\d*))?\}/
             let mut i = index + 1;
             let d1 = i;
             while at(i).is_some_and(|c| c.is_ascii_digit()) {
@@ -82,7 +75,6 @@ struct Group {
     has_alternation: bool,
 }
 
-/// `Ok(())` when Node's check passes; `Err(reason)` otherwise.
 pub fn assert_safe_tool_description_regex(
     pattern: &str,
     flags: &str,
@@ -246,7 +238,6 @@ pub fn assert_safe_tool_description_regex(
     compile_js_regexp(pattern, flags)
 }
 
-/// `new RegExp(pattern, flags)` succeeds.
 pub fn compile_js_regexp(pattern: &str, flags: &str) -> Result<(), String> {
     let mut f = regress::Flags::default();
     for c in flags.chars() {
