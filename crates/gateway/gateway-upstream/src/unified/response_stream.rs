@@ -109,8 +109,8 @@ impl UnifiedRawStream {
     pub(super) fn submission_uncertain(&self, error: &CanonicalStreamError) -> bool {
         matches!(self, Self::Gemini(body) if body.turn.is_some() || matches!(
             error.code.as_str(),
-            "upstream_empty_stream" | "upstream_truncated_empty" | "truncated_response"
-                | "upstream_truncated" | "upstream_decode_error"
+            "upstream_empty_stream" | "upstream_truncated_empty" | UPSTREAM_EMPTY_REPLY
+                | "truncated_response" | "upstream_truncated" | "upstream_decode_error"
         ))
     }
 
@@ -788,6 +788,23 @@ fn only_precommit_metadata(decoder: &AnyUpstreamDecoder, buffered: &[FlatStreamE
     })
 }
 
+/// The kernel ended the turn after opening and usage frames only: no text, thought, tool call or
+/// finish reason. The same account usually answers the same input this way again.
+pub(super) const UPSTREAM_EMPTY_REPLY: &str = "upstream_empty_reply";
+
+/// How long a Gemini stream may hold back HTTP 200 after opening frames without content. An empty
+/// reply normally ends within it.
+pub(super) const GEMINI_OPENING_GRACE: Duration = Duration::from_millis(500);
+
+fn is_opening_event(event: &FlatStreamEvent) -> bool {
+    matches!(
+        event,
+        FlatStreamEvent::KeepAlive
+            | FlatStreamEvent::MessageStart { .. }
+            | FlatStreamEvent::Usage(_)
+    )
+}
+
 #[cfg(test)]
 pub(super) async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
@@ -806,6 +823,7 @@ pub(super) async fn hold_until_first_stream_commit(
         deadline,
         None,
         None,
+        None,
     )
     .await?;
     Ok((evs, eof, framer, utf8_rem))
@@ -813,6 +831,7 @@ pub(super) async fn hold_until_first_stream_commit(
 
 /// `stall_after`: when the deadline ends the hold, an upstream silent for at least this long counts
 /// as an idle timeout. `None` never counts the deadline as one.
+/// `opening_grace`: how long opening frames without content are held. `None` commits on them.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hold_until_first_stream_commit_with_cancel(
     diagnostics: &mut AttemptDiagnostics,
@@ -822,6 +841,7 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     upstream_model: &str,
     deadline: Instant,
     stall_after: Option<Duration>,
+    opening_grace: Option<Duration>,
     mut cancel_state: Option<&mut ClientCancelDropState>,
 ) -> Result<
     (
@@ -901,12 +921,16 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
     let mut framer = new_upstream_sse_framer();
     let mut utf8_rem = Vec::new();
     let mut buffered = Vec::new();
+    let mut opening_deadline = None;
 
     loop {
         let waiting_since = Instant::now();
-        let next_chunk = match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await
-        {
+        let wait_until = opening_deadline.unwrap_or(tokio_deadline);
+        let next_chunk = match tokio::time::timeout_at(wait_until, up_stream.next_chunk()).await {
             Ok(opt) => opt,
+            Err(_) if opening_deadline.is_some() => {
+                return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
+            }
             Err(_) => {
                 if stall_after.is_some_and(|silence| waiting_since.elapsed() >= silence) {
                     diagnostics.stream_transport_error =
@@ -999,7 +1023,14 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                         .iter()
                         .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
                 if has_meaningful {
-                    return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
+                    let Some(grace) =
+                        opening_grace.filter(|_| buffered.iter().all(is_opening_event))
+                    else {
+                        return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
+                    };
+                    opening_deadline.get_or_insert_with(|| {
+                        (tokio::time::Instant::now() + grace).min(tokio_deadline)
+                    });
                 }
             }
             Some(Err(e)) => {
@@ -1029,15 +1060,21 @@ pub(super) async fn hold_until_first_stream_commit_with_cancel(
                             })?;
                     }
                 }
-                decoder
-                    .finish(&mut buffered)
-                    .map_err(|e| CanonicalStreamError {
-                        code: CompactString::const_new("upstream_truncated_empty"),
+                if let Err(e) = decoder.finish(&mut buffered) {
+                    let empty_reply =
+                        opening_deadline.is_some() && buffered.iter().all(is_opening_event);
+                    return Err(CanonicalStreamError {
+                        code: CompactString::const_new(if empty_reply {
+                            UPSTREAM_EMPTY_REPLY
+                        } else {
+                            "upstream_truncated_empty"
+                        }),
                         message: e.to_string(),
                         status: 502,
                         retryable: !responses_output_started(decoder),
                         is_context_length_exceeded: false,
-                    })?;
+                    });
+                }
                 observe_events(
                     &buffered[prev_len..],
                     decoder,
