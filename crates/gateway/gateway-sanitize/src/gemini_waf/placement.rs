@@ -1,6 +1,3 @@
-//! Step B1/B2: Inbound system policy (`StrictPure` / `KeywordReplace`), `<system_prompt>`
-//! placement & 190 KB Turn-1 budget, RE2-safe custom replacement rules, and slash escaping.
-
 use super::agy_strip::{
     draft_supports_acp_admission_v1, draft_supports_acp_custom_agent_v1,
     mentions_system_prompt_tag, retain_items_with_remap, system_prompt_block_re,
@@ -67,7 +64,6 @@ pub(super) fn apply_step_b_with_config(
     Ok(())
 }
 
-/// Inner wrapper-tag regex for the DEFAULT wrapper tag plus the legacy alias.
 static RE_INNER_ATTACHED_SYSTEM_PROMPT_TAGS: LazyLock<Regex> =
     LazyLock::new(|| build_inner_system_prompt_tags_re(DEFAULT_SYSTEM_PROMPT_TAG));
 
@@ -130,9 +126,7 @@ pub(super) fn compute_deconflict_system_host_tags(
             cfg.acp_admission_v1 || draft_supports_acp_admission_v1(draft);
         let supports_acp_custom_agent_v1 =
             cfg.acp_custom_agent_v1 || draft_supports_acp_custom_agent_v1(draft);
-        // Official `agy --agent` (Route 1 `custom_agent`) performs zero XML host-tag rewriting
-        // (`<caller_*>`). Only retain host-tag deconfliction when a legacy ACP worker lacks
-        // `acp_custom_agent_v1` and falls back to `official_full` (`gemini_native.rs`).
+        // Route 1 `custom_agent` does no XML host-tag rewriting; only deconflict legacy ACP workers without `acp_custom_agent_v1`.
         return supports_acp_admission_v1 && !supports_acp_custom_agent_v1;
     }
     true
@@ -258,8 +252,6 @@ pub(super) fn detach_existing_global_prompt(
     }
 }
 
-/// True when `text` is exactly one wrapper envelope (configured tag, or the legacy alias so a
-/// stale Turn-1 envelope from an older control plane is still recognized).
 pub(super) fn is_attached_system_prompt_envelope(text: &str, tag: &str) -> bool {
     let trimmed = text.trim();
     for candidate in [tag, LEGACY_SYSTEM_PROMPT_TAG] {
@@ -401,8 +393,6 @@ pub(super) fn apply_step_b1_policy_with_compiled(
 ) -> Result<Vec<bool>, SanitizeError> {
     let mut is_operator_leading = compute_pool_operator_directive_mask(draft);
 
-    // 0. Run production `craggemini_inbound_system_mode == keyword_replace` rules strictly
-    //    on inbound caller `Leading` directives BEFORE `global_prompt` is prepended.
     if cfg.inbound_system_mode == InboundSystemMode::KeywordReplace
         && !cfg.system_prompt_rules.is_empty()
     {
@@ -413,15 +403,10 @@ pub(super) fn apply_step_b1_policy_with_compiled(
         )?;
     }
 
-    // 1. Run legacy replacement-rules (`System` + `All` scopes) on caller Leading directives BEFORE
-    //    `global_prompt` insertion and BEFORE placement.
     if !compiled.is_empty() {
         apply_compiled_rules_to_directives(draft, compiled, &is_operator_leading)?;
     }
 
-    // 2. Apply `StrictPure` stripping ONLY to caller directives (keeping pool overrides/append and
-    //    `turn_controls`) + Turn-1 `<system_prompt>` wrapper envelopes, leaving `UserAttachment`
-    //    placement for Step B2 post-WAF!
     if cfg.inbound_system_mode == InboundSystemMode::StrictPure
         || cfg.system_placement == SystemPlacementMode::Strip
     {
@@ -448,7 +433,6 @@ pub(super) fn apply_step_b1_policy_with_compiled(
         strip_turn1_attached_envelopes_for_strict_pure(draft, &cfg.system_prompt_tag);
     }
 
-    // 3. Re-attach or insert operator `global_prompt` at index 0 and track its exact slot!
     let raw_gp = cfg
         .global_prompt
         .as_deref()
@@ -464,8 +448,7 @@ pub(super) fn apply_step_b1_policy_with_compiled(
         is_operator_leading.insert(0, true);
     }
 
-    // A caller directive reused as the global prompt stays in system for placement,
-    // but only separately inserted copies are billable. Record this before WAF pruning.
+    // Record injected directive indices before WAF pruning; reused caller directives stay non-billable.
     draft.gateway_injected_system_indices = is_operator_leading
         .iter()
         .enumerate()
@@ -475,8 +458,6 @@ pub(super) fn apply_step_b1_policy_with_compiled(
     Ok(is_operator_leading)
 }
 
-/// Escapes wrapper tags that the caller text itself contains (configured tag + legacy alias) into
-/// `<caller_<tag>>`, so relocated caller text can never terminate or forge the host envelope.
 pub(super) fn escape_inner_attached_system_tags<'a>(text: &'a str, tag: &str) -> Cow<'a, str> {
     if !text.contains('<') {
         return Cow::Borrowed(text);
@@ -629,8 +610,6 @@ fn prepend_attached_system_to_first_user(draft: &mut AttemptDraft, wrapped: Stri
     let items_len = draft.items().len();
     let first_assistant = draft.first_assistant_index().unwrap_or(items_len);
 
-    // Idempotency check: if Turn 1 already contains an `is_system_context`
-    // `<system_prompt>` wrapper matching `wrapped`, skip duplicate insertion.
     if draft.items()[..first_assistant].iter().any(|it| {
         it.role == FlatRole::User
             && it.is_system_context
@@ -678,7 +657,6 @@ fn prepend_attached_system_to_first_user(draft: &mut AttemptDraft, wrapped: Stri
         staged.push((usize::MAX, attached_item));
     }
 
-    // Remap `AfterItem` manually so inserting at `insert_at` shifts indices `>= insert_at` by +1.
     let mut new_items: Vec<FlatItem> = Vec::with_capacity(staged.len());
     let mut current_turn = 0u32;
     let mut prev_role: Option<FlatRole> = None;
@@ -709,8 +687,6 @@ fn prepend_attached_system_to_first_user(draft: &mut AttemptDraft, wrapped: Stri
     }
 }
 
-/// Validates that a user-supplied regex pattern is strictly RE2-safe (no backreferences,
-/// lookarounds, possessive quantifiers, or catastrophic nested repeating groups).
 pub fn validate_re2_safe_pattern(pattern: &str) -> Result<(), String> {
     if pattern.is_empty() {
         return Err("replacement-rule pattern must not be empty".to_owned());

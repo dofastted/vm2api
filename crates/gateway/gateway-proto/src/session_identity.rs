@@ -1,14 +1,3 @@
-//! Deterministic scheduler & outbound session identity derivation (Solution A).
-//!
-//! When a client omits an explicit `session_id` (e.g. AlterDo across multiple workspaces),
-//! fallback derivation hashes `(pool_id, api_key_id, machine_id, first_user_anchor, static_system_fp)`
-//! where `static_system_fp` is computed over the request's `system` text AFTER stripping per-turn
-//! dynamic noise (`<system-reminder>`, billing `cch=` header lines, timestamps/dates).
-//!
-//! This prevents cross-project `SessionGate` head-of-line collisions when two projects happen to
-//! share the same opening prompt (e.g. `"What did we do so far?"`), while keeping multi-turn L1
-//! sticky affinity and prompt-cache hits 100% stable within each project.
-
 use crate::crypto_util::{hex_encode_lower, hmac_sha256, sha256, xxh64};
 use crate::tool_id::seed_to_key;
 use compact_str::CompactString;
@@ -48,7 +37,6 @@ const NON_TEXT_BLOB_EDGE_BYTES: usize = 4096;
 const CODEX_WINDOW_HEADER_KEY: &str = "x-codex-window-id";
 const GEMINI_CLI_USER_ID_HEADER: &str = "x-gemini-api-privileged-user-id";
 
-/// Ordered explicit caller session HTTP header keys (SSOT shared with Node `identity-rewrite.mjs`).
 pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-claude-code-session-id",
     "x-litellm-session-id",
@@ -66,7 +54,6 @@ pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-client-session-id",
 ];
 
-/// Ordered explicit caller session body/metadata keys (SSOT shared with Node `identity-rewrite.mjs`).
 pub const CALLER_SESSION_BODY_KEYS: &[&str] = &[
     "prompt_cache_key",
     "litellm_session_id",
@@ -79,7 +66,6 @@ pub const CALLER_SESSION_BODY_KEYS: &[&str] = &[
     "threadId",
 ];
 
-/// Transient per-request trace/request headers that must NEVER act as a session_id.
 pub const EPHEMERAL_SESSION_HEADER_KEYS: &[&str] = &[
     "x-request-id",
     "x-client-request-id",
@@ -128,11 +114,8 @@ pub struct SessionIdentityInput<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedSessionIdentity {
     pub session_id: CompactString,
-    /// Previous v1 derived UUID (populated only for derived v2 identities with text anchors)
-    /// so `SchedulerEngine` can perform a read-only sticky fallback during rolling upgrades.
     pub legacy_session_id: Option<CompactString>,
-    /// Sanitized explicit caller session ID (headers / `metadata.user_id` / explicit body keys)
-    /// for audit logging only; never populated from derived hashes or `cachedContent`.
+    /// Explicit caller session ID for audit only; never populated from derived hashes or `cachedContent`.
     pub audit_session_id: Option<CompactString>,
     pub parent_session_id: Option<CompactString>,
     pub session_id_source: Option<CompactString>,
@@ -144,7 +127,6 @@ pub struct ResolvedSessionIdentity {
     pub first_user_anchor: String,
 }
 
-/// True when `key` is a transient per-request trace/request header that must never be used as a session key.
 pub fn is_ephemeral_session_header(key: &str) -> bool {
     let trimmed = key.trim();
     EPHEMERAL_SESSION_HEADER_KEYS
@@ -152,7 +134,6 @@ pub fn is_ephemeral_session_header(key: &str) -> bool {
         .any(|blocked| trimmed.eq_ignore_ascii_case(blocked))
 }
 
-/// Sanitize an explicit caller session ID (reject empty, ASCII control chars `< 0x20` / `0x7f`, or `> 255` chars).
 pub fn sanitize_explicit_session_id(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -172,7 +153,6 @@ pub fn sanitize_explicit_session_id(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Validate OpenAI Responses `previous_response_id` (`^resp_[A-Za-z0-9_-]{4,128}$`).
 pub fn is_valid_previous_response_id(raw: &str) -> bool {
     let Some(clean) = sanitize_explicit_session_id(raw) else {
         return false;
@@ -186,7 +166,6 @@ pub fn is_valid_previous_response_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Unwrap OpenAI Responses WebSocket envelopes (`{"type":"response.*","response":{...}}`).
 pub fn unwrap_ws_response_envelope(body: &Value) -> (&Value, Option<&Value>) {
     if let Some(obj) = body.as_object() {
         let is_resp_event = obj
@@ -205,8 +184,6 @@ pub fn unwrap_ws_response_envelope(body: &Value) -> (&Value, Option<&Value>) {
     (body, None)
 }
 
-/// Normalize model name for stateless session derivation (lowercase + strip `new-api` virtual
-/// thinking suffixes `-nothinking`, `-thinking-<digits>`, `-thinking`).
 pub fn canonical_model_for_session(raw: &str) -> CompactString {
     let mut s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -311,8 +288,6 @@ fn is_non_empty_tool_value(val: &Value) -> bool {
     }
 }
 
-/// Deterministic 16-hex `xxh64` fingerprint over inbound `tools` / `functions` with UTF-8 sorted
-/// keys, stripped `cache_control`, and `function_declarations` normalized to `functionDeclarations`.
 pub fn canonical_tools_fingerprint(body: &Value) -> CompactString {
     let (eff, _) = unwrap_ws_response_envelope(body);
     let source = eff
@@ -348,7 +323,6 @@ fn hash_blob_hex(mime: &str, data: &str) -> String {
     xxh64_hex(&buf)
 }
 
-/// Deterministic v4-shaped UUID matching Node `identity-rewrite.mjs::uuidFromSeed`.
 pub fn uuid_from_seed(seed: &str) -> CompactString {
     let digest = sha256(seed.as_bytes());
     let mut bytes = [0u8; 16];
@@ -376,8 +350,6 @@ pub fn uuid_from_seed(seed: &str) -> CompactString {
     ))
 }
 
-/// Derive a deterministic sub-agent session UUID from a root session + agent id,
-/// matching Node `src/lib/identity/identity-rewrite.mjs::agentSessionId`.
 pub fn derive_agent_session_id(root_session: &str, agent_id: &str) -> CompactString {
     let root = root_session.trim();
     let agent = agent_id.trim();
@@ -418,8 +390,7 @@ fn match_system_reminder_open(s: &str) -> Option<(usize, Option<&str>)> {
     let gt_pos = gt_pos?;
     let consumed = PREFIX.len() + gt_pos + 1;
     let attrs = rest[..gt_pos].trim();
-    // Preserve exact paired hex `id="..."` closing for CC 2.1.337+ reminders so
-    // nested bare `<system-reminder>` blocks cannot close the outer reminder early.
+    // Match paired hex `id="..."` close tag so nested bare `<system-reminder>` cannot close early.
     if attrs.len() >= 5 && attrs.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
         if let Some(quote_pos) = attrs[4..].find('"') {
             let id = &attrs[4..4 + quote_pos];
@@ -432,8 +403,6 @@ fn match_system_reminder_open(s: &str) -> Option<(usize, Option<&str>)> {
             }
         }
     }
-    // Any other single-line attributes (e.g. `.codebuddy` `data-role="memory"`,
-    // `data-role="compact-summary"`) close on bare `</system-reminder>`.
     Some((consumed, None))
 }
 
@@ -530,10 +499,6 @@ fn strip_system_reminders(text: &str, replacement: &str) -> String {
     out
 }
 
-/// Strip `<system-reminder>` (bare and CC 2.1.337+ hex-ID) and Codex/agent injected
-/// environment wrapper tags (`<environment_context>`, `<permissions instructions>`,
-/// `<collaboration_mode>`, `<user_instructions>`, `<INSTRUCTIONS>`) that clients prepend
-/// identically across concurrent conversations on the same host/date.
 fn strip_injected_context_blocks(text: &str, replacement: &str) -> String {
     let mut s = strip_system_reminders(text, replacement);
     for (open_tag, close_tag) in [
@@ -606,7 +571,6 @@ fn strip_case_insensitive_tag_blocks(
     out
 }
 
-/// True when `text` consists solely of `<system-reminder>` blocks (bare or CC 2.1.337+ hex-ID).
 pub fn is_system_reminder_only(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -615,8 +579,6 @@ pub fn is_system_reminder_only(text: &str) -> bool {
     strip_system_reminders(trimmed, "").trim().is_empty()
 }
 
-/// True when `text` consists solely of client-injected non-conversation envelope blocks
-/// (`<system-reminder>`, `<environment_context>`, `<permissions instructions>`, etc.).
 pub fn is_injected_context_only(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1044,13 +1006,6 @@ fn extract_first_user_anchor_from_items(
     (is_multi_turn, String::new())
 }
 
-/// Extract `(is_multi_turn, first_user_anchor)` across ALL inbound protocols:
-/// Anthropic/OpenAI Chat (`messages`), OpenAI Responses (`input` array or string),
-/// and Gemini (`contents`), matching Node `src/lib/identity/identity-rewrite.mjs::extractFirstUserAnchor`.
-///
-/// Picks the first non-empty text block in the first user message that is not pure
-/// `<system-reminder>` / injected wrapper, falling back to a compact `nontext:<kind>:<xxh64>`
-/// digest on tool-bearing or multi-turn requests when the opening user turn carries only media/tool output.
 pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
     let (eff, _) = unwrap_ws_response_envelope(body);
     let has_tools = body_has_tools(eff);
@@ -1173,14 +1128,7 @@ fn push_gemini_system_parts<'a>(val: &'a Value, parts: &mut Vec<&'a str>) {
     }
 }
 
-/// Extract raw concatenated system text across all 4 inbound protocols:
-/// - Anthropic `system`
-/// - OpenAI Responses `instructions` + leading contiguous `input[]` items with `role == "system" | "developer"`
-/// - Gemini `systemInstruction` / `system_instruction`
-/// - OpenAI Chat leading contiguous `messages[]` items with `role == "system" | "developer"`
-///
-/// Both `messages[]` and `input[]` close the system window at the first non-`system`/`developer`
-/// item so mid-conversation injected reminders never drift `static_system_fingerprint`.
+/// Stops at the first non-system/developer item so mid-turn reminders never drift the fingerprint.
 pub fn extract_system_text(body: &Value) -> String {
     let (eff, _) = unwrap_ws_response_envelope(body);
     let mut parts: Vec<&str> = Vec::new();
@@ -1225,9 +1173,6 @@ pub fn extract_system_text(body: &Value) -> String {
     parts.join("\n")
 }
 
-/// Normalize `system` / `systemInstruction` text by removing per-turn dynamic noise
-/// (`<system-reminder>`, `<environment_context>`, `x-anthropic-billing-header` lines with
-/// rotating `cch=`, timestamps/dates, extra whitespace).
 pub fn normalize_static_system_text(body: &Value) -> String {
     let raw = extract_system_text(body);
     if raw.trim().is_empty() {
@@ -1241,12 +1186,8 @@ pub fn normalize_static_system_text(body: &Value) -> String {
     MULTI_WS_RE.replace_all(&s, " ").trim().to_owned()
 }
 
-/// Minimum normalized static system prompt length (in Unicode scalar values) required before
-/// a request participates in cross-session system-prefix sticky affinity fallback.
 pub const SYSTEM_PREFIX_AFFINITY_MIN_CHARS: usize = 2048;
 
-/// Compute a stable 128-bit lowercase hex fingerprint of the static `system` prompt.
-/// Returns an empty `CompactString` when no static `system` content exists.
 pub fn static_system_fingerprint(body: &Value) -> CompactString {
     let normalized = normalize_static_system_text(body);
     if normalized.is_empty() {
@@ -1261,10 +1202,7 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
     CompactString::from(hex)
 }
 
-/// Compute a 128-bit lowercase hex affinity key for long static `system` / `systemInstruction`
-/// prompts (>= [`SYSTEM_PREFIX_AFFINITY_MIN_CHARS`] chars after stripping dynamic noise).
-/// Returns `None` when the static system prompt is absent or shorter than the threshold so
-/// generic short system prompts never collapse unrelated sessions onto one account.
+/// Returns `None` below threshold so short generic system prompts never collapse unrelated sessions.
 pub fn static_system_prefix_affinity_key(body: &Value) -> Option<CompactString> {
     let normalized = normalize_static_system_text(body);
     if normalized.chars().count() < SYSTEM_PREFIX_AFFINITY_MIN_CHARS {
@@ -1326,10 +1264,6 @@ fn extract_strict_text_only_content(content: &Value, allow_input_text: bool) -> 
     Some(text)
 }
 
-/// Detect one-shot short probe requests (no tools, single short user text turn <= 64 chars)
-/// across Anthropic/OpenAI Chat `messages` (including `[system/developer, user]`),
-/// OpenAI Responses `input` (string or array), and Gemini `contents`, matching
-/// `src/lib/pool/sticky-router.mjs::isShortProbeRequest`.
 pub fn is_short_probe_request(body: &Value) -> bool {
     let (body, outer) = unwrap_ws_response_envelope(body);
     if body_has_tools(body) {
@@ -1498,7 +1432,7 @@ static TITLE_BILLING_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TITLE_ENV_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^# Environment\nYou have been invoked in the following environment: ?\n - Platform: (?:win32|darwin|linux)\n\n").unwrap()
 });
-// Keep the optional SDK summary line in sync with vm2-admission's title check (#4929).
+// Keep the optional SDK summary line in sync with vm2-admission's title check.
 static CLI_TITLE_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:<tools-used-before-summary>[^<\r\n\u{2028}\u{2029}]{0,4000}</tools-used-before-summary>\n)?<session>\n").unwrap()
 });
@@ -1593,18 +1527,6 @@ fn is_recognized_session_title_side_call(body: &Value, user_parts: &[&str]) -> b
     false
 }
 
-/// Detect Codex compaction requests (foreground Responses compaction or async V2 background
-/// compaction, `codex-rs` `compact.rs` / `compact_remote_v2_attempt.rs`) so they can bypass
-/// `SessionGate` FIFO serialization (#4181): a background compaction snapshot has no state
-/// dependency on the in-flight main turn, yet FIFO makes the main request wait out the whole
-/// compaction duration (measured: first byte +0.72s after a 37s compaction on v2.0.207).
-///
-/// Primary signal: the official client stamps compaction requests with the
-/// `x-codex-turn-metadata` header whose JSON carries `request_kind: "compaction"`
-/// (`codex-rs` `responses_metadata.rs` — enum { turn, prewarm, compaction, memory }).
-/// Fallback for clients without the header: the fixed SUMMARIZATION_PROMPT sentinel that
-/// foreground compaction appends as the newest user input item
-/// (`codex-rs/prompts/templates/compact/prompt.md`).
 pub fn is_codex_compaction_request(headers: &HeaderMap, body: &Value) -> bool {
     if headers
         .get("x-codex-turn-metadata")
@@ -1623,7 +1545,6 @@ pub fn is_codex_compaction_request(headers: &HeaderMap, body: &Value) -> bool {
     let Some(items) = body.get("input").and_then(Value::as_array) else {
         return false;
     };
-    // The compaction prompt is appended as the newest input item; scan a bounded tail.
     items.iter().rev().take(4).any(|item| {
         let is_user = item
             .get("role")
@@ -1653,12 +1574,6 @@ pub fn is_codex_compaction_request(headers: &HeaderMap, body: &Value) -> bool {
     })
 }
 
-/// Detect independent Claude Code mid-turn side-calls (title generation, compaction triggers,
-/// heartbeats) that reuse the main session_id without tools or tool_result blocks, matching
-/// `src/lib/pool/sticky-router.mjs::isSessionSideCall`.
-///
-/// Bypassing `SessionGate` for these calls prevents them from queueing behind an active
-/// long-running main turn and hitting `session FIFO queue wait timed out`.
 pub fn is_session_side_call(body: &Value) -> bool {
     let (body, _) = unwrap_ws_response_envelope(body);
     if body_has_tools(body) {
@@ -1743,14 +1658,8 @@ pub fn is_session_side_call(body: &Value) -> bool {
     if system_lower.starts_with("you are a title generator") {
         return true;
     }
-    // Auto Mode's standalone safeguard classifier: a security-monitor system block plus
-    // the conversation transcript to classify. It is a per-tool-call side request, not a
-    // conversation turn — letting it take the session gate queues it ahead of the next
-    // real turn in the same-session FIFO and serializes the whole session behind
-    // classifier round-trips. Shape-based (no official-CC origin requirement, same as
-    // the title-generator branch above): the block prefix and markers are hard to
-    // forge and a false positive only costs the ephemeral-probe path (probe scheduling,
-    // no seat), which is exactly what a classifier wants anyway.
+    // Auto Mode safeguard classifier is a per-tool side request; taking SessionGate would
+    // serialize the session behind classifier round-trips.
     if crate::inbound::find_security_monitor_system_block(body.get("system")) {
         return true;
     }
@@ -1954,8 +1863,6 @@ fn extract_gemini_cli_session(headers: &HeaderMap, eff: &Value) -> Option<Compac
     Some(CompactString::from(format!("gcli:{}", &tmp_hash[..24])))
 }
 
-/// Extract sanitized direct caller session ID (`metadata.user_id` -> headers -> body -> metadata ->
-/// `client_metadata` -> `x-codex-window-id`), used for both Tier 1 routing and audit logging.
 pub fn extract_direct_caller_session(
     explicit_metadata_session_id: &str,
     headers: &HeaderMap,
@@ -2098,7 +2005,6 @@ fn codex_field<'a>(
     })
 }
 
-/// Root session a Codex request declares (`session-id`), whatever its cache key says.
 pub fn codex_root_session_id<'a>(
     headers: &'a HeaderMap,
     eff: &'a Value,
@@ -2107,12 +2013,8 @@ pub fn codex_root_session_id<'a>(
     codex_field(headers, eff, outer, "session-id", &["session_id"])
 }
 
-/// Codex Responses child thread (`spawn_agent`, guardian, review): children share the root's
-/// `session-id` but carry their own thread ID plus a parent thread ID. Callers must apply
-/// this only to OpenAI Responses requests (Claude agents use `resolve_claude_code_agent_id`). Returns
-/// `(root_session, thread)`; the root comes from `session-id` because guardian children
-/// send `prompt_cache_key = "guardian:<root>"`. Reads `client_metadata` too because WS
-/// turns lose the upgrade-scoped headers.
+/// OpenAI Responses only; root comes from `session-id` because guardian uses `guardian:<root>`.
+/// Reads `client_metadata` too because WS turns lose upgrade headers.
 pub fn resolve_codex_subthread_id(
     headers: &HeaderMap,
     eff: &Value,
@@ -2132,16 +2034,12 @@ pub fn resolve_codex_subthread_id(
         .then(|| (CompactString::from(root), CompactString::from(thread)))
 }
 
-/// Resolve scheduler `session_id`, `legacy_session_id`, `audit_session_id`, `parent_session_id`,
-/// and `session_id_source` across all 3 platforms (Anthropic, OpenAI/Codex, Gemini).
 pub fn resolve_scheduler_session_identity(
     input: &SessionIdentityInput<'_>,
 ) -> ResolvedSessionIdentity {
     resolve_scheduler_session_identity_with_model(input, None)
 }
 
-/// Same as [`resolve_scheduler_session_identity`], accepting an explicit `requested_model` fallback
-/// (needed for Gemini `/v1beta/models/<model>:streamGenerateContent` where `model` is in the URL).
 pub fn resolve_scheduler_session_identity_with_model(
     input: &SessionIdentityInput<'_>,
     requested_model: Option<&str>,
@@ -2179,7 +2077,6 @@ pub fn resolve_scheduler_session_identity_with_model(
     );
     let audit_session_id = direct_caller.clone();
 
-    // Tier 0: Gemini explicit `cachedContent` resource pin (account-scoped on Google API).
     if let Some(cache_pin) = extract_gemini_cached_content_session(input.api_key_id, eff, outer) {
         return ResolvedSessionIdentity {
             session_id: cache_pin,
@@ -2196,7 +2093,6 @@ pub fn resolve_scheduler_session_identity_with_model(
         };
     }
 
-    // Tier 1: Explicit caller session -> Gemini CLI signal -> valid `previous_response_id`.
     let explicit_root = direct_caller
         .or_else(|| extract_gemini_cli_session(input.headers, eff))
         .or_else(|| extract_valid_previous_response_id(eff, outer));
@@ -2240,9 +2136,7 @@ pub fn resolve_scheduler_session_identity_with_model(
         };
     }
 
-    // Tier 2: Deterministic v2 content-prefix derivation across all 3 platforms (plus v1
-    // `legacy_session_id` for read-only sticky lookup fallback during rolling upgrades).
-    // Requires a non-empty `first_user_anchor` so anchorless payloads never collapse onto a shared bucket.
+    // Require non-empty `first_user_anchor` so anchorless payloads never share a bucket.
     if !is_ephemeral_probe && !first_user_anchor.is_empty() {
         let pool_trim = input.pool_id.trim();
         let key_trim = input.api_key_id.trim();
@@ -2300,7 +2194,6 @@ pub fn resolve_scheduler_session_identity_with_model(
         };
     }
 
-    // Short one-shot probe or empty payload: keep isolated per-request id (never collides on SessionGate).
     ResolvedSessionIdentity {
         session_id: CompactString::from(input.request_id),
         legacy_session_id: None,
@@ -2316,8 +2209,6 @@ pub fn resolve_scheduler_session_identity_with_model(
     }
 }
 
-/// Derive a stable outbound `session_id` incorporating `static_system_fingerprint` so two
-/// headless projects sharing the same first prompt never collide on outbound session identity.
 pub fn derive_stable_outbound_session_id(
     account_id: &str,
     client_discriminator: &str,
@@ -2334,8 +2225,6 @@ pub fn derive_stable_outbound_session_id(
     uuid_from_seed(&seed)
 }
 
-/// Resolve `routing.sticky.outbound_session` (`"passthrough"` vs default `"rebuild"`),
-/// matching `src/lib/identity/identity-rewrite.mjs::outboundSessionMode`.
 pub fn outbound_session_mode_from_routing(routing: &Value) -> &'static str {
     let raw = routing
         .get("sticky")
@@ -2350,15 +2239,11 @@ pub fn outbound_session_mode_from_routing(routing: &Value) -> &'static str {
     }
 }
 
-/// Deterministic outbound session for one identity + bind-generation epoch,
-/// matching `src/lib/identity/identity-rewrite.mjs::rebuildOutboundSession`.
 pub fn rebuild_outbound_session(identity: &str, epoch: &str) -> CompactString {
     let seed = format!("{REBUILD_SESSION_SEED}{identity}#{epoch}");
     uuid_from_seed(&seed)
 }
 
-/// Deterministically derive an account-and-slot-isolated lowercase RFC 4122 UUIDv4
-/// matching `src/lib/identity/tool-id-mapping.mjs::deriveAccountSlotSessionId`.
 pub fn derive_account_slot_session_id(
     session_id_seed: &str,
     client_session_id: &str,
@@ -2402,7 +2287,6 @@ static SESSION_UA_PRODUCT_RE: LazyLock<Regex> =
 static SESSION_UA_VERSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bv?\d+(?:\.\d+){1,3}\b").unwrap());
 
-/// Product names only, sorted, matching `identity-rewrite.mjs::normalizeSessionUserAgent`.
 pub fn normalize_session_user_agent(raw: &str) -> String {
     let text = raw.trim();
     if text.is_empty() {
@@ -2426,7 +2310,6 @@ pub fn normalize_session_user_agent(raw: &str) -> String {
     products.join("+")
 }
 
-/// IP + normalized UA + API key discriminator matching `identity-rewrite.mjs::sessionContextDiscriminator`.
 pub fn session_context_discriminator(
     client_ip: Option<&str>,
     user_agent: Option<&str>,
@@ -2496,13 +2379,6 @@ fn resolve_passthrough_outbound_session_id(
     fresh_random_uuid_v4()
 }
 
-/// 1:1 port of `src/lib/identity/identity-rewrite.mjs::resolveOutboundSessionId`.
-///
-/// - `rebuild` (default): mints deterministic outbound UUID from caller/scheduler session + epoch
-///   (or per-slot `session_id_seed` via HMAC-SHA256 when configured).
-/// - `passthrough`: preserves official caller session (or hashes unofficial caller session),
-///   except when `slot_switched` is true or `session_id_seed` is active (bypassed only under
-///   `strict_passthrough`).
 pub fn resolve_outbound_session_id(input: &OutboundSessionInput<'_>) -> CompactString {
     let caller = input.caller_session.trim();
     if input.strict_passthrough {
@@ -2594,7 +2470,6 @@ mod tests {
 
     #[test]
     fn codex_compaction_detected_via_turn_metadata_header() {
-        // Official wire contract (codex-rs responses_metadata.rs): request_kind = compaction.
         let headers = header_map(&[(
             "x-codex-turn-metadata",
             r#"{"session_id":"s1","request_kind":"compaction","compaction":{"trigger":"auto"}}"#,
@@ -2624,8 +2499,6 @@ mod tests {
 
     #[test]
     fn codex_compaction_fallback_sentinel_in_last_user_item() {
-        // Foreground compaction (codex-rs compact.rs) appends the fixed SUMMARIZATION_PROMPT
-        // as the newest user input item; clients may not send the turn-metadata header.
         let headers = HeaderMap::new();
         let body = json!({"model": "gpt-6.2-sol", "input": [
             {"type":"message","role":"user","content":[{"type":"input_text","text":"earlier turn"}]},
@@ -2642,16 +2515,12 @@ mod tests {
             {"type":"message","role":"user","content":"please summarize the last chapter of the task"}]}
         );
         assert!(!is_codex_compaction_request(&headers, &body));
-        // Malformed header JSON must fall through to the sentinel path, not panic.
         let bad = header_map(&[("x-codex-turn-metadata", "not-json")]);
         assert!(!is_codex_compaction_request(&bad, &body));
     }
 
     #[test]
     fn auto_mode_classifier_shape_is_a_session_side_call() {
-        // The Auto Mode safeguard classifier: a security-monitor system block plus the
-        // transcript to classify. It must not take the session gate (per-tool-call side
-        // request), independent of the official-CC origin check.
         let monitor_block = format!(
             "{}\n{}",
             crate::inbound::CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
@@ -2675,7 +2544,6 @@ mod tests {
             is_session_side_call(&body),
             "security-monitor classifier shape must classify as a session side call"
         );
-        // Without the monitor block, a single-user-message request is NOT a side call.
         let plain = json!({
             "model": "claude-sonnet-5",
             "system": [{"type": "text", "text": "You are a helpful assistant."}],
@@ -2930,12 +2798,9 @@ mod tests {
 
     #[test]
     fn cc_2_1_337_hex_id_reminders_and_subagent_body_derivation_match_node_ssot() {
-        // 1. Subagent UUID matches Node `uuidFromSeed("kin-claude-code-agent:" + root + "#" + agent)`
         let expected = uuid_from_seed("kin-claude-code-agent:sess-root-1#agent-42");
         assert_eq!(derive_agent_session_id("sess-root-1", "agent-42"), expected);
 
-        // 2. CC 2.1.337+ `<system-reminder id="<hex>">` in both `system` and `messages[0]`
-        //    stays stable across turns and never hijacks `first_user_anchor`.
         let headers = HeaderMap::new();
         let turn1 = json!({
             "model": "claude-sonnet-4-6",
@@ -2991,7 +2856,6 @@ mod tests {
         assert_eq!(r1.static_system_fingerprint, r2.static_system_fingerprint);
         assert_eq!(r1.session_id, r2.session_id);
 
-        // 3. Headerless subagent hop (`cc_is_subagent=true;` in billing line) derives distinct subagent session
         let mut sub_headers = HeaderMap::new();
         sub_headers.insert(
             HeaderName::from_static("x-session-id"),
@@ -3031,7 +2895,6 @@ mod tests {
     fn cross_protocol_scheduler_identity_and_outbound_session_parity() {
         let headers = HeaderMap::new();
 
-        // 1. Gemini multi-turn `contents` without explicit session -> deterministic UUIDv4, NOT ephemeral probe.
         let gem_t1 = json!({
             "contents": [
                 {"role": "user", "parts": [{"text": "Explain how prompt caching works in detail for multi-turn agentic coding workflows."}]}
@@ -3078,7 +2941,6 @@ mod tests {
         assert_eq!(g1.session_id, expected_v2_uuid);
         assert_eq!(g1.legacy_session_id.as_ref(), Some(&expected_v1_uuid));
 
-        // 2. Gemini short one-shot probe without tools -> `is_ephemeral_probe == true`.
         let gem_probe = json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}]
         });
@@ -3095,7 +2957,6 @@ mod tests {
         });
         assert!(gp.is_ephemeral_probe);
 
-        // 3. OpenAI Responses `input` multi-turn -> deterministic derived session, and `previous_response_id` -> explicit.
         let resp_t1 = json!({
             "model": "gpt-5.2-codex",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention across concurrent workers."}]}]
@@ -3151,7 +3012,6 @@ mod tests {
         assert_eq!(op.session_id_source.as_deref(), Some("explicit"));
         assert!(!op.is_ephemeral_probe);
 
-        // 4. `resolve_outbound_session_id`: rebuild vs passthrough, slot_switched, and session_id_seed.
         let caller_uuid = "11111111-2222-4333-8444-555555555555";
         let rebuilt = resolve_outbound_session_id(&OutboundSessionInput {
             caller_session: caller_uuid,
@@ -3308,7 +3168,6 @@ mod tests {
         assert_ne!(a1.session_id, c1.session_id);
         assert_ne!(b1.session_id, c1.session_id);
 
-        // Distinct `systemInstruction` / `system_instruction` with identical user opener must also separate.
         let sys_diff_1 = json!({
             "systemInstruction": {"parts": [{"text": "You are a search engine bot."}]},
             "tools": [{"functionDeclarations": [{"name": "search", "parameters": {"type": "object"}}]}],
@@ -3324,7 +3183,6 @@ mod tests {
         assert_ne!(s1.static_system_fingerprint, s2.static_system_fingerprint);
         assert_ne!(s1.session_id, s2.session_id);
 
-        // Opener containing only `<environment_context>` falls through cleanly to the next real user turn.
         let env_only_opener = json!({
             "tools": [{"functionDeclarations": [{"name": "exec_command", "parameters": {"type": "object"}}]}],
             "contents": [
@@ -3344,8 +3202,6 @@ mod tests {
      {
         let headers = HeaderMap::new();
 
-        // 1. Anchorless request (image-only user message) with shared `system` prompt must NOT
-        //    derive a shared deterministic session_id (must fall back to per-request id / None source).
         let img_only = json!({
             "model": "claude-sonnet-4-6",
             "system": "You are a vision OCR assistant.",
@@ -3382,8 +3238,6 @@ mod tests {
         assert_eq!(r_img2.session_id_source, None);
         assert_ne!(r_img1.session_id, r_img2.session_id);
 
-        // 2. OpenAI Chat, OpenAI Responses, and Gemini differentiate distinct workspaces via
-        //    `static_system_fingerprint` even when the opening user prompt is identical.
         let chat_a = json!({
             "model": "gpt-5.4",
             "tools": [{"type": "function", "function": {"name": "read_file"}}],
@@ -3493,7 +3347,6 @@ mod tests {
         });
         assert_ne!(id_gem_a.session_id, id_gem_b.session_id);
 
-        // 3. Short probes for OpenAI Responses `input` (string & array) and OpenAI Chat `[system, user]`.
         assert!(is_short_probe_request(&json!({
             "model": "gpt-5.2-codex",
             "input": "ping"
@@ -3512,7 +3365,6 @@ mod tests {
                 {"role": "user", "content": "hi"}
             ]
         })));
-        // Multi-turn `[system, user, assistant, user]` is NOT a short probe.
         assert!(!is_short_probe_request(&json!({
             "model": "gpt-5.4",
             "messages": [
@@ -3522,7 +3374,6 @@ mod tests {
                 {"role": "user", "content": "ok"}
             ]
         })));
-        // Responses short probe resolves as ephemeral (never collides on derived_first_turn).
         let resp_probe = json!({
             "model": "gpt-5.2-codex",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "ping"}]}]
@@ -3540,8 +3391,6 @@ mod tests {
         assert!(rp.is_ephemeral_probe);
         assert_eq!(rp.session_id_source, None);
 
-        // 4. Short user prompt + `input[].additional_tools` must set `body_has_tools=true`
-        //    and MUST NOT be misclassified as a toolless ephemeral probe.
         let add_tools_http = json!({
             "model": "gpt-5.4",
             "input": [
@@ -3615,7 +3464,6 @@ mod tests {
         });
         assert!(is_session_side_call(&cc_title_long));
 
-        // Real main turn with tools is NEVER a side call.
         let main_with_tools = json!({
             "model": "claude-opus-4-6",
             "system": [
@@ -3627,7 +3475,6 @@ mod tests {
         });
         assert!(!is_session_side_call(&main_with_tools));
 
-        // Non-CC plain short turn without billing header is NOT a side call (handled by is_short_probe_request <= 64).
         let plain_user = json!({
             "model": "claude-sonnet-4-6",
             "system": "You are a helpful assistant.",
@@ -3642,8 +3489,6 @@ mod tests {
         let shared_memory = "<system-reminder data-role=\"memory\"><memory>\n# Long-term memory\n- Repo uses Rust 1.86\n</memory></system-reminder>";
         let shared_compact = "<system-reminder data-role=\"compact-summary\">Summary of prior compacted context</system-reminder>";
 
-        // 1. Two `.codebuddy` Gemini tasks sharing identical `data-role="memory"` in parts[0]
-        //    with different `<user_query>` in parts[1] MUST derive distinct scheduler_session_ids.
         let task_a = json!({
             "contents": [
                 {
@@ -3701,8 +3546,6 @@ mod tests {
             "distinct .codebuddy Gemini tasks sharing data-role=\"memory\" must never collide"
         );
 
-        // 2. Multi-turn stability: if `data-role="memory"` updates on turn 2 while parts[1]
-        //    `<user_query>` stays the same, scheduler_session_id stays identical.
         let task_a_turn2 = json!({
             "contents": [
                 {
@@ -3732,7 +3575,6 @@ mod tests {
             Some("derived_multi_turn")
         );
 
-        // 3. `data-role="compact-summary"` also skipped so two compacted tasks stay distinct.
         let compact_a = json!({
             "contents": [
                 {
@@ -3779,7 +3621,6 @@ mod tests {
         assert_eq!(cid_b.first_user_anchor, "<user_query>Task B</user_query>");
         assert_ne!(cid_a.session_id, cid_b.session_id);
 
-        // 4. Bare, attributed, and paired hex-id reminders all recognized; non-reminder tags rejected.
         assert!(is_system_reminder_only(
             "<system-reminder>bare</system-reminder>"
         ));
@@ -4185,7 +4026,6 @@ mod tests {
             );
         }
 
-        // Ephemeral trace header alone must NOT become an explicit session.
         let mut trace_only = HeaderMap::new();
         trace_only.insert(
             "x-request-id",

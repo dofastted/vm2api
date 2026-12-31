@@ -1,6 +1,3 @@
-//! Canonical error localization across all 4 client wire protocols (`write_error_as`),
-//! normalizing upstream context-window overflow messages so client harnesses trigger compaction.
-
 use crate::wire::RenderedClientResponse;
 use bytes::Bytes;
 use gateway_ir::{CanonicalStreamError, WireProtocol};
@@ -30,15 +27,11 @@ const CONTEXT_OVERFLOW_MARKERS: &[&str] = &[
     "request payload size exceeds",
 ];
 
-/// Returns true if an upstream error message indicates a context-length overflow.
 pub fn is_context_length_exceeded_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     CONTEXT_OVERFLOW_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Infers the structured `details.blocked_by` classification (`device` / `session` /
-/// `similar` / `exact` / `upstream`) for a `refusal_guard` error message, matching legacy
-/// `vm2-core::errors::make_refusal_guard_error`.
 pub fn infer_refusal_guard_blocked_by(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
     if message.contains("设备") || lower.contains("device") {
@@ -58,7 +51,6 @@ pub fn infer_refusal_guard_blocked_by(message: &str) -> &'static str {
     }
 }
 
-/// Renders a [`CanonicalStreamError`] into the inbound client's native error envelope.
 pub fn write_error_as(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
@@ -66,10 +58,6 @@ pub fn write_error_as(
     write_error_as_with_details(inbound_proto, err, None)
 }
 
-/// Renders a [`CanonicalStreamError`] with optional structured `error.details`.
-/// For `refusal_guard` errors without explicit details, attaches
-/// `{"blocked_by": "<device|session|similar|exact|upstream>", "retryable": false}`.
-/// Gemini wraps the details object in a single-element array.
 pub fn write_error_as_with_details(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
@@ -382,7 +370,6 @@ mod tests {
         assert_eq!(st_ant_413, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(v_ant_413["error"]["type"], "invalid_request_error");
 
-        // CRAGGemini / ACP overflow markers normalize to context_length_exceeded across protocols
         for msg in [
             "prompt_part_too_long: ACP systemPrompt.append length (4200000 bytes) exceeds limit",
             "serializing trajectory: maxMessageTokens must be positive, got 0",
@@ -435,12 +422,10 @@ mod tests {
             }
         }
 
-        // Non-refusal errors do not get synthetic details
         let other = make_err(400, "invalid_request_error", "bad param");
         let (_, v_other) = parse_body(write_error_as(WireProtocol::Anthropic, &other));
         assert!(v_other["error"].get("details").is_none());
 
-        // Explicit details override works
         let err = make_err(400, "refusal_guard", "generic message");
         let explicit = json!({ "blocked_by": "device", "retryable": false });
         let (_, v_exp) = parse_body(write_error_as_with_details(
@@ -450,7 +435,6 @@ mod tests {
         ));
         assert_eq!(v_exp["error"]["details"]["blocked_by"], "device");
 
-        // Empty message on refusal_guard never produces an empty error message on any protocol
         let empty_refusal = make_err(400, "refusal_guard", "   ");
         for proto in [
             WireProtocol::Anthropic,

@@ -316,7 +316,6 @@ fn b1_pretty_formatted_root_cwd_turn2_verifies_as_official_direct_not_spoofed() 
         "stream": true
     });
 
-    // Seal `cch` over compact JSON (exactly how CC 2.1.337 SDK seals before transmission).
     let compact_unsealed = serde_json::to_string(&unsealed).unwrap();
     let cch = compute_claude_code_cch(project_billing_fields(&compact_unsealed).as_bytes());
     assert_ne!(cch, CCH_PLACEHOLDER);
@@ -327,7 +326,6 @@ fn b1_pretty_formatted_root_cwd_turn2_verifies_as_official_direct_not_spoofed() 
             .replace("cch=00000;", &format!("cch={cch};")),
     );
 
-    // Pretty-print with indentation AND `\uXXXX` escape (`\u2014` for `—`) to simulate proxy/Python formatting!
     let pretty_str = serde_json::to_string_pretty(&unsealed)
         .unwrap()
         .replace('—', "\\u2014");
@@ -365,7 +363,6 @@ fn hex_id_system_reminder_stripped_in_meta_wrappers_without_fp3_mismatch() {
         r#"{{"device_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"{session_id}"}}"#
     );
 
-    // Both standalone hex-id `<system-reminder id="...">` block AND inline prepended hex-id reminder before `"hello"` (`fp3 = 946`).
     let inline_wrapped = "<system-reminder id=\"0123456789abcdef0123\">\nDynamic hook note\n</system-reminder id=\"0123456789abcdef0123\">\nhello";
     let stripped = consume_leading_meta_wrappers(inline_wrapped);
     assert!(stripped.valid);
@@ -578,8 +575,6 @@ fn desktop_chat_local_agent_accepts_official_non_core_tools_and_blocks_spoofers(
         }
     });
 
-    // 1. Direct Windows Claude Desktop Chat (`local-agent`) passes Tier 1 and
-    // `claude_code_only`.
     let direct = verify_official_claude_code_detailed(
         &headers,
         &body,
@@ -594,8 +589,6 @@ fn desktop_chat_local_agent_accepts_official_non_core_tools_and_blocks_spoofers(
     let gate = verify_official_claude_code(&headers, &sealed_raw, &routing_cc_only);
     assert!(gate.verified);
 
-    // 2. Proxied Tier 3a Cowork `local-agent` with sealed `cch` also passes without
-    // Bash/Read/Edit.
     let mut relay_headers = HeaderMap::new();
     relay_headers.insert("user-agent", HeaderValue::from_static("Go-http-client/2.0"));
     relay_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
@@ -615,7 +608,6 @@ fn desktop_chat_local_agent_accepts_official_non_core_tools_and_blocks_spoofers(
     assert_eq!(proxied.tier, OfficialCcTier::OfficialProxied);
     assert!(proxied.official);
 
-    // 3. Adding any non-official tool (`read_file`) fails closed with `missing_standard_tools`.
     let mut polluted_tools = desktop_chat_non_core_tools();
     polluted_tools.push(json!({ "name": "read_file", "input_schema": { "type": "object" } }));
     let mut polluted_placeholder = placeholder_body.clone();
@@ -639,8 +631,6 @@ fn desktop_chat_local_agent_accepts_official_non_core_tools_and_blocks_spoofers(
             .any(|r| r == "missing_standard_tools")
     );
 
-    // 4. 0-tool non-auxiliary Desktop main turn still fails closed with
-    // `missing_standard_tools`.
     let mut empty_tools_placeholder = placeholder_body.clone();
     empty_tools_placeholder["tools"] = json!([]);
     let empty_raw = seal_cch_raw(&empty_tools_placeholder.to_string());
@@ -662,7 +652,6 @@ fn desktop_chat_local_agent_accepts_official_non_core_tools_and_blocks_spoofers(
             .any(|r| r == "missing_standard_tools")
     );
 
-    // 5. `cli` entrypoint without Bash/PowerShell + Read + Edit still fails closed.
     let mut cli_headers = headers.clone();
     cli_headers.insert(
         "user-agent",
@@ -693,8 +682,6 @@ fn desktop_chat_local_agent_accepts_official_non_core_tools_and_blocks_spoofers(
             .any(|r| r == "missing_standard_tools")
     );
 
-    // 6. Single-rule counterexample: local-agent UA/billing and an official-only tool set stay
-    // valid; only the Desktop `anthropic-client-platform` header is missing.
     let mut no_platform_headers = headers.clone();
     no_platform_headers.remove("anthropic-client-platform");
     let no_platform = verify_official_claude_code_detailed(
@@ -738,10 +725,8 @@ fn verified_auto_mode_classifier_parity_and_spoof_rejection() {
         }]
     });
     assert!(is_verified_auto_mode_classifier(&xml_body, true));
-    // Non-official traffic with identical payload must fail.
     assert!(!is_verified_auto_mode_classifier(&xml_body, false));
 
-    // JSON action-line transcript + classify_result tool contract is also accepted.
     let tool_body = serde_json::json!({
         "system": monitor_sys,
         "tools": [{
@@ -764,7 +749,6 @@ fn verified_auto_mode_classifier_parity_and_spoof_rejection() {
     });
     assert!(is_verified_auto_mode_classifier(&tool_body, true));
 
-    // Missing full classify_result schema when tool_choice is set must fail.
     let incomplete_tool_body = serde_json::json!({
         "system": monitor_sys,
         "tools": [{ "name": "classify_result" }],
@@ -776,7 +760,6 @@ fn verified_auto_mode_classifier_parity_and_spoof_rejection() {
         true
     ));
 
-    // Counterexamples: short/spoofed monitor system prompt, trailing assistant role, invalid transcript prose.
     let short_sys_body = serde_json::json!({
         "system": CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
         "messages": xml_body["messages"].clone()
@@ -911,7 +894,6 @@ fn official_2_1_337_explore_plan_subagent_without_edit_or_1p_class_verifies_offi
         HeaderValue::from_static("claude-code-20250219"),
     );
 
-    // 1. P3 subagent with `x-claude-code-agent-id` ONLY (no 1P class, no code request-class)
     let mut p3_headers = base_headers.clone();
     p3_headers.insert(
         "x-claude-code-agent-id",
@@ -940,7 +922,6 @@ fn official_2_1_337_explore_plan_subagent_without_edit_or_1p_class_verifies_offi
     assert!(v_p3.official);
     assert!(v_p3.billing.is_subagent);
 
-    // 2. Agent-id present without `cc_is_subagent=true;` and without request-class headers
     let raw_no_flag = build_raw(false, explore_tools.clone());
     let body_no_flag: Value = serde_json::from_slice(&raw_no_flag).unwrap();
     let v_agent_only = verify_official_claude_code_detailed(
@@ -958,7 +939,6 @@ fn official_2_1_337_explore_plan_subagent_without_edit_or_1p_class_verifies_offi
         v_agent_only.fail_reasons
     );
 
-    // 3. `cc_is_subagent=true;` + Agent SDK official subagent tools even without agent-id/class headers
     let v_billing_only = verify_official_claude_code_detailed(
         &base_headers,
         &body_with_flag,
@@ -974,7 +954,6 @@ fn official_2_1_337_explore_plan_subagent_without_edit_or_1p_class_verifies_offi
         v_billing_only.fail_reasons
     );
 
-    // 4. `x-claude-code-request-class: subagent` without `Edit`
     let mut cls_headers = base_headers.clone();
     cls_headers.insert(
         "x-claude-code-request-class",
@@ -995,7 +974,6 @@ fn official_2_1_337_explore_plan_subagent_without_edit_or_1p_class_verifies_offi
         v_cls.fail_reasons
     );
 
-    // 5. Counterexample: adding non-official tool (`bash` lowercase / `read_file`) fails with `missing_standard_tools`
     let mut polluted = explore_tools.as_array().unwrap().clone();
     polluted.push(json!({ "name": "bash", "input_schema": { "type": "object" } }));
     let raw_polluted = build_raw(true, Value::Array(polluted));
@@ -1065,7 +1043,6 @@ fn claude_desktop_2_1_345_direct_local_agent_without_desktop_headers_passes_when
         ]
     });
 
-    // macOS Claude Desktop 2.1.345 omits anthropic-client-platform / anthropic-client-version
     let mut headers = HeaderMap::new();
     headers.insert(
         "user-agent",
@@ -1106,7 +1083,6 @@ fn claude_desktop_2_1_345_direct_local_agent_without_desktop_headers_passes_when
     assert!(direct.official);
     assert!(!direct.has_foreign_system);
 
-    // Negative 1: missing agent-sdk/ in UA still fails closed as omp_local_agent
     let mut bad_ua_headers = headers.clone();
     bad_ua_headers.insert(
         "user-agent",
@@ -1125,7 +1101,6 @@ fn claude_desktop_2_1_345_direct_local_agent_without_desktop_headers_passes_when
             .any(|r| r == "clone:omp_local_agent")
     );
 
-    // Negative 2: missing <application_details> desktop marker still fails closed
     let mut no_details = body.clone();
     no_details["system"] = json!([body["system"][0].clone(), body["system"][1].clone()]);
     let bad_details = verify_official_claude_code_detailed(
@@ -1223,9 +1198,6 @@ fn claude_desktop_2_1_345_subagent_local_agent_passes_and_rejects_spoofs() {
         HeaderValue::from_static(session_id),
     );
 
-    // 1. Positive: valid Claude Desktop 3P subagent passes as OfficialDirect
-    // (use real fp3 via billing verification helper: allow_billing_version_mismatch=false requires valid fp3;
-    // compute fp3 by matching the existing test prompt)
     let mut valid_body = body.clone();
     valid_body["messages"] = json!([
         { "role": "user", "content": [{ "type": "text", "text": "我现在连接的url是哪个？" }] }
@@ -1241,7 +1213,6 @@ fn claude_desktop_2_1_345_subagent_local_agent_passes_and_rejects_spoofs() {
     assert_eq!(ok.tier, OfficialCcTier::OfficialDirect);
     assert!(ok.official);
 
-    // 2. Negative: custom non-official system[2] on subagent still fails closed
     let mut custom_sys = valid_body.clone();
     custom_sys["system"][2]["text"] = json!("You are a custom third-party assistant.");
     let bad_sys = verify_official_claude_code_detailed(
@@ -1257,7 +1228,6 @@ fn claude_desktop_2_1_345_subagent_local_agent_passes_and_rejects_spoofs() {
             .any(|r| r == "clone:omp_local_agent")
     );
 
-    // 3. Negative: non-official tool on subagent still fails closed
     let mut bad_tools = valid_body.clone();
     bad_tools["tools"]
         .as_array_mut()
@@ -1308,7 +1278,6 @@ fn sdk_ts_and_sdk_py_with_python_stainless_lang_verify_and_reject_spoofs() {
         serde_json::from_str::<Value>(&sealed).unwrap()
     };
 
-    // 1. Direct sdk-py with x-stainless-lang: python + CPython passes as OfficialDirect
     let mut py_headers = HeaderMap::new();
     py_headers.insert(
         "user-agent",
@@ -1358,7 +1327,6 @@ fn sdk_ts_and_sdk_py_with_python_stainless_lang_verify_and_reject_spoofs() {
     );
     assert!(py_verdict.official);
 
-    // 1b. Direct sdk-py with `agent-sdk-python/<ver>` UA token also passes as OfficialDirect
     let mut py_agent_sdk_hdrs = py_headers.clone();
     py_agent_sdk_hdrs.insert(
         "user-agent",
@@ -1379,7 +1347,6 @@ fn sdk_ts_and_sdk_py_with_python_stainless_lang_verify_and_reject_spoofs() {
         py_agent_sdk_verdict.fail_reasons
     );
 
-    // 2. Proxied sdk-py (without user-agent/stainless headers, optional user_id) passes
     let proxied_placeholder = json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -1421,7 +1388,6 @@ fn sdk_ts_and_sdk_py_with_python_stainless_lang_verify_and_reject_spoofs() {
         proxied_verdict.fail_reasons
     );
 
-    // 3. Negative: x-stainless-lang: python on standard `cli` UA fails header verification
     let mut bad_cli_headers = py_headers.clone();
     bad_cli_headers.insert(
         "user-agent",
@@ -1443,8 +1409,6 @@ fn sdk_ts_and_sdk_py_with_python_stainless_lang_verify_and_reject_spoofs() {
         "x-stainless-lang: python must not be accepted on standard cli UA"
     );
 
-    // 4. Negative: substring `python` in non-`sdk-py` UA (e.g. `cli, workload/python-tool` or
-    //    `sdk-cli, agent-sdk-python/0.1.30`) MUST NOT allow `x-stainless-lang: python`!
     for spoof_ua in [
         "claude-cli/2.1.345 (external, cli, workload/python-tool)",
         "claude-cli/2.1.345 (external, sdk-cli, agent-sdk-python/0.1.30)",

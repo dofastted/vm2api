@@ -30,8 +30,6 @@ pub(super) fn gemini_principal_scope(principal: &RiskPrincipal) -> String {
     "anon".to_owned()
 }
 
-/// Normalizes a Gemini model identifier to its family key (`geminiModelFamilyKey` in
-/// `src/lib/core/refusal-guard.mjs:1641-1649`).
 pub fn gemini_model_family_key(model: &str) -> String {
     let raw = model.trim().to_ascii_lowercase();
     let raw = raw.strip_prefix("models/").unwrap_or(&raw);
@@ -252,8 +250,6 @@ fn join_bounded_gemini_prefix_pieces(pieces: &[String]) -> String {
     )
 }
 
-/// Extracts the normalized `turns[0..2]` prefix seed (`<= 8192` chars) from an inbound JSON body,
-/// matching `geminiConversationPrefixSeed` in `src/lib/core/refusal-guard.mjs`.
 pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
     let root: serde_json::Value = serde_json::from_slice(raw_body).ok()?;
     let source = root.as_object()?;
@@ -347,8 +343,6 @@ pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// Derives `gemfp_<24hex>` matching `deriveGeminiStatelessSessionId`
-/// (`src/lib/core/refusal-guard.mjs:1717-1733`).
 pub fn derive_gemini_fingerprint_session_id(
     scope: Option<&str>,
     model: &str,
@@ -368,8 +362,6 @@ pub fn derive_gemini_fingerprint_session_id(
     Some(format!("gemfp_{}", &digest[..24]))
 }
 
-/// Convenience helper for `gateway-bin` (`unified.rs`) to compute a stateless Gemini session ID
-/// from raw inbound JSON (with fallback to bounded preview text).
 pub fn derive_gemini_stateless_session_id(
     api_key_id: Option<&str>,
     principal: Option<&str>,

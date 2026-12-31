@@ -1,5 +1,3 @@
-//! Protocol conversion helpers: tools, server tool sanitization, thinking/output_config, and schema normalization.
-
 use super::headers::{BETA_ADVISOR_TOOL, detect_required_compact_beta, is_advisor_history_payload};
 use crate::BuildError;
 use gateway_ir::{
@@ -211,10 +209,6 @@ fn strip_rejected_tool_beta_fields_in_value(
     }
 }
 
-// ============================================================================
-// Parameter, Metadata & Envelope Helpers
-// ============================================================================
-
 pub(super) fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
     if raw_model.len() > 4
         && raw_model.as_bytes()[raw_model.len() - 4..].eq_ignore_ascii_case(b"[1m]")
@@ -289,9 +283,7 @@ pub(super) fn find_pasted_content_close(haystack: &str, open_id: &str) -> Option
     None
 }
 
-/// Strips leading `<pasted_content id="...">...</pasted_content...>` wrappers (#69 #11) so a pure
-/// pasted block at `messages[0].content[0]` never pollutes third-party `fp3` calculation!
-/// Returns `(non_pasted_remainder, first_pasted_inner_fallback)`.
+/// Strips leading `<pasted_content>` wrappers so pasted blocks never pollute third-party `fp3`.
 fn strip_leading_pasted_content_blocks(text: &str) -> (&str, Option<&str>) {
     let mut rest = text;
     let mut first_inner: Option<&str> = None;
@@ -372,9 +364,7 @@ pub(super) fn first_real_user_text_from_draft(draft: &AttemptDraft) -> Option<&s
 }
 
 pub(super) fn is_claude_5_plus(model_lower: &str) -> bool {
-    // Match Claude 5.x+ major versions (`claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-5.0`)
-    // without falsely matching `4-5` (`claude-haiku-4-5-20251001`, `claude-sonnet-4-5`, `claude-opus-4-5`)
-    // or `3-5` (`claude-3-5-sonnet`, `claude-3-5-haiku`).
+    // Match Claude 5.x+ major versions without falsely matching `4-5` or `3-5`.
     let mut prev_was_digit = false;
     for part in model_lower.split('-') {
         let starts_5_to_9 = part
@@ -405,9 +395,6 @@ pub(super) fn resolve_cc_max_tokens(
     _requested: Option<u32>,
     thinking: &ThinkingMode,
 ) -> u32 {
-    // Under Plan A CC native rebuild, enforce the official `2.1.337` model baseline (`128000`
-    // for Claude 5.x incl. `claude-fable-5-2` & `claude-haiku-5-5`, `32000` for `auto`) without
-    // letting small caller `max_tokens` or stale `64000`/`100000` policy caps truncate baselines.
     let model_upper = if model_lower == "auto" {
         32_000
     } else if is_claude_5_plus(model_lower)
@@ -441,9 +428,7 @@ pub(super) fn resolve_cc_max_tokens(
     chosen.max(1)
 }
 
-/// Returns `true` when any assistant turn inside the active open tool loop contains an actual
-/// unsigned/unsealed (or non-Anthropic) `Thinking` block. Anthropic rejects unsigned thinking
-/// blocks in open tool loops for BOTH `enabled` and `adaptive` thinking modes.
+/// Anthropic rejects unsigned thinking blocks in open tool loops for both `enabled` and `adaptive` modes.
 pub(crate) fn has_unsigned_thinking_block_in_open_loop(draft: &AttemptDraft) -> bool {
     let items = draft.items();
     if items.is_empty() {
@@ -512,7 +497,6 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
     if items.is_empty() {
         return false;
     }
-    // Find the start of the active open tool loop (after the last User segment without ToolResult).
     let mut cursor = items.len();
     let mut open_start = 0usize;
     let mut found = false;
@@ -544,8 +528,6 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
         return false;
     }
 
-    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
-    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
     let mut pos = open_start;
     while pos < items.len() {
         let role = items[pos].role;
@@ -690,10 +672,7 @@ pub(super) fn build_cc_thinking_value(
             budget_tokens,
             display,
         } => {
-            // CC 2.1.337+ native wire traffic only accepts `adaptive` / `enabled` thinking
-            // (and pairs active thinking with `clear_thinking_20251015`, which Anthropic rejects
-            // alongside `between_tools`). Normalize `between_tools` to native `adaptive` on
-            // adaptive-capable models or `enabled` on older non-adaptive models.
+            // Anthropic rejects `clear_thinking_20251015` with `between_tools`; normalize to `adaptive` or `enabled`.
             if adaptive_supported {
                 let disp = display.as_deref().unwrap_or("updates");
                 Some(json!({
@@ -787,11 +766,8 @@ pub(super) fn build_cc_thinking_value(
             }
         }
     };
-    // Under legacy fixed-budget `type: "enabled"`, Anthropic requires every assistant turn in an
-    // active open tool loop to begin with a signed `thinking`/`redacted_thinking` block. Under
-    // `type: "adaptive"`, Claude legitimately skips thinking on routine tool calls (emitting bare
-    // `tool_use` without any thinking block), so stripping adaptive thinking causes 17<->13 beta
-    // oscillation across multi-turn tool sessions.
+    // Fixed-budget `enabled` requires signed thinking on every assistant turn in an open tool loop,
+    // whereas `adaptive` legitimately skips thinking on routine tool calls.
     if open_loop.unsigned_assistant
         && candidate
             .as_ref()
@@ -1072,11 +1048,6 @@ fn validate_and_sanitize_advisor_object(
     Ok(obj)
 }
 
-/// Sanitizes an inline `tool_addition` definition payload before wire serialization:
-/// allowlists Anthropic keys per tool kind (stripping proxy router `model` and unknown extension
-/// fields), normalizes `input_schema` (scrubbing top-level `oneOf`/`allOf`/`anyOf`), and
-/// allowlists/validates inline `advisor_*` definitions.
-/// Returns `false` when the inline definition is irreparably invalid and must be dropped.
 pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool {
     if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
         if let Some(obj) = def.as_object_mut() {
@@ -1122,7 +1093,6 @@ pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool
         return true;
     }
 
-    // Non-advisor inline tools (custom or server) must never carry proxy `model` fields.
     obj.remove("model");
 
     if is_versioned_anthropic_server_tool_type(&raw_ty) {
@@ -1151,19 +1121,6 @@ pub(crate) fn sanitize_inline_anthropic_tool_definition(def: &mut Value) -> bool
     true
 }
 
-/// Sanitizes a `FlatToolDef` with `server_tool_type.is_some()` for Anthropic outbound payloads
-/// (`cc_native` and `api_direct` Anthropic Direct), aligned with `web-search.mjs:214-283` and
-/// `convert.mjs:82-92`:
-/// - Maps compatible search aliases (`web_search`, `web_search_preview`, `google_search`) to
-///   `web_search_20250305` (keeping only `WEB_SEARCH_KEEP` fields and deduplicating against native
-///   versioned `web_search_YYYYMMDD`).
-/// - Validates & allowlists `advisor_*` definitions locally (rejecting invalid `type`, `name`,
-///   router `model` like `group/master`, invalid `max_uses`/`max_tokens`/`caching`, and duplicates
-///   with `BuildError::InvalidDraft` -> HTTP 400).
-/// - Preserves versioned Anthropic server tools (`*_YYYYMMDD`) while stripping `SERVER_TOOL_DROP`
-///   client leftovers (`input_schema`, `description`, `parameters`, `function`, `strict`, `model`).
-/// - Drops foreign/unsupported OpenAI server tools (`image_generation`, `code_interpreter`,
-///   `file_search`, `mcp`, `local_shell`, `computer_use_preview`, etc.) instead of forwarding raw.
 pub(crate) fn append_sanitized_anthropic_server_tool(
     out: &mut Vec<Value>,
     tool: &gateway_ir::FlatToolDef,
@@ -1234,8 +1191,6 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
     }
 
     if !is_versioned_anthropic_server_tool_type(srv_ty) {
-        // Drop unsupported non-Anthropic server tools (e.g. OpenAI `image_generation`,
-        // `code_interpreter`, `file_search`, `mcp`, `local_shell`, `apply_patch`, etc.).
         return Ok(());
     }
 
@@ -1288,8 +1243,7 @@ pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value>
         }));
     }
     if ty == "json_object" {
-        // Align with `sanitize.mjs:99`: NEVER attach `additionalProperties: false` to a bare
-        // `{"type": "object"}` lacking `properties` (doing so restricts output strictly to `{}`).
+        // Never attach `additionalProperties: false` to a bare `{"type": "object"}` without `properties` (restricts output to `{}`).
         return Some(json!({
             "type": "json_schema",
             "schema": { "type": "object" },

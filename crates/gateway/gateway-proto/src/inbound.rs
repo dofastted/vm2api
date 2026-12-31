@@ -1,6 +1,3 @@
-//! Inbound `/v1/messages` parsing, Official Claude Code verifier (`official-cc-verifier.mjs`),
-//! `claude_code_only`, Claude Desktop connection probe, `blockedClientFor`, and `strictPassthrough`.
-
 use crate::crypto_util::{Xxh64Hasher, hex_encode_lower, sha256, xxh64};
 use crate::error::ProtoError;
 use crate::spec::{ClaudeCodeSpec, current_spec};
@@ -95,7 +92,6 @@ const OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS: &[&str] = &["claude-desktop-3p", "sd
 pub const DEFAULT_CC_REQUEST_CLASS: &str = "main";
 pub const AUXILIARY_REQUEST_CLASSES: &[&str] =
     &["compaction", "auxiliary", "side_reply", "subagent"];
-/// SSOT whitelist of official Claude Code `x-claude-1p-request-class` header values.
 pub const ALLOWED_CC_1P_REQUEST_CLASSES: &[&str] = &[
     DEFAULT_CC_REQUEST_CLASS,
     "blocking-subagent",
@@ -104,7 +100,6 @@ pub const ALLOWED_CC_1P_REQUEST_CLASSES: &[&str] = &[
     "followup-generation",
 ];
 
-/// SSOT whitelist of official Claude Code `x-claude-code-request-class` header values.
 pub const ALLOWED_CC_CODE_REQUEST_CLASSES: &[&str] = &[
     DEFAULT_CC_REQUEST_CLASS,
     "subagent",
@@ -115,9 +110,6 @@ pub const ALLOWED_CC_CODE_REQUEST_CLASSES: &[&str] = &[
     "side_reply",
 ];
 
-/// Validates an inbound `x-claude-1p-request-class` header value against
-/// [`ALLOWED_CC_1P_REQUEST_CLASSES`] (case-insensitive) and returns the canonical
-/// lowercase token, or `None` when missing/invalid.
 pub fn normalize_allowed_cc_1p_request_class(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     ALLOWED_CC_1P_REQUEST_CLASSES
@@ -126,9 +118,6 @@ pub fn normalize_allowed_cc_1p_request_class(raw: &str) -> Option<&'static str> 
         .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
 }
 
-/// Validates an inbound `x-claude-code-request-class` header value against
-/// [`ALLOWED_CC_CODE_REQUEST_CLASSES`] (case-insensitive) and returns the canonical
-/// lowercase token, or `None` when missing/invalid.
 pub fn normalize_allowed_cc_code_request_class(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     ALLOWED_CC_CODE_REQUEST_CLASSES
@@ -200,7 +189,7 @@ static DESKTOP_PROBE_MODEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^claude-(?:haiku|sonnet|opus)-[a-z0-9.-]+$").unwrap());
 static WEB_SEARCH_VERSIONED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^web_search_\d+$").unwrap());
-// Later WebFetch chunks prepend their position to the page marker (#5270).
+// Later WebFetch chunks prepend their position to the page marker.
 static WEB_FETCH_CHUNK_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^The content below is one part of a longer page: it starts [0-9]+ characters into the page's [0-9]+\.\n\nWeb page content:\n---\n").unwrap()
 });
@@ -212,12 +201,8 @@ type CchVerifyCacheMap = std::collections::HashMap<(u64, u64, usize, [u8; 5]), b
 static CCH_VERIFY_CACHE: LazyLock<Mutex<CchVerifyCacheMap>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::with_capacity(128)));
 
-// --- Frozen public DTOs (preserved verbatim from Wave 1 contract #13) ---
-
 #[derive(Clone, Debug)]
 pub struct AnthropicInboundRequest {
-    /// Original untouched HTTP body bytes (preserved for `verifyOfficialClaudeCode`
-    /// and zero-modification `strictPassthrough` forwarding).
     pub raw_body_bytes: Bytes,
     pub model: CompactString,
     pub stream: bool,
@@ -236,8 +221,6 @@ pub struct OfficialCcVerdict {
     pub strict_passthrough: bool,
     pub reason: Option<CompactString>,
 }
-
-// --- Enriched verification & dual-gate DTOs ---
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,9 +303,6 @@ pub enum InboundGateOutcome {
     },
 }
 
-// --- Inbound parser ---
-
-/// Parse an inbound `/v1/messages` payload while preserving `raw_body_bytes` verbatim.
 pub fn parse_anthropic_inbound(
     raw_body_bytes: Bytes,
 ) -> Result<AnthropicInboundRequest, ProtoError> {
@@ -429,8 +409,6 @@ fn body_has_any_cache_control(body: &Value) -> bool {
     }
     false
 }
-
-// --- Helper functions ---
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.as_bytes()
@@ -585,9 +563,6 @@ pub fn has_standard_official_core_tools(tools: &[Value]) -> bool {
     false
 }
 
-/// Strict case-sensitive official Claude Code tool check reading dynamically from the live
-/// `ClaudeCodeSpec` SSOT (`tools.official_builtin_names`, `nested_schemas.provider_tool_names`,
-/// and `tools.provider_tool_type_prefixes`). Used for 3rd-party fallback & observability.
 pub fn is_official_claude_tool_name(
     name: &str,
     tool_obj: Option<&Value>,
@@ -667,16 +642,13 @@ fn is_verified_subagent_request(
     if has_subagent_signal {
         return zero_tools || has_official_only_tool_set(tools);
     }
-    // Explore/Plan official subagents carry the Agent SDK identity block and official-only
-    // Bash+Read tools without requiring `Edit`, even when subagent headers are omitted.
+    // Explore/Plan official subagents carry Agent SDK identity and official tools without requiring Edit.
     anchor_block
         .trim_start()
         .starts_with("You are a Claude agent, built on Anthropic's Claude Agent SDK")
         && has_official_subagent_shell_read_tools(tools)
 }
 
-/// Strict case-sensitive official Claude Code tool check evaluated against an explicit
-/// `ClaudeCodeSpec` instance (zero hardcoded builtin tool table).
 pub fn is_official_claude_tool_name_with_spec(
     spec: &ClaudeCodeSpec,
     name: &str,
@@ -726,7 +698,6 @@ pub fn is_official_claude_tool_name_with_spec(
     allow_classifier_tool && raw_name == "classify_result"
 }
 
-/// Strict `metadata.user_id` parser & validator (JSON <= 512 UTF-8 bytes or legacy format).
 pub fn parse_strict_official_user_id(raw: &Value) -> Option<StrictOfficialUserId> {
     let validate_obj = |obj: &serde_json::Map<String, Value>| -> Option<StrictOfficialUserId> {
         let device_id = obj.get("device_id").and_then(Value::as_str).unwrap_or("");
@@ -928,7 +899,6 @@ fn verify_direct_claude_code_headers_map(
     }
 }
 
-/// Public direct official Claude Code header check (`verifyDirectClaudeCodeHeaders` parity).
 pub fn verify_direct_claude_code_headers(headers: &HeaderMap, require_code_beta: bool) -> bool {
     verify_direct_claude_code_headers_map(&normalize_headers(headers), require_code_beta, false).ok
 }
@@ -996,8 +966,7 @@ fn is_verified_direct_cowork_local_agent(
     body: &Value,
     blocks: &[String],
 ) -> bool {
-    // Only applies when both desktop platform/version headers are absent (as in Claude Desktop
-    // 2.1.345+ agent-sdk local-agent); half-present desktop headers still fail closed.
+    // Only applies when both desktop platform/version headers are absent; half-present headers still fail closed.
     if !header_str(h, "anthropic-client-platform").is_empty()
         || !header_str(h, "anthropic-client-version").is_empty()
     {
@@ -1022,8 +991,7 @@ fn is_verified_direct_cowork_local_agent(
     {
         return true;
     }
-    // Claude Desktop 3P subagents omit the parent's <application_details> block and instead
-    // carry cc_is_subagent=true with an official Claude Code subagent prompt and official tools.
+    // Desktop 3P subagents omit `<application_details>` and carry `cc_is_subagent=true` instead.
     let first_line = blocks[0].lines().next().unwrap_or("");
     let is_subagent = BILLING_SUBAGENT_RE.is_match(first_line);
     if !is_subagent {
@@ -1057,8 +1025,6 @@ fn is_verified_proxied_cowork_local_agent(
             .iter()
             .any(|b| is_cowork_application_details_block(b))
 }
-
-// --- Leading meta wrappers & UTF-16 fp3 ---
 
 fn trim_left_ascii(text: &str) -> &str {
     text.trim_start_matches([' ', '\t', '\n', '\r'])
@@ -1400,7 +1366,7 @@ fn candidate_first_user_texts(
             let raw_first = first_text_from_message(msg).unwrap_or("");
             add_cand(&mut out, raw_first);
             if let Some(blocks) = content_arr.filter(|_| allow_leading_desktop_reminders) {
-                // Desktop local-agent can hash a whole reminder before the first user text (#3920).
+                // Desktop local-agent can hash a whole reminder before the first user text.
                 for block in blocks {
                     let text = text_from_content_block(block);
                     if !trim_left_ascii(text).starts_with("<system-reminder>") {
@@ -1482,7 +1448,6 @@ fn candidate_first_user_texts(
     out
 }
 
-/// Compute 3-hex SHA-256 fingerprint using UTF-16 code unit indexing (`[4, 7, 20]`).
 pub fn compute_fingerprint_from_text_utf16(text: &str, semver: &str) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut chars = String::with_capacity(6);
@@ -1498,8 +1463,6 @@ pub fn compute_fingerprint_from_text_utf16(text: &str, semver: &str) -> String {
     let digest = sha256(preimage.as_bytes());
     hex_encode_lower(&digest)[..3].to_owned()
 }
-
-// --- CCH projection & XXH64 verification (`cch.mjs`) ---
 
 fn cut_json_segment(text: &str, mut start: usize, mut end: usize) -> String {
     let bytes = text.as_bytes();
@@ -1717,11 +1680,6 @@ fn normalize_first_system_billing_cch(body: &Value) -> Option<Value> {
     found.then_some(Value::Object(new_top))
 }
 
-/// Order-preserving compact JSON projection matching Node `projectClaudeCodeCchText`
-/// (`src/lib/identity/cch.mjs:98-107`): parses `raw_body_bytes` with `serde_json`
-/// (`preserve_order`), normalizes the first billing header's `cch=` to `00000`, emits compact
-/// UTF-8 JSON (immune to indentation, whitespace, and `\uXXXX` escapes), and returns
-/// `(projected_compact_json, unprojected_compact_json)`.
 pub fn project_claude_code_cch_text(raw_body_bytes: &[u8]) -> Option<(String, String)> {
     let body: Value = serde_json::from_slice(raw_body_bytes).ok()?;
     let normalized = normalize_first_system_billing_cch(&body)?;
@@ -1786,29 +1744,19 @@ fn find_first_cch_span_bytes(raw: &[u8], cch_val: &str) -> Option<(usize, usize)
     None
 }
 
-/// Computes `xxh64(bytes_with_cch_reset, CCH_XXH64_SEED)` and
-/// `xxh64(project_billing_fields(bytes_with_cch_reset), CCH_XXH64_SEED)` directly on
-/// compact UTF-8 JSON bytes without cloning the DOM or copying the body string.
 fn streaming_cch_hashes_on_raw_bytes(
     raw: &[u8],
     cch_val_start: usize,
     cch_val_end: usize,
 ) -> (u64, Option<u64>) {
-    // 1. Unprojected reset hash: raw[..cch_val_start] + b"00000" + raw[cch_val_end..]
     let mut h_unproj = Xxh64Hasher::new(CCH_XXH64_SEED);
     h_unproj.update(&raw[..cch_val_start]);
     h_unproj.update(CCH_PLACEHOLDER.as_bytes());
     h_unproj.update(&raw[cch_val_end..]);
     let unproj_hash = h_unproj.finish();
 
-    // 2. Projected reset hash: collect exact byte-cut ranges for `"model":"..."`, `"fallbacks":[...]`,
-    //    `"fallback_credit_token":"..."`, `"max_tokens":<digits>` on the compact stream.
-    //    Notice `clear_model_values` replaces value inside `"model":"..."` with empty string,
-    //    while `strip_*` cuts the key/value + one adjacent comma. If any special cut spans
-    //    overlap or interact across adjacent commas, fall back to `None` so caller uses DOM path.
     let mut cuts: smallvec::SmallVec<[(usize, usize); 8]> = smallvec::SmallVec::new();
 
-    // 2a. All `"model":"..."` value interiors (note: value interior never removes a comma).
     let model_needle = b"\"model\":\"";
     let mut search = 0usize;
     while let Some(rel) = memchr::memmem::find(&raw[search..], model_needle) {
@@ -1831,7 +1779,6 @@ fn streaming_cch_hashes_on_raw_bytes(
         search = k;
     }
 
-    // Helper for single-occurrence `cut_json_segment` keys on compact JSON.
     let mut add_cut_segment = |mut s: usize, mut e: usize| -> bool {
         if e < raw.len() && raw[e] == b',' {
             e += 1;
@@ -1842,7 +1789,6 @@ fn streaming_cch_hashes_on_raw_bytes(
         true
     };
 
-    // 2b. `"fallbacks":[...]`
     let fb_needle = b"\"fallbacks\":[";
     if let Some(j) = memchr::memmem::find(raw, fb_needle) {
         let mut i = j + fb_needle.len() - 1;
@@ -1874,7 +1820,6 @@ fn streaming_cch_hashes_on_raw_bytes(
         }
     }
 
-    // 2c. `"fallback_credit_token":"..."`
     let fct_needle = b"\"fallback_credit_token\":\"";
     if let Some(j) = memchr::memmem::find(raw, fct_needle) {
         let mut k = j + fct_needle.len();
@@ -1891,7 +1836,6 @@ fn streaming_cch_hashes_on_raw_bytes(
         }
     }
 
-    // 2d. `"max_tokens":<digits>`
     let mt_needle = b"\"max_tokens\":";
     if let Some(j) = memchr::memmem::find(raw, mt_needle) {
         let mut k = j + mt_needle.len();
@@ -1905,8 +1849,7 @@ fn streaming_cch_hashes_on_raw_bytes(
 
     cuts.sort_unstable_by_key(|&(s, _)| s);
 
-    // Ensure no cut overlaps with another cut, directly touches another cut (comma-chain edge case),
-    // or overlaps with the cch_val span.
+    // Reject overlapping or touching cuts (comma-chain edge case) and fall back to DOM projection.
     for w in cuts.windows(2) {
         if w[0].1 >= w[1].0 {
             return (unproj_hash, None);
@@ -1918,7 +1861,6 @@ fn streaming_cch_hashes_on_raw_bytes(
         }
     }
 
-    // Stream raw bytes with cuts skipped and cch_val replaced by "00000".
     let mut h_proj = Xxh64Hasher::new(CCH_XXH64_SEED);
     let mut cursor = 0usize;
     let mut cch_emitted = false;
@@ -1954,7 +1896,7 @@ fn raw_bytes_look_strictly_compact_no_u_escape(raw: &[u8]) -> bool {
     if memchr::memmem::find(raw, b"\\u").is_some() || memchr::memchr2(b'\n', b'\r', raw).is_some() {
         return false;
     }
-    // Quick check: if there is a space right after ':' or ',' outside strings it may be pretty-printed.
+    // Space right after ':' or ',' outside strings indicates pretty-printed JSON.
     let mut in_str = false;
     let mut esc = false;
     for &b in raw {
@@ -2036,7 +1978,6 @@ fn verify_raw_body_cch_cached(raw_bytes: &[u8], cch_val: &str) -> bool {
     matched
 }
 
-/// Verify an inbound `x-anthropic-billing-header` anchored at start of `system[0]`.
 pub fn verify_billing_header(
     system: Option<&Value>,
     messages: Option<&Value>,
@@ -2342,7 +2283,6 @@ fn has_transcript_or_classify_tool(body: &Value) -> bool {
     false
 }
 
-/// Full SSOT verifier matching `verifyOfficialClaudeCode` in `src/lib/identity/official-cc-verifier.mjs`.
 pub fn verify_official_claude_code_detailed(
     headers: &HeaderMap,
     body: &Value,
@@ -2481,7 +2421,6 @@ pub fn verify_official_claude_code_detailed(
     let is_hook_evaluator =
         zero_tools && billing.present && is_hook_evaluator_system_blocks(&blocks, 1);
 
-    // --- Direct CC Path ---
     if ua_starts_with_claude_cli {
         let direct_cowork_local_agent = is_verified_direct_cowork_local_agent(&h, body, &blocks);
         let header_check =
@@ -2638,7 +2577,6 @@ pub fn verify_official_claude_code_detailed(
         );
     }
 
-    // --- Tier 3: Proxied / Relayed Official CC ---
     if !detect_proxied || count_tokens {
         let reason = if count_tokens {
             CompactString::const_new("proxied_count_tokens_disallowed")
@@ -2802,7 +2740,6 @@ pub fn verify_official_claude_code_detailed(
         );
     }
 
-    // Tier 3b: Billing header stripped by relay
     if billing.unanchored_billing {
         return make_result(
             OfficialCcTier::ThirdParty,
@@ -2885,8 +2822,6 @@ pub fn verify_official_claude_code_detailed(
     )
 }
 
-// --- Routing switches & Dual-gate checks ---
-
 pub fn detect_proxied_official_cc_from_routing(routing: &Value) -> bool {
     routing["compatibility"]["detect_proxied_official_cc"] != false
 }
@@ -2916,7 +2851,6 @@ pub fn crag_strict_passthrough_enabled(official_passthrough: bool, routing: &Val
             == Some(true)
 }
 
-/// Claude Desktop fixed gateway sign-in connection probe (`claude-code-only.mjs:24-38`).
 pub fn is_claude_desktop_connection_probe(headers: &HeaderMap, body: &Value) -> bool {
     let h = normalize_headers(headers);
     let ua = header_str(&h, "user-agent");
@@ -2962,7 +2896,6 @@ pub fn is_claude_desktop_connection_probe(headers: &HeaderMap, body: &Value) -> 
         && turn.get("content").and_then(Value::as_str) == Some(".")
 }
 
-/// Optional slot/pool/internal context for `#3057` fixed-official mode determination.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FixedOfficialContext<'a> {
     pub slot_persona_preset: Option<&'a str>,
@@ -2982,8 +2915,6 @@ fn normalize_persona_preset_name(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve the explicitly configured global persona preset from `routing.compatibility`,
-/// following SSOT precedence: `persona_preset` > `persona_inject` > `crag_persona_preset`.
 pub fn resolve_global_persona_preset(routing: &Value) -> Option<&'static str> {
     let compat = routing.get("compatibility")?.as_object()?;
     for key in ["persona_preset", "persona_inject", "crag_persona_preset"] {
@@ -2996,7 +2927,6 @@ pub fn resolve_global_persona_preset(routing: &Value) -> Option<&'static str> {
     None
 }
 
-/// True when `routing.compatibility.persona_templates[preset]` defines a non-empty custom template.
 pub fn has_custom_persona_template(routing: &Value, preset: &str) -> bool {
     routing
         .get("compatibility")
@@ -3006,9 +2936,6 @@ pub fn has_custom_persona_template(routing: &Value, preset: &str) -> bool {
         .is_some_and(|arr| !arr.is_empty())
 }
 
-/// True when the request is an official auxiliary call (`quota` probe, `#2961` 2/3-block title,
-/// `WebFetch`/`WebSearch` side-query, security monitor, or 0-tool child/summary sub-call) that
-/// MUST be exempted from fixed-official 15KB coding system prompt replacement.
 pub fn is_official_auxiliary_request(
     body: &Value,
     verdict: Option<&OfficialCcDetailedVerdict>,
@@ -3048,11 +2975,6 @@ pub fn is_official_auxiliary_request(
         || is_hook_evaluator_system_blocks(&blocks, anchor_idx)
 }
 
-/// Clean `#3057` fixed-official mode predicate (without the 3 Node pitfalls):
-/// 1. Explicitly exempts `official_auxiliary` (`quota`, `#2961` 2/3-block title, `WebFetch`/`WebSearch`,
-///    summary/child sub-calls) so 0-tool auxiliary calls never receive a 15KB coding system prompt;
-/// 2. Never overrides slot-level `persona_preset: "zero"`/`"custom"`, custom `persona_templates`,
-///    or pool-level `mode: "append"`/`"passthrough"`/`"override"`/`"zero_inject"`.
 pub fn is_fixed_official_mode(
     routing: &Value,
     ctx: &FixedOfficialContext<'_>,
@@ -3103,9 +3025,6 @@ pub fn is_fixed_official_mode(
     !has_custom_persona_template(routing, effective_preset)
 }
 
-/// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
-/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`) from borrowed
-/// request parts without requiring a cloned/re-parsed `AnthropicInboundRequest`.
 pub fn evaluate_inbound_gates_from_parts(
     headers: &HeaderMap,
     raw_body_bytes: &[u8],
@@ -3149,9 +3068,6 @@ pub fn evaluate_inbound_gates_from_parts(
     }
 }
 
-/// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
-/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`) with optional
-/// slot/pool context for `#3057` fixed-official mode suppression.
 pub fn evaluate_inbound_gates_with_context(
     headers: &HeaderMap,
     req: &AnthropicInboundRequest,
@@ -3169,8 +3085,6 @@ pub fn evaluate_inbound_gates_with_context(
     )
 }
 
-/// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
-/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`).
 pub fn evaluate_inbound_gates(
     headers: &HeaderMap,
     req: &AnthropicInboundRequest,
@@ -3186,8 +3100,6 @@ pub fn evaluate_inbound_gates(
     )
 }
 
-/// Frozen public entry point (`verifyOfficialClaudeCode` dual-gate check).
-/// Evaluates full byte-parity Official Claude Code verification over untouched `raw_body_bytes`.
 pub fn verify_official_claude_code(
     headers: &HeaderMap,
     raw_body_bytes: &[u8],

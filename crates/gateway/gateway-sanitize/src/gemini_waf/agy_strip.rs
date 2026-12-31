@@ -1,6 +1,3 @@
-//! Step A: Inbound `agy_cli` / official harness detection & stripping, ACP flag parsing,
-//! and item index remapping (`AfterItem` + `turn_index` invariants).
-
 use super::config::{
     DEFAULT_SYSTEM_PROMPT_TAG, GeminiWafConfig, InboundSystemMode, LEGACY_SYSTEM_PROMPT_TAG,
 };
@@ -30,14 +27,7 @@ pub(super) fn apply_agy_cli_strip_with_config(
     let strip_cc_codex =
         cfg.waf_enabled || cfg.inbound_system_mode == InboundSystemMode::StrictPure;
 
-    // 1. Strip official prompts from directives:
-    //    - For verified official Antigravity CLI requests targeting `TargetChannel::GeminiCrag`,
-    //      strip ALL inbound caller `DirectivePos::Leading` directives completely (preserving
-    //      operator-injected directives tracked by `gateway_injected_system_indices` and any
-    //      `turn_controls` metadata), because `craggemini` injects its own official Agy system
-    //      instruction and any residual inbound system text causes double-system leakage.
-    //    - For non-`AgyCli` requests, `GoogleAiPlan`, or mid-turn `AfterItem` directives,
-    //      strip official boilerplate tags while preserving mixed custom instructions.
+    // Verified AgyCli on GeminiCrag strips all caller leading directives because craggemini injects its own system instruction.
     let operator_indices = draft.gateway_injected_system_indices.clone();
     let mut dir_updates: Vec<Option<String>> = Vec::with_capacity(draft.directives().len());
     let mut any_dir_mutated = false;
@@ -52,7 +42,6 @@ pub(super) fn apply_agy_cli_strip_with_config(
                 any_dir_mutated = true;
                 dir_updates.push(Some(String::new()));
             } else {
-                // Ensure empty caller leading directives without `turn_controls` are pruned too.
                 if !dir
                     .turn_controls
                     .as_ref()
@@ -74,12 +63,10 @@ pub(super) fn apply_agy_cli_strip_with_config(
                     | OfficialHarnessKind::OfficialAttributionBlock
             )
         );
-        // Classify raw directive text BEFORE stripping `<identity>` / `<user_information>` /
-        // `<skills>` (otherwise `is_agy_cli_system_text` sees already-stripped text and fails).
+        // Classify raw directive text before stripping XML tags, or `is_agy_cli_system_text` will miss it.
         let raw_is_agy = is_agy_cli_system_text(&dir.text);
         let strip_full_agy = raw_is_agy || is_agy_origin || origin_is_agy;
-        // The classifier marks the whole directive as soon as it contains an environment block, so
-        // cut that block out instead of treating the caller's surrounding rules as official text.
+        // Cut out the environment block instead of dropping the whole directive so surrounding caller rules survive.
         let is_env_block = strip_cc_codex
             && dir.origin
                 == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock);
@@ -89,13 +76,11 @@ pub(super) fn apply_agy_cli_strip_with_config(
             strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy)
         };
         let next = if is_cc_origin && strip_cc_codex && !is_env_block && stripped == dir.text {
-            // Pure official CC/Attribution block that did not carry mixed custom remainder.
             String::new()
         } else {
             stripped
         };
-        // Env directives are always updated: their origin must be reset below even when the only
-        // match was a fenced example, otherwise the native builder drops the caller's text.
+        // Always emit updates for env blocks so origin downgrades below even if the only match was fenced.
         if is_env_block || next != dir.text {
             any_dir_mutated = true;
             dir_updates.push(Some(next));
@@ -113,9 +98,7 @@ pub(super) fn apply_agy_cli_strip_with_config(
             let is_operator = operator_indices.contains(&old_idx);
             if let Some(updated) = dir_updates[old_idx].take() {
                 dir.text = updated;
-                // RC-3: When official boilerplate is peeled off an `OfficialHarness` directive
-                // and custom user instructions remain, downgrade `dir.origin` so downstream
-                // builders (`GeminiNativeBuilder::fill`) preserve the non-official remainder.
+                // Downgrade origin when custom remainder survives so downstream `GeminiNativeBuilder` preserves it.
                 if !dir.text.trim().is_empty()
                     && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_))
                 {
@@ -141,18 +124,6 @@ pub(super) fn apply_agy_cli_strip_with_config(
         draft.gateway_injected_system_indices = next_operator_indices;
     }
 
-    // 2. Strip official prompts inside user-message `is_system_context` items and paired
-    //    `<system-reminder>` / context envelopes across ALL turns (`..len()`), keeping fenced
-    //    code and benign custom prose intact.
-    //    For verified `AgyCli` traffic targeting `TargetChannel::GeminiCrag`:
-    //    - Strip ALL leading system content before the user's actual request in Turn 1
-    //      (leading `is_system_context` items, leading `<system-reminder>`/`<system_prompt>`/
-    //      `[System Context]`/`[System Instructions]`/Agy XML blocks, and any text items or
-    //      preamble strictly before the first unprotected `<USER_REQUEST>`).
-    //    - Across all turns, unwrap `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` /
-    //      `<USER_SETTINGS_CHANGE>` / `<SYSTEM_MESSAGE>`, and strip nested
-    //      `Created At / Completed At` wrappers on inbound tool results so `craggemini`
-    //      never double-wraps them.
     let first_assistant = draft.first_assistant_index().unwrap_or(draft.items().len());
     let turn1_user_request_idx = if strip_all_leading_system_for_crag_agy {
         draft.items()[..first_assistant]
@@ -489,9 +460,6 @@ static RE_CC_CODEX_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// One line of the official `# Environment` section: a known key whose value has the shape Claude
-/// Code prints, or one of its fixed sentences. Rules written next to the facts, even under the same
-/// key (`Language: Chinese`, `Shell: always quote variables`), do not match.
 static RE_ENV_FACT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:[-*]\s*)?(?:",
@@ -517,7 +485,6 @@ static RE_ENV_DIR_LIST: LazyLock<Regex> = LazyLock::new(|| {
 static RE_ENV_PATH_ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:[-*]\s*)?[`'\x22]?(?:[/~]|[a-z]:[\\/]|\\\\)").unwrap());
 
-/// Official sentences that also appear outside the section. Text after them on the line is kept.
 static RE_CONTEXT_SENTENCES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:[-*]\s*)?(?:",
@@ -529,7 +496,6 @@ static RE_CONTEXT_SENTENCES: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Rest of the model sentence when it is printed on lines of its own.
 static RE_MODEL_SENTENCE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?:[-*]\s*)?(?:The exact model ID is \S+(?:\s+|$)(?:Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))?|Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))",
@@ -550,7 +516,6 @@ static RE_GIT_STATUS_LABEL: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-/// An entry listed under `Status:` (`git status --short`) or `Recent commits:` (`git log --oneline`).
 static RE_GIT_STATUS_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:\(clean\)|\.\.\. \(truncated because .*",
@@ -560,13 +525,11 @@ static RE_GIT_STATUS_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// `Contents of /home/me/.claude/CLAUDE.md (user's private global instructions ...):`
 static RE_MEMORY_FILE_LABEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Contents of (?:[/~]|[A-Za-z]:[\\/]|\\\\).*\((?:user's|project instructions|organization-managed)[^)]*\):$")
         .unwrap()
 });
 
-/// Notes Claude Code adds about files and tool calls; they carry local paths and file contents.
 static RE_TOOL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:Called the \S+ tool with the following input:",
@@ -585,15 +548,13 @@ static RE_NUMBERED_FILE_LINE: LazyLock<Regex> =
 static RE_EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+").unwrap());
 
-/// Marks where lines were cut, so text after the cut is not mistaken for the section before it.
+/// Sentinel marks cut boundaries so following text is not merged into the prior section.
 const ENV_CUT: &str = "\u{0}env-cut\u{0}\n";
 
-/// Swaps closed line-level code fences for one-line markers. An unclosed fence, or backticks in the
-/// middle of a sentence, must not hide the official data that follows them.
+/// Mask only closed line-level fences so an unclosed fence cannot hide following official data.
 fn mask_closed_fences(text: &str) -> (String, Vec<&str>) {
     let mut out = String::with_capacity(text.len());
     let mut fences = Vec::new();
-    // Backtick run length, and where the open fence starts in `text` and `out`.
     let mut open: Option<(usize, usize, usize)> = None;
     let mut pos = 0usize;
     for line in text.split_inclusive('\n') {
@@ -638,25 +599,19 @@ enum ContextSection {
     GitStatus,
 }
 
-/// Drops the official environment facts, account email, git snapshot and tool notes from `text`.
-/// Every line is judged by its own official shape, so caller text next to the data survives.
 fn strip_env_lines(text: &str) -> String {
     let (masked, fences) = mask_closed_fences(text);
     let (text, _) = strip_official_env_tags(&masked);
     let mut out = String::with_capacity(text.len());
     let mut section = ContextSection::Other;
-    // Heading of an official section, held back until a line that stays needs it.
     let mut heading: Option<&str> = None;
-    // Indent of `Additional working directories:` while its paths are being listed.
     let mut dir_list_indent: Option<usize> = None;
     let mut in_git_list = false;
     let mut tool_result = ToolResult::None;
-    // The last non-blank line was the official model sentence.
     let mut after_model = false;
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
-        // A tool result is a numbered file listing, or plain output up to the next blank line.
         tool_result = match tool_result {
             ToolResult::Started | ToolResult::Numbered if RE_NUMBERED_FILE_LINE.is_match(line) => {
                 ToolResult::Numbered
@@ -725,7 +680,6 @@ fn strip_env_lines(text: &str) -> String {
         {
             ""
         } else if RE_TOOL_NOTE.is_match(trimmed) || RE_TOOL_RESULT_LABEL.is_match(trimmed) {
-            // Changed-file notes and read results list the file right after this line.
             tool_result = if RE_TOOL_RESULT_LABEL.is_match(trimmed) {
                 ToolResult::Started
             } else {
@@ -741,14 +695,12 @@ fn strip_env_lines(text: &str) -> String {
             && heading.is_some()
             && RE_EMAIL.is_match(trimmed)
         {
-            // The section holds a single value; whatever follows it is the caller's.
             ""
         } else {
             out.push_str(heading.take().unwrap_or_default());
             out.push_str(line);
             continue;
         };
-        // The heading introduced official data, so it goes with it.
         heading = None;
         out.push_str(ENV_CUT);
         if !kept.is_empty() {
@@ -763,11 +715,7 @@ fn strip_env_lines(text: &str) -> String {
     out
 }
 
-/// Removes the official environment block from a directive classified as one. Other official
-/// sections, the git snapshot, the account email and gateway-internal paths used to disappear only
-/// because the whole directive was emptied, so they are removed explicitly here.
 fn strip_env_block_from_directive(text: &str, strip_full_agy: bool) -> String {
-    // Pasted content stays shielded here; code fences are handled line by line.
     let cut = transform_with_protection(text, FenceProtectionMode::None, |seg| {
         Cow::Owned(strip_env_lines(seg))
     });
@@ -784,15 +732,11 @@ fn strip_env_block_from_directive(text: &str, strip_full_agy: bool) -> String {
         .join("\n\n")
 }
 
-/// Envelope regex for the DEFAULT wrapper tag plus the legacy alias (hot path, no allocation).
 static RE_ATTACHED_SYSTEM_PROMPT_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| build_system_prompt_block_re(DEFAULT_SYSTEM_PROMPT_TAG));
 
-/// Builds the `<tag>...</tag>` envelope regex for `tag` plus the legacy
-/// `<attached_system_prompt>` alias so inbound spoofed/stale envelopes stay covered.
 fn build_system_prompt_block_re(tag: &str) -> Regex {
-    // `regex` has no backreferences, so each accepted tag gets its own fully spelled-out
-    // `<tag>...</tag>` alternative; the open/close tags can therefore never be mismatched.
+    // Rust `regex` lacks backreferences; spell out each tag alternative so open/close tags stay paired.
     let esc = regex::escape(tag);
     let pattern = if tag.eq_ignore_ascii_case(LEGACY_SYSTEM_PROMPT_TAG) {
         format!(r"(?is)<({esc})>\s*([\s\S]*?)\s*</{esc}>")
@@ -804,8 +748,6 @@ fn build_system_prompt_block_re(tag: &str) -> Regex {
     Regex::new(&pattern).unwrap()
 }
 
-/// Reads the `(tag, inner)` pair from a [`build_system_prompt_block_re`] capture, transparently
-/// handling the configured-tag branch (groups 1/2) and the legacy-alias branch (groups 3/4).
 pub(super) fn system_prompt_block_captures<'t>(caps: &Captures<'t>) -> (&'t str, &'t str) {
     match (caps.get(1), caps.get(2)) {
         (Some(tag), Some(inner)) => (tag.as_str(), inner.as_str()),
@@ -816,7 +758,6 @@ pub(super) fn system_prompt_block_captures<'t>(caps: &Captures<'t>) -> (&'t str,
     }
 }
 
-/// Cheap pre-check: does `text` mention the configured wrapper tag or the legacy alias at all?
 pub(super) fn mentions_system_prompt_tag(text: &str, tag: &str) -> bool {
     if !text.contains('<') {
         return false;
@@ -826,8 +767,6 @@ pub(super) fn mentions_system_prompt_tag(text: &str, tag: &str) -> bool {
         || lower.contains(&format!("<{LEGACY_SYSTEM_PROMPT_TAG}"))
 }
 
-/// Cached envelope regex for `tag`: returns the shared static for the default tag, otherwise
-/// compiles on demand (custom tags are rare and only re-compiled per request path).
 pub(super) fn system_prompt_block_re(tag: &str) -> Cow<'static, Regex> {
     if tag == DEFAULT_SYSTEM_PROMPT_TAG {
         Cow::Borrowed(&RE_ATTACHED_SYSTEM_PROMPT_BLOCK)
@@ -843,7 +782,6 @@ fn strip_cc_structural_sections(seg: &str) -> String {
         || seg.contains("Write code that reads like the surrounding code")
         || (seg.contains("# Doing tasks") && seg.contains("# Tone and style"));
 
-    // Split on top-level markdown `# Heading` boundaries while preserving non-official sections.
     let mut sections: Vec<&str> = Vec::new();
     let mut start = 0usize;
     let bytes = seg.as_bytes();
@@ -977,8 +915,6 @@ static RE_AGY_TOOL_TIMESTAMP_LINE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Finds an opening XML tag `<tag>` or `<tag ...>` starting at `pos` (where `bytes[pos] == b'<'`),
-/// returning `(open_end, is_self_closing)` if it matches `tag` (ASCII case-insensitive).
 fn match_open_xml_tag(text: &str, pos: usize, tag: &str) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
     let tag_bytes = tag.as_bytes();
@@ -1000,8 +936,6 @@ fn match_open_xml_tag(text: &str, pos: usize, tag: &str) -> Option<(usize, bool)
     Some((gt_pos + 1, is_self_closing))
 }
 
-/// Finds a closing XML tag `</tag>` starting at `pos` (where `bytes[pos] == b'<'`),
-/// returning `close_end` if it matches `tag` (ASCII case-insensitive).
 fn match_close_xml_tag(text: &str, pos: usize, tag: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let tag_bytes = tag.as_bytes();
@@ -1023,8 +957,6 @@ fn match_close_xml_tag(text: &str, pos: usize, tag: &str) -> Option<usize> {
     }
 }
 
-/// Finds the matching closing tag span `(close_start, close_end)` for an opening tag whose inner
-/// content starts at `after_open`, tracking same-name nesting depth.
 fn find_matching_close_xml_tag(text: &str, after_open: usize, tag: &str) -> Option<(usize, usize)> {
     let mut depth = 1usize;
     let mut scan = after_open;
@@ -1450,8 +1382,7 @@ fn strip_inbound_official_from_user_item(
                 } else if cleaned_inner != inner
                     || !matched_tag.eq_ignore_ascii_case(system_prompt_tag)
                 {
-                    // A legacy `<attached_system_prompt>` envelope is re-wrapped with the configured
-                    // tag so the retired tag is never emitted outbound.
+                    // Re-wrap retired `<attached_system_prompt>` with the configured tag so it never emits outbound.
                     format!("<{system_prompt_tag}>\n{trimmed_inner}\n</{system_prompt_tag}>")
                 } else {
                     caps[0].to_owned()

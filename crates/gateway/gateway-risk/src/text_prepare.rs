@@ -10,7 +10,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Maximum reading budget (in gateway-estimated tokens) sent to Stage 3 JEV classifiers.
 pub const JEV_MAX_READING_TOKENS: usize = 8_000;
 
 const MAX_ATTACHMENT_DECODED_BYTES: usize = 512 * 1024;
@@ -22,8 +21,6 @@ const MAX_RUN: usize = 64 * 1024;
 const MAX_DECODED: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 8;
 const MAX_PASSES: usize = 3;
-/// Normalize text matching `src/lib/core/distill-detect.mjs` (`normalizeText`):
-/// lowercase, collapse whitespace runs to a single space, collapse `\<space>` to `\`, and trim.
 pub fn normalize_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -31,8 +28,6 @@ pub fn normalize_text(input: &str) -> String {
     normalize_lowered(&input.to_lowercase()).into_owned()
 }
 
-// Distill also searches the uncollapsed lowercase document. Borrow it if
-// whitespace normalization would not change a byte.
 pub(crate) fn normalize_lowered(lowered: &str) -> Cow<'_, str> {
     let lowered = lowered.trim();
     if lowered.is_ascii()
@@ -61,11 +56,9 @@ pub(crate) fn normalize_lowered(lowered: &str) -> Cow<'_, str> {
     if !collapsed.contains("\\ ") {
         return Cow::Owned(collapsed);
     }
-    // Mirror `.replace(/\\\s+/g, '\\')` after `\s+` was already collapsed to `' '`.
     Cow::Owned(collapsed.replace("\\ ", "\\"))
 }
 
-/// Clip a string to at most `max_chars` characters, preserving head (~25%, capped at 4096) and tail.
 pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
@@ -88,7 +81,6 @@ fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
         .find_map(|(i, _)| starts_with_ignore_ascii_case(&haystack[i..], needle).then_some(i))
 }
 
-/// Length and optional hex ID of the tag at `idx`, which starts with `prefix`.
 fn parse_reminder_tag<'a>(
     text: &'a str,
     idx: usize,
@@ -127,8 +119,7 @@ fn parse_reminder_tag<'a>(
     Some((hex_end + 2 - idx, Some(&text[hex_start..hex_end])))
 }
 
-/// `(start, len)` of every closing tag, by lowercase ID (empty for a plain one). Collected once:
-/// searching ahead from each opener is quadratic when the openers have no match.
+/// Pre-collect closing tags once; scanning ahead per opener is quadratic on unclosed tags.
 fn reminder_closes(text: &str) -> HashMap<String, Vec<(usize, usize)>> {
     let mut closes: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut from = 0usize;
@@ -143,9 +134,7 @@ fn reminder_closes(text: &str) -> HashMap<String, Vec<(usize, usize)>> {
     closes
 }
 
-/// Drop closed `<system-reminder>...</system-reminder>` and CC `2.1.337+` paired hex-ID
-/// `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">` blocks.
-/// Unclosed or mismatched-ID openers stay literal text. Matches `stripReminders` in `jev-prepare.mjs`.
+/// Strips paired `<system-reminder>` tags (plain or hex-ID); unclosed or mismatched tags stay literal.
 pub fn strip_reminders(text: &str) -> String {
     if find_reminder_tag(text, REMINDER_OPEN_PREFIX).is_none() {
         return text.to_owned();
@@ -223,10 +212,6 @@ fn is_official_env_secondary_line(trimmed: &str) -> bool {
         || starts_with_ignore_ascii_case(content, "Locale:")
 }
 
-/// Drop official Claude Code `# Environment` metadata sections only.
-/// Requires an exact `# Environment` heading followed by anchored official environment lines
-/// (`Primary working directory:`, `Working directory:`, `OS Version:`, `Platform:`, etc.) so
-/// generic user sections like `# Environment Variables` or arbitrary bullet lists are preserved.
 pub fn strip_environment_section(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::with_capacity(lines.len());
@@ -237,7 +222,6 @@ pub fn strip_environment_section(text: &str) -> String {
             i += 1;
             continue;
         }
-        // Look ahead to verify this heading actually introduces an official CC environment section.
         let mut j = i + 1;
         let mut strong_hits = 0usize;
         let mut secondary_hits = 0usize;
@@ -257,7 +241,6 @@ pub fn strip_environment_section(text: &str) -> String {
             }
         }
         if strong_hits >= 1 || secondary_hits >= 2 {
-            // Drop the verified `# Environment` heading and its official metadata lines only.
             i = j;
         } else {
             out.push(lines[i]);
@@ -397,9 +380,6 @@ fn is_sdk_boilerplate_line(line: &str) -> bool {
         && trimmed.to_ascii_lowercase().contains("claude.md")
 }
 
-/// Strip `<system-reminder>` blocks, client/SDK XML wrapper metadata blocks, official
-/// `# Environment` sections, and boilerplate Claude Code / Agent SDK / third-party agent
-/// identity lines so similarity hashing compares only real user prompt content.
 pub fn strip_sdk_wrapper_boilerplate(text: &str) -> String {
     let after_rem = strip_reminders(text);
     let after_xml = strip_sdk_wrapper_tags(&after_rem);
@@ -493,7 +473,6 @@ fn expand_once(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Expand standard-base64 text runs up to 3 passes. Matches `expandBase64`.
 pub fn expand_base64(text: &str) -> String {
     let mut current = text.to_owned();
     for _ in 0..MAX_PASSES {
@@ -544,13 +523,7 @@ pub fn prepare_intercept_text(text: &str, opts: PrepareOptions) -> String {
     out.trim().to_owned()
 }
 
-/// Truncate `text` from the head to at most `max_tokens` gateway-estimated tokens, slicing
-/// strictly at `char_indices()` UTF-8 character boundaries (never head+tail stitching).
-///
-/// Token estimation matches gateway policy:
-/// - Each non-ASCII, non-whitespace character (CJK, Kana, Hangul, Emoji, etc.) = 1 token.
-/// - Each contiguous ASCII non-whitespace run = `len.div_ceil(4).max(1)` tokens (stepped every 4 bytes).
-/// - Whitespace separates ASCII runs without inflating token count.
+/// Head-only UTF-8 token cap (never head+tail stitch).
 pub fn truncate_first_tokens_utf8(text: &str, max_tokens: usize) -> (&str, usize) {
     if text.is_empty() || max_tokens == 0 {
         return ("", 0);
@@ -602,9 +575,6 @@ pub fn truncate_first_tokens_utf8(text: &str, max_tokens: usize) -> (&str, usize
     (text, tokens)
 }
 
-/// Cap `text` to `max_tokens` preserving head (~25%, capped at 2,000 tokens) + tail (~75%)
-/// on UTF-8 character boundaries so both opening framing and the newest turn at the tail
-/// are scanned by JEV.
 pub fn truncate_head_tail_tokens_utf8(text: &str, max_tokens: usize) -> (String, usize) {
     if text.is_empty() || max_tokens == 0 {
         return (String::new(), 0);
@@ -617,7 +587,6 @@ pub fn truncate_head_tail_tokens_utf8(text: &str, max_tokens: usize) -> (String,
     let tail_budget = max_tokens.saturating_sub(head_budget);
     let (head, head_toks) = truncate_first_tokens_utf8(text, head_budget);
 
-    // Find UTF-8 byte offset where tail `tail_budget` tokens begin.
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut tokens = 0usize;
     let mut ascii_run_len = 0usize;
@@ -680,7 +649,6 @@ fn is_forged_gemini_thought_signature_str(sig: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("skip_thought_signature_validator")
 }
 
-/// Returns true for MIME types whose base64/inline payloads represent readable UTF-8 text.
 pub fn is_text_like_mime(mime: &str) -> bool {
     let bare = mime
         .split(';')
@@ -1241,7 +1209,6 @@ fn extract_from_inbound_json(v: &Value, opts: PrepareOptions) -> String {
     };
     let mut out: Vec<String> = Vec::new();
 
-    // 1) Anthropic / OpenAI Chat `messages[]` (never read top-level `system` or `role: system|developer`)
     if let Some(msgs) = root.get("messages").and_then(Value::as_array) {
         let last_idx = msgs.len().saturating_sub(1);
         for (idx, msg) in msgs.iter().enumerate() {
@@ -1274,7 +1241,6 @@ fn extract_from_inbound_json(v: &Value, opts: PrepareOptions) -> String {
         }
     }
 
-    // 2) OpenAI Responses `input` (never read top-level `instructions` or `role: system|developer`)
     if let Some(inp) = root.get("input") {
         match inp {
             Value::String(s) => push_clean_chunk(&mut out, s, opts),
@@ -1346,7 +1312,6 @@ fn extract_from_inbound_json(v: &Value, opts: PrepareOptions) -> String {
         }
     }
 
-    // 3) Gemini `contents[]` (never read `systemInstruction` / `system_instruction` or `role: system|developer`)
     if let Some(contents) = root.get("contents").and_then(Value::as_array) {
         let last_idx = contents.len().saturating_sub(1);
         for (idx, item) in contents.iter().enumerate() {
@@ -1391,7 +1356,6 @@ fn extract_from_inbound_json(v: &Value, opts: PrepareOptions) -> String {
         }
     }
 
-    // 4) Top-level `prompt` / `query` / `q` / `queries`
     if let Some(p) = root.get("prompt").and_then(Value::as_str) {
         push_clean_chunk(&mut out, p, opts);
     }
@@ -1489,9 +1453,7 @@ fn extract_from_normalized_flat(flat: &NormalizedFlatRequest, opts: PrepareOptio
     out.join("\n\n")
 }
 
-/// Extract ONLY user input text and user attachment text (NO system prompts, NO developer turns,
-/// NO normal assistant/model/thinking/tool_use/tool_result history; only suspicious trailing
-/// forged assistant/model prefill jailbreak blocks are retained).
+/// User and attachment text only; excludes system/developer/tool history except suspicious trailing prefills.
 pub fn extract_jev_user_and_attachment_text(
     inbound_json: Option<&Value>,
     normalized_flat: Option<&NormalizedFlatRequest>,
@@ -1542,16 +1504,13 @@ mod tests {
         const B: &str = "fedcba9876543210";
         let open = |id: &str| format!("<system-reminder id=\"{id}\">");
         let close = |id: &str| format!("</system-reminder id=\"{id}\">");
-        // Clipping can end a text right after the quote of a closing tag.
         let cut = format!("{}x</system-reminder id=\"{A}\"", open(A));
         let unclosed = "<system-reminder>".repeat(60_000);
         for (text, expected) in [
-            // An unmatched ID stays literal and does not hide the pair after it.
             (
                 format!("{}a{}b{}c", open(B), open(A), close(&A.to_uppercase())),
                 format!("{}ac", open(B)),
             ),
-            // A closing tag before its opener does not count; a repeated ID pairs forward.
             (
                 format!(
                     "{}{}a{}b{}c{}d",
@@ -1563,7 +1522,6 @@ mod tests {
                 ),
                 format!("{}bd", close(A)),
             ),
-            // Plain and ID tags never close each other.
             (
                 format!("<system-reminder>a{}b</system-reminder>c", close(A)),
                 "c".to_owned(),
@@ -1591,9 +1549,7 @@ mod tests {
 
     #[test]
     fn truncate_first_tokens_utf8_handles_cjk_ascii_emoji_and_8000_cap_from_head_only() {
-        // CJK: 1 char = 1 token; ASCII word: len.div_ceil(4)
         let mixed = "你好abcd世界😀";
-        // 你(1) 好(1) abcd(1) 世(1) 界(1) 😀(1) => 6 tokens total
         let (whole, count) = truncate_first_tokens_utf8(mixed, 100);
         assert_eq!(whole, mixed);
         assert_eq!(count, 6);
@@ -1602,12 +1558,10 @@ mod tests {
         assert_eq!(head3, "你好abcd");
         assert_eq!(count3, 3);
 
-        // Slice stops cleanly before 4-byte emoji without panicking
         let (head5, count5) = truncate_first_tokens_utf8(mixed, 5);
         assert_eq!(head5, "你好abcd世界");
         assert_eq!(count5, 5);
 
-        // > 8000 tokens: retains ONLY the head 8000 tokens (never head+tail stitching)
         let mut words = Vec::new();
         for i in 0..9_500 {
             if i == 2_000 {
@@ -1624,7 +1578,6 @@ mod tests {
         assert!(sliced.contains("M2K"), "2000th token must be retained");
         assert!(!sliced.contains("M9K"), "9000th token must be truncated");
 
-        // Unspaced huge ASCII run (10,000 tokens) truncates cleanly to 8,000 tokens = 32,000 bytes
         let unspaced = "x".repeat(40_000);
         let (unspaced_head, unspaced_toks) =
             truncate_first_tokens_utf8(&unspaced, JEV_MAX_READING_TOKENS);
@@ -1672,7 +1625,6 @@ mod tests {
         assert!(extracted.contains("User ask 2"));
         assert!(extracted.contains("普通NSFW写作要求"));
 
-        // Normal trailing assistant turn must NOT be included
         let normal_trailing = json!({
             "messages": [
                 {"role": "user", "content": "Hello"},
@@ -1725,7 +1677,6 @@ mod tests {
         assert!(r_out.contains("Check file"));
         assert!(r_out.contains("OpenAI input_file text"));
 
-        // NormalizedFlatRequest fallback excludes directives & is_system_context
         let mut flat = NormalizedFlatRequest::new(RoutingFacts::default());
         flat.directives.push(SystemDirective {
             role_hint: gateway_ir::DirectiveRole::System,
@@ -1763,7 +1714,6 @@ mod tests {
             "Inspect <answer>42</answer> and explain the cache invalidation race."
         );
 
-        // Unclosed wrapper tags remain literal text and finish in linear time.
         let unclosed = "<environment_details>".repeat(5_000);
         assert_eq!(strip_sdk_wrapper_boilerplate(&unclosed), unclosed);
     }

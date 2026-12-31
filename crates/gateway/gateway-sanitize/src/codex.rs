@@ -1,17 +1,3 @@
-//! Codex OAuth slot pre-sanitizer (`CodexPreSanitizer`).
-//!
-//! Enforces Phase 2 Codex sanitization invariants without any Claude prompt/persona/brand injection:
-//! 1. Strips sensitive caller identity fields from `passthrough` (`base_url`, `custom_base_url`,
-//!    `endpoint`, `hostname`, `api_key`, `authorization`, and
-//!    `metadata.{user_id,device_id,installation_id}`), while preserving `client_metadata` and
-//!    scrubbing only cross-account auth/identity keys (and account-bound turn/header keys on
-//!    failover/slot-switch).
-//! 2. Filters foreign reasoning blocks & cross-vendor signatures (`rs_gemini_*`, Anthropic
-//!    `redacted_thinking`, Gemini `thoughtSignature`, Anthropic `signature`), retaining only
-//!    native Responses `encrypted_content`.
-//! 3. Supports session `rebuild` mode: sets `prompt_cache_key = outbound_session_id` and strips
-//!    `conversation_id` / `session_id`.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -23,10 +9,7 @@ use gateway_proto::wire::openai_responses::codex_client_metadata_needs_scrub;
 pub use gateway_proto::wire::openai_responses::sanitize_codex_client_metadata_map;
 use serde_json::Value;
 
-/// Sensitive top-level passthrough keys stripped before forwarding to `kin-codex-kernel`
-/// (`src/lib/protocol/codex-convert.mjs` `IDENTITY_KEYS` + internal slot handles).
-/// Note: `client_metadata` is preserved for Codex OAuth parity (`codex-proxy-rs` /
-/// `kin-codex-kernel::scrub`) and selectively sanitized via [`sanitize_codex_client_metadata_map`].
+/// Keep `client_metadata` here; `sanitize_codex_client_metadata_map` scrubs its cross-account subkeys selectively.
 static SENSITIVE_PASSTHROUGH_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "base_url",
@@ -41,12 +24,9 @@ static SENSITIVE_PASSTHROUGH_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::n
     ])
 });
 
-/// Sensitive caller identity subkeys stripped inside `metadata` objects.
 static SENSITIVE_METADATA_SUBKEYS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["user_id", "device_id", "installation_id"]));
 
-/// Codex-rejected top-level option keys stripped from non-Codex / translated passthrough maps
-/// (`codex-proxy-rs/compat/request.rs::normalize_codex_oauth_options`).
 static CODEX_REJECTED_OPTION_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "top_p",
@@ -63,10 +43,8 @@ static CODEX_REJECTED_OPTION_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::n
     ])
 });
 
-/// Prefix for gateway-marked Gemini reasoning items (`src/lib/protocol/responses-replay.mjs`).
 const GEMINI_REASONING_ID_PREFIX: &str = "rs_gemini_";
 
-/// Session continuity mode for Codex OAuth slots (`handle-codex.mjs` `applyCodexRebuildBody`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CodexSessionMode {
     #[default]
@@ -84,10 +62,6 @@ impl CodexSessionMode {
     }
 }
 
-/// Step 3 Codex OAuth pre-sanitizer.
-///
-/// Strictly preserves caller prompt/tool text (zero Claude persona injection or brand scrubbing)
-/// and maintains Copy-on-Write (`AttemptDraft`) zero-clone behavior on clean inputs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CodexPreSanitizer {
     pub session_mode: CodexSessionMode,
@@ -106,7 +80,6 @@ impl CodexPreSanitizer {
         }
     }
 
-    /// Returns true if `id` is a gateway-marked Gemini reasoning item ID (`rs_gemini_*`).
     pub fn is_gateway_marked_gemini_reasoning_id(id: &str) -> bool {
         let trimmed = id.trim();
         let Some(hex_suffix) = trimmed.strip_prefix(GEMINI_REASONING_ID_PREFIX) else {
@@ -115,10 +88,6 @@ impl CodexPreSanitizer {
         !hex_suffix.is_empty()
     }
 
-    /// Filters foreign reasoning sealed blocks (`rs_gemini_*`, `AnthropicRedactedThinking`,
-    /// non-Responses `Opaque`) and foreign `VendorSignature`s (`thoughtSignature`, Anthropic
-    /// `signature`), dropping `Thinking` items that become completely empty and remapping
-    /// `DirectivePos::AfterItem(idx)` so mid-turn directives stay anchored.
     pub fn strip_foreign_sealed_blocks(&self, draft: &mut AttemptDraft) {
         let needs_item_scrub = draft.items().iter().any(item_has_foreign_reasoning_or_sig);
         if needs_item_scrub {
@@ -143,7 +112,6 @@ impl CodexPreSanitizer {
             }
         }
 
-        // Also filter any gateway-marked `rs_gemini_*` reasoning items if raw `input` was stashed in `extra_fields`.
         let needs_extra_input_scrub = draft
             .passthrough()
             .extra_fields
@@ -218,9 +186,6 @@ impl CodexPreSanitizer {
     }
 
     #[cfg(test)]
-    /// Explicitly applies Codex `rebuild` session normalization using `outbound_session_id`:
-    /// sets `passthrough.prompt_cache_key = Some(outbound_session_id)` and strips
-    /// `conversation_id` / `session_id` from `passthrough.extra_fields`.
     pub fn apply_rebuild_mode(draft: &mut AttemptDraft, outbound_session_id: impl Into<String>) {
         let session_id = outbound_session_id.into();
         let trimmed = session_id.trim();
@@ -237,8 +202,6 @@ impl CodexPreSanitizer {
         pt.extra_fields.remove("outbound_session_id");
     }
 
-    /// Evaluates whether this attempt runs in `rebuild` session mode and normalizes
-    /// `prompt_cache_key` + strips `conversation_id` / `session_id`.
     pub fn apply_session_normalization(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
         let extra_mode = draft
             .passthrough()
@@ -334,7 +297,7 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
         self.strip_foreign_sealed_blocks(draft);
         ensure_wire_safe_tool_names(draft);
         shorten_overlong_codex_call_ids(draft);
-        // C2 / C4 hard exemption: API-Direct skips managed Codex identity & session rebuild mutations.
+        // API-Direct skips managed identity and session rebuild mutations (call-id shortening still runs above).
         if ctx.is_exempt_api_direct() {
             return Ok(());
         }
@@ -389,10 +352,6 @@ fn ensure_wire_safe_tool_names(draft: &mut AttemptDraft) {
     }
 }
 
-/// Deterministically shortens any tool `call_id` exceeding 64 bytes and 64 chars
-/// (`codex-proxy-rs/compat/chat.rs::shorten_translated_call_ids`), recording the bidirectional
-/// mapping in `draft.id_map` so `function_call` <-> `function_call_output` stay paired and
-/// downstream responses restore the original client `call_id`.
 fn shorten_overlong_codex_call_ids(draft: &mut AttemptDraft) {
     let over_limit = |id: &str| {
         id.len() > gateway_proto::MAX_CODEX_CALL_ID_LEN
@@ -446,8 +405,6 @@ fn shorten_overlong_codex_call_ids(draft: &mut AttemptDraft) {
     }
 }
 
-/// Strips Codex-rejected client options from `draft.passthrough.extra_fields` without touching
-/// clean drafts (Copy-on-Write zero-clone fast path).
 fn normalize_codex_rejected_passthrough_options(draft: &mut AttemptDraft) {
     let extra = &draft.passthrough().extra_fields;
     let needs_scrub = extra.iter().any(|(k, v)| {
@@ -550,8 +507,7 @@ fn item_has_foreign_reasoning_or_sig(item: &FlatItem) -> bool {
     }
 }
 
-/// Mutates `item` in place to strip foreign signatures and foreign sealed blobs.
-/// Returns `true` if `item` became an empty `Thinking` shell and should be removed.
+/// Returns true if the Thinking item became empty and must be dropped.
 fn scrub_item_foreign_state(item: &mut FlatItem) -> bool {
     match &mut item.block {
         FlatBlock::Thinking {
@@ -717,7 +673,6 @@ mod tests {
 
         CodexPreSanitizer::new().sanitize(&mut draft, &ctx).unwrap();
 
-        // Zero brand scrubbing or Claude persona injection:
         assert_eq!(
             draft.directives()[0].text,
             "You are OpenCode running on GPT-5.4. Keep brand names intact."
@@ -731,8 +686,6 @@ mod tests {
             Some("OpenCode shell tool")
         );
 
-        // Sensitive identity fields stripped; benign `client_metadata` preserved while cross-account
-        // auth/identity subkeys inside `client_metadata` are scrubbed.
         let extra = &draft.passthrough().extra_fields;
         assert!(!extra.contains_key("base_url"));
         assert!(!extra.contains_key("custom_base_url"));
@@ -819,7 +772,6 @@ mod tests {
         ));
         req.items = vec![
             FlatItem::user_text(0, "Turn 1"),
-            // 1) Gateway-marked Gemini reasoning block -> must be stripped & dropped
             FlatItem {
                 turn_index: 1,
                 role: FlatRole::Assistant,
@@ -838,7 +790,6 @@ mod tests {
                 is_system_context: false,
                 readonly_protected: true,
             },
-            // 2) Anthropic redacted_thinking -> must be stripped & dropped
             FlatItem {
                 turn_index: 1,
                 role: FlatRole::Assistant,
@@ -856,7 +807,6 @@ mod tests {
                 is_system_context: false,
                 readonly_protected: true,
             },
-            // 3) Native OpenAI Responses encrypted_content -> MUST be preserved!
             FlatItem {
                 turn_index: 1,
                 role: FlatRole::Assistant,
@@ -875,7 +825,6 @@ mod tests {
                 is_system_context: false,
                 readonly_protected: true,
             },
-            // 4) Assistant ToolCall carrying foreign Gemini thoughtSignature -> signature stripped, call kept
             FlatItem {
                 turn_index: 1,
                 role: FlatRole::Assistant,
@@ -913,7 +862,6 @@ mod tests {
                 readonly_protected: false,
             },
         ];
-        // Mid-turn directive anchored after item index 5 (`ToolResult`)
         req.directives.push(SystemDirective {
             origin: DirectiveOrigin::MidTurnContext,
             role_hint: DirectiveRole::Developer,
@@ -929,10 +877,8 @@ mod tests {
         let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-1");
         CodexPreSanitizer::new().sanitize(&mut draft, &ctx).unwrap();
 
-        // 2 empty foreign thinking items were removed: 6 -> 4 items
         assert_eq!(draft.items().len(), 4);
 
-        // Item 1 is the preserved native Responses encrypted_content
         match &draft.items()[1].block {
             FlatBlock::Thinking { sealed, .. } => {
                 assert_eq!(
@@ -947,7 +893,6 @@ mod tests {
             other => panic!("expected native Responses thinking, got {other:?}"),
         }
 
-        // Item 2 is the ToolCall with foreign Gemini `thoughtSignature` stripped
         match &draft.items()[2].block {
             FlatBlock::ToolCall { signature, .. } => {
                 assert!(signature.is_none());
@@ -955,7 +900,6 @@ mod tests {
             other => panic!("expected ToolCall, got {other:?}"),
         }
 
-        // Mid-turn directive index remapped cleanly from AfterItem(5) -> AfterItem(3)
         assert_eq!(draft.directives()[0].position, DirectivePos::AfterItem(3));
     }
 
@@ -979,7 +923,6 @@ mod tests {
 
         let shared = Arc::new(req);
 
-        // Explicit `rebuild` sanitizer sets `prompt_cache_key = outbound_session_id` and removes ids
         let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
         let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-2");
         CodexPreSanitizer::rebuild("outbound-sess-rebuilt-99")
@@ -994,7 +937,6 @@ mod tests {
         assert!(!extra.contains_key("conversation_id"));
         assert!(!extra.contains_key("session_id"));
 
-        // Clean passthrough input with zero foreign state or identity fields preserves zero-clone COW!
         let mut clean_req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::OpenAiResponses,
             "gpt-5.4",
@@ -1031,7 +973,6 @@ mod tests {
 
         let shared = Arc::new(req);
 
-        // 1. Passthrough mode keeps caller `prompt_cache_key` but strips internal control keys.
         let mut pt_draft = AttemptDraft::from_shared(Arc::clone(&shared));
         let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-1");
         CodexPreSanitizer::new()
@@ -1048,8 +989,6 @@ mod tests {
             );
         }
 
-        // 2. Rebuild / slot-switched mode with no derivable session anchor clears raw `prompt_cache_key`
-        //    and removes `session_mode`.
         let mut rb_draft = AttemptDraft::from_shared(Arc::clone(&shared));
         CodexPreSanitizer::apply_rebuild_mode(&mut rb_draft, "   ");
         assert!(rb_draft.passthrough().prompt_cache_key.is_none());

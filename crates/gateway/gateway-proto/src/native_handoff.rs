@@ -1,6 +1,3 @@
-//! `native_handoff_v1` and `provider_result_v2` validation, merging, authoritative
-//! billing usage extraction, and tool batch acceptance (`src/lib/protocol/native-handoff.mjs`).
-
 use crate::error::ProtoError;
 use crate::sse::TokenUsage;
 use compact_str::CompactString;
@@ -157,7 +154,6 @@ fn handoff_err(code: &'static str, msg: impl Into<String>) -> ProtoError {
     }
 }
 
-/// Validate a raw `kin_provider_result` JSON object (schema v1 or v2).
 pub fn parse_provider_result(value: &Value) -> Result<Map<String, Value>, ProtoError> {
     let Some(obj) = value.as_object() else {
         return Err(handoff_err(
@@ -438,7 +434,6 @@ fn merge_provider_result(
     Ok(merged)
 }
 
-/// Authenticated per-response state for `native_handoff_v1` / `provider_result_v2`.
 #[derive(Clone, Debug)]
 pub struct NativeHandoffState {
     pub native_handoff: bool,
@@ -833,8 +828,6 @@ impl NativeHandoffState {
         Ok(())
     }
 
-    /// Validate final native handoff completion (including v2 `handoff_complete`
-    /// and tool batch acceptance).
     pub fn validate_stream_completion(
         &self,
         saw_message_stop: bool,

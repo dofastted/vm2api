@@ -9,7 +9,6 @@ use http::HeaderValue;
 
 #[test]
 fn advisor_encrypted_content_extraction_owner_lineage_and_native_json_recording() {
-    // Standard `advisor_tool_result.content` shape and legacy top-level shapes.
     let std_blk = json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_x",
         "content": {"type": "advisor_redacted_result", "encrypted_content": "enc_adv_std_0001"}});
     assert_eq!(
@@ -31,7 +30,6 @@ fn advisor_encrypted_content_extraction_owner_lineage_and_native_json_recording(
         "content": {"type": "advisor_result", "text": "ok"}});
     assert_eq!(advisor_redacted_encrypted_content(&plain), None);
 
-    // Lineage: unknown is allowed unless switched/purified; known must match; invalid never.
     let enc = "enc_adv_lineage_owner_a_0001";
     assert!(advisor_encrypted_content_allowed_on_account(
         enc, "acct-a", false
@@ -51,7 +49,6 @@ fn advisor_encrypted_content_extraction_owner_lineage_and_native_json_recording(
         enc, "acct-a", false
     ));
 
-    // Non-streaming native JSON passthrough records the issuing account.
     let native = json!({
         "id": "msg_adv_native", "type": "message", "role": "assistant",
         "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
@@ -185,7 +182,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
         .parse_normalized(&raw, &headers)
         .unwrap();
 
-    // system[0..1] -> TopSystemBoilerplate; `# Environment Variables` -> CustomSystem (NEVER OfficialEnvBlock!)
     assert_eq!(
         norm.directives[0].origin,
         DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
@@ -200,7 +196,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
             .text
             .starts_with("# Environment Variables")
     );
-    // #3084: global scope stripped on CustomSystem
     assert_eq!(
         norm.directives[2]
             .cache_control
@@ -209,7 +204,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
         None
     );
 
-    // Commit Attribution extracted as OfficialAttributionBlock; messages[1] `# Environment` as OfficialEnvBlock
     assert!(norm.directives.iter().any(|d| {
         d.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
     }));
@@ -229,7 +223,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
             .is_some()
     );
 
-    // Trailing pure control `role: "system"` preserved as MidTurnContext with `is_pure_output_control`
     let pure_ctrl = norm.directives.last().unwrap();
     assert_eq!(pure_ctrl.origin, DirectiveOrigin::MidTurnContext);
     assert!(
@@ -240,8 +233,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
             .is_pure_output_control(&pure_ctrl.text)
     );
 
-    // Hex-ID `<system-reminder>` item has `is_system_context = true`; `<pasted_content>` is readonly;
-    // `first_real_user_text_for_fp3` skips reminder and `<pasted_content>`? Note `<pasted_content>` is user block (`is_system_context = false`).
     assert!(norm.items[0].is_system_context);
     assert!(!norm.items[1].is_system_context);
     assert!(norm.items[1].readonly_protected);
@@ -250,7 +241,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
         FlatBlock::text("Fix the parser bug in src/main.rs")
     );
 
-    // Thinking signature extracted `accA` owner from `sig_cr_accA_...`
     let has_acc_a_sig = norm.items.iter().any(|it| match &it.block {
         FlatBlock::Thinking {
             signature: Some(sig),
@@ -260,7 +250,6 @@ fn anthropic_parse_distinguishes_official_env_from_environment_variables_and_han
     });
     assert!(has_acc_a_sig);
 
-    // ToolResult preserved `loaded_tools` (`WebFetch`)
     let has_loaded = norm.items.iter().any(|it| match &it.block {
         FlatBlock::ToolResult { loaded_tools, .. } => loaded_tools == &["WebFetch"],
         _ => false,
@@ -387,12 +376,10 @@ fn anthropic_stream_encoder_enforces_contiguous_zero_based_indices_empty_tool_in
             cache_read_input_tokens: Some(100),
             ..Default::default()
         }),
-        // Empty ThinkingStart at index 0 (never receives delta) -> skipped!
         FlatStreamEvent::ThinkingStart {
             index: 0,
             item_id: None,
         },
-        // Foreign Responses encrypted_content at index 1 -> skipped!
         FlatStreamEvent::SealedThinking {
             index: 1,
             sealed: SealedBlob::ResponsesEncryptedContent {
@@ -401,13 +388,11 @@ fn anthropic_stream_encoder_enforces_contiguous_zero_based_indices_empty_tool_in
                 summary: vec![],
             },
         },
-        // Real text at upstream index 5 -> MUST become client index 0!
         FlatStreamEvent::TextDelta {
             index: 5,
             text: "Checking file.".to_owned(),
             phase: None,
         },
-        // Nameless tool call at upstream index 7 -> skipped!
         FlatStreamEvent::ToolCallStart {
             index: 7,
             call_id: "bad".to_owned(),
@@ -420,7 +405,6 @@ fn anthropic_stream_encoder_enforces_contiguous_zero_based_indices_empty_tool_in
             index: 7,
             call_id: None,
         },
-        // Valid tool call at upstream index 9 -> MUST become client index 1 with `"input":{}`!
         FlatStreamEvent::ToolCallStart {
             index: 9,
             call_id: "toolu_valid".to_owned(),
@@ -473,7 +457,6 @@ fn anthropic_stream_encoder_enforces_contiguous_zero_based_indices_empty_tool_in
     assert!(sse.contains("\"stop_reason\":\"tool_use\""));
     assert!(sse.contains("event: message_stop\n"));
 
-    // Non-streaming renderer symmetry check
     let collected = collector.finish().unwrap();
     let rendered = AnthropicResponseRenderer.render(&collected).unwrap();
     let json_body: Value = serde_json::from_slice(&rendered.body).unwrap();
@@ -481,7 +464,6 @@ fn anthropic_stream_encoder_enforces_contiguous_zero_based_indices_empty_tool_in
     assert_eq!(json_body["content"].as_array().unwrap().len(), 2);
     assert_eq!(json_body["content"][1]["input"], json!({"path": "a.rs"}));
 
-    // Truncated stream (missing Stop) MUST NOT emit `message_stop`!
     let mut trunc_enc = AnthropicStreamEncoder::new();
     let mut trunc_out = BytesMut::new();
     trunc_enc
@@ -574,7 +556,6 @@ fn stream_encoder_preserves_cache_creation_split_service_tier_and_binds_raw_sign
     assert!(sse.contains("\"ephemeral_1h_input_tokens\":2048"));
     assert!(sse.contains("\"ephemeral_5m_input_tokens\":512"));
     assert!(sse.contains("\"service_tier\":\"standard\""));
-    // Wire signature stays 100% unmutated (zero `sig_cr_` prefix injection on real signatures).
     assert!(sse.contains(&format!("\"signature\":\"{raw_real_sig}\"")));
 
     let collected = collector.finish().unwrap();
@@ -592,8 +573,6 @@ fn stream_encoder_preserves_cache_creation_split_service_tier_and_binds_raw_sign
     );
     assert_eq!(rendered_json["usage"]["service_tier"], "standard");
 
-    // Turn 2 replay: client echoes raw unprefixed `signature` and `redacted_thinking.data`;
-    // `AnthropicWireParser` resolves `origin_account_id == Some("acct-owner-alpha")`!
     let turn2_raw = serde_json::to_vec(&json!({
         "model": "claude-sonnet-5-5",
         "messages": [
@@ -755,7 +734,6 @@ fn parses_text_document_source_and_whitelisted_request_class_headers() {
         Some("blocking-subagent")
     );
 
-    // Negative guard: unknown or cross-header request-class falls back to `"main"`.
     let mut bad_hdrs = HeaderMap::new();
     bad_hdrs.insert(
         "x-claude-code-request-class",
@@ -953,7 +931,6 @@ fn inbound_cache_control_validation_rejects_gt4_and_ttl_inversion() {
     let headers = HeaderMap::new();
     let parser = AnthropicWireParser;
 
-    // 1. >4 breakpoints rejected with InvalidRequest (400)
     let five_bp = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 64,
@@ -971,7 +948,6 @@ fn inbound_cache_control_validation_rejects_gt4_and_ttl_inversion() {
     let err_gt4 = parser.parse(&five_bp, &headers).unwrap_err();
     assert!(err_gt4.to_string().contains("exceeds four breakpoints"));
 
-    // 2. 5m before 1h rejected
     let reversed = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 64,
@@ -986,7 +962,6 @@ fn inbound_cache_control_validation_rejects_gt4_and_ttl_inversion() {
     let err_rev = parser.parse(&reversed, &headers).unwrap_err();
     assert!(err_rev.to_string().contains("1h before 5m"));
 
-    // 3. Omitted TTL (implicit 5m) before 1h rejected
     let omitted_then_1h = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 64,
@@ -1000,7 +975,6 @@ fn inbound_cache_control_validation_rejects_gt4_and_ttl_inversion() {
     .unwrap();
     assert!(parser.parse(&omitted_then_1h, &headers).is_err());
 
-    // 4. Legal 4 breakpoints (1h -> 5m) accepted
     let legal = serde_json::to_vec(&json!({
         "model": "claude-opus-5-5",
         "max_tokens": 64,
@@ -1213,7 +1187,6 @@ fn p2_warmup_intercept_parity_with_node_contract() {
         detect_warmup_intercept(&haiku_req, true),
         Some(WarmupInterceptKind::HaikuPing)
     );
-    // Counterexample: unverified caller does NOT trigger HaikuPing.
     assert_eq!(detect_warmup_intercept(&haiku_req, false), None);
 
     let suggestion_req = json!({
@@ -1242,7 +1215,6 @@ fn p2_warmup_intercept_parity_with_node_contract() {
         Some(WarmupInterceptKind::Warmup)
     );
 
-    // Counterexample: tools present or string system disables non-haiku warmup intercept.
     let with_tools = json!({
         "model": "claude-sonnet-4-5",
         "tools": [{ "name": "Bash", "input_schema": {} }],
@@ -1305,7 +1277,6 @@ fn anthropic_raw_metadata_user_id_does_not_poison_session_key() {
         .unwrap();
     assert_eq!(parsed_plain.facts.session_key, None);
 
-    // Structured CC legacy `user_..._account_..._session_...` and JSON object still extract `session_id`.
     let raw_cc = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 256,
@@ -1346,7 +1317,6 @@ fn anthropic_raw_metadata_user_id_does_not_poison_session_key() {
 #[test]
 fn codebuddy_system_block_classified_as_custom_system_not_boilerplate_while_official_cc_stays_boilerplate()
  {
-    // Every independent CodeBuddy signature matches `"codebuddy"`.
     for sig in [
         "You are CodeBuddy Code.\n\n# Doing tasks\n# Tone and style",
         "你是 WorkBuddy 编程助手。",
@@ -1360,13 +1330,11 @@ fn codebuddy_system_block_classified_as_custom_system_not_boilerplate_while_offi
             "expected codebuddy clone match for: {sig}"
         );
     }
-    // Negative control: ordinary text mentioning CodeBuddy must NOT match.
     assert_eq!(
         text_matches_clone_signature("Please compare CodeBuddy and Claude Code features."),
         None
     );
 
-    // Live CodeBuddy prompt shape (spoofed claude-cli UA + `# Doing tasks` + `# Tone and style` + 1h cache_control)
     let codebuddy_system = concat!(
         "You are CodeBuddy Code.\n\n",
         "You are an interactive CLI tool that helps users with software engineering tasks.\n\n",
@@ -1405,9 +1373,6 @@ fn codebuddy_system_block_classified_as_custom_system_not_boilerplate_while_offi
         Some(CacheTtl::OneHour),
         "CodeBuddy system[0] must retain its 1h cache_control breakpoint"
     );
-    // CodeBuddy embeds official CC identity line + official `# Environment` alongside its own
-    // custom sections and `<codebuddy_background_info>`: strip ONLY the embedded official CC
-    // identity & `# Environment` paragraphs while preserving CodeBuddy's custom instructions!
     let stripped_cb = strip_official_boilerplate_from_text(codebuddy_system).expect(
         "embedded CC identity & official # Environment should be stripped from CodeBuddy prompt",
     );
@@ -1418,7 +1383,6 @@ fn codebuddy_system_block_classified_as_custom_system_not_boilerplate_while_offi
     assert!(!stripped_cb.contains("You are an interactive CLI tool that helps users"));
     assert!(!stripped_cb.contains("Working directory: /app"));
 
-    // Genuine official Claude Code boilerplate (without clone signature) is STILL TopSystemBoilerplate.
     let official_cc_system = concat!(
         "You are an interactive agent that helps users with software engineering tasks.\n\n",
         "# Tone and style\nBe concise.\n\n",
@@ -1598,7 +1562,6 @@ fn anthropic_stream_encoder_and_renderer_preserve_web_search_full_sequence() {
         },
     ];
 
-    // 1. Streaming SSE parity
     let mut enc = AnthropicStreamEncoder::new();
     let mut out = BytesMut::new();
     let mut collector = FlatResultCollector::new();
@@ -1677,7 +1640,6 @@ fn anthropic_stream_encoder_and_renderer_preserve_web_search_full_sequence() {
         1
     );
 
-    // 2. Non-streaming JSON parity
     let collected = collector.finish().unwrap();
     let rendered = AnthropicResponseRenderer.render(&collected).unwrap();
     let body: Value = serde_json::from_slice(&rendered.body).unwrap();
@@ -1787,7 +1749,6 @@ fn parse_sse_frames(buf: &BytesMut) -> SseFrames {
 fn gemini_pure_text_sse_preserves_thought_signature_with_and_without_thinking() {
     let real_sig = "CiQBIx_gemini_text_sig_for_anthropic_sse_v1";
 
-    // Case 1: ThinkingDelta -> TextDelta -> trailing TextSignature (real Gemini / CRAGGemini)
     let with_thinking_events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "msg_gem_text_1".to_owned(),
@@ -1843,7 +1804,6 @@ fn gemini_pure_text_sse_preserves_thought_signature_with_and_without_thinking() 
         "Trailing TextSignature after closed thinking + text must not emit a trailing signature_delta block"
     );
 
-    // Case 1b: ThinkingDelta -> TextSignature (while thinking block is still open) -> TextDelta
     let open_thinking_sig_events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "msg_gem_text_1b".to_owned(),
@@ -1897,9 +1857,6 @@ fn gemini_pure_text_sse_preserves_thought_signature_with_and_without_thinking() 
     assert_eq!(sig_frame1b.1["index"], 0);
     assert_eq!(sig_frame1b.1["delta"]["signature"], real_sig);
 
-    // Case 2: Zero-thought pure-text turn (TextDelta -> trailing TextSignature, no thinking, no tool_use)
-    // Must NOT append a synthetic empty `thinking` block after `text`, otherwise clients like
-    // `claude -p` / Agent SDK inspect the last content block and extract an empty result (#4159).
     let zero_thought_events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "msg_gem_text_0".to_owned(),
@@ -1959,8 +1916,6 @@ fn gemini_pure_text_sse_preserves_thought_signature_with_and_without_thinking() 
     assert_eq!(text_frame2.1["index"], 0);
     assert_eq!(text_frame2.1["delta"]["text"], "44");
 
-    // Non-streaming JSON must match SSE: zero-thought pure-text turns render ONLY the `text`
-    // block (no synthetic empty `thinking: ""` signed block), like Node `gemini-convert.mjs`.
     let rendered = AnthropicResponseRenderer
         .render(&collector.finish().unwrap())
         .unwrap();
@@ -1995,7 +1950,6 @@ fn gemini_non_streaming_keeps_signed_thinking_for_real_thinking_and_tool_use_tur
         role: FlatRole::Assistant,
     };
 
-    // 1. Real thinking content + trailing text signature: signed thinking block is kept.
     let body = render(vec![
         start(),
         FlatStreamEvent::ThinkingDelta {
@@ -2022,8 +1976,6 @@ fn gemini_non_streaming_keeps_signed_thinking_for_real_thinking_and_tool_use_tur
     assert_eq!(body["content"][0]["signature"], real_sig);
     assert_eq!(body["content"][1]["type"], "text");
 
-    // 2. Zero-thought text + signed text + tool_use without its own signature: the text
-    //    signature MUST still surface as a signed thinking block for tool continuation.
     let body = render(vec![
         start(),
         FlatStreamEvent::TextDelta {
@@ -2141,9 +2093,6 @@ fn gemini_zero_thought_tool_call_preserves_thought_signature_in_sse_and_json() {
     assert_eq!(body["content"][1]["type"], "tool_use");
     assert_eq!(body["content"][1]["name"], "calc_add");
 
-    // Zero-thought text + TextSignature followed by ToolCallStart (without its own signature):
-    // must stash the signature until ToolCallStart, then emit a closed signed thinking block
-    // immediately before `tool_use` without breaking contiguous block ordering.
     let text_then_tool_sig = "CiQBIx_gemini_text_then_tool_sig_v1";
     let text_then_tool_events = vec![
         FlatStreamEvent::MessageStart {
@@ -2219,8 +2168,6 @@ fn gemini_zero_thought_tool_call_preserves_thought_signature_in_sse_and_json() {
     assert_eq!(ttt_sig.1["index"], 1);
     assert_eq!(ttt_sig.1["delta"]["signature"], text_then_tool_sig);
 
-    // Zero-thought text + TextSignature followed by ToolCallStart carrying its own real signature:
-    // must emit exactly one signed thinking block (preferring ToolCallStart's signature) before tool_use.
     let tool_own_sig = "CiQBIx_gemini_tool_own_sig_v2";
     let mut both_enc = AnthropicStreamEncoder::new();
     let mut both_buf = BytesMut::new();
@@ -2293,7 +2240,6 @@ fn gemini_zero_thought_tool_call_preserves_thought_signature_in_sse_and_json() {
         .collect();
     assert_eq!(both_sigs, vec![tool_own_sig]);
 
-    // Mock thought signature must still be filtered out (not emitted as a fake thinking block).
     let mut mock_enc = AnthropicStreamEncoder::new();
     let mut mock_buf = BytesMut::new();
     mock_enc
@@ -2367,8 +2313,6 @@ fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
         role: FlatRole::Assistant,
     };
 
-    // 1. TextDelta -> ThinkingStart/ThinkingSignature(empty) -> Stop:
-    //    both SSE and JSON must contain ONLY `[text]` with zero trailing empty `thinking` block.
     let (starts1, frames1, body1) = run_both(vec![
         msg_start("msg_4159_trail_1"),
         FlatStreamEvent::TextDelta {
@@ -2406,7 +2350,6 @@ fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
     assert_eq!(content1[0]["type"], "text");
     assert_eq!(content1[0]["text"], "44");
 
-    // Also test explicit empty-string FlatBlock::Thinking { text: Some(""), signature } after Text.
     let explicit_resp = CollectedFlatResponse {
         message_id: "msg_4159_explicit".to_owned(),
         model: "gemini-4-neon".to_owned(),
@@ -2445,8 +2388,6 @@ fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
     assert_eq!(explicit_body["content"][0]["type"], "text");
     assert_eq!(explicit_body["content"][0]["text"], "44");
 
-    // 2. ThinkingDelta("hi") -> TextDelta("ok") -> TextSignature(sig) -> Stop (Bypass A):
-    //    SSE must NOT append a trailing empty thinking block after text; JSON keeps `[thinking("hi", sig), text("ok")]`.
     let (starts2, frames2, body2) = run_both(vec![
         msg_start("msg_4159_trail_2"),
         FlatStreamEvent::ThinkingDelta {
@@ -2490,8 +2431,6 @@ fn gemini_trailing_empty_thinking_after_text_is_dropped_in_sse_and_json_4159() {
     assert_eq!(body2["content"][0]["signature"], real_sig);
     assert_eq!(body2["content"][1]["text"], "ok");
 
-    // 3. ThinkingDelta("hi") -> TextDelta("ok") -> ThinkingStart/ThinkingSignature(empty) -> Stop:
-    //    both SSE and JSON must NOT end with an empty thinking block.
     let (starts3, frames3, body3) = run_both(vec![
         msg_start("msg_4159_trail_3"),
         FlatStreamEvent::ThinkingDelta {
@@ -2551,7 +2490,6 @@ fn gemini_trailing_empty_thinking_before_tool_use_preserves_signature_in_sse_and
         role: FlatRole::Assistant,
     };
 
-    // 1. TextDelta -> ThinkingStart/ThinkingSignature(empty) -> ToolCallStart(without signature)
     let (starts1, frames1, body1) = run_both(vec![
         msg_start("msg_4159_tool_1"),
         FlatStreamEvent::TextDelta {
@@ -2615,7 +2553,6 @@ fn gemini_trailing_empty_thinking_before_tool_use_preserves_signature_in_sse_and
     assert_eq!(types1, vec!["thinking", "text", "tool_use"], "{body1}");
     assert_eq!(body1["content"][0]["signature"], stashed_sig);
 
-    // 2. TextDelta -> ThinkingStart/ThinkingSignature(empty) -> ToolCallStart(WITH own signature)
     let (starts2, frames2, body2) = run_both(vec![
         msg_start("msg_4159_tool_2"),
         FlatStreamEvent::TextDelta {
@@ -2682,7 +2619,6 @@ fn gemini_trailing_empty_thinking_before_tool_use_preserves_signature_in_sse_and
         .collect();
     assert_eq!(types2, vec!["thinking", "text", "tool_use"], "{body2}");
 
-    // 3. ThinkingDelta("hi") -> TextDelta("Calling") -> TextSignature(sig) -> ToolCallStart(without sig)
     let (starts3, frames3, body3) = run_both(vec![
         msg_start("msg_4159_tool_3"),
         FlatStreamEvent::ThinkingDelta {
@@ -2986,8 +2922,6 @@ fn native_anthropic_sse_compaction_preserves_encrypted_content_and_json_strips_p
 
 #[test]
 fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
-    // 1. Caller leak headers are NOT captured into extra_fields and JSON-spoofed
-    //    `inbound_builtin_task_kind` is rejected by reserved-key filtering.
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
         "x-claude-code-auxiliary-type",
@@ -3038,8 +2972,6 @@ fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
         );
     }
 
-    // 1b. Non-compact turn with forged JSON `inbound_compaction_trigger` must not retain it;
-    //     verified pure `/compact` captures validated trigger (`manual`/`auto`/`true`, default `true`).
     let spoof_json_raw = serde_json::to_vec(&json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -3103,7 +3035,6 @@ fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
         Some("true")
     );
 
-    // 2. Pure `/compact` -> Some("compact"); with custom instructions -> None
     let compact_body = json!({
         "model": "claude-haiku-4-5",
         "system": [
@@ -3126,7 +3057,6 @@ fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
         None
     );
 
-    // 3. Pure session title -> Some("title"); with tools -> None
     let title_body = json!({
         "model": "claude-haiku-4-5",
         "system": [
@@ -3146,8 +3076,6 @@ fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
         None
     );
 
-    // 4. Verified official `auto_mode_classifier` -> Some("auto_mode_classifier");
-    //    unverified or with extra custom system block -> None
     let sec_prompt = format!(
         "{} {} {}",
         CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
@@ -3179,10 +3107,6 @@ fn stage3_wire_parser_strips_caller_leaks_and_classifies_pure_builtin_tasks() {
 }
 #[test]
 fn stop_safeguard_results_render_in_message_delta_and_nonstream_body() {
-    // #4423: with safeguard_results on the terminal Stop, the stream
-    // encoder must emit them on the final message_delta and the response
-    // renderer must emit them top-level; without them the wire output
-    // keeps its exact prior shape.
     let mut enc = AnthropicStreamEncoder::new();
     let mut out = BytesMut::new();
     enc.encode(
