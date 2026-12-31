@@ -10,6 +10,7 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
 import { QueryGate } from '@/components/query-gate'
+import { QuotaReminder } from '@/features/keys/quota-reconciliation'
 import { GeminiListNotice } from '@/features/vm/gemini-list-notice'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { useVmSlots } from '@/features/vm/use-vm-slots'
@@ -258,6 +259,7 @@ export function TodoPage() {
             needsMaintenance={Boolean(data.geminiNeedsMaintenance)}
           />
         </header>
+        {isAdmin && <QuotaReminder />}
         <SlotStage
           data={data}
           dialogs={dialogs}

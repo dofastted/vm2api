@@ -11,13 +11,14 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { switchPhoneView } from '@/lib/phone-view'
-import { LS_TOKEN, LS_USER } from '@/lib/session'
+import { LS_TOKEN, LS_USER, sessionEpoch } from '@/lib/session'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import type {
   GeminiEnvironment,
   GeminiInventory,
 } from '@/features/import/gemini-environments'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { QuotaReminder } from '@/features/keys/quota-reconciliation'
 import { LogsAppearanceControls } from '@/features/logs/logs-appearance-popover'
 import { DEFAULT_LOGS_APPEARANCE } from '@/features/logs/logs-display-prefs'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -108,6 +109,32 @@ const slot = (id: string, over: Partial<Vm> = {}): Vm =>
   }) as Vm
 
 describe('待办', () => {
+  it('only reminds about actionable requests and keeps old holds in key details', () => {
+    const render = (pending: number, keyId?: string) => {
+      const qc = new QueryClient()
+      qc.setQueryData(
+        ['panel', 'quota-reconciliation', sessionEpoch(), keyId, 0, false],
+        {
+          pending,
+          uncertain: 123,
+          items: [],
+          page_size: 30,
+          budget: keyId ? { used: 1, limit: 200, held: 123 } : null,
+        }
+      )
+      return renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <QuotaReminder keyId={keyId} />
+        </QueryClientProvider>
+      )
+    }
+    expect(render(0)).toBe('')
+    const mixed = render(2)
+    expect(mixed).toContain('请求次数待核对 2 条')
+    expect(mixed).not.toContain('还不能确定')
+    expect(render(0, 'key')).toContain('还不能确定 123 次')
+  })
+
   const dead = slot('dead', {
     availability_state: 'unavailable',
     schedule_state: 'unschedulable',
