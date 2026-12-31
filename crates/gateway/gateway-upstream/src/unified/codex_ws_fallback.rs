@@ -1,6 +1,3 @@
-//! Codex WebSocket failures before the first output: one HTTP resend per request, plus a short
-//! per-slot WebSocket cooldown. All state is in memory and starts empty after a restart.
-
 use super::{
     AnyUpstreamDecoder, AttemptDiagnostics, Duration, FailoverRunner, HashMap, HeaderMap, Instant,
     NodeKey, StatusCode, Value, response_stream, stream_tasks,
@@ -11,19 +8,13 @@ use crate::error::{GatewayError, UpstreamTransportKind};
 use gateway_ir::PlatformPassthrough;
 use gateway_platform::codex_oauth::CodexKernelOptions;
 
-/// Less time than this before the request deadline is not worth a second upstream turn.
 const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
-/// Lets the kernel drop the cancelled turn, so its `request_id` can be registered again.
 const KERNEL_RELEASE_WAIT: Duration = Duration::from_millis(250);
 
-/// Request-wide HTTP fallback state, shared by every attempt.
 #[derive(Debug, Default)]
 pub(super) struct CodexHttpFallback {
-    /// The single HTTP resend was used. Every later complete attempt stays on HTTP.
     used: bool,
-    /// The current attempt preferred WebSocket and can be resent in full over HTTP.
     available: bool,
-    /// Nodes whose stall this request already counted, with the cooldown that count gave.
     counted_stalls: HashMap<NodeKey, u64>,
 }
 
@@ -32,7 +23,6 @@ impl CodexHttpFallback {
         self.available = false;
     }
 
-    /// Pick the transport for this attempt. Incomplete requests keep the configured one.
     pub(super) fn apply(
         &mut self,
         options: Option<&mut CodexKernelOptions>,
@@ -55,8 +45,7 @@ impl CodexHttpFallback {
         }
     }
 
-    /// Count a stall once per request and node: the HTTP resend of a stalled turn stalls again on
-    /// the same account, and one long silent request must not look like two.
+    /// Count stalls once per `(request, node)` so an HTTP resend stalling again does not double-count.
     pub(super) fn count_stall(&mut self, node_key: &NodeKey, now_ms: u64) -> u64 {
         *self
             .counted_stalls
@@ -66,13 +55,10 @@ impl CodexHttpFallback {
             })
     }
 
-    /// Whether a dispatch timeout of this attempt points at the upstream WebSocket. The kernel
-    /// answers only after the first upstream event; failing to reach the kernel is not its fault.
     pub(super) fn is_ws_dispatch_timeout(&self, err: &GatewayError) -> bool {
         self.available && err.is_timeout() && !err.to_string().contains("connect codex UDS")
     }
 
-    /// Claim the resend. `false` when it was used, does not apply, or there is no time left.
     pub(super) fn claim(&mut self, deadline: Instant) -> bool {
         if self.used
             || !self.available
@@ -86,8 +72,6 @@ impl CodexHttpFallback {
     }
 }
 
-/// Whether the outbound body can run without upstream WebSocket state. `previous_response_id`
-/// turns that were not expanded and `generate: false` warmups cannot.
 pub(super) fn is_complete_request(
     passthrough: &PlatformPassthrough,
     raw_body: Option<&serde_json::Map<String, Value>>,
@@ -120,13 +104,12 @@ pub(super) fn slot_ws_cooling_at(
     recovery.uses_http_at(&slot_key(slot_id), true, now)
 }
 
-/// Start the slot's cooldown (`WEBSOCKET_COOLDOWN`). A running one is not extended.
 pub(super) fn cool_slot_ws_at(
     recovery: &CodexSessionTransportRecovery,
     slot_id: &str,
     now: Instant,
 ) {
-    // Drops a finished cooldown first; the recorder would otherwise keep its old start time.
+    // Expire any finished cooldown first; otherwise the recorder keeps its old start time.
     let _ = slot_ws_cooling_at(recovery, slot_id, now);
     recovery.record_websocket_failure_at(&slot_key(slot_id), 0, None, now);
 }
@@ -135,8 +118,7 @@ pub(super) fn sent_over_ws(headers: &HeaderMap) -> bool {
     extract_codex_header_signals(headers).transport == CodexTransportKind::WebSocket
 }
 
-/// The kernel's own 502 for a WebSocket that broke or went idle before the first event. The same
-/// code covers HTTP failures and cancelled turns, so the timing header must say WebSocket.
+/// Kernel 502 also covers HTTP failures and cancels; verify the timing header says WebSocket.
 pub(super) fn is_ws_transport_failure(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
     if status != StatusCode::BAD_GATEWAY || !sent_over_ws(headers) {
         return false;
@@ -147,16 +129,12 @@ pub(super) fn is_ws_transport_failure(status: StatusCode, headers: &HeaderMap, b
     body["error"]["code"] == "upstream_transport" && body["error"]["message"] != "request cancelled"
 }
 
-/// A Codex body that broke or went idle before any output reached the client.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ZeroOutputFailure {
-    /// Set for an idle timeout after `response.created`: the node cooldown, 0 below the threshold.
     pub(super) stall_cooldown_sec: Option<u64>,
 }
 
 impl FailoverRunner {
-    /// Count the stall and cool the slot's WebSocket. `None` when output had started or the body
-    /// did not fail in transport.
     pub(super) fn note_codex_zero_output_failure(
         &self,
         fallback: &mut CodexHttpFallback,
@@ -185,8 +163,7 @@ impl FailoverRunner {
         self.codex_client().direct_ws_http().recovery()
     }
 
-    /// Free the failed turn's `request_id` in the kernel. The kernel refuses a second turn with
-    /// an ID that is still running, even for another slot of the same shared kernel.
+    /// Free `request_id` in the kernel before resending; shared kernels reject duplicate active IDs across slots.
     pub(super) async fn release_codex_kernel_turn(
         &self,
         vm: Option<&gateway_store::VmRuntimeRecord>,
@@ -228,7 +205,6 @@ mod tests {
         assert_eq!(pick(true, "vm-b", before), "prefer_websocket");
         let after = t0 + WEBSOCKET_COOLDOWN;
         assert_eq!(pick(true, "vm-a", after), "prefer_websocket");
-        // A failure after expiry starts a full new cooldown.
         cool_slot_ws_at(&recovery, "vm-a", after);
         assert_eq!(pick(true, "vm-a", after + Duration::from_secs(1)), "http");
     }

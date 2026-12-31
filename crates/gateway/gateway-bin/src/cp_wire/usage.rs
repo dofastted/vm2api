@@ -1,16 +1,3 @@
-//! OAUTH2: the Claude official usage probe, its monitor, and the reset cards, ported from
-//! `vm2d/src/wire/usage.rs` onto `vm2-sched-helpers::dataplane::{uds, window, quota_oauth}` and
-//! `cp_wire::p6r::{P6Runtime, AccountQuotaBook}`.
-//!
-//! - [`Usage`] holds the process-wide usage cache (`getUsageCache()`), active-usage single flight,
-//!   and monitor;
-//! - [`ProbePorts`] implements `vm2_oauth::usage_probe::UsagePorts`: CRAG kernel
-//!   `GET /internal/v1/oauth/usage` over `kernel.sock` (`vm2_sched_helpers::dataplane::uds`),
-//!   `kin-worker oauth usage|profile` via `RefreshCoordinator::run_oauth_op`;
-//! - [`ProbeHostImpl`] implements `vm2_oauth::probe_one::ProbeHost` backed by `AccountQuotaBook`
-//!   + `QuotaFlusher`, slot queue patching, and `LifecycleTracker`;
-//! - [`ResetPorts`] implements `ResetTransport` + `ResetHost` for reset-credit query/redeem.
-
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -27,31 +14,17 @@ use vm2_oauth::usage_monitor::{UsageMonitorHost, UsageProbeMonitor};
 use vm2_oauth::usage_probe::{ProbeExec, UsagePorts};
 use vm2_sched_helpers::dataplane::uds::{KernelClient, TransportError, token_headers};
 
-/// Push a hard official-quota admission fact into the scheduler engine as a `DataPlane`
-/// telemetry batch: the official `/usage` probe observed rejected/100% on 5h/7d while no newer
-/// traffic header sample exists. The existing quota gates (`anthropic_quota_gate`) then
-/// exclude the node until its reset timestamp. This closes the loop where a slot's probe says
-/// 100% but no fresh passive `anthropic-ratelimit-unified-*` sample arrives: an idle slot, or a
-/// `wrap` 429 whose kernel error response carries none (successful `wrap` responses deliver
-/// them in-stream as `event: response_headers`, #4590). Pure glue over
-/// [`vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission`].
 pub fn push_official_quota_admission(
     engine: &SchedulerEngine,
     account: Option<&Map<String, Value>>,
 ) {
     let Some(acc) = account else { return };
-    // The node key is the slot (`claude_vm:<vm_id>`), not the account UUID the row is
-    // usually keyed by. The binding, not the ingest id, owns the node. Accounts without
-    // `claude.account_uuid` are keyed by the slot id itself and their row is created with
-    // `vm_id: null` (`ensure(id, None, None)`): fall back to that id; the configured-node
-    // check below still rejects anything that is not a live slot.
+    // Accounts without `claude.account_uuid` are keyed by slot id with `vm_id: null`; fall back to `account_id`.
     let non_empty = |k: &str| acc.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let Some(vm_id) = non_empty("vm_id").or_else(|| non_empty("account_id")) else {
         return;
     };
-    // The node must be configured in the current snapshot: an unregistered key would be
-    // silently dropped by the scheduler anyway, and checking here keeps a rebind race
-    // from pushing the fact onto a node the account no longer backs.
+    // Guard against rebind races: only push if the node is still configured in the current snapshot.
     let node_key = CompactString::from(format!("claude_vm:{vm_id}"));
     let snapshot = engine.config_snapshot();
     let Some(node) = snapshot.get_node(&node_key) else {
@@ -96,7 +69,6 @@ fn truthy(v: Option<&Value>) -> bool {
     vm2_oauth::js::truthy(v)
 }
 
-/// The process-wide usage state.
 pub struct Usage {
     pub cache: Arc<UsageCache>,
     pub active: Arc<ActiveUsageQuery>,
@@ -125,7 +97,6 @@ impl Usage {
         })
     }
 
-    /// `panel.buildProbeOne({ id, hop, force })`.
     pub async fn probe_one(&self, id: &str, hop: bool, force: bool) -> Value {
         vm2_oauth::probe_one::build_probe_one(
             &*self.host,
@@ -138,7 +109,6 @@ impl Usage {
         .await
     }
 
-    /// `panel.buildProbeAll({ hop, force })` over every slot record.
     pub async fn probe_all(&self, hop: bool, force: bool) -> Value {
         let ids: Vec<String> = self
             .host
@@ -159,7 +129,6 @@ impl Usage {
         .await
     }
 
-    /// `queryActiveUsage({ vm, forceReconcile })`.
     pub async fn active_query(&self, vm: Option<&Value>, force: bool) -> Value {
         let host: Arc<dyn ProbeHost> = self.host.clone();
         let ports: Arc<dyn UsagePorts> = self.ports.clone();
@@ -175,7 +144,6 @@ impl Usage {
             .await
     }
 
-    /// The monitor (built once, on first use).
     pub fn monitor(self: &Arc<Self>) -> UsageProbeMonitor {
         self.monitor
             .get_or_init(|| {
@@ -191,7 +159,6 @@ impl Usage {
             .clone()
     }
 
-    /// `probeUsageOne(vmId)` with Node's event reasons (post-import, unknown 429).
     pub fn probe_now(self: &Arc<Self>, vm_id: &str, reason: &'static str) {
         let m = self.monitor();
         let id = vm_id.to_owned();
@@ -200,8 +167,6 @@ impl Usage {
         });
     }
 }
-
-// ------------------------------------------------------------------------------------------- ports
 
 pub struct ProbePorts {
     rt: Arc<P6Runtime>,
@@ -228,7 +193,6 @@ impl ProbePorts {
     }
 }
 
-/// `publicHeaders(headers)` + `mergeRateLimitHeaders` (go-worker-client.mjs:706/:730).
 fn public_headers(h: &http::HeaderMap) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in h {
@@ -428,11 +392,6 @@ impl UsagePorts for ProbePorts {
     }
 }
 
-// ------------------------------------------------------------------------------------------- host
-
-/// `queryOpenaiQuota({ vmId, rotate: true, ... })` for `buildProbeOne`'s GPT branch: the panel's
-/// `openai-quota/refresh` hop (`cp_routes::vm_codex::query_openai_quota_for_slot`), bound once
-/// the routes state exists.
 pub type CodexQuotaQuery = Arc<
     dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
         + Send
@@ -455,7 +414,6 @@ impl ProbeHostImpl {
         opts.with_activity(&self.rt.engine, vm_id, id)
     }
 
-    /// `onWindowUpdate(acc)`: a probe wrote the account's windows; refresh the panel feed.
     fn notify_window(&self, id: &str, saved: Option<&Map<String, Value>>) {
         let vm_id = saved
             .and_then(|a| a.get("vm_id"))
@@ -566,9 +524,7 @@ impl ProbeHost for ProbeHostImpl {
             .quota
             .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
             .map(|(saved, _)| saved);
-        // The probe's official windows are now persisted: surface a hard rejected/100%
-        // reading to the scheduler so the quota gate stops dispatching until the reset.
-        // Fail-closed: no push for healthy readings (the gate releases at the reset).
+        // Fail-closed: only push hard rejected/100% official readings; healthy gates release at reset.
         push_official_quota_admission(&self.rt.engine, saved.as_ref());
         self.notify_window(id, saved.as_ref());
     }
@@ -1003,8 +959,6 @@ impl ProbeHost for ProbeHostImpl {
     }
 }
 
-// ------------------------------------------------------------------------------------------- monitor
-
 struct MonitorHost {
     usage: std::sync::Weak<Usage>,
 }
@@ -1077,8 +1031,6 @@ impl UsageMonitorHost for MonitorHost {
         };
         let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
         if vm2_schedcfg::codex::is_codex_vm(vm) {
-            // `hasLiveStickyForNode('codex_vm:<id>')`: a pinned Codex slot burns its windows
-            // mid-window, so it needs the same `stale_sec` coverage Claude slots get.
             return u.host.rt.codex_sticky_active(id);
         }
         let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
@@ -1105,10 +1057,6 @@ impl UsageMonitorHost for MonitorHost {
     }
 }
 
-/// The slot as the usage-probe monitor's `listVms` sees it (`summarizeVm`, vm-registry.mjs:171):
-/// a Codex record is overlaid with its `codex_slot_runtime` row first (`mergeVmRuntime`), then
-/// gets its credential presence.
-///
 fn monitor_slot_view(
     project_root: &std::path::Path,
     vm: Value,
@@ -1120,9 +1068,7 @@ fn monitor_slot_view(
     vm
 }
 
-/// `summarizeVm(vm).has_token` / `has_refresh` for a Codex record (the monitor's `listVms` reads
-/// summaries; a raw Codex record keeps its tokens in `codex-credentials.json`, so without this
-/// `isUsageProbeTarget` never selects a GPT slot).
+/// Hydrate Codex token presence from `codex-credentials.json` so usage-probe targeting sees GPT slots.
 fn codex_target_presence(project_root: &std::path::Path, vm: &mut Value) {
     if !vm2_schedcfg::codex::is_codex_vm(vm) {
         return;
@@ -1135,8 +1081,6 @@ fn codex_target_presence(project_root: &std::path::Path, vm: &mut Value) {
     }
 }
 
-/// server.mjs `accountForVm` Codex branch: `{ vm_id, unified: codexUnifiedForUsageProbe(
-/// vm.codex_usage) }` (the summary's `codex_usage` is `buildCodexUsageView(extra || usage)`).
 fn codex_account_for_usage_probe(vm: &Value, now: f64) -> Value {
     let codex = vm.get("codex");
     let extra = codex
@@ -1210,9 +1154,6 @@ mod codex_monitor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The data plane records a dead grant on the `codex_slot_runtime` row only (vm.json keeps
-    /// no `refresh_error`): the monitor's view merges the row, so the revoked slot stops being a
-    /// usage-probe target like Node's `summarizeVm(mergeVmRuntime(vm))`.
     #[test]
     fn codex_slot_revoked_on_its_runtime_row_is_not_a_usage_probe_target() {
         let dir = std::env::temp_dir().join(format!("usage-codex-revoked-{}", std::process::id()));
@@ -1246,8 +1187,6 @@ mod codex_monitor_tests {
         ));
     }
 
-    /// The data plane's per-slot refresh records a reused refresh token as a dead grant on the
-    /// runtime row (`refresh_token_reused`): the slot is no usage-probe target either.
     #[test]
     fn codex_slot_with_a_reused_refresh_token_is_not_a_usage_probe_target() {
         let dir = std::env::temp_dir().join(format!("usage-codex-reused-{}", std::process::id()));
@@ -1281,9 +1220,6 @@ mod codex_monitor_tests {
         ));
     }
 
-    /// P2-4 (#4635 review): `refresh_token_reused` is only a dead-grant marker on Codex slots (the
-    /// data plane's per-slot refresh writes it). Node's `isUsageProbeTarget` does not know the
-    /// code, so a Claude slot whose refresh failed with an error of that name stays a target.
     #[test]
     fn claude_slot_with_a_refresh_token_reused_error_stays_a_usage_probe_target() {
         let claude = json!({
@@ -1302,10 +1238,6 @@ mod codex_monitor_tests {
         ));
     }
 
-    /// P2-4 (#4649 review): the monitor's Codex test must be the slot-kind rule
-    /// (`vm2_sched_helpers::slot::kind::normalize_vm_kind`). An explicit `anthropic` record with a
-    /// leftover empty `codex` block and no `claude` block is Claude (stays a target on
-    /// `refresh_token_reused`); a `kind: codex_vm` record is Codex (excluded).
     #[test]
     fn refresh_token_reused_classification_follows_the_slot_kind_rule() {
         let anthropic = json!({
@@ -1327,8 +1259,6 @@ mod codex_monitor_tests {
         ));
     }
 
-    /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
-    /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
     #[test]
     fn codex_slot_with_a_healthy_runtime_row_stays_a_usage_probe_target() {
         let dir = std::env::temp_dir().join(format!("usage-codex-healthy-{}", std::process::id()));
@@ -1370,8 +1300,6 @@ mod codex_monitor_tests {
         );
     }
 
-    /// A newer reading on the runtime row (passive traffic) is what the monitor's due check
-    /// reads, not the stale vm.json extra.
     #[test]
     fn codex_monitor_view_reads_the_newer_runtime_reading() {
         let vm = json!({
@@ -1406,10 +1334,6 @@ mod codex_monitor_tests {
         );
     }
 
-    /// vm.json holds the newer probe reading (its PG upsert failed after the file write) and its
-    /// 5h window has elapsed; the runtime row is older and still shows a future reset. The monitor
-    /// must judge the newer reading: due for an elapsed window, not `probed_recently` off the
-    /// row's old sample clock.
     #[test]
     fn codex_monitor_judges_a_newer_vm_reading_over_an_older_runtime_row() {
         let vm = json!({
@@ -1478,8 +1402,6 @@ mod codex_monitor_tests {
         assert_eq!(reason, "extra_window_elapsed");
     }
 }
-
-// ------------------------------------------------------------------------------------------- reset cards
 
 pub struct ResetPorts {
     pub rt: Arc<P6Runtime>,
@@ -1633,11 +1555,6 @@ mod official_admission_push_tests {
         engine
     }
 
-    /// The ingest-side bridge is real glue: a persisted rejected probe row must reach the
-    /// engine as a `DataPlane` batch, install the 100% reading on the node keyed by the
-    /// row's `vm_id` binding (not the account UUID), and stay out of the passive sample
-    /// cache (a probe sample would merge back into `unified.headers` and suppress the
-    /// probe itself on every later round).
     #[test]
     fn push_official_quota_admission_installs_blocked_reading() {
         let node_key = "claude_vm:vm-test";
@@ -1648,7 +1565,6 @@ mod official_admission_push_tests {
             "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
             "quota_observed_at": { "official": { "5h": reset_iso } },
         });
-        // Row keyed by the account UUID, carrying the slot binding: production shape.
         let account = json!({
             "id": "acc-uuid-1",
             "vm_id": "vm-test",
@@ -1675,8 +1591,6 @@ mod official_admission_push_tests {
         );
     }
 
-    /// An account keyed by the slot id itself (no `account_uuid`, `vm_id: null`) still
-    /// reaches its node.
     #[test]
     fn push_official_quota_admission_falls_back_to_slot_keyed_account_id() {
         let node_key = "claude_vm:vm-test";
@@ -1702,7 +1616,6 @@ mod official_admission_push_tests {
         assert_eq!(node.quota_util_5h_pct, 100.0);
     }
 
-    /// An account whose bound VM is not configured yields no telemetry and must not panic.
     #[test]
     fn push_official_quota_admission_skips_unconfigured_node() {
         let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());

@@ -72,14 +72,13 @@ pub struct ImageBillingQuote {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageAmount {
-    /// Both amounts are integer multiples of 10^-8 USD.
+    /// Integer multiples of 10^-8 USD.
     pub base: i64,
     pub actual: i64,
     pub units: u32,
     pub requests: u32,
 }
 
-/// Only numerical evidence crosses the persistence boundary.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct ImageTokens {
     pub input: u64,
@@ -203,7 +202,6 @@ impl PriceCatalog {
         self.quote_for_policy(key, key.image_billing.as_ref()?, spec, n, at)
     }
 
-    /// Standard keys pay for the whole response's measured tokens, irrespective of image count.
     pub fn standard_image_cost(
         &self,
         key: &ApiKeyAuthRecord,
@@ -362,8 +360,7 @@ impl ImageBillingQuote {
         i64::try_from(sum.checked_add(500_000)? / 1_000_000).ok()
     }
 
-    /// Only confirmed writes count. A failure is priced only at a fixed price, and
-    /// only after a confirmed image.
+    /// Only confirmed writes count; failures bill only at fixed price and only after a confirmed image.
     pub fn settle(
         &self,
         delivered: u32,
@@ -491,7 +488,6 @@ mod tests {
             let mut u = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":30,"cached_tokens_details":{"cached_text_tokens":10,"cached_image_tokens":20}});
             let q = quote(id, json!({"mode":"actual"}));
             let tokens = ImageTokens::openai(&u).unwrap();
-            // 30*5 + 10*1.25 + 40*8 + 20*2 + 200*30, once per aggregate.
             for (n, cancel) in [(1, false), (4, false), (2, true), (0, true)] {
                 let a = q.settle(n, Some(tokens), cancel).unwrap();
                 assert_eq!((a.base, a.actual), (652250, 782700));

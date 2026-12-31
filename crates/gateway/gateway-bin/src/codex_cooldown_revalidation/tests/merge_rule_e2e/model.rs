@@ -1,6 +1,3 @@
-//! Each seed shuffles enabled steps, including while a lease and another engine's
-//! batch are outstanding. The reference owns only the last value per window and
-//! generation. It never calls the production merge, timestamp or gating rules.
 use super::*;
 use crate::cp_routes::codex_cred_runtime::{
     GatewaySlotCredRuntime,
@@ -123,8 +120,6 @@ async fn generated(
     let mut vm = versioned(initial, seed * 16 + 1);
     vm["id"] = json!(ID);
     write_vm(&root, &vm);
-    // Construct the pre-046 data shape using a passive write without a generation.
-    // The file already has a version. Only the PG row is unversioned.
     let mut legacy = vm.clone();
     legacy["codex"]
         .as_object_mut()
@@ -204,8 +199,6 @@ async fn generated(
     let mut lease = None;
     let mut pending: Option<(Arc<SchedulerEngine>, Vec<CodexRuntimePersistEvent>)> = None;
     let mut step = 0;
-    // Separate draw stream keeps the previous regression seeds replayable. The
-    // auxiliary slot can run while the main slot holds a lease or a stale batch.
     let mut schedule = seed ^ 0x4720;
     let disk_step = 1 + next(&mut schedule) % 25;
     let mixed_step = 1 + next(&mut schedule) % 25;
@@ -230,7 +223,6 @@ async fn generated(
     let implicit_step = 1 + next(&mut implicit) % 25;
     let mut projected = seed ^ 0x4741;
     let projected_step = 1 + next(&mut projected) % 25;
-    // Keep the earlier column-loss replay ahead of the missing-boundary case.
     let mut single = seed ^ 0x4745;
     let single_step = 11 + next(&mut single) % 15;
     let mut drains = seed ^ 0x4760;
@@ -242,8 +234,6 @@ async fn generated(
         interrupted_step,
         evidence_step,
     ] = std::array::from_fn(|_| 1 + next(&mut review) % 25);
-    // Each list is a causal chain. Lists can be suspended at any edge. A lease
-    // remains valid for settlement across replacements, its readings do not.
     let mut chains = vec![
         vec![Header, Full, Release],
         vec![Secondary],
@@ -483,8 +473,6 @@ async fn generated(
             }
             Bind => {
                 let previous = vm2_schedcfg::codex::grant_version(&vm);
-                // Hold an actual full-window event from the unnamed generation
-                // across the refresh, independently of the old-engine queue.
                 stream_frame(
                     &mut stream,
                     json!({"primary":{"window_minutes":300,"used_percent":100}}),
@@ -678,8 +666,6 @@ async fn generated(
                 );
                 assert!(response.is_none() && rx.is_empty());
             }
-            // Independent slots let the primary lease, stream and stale queue
-            // stay in flight while these operations exercise the production paths.
             Race | Clock | Promotion | Recovery | Terminal | Revoked => {
                 let pg = if let Some(db) = db {
                     let _ = db
@@ -715,7 +701,6 @@ async fn generated(
                 } else {
                     "fake-model-import"
                 };
-                // This chain starts at generation one. Give it an independent slot per seed.
                 let disk = late_grant_on(
                     creds.0,
                     creds.1,
@@ -764,8 +749,6 @@ async fn generated_model_segments_are_free_to_interleave() {
     let mut at = CLOCK_T0;
     let pg = fresh_database(at + count * 100000).await;
     let (dir, runtime) = late_grant_fixture().await;
-    // Share the gateway pool across seeds. Each operation still installs the
-    // exact engine on which its own lease was acquired.
     let (refresh_dir, mut refresh) = late_grant_fixture().await;
     for seed in 1..=count {
         generated(

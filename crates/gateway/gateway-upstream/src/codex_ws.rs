@@ -1,24 +1,3 @@
-//! Zero-new-dependency RFC 6455 Codex WebSocket + HTTP SSE hybrid transport (`CodexDirectWsHttpTransport`).
-//!
-//! Built strictly on workspace crates already linked by `gateway-upstream` (`hyper` HTTP/1.1 Upgrade,
-//! `hyper-util`, `tokio-rustls`, `rustls`, `ring` SHA-1 & CSPRNG, `base64`, `reqwest`, `tokio`) so
-//! `Cargo.lock` stays completely untouched.
-//!
-//! Core invariants (aligned with `codex-proxy-rs` & `codex-kernel` v0.5.18):
-//! - **800 ms fast-path budget**: foreground waits at most `fast_path_budget` (default 800 ms) for a
-//!   cold WS handshake; if missed, the background preconnect finishes and parks the healthy socket
-//!   in the idle pool while the foreground immediately falls back to HTTP SSE (`sent == NotSent`).
-//! - **Pooled lifecycle**: 25 s keepalive Ping/Pong, 240 s idle TTL (NOT refreshed by Ping/Pong),
-//!   and 55 min max connection age.
-//! - **Pre-send vs post-send boundary**: HTTP fallback is permitted ONLY when `sent == NotSent` and
-//!   the request is portable (`previous_response_id.is_none()` and `generate != false`). Once the
-//!   `response.create` frame is written (`sent == Sent`), fallback is locked out to prevent duplicate
-//!   upstream submission.
-//! - **Session recovery**: `CodexSessionTransportRecovery` maintains a 5 min WS cooldown, 16,384
-//!   bounded entries, and 8 h idle retention.
-//! - **Cancellation**: zero-dep `CancelToken` propagates downstream disconnect / `response.cancel` /
-//!   `interrupt` into in-flight WS connect, write, and read loops, closing the upstream socket.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -48,29 +27,19 @@ use url::Url;
 use crate::codex_uds::{CodexBodyStream, CodexUpstreamResponse};
 use crate::error::{UpstreamStreamError, UpstreamTransportKind};
 
-/// RFC 6455 §1.3 WebSocket handshake GUID.
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-/// Maximum single reassembled WS message payload (64 MiB, matches codex-kernel image budget).
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-/// Default foreground wait budget before falling back to HTTP SSE while background preconnects.
 pub const DEFAULT_WS_FAST_PATH_BUDGET_MS: u64 = 800;
-/// Default periodic keepalive Ping interval for pooled idle WebSockets.
 pub const DEFAULT_WS_PING_INTERVAL_SECS: u64 = 25;
-/// Default idle TTL for pooled WebSockets (NOT refreshed by Ping/Pong).
 pub const DEFAULT_WS_IDLE_TTL_MS: u64 = 240_000;
-/// Default max lifetime of a single pooled WebSocket (55 minutes).
 pub const DEFAULT_WS_MAX_AGE_MS: u64 = 3_300_000;
-/// Default stream read idle timeout (1200 seconds, same as the kernel `ws_limits.read_idle_ms`).
 pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 1_200_000;
-/// Default graceful drain timeout after sending `response.cancel` on direct WS (5 seconds).
 pub const DEFAULT_WS_CANCEL_DRAIN_MS: u64 = 5_000;
 
-/// Session transport recovery defaults (`codex-proxy-rs/session_transport.rs`).
 pub const WEBSOCKET_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 pub const SESSION_IDLE_RETENTION: Duration = Duration::from_secs(8 * 60 * 60);
 pub const MAX_SESSION_TRANSPORTS: usize = 16_384;
 
-/// Lightweight zero-dependency cancellation token (`tokio::sync::watch`).
 #[derive(Clone, Debug)]
 pub struct CancelToken {
     tx: Arc<watch::Sender<bool>>,
@@ -109,15 +78,12 @@ impl CancelToken {
     }
 }
 
-/// Explicit boundary tracking whether any payload bytes have been written to upstream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpstreamSendState {
     NotSent,
     Sent,
 }
 
-/// Per-session WebSocket failure / cooldown / HTTP fallback recovery state machine
-/// (`codex-proxy-rs/session_transport.rs`: 5m cooldown, 16,384 cap, 8h idle eviction).
 #[derive(Clone, Default)]
 pub struct CodexSessionTransportRecovery {
     sessions: Arc<Mutex<HashMap<String, SessionTransport>>>,
@@ -136,7 +102,7 @@ enum TransportState {
 impl SessionTransport {
     fn expired(&self, now: Instant, fresh_request: bool) -> bool {
         if let TransportState::Cooldown { since, duration } = self.state {
-            // Active HTTP traffic must not extend cooldown; long Retry-After is respected.
+            // Active HTTP traffic must not extend cooldown; long `Retry-After` is respected.
             if now.saturating_duration_since(since) < duration {
                 return false;
             }
@@ -153,7 +119,6 @@ impl CodexSessionTransportRecovery {
         Self::default()
     }
 
-    /// Returns `true` if `key` is currently cooled down or locked to HTTP SSE.
     /// Only a `fresh_request` may expire a finished cooldown and re-probe WebSocket.
     pub fn uses_http(&self, key: &str, fresh_request: bool) -> bool {
         self.uses_http_at(key, fresh_request, Instant::now())
@@ -172,8 +137,6 @@ impl CodexSessionTransportRecovery {
         !matches!(session.state, TransportState::WebSocket { .. })
     }
 
-    /// Records a pre-send WS failure. Returns `true` when failures exhaust `max_retries` and
-    /// enter the 5-minute (or `retry_after`) cooldown window.
     pub fn record_websocket_failure(
         &self,
         key: &str,
@@ -259,7 +222,6 @@ impl CodexSessionTransportRecovery {
     }
 }
 
-/// Configuration for [`WsSessionPool`].
 #[derive(Clone, Copy, Debug)]
 pub struct WsPoolConfig {
     pub fast_path_budget: Duration,
@@ -291,7 +253,6 @@ impl Default for WsPoolConfig {
     }
 }
 
-/// Observable metrics snapshot for Gate 3 / Gate 4 / diagnostics.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct CodexTransportStatsSnapshot {
     pub ws_connect_total: u64,
@@ -315,11 +276,6 @@ struct TransportMetrics {
     cancelled_total: AtomicU64,
 }
 
-// ============================================================================
-// RFC 6455 Minimal Zero-New-Dep Client Codec
-// ============================================================================
-
-/// RFC 6455 opcodes.
 const OP_CONTINUATION: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
 const OP_BINARY: u8 = 0x2;
@@ -358,7 +314,6 @@ impl std::fmt::Display for WsClientError {
 
 impl std::error::Error for WsClientError {}
 
-/// Computes RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key` using `ring`'s SHA-1.
 pub fn compute_ws_accept(sec_websocket_key: &str) -> String {
     let mut preimage = Vec::with_capacity(sec_websocket_key.len() + WS_ACCEPT_GUID.len());
     preimage.extend_from_slice(sec_websocket_key.trim().as_bytes());
@@ -375,7 +330,6 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], WsClientError> {
     Ok(buf)
 }
 
-/// Builds a shared rustls `ClientConfig` loaded from Linux system CA PEM bundles.
 fn shared_tls_client_config() -> Result<Arc<rustls::ClientConfig>, WsClientError> {
     static TLS_CFG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> = LazyLock::new(|| {
         let mut roots = rustls::RootCertStore::empty();
@@ -433,7 +387,6 @@ fn parse_pem_certificates(pem: &str) -> Vec<CertificateDer<'static>> {
     certs
 }
 
-/// Encodes a single client->server RFC 6455 masked frame.
 pub fn encode_client_ws_frame(opcode: u8, payload: &[u8], mask_key: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + payload.len());
     out.push(0x80 | (opcode & 0x0F));
@@ -461,7 +414,6 @@ enum WsMessage {
     Close,
 }
 
-/// Underlying connected RFC 6455 stream (`TokioIo<hyper::upgrade::Upgraded>`).
 struct Rfc6455Client {
     io: TokioIo<hyper::upgrade::Upgraded>,
     closed: bool,
@@ -570,7 +522,7 @@ impl Rfc6455Client {
             let (fin, opcode, payload) = self.read_raw_frame().await?;
             match opcode {
                 OP_PING => {
-                    // RFC 6455 §5.5.2: control frames may be injected mid-fragment; reply Pong immediately.
+                    // RFC 6455 §5.5.2: control frames may arrive mid-fragment; reply Pong immediately.
                     self.send_frame(OP_PONG, &payload).await?;
                 }
                 OP_PONG => {}
@@ -768,15 +720,11 @@ async fn connect_rfc6455(
     ))
 }
 
-// ============================================================================
-// Pooled WebSocket Lifecycle (800ms Fast-Path, 25s Ping/Pong, 240s Idle, 55m Max Age)
-// ============================================================================
-
 struct PooledSocket {
     client: Rfc6455Client,
     resp_headers: HeaderMap,
     created_at: Instant,
-    /// Idle timestamp; intentionally NOT refreshed by Ping/Pong keepalives!
+    /// Intentionally NOT refreshed by Ping/Pong keepalives.
     idle_since: Instant,
     last_ping_at: Instant,
 }
@@ -789,8 +737,6 @@ impl PooledSocket {
     }
 }
 
-/// Pooled RFC 6455 WebSocket manager with 800 ms fast-path budget, background preconnect,
-/// 25 s keepalive Ping, 240 s idle TTL, and 55 min max age.
 #[derive(Clone)]
 pub struct WsSessionPool {
     config: WsPoolConfig,
@@ -883,7 +829,6 @@ impl WsSessionPool {
                         s.client.send_close().await;
                     }
                     for (k, mut s) in to_ping {
-                        // Ping/Pong checks liveness without extending `idle_since`!
                         let ok = timeout(Duration::from_secs(2), s.client.send_ping(b"ka"))
                             .await
                             .is_ok_and(|r| r.is_ok());
@@ -981,8 +926,7 @@ impl WsSessionPool {
         let connect_timeout = self.config.connect_timeout;
         let (tx, rx) = oneshot::channel();
 
-        // Spawn background preconnect so if the foreground misses the 800ms fast-path budget,
-        // the handshake still completes and parks the healthy socket into the idle pool!
+        // Background preconnect continues if foreground misses fast-path budget, parking the socket for reuse.
         tokio::spawn(async move {
             let res = connect_rfc6455(&url_owned, &headers_owned, connect_timeout).await;
             pool.connecting.fetch_sub(1, Ordering::AcqRel);
@@ -1040,12 +984,6 @@ impl WsSessionPool {
     }
 }
 
-// ============================================================================
-// Hybrid WS-first + HTTP SSE Fallback Transport (`CodexDirectWsHttpTransport`)
-// ============================================================================
-
-/// Hybrid direct/mock Codex transport combining RFC 6455 pooled WebSocket + HTTP SSE fallback +
-/// [`CodexSessionTransportRecovery`] + [`CancelToken`].
 #[derive(Clone)]
 pub struct CodexDirectWsHttpTransport {
     pool: WsSessionPool,
@@ -1099,8 +1037,6 @@ impl CodexDirectWsHttpTransport {
         }
     }
 
-    /// Dispatches a `CodexKernelEnvelope` to `base_url` using WS-first with 800ms fast-path budget,
-    /// automatic pre-send HTTP SSE fallback (`sent == NotSent`), 5m cooldown, and `CancelToken`.
     #[expect(
         clippy::too_many_arguments,
         reason = "direct WS/HTTP transport dispatch takes explicit URL, credentials, envelope, timeouts, and cancel token"
@@ -1225,7 +1161,7 @@ impl CodexDirectWsHttpTransport {
         let ws_url = responses_ws_url(base_url).map_err(|e| (UpstreamSendState::NotSent, e))?;
         let ws_headers =
             assemble_codex_outbound_headers(envelope, access_token, chatgpt_account_id, true);
-        // A socket keeps the installation sent at upgrade, even after a slot is reconfigured.
+        // A socket keeps the installation sent at upgrade even after a slot is reconfigured.
         let installation = ws_headers
             .iter()
             .find_map(|(key, value)| (key == "x-codex-installation-id").then_some(value.as_str()))
@@ -1283,12 +1219,10 @@ impl CodexDirectWsHttpTransport {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        // Build `response.create` WS text frame from `envelope.body`.
         let frame_text = build_ws_response_create_frame(envelope)
             .map_err(|e| (UpstreamSendState::NotSent, e))?;
 
-        // CRITICAL BOUNDARY: Once we begin writing `response.create`, send state transitions
-        // to `Sent` and HTTP fallback is strictly locked out!
+        // Once writing `response.create` begins, send state is `Sent` and HTTP fallback is locked out.
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             socket.client.send_close().await;
             return Err((UpstreamSendState::NotSent, WsClientError::Cancelled));
@@ -1296,9 +1230,7 @@ impl CodexDirectWsHttpTransport {
 
         if let Err(err) = socket.client.send_text(&frame_text).await {
             socket.client.send_close().await;
-            // If writing failed on a reused idle socket before upstream received a fresh turn,
-            // treat write failure on reused socket carefully; once write started, mark Sent so we
-            // never risk duplicate submission on ambiguous half-writes.
+            // Once write starts, mark `Sent` so ambiguous half-writes never trigger duplicate submission.
             return Err((UpstreamSendState::Sent, err));
         }
 
@@ -1306,9 +1238,7 @@ impl CodexDirectWsHttpTransport {
 
         let mut resp_headers = socket.resp_headers.clone();
         if reused {
-            // The handshake's quota headers describe the account when the socket opened, not this
-            // turn: replaying them would overwrite fresher readings (#4496). This turn's reading
-            // arrives in-stream as a `codex.rate_limits` frame instead.
+            // Handshake quota headers are stale on reused sockets; fresh readings arrive in-stream as `codex.rate_limits`.
             crate::codex_rate_limits::strip_codex_quota_headers(&mut resp_headers);
             crate::codex_degraded::strip_codex_safety_buffering_headers(&mut resp_headers);
             resp_headers.remove("x-request-id");
@@ -1455,7 +1385,6 @@ impl CodexDirectWsHttpTransport {
                 }
             }
 
-            // The unified stream drops its receiver even when dispatch had no token.
             if !cancel_sent {
                 metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
                 let _ = timeout(
@@ -1606,7 +1535,6 @@ fn spawn_reqwest_channel_stream(
     CodexBodyStream::Channel(rx)
 }
 
-/// Returns `true` for official Codex image quota headers (`codex-kernel/upstream/ops.rs`).
 pub fn is_codex_image_quota_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     let Some(field) = lower
@@ -1680,14 +1608,12 @@ fn build_ws_response_create_frame(envelope: &CodexKernelEnvelope) -> Result<Stri
     }
     for (k, v) in std::mem::take(obj) {
         if k == "stream" {
-            // Responses WS frames omit HTTP `stream` flag; server streams WS events natively.
+            // Responses WS frames omit HTTP `stream`; server streams WS events natively.
             continue;
         }
         frame.insert(k, v);
     }
 
-    // Project HTTP-only Codex turn/lite headers into `client_metadata` on WS frames
-    // (`codex-proxy-rs::project_websocket_request` & `kin-codex-kernel::project_websocket_client_metadata`).
     if envelope.options.as_ref().and_then(|o| o.client_features) != Some(false) {
         let header_non_empty = |name: &str| -> Option<&str> {
             envelope
@@ -1761,7 +1687,6 @@ mod tests {
 
     #[test]
     fn rfc6455_accept_key_matches_standard_vector() {
-        // RFC 6455 §1.3 official test vector.
         assert_eq!(
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
@@ -1773,7 +1698,6 @@ mod tests {
         let rec = CodexSessionTransportRecovery::new();
         let t0 = Instant::now();
         assert!(!rec.uses_http_at("s1", true, t0));
-        // max_retries = 0 -> immediate 5m cooldown
         assert!(rec.record_websocket_failure_at("s1", 0, None, t0));
         assert!(rec.uses_http_at("s1", true, t0 + Duration::from_secs(60)));
         assert!(rec.uses_http_at(
@@ -1781,10 +1705,8 @@ mod tests {
             false,
             t0 + WEBSOCKET_COOLDOWN + Duration::from_secs(1)
         ));
-        // Fresh request after 5m expires cooldown and re-enables WS
         assert!(!rec.uses_http_at("s1", true, t0 + WEBSOCKET_COOLDOWN + Duration::from_secs(1)));
 
-        // Cap enforcement at MAX_SESSION_TRANSPORTS
         for i in 0..(MAX_SESSION_TRANSPORTS + 8) {
             rec.record_websocket_failure_at(&format!("k-{i}"), 0, None, t0);
         }
@@ -1905,7 +1827,6 @@ mod tests {
 
     #[tokio::test]
     async fn ws_pool_reuses_socket_and_falls_back_on_426_and_fast_path_timeout() {
-        // 1) Mock WS server accepting Upgrade, checking openai-beta, serving 2 turns on 1 socket.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let ws_server = tokio::spawn(async move {
@@ -1989,7 +1910,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&b1).contains("turn-1"));
         assert!(String::from_utf8_lossy(&b1).contains("event: response.completed\n"));
 
-        // Yield briefly so reader task parks the socket back into idle pool.
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         let mut r2 = transport
@@ -2006,7 +1926,6 @@ mod tests {
             .unwrap();
         assert_eq!(r2.headers.get("x-codex-transport").unwrap(), "ws-reused");
         assert!(!r2.headers.contains_key("x-request-id"));
-        // #4496: a reused socket must not replay the handshake's stale quota reading.
         assert!(r2.headers.get("x-codex-primary-used-percent").is_none());
         assert!(r2.headers.get("x-codex-credits-has-credits").is_none());
         assert_eq!(r2.headers.get("x-codex-turn-state").unwrap(), "opening");
@@ -2019,7 +1938,6 @@ mod tests {
         assert_eq!(snap.ws_reused_total, 1);
         assert_eq!(snap.http_fallback_total, 0);
 
-        // 2) Mock server returning HTTP 426 on GET Upgrade and 200 SSE on POST HTTP fallback.
         let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
         let fallback_server = tokio::spawn(async move {
@@ -2064,7 +1982,6 @@ mod tests {
         let b_fb = r_fb.body.collect_bounded(65536).await.unwrap();
         assert!(String::from_utf8_lossy(&b_fb).contains("http-1"));
         fallback_server.await.unwrap();
-        // Cooldown is now active for `acct-1\0sess-426`.
         assert!(transport.recovery().uses_http("acct-1\0sess-426", true));
     }
 
@@ -2111,8 +2028,6 @@ mod tests {
                     }
                     let hs_num = ws_hs.fetch_add(1, Ordering::Relaxed) + 1;
                     if hs_num == 1 {
-                        // Delay handshake beyond fast_path_budget (120ms) so turn 1 falls back to HTTP
-                        // while background preconnect finishes and parks this WS socket.
                         tokio::time::sleep(Duration::from_millis(220)).await;
                     }
                     let key = req_str
@@ -2144,7 +2059,6 @@ mod tests {
                                 break;
                             }
                             if txt.contains("trigger-post-send-drop") {
-                                // Drop connection right after accepting request frame (sent == Sent).
                                 break;
                             }
                             if txt.contains("trigger-cancel-midstream") {
@@ -2173,7 +2087,6 @@ mod tests {
         let transport = CodexDirectWsHttpTransport::new(cfg);
         let base = format!("http://{addr}");
 
-        // 1. Fast-path miss (>120ms) -> pre-send HTTP fallback + background preconnect parks WS socket.
         let env1 = sample_envelope("sess-fp");
         let mut r1 = transport
             .dispatch_responses_envelope(
@@ -2191,10 +2104,8 @@ mod tests {
         let b1 = r1.body.collect_bounded(65536).await.unwrap();
         assert!(String::from_utf8_lossy(&b1).contains("resp_http_fastpath"));
 
-        // Wait for background preconnect to park the socket into idle pool.
         tokio::time::sleep(Duration::from_millis(260)).await;
 
-        // 2. Turn 2 on same session reuses parked WS socket!
         let mut r2 = transport
             .dispatch_responses_envelope(
                 &base,
@@ -2212,7 +2123,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&b2).contains("resp_ws_reused"));
         assert!(transport.stats_snapshot().ws_reused_total >= 1);
 
-        // 3. Post-send drop (sent == Sent) MUST lock out HTTP fallback and surface error!
         let mut env_drop = sample_envelope("sess-drop");
         env_drop.body.instructions = Some("trigger-post-send-drop".to_owned());
         let fallbacks_before = transport.stats_snapshot().http_fallback_total;
@@ -2256,7 +2166,6 @@ mod tests {
         );
 
         assert_eq!(transport.stats_snapshot().cancelled_total, 0);
-        // 4. CancelToken cancels in-flight WS stream and transmits response.cancel upstream!
         let mut env_cancel = sample_envelope("sess-cancel");
         env_cancel.body.instructions = Some("trigger-cancel-midstream".to_owned());
         let cancel = CancelToken::new();
@@ -2285,7 +2194,6 @@ mod tests {
         assert_eq!(transport.stats_snapshot().cancelled_total, 1);
         assert_eq!(cancelled_seen.load(Ordering::Relaxed), 1);
 
-        // Dispatch without a token, then drop the receiver while the server is silent.
         let mut stream = transport
             .dispatch_responses_envelope(
                 &base,
@@ -2343,7 +2251,6 @@ mod tests {
                 .is_some_and(|s| s.parse::<u128>().is_ok())
         );
 
-        // Removing x-codex-turn-state from headers strips stale turn-state from client_metadata.
         env.headers.remove("x-codex-turn-state");
         let frame2: Value =
             serde_json::from_str(&build_ws_response_create_frame(&env).unwrap()).unwrap();
@@ -2442,7 +2349,6 @@ mod tests {
         let delta = resp.body.next_chunk().await.unwrap().unwrap();
         assert!(String::from_utf8_lossy(&delta).contains("partial output"));
 
-        // Trigger graceful cancel: upstream replies with `response.incomplete` + real usage.
         cancel.cancel();
 
         let mut drained = String::new();

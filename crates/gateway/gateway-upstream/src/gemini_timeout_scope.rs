@@ -1,38 +1,17 @@
-//! Request-size aware first-byte budget and the internal CRAGGemini `gateway_policy`
-//! (Rust port of `src/lib/gemini/timeout-scope.mjs` + `scheduler.mjs` `gatewayPolicy`).
-//!
-//! Long-context turns routinely need well over a minute before the first byte. The budget grows
-//! with the estimated input size so a slow-but-healthy turn is not cut short, and the same budget
-//! is pushed to the kernel (`gateway_policy.first_byte_timeout_ms`) so vm2api's panel controls the
-//! kernel's own first-byte deadline instead of the kernel default.
-
 use serde_json::{Value, json};
 
-/// Inputs at or below this size keep the configured base deadline.
 pub const ADAPTIVE_FIRST_BYTE_BASE_TOKENS: u64 = 100_000;
-/// Extra first-byte budget per 1k estimated input tokens above the base.
 pub const ADAPTIVE_FIRST_BYTE_MS_PER_1K_TOKENS: u64 = 150;
-/// Upper bound for the adaptive deadline (never lowers a larger configured base).
 pub const ADAPTIVE_FIRST_BYTE_MAX_MS: u64 = 240_000;
 
-/// Older CRAGGemini kernels (`<= 0.6.42`) reject any `gateway_policy.*_ms` above 600_000 with 400,
-/// and newer ones advertise no capability for the wider `100..=3_600_000` range. Every value sent
-/// is therefore capped here; the common 180s-600s range is unaffected. Remove once all kernels in
-/// the fleet accept 3_600_000.
+/// Older CRAGGemini kernels (`<= 0.6.42`) reject `gateway_policy.*_ms > 600_000` with 400.
 pub const GATEWAY_POLICY_COMPAT_MAX_MS: u64 = 600_000;
 pub const GATEWAY_POLICY_MIN_MS: u64 = 100;
-/// The Rust UDS wait outlives the kernel's own first-byte deadline by this much, so the kernel
-/// answers `504 first_byte_timeout` and cancels its turn before the socket is dropped.
+/// Rust UDS wait outlives the kernel's deadline by this grace so the kernel answers 504 and cancels before socket drop.
 pub const KERNEL_FIRST_BYTE_GRACE_MS: u64 = 5_000;
-/// Minimum viable remaining first-byte budget (excluding `KERNEL_FIRST_BYTE_GRACE_MS`) before
-/// launching a Gemini attempt when the configured base budget is at least that large. Prevents
-/// a 55s pre-commit cap from shrinking Attempt 2/3 down to `100ms` and amplifying fake
-/// `504 first_byte_timeout` errors onto healthy accounts.
+/// Minimum viable retry budget to prevent shrinking Attempt 2/3 to ~100ms and causing fake 504s on healthy accounts.
 pub const MIN_RETRY_FIRST_BYTE_MS: u64 = 10_000;
 
-/// Returns `true` on a retry hop when prior attempts already consumed at least `GRACE + MIN_RETRY`
-/// and the remaining pre-commit budget `rem_ms` is too small for another viable Gemini turn.
-/// Attempt 1 and tight-deadline callers/tests (`elapsed_ms < GRACE + MIN_RETRY`) are unaffected.
 pub fn gemini_retry_budget_insufficient(elapsed_ms: u64, rem_ms: u64) -> bool {
     let min_total = KERNEL_FIRST_BYTE_GRACE_MS.saturating_add(MIN_RETRY_FIRST_BYTE_MS);
     elapsed_ms >= min_total && rem_ms < min_total
@@ -72,8 +51,6 @@ fn inline_payload_bytes(mime: &str, base64_len: usize) -> u64 {
     }
 }
 
-/// `estimateGeminiInputTokens(body)`: UTF-8 bytes / 4 over every string in the body, skipping
-/// binary inline media (Gemini `inlineData`, Anthropic base64 `source`, `data:` URLs).
 pub fn estimate_input_tokens(body: &Value) -> u64 {
     let mut bytes: u64 = 0;
     let mut stack: Vec<&Value> = vec![body];
@@ -122,8 +99,6 @@ pub fn estimate_input_tokens(body: &Value) -> u64 {
     bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
-/// Token estimate straight from raw request bytes. Bodies too small to exceed the adaptive base
-/// (bytes / 4 <= base) are not parsed at all.
 pub fn estimate_input_tokens_from_raw(raw: &[u8]) -> u64 {
     if !needs_token_estimate(raw.len()) {
         return 0;
@@ -137,7 +112,6 @@ pub(crate) fn needs_token_estimate(raw_len: usize) -> bool {
     (raw_len as u64) / BYTES_PER_TOKEN > ADAPTIVE_FIRST_BYTE_BASE_TOKENS
 }
 
-/// `adaptiveFirstByteTimeoutMs(baseMs, estimatedInputTokens)`.
 pub fn adaptive_first_byte_timeout_ms(base_ms: u64, estimated_input_tokens: u64) -> u64 {
     if base_ms == 0 || estimated_input_tokens <= ADAPTIVE_FIRST_BYTE_BASE_TOKENS {
         return base_ms;
@@ -166,8 +140,6 @@ fn pool_ms(routing: &Value, key: &str, default_ms: u64) -> u64 {
         .unwrap_or(default_ms)
 }
 
-/// Internal `gateway_policy` for a CRAGGemini envelope, built from the live
-/// `routing.gemini.pool` (never from the inbound request).
 pub fn build_gateway_policy(
     routing: &Value,
     first_byte_timeout_ms: u64,
@@ -180,8 +152,6 @@ pub fn build_gateway_policy(
     })
 }
 
-/// Overwrite `transport_envelope.gateway_policy` with the internal policy. Returns the kernel's
-/// first-byte deadline that was sent.
 pub fn inject_gateway_policy(envelope: Option<&mut Value>, policy: Value) -> Option<u64> {
     let env = envelope?.as_object_mut()?;
     let fb = policy.get("first_byte_timeout_ms").and_then(Value::as_u64);
@@ -198,7 +168,6 @@ mod tests {
         assert_eq!(adaptive_first_byte_timeout_ms(180_000, 50_000), 180_000);
         assert_eq!(adaptive_first_byte_timeout_ms(90_000, 300_000), 120_000);
         assert_eq!(adaptive_first_byte_timeout_ms(90_000, 2_000_000), 240_000);
-        // Never lowers a larger configured base.
         assert_eq!(adaptive_first_byte_timeout_ms(300_000, 2_000_000), 300_000);
     }
 
@@ -233,12 +202,9 @@ mod tests {
 
     #[test]
     fn remaining_budget_guard_prevents_doomed_100ms_retry_without_affecting_tight_tests() {
-        // Production: Attempt 1 burned 50s of 55s cap, leaving 5.03s for Attempt 2.
         assert!(gemini_retry_budget_insufficient(49_963, 5_030));
         assert!(gemini_retry_budget_insufficient(40_000, 14_999));
-        // Healthy remaining budget still proceeds.
         assert!(!gemini_retry_budget_insufficient(40_000, 15_000));
-        // Attempt 1 or tight-deadline callers/tests are unaffected.
         assert!(!gemini_retry_budget_insufficient(0, 150));
         assert!(!gemini_retry_budget_insufficient(300, 150));
     }

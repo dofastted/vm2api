@@ -1,6 +1,3 @@
-//! Unknown COMMIT outcomes and two real processes on one hot key. Only the
-//! test-owned loopback relay disconnects. The PG server and the observing pool
-//! stay untouched, so every assertion reads what PG has really committed.
 use super::topology::{barrier, listen, port};
 use super::*;
 use std::sync::atomic::AtomicUsize;
@@ -9,11 +6,8 @@ use tokio::net::TcpStream;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cut {
-    /// COMMIT never reaches PG, which rolls the transaction back.
     Unsent,
-    /// PG has committed, but the client never sees the reply.
     Unacknowledged,
-    /// The client sees the reply. Its next use of the connection fails.
     NextUse,
 }
 
@@ -21,14 +15,12 @@ enum Cut {
 struct Fault {
     armed: parking_lot::Mutex<Option<(&'static str, Cut)>>,
     fired: AtomicUsize,
-    /// Every connection closes at its next use, and new ones at once.
     down: AtomicBool,
     stick: parking_lot::Mutex<Option<&'static str>>,
     stuck: AtomicUsize,
 }
 
 impl Fault {
-    /// One shot, for the first transaction containing exactly this command tag.
     fn arm(&self, tag: &'static str, cut: Cut) {
         *self.armed.lock() = Some((tag, cut));
     }
@@ -47,8 +39,6 @@ impl Fault {
         self.fired.load(Ordering::SeqCst)
     }
 
-    /// One shot: the connection which sends this SQL stays open, but neither
-    /// this nor anything later gets through. All other connections work.
     fn stick(&self, sql: &'static str) {
         *self.stick.lock() = Some(sql);
     }
@@ -83,7 +73,6 @@ async fn relay(pg: &IsolatedPgSchema) -> (String, Arc<Fault>) {
     let server = listen().await;
     url.set_host(Some("127.0.0.1")).unwrap();
     url.set_port(Some(port(&server))).unwrap();
-    // Plain frames only: the relay has to read command tags.
     url.query_pairs_mut().append_pair("sslmode", "disable");
     let fault = Arc::new(Fault::default());
     let shared = fault.clone();
@@ -91,7 +80,6 @@ async fn relay(pg: &IsolatedPgSchema) -> (String, Arc<Fault>) {
         while let Ok((client, _)) = server.accept().await {
             let (target, fault) = (target.clone(), shared.clone());
             tokio::spawn(async move {
-                // Resets are expected on the connection which is cut.
                 let _ = forward(client, target, &fault).await;
             });
         }
@@ -163,7 +151,6 @@ async fn forward(
 }
 
 fn gateway(url: &str) -> Arc<GatewayAuthStore> {
-    // Same pool size as one gateway in the 5000 RPM acceptance run.
     GatewayAuthStore::new(
         StoreDatabase::Postgres(crate::build_pg_pool(url, 4).unwrap()),
         Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
@@ -174,7 +161,6 @@ fn gateway(url: &str) -> Arc<GatewayAuthStore> {
 async fn set_quota(pg: &IsolatedPgSchema, quota: i64) {
     let db = pg.pool.get().await.unwrap();
     db.batch_execute(LOADER_COLUMNS).await.unwrap();
-    // The ledger table is otherwise created by the first settlement.
     crate::auth::pg::ensure_billing_ops_table_pg(&db, &AtomicBool::new(false))
         .await
         .unwrap();
@@ -185,7 +171,6 @@ async fn set_quota(pg: &IsolatedPgSchema, quota: i64) {
     .unwrap();
 }
 
-/// requests, quota used, tokens, applied operations, holds, armed holds.
 async fn ledger(pg: &IsolatedPgSchema) -> [i64; 6] {
     let row = pg
         .pool
@@ -206,7 +191,6 @@ async fn ledger(pg: &IsolatedPgSchema) -> [i64; 6] {
     std::array::from_fn(|i| row.get(i))
 }
 
-/// Refunds are asynchronous. Wait for the count, then require it to be exact.
 async fn holds_settle_at(pg: &IsolatedPgSchema, expected: usize) {
     let expected = expected as i64;
     let done = tokio::time::timeout(Duration::from_secs(5), async {
@@ -228,8 +212,6 @@ struct Outcomes {
     failed: usize,
 }
 
-/// Every caller registers in its lane before the first writer gets a client,
-/// so batch boundaries only depend on the number of callers.
 async fn burst(auth: &Arc<GatewayAuthStore>, label: &str, callers: usize) -> Outcomes {
     let pool = auth.db.pool();
     let mut busy = Vec::new();
@@ -264,8 +246,6 @@ async fn burst(auth: &Arc<GatewayAuthStore>, label: &str, callers: usize) -> Out
     out
 }
 
-/// A caller may only dispatch when PG holds its unit and its own intent. An
-/// unproven batch fails closed and gives every unit back.
 async fn unknown_batch_commit(quota: usize, callers: usize, first: usize, tags: [&'static str; 2]) {
     let last = quota - first;
     let over = callers - quota;
@@ -288,7 +268,6 @@ async fn unknown_batch_commit(quota: usize, callers: usize, first: usize, tags: 
             "{tag} {cut:?}"
         );
         holds_settle_at(&pg, granted).await;
-        // The remaining units are exact, for this gateway and for a peer.
         let again = burst(&auth, "again", callers - first).await;
         assert_eq!(
             (again.held.len(), again.failed),
@@ -316,7 +295,6 @@ async fn unknown_first_batch_commit_never_grants_or_loses_a_unit() {
 
 #[tokio::test]
 async fn unknown_continued_batch_commit_never_grants_or_loses_a_unit() {
-    // 45 callers are one full batch of 32, then 13 callers for 8 units.
     unknown_batch_commit(40, 45, 32, ["INSERT 0 8", "UPDATE 8"]).await;
 }
 
@@ -343,7 +321,6 @@ async fn stalled_foreign_charge_receipt_frees_the_client_without_charging_again(
         .commit_billing_ops_to_db(&[(op.clone(), delta)], &now_iso(), true)
         .await
         .unwrap();
-    // A peer retired the overlay before the local flusher captured its receipt.
     let message = serde_json::json!({
         "origin": "peer",
         "committed_billing_ops": [["k", op]],
@@ -362,7 +339,6 @@ async fn stalled_foreign_charge_receipt_frees_the_client_without_charging_again(
     assert_eq!(status.available, status.size);
     pool_answers(auth.db.pool()).await;
 
-    // With a responsive connection PG itself should end the blocked read.
     let locker = pg.pool.get().await.unwrap();
     locker
         .batch_execute("BEGIN; LOCK TABLE billing_applied_ops IN ACCESS EXCLUSIVE MODE")
@@ -389,7 +365,6 @@ async fn stalled_foreign_charge_receipt_frees_the_client_without_charging_again(
 
 #[tokio::test]
 async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
-    // UPDATE 1 is the terminal journal, DELETE 1 the accounting transaction.
     for (tag, cut, charged) in [
         ("UPDATE 1", Cut::Unsent, 0),
         ("UPDATE 1", Cut::Unacknowledged, 0),
@@ -406,9 +381,7 @@ async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
         fault.arm(tag, cut);
         let result = held.record_billing_delta(usage()).await;
         assert_eq!(fault.fired(), 1, "{tag} {cut:?}");
-        // Only a confirmed accounting commit may report success.
         assert_eq!(result.is_ok(), cut == Cut::NextUse, "{tag} {cut:?}");
-        // Neither side of an unknown outcome frees the unit.
         assert!(
             peer.reserve_request_quota("k", "retry")
                 .await
@@ -422,7 +395,6 @@ async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
             "{tag} {cut:?}"
         );
         if cut == Cut::NextUse {
-            // The read was repeated on another client, the bill was not.
             let hash = auth.key_snapshots.get("k").map(|r| r.key_hash.to_string());
             assert_eq!(hash.as_deref(), Some("settled"));
         }
@@ -436,7 +408,6 @@ async fn unknown_settlement_commit_or_lost_readback_charges_exactly_once() {
             )
             .await
             .unwrap();
-        // The origin replays its queue while a peer recovers the journal.
         let (replayed, recovered) = tokio::join!(
             held.record_billing_delta_with_stage(usage(), true),
             peer.recover_requests()
@@ -479,7 +450,6 @@ async fn unknown_commit_of_a_shared_batch_charges_every_key_exactly_once() {
             api_key_id: "other".into(),
             ..usage()
         };
-        // The second key joins the batch which the first one starts.
         assert!(other.stage_billing_overlay(&second));
         fault.arm(tag, cut);
         assert!(first.record_billing_delta(usage()).await.is_err());
@@ -506,7 +476,6 @@ async fn unknown_commit_of_a_shared_batch_charges_every_key_exactly_once() {
             [n, charged, 42 * n, n, 2 - n],
             "{tag} {cut:?}"
         );
-        // Unknown is not success, and the same ids settle it either way.
         let (a, b) = tokio::join!(
             first.record_billing_delta_with_stage(usage(), true),
             other.record_billing_delta_with_stage(second, true)
@@ -540,7 +509,6 @@ async fn database_outage_isolates_no_key_and_charges_once_after_it() {
         held.push((hold, delta));
     }
     fault.down.store(true, Ordering::SeqCst);
-    // More failures in a row than it takes to suspect one operation.
     for _ in 0..3 {
         for (hold, delta) in &held {
             let call = hold.record_billing_delta_with_stage(delta.clone(), true);
@@ -568,7 +536,6 @@ async fn database_outage_isolates_no_key_and_charges_once_after_it() {
     assert_eq!(totals, [2, 1, 84, 2, 0]);
     assert_eq!(auth.settlements.backlog.load(Ordering::Acquire), 0);
 
-    // Errors which PG reports, but which no single operation can cause.
     for code in [
         "08006", "0A000", "25006", "25P03", "25P04", "26000", "40001", "40P01", "42501", "42703",
         "53200", "57P01", "58030",
@@ -587,8 +554,6 @@ async fn database_outage_isolates_no_key_and_charges_once_after_it() {
     pg.cleanup().await;
 }
 
-/// A finished request of a gateway which died before it could charge: one due
-/// row per key.
 async fn leave_uncharged(pg: &IsolatedPgSchema, keys: &[&str]) {
     let dead = store(pg);
     let db = pg.pool.get().await.unwrap();
@@ -645,7 +610,6 @@ async fn stuck_recovery_claim_never_returns_its_connection() {
     fault.stick(CLAIM);
     let (stop, flushing) = flusher(&auth);
     fault.until_stuck(1).await;
-    // Past every limit, but before the next round.
     tokio::time::sleep(Duration::from_secs(4)).await;
     pool_answers(auth.db.pool()).await;
     until_charged(&pg, "k", Duration::from_secs(10)).await;
@@ -665,7 +629,6 @@ async fn stuck_recovery_delays_neither_other_charges_nor_the_exit() {
     fault.stick(CLAIM);
     let (stop, flushing) = flusher(&auth);
     fault.until_stuck(1).await;
-    // Without a hold, so only the background flush charges it.
     assert!(auth.stage_billing_overlay(&BillingDelta {
         api_key_id: "other".into(),
         ..usage()
@@ -680,7 +643,6 @@ async fn stuck_recovery_delays_neither_other_charges_nor_the_exit() {
         .await
         .unwrap();
     assert_eq!(charged(&pg, "other").await, [1, 1, 1, 0]);
-    // The claim never reached PG, so the next gateway takes the row over.
     assert_eq!(store(&pg).recover_requests().await.unwrap(), 1);
     assert_eq!(ledger(&pg).await, [1, 1, 21, 1, 0, 0]);
     pg.cleanup().await;
@@ -693,14 +655,12 @@ async fn stuck_recovered_charge_ends_the_round_and_is_repeated_once() {
     leave_uncharged(&pg, &["k", "other"]).await;
     let (url, fault) = relay(&pg).await;
     let auth = gateway(&url);
-    // The accounting transaction of the first row, whichever that is.
     fault.stick("DELETE FROM request_quota_holds h USING due");
     let round = tokio::time::timeout(Duration::from_secs(15), auth.recover_requests())
         .await
         .expect("the recovery never ended");
     assert!(round.is_err());
     assert_eq!(fault.stuck.load(Ordering::SeqCst), 1);
-    // The time of the round is used up, so the second row was not started.
     for key in ["k", "other"] {
         assert_eq!(charged(&pg, key).await, [0, 0, 0, 1], "{key}");
     }
@@ -772,7 +732,6 @@ async fn stuck_key_lookup_is_an_error_and_its_followers_read_again() {
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(second.as_mut().poll(&mut cx).is_pending());
     }
-    // One checkout for both, so the second one shares the stuck read.
     assert_eq!(pool.status().waiting, 1);
     fault.stick("WHERE k.key_hash IN");
     drop(busy);
@@ -784,15 +743,12 @@ async fn stuck_key_lookup_is_an_error_and_its_followers_read_again() {
     assert_eq!(fault.stuck.load(Ordering::SeqCst), 1);
     assert!(matches!(first, Err(StoreError::Database(_))), "{first:?}");
     assert_eq!(second.unwrap().unwrap().id.as_str(), "k");
-    // An unknown answer is not "no such key".
     assert!(!auth.cache.is_neg_cached(&hash));
     pool_answers(pool).await;
     assert!(auth.pending_reads.lock().is_empty());
     pg.cleanup().await;
 }
 
-/// A request without a bill ends while PG is away, for longer than its own
-/// attempts to give the unit back.
 async fn refund_during_outage(auth: &Arc<GatewayAuthStore>, fault: &Fault, outage: Duration) {
     let held = auth.reserve_request_quota("k", "a").await.unwrap().unwrap();
     fault.down.store(true, Ordering::SeqCst);
@@ -844,8 +800,6 @@ const QUOTA: i64 = 60;
 const ROUNDS: u8 = 3;
 const CALLERS: u64 = 40;
 
-/// Offers more than the whole quota per round pair: some callers disconnect in
-/// flight, some refund a granted unit, some report their completion twice.
 async fn contend(url: &str, mut peer: TcpStream) -> (i64, i64) {
     let auth = gateway(url);
     let (mut settled, mut failed) = (0, 0);
@@ -886,8 +840,6 @@ async fn contend(url: &str, mut peer: TcpStream) -> (i64, i64) {
             failed += f;
         }
     }
-    // A detached reservation owns a client until PG has resolved it. With all
-    // clients here and no row left, nothing of this process is outstanding.
     loop {
         let mut all = Vec::new();
         for _ in 0..auth.db.pool().status().max_size {
@@ -935,7 +887,6 @@ async fn two_processes_share_one_hot_key_to_the_last_unit() {
         .spawn()
         .unwrap();
     let watch = async {
-        // One statement is one snapshot: used plus held is the spent quota.
         let db = pg.pool.get().await.unwrap();
         loop {
             let spent: i64 = db
@@ -983,7 +934,6 @@ async fn two_processes_share_one_hot_key_to_the_last_unit() {
     eprintln!("hot key own={own:?} peer={other:?} peak={peak:?} quota={QUOTA}");
     assert!(own.0 > 0 && other.0 > 0, "both processes must win units");
     assert_eq!(ledger(&pg).await, [total, total, 42 * total, total, 0, 0]);
-    // Cancelled, refunded and failed callers cost nothing: the rest is there.
     let auth = store(&pg);
     let mut rest = Vec::new();
     while let Some(hold) = auth.reserve_request_quota("k", "rest").await.unwrap() {

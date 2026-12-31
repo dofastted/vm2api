@@ -2,8 +2,6 @@ use deadpool_postgres::Transaction;
 pub use scheduler_proto::CodexGrant;
 use tokio_postgres::Error;
 
-/// Keep the reason and deadline inseparable from their grant even after a
-/// seven-column writer has updated the compatibility fields during rollout.
 pub const ACTIVE_PENALTIES: &str = "SELECT node_type,node_id,model_scope,
     COALESCE(codex_penalty->>'reason',reason) AS reason,
     COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms) AS cooldown_until_ms,
@@ -12,8 +10,7 @@ pub const ACTIVE_PENALTIES: &str = "SELECT node_type,node_id,model_scope,
     FROM scheduler_node_penalties
     WHERE COALESCE((codex_penalty->>'cooldown_until_ms')::bigint,cooldown_until_ms)>$1";
 
-/// Serialize even an absent row. Quota, authorization errors, and penalties share
-/// the fence, so a waiter with an old topology cannot resurrect a retired grant.
+/// Advisory-lock even absent rows so stale topology waiters cannot resurrect a retired grant.
 pub async fn claim_codex_grant(
     tx: &Transaction<'_>,
     id: &str,
@@ -22,7 +19,6 @@ pub async fn claim_codex_grant(
     claim(tx, id, grant, true).await
 }
 
-/// An explicit replacement retires even an unversioned row for the same account.
 pub async fn replace_codex_grant(
     tx: &Transaction<'_>,
     id: &str,
@@ -31,10 +27,7 @@ pub async fn replace_codex_grant(
     claim(tx, id, grant, false).await
 }
 
-/// Called under the revision fence, before a first writer can discard evidence
-/// of the old owner. Partial stores (including quota-only tools) may lack either
-/// scheduler table. Keep the original penalty snapshot when completing a
-/// versioned fallback, even if a legacy writer changed compatibility columns.
+/// Must run under the revision fence before first writer overwrites old owner evidence.
 pub async fn adopt_legacy_state(tx: &Transaction<'_>, id: &str, owner: &str) -> Result<(), Error> {
     let tables = tx.query_one("SELECT
         EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('scheduler_node_penalties') AND attname='codex_penalty' AND NOT attisdropped),
@@ -94,8 +87,7 @@ async fn claim(
             return Ok(row.get(2));
         }
     }
-    // This is the first writer for this generation. A later replacement notification
-    // for the same generation must preserve any row already committed by this writer.
+    // First writer for this generation; later replacement notifications must preserve committed rows.
     let mut revision = 0_i64;
     let mut previous = held.as_ref().map(|row| row.get::<_, String>(3));
     if let Some(runtime) = tx
@@ -109,8 +101,6 @@ async fn claim(
         let extra = runtime
             .get::<_, Option<String>>(0)
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        // 013 may have only the dedicated column. Contradictory metadata
-        // fences unassigned P/H, but cannot disown a marked quota window.
         let column = runtime
             .get::<_, Option<&str>>(1)
             .map(str::trim)
@@ -172,12 +162,8 @@ async fn claim(
     let Some(version) = version else {
         return Ok(true);
     };
-    // With no contradictory owner, the first observed topology takes over the
-    // slot-level restriction. A real replacement retires the old grant instead.
     let owner = previous.unwrap_or_else(|| {
         if !adopt_legacy && !grant.account_key.is_empty() {
-            // Both credential and package replacements carry a slot key even
-            // before account discovery. Only legacy unscoped DTOs lack a key.
             return serde_json::json!({"account_key": format!("codex_vm:{id}"), "version": null})
                 .to_string();
         }

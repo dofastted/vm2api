@@ -259,7 +259,6 @@ async fn codex_catalog_is_additive_and_preserves_filtered_order() {
 async fn codex_discovery_respects_key_pool_and_policy_and_image_only_scope() {
     let fixture = catalog_fixture();
     let scoped = catalog_get(&fixture, "scoped", "/models?limit=1&client_version=dev").await;
-    // Only the pool excludes b, only the key excludes c, and both allow the disabled id.
     assert_eq!(scoped["data"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["models"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["models"][0]["slug"], "gpt-a");
@@ -343,7 +342,6 @@ fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansio
     let claude = vec![json!({ "id": "claude-sonnet-4-6" })];
     let gemini = vec![json!({ "id": "gemini-2.5-flash" })];
 
-    // Third-party OpenAI-protocol endpoint MUST NOT expand full GPT public models.
     let third_party = make_endpoint(
         "relay-1",
         "https://relay.example.com/v1",
@@ -358,7 +356,6 @@ fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansio
     let ids_forced = model_ids_for_api_endpoint(&third_party, &claude, &gpt_public, &gemini, true);
     assert_eq!(ids_forced, vec!["acme/deepseek-v3"]);
 
-    // Official OpenAI endpoint DOES expand full GPT public models (including -fast) with prefix.
     let official_openai = make_endpoint(
         "official-oai",
         "https://api.openai.com/v1",
@@ -378,7 +375,6 @@ fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansio
         ]
     );
 
-    // `build_api_endpoints_catalog` honors endpoint pins & merges for `backend === 'all'`.
     let eps = vec![third_party, official_openai];
     let pin = vec![CompactString::const_new("api_endpoint:relay-1")];
     let pinned_cat = build_api_endpoints_catalog(

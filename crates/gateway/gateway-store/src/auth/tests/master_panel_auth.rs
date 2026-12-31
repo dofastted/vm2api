@@ -63,7 +63,6 @@ async fn master_key_and_panel_session_auth_parity() {
         },
     );
 
-    // 1) Master key constant-time verification (synthetic, zero DB hit)
     let master = auth
         .authenticate_api_key("sk-master-super-secret")
         .await
@@ -73,7 +72,6 @@ async fn master_key_and_panel_session_auth_parity() {
     assert_eq!(master.role.as_str(), "master");
     assert_eq!(master.status.as_str(), "active");
 
-    // 2) Pure offline checks: legacy file dual-read + F01 resolve_active_panel_session_subject
     let alice_entry = auth
         .lookup_legacy_panel_session_file(&sha256_hex(admin_tok.as_bytes()), now_ms)
         .expect("legacy file lookup must load active hashed entry");
@@ -90,7 +88,6 @@ async fn master_key_and_panel_session_auth_parity() {
         username: "admin".to_owned(),
         password_configured: true,
     };
-    // Deleted user (rec=None) fails closed unless matching live env-admin without bound id.
     assert!(resolve_active_panel_session_subject(&alice_entry, None, &live_env_admin).is_none());
     let env_entry = PanelSessionEntry {
         user: "admin".to_owned(),
@@ -107,7 +104,6 @@ async fn master_key_and_panel_session_auth_parity() {
             role: "admin".to_owned(),
         })
     );
-    // Bound user_id blocks env-admin fallback AND blocks recreated user with different id.
     let bound_env = PanelSessionEntry {
         user_id: Some(serde_json::json!("u_old")),
         ..env_entry.clone()
@@ -122,7 +118,6 @@ async fn master_key_and_panel_session_auth_parity() {
         resolve_active_panel_session_subject(&bound_env, Some(&recreated), &live_env_admin)
             .is_none()
     );
-    // Disabled DB user is rejected even when username matches configured env-admin.
     let disabled_admin = PanelUserRow {
         id: "u_admin".to_owned(),
         role: Some("admin".to_owned()),
@@ -132,7 +127,6 @@ async fn master_key_and_panel_session_auth_parity() {
         resolve_active_panel_session_subject(&env_entry, Some(&disabled_admin), &live_env_admin)
             .is_none()
     );
-    // Authoritative DB role overrides stale session role (demoted admin -> user).
     let demoted = PanelUserRow {
         id: "u_alice".to_owned(),
         role: Some("user".to_owned()),
@@ -145,7 +139,6 @@ async fn master_key_and_panel_session_auth_parity() {
             role: "user".to_owned(),
         })
     );
-    // buyer.id acts as bound_id when user_id is absent.
     let buyer_entry = PanelSessionEntry {
         user: "bob".to_owned(),
         role: Some("user".to_owned()),
@@ -163,7 +156,6 @@ async fn master_key_and_panel_session_auth_parity() {
             .is_none()
     );
 
-    // 3) Full async authenticate_api_key against live PG (when VM2API_TEST_PG_URL is set)
     if pg.is_some() {
         let panel_admin = auth
             .authenticate_api_key(admin_tok)
@@ -210,7 +202,6 @@ async fn master_key_and_panel_session_auth_parity() {
         .unwrap();
     }
 
-    // 4) Synthetic keys must never enqueue billing deltas into api_keys table
     auth.record_billing_delta(BillingDelta {
         api_key_id: master.id.clone(),
         requests: 1,

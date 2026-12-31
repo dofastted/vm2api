@@ -1,14 +1,3 @@
-//! #4016: passive Anthropic quota windows from the Rust dataplane reach the account book, PG and
-//! the panel.
-//!
-//! - [`ingest_passive`]: one `anthropic-ratelimit-unified-*` snapshot → `AccountQuotaBook`
-//!   (`ingestHeaders`), queued on `QuotaFlusher` and announced on the [`QuotaFeed`];
-//! - [`QuotaFeed`]: port of `createQuotaFeed` (`pool-seat-stream.mjs:17`): window updates are
-//!   coalesced for one second, read back through `quotaFromAccount`, de-duplicated per slot and
-//!   pushed as `event: quota` on `/api/panel/pool/stream`; the VM list cache is invalidated;
-//! - [`seed_scheduler_from_accounts`]: after a restart, persisted windows re-enter the scheduler
-//!   gate (the control plane omits dynamic quota while Rust owns Anthropic).
-
 use crate::cp_wire::p6r::P6Runtime;
 use compact_str::CompactString;
 use parking_lot::Mutex;
@@ -26,7 +15,6 @@ fn now_ms() -> f64 {
     vm2_jscompat::time::now_millis()
 }
 
-/// The `event: quota` row of one Claude slot (`quotaFeed.update`'s projection).
 pub fn quota_delta(quota: &Value) -> Value {
     let mut row = Map::new();
     for key in ["5h", "7d", "7d_oi"] {
@@ -39,27 +27,21 @@ pub fn quota_delta(quota: &Value) -> Value {
     Value::Object(row)
 }
 
-/// Where the feed reads a slot's current quota view from.
 pub trait QuotaFeedSource: Send + Sync {
-    /// The quota view of `vm_id`, `None` when the slot is gone, is Codex, or no longer binds the
-    /// account the update came from.
     fn quota_for(&self, vm_id: &str, account_id: &str) -> Option<Value>;
 }
 
-/// Where the coalesced changes go.
 pub trait QuotaFeedSink: Send + Sync {
     fn publish(&self, changes: &Map<String, Value>);
 }
 
 #[derive(Default)]
 struct FeedState {
-    /// vm id → account id of the latest update in this window.
     pending: HashMap<String, String>,
     last: HashMap<String, String>,
     armed: bool,
 }
 
-/// `createQuotaFeed(invalidate, 1000)`.
 pub struct QuotaFeed {
     source: Arc<dyn QuotaFeedSource>,
     sink: OnceLock<Arc<dyn QuotaFeedSink>>,
@@ -81,12 +63,10 @@ impl QuotaFeed {
         })
     }
 
-    /// The panel exists only after the account book: attach its stream hub once built.
     pub fn attach(&self, sink: Arc<dyn QuotaFeedSink>) {
         let _ = self.sink.set(sink);
     }
 
-    /// `quotaFeed.update(id, read)`: remember the slot and arm the one-shot flush timer.
     pub fn update(self: &Arc<Self>, vm_id: &str, account_id: &str) {
         if vm_id.is_empty() || self.sink.get().is_none() {
             return;
@@ -110,7 +90,6 @@ impl QuotaFeed {
         });
     }
 
-    /// The timer body: read every pending slot, keep the ones whose projection changed, publish.
     pub fn flush(&self) -> Map<String, Value> {
         let pending = {
             let mut st = self.state.lock();
@@ -145,7 +124,6 @@ impl QuotaFeed {
     }
 }
 
-/// The production source: slot record + hot account row → `quotaFromAccount`.
 pub struct RuntimeQuotaSource {
     pub rt: Arc<P6Runtime>,
 }
@@ -171,8 +149,6 @@ impl QuotaFeedSource for RuntimeQuotaSource {
     }
 }
 
-/// The production sink: `event: quota` on the pool stream + VM list marked stale (the pool stream
-/// already pushes the new windows; the list refreshes in the background on the next read).
 pub struct PanelQuotaSink {
     pub panel: vm2_panel::PanelState,
 }
@@ -186,9 +162,6 @@ impl QuotaFeedSink for PanelQuotaSink {
     }
 }
 
-/// Apply one passive snapshot: ensure the account row (the first inference can precede the
-/// account insert), merge it under the book lock, queue it for PG and announce it to the panel.
-/// Returns the saved row when a window changed.
 pub fn ingest_passive(
     rt: &P6Runtime,
     ev: &gateway_upstream::AnthropicQuotaPersistEvent,
@@ -203,8 +176,7 @@ pub fn ingest_passive(
     Some(saved)
 }
 
-/// Matches `NO_RESET_REJECT_HOLD_MS` in `vm2-sched-helpers::panel::slots::quota`: the 30-minute
-/// bounded hold for a persisted rejected window lacking a valid upstream reset timestamp.
+/// Must match `NO_RESET_REJECT_HOLD_MS` in `vm2-sched-helpers::panel::slots::quota`.
 const SEED_NO_RESET_REJECT_HOLD_MS: f64 = 30.0 * 60_000.0;
 
 fn parse_persisted_ts_ms(v: Option<&Value>) -> Option<f64> {
@@ -236,11 +208,6 @@ fn persisted_no_reset_hold_until_ms(unified: Option<&Value>, key: &str) -> Optio
     Some(recorded_ms + SEED_NO_RESET_REJECT_HOLD_MS)
 }
 
-/// Resolve `(util_pct, fallback_expires_at_ms)` for a seeded window on restart:
-/// - If a real future `reset_ms` is present, keep `util_pct` and return `fallback = None`.
-/// - If `reset_ms` is absent and `util_pct >= 100.0` (a reset-less rejected reading), compute the
-///   remaining bounded hold from persisted timestamps; if still in the future, pass it as
-///   `fallback_expires_at_ms`, and if already expired before restart, drop the stale 100% to `0.0`.
 fn resolve_seeded_window_bounds(
     unified: Option<&Value>,
     key: &str,
@@ -257,13 +224,8 @@ fn resolve_seeded_window_bounds(
     }
 }
 
-/// Restart: push each persisted Claude window back into the scheduler so a slot whose stored
-/// 5h / 7d / 7d_oi window is exhausted stays gated until its real reset or remaining bounded
-/// no-reset hold expires (or fresh traffic/probe says otherwise). Runs only while the Rust
-/// dataplane owns Anthropic (otherwise the control-plane telemetry carries these fields). Marked
-/// `quota_official_probe`, meaning "not a passive response observation": the reading must stay out
-/// of the passive sample cache, or `merge_passive_windows` would stamp it with the boot time and
-/// let it outrank the persisted header windows it came from.
+/// Re-seed persisted Claude windows on restart; mark `quota_official_probe` so
+/// `merge_passive_windows` does not stamp them with boot time and outrank newer headers.
 pub fn seed_scheduler_from_accounts(
     engine: &SchedulerEngine,
     accounts: impl IntoIterator<Item = Map<String, Value>>,
@@ -292,7 +254,6 @@ pub fn seed_scheduler_from_accounts(
         let Some(node) = snapshot.get_node(&node_key) else {
             continue;
         };
-        // Only the account the slot currently binds owns its gate.
         let account = acc.get("account_id").and_then(Value::as_str).unwrap_or("");
         if let Some(key) = node.account_session_key.as_deref()
             && key != account

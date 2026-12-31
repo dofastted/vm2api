@@ -1,6 +1,3 @@
-//! `kin-gateway migration-guard` against a live PostgreSQL: the exit code is what `bg-deploy.sh`
-//! reads to choose between a blue/green switch (0) and a stop-the-service restart (3).
-
 use gateway_store::build_pg_pool;
 use serde_json::Value;
 use std::fs;
@@ -11,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gateway_store::test_pg_url;
 
-/// A schema holding `api_keys` with 15 rows, and a project root for the migration files.
 struct Fixture {
     base_url: String,
     schema: String,
@@ -104,7 +100,6 @@ async fn migration_guard_separates_blue_green_from_downtime_on_live_postgres() {
     assert_eq!(code, 0, "blue/green: {verdict}");
     assert_eq!(verdict["additive"], true, "{verdict}");
 
-    // Same file, but the table is now over the index limit.
     let (code, verdict) = pg.guard("900_add.sql", additive, "5");
     assert_eq!(code, 3, "over the row limit: {verdict}");
     assert!(
@@ -121,7 +116,6 @@ async fn migration_guard_separates_blue_green_from_downtime_on_live_postgres() {
     );
     assert_eq!(code, 3, "destructive DDL needs downtime: {verdict}");
 
-    // IF NOT EXISTS on a table the database already has must not make it count as new.
     let (code, verdict) = pg.guard(
         "902_unique.sql",
         "CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY);\n\

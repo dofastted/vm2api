@@ -55,7 +55,6 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
-/// The pool-busy `429` in `proto`'s error envelope.
 pub(crate) fn pool_busy_response(proto: WireProtocol, retry_after_sec: u64) -> Response {
     let canonical = gateway_upstream::pool_busy_canonical();
     let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
@@ -65,8 +64,6 @@ pub(crate) fn pool_busy_response(proto: WireProtocol, retry_after_sec: u64) -> R
     resp
 }
 
-/// Context for one structured `warn!` per pre-commit failure in [`handle_unified_http_inner`].
-/// The original ingress clock includes time spent uploading, even when the dispatch clock pauses.
 struct PreCommitFailureLog<'a> {
     request_id: &'a str,
     path: String,
@@ -98,8 +95,7 @@ impl PreCommitFailureLog<'_> {
         (status, code, reason): (u16, &'static str, &'static str),
     ) {
         self.emit("reading_body", code);
-        // Only credential inspection can establish ownership. Never persist a presented token,
-        // partial body, query string or error text supplied by the client.
+        // Never persist unauthenticated tokens, partial bodies, query strings, or client-supplied error text.
         let Some(key) = key else { return };
         let log = gateway_upstream::resolve_request_log(&dp.fleet_store.routing(), &parts.headers);
         if log.is_off() {
@@ -138,8 +134,6 @@ impl PreCommitFailureLog<'_> {
     }
 }
 
-// A 10 MiB upload at 26 KiB/s needs almost seven minutes. Limit both silence and
-// total occupancy, and only grant extra time for wire bytes already received.
 const MAX_UPLOAD_TIME: Duration = Duration::from_secs(600);
 const UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 
@@ -233,8 +227,6 @@ pub(crate) fn body_read_error_response(
     }
 }
 
-/// Response extension set on the fallback answer of [`answer_unhandled`]:
-/// [`stamp_dataplane_response`] adds neither `x-request-id` nor `error.request_id` to it.
 #[derive(Clone, Copy)]
 struct UnstampedResponse;
 
@@ -243,9 +235,6 @@ pub(crate) fn mark_unstamped(mut resp: Response) -> Response {
     resp
 }
 
-/// Resolve per-request correlation ID matching Node `newRequestId` SSOT (`src/lib/admin/request-log.mjs`):
-/// adopt trimmed inbound `x-request-id` when non-empty, visible ASCII and `<= 128` bytes (Node counts
-/// UTF-16 units, identical for ASCII); otherwise generate a canonical lowercase RFC 4122 UUID v4.
 pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
     if let Some(incoming) = headers
         .get("x-request-id")
@@ -258,8 +247,6 @@ pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
     CompactString::from(uuid::Uuid::new_v4().to_string())
 }
 
-/// Keep client-facing correlation separate from the immutable identity used
-/// by scheduling, cancellation, quota and PG logs. Internal retries keep it.
 pub(crate) struct IngressIdentity {
     pub(crate) id: CompactString,
     correlation: CompactString,
@@ -282,8 +269,7 @@ impl IngressIdentity {
             return response;
         }
         if let Ok(id) = HeaderValue::from_str(&self.id) {
-            // The agent transport can echo the server id. Restore the public
-            // correlation header without overwriting a provider's own id.
+            // Strip echoed internal server id so client correlation is restored without clobbering a provider's id.
             if self.correlation != self.id && response.headers().get("x-request-id") == Some(&id) {
                 response.headers_mut().remove("x-request-id");
             }
@@ -293,16 +279,8 @@ impl IngressIdentity {
     }
 }
 
-/// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
 const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
 
-/// Stamp `x-request-id` on Rust dataplane HTTP responses (`src/lib/http/respond.mjs` SSOT),
-/// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
-///
-/// This is the single place the id is attached: handlers render errors without knowing the
-/// request id, and the entry wrappers call this once on the way out. Fallback answers
-/// ([`mark_unstamped`]) are left as they are. Only bodies whose size is known up
-/// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
 pub(crate) async fn stamp_dataplane_response(
     mut resp: Response,
     proto: Option<WireProtocol>,
@@ -413,8 +391,6 @@ async fn handle_unified_http_inner(
             .get::<super::CredentialTiming>()
             .copied()
             .unwrap_or_default();
-        // This event runs after credential policy. Keep the router clock
-        // separate so delayed auth isn't counted as socket backlog.
         let route_to_http_us = req
             .extensions()
             .get::<super::IngressStart>()
@@ -447,7 +423,6 @@ async fn handle_unified_http_inner(
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
     let diag_deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, true);
-    // Credential inspection is part of the existing shared pre-commit budget.
     let super::IngressStart(ingress_started_at, ingress_started_tokio) = req
         .extensions()
         .get::<super::IngressStart>()
@@ -481,7 +456,6 @@ async fn handle_unified_http_inner(
         ingress_started_at,
     };
 
-    // Only a verified master pin gets the longer diagnostics idle and pre-commit budgets.
     let mut pre_auth_deadline_ms = ordinary_deadline_ms;
     let mut pre_auth_deadline = ordinary_deadline;
     let mut pre_verified_api_key = parts.extensions.get::<ApiKeyAuthRecord>().cloned();
@@ -561,8 +535,7 @@ async fn handle_unified_http_inner(
 
     let watch =
         crate::image_transport::GatewayConnection::defer_eof(parts.version, &parts.extensions);
-    // Pause only for wire I/O. Keep credential lookup, decoding, admission and the runner's
-    // own per-model deadline on the same budget. Image generation keeps its original total cap.
+    // Pause budget only for upload wire I/O; image generation keeps its original total cap.
     let upload_elapsed = upload_started.elapsed();
     let budget_start = ingress_started_tokio + upload_elapsed;
     let budget_start_std = ingress_started_at + upload_started_std.elapsed();
@@ -648,12 +621,9 @@ async fn handle_unified_http_inner(
     if keepalive_plan.is_some() {
         drop(watch);
     } else if let Some(watch) = &watch {
-        // Keep exec owned by Hyper. A transport error drops admission, the
-        // scheduler lease and ClientCancelDropGuard together, even pre-commit.
+        // Keep exec owned by Hyper so transport disconnect drops admission, lease, and cancel guard together.
         watch.watch_disconnect();
     }
-    // With pre-first-byte keepalive the client is never silent, so the 55s silent cap does not
-    // apply; the runner narrows this outer bound per model family (Gemini first-byte budget).
     let ingress_deadline_ms = if keepalive_plan.is_some() {
         ingress.keepalive_deadline_ms(&eff_cfg, &routing_snap.raw)
     } else {
@@ -665,14 +635,8 @@ async fn handle_unified_http_inner(
     let req_deadline = budget_start + std::time::Duration::from_millis(ingress_deadline_ms);
     let req_deadline_std = budget_start_std + std::time::Duration::from_millis(ingress_deadline_ms);
 
-    // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
-
-    // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
-    // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
-    // in `FailoverRunner::execute_unified` (SSOT).
     let api_key = &ingress.context().api_key;
 
-    // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let inflight = Arc::new(inflight);
     tracing::debug!(target: "gateway_dispatch::conc_start", request_id = %req_id);
     let conc_permit = if tokio::time::Instant::now() >= req_deadline {
@@ -705,8 +669,6 @@ async fn handle_unified_http_inner(
         .await
         {
             Ok(Ok(permit)) => {
-                // This permit has its own token. An earlier combined admission
-                // was refused, voided or never sent. Record which one is live.
                 if tracing::enabled!(target: "gateway_dispatch::permit_fallback", tracing::Level::DEBUG)
                 {
                     let lease_digest = gateway_store::sha256_hex(permit.slot_token.as_bytes());
@@ -752,9 +714,6 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
-    // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
-    // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
-    // and render the result back in the caller's protocol (non-streaming JSON or SSE).
     if matches!(
         endpoint_kind,
         InboundEndpointKind::OpenAiChatCompletions | InboundEndpointKind::OpenAiResponsesHttp
@@ -844,8 +803,7 @@ async fn handle_unified_http_inner(
             )
             .await
     };
-    // Scope the execution future itself so the keepalive task also passes
-    // admission ownership to its board grants, even on an early disconnect.
+    // Scope admission ownership to exec so keepalive tasks transfer it even on early disconnect.
     let (conc_permit, exec) = crate::execution::with_admission(conc_permit, exec);
     let result = match keepalive_plan {
         None => exec.await,
@@ -875,7 +833,6 @@ async fn handle_unified_http_inner(
                     );
                 }
                 PreCommitRace::Committed(rx) => {
-                    // A committed 200 stream keeps its RPM reservation, like any streamed reply.
                     return committed_sse_response(rx, inflight, conc_permit);
                 }
             }
@@ -936,7 +893,6 @@ async fn handle_unified_http_inner(
     }
 }
 
-/// Maps a unified-dataplane error to the client error (and optional `Retry-After` seconds).
 fn unified_error_canonical(
     dp: &GatewayDataPlane,
     pool_binding_mode: PoolBindingMode,
@@ -960,8 +916,6 @@ fn unified_error_canonical(
             None,
         ),
         GatewayError::Schedule(sched_err) => {
-            // Panel diagnostics keep the raw scheduler error. A strict Google AI Plan pool keeps
-            // its configuration hint below.
             if !panel_diagnostics
                 && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
                 && !(is_explicit_gap
@@ -1034,8 +988,6 @@ fn unified_error_canonical(
     }
 }
 
-/// Pure status/code mapping for non-scheduler `GatewayError` variants so timeouts return 504,
-/// store/queue saturation returns 503, and genuine upstream transport errors remain 502.
 pub(crate) fn gateway_error_to_canonical(err: GatewayError) -> CanonicalStreamError {
     match err {
         GatewayError::UpstreamTimeout(msg) => {
@@ -1071,7 +1023,6 @@ pub(crate) fn gateway_error_to_canonical(err: GatewayError) -> CanonicalStreamEr
     }
 }
 
-/// Everything needed to turn a late unified outcome into SSE once keepalive committed `200`.
 struct PreCommitErrorCtx {
     dp: GatewayDataPlane,
     proto: WireProtocol,
@@ -1157,8 +1108,6 @@ impl PreCommitErrorCtx {
     }
 }
 
-/// Recovers the canonical error from a rendered JSON error response so it can be re-encoded as
-/// the inbound protocol's SSE error event with the same status and code.
 pub(crate) fn canonical_from_rendered(
     proto: WireProtocol,
     rendered: &gateway_proto::wire::RenderedClientResponse,
@@ -1189,21 +1138,16 @@ pub(crate) fn canonical_from_rendered(
     }
 }
 
-/// Rest of a pre-first-byte keepalive stream once the unified task finished.
 pub(crate) enum PreCommitTail {
     Stream(tokio::sync::mpsc::Receiver<Bytes>),
     Bytes(Bytes),
 }
 
 pub(crate) enum PreCommitRace<T> {
-    /// The task finished before the keepalive delay: answer with its real HTTP status.
     Early(Result<T, tokio::task::JoinError>),
-    /// `200 text/event-stream` committed; heartbeats then the tail flow through this channel.
     Committed(tokio::sync::mpsc::Receiver<Bytes>),
 }
 
-/// Aborts the spawned unified task when dropped, so a client disconnect drops the
-/// `execute_unified` future (its `ClientCancelDropGuard` releases the scheduler lease).
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -1212,10 +1156,6 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Node `createDownstreamKeepalive().armAfter(delay)` for the Rust unified path: wait up to
-/// `plan.delay` for the task (early failures keep their HTTP status), then commit SSE and send
-/// `plan.frame` every `plan.interval` until the task yields its tail. Dropping the returned
-/// receiver aborts the task.
 pub(crate) async fn race_pre_commit_keepalive<T, F>(
     task: tokio::task::JoinHandle<T>,
     plan: gateway_upstream::PreCommitKeepalivePlan,

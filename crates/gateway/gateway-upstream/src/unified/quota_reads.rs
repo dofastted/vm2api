@@ -9,9 +9,6 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const TTL_MS: u64 = 300_000;
-/// Verified reads of a 1h-ephemeral prefix stay valid for the cache's own
-/// lifetime; a 5-minute TTL would expire mid-pause and re-admit the next turn
-/// as a cold request, forcing a cache-rewriting slot switch (#4388).
 const TTL_1H_MS: u64 = 3_600_000;
 const CAPACITY: usize = 8192;
 type DigestKey = [u8; 32];
@@ -24,7 +21,6 @@ struct Entry {
     hit: Option<(usize, DigestKey, VerifiedQuotaRead)>,
 }
 
-// Fixed-size, direct-mapped cache. A collision can only lose a discount.
 #[derive(Default)]
 pub(crate) struct QuotaReads(Mutex<Vec<Option<Entry>>>);
 
@@ -64,9 +60,7 @@ fn digest(value: &impl serde::Serialize) -> Option<DigestKey> {
     Some(hash.finalize().into())
 }
 
-// Plain, unescaped UTF-8 strings have exactly the same bytes in compact
-// JSON. Reject a whole block on any control, quote or backslash. The
-// high-bit mask keeps non-ASCII bytes from borrowing across lanes.
+// 16-lane SWAR: reject controls, quotes, and backslashes; high-bit mask stops non-ASCII cross-lane borrows.
 fn plain_json_text(bytes: &[u8]) -> bool {
     const ONE: u128 = u128::from_le_bytes([1; 16]);
     const HIGH: u128 = ONE * 128;
@@ -85,8 +79,6 @@ fn plain_json_text(bytes: &[u8]) -> bool {
 }
 
 fn hash_message(hash: &mut Sha256, value: &Value, depth: u8) -> Option<()> {
-    // Inspect only the shallow message/content/text layers. Delegate
-    // escaping, numbers and arbitrary nested tool payloads to serde_json.
     match value {
         Value::String(s) if s.len() >= 1024 && plain_json_text(s.as_bytes()) => {
             hash.update(b"\"");
@@ -120,8 +112,6 @@ fn hash_message(hash: &mut Sha256, value: &Value, depth: u8) -> Option<()> {
     Some(())
 }
 
-// Preserve the compact JSON tuple byte for byte. A growing conversation
-// needs two prefix proofs, but only one serialization of its shared history.
 fn prefixes(
     body: &Value,
     messages: &[Value],
@@ -158,9 +148,6 @@ fn prefixes(
     Some((close(hash), previous))
 }
 
-/// Mirrors `effective_api_direct_cache_ttl`'s request scan: a `ttl: "1h"`
-/// cache_control marker anywhere in tools/system/messages means the verified
-/// read must live as long as the 1h cache, not the 5-minute default.
 fn request_cache_ttl_ms(body: &Value, messages: &[Value]) -> u64 {
     let inspect = |cc: Option<&Value>| -> bool {
         cc.and_then(Value::as_object)
@@ -209,14 +196,12 @@ impl QuotaTurn {
             return None;
         }
         let scope = digest(scope)?;
-        // Recount the prior final message: clients can move its cache marker.
         let prior = store
             .get(&scope)
             .and_then(|entry| entry.hit.map(|hit| hit.0));
         let (current, previous) = prefixes(body, &messages[..count], prior)?;
         let ttl_ms = request_cache_ttl_ms(body, &messages[..count]);
-        // Re-read the watermark after hashing. A newer miss wins even if
-        // the entry observed before serialization was a verified hit.
+        // Re-read watermark after hashing so a newer miss beats an earlier hit.
         let read = store.get(&scope).and_then(|entry| {
             let (n, expected, mut read) = entry.hit?;
             if n > count || now_ms < entry.started_ms || now_ms >= read.expires_at_ms {
@@ -268,8 +253,7 @@ impl QuotaTurn {
     }
 }
 
-/// Dropping this without a verified completion (including partial SSE) leaves
-/// the preceding verified read intact, without refreshing its lifetime.
+/// Dropping without verified completion leaves any prior verified read intact without extending its TTL.
 pub(super) struct PendingRead {
     store: Arc<QuotaReads>,
     scope: DigestKey,
@@ -427,9 +411,6 @@ mod tests {
 
     #[test]
     fn one_hour_cache_marker_extends_verified_read_ttl_beyond_five_minutes() {
-        // #4388: a 1h-ephemeral prefix survives pauses of 5-60 minutes; a
-        // verified read must not expire at the 5-minute default and re-admit
-        // the continuing turn as a cold request (forcing a cache rewrite).
         let store = Arc::new(QuotaReads::default());
         let body = json!({
             "system": [{"type":"text","text":"instructions","cache_control":{"type":"ephemeral","ttl":"1h"}}],
@@ -453,12 +434,10 @@ mod tests {
             .read
             .unwrap();
         assert_eq!(read.expires_at_ms, 1 + TTL_1H_MS);
-        // A pause past the old 5-minute default keeps the verified read alive.
         let after_pause = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 1 + TTL_MS + 60_000)
             .unwrap()
             .read;
         assert!(after_pause.is_some());
-        // ...but not past the 1h cache lifetime.
         assert!(
             QuotaTurn::prepare(&store, &"scope", &body, 100_000, TTL_1H_MS + 2)
                 .unwrap()
@@ -498,8 +477,6 @@ mod tests {
 
     #[test]
     fn one_hour_marker_inside_message_blocks_is_detected() {
-        // The 1h marker can also live on a content block of any prefix message,
-        // not only on system/tools.
         let store = Arc::new(QuotaReads::default());
         let body = json!({"messages":[
             {"role":"user","content":[

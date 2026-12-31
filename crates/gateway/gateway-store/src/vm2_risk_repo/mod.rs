@@ -1,10 +1,3 @@
-//! Lightweight risk, JEV usage, and pool client-policy repository adapters built directly on
-//! [`GatewayStore`](crate::GatewayStore)'s single `deadpool-postgres` pool and [`GatewayCache`].
-//!
-//! Zero separate PG connection pools are created here: every query borrows from the shared
-//! [`StoreDatabase`], uses `pg_advisory_xact_lock` where serialized updates are required, and
-//! routes cross-instance invalidation through [`GatewayCache`] (Redis Pub/Sub + PG `NOTIFY`).
-
 pub mod jev_usage;
 pub mod js_compat;
 pub mod policy_device_cooldowns;
@@ -86,7 +79,6 @@ fn system_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Shared handle to `GatewayStore`'s existing PG18 pool and `GatewayCache` invalidation bus.
 #[derive(Clone)]
 pub struct Vm2RiskStore {
     inner: Arc<Vm2RiskStoreInner>,
@@ -114,7 +106,6 @@ impl Vm2RiskStore {
             }),
         };
 
-        // Keep per-pool `claude_client_policy` cache in sync with PG NOTIFY / Redis Pub/Sub.
         let weak = Arc::downgrade(&store.inner);
         cache.register_listener(move |prefixes, reason| {
             if reason == Some(LOCAL_RISK_WRITE_REASON) {
@@ -167,7 +158,6 @@ impl Vm2RiskStore {
         &self.inner.jev_next_prune_at
     }
 
-    /// Broadcast a risk-table mutation to peer instances via Redis Pub/Sub + PG `NOTIFY`.
     pub fn notify_risk_prefixes(&self, prefixes: &[&str]) {
         let owned: Vec<String> = prefixes.iter().map(|s| (*s).to_string()).collect();
         if owned.is_empty() {
@@ -186,7 +176,6 @@ impl Vm2RiskStore {
         }
     }
 
-    /// Refresh the in-memory map of `COALESCE(scheduler_pools.claude_client_policy, vm_pools.claude_client_policy)`.
     pub async fn refresh_pool_client_policies(&self) -> Vm2Result<usize> {
         let conn = self.get_conn().await?;
         let res = conn
@@ -236,7 +225,6 @@ impl Vm2RiskStore {
         }
     }
 
-    /// Lock-free lookup of cached per-pool `claude_client_policy` (`None` = inherit global).
     pub fn pool_claude_client_policy(&self, pool_id: &str) -> Option<String> {
         self.inner
             .pool_policies

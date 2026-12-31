@@ -1,12 +1,3 @@
-//! Waiting order for full nodes, shared by all gateways (`queue` mode).
-//!
-//! Redis keeps one sorted set of tickets per full node. A ticket is a place in
-//! line, never a permit: only CLAIM grants, and it checks the line in the same
-//! script. So a cancelled or crashed waiter can leave no occupied unit behind.
-//!
-//! Turn notices are hints. The sweep in every heartbeat offers free units again,
-//! which covers a lost notice, a waiter that could not use its turn, and
-//! releases from gateways which do not know this queue.
 use super::{BTreeSet, Duration, HashMap, Mutex, NodeKey};
 use redis::aio::ConnectionManager;
 use std::sync::Arc;
@@ -14,14 +5,10 @@ use tokio::{sync::Notify, time::timeout};
 
 const BEAT: Duration = Duration::from_secs(1);
 const LEASE_MS: u64 = 5_000;
-// Bounds the time one script can hold Redis.
 const SYNC_TICKETS: usize = 64;
 const SYNC_NODES: usize = 2_048;
-/// Lines one request may join. It waits on any further nodes as without a line:
-/// woken by their releases, and never ahead of the tickets in their lines.
 pub(super) const MAX_LINES: usize = 64;
 
-/// Shared by CLAIM, RELEASE and SYNC. KEYS[1] is always `{board}:epoch`.
 macro_rules! queue_lua {
     ($body:literal) => {
         concat!(
@@ -91,8 +78,6 @@ end
 }
 pub(super) use queue_lua;
 
-/// As the plain CLAIM, plus -4: units are free, but all belong to earlier tickets.
-/// A returning session above the ordinary limit keeps its precedence.
 pub(super) const CLAIM: &str = queue_lua!(
     r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
@@ -127,9 +112,6 @@ return 1
 "#
 );
 
-/// Renew the gateway's lease, replace the node sets of changed tickets, then
-/// offer free units. Replaying it is harmless. Returns whether the lease was
-/// still there, then the place in line of every changed ticket.
 const SYNC: &str = queue_lua!(
     r#"
 local held=redis.call('SET',P..'queue:g:'..ARGV[1],1,'PX',ARGV[2],'GET')
@@ -166,12 +148,9 @@ struct Waiting {
     nodes: Vec<NodeKey>,
     narrow: bool,
     turns: BTreeSet<NodeKey>,
-    /// This planning round was started by an offer.
     offered: bool,
-    /// Bumped by every change. Equal to `synced` once Redis has confirmed it.
     version: u64,
     synced: u64,
-    /// Redis may know this ticket, so leaving needs a command.
     sent: bool,
     gone: bool,
 }
@@ -235,10 +214,7 @@ impl Queue {
         self.changed.notify_one();
     }
 
-    /// CLAIM removed this ticket from every line. If the local session check
-    /// rejects the permit, the next update has to register it again.
-    /// A registration already on its way can also arrive after CLAIM and put the
-    /// ticket back, so always confirm the empty set.
+    /// CLAIM removes this ticket from every line; still confirm empty set so an in-flight registration cannot re-add it.
     pub(super) fn granted(&self, ticket: u64) {
         if let Some(w) = self.tickets.lock().get_mut(&ticket) {
             w.nodes.clear();
@@ -287,9 +263,6 @@ impl Queue {
         std::mem::take(&mut w.turns).into_iter().collect()
     }
 
-    /// In a round started by an offer, a node whose line still holds this ticket
-    /// would have been offered too if it had a unit for it. The local hint can
-    /// say otherwise: our own release there may have gone to a peer's waiter.
     pub(super) fn not_our_turn(&self, ticket: u64, node: &NodeKey) -> bool {
         self.tickets
             .lock()
@@ -297,7 +270,6 @@ impl Queue {
             .is_some_and(|w| w.offered && w.nodes.binary_search(node).is_ok())
     }
 
-    /// Record a notice. Returns the node if it is for a waiter of this gateway.
     pub(super) fn notice(&self, message: &str) -> Option<NodeKey> {
         let (node, members) = message.rsplit_once(' ')?;
         let node = NodeKey::from(node);
@@ -319,7 +291,6 @@ impl Queue {
         ours.then_some(node)
     }
 
-    /// The subscription was down. Offer everything again.
     pub(super) fn resubscribed(&self) {
         self.forget_synced();
         self.changed.notify_one();
@@ -338,7 +309,6 @@ impl Queue {
             .filter(|(_, w)| w.version != w.synced)
             .map(|(&id, _)| id)
             .collect();
-        // Older tickets first, so new places in line follow arrival order.
         due.sort_unstable();
         let mut size = 0;
         let mut out = Vec::new();
@@ -420,8 +390,7 @@ impl Queue {
         Ok(reply[0] == 1)
     }
 
-    /// The only writer of this gateway's tickets, so a departure can never be
-    /// overtaken by an earlier registration of the same ticket.
+    /// Single writer for this gateway's tickets so departures cannot be overtaken by earlier registrations.
     pub(super) async fn run(self: Arc<Self>, mut conn: ConnectionManager, limit: Duration) {
         let mut beat = tokio::time::interval(BEAT);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -432,14 +401,12 @@ impl Queue {
                 _ = beat.tick() => true,
             };
             if self.is_idle() {
-                // Let the lease lapse. The next waiter takes a new one.
                 leased = false;
                 continue;
             }
             match self.sync(&mut conn, limit, sweep).await {
                 Ok(held) => {
                     if leased && !held {
-                        // Peers may have removed our tickets meanwhile.
                         tracing::warn!("execution queue lease lapsed, registering again");
                         self.forget_synced();
                     }

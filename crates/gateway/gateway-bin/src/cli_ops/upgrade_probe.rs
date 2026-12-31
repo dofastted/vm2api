@@ -1,9 +1,3 @@
-//! `kin-gateway upgrade-probe`: the check `scripts/panel-upgrade.sh` runs before and after it
-//! swaps the control-plane container, the port of the `probe` script it inlined.
-//!
-//! It asks through the HTTP server so a protocol or authentication regression shows up too.
-//! Busy kernels may have no idle slot; process health still has to survive the update.
-
 use std::time::{Duration, Instant};
 
 use reqwest::header::RETRY_AFTER;
@@ -21,8 +15,7 @@ verify fails unless the panel reports <tag> and every slot of <baseline> is stil
 Run it inside the control-plane container.
 ";
 
-/// Read besides the slot keys. `KIN_AUTO_SYNC_BASE` is left out on purpose: the probe must
-/// verify the container it runs in.
+/// Deliberately omit `KIN_AUTO_SYNC_BASE` so the probe always verifies its own container.
 const ENV_KEYS: [&str; 5] = [
     "HOST",
     "PORT",
@@ -88,7 +81,6 @@ enum Mode<'a> {
     Verify { tag: &'a str, baseline: &'a str },
 }
 
-/// Spaces panel reads to the key's refill rate and waits out a 429.
 struct Reader {
     gateway: Gateway,
     interval: Duration,
@@ -110,7 +102,6 @@ impl Reader {
         })
     }
 
-    /// The `data` of a panel read (the body itself where there is none).
     async fn json(&mut self, path: &str) -> Result<Value, String> {
         let mut attempt = 0;
         loop {
@@ -170,7 +161,6 @@ fn kernel_healthy(detail: &Value) -> bool {
         })
 }
 
-/// `Some(healthy slot ids)` for a snapshot.
 async fn probe(env: &SlotEnv, mode: Mode<'_>) -> Result<Option<Vec<String>>, String> {
     let mut reader = Reader::new(env)?;
     match mode {

@@ -1,7 +1,3 @@
-//! `kin-gateway fetch-installer <url>`: print the release's `deploy/install.sh`.
-//! `scripts/panel-upgrade.sh` up to v2.0.253 downloads it with `node -e` inside the new image and
-//! redirects stdout over the host copy; `scripts/node-shim.sh` sends that call here.
-
 #[cfg(test)]
 mod tests;
 

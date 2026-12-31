@@ -1,13 +1,3 @@
-//! BOOT: the panel terminals (P2) over vm2-hostports — the slot shell
-//! (`console::DockerSlotConsole` + [`VmConsoleSlot`]), the remote desktop (`desktop::SlotDesktop`,
-//! the host plane's one instance) and the cluster node shell (`node_console::ClusterNodeConsole`
-//! over `ManagerNodes`).
-//!
-//! The credential step before an attach (`prepareClaudeClientCredentials`) is vm2-oauth's
-//! `client_sync` under the single writer (BOOT2), and BOOT-T1b wires `import_oauth` through
-//! `commit_imported_oauth({ from_native_login: true })` plus `/internal/v1/credentials/sync`
-//! over `vm2_sched_helpers::dataplane::uds::KernelClient`.
-
 use crate::cp_wire::host::HostPlane;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -17,24 +7,19 @@ use vm2_panel::handlers::slots::credw::port::SlotCredRuntime;
 use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::jscompat_local::json::JsValue;
 
-/// [`vm2_hostports::console::ConsoleSlot`] over the slot files and this host's Docker.
 pub struct VmConsoleSlot {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub engine: Arc<Engine<UnixConnector>>,
     pub host: Arc<HostPlane>,
     pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
-    /// The credential single writer (vm2-oauth).
     pub refresh: Option<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
-    /// The slot runtime (its cluster half projects credentials to a node).
     pub runtime: Option<Arc<crate::cp_wire::slotexec::EngineSlotRuntime>>,
-    /// BOOT-T1b: credential runtime + lifecycle for `commitImportedOauth({ fromNativeLogin })`.
     pub cred: Option<(
         Arc<dyn SlotCredRuntime>,
         Arc<vm2_slot::lifecycle::SlotLifecycle>,
     )>,
 }
 
-/// The seams of [`vm2_oauth::client_sync::reconcile_client_credentials`] for one terminal.
 struct ConsoleCredHooks<'a> {
     refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     vm: &'a Value,
@@ -50,7 +35,6 @@ impl vm2_oauth::client_sync::ClientSyncHooks for ConsoleCredHooks<'_> {
     ) -> vm2_oauth::client_sync::BoxFut<'b, Value> {
         Box::pin(self.refresh.with_slot_turn(&self.slot.vm_id, step))
     }
-    /// `runSlotOauth(exec, 'refresh', { force: false })` = the single writer's `ensure`.
     fn refresh<'b>(&'b self) -> vm2_oauth::client_sync::BoxFut<'b, Result<Value, ()>> {
         Box::pin(async move {
             let r = self
@@ -60,9 +44,6 @@ impl vm2_oauth::client_sync::ClientSyncHooks for ConsoleCredHooks<'_> {
             Ok(json!({ "ok": r.ok(), "body": r.mapped }))
         })
     }
-    /// `host.syncCredentials(vm, slotDir)`: a node slot gets the panel's credential pushed (the
-    /// push also keeps the remote `.credentials.json` link, Node's `ensureRemoteLink`); then
-    /// the kernel is told to re-read it (`triggerRustKernelCredentialsSync`, fire and forget).
     fn project<'b>(&'b self) -> vm2_oauth::client_sync::BoxFut<'b, Result<(), ()>> {
         Box::pin(async move {
             if vm2_hostports::host::node_id(self.vm).is_some() {
@@ -84,11 +65,6 @@ impl vm2_oauth::client_sync::ClientSyncHooks for ConsoleCredHooks<'_> {
     }
 }
 
-/// `reconcileClaudeClientCredentials(slotExec(projectRoot, vm), { refreshInSlot })`
-/// (go-worker-client.mjs:2930) over vm2-oauth's `client_sync` with the file steps under the single
-/// writer's slot turn: `refresh_in_slot` = `prepareClaudeClientCredentials` (terminal attach),
-/// without it = `syncClaudeClientCredentials` (the end of every panel import, import-commit.mjs:588,
-/// and `POST /vms/:id/credentials/sync`, panel-routes.mjs:6227).
 pub(crate) async fn reconcile_slot_client_credentials(
     host: &Arc<HostPlane>,
     proxies: &vm2_panel::handlers::proxies::ProxyService,
@@ -116,9 +92,6 @@ pub(crate) async fn reconcile_slot_client_credentials(
         .await
 }
 
-/// `triggerRustKernelCredentialsSync(vm, slotDir)` (rust-kernel-client.mjs:153): `POST
-/// /internal/v1/credentials/sync {reason:'panel_sync'}` on the kernel socket with the internal
-/// token, 2 s, in the background; a missing socket skips it.
 pub fn notify_credentials_sync(project_root: &std::path::Path, vm: &Value) {
     let exec = vm2_kernelops::health::KernelExec::new(project_root, vm);
     let paths = vm2_kernelops::health::kernel_paths(&exec);
@@ -148,23 +121,14 @@ pub fn notify_credentials_sync(project_root: &std::path::Path, vm: &Value) {
     });
 }
 
-/// What the post-refresh vm.json mirror needs (`persistOauthToVm`'s tracker and
-/// `ensureVmSlotMachineProfile`).
 #[derive(Clone)]
 pub(crate) struct RefreshMirror {
-    /// `activeLifecycleTracker` (the `auto_close_cancelled` event of a cleared pending auto-close).
     pub lifecycle: Arc<dyn vm2_oauth::lifecycle::LifecycleSink>,
     pub machine_profile: Option<vm2_oauth::import::MachineProfileHook>,
 }
 
-/// H11 `mirrorWorkerCredentialsToVm(vmPath, homeDir)` (oauth-credentials.mjs:1248): the refreshed
-/// panel credential's metadata (never a token) onto the slot record — `claude.*`, the auth
-/// cooldown and no-credential park cleared, a pending auto-close cancelled (`refresh_recovered`).
-/// The transform is the one the monitor / panel refresh use (`persist_oauth_to_vm`, written back
-/// whole, `refresh_record::write_whole_record`). It runs inside the refresh's credential locks
-/// (Node: inside `withCredentialRefreshLock`) and writes under the record lock, not through the
-/// slot queue: a caller already on the slot's queue (in-hop refresh, bring-up probe) would wait
-/// for itself. The exit on disk is kept (`VmStore::patch`). No record / no grant → nothing.
+/// Mirrors refreshed credential metadata (never tokens) into `vm.json` under the record lock;
+/// bypasses the slot queue to avoid self-deadlock when called from a queued refresh/probe.
 pub(crate) fn mirror_refreshed_credential(
     vm_store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
@@ -199,9 +163,6 @@ pub(crate) fn mirror_refreshed_credential(
     Ok(written.is_some())
 }
 
-/// `ensureVmSlotMachineProfile(vm, { accountUuid, email, orgUuid, timezoneHint })` of
-/// `persistOauthToVm` (oauth-credentials.mjs:1343-1356) over the S2b identity — the panel's
-/// `persist_profile_hook` with `SlotIdentity::ensure_profile` (p6r `ensure_machine_profile`).
 pub(crate) fn machine_profile_hook(
     identity: Arc<vm2_slot::identity::source::SlotIdentity>,
 ) -> vm2_oauth::import::MachineProfileHook {
@@ -248,14 +209,6 @@ pub(crate) fn machine_profile_hook(
     })
 }
 
-/// RFPUB + H11 post-refresh publisher for `vm2-oauth`'s single-writer worker refresh pipeline:
-///
-/// 1. Mirrors refreshed credential metadata (never tokens) into `vms/<id>.json` via
-///    [`mirror_refreshed_credential`] (which also triggers H11 PG `vms` write-through);
-/// 2. Delegates credential projection to [`vm2_hostports::credentials::HostCredentialsService`]'s
-///    [`vm2_cluster::node_runtime::ClusterRefreshPublisher`] (attached in `control_plane.rs` Step
-///    6a), preserving local UDS kernel sync, cluster-node SSH 2x 200ms retry, and custom-erofs KVM
-///    `kin-slot-agent` NDJSON-over-UDS projection.
 pub(crate) struct MirroringRefreshPublisher {
     pub on_resync: super::slots::ResyncCallback,
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
@@ -295,7 +248,6 @@ impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
         slot_dir: &std::path::Path,
         refreshed: bool,
     ) -> Result<(), String> {
-        // slot-oauth.mjs:540-546: seal (done by the worker), mirror to vm.json, then project.
         mirror_refreshed_credential(
             &self.vm_store,
             vm_id,
@@ -315,7 +267,6 @@ impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
     }
 }
 
-/// Code returned when an optional credential step backend is not attached.
 pub const CONSOLE_CREDENTIALS_UNPORTED: &str = "console_credentials_unported";
 
 impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
@@ -362,9 +313,6 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
         })
     }
 
-    /// `stageBundledAuthClaude(projectRoot, vm)` (claude-auth-login.mjs:160): node slots ship
-    /// their CLIs; an installed tree is verified as is; otherwise the package is staged
-    /// (`materializeCragV2(.., { select: false })`).
     fn stage_auth_claude(&self, vm: &Value) -> Result<(), (String, String)> {
         let lic = self.host.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
@@ -393,9 +341,6 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
         })
     }
 
-    /// `prepareClaudeClientCredentials(slotExec(projectRoot, vm))` (go-worker-client.mjs:3021):
-    /// vm2-oauth's `reconcile_client_credentials` with the refresh through the slot, the file
-    /// steps under the single writer's slot turn.
     fn prepare_client_credentials<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<Value, ()>> {
         Box::pin(async move {
             let Some(refresh) = self.refresh.clone() else {
@@ -416,9 +361,6 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
         })
     }
 
-    /// `importOauth({ vmId, existing, oauth, source, fromNativeLogin: true, loadSource: 'native_login', actor })`
-    /// (slot-shell.mjs:644) = vm2-panel `commit_imported_oauth` with `from_native_login` (BOOT-T1b). The
-    /// credential is written only by vm2-oauth's single writer (`RefreshCoordinator::import_credential`).
     fn import_oauth<'a>(
         &'a self,
         vm_id: &'a str,
@@ -608,14 +550,12 @@ pub(crate) fn stage_auth_claude_with(
     Ok(())
 }
 
-/// The three terminal backends of the panel.
 pub struct Consoles {
     pub slot: Arc<dyn vm2_panel::ws::console::SlotConsole>,
     pub desktop: Arc<dyn vm2_panel::ws::console::DesktopConsole>,
     pub node: Arc<dyn vm2_panel::ws::console::NodeConsole>,
 }
 
-/// Build the backends from the slot plane and the host plane.
 pub fn consoles(
     slots: &crate::cp_wire::slots::SlotPlane,
     host: &Arc<HostPlane>,
@@ -871,7 +811,6 @@ mod tests {
 
         let store = root.join("store");
         assert!(!store.exists());
-        // 1. Missing store is healed via materialize_crag_v2(..., select=false).
         stage_auth_claude_with(&ctx, &slot_env, &vm).expect("initial stage must heal store");
         let bin = vm2_crag::shared_store::resolve_shared_store_claude_current_bin(&store)
             .expect("store/claude/current must resolve");
@@ -880,7 +819,6 @@ mod tests {
             0o555
         );
 
-        // 2. Restrictive 0700 store / 0500 binary fails verification, triggers heal, and is fixed back to 0755/0555.
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o500)).unwrap();
         fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
         stage_auth_claude_with(&ctx, &slot_env, &vm)
@@ -894,7 +832,6 @@ mod tests {
             0o555
         );
 
-        // 3. Escaping symlink with no package available fails closed.
         fs::remove_dir_all(&pkg_dir).unwrap();
         let claude_link = store.join("claude/current");
         fs::remove_file(&claude_link).unwrap();
@@ -920,9 +857,6 @@ mod tests {
     }
 
     fn seed_legacy_unsigned_crag_tree(dir: &Path) {
-        // Reproduce the legacy CRAG v2 layout where the encrypted payload and sha256 map are
-        // intact, but `officialClaude` is bundled without `sha256`/`signature` -> fails
-        // verification specifically with `crag_v2_auth_invalid`.
         seed_signed_crag_pkg(dir);
         let manifest_path = dir.join("manifest.json");
         let mut manifest: Value =
@@ -953,7 +887,6 @@ mod tests {
             "kernel": "ubuntu-24.04",
             "runtime_type": "docker",
             "dataplane": "wrap",
-            // Left over from before the slot was switched back to `wrap`.
             "kernel_installation": { "kernel": "crag" },
         });
         let kin_dir = root.join("vms/slot-wrap-1/cli-home/.kin");
@@ -1030,7 +963,6 @@ mod tests {
                 &unset,
                 false,
             ),
-            // No dataplane anywhere: the last kernel install decides.
             (
                 "crag-kernel-install",
                 json!({
@@ -1247,7 +1179,6 @@ mod tests {
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
 
-        // Precondition: the outdated slot tree itself passes verification.
         let mut opts = vm2_crag::package::VerifyOpts::new("amd64");
         opts.allow_previous_claude = true;
         let before = vm2_crag::package::verify_crag_v2_tree(&installed, &opts, package.digests())

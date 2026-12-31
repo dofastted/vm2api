@@ -176,7 +176,6 @@ pub(super) async fn raced_frames(pg: Option<&vm2_store::Store>, t: u64) {
             stream_frame(&mut second, frame(100));
             sent.send(()).unwrap();
         });
-        // A serialized second reader cannot return until the first clock is released.
         let completed = done.recv_timeout(Duration::from_millis(100)).is_ok();
         clock.resume.wait();
         if !completed {
@@ -483,7 +482,6 @@ pub(super) async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
             })
             .await
             .unwrap();
-        // A second engine may already have drained the old ban before rotation.
         let stale = boot_standby(&a, None, t).0;
         deliver_dead(&stale, acquire(&stale).await, &grant, t);
         let stale_batch = stale.drain_persistence(Default::default()).unwrap();

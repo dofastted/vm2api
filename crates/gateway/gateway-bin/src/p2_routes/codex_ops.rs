@@ -1,5 +1,3 @@
-//! Codex account-op retry chains (unary JSON and SSE stream, kept independent) and `POST /v1/alpha/search`.
-
 use super::{
     ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES, QueueBudget,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
@@ -45,7 +43,6 @@ pub(super) struct CodexAccountOpSpec<'a> {
     pub(super) action_deadline: tokio::time::Instant,
 }
 
-/// Finds the account holding the files `body` references and narrows `exclude` to it.
 async fn pin_referenced_files(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -124,7 +121,6 @@ pub(super) async fn execute_codex_account_op_with_failover(
 
     let mut hard_exclude_nodes = exclude_nodes;
     let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
-    // Only the account holding the files can serve them.
     let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
@@ -451,7 +447,6 @@ pub(super) async fn execute_codex_account_op_with_failover(
                         None
                     };
 
-                    // ABI 1 (`per-slot`) Codex ops 401 `token_expired` refresh + single same-slot replay (`P0-15`).
                     if !replayed_401_refresh
                         && gateway_upstream::quota_headers::is_codex_token_expired_401(
                             resp.status,
@@ -562,8 +557,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                                 if resp.status.is_success() {
                                     guard.commit_images(payload_image_count(&parsed));
                                 } else {
-                                    // Non-failoverable 4xx (e.g. prompt policy 400) proves the
-                                    // slot is healthy without generating any images.
+                                    // Non-failoverable 4xx proves the slot is healthy without generating images.
                                     guard.commit_images(0);
                                 }
                             } else {
@@ -691,8 +685,6 @@ pub(super) async fn execute_codex_account_op_with_failover(
     }
 }
 
-/// Both image stream outcomes share the grant captured by acquisition. A success
-/// hands the body to the caller immediately, so only its opening headers are sampled.
 pub(crate) fn observe_image_response(
     engine: &scheduler_core::SchedulerEngine,
     hook: Option<&gateway_upstream::CodexRuntimePersistHook>,
@@ -747,7 +739,6 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
 
     let mut hard_exclude_nodes = exclude_nodes;
     let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
-    // Only the account holding the files can serve them.
     let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
@@ -1304,7 +1295,6 @@ async fn handle_alpha_search_inner(
     }
     if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
         scope.body(&mut outbound);
-        // The search `id` is the conversation it belongs to.
         if let Some(Value::String(id)) = outbound.get_mut("id")
             && !id.trim().is_empty()
         {

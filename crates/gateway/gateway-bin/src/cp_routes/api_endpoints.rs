@@ -1,23 +1,3 @@
-//! `panel` Wave 4.1 API-direct channels + console debug routes (10 remaining `todo` routes + live PG
-//! upgrade of `GET /api/panel/api-endpoints`):
-//! - `GET    /api/panel/api-endpoints` (upgraded from empty stub to live PG `api_endpoints`)
-//! - `POST   /api/panel/api-endpoints/fetch-models`
-//! - `POST   /api/panel/api-endpoints`
-//! - `PATCH  /api/panel/api-endpoints/:id`
-//! - `DELETE /api/panel/api-endpoints/:id`
-//! - `POST   /api/panel/api-endpoints/:id/fetch-models`
-//! - `POST   /api/panel/api-endpoints/:id/keys`
-//! - `DELETE /api/panel/api-endpoints/:id/keys/:keyId`
-//! - `PATCH  /api/panel/api-endpoints/:id/keys/:keyId`
-//! - `POST   /api/panel/api/messages`
-//! - `POST   /api/panel/anthropic/messages`
-//!
-//! 1:1 port of:
-//! - `src/lib/admin/panel-routes.mjs:4178-4465`
-//! - `src/lib/admin/api-endpoints.mjs`
-//! - `src/lib/pool/api-presets.mjs`
-//! - `src/lib/admin/anthropic-console.mjs`
-
 use super::CpRoutesState;
 use axum::Extension;
 use axum::body::Body;
@@ -186,7 +166,6 @@ fn resolve_preset(
         "claude" => (CLAUDE_OFFICIAL_URL.to_owned(), "Claude 官方", "anthropic"),
         "openai" => (OPENAI_OFFICIAL_URL.to_owned(), "OpenAI 官方", "openai"),
         "gemini" => (GEMINI_OFFICIAL_URL.to_owned(), "Gemini 官方", "gemini"),
-        // Migrated or restored rows may contain arbitrary protocol strings.
         _ => (
             trim_base_url(base_raw),
             "api",
@@ -307,7 +286,6 @@ fn key_suffix(key: &str) -> String {
     chars[start..].iter().collect()
 }
 
-/// `max_concurrency` of a write body: `None` when absent, 400 unless an integer in range.
 fn parse_max_concurrency(body: &Value) -> Result<Option<i32>, Response> {
     let Some(raw) = body.get("max_concurrency") else {
         return Ok(None);
@@ -409,11 +387,10 @@ fn validate_proxy_url(raw: &str) -> Result<String, ProxyError> {
     Ok(val.to_owned())
 }
 
-/// Proxy address without its account and password.
 fn redact_proxy_url(raw: &str) -> String {
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://").map_or(("", raw), |(s, r)| (s, r));
-    // An unescaped `/` in a password must not end the search early: cut at the last `@` first.
+    // Cut at the last '@' first so an unescaped '/' in a password does not truncate host parsing.
     let host = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
     let host = host.split(['/', '?', '#']).next().unwrap_or("");
     if scheme.is_empty() {
@@ -425,7 +402,6 @@ fn redact_proxy_url(raw: &str) -> String {
 
 pub(crate) type ProxyError = (StatusCode, &'static str, &'static str);
 
-/// Address a key's request goes through, empty for direct: the rule real requests follow.
 pub(crate) async fn channel_proxy_url(
     store: &vm2_store::Store,
     proxy_id: &str,
@@ -457,8 +433,7 @@ pub(crate) async fn channel_proxy_url(
     }
 }
 
-/// (`proxy_id`, `proxy_url`) a key write asks for; `None` leaves the stored value alone. The two
-/// are always written together, so an old address cannot outlive the proxy it came from.
+/// Always write `proxy_id` and `proxy_url` together so an old URL never outlives its proxy.
 async fn key_proxy_from_body(
     store: &vm2_store::Store,
     body: &Value,
@@ -487,7 +462,7 @@ fn proxy_error_response((status, code, message): ProxyError) -> Response {
     )
 }
 
-/// Client for a channel request. Direct ignores `HTTP_PROXY`, like the gateway does.
+/// Direct ignores `HTTP_PROXY`, matching the gateway.
 pub(crate) fn channel_http_client(
     proxy_url: &str,
     timeout: Duration,
@@ -962,9 +937,6 @@ async fn find_saved_endpoint_key(
     Ok(None)
 }
 
-// ---------------------------------------------------------------------------
-// 9 API-endpoint route handlers
-
 pub(super) fn endpoint_supplier(
     body: &Value,
     owner: Option<&str>,
@@ -1020,8 +992,7 @@ fn available_key<'a>(ep: &'a ApiEndpointRecord, now: &str) -> Option<&'a ApiEndp
     })
 }
 
-// Only send the channel and model fields needed by /models. Credentials, headers,
-// upstream URLs and supplier information do not belong in this view.
+// Keep /models view narrow: never expose credentials, headers, upstream URLs, or supplier info.
 fn model_view(ep: &ApiEndpointRecord, now: &str, resolve: impl Fn(&str) -> Option<Value>) -> Value {
     let models: Vec<Value> = ep
         .models
@@ -1047,7 +1018,6 @@ fn model_view(ep: &ApiEndpointRecord, now: &str, resolve: impl Fn(&str) -> Optio
         "disabled":ep.disabled, "available": !ep.disabled && available_key(ep, now).is_some(), "models":models})
 }
 
-/// `GET /api/panel/api-endpoints` (live PG rows + `API_ENDPOINT_PRESETS`)
 async fn list_endpoints(
     axum::extract::State(state): axum::extract::State<PanelState>,
     Extension(cp): Extension<Arc<CpRoutesState>>,
@@ -1123,7 +1093,6 @@ async fn list_endpoints(
     )
 }
 
-/// `POST /api/panel/api-endpoints/fetch-models`
 async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
     let body = read_json_body_or_empty(body, 8192).await;
     let saved = match body.get("key_id").and_then(Value::as_str) {
@@ -1148,7 +1117,6 @@ async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: 
         Ok(preset) => preset,
         Err(response) => return response,
     };
-    // Proxy fields in the request describe an unsaved choice; without them the saved key's apply.
     let field = |k: &str| body.get(k).map(|v| v.as_str().unwrap_or(""));
     let (proxy_id, custom_url) = match (field("proxy_id"), field("proxy_url"), &saved) {
         (None, None, Some(k)) => (k.proxy_id.as_str(), k.proxy_url.as_str()),
@@ -1197,7 +1165,6 @@ async fn fetch_models_adhoc(Extension(cp): Extension<Arc<CpRoutesState>>, body: 
     }
 }
 
-/// `POST /api/panel/api-endpoints`
 async fn create_endpoint(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     delegated: Option<Extension<IntegrationDelegated>>,
@@ -1209,7 +1176,6 @@ async fn create_endpoint(
             Ok((id, url)) => (id.unwrap_or_default(), url.unwrap_or_default()),
             Err(e) => return proxy_error_response(e),
         };
-    // Every key is checked before anything is written.
     let mut new_keys = Vec::new();
     for entry in body
         .get("api_key_entries")
@@ -1228,7 +1194,6 @@ async fn create_endpoint(
                 &json!({ "ok": false, "error": { "message": "api_key too short", "code": "key_too_short" } }),
             );
         }
-        // A key that does not mention a proxy takes the channel's; an empty one means direct.
         let (proxy_id, proxy_url) = match key_proxy_from_body(&cp.vm2_store, entry).await {
             Ok((Some(id), Some(url))) => (id, url),
             Ok(_) => (channel_proxy_id.clone(), channel_proxy_url.clone()),
@@ -1394,7 +1359,6 @@ async fn create_endpoint(
     )
 }
 
-/// `PATCH /api/panel/api-endpoints/:id`
 async fn update_endpoint(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -1571,7 +1535,6 @@ async fn update_endpoint(
     )
 }
 
-/// `DELETE /api/panel/api-endpoints/:id`
 async fn delete_endpoint(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -1599,7 +1562,6 @@ async fn delete_endpoint(
     }
 }
 
-/// `POST /api/panel/api-endpoints/:id/fetch-models`
 async fn fetch_models_for_endpoint(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -1710,7 +1672,6 @@ async fn fetch_models_for_endpoint(
     )
 }
 
-/// `POST /api/panel/api-endpoints/:id/keys`
 async fn add_endpoint_key(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -1788,7 +1749,6 @@ async fn add_endpoint_key(
     panel_json(StatusCode::CREATED, &json!({ "ok": true, "item": item }))
 }
 
-/// `DELETE /api/panel/api-endpoints/:id/keys/:keyId`
 async fn delete_endpoint_key(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -1812,7 +1772,6 @@ async fn delete_endpoint_key(
     }
 }
 
-/// `PATCH /api/panel/api-endpoints/:id/keys/:keyId`
 async fn update_endpoint_key(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -1882,9 +1841,6 @@ async fn update_endpoint_key(
         .unwrap_or(Value::Null);
     panel_json(StatusCode::OK, &json!({ "ok": true, "item": item }))
 }
-
-// ---------------------------------------------------------------------------
-// Panel console debug messages (`POST /api/panel/{api,anthropic}/messages`)
 
 struct ConsoleError {
     status: u16,
@@ -2318,7 +2274,6 @@ fn build_console_request(
     })
 }
 
-/// `POST /api/panel/api/messages` and `POST /api/panel/anthropic/messages`
 async fn console_messages(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
     let input = read_json_body_or_empty(body, 64 * 1024).await;
     match run_anthropic_console(&cp, &input).await {
@@ -2463,7 +2418,6 @@ async fn run_anthropic_console(cp: &CpRoutesState, input: &Value) -> Result<Valu
             .map(|s| s.protocol.as_str())
             .or_else(|| input.get("protocol").and_then(Value::as_str))
             .unwrap_or("anthropic");
-        // An explicit proxy choice in the request replaces the saved one, address included.
         let names_proxy =
             src_obj.is_some_and(|o| o.contains_key("proxy_id") || o.contains_key("proxyId"));
         keys.push(DirectKeyItem {
@@ -2688,7 +2642,6 @@ mod tests {
         );
     }
 
-    /// Create, read, update and an update that leaves the field alone, over a migrated schema.
     #[tokio::test]
     async fn max_concurrency_round_trips_through_the_store_and_public_view() {
         let Some(url) = test_pg_url() else { return };
@@ -2730,7 +2683,6 @@ mod tests {
         cleanup.await;
     }
 
-    /// Panel tests and model fetches must reach the same verdict as real requests.
     #[tokio::test]
     async fn key_proxy_writes_and_lookups_follow_the_request_rule() {
         let Some(url) = test_pg_url() else { return };

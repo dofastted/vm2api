@@ -1,4 +1,3 @@
-//! Static eligibility shared by the image catalog, key validation and inference planning.
 use super::codex_free_plan;
 use crate::proxy::GatewayDataPlane;
 use axum::Json;
@@ -75,8 +74,6 @@ pub(super) fn requested_image_pool<'a>(
     Ok(Some(id))
 }
 
-/// Pools an image key may route through: its bound pools, or for `all_resources` every pool of
-/// the live snapshot (built-in virtual pools included). Family and member checks happen later.
 fn image_pool_ids<'a>(
     key: &'a ApiKeyAuthRecord,
     config: &'a IndexedSnapshot,
@@ -88,8 +85,7 @@ fn image_pool_ids<'a>(
     }
 }
 
-/// Fleet records leave platform ownership empty; snapshot nodes carry the platform sentinel.
-/// Only `all_resources` keys normalise this; bound keys keep the exact comparison.
+/// Normalize empty fleet owner to platform sentinel for all_resources keys only; bound keys compare exact.
 fn image_owner(owner: Option<&str>) -> Option<&str> {
     owner
         .map(str::trim)
@@ -188,9 +184,7 @@ impl ImageSnapshot {
                     continue;
                 }
                 let vm = dp.fleet_store.get_vm(&node.node_id);
-                // `all_resources` only: host-managed Gemini environments have no VM record and
-                // the snapshot node is their only source of truth. Codex slots and bound keys
-                // always need one.
+                // Host-managed Gemini envs on all_resources lack VM records; Codex slots and bound keys always need one.
                 let mut facts = match &vm {
                     Some(vm) => {
                         if vm.node_key != node.node_key
@@ -592,8 +586,6 @@ async fn save_policy(
         .map_err(|_| {
             KeyError::new("image_policy_unavailable", "无法读取生图策略").with_status(503)
         })?;
-    // Issuance checks every otherwise routable node. At dispatch, eligibility filters
-    // out nodes that have subsequently lost metering capability.
     let mut routing_key = key.clone();
     routing_key.image_billing = None;
     vm2_panel::handlers::keys::save_image_policy(store, record, pools, write, |_, locked| {
@@ -796,7 +788,6 @@ mod tests {
         );
     }
 
-    /// Production shape: no scheduler_pools rows, accounts only in the built-in virtual pools.
     #[test]
     fn all_resources_routes_through_builtin_virtual_pools() {
         let codex = json!({"node_type":"codex_vm","node_id":"c","node_key":"codex_vm:c","provider":"openai","plan_tier":"plus"});
@@ -841,7 +832,6 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
-        // A strict key cannot name a virtual pool, so an empty fleet leaves it unroutable.
         assert_eq!(
             pools(&key, "gpt-image-2").unwrap_err(),
             ImageRouteError::PolicyConflict
@@ -866,7 +856,6 @@ mod tests {
         .unwrap()[0];
         assert_eq!(route.eligible_node_keys, ["codex_vm:c"]);
         assert_eq!(route.owner, PLATFORM_OWNER_SENTINEL);
-        // Bound pools and a default contradict the mode.
         key.allowed_pool_ids = vec!["__virtual_codex__".into()];
         assert_eq!(
             pools(&key, "gpt-image-2").unwrap_err(),

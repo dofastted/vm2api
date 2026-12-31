@@ -1,17 +1,3 @@
-//! `panel` Wave 4.1 JEV Intercept remaining 3 routes:
-//! - `POST /api/panel/jev-intercept/probe`
-//! - `POST /api/panel/jev-intercept/quota`
-//! - `POST /api/panel/jev-intercept/resume`
-//!
-//! Also provides the real `GatewayJevModelLister` wired into `P5Deps`. Key pauses, resume and
-//! health are those of `Vm2RiskEngine`'s judge client (`CpRoutesState::jev_client`), the same
-//! client `P5Deps::jev` (`PUT /api/panel/jev-intercept`, `GET /api/panel/jev-intercept/health`)
-//! uses.
-//!
-//! 1:1 port of:
-//! - `src/lib/admin/panel-routes.mjs:11652-11717`
-//! - `src/lib/protocol/jev-intercept.mjs:2629-2633, 3007-3412`
-
 use super::CpRoutesState;
 use async_trait::async_trait;
 use axum::Extension;
@@ -131,7 +117,6 @@ fn jev_targets_from_config(cfg: &JevConfig) -> Vec<JudgeTarget> {
         .collect()
 }
 
-/// Real `JevModelLister` adapter for `POST /api/panel/jev-intercept/models`.
 pub struct GatewayJevModelLister {
     client: Client,
 }
@@ -364,7 +349,6 @@ async fn note_probe_event(
     let _ = cp.vm2_store.jev_usage().record(&event).await;
 }
 
-/// `POST /api/panel/jev-intercept/probe`
 async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
     let body = read_json_body_or_empty(body, 16 * 1024).await;
     let stored_raw = cp
@@ -482,7 +466,6 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
             "message": "模型地址连不上",
         });
 
-        // 1. Check /models first (404 is tolerated, other errors fail early).
         if !models_url.is_empty() {
             let mut mreq = cp
                 .http_direct
@@ -533,7 +516,6 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
             }
         }
 
-        // 2. Ask SAFE and UNSAFE baseline samples.
         let ask_sample = |state_text: &'static str| {
             let cp_ref = Arc::clone(&cp);
             let url = decision.clone();
@@ -781,7 +763,6 @@ fn read_remaining(payload: &Value) -> Option<(f64, String)> {
     None
 }
 
-/// `POST /api/panel/jev-intercept/quota`
 async fn jev_quota(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
     let body = read_json_body_or_empty(body, 16 * 1024).await;
     let stored_raw = cp
@@ -925,7 +906,6 @@ fn is_hex12(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `POST /api/panel/jev-intercept/resume`
 async fn jev_resume(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(auth): Extension<AuthContext>,
@@ -976,7 +956,6 @@ async fn jev_resume(
     let cfg = JevConfig::from_normalized(&normalized_js);
     let targets = jev_targets_from_config(&cfg);
 
-    // Clear the pauses of the judge client that reviews traffic + invalidate Redis pause keys.
     let resumed = cp.jev_client.resume(&cfg, &fingerprint);
     let mut cleared_prefixes = vec!["jev_paused".to_owned()];
     for t in &targets {
@@ -995,7 +974,6 @@ async fn jev_resume(
         .publish_invalidation(&cleared_prefixes, Some(&cp.gateway_store.db))
         .await;
 
-    // Build `keys` list mirroring `publicJevKeys(stored)` + latest status from `jev_usage_events`.
     let public_js = public_jev_config(&cp.jev_builtins, Some(&normalized_js));
     let public_val = from_js(&public_js);
     let mut seen_fps = HashSet::new();
@@ -1015,7 +993,6 @@ async fn jev_resume(
     }
     let _ = public_val;
 
-    // Enrich `last_http_status` from PG `jev_usage_events` (best effort).
     if !raw_keys.is_empty() {
         if let Ok(c) = cp.vm2_store.db().hot().await {
             let fps: Vec<String> = raw_keys
@@ -1095,7 +1072,6 @@ mod tests {
         let norm = read_jev_config(&builtins, Some(&stored));
         let cfg = JevConfig::from_normalized(&norm);
 
-        // Active provider resolves its saved key.
         let active = pick_probe_keys(
             &norm,
             &cfg,
@@ -1108,7 +1084,6 @@ mod tests {
         assert_eq!(active.provider, "jev");
         assert_eq!(active.keys, vec!["sk-typesafe-1111"]);
 
-        // Switched-but-unsaved Safe-JEV resolves its own saved key from provider_profiles, never TypeSafe's.
         let sj = pick_probe_keys(
             &norm,
             &cfg,
@@ -1121,13 +1096,11 @@ mod tests {
         assert_eq!(sj.provider, "safe_jev");
         assert_eq!(sj.keys, vec!["sk-safejev-9999"]);
 
-        // Omitting base_url with provider="safe_jev" uses Safe-JEV's profile base_url, not active TypeSafe base_url.
         let sj_default = pick_probe_keys(&norm, &cfg, Some("safe_jev"), None, None, None)
             .expect("switched safe_jev omitted base");
         assert_eq!(sj_default.base, "https://jevtest.tersemind.cn");
         assert_eq!(sj_default.keys, vec!["sk-safejev-9999"]);
 
-        // Providers sharing the same localhost URL (`modernbert` vs `laya`) do not cross-read keys.
         let mbert = pick_probe_keys(
             &norm,
             &cfg,
@@ -1139,7 +1112,6 @@ mod tests {
         .expect("modernbert");
         assert!(mbert.keys.is_empty());
 
-        // Provider/host mismatch and mixed bound key lines are rejected.
         assert!(
             pick_probe_keys(
                 &norm,
@@ -1197,8 +1169,6 @@ mod tests {
             .is_err()
         );
 
-        // When active stored provider is safe_jev and caller omits `provider` while targeting
-        // TypeSafe, effective_provider must NOT stay "safe_jev" (must resolve to "jev" + TypeSafe key).
         let sj_active_stored = to_js(&json!({
             "enabled": true,
             "provider": "safe_jev",
@@ -1342,10 +1312,8 @@ mod tests {
         };
         let get_jev_usage = |app: &axum::Router| get_panel(app, "/api/panel/jev-usage?limit=50");
 
-        // 1) Empty config: `data.keys` must exist and be `[]` (otherwise JevUsagePanel crashes with 500).
         let (st_empty, body_empty) = get_jev_usage(&app).await;
 
-        // 2) Configured keys + usage events + retired target.
         let key_ok = "demo-ok-key-1234";
         let key_402 = "demo-402-key-5678";
         let key_429 = "demo-429-key-9012";
@@ -1430,7 +1398,6 @@ mod tests {
         let (st_cfg, body_cfg) = get_jev_usage(&app).await;
         let (_, settings) = get_panel(&app, "/api/panel/jev-intercept").await;
 
-        // Clean up test schema before assertions so failed runs don't leak schemas.
         let _ = admin
             .get()
             .await
@@ -1485,7 +1452,6 @@ mod tests {
         assert_eq!(keys[2]["last_request_at"], Value::Null);
         assert_eq!(keys[2]["last_http_status"], Value::Null);
 
-        // The settings page reads the same keys per address from `GET /api/panel/jev-intercept`.
         let endpoints = &settings["data"]["endpoints"];
         assert_eq!(endpoints[0]["base_url"], "https://api.typesafe.ai");
         assert_eq!(endpoints[0]["keys"][1]["status"], "insufficient_balance");

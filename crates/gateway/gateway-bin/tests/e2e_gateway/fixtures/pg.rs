@@ -2,8 +2,6 @@ use gateway_store::{PgPool, build_pg_pool, hmac_sha256_hex, resolve_api_key_hash
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Startup loads sticky routes and credential health together. The minimal PG
-// fixtures need the same penalty columns as the deployed scheduler schema.
 pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
     include_str!("../../../../../../migrations/034_credential_health_states.sql"),
     include_str!("../../../../../../migrations/043_codex_slot_revision.sql"),
@@ -20,7 +18,6 @@ pub(crate) struct TestPg {
     pub(crate) schema: String,
     pub(crate) url: String,
     pub(crate) pool: PgPool,
-    /// Set when the database is this test's own: the address to drop it from.
     server_url: Option<String>,
 }
 
@@ -29,8 +26,6 @@ impl TestPg {
         Some(Self::open_at(test_pg_url()?, tag).await)
     }
 
-    /// A database of its own. NOTIFY reaches every listener in a database, whatever its schema, so
-    /// a gateway in the shared one also reloads for the writes of all tests running beside it.
     pub(crate) async fn open_own_database(tag: &str) -> Option<Self> {
         let server_url = test_pg_url()?;
         let name = Self::unique_name(tag);

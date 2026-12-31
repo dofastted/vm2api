@@ -1,12 +1,3 @@
-//! `billing_shop` Wave 4.1 remaining 5 routes (brings `billing_shop` to 67/67 = 100% ported):
-//! - `GET  /api/panel/artifacts`
-//! - `GET  /api/panel/artifacts/catalog`
-//! - `POST /api/panel/artifacts/link`
-//! - `POST /api/panel/artifacts/links`
-//! - `POST /api/panel/artifacts/package`
-//!
-//! 1:1 port of `src/lib/admin/artifact-routes.mjs` backed by `vm2_crag::artifacts`.
-
 use super::CpRoutesState;
 use axum::Extension;
 use axum::body::Body;
@@ -80,7 +71,6 @@ fn same_origin_ok(auth: &AuthContext, meta: &RequestMeta, public_base_url: Optio
     auth.is_master_kind() || meta.same_origin_post(public_base_url)
 }
 
-/// `GET /api/panel/artifacts`
 async fn artifacts_status(Extension(cp): Extension<Arc<CpRoutesState>>) -> Response {
     let sub_data_dir = resolve_subscription_data_dir(&cp.project_root, Some(&cp.data_dir));
     let mut products = Map::new();
@@ -118,7 +108,6 @@ async fn artifacts_status(Extension(cp): Extension<Arc<CpRoutesState>>) -> Respo
     ))
 }
 
-/// `GET /api/panel/artifacts/catalog?product=craggemini|crag`
 async fn artifacts_catalog(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(meta): Extension<RequestMeta>,
@@ -234,7 +223,6 @@ async fn handle_link_or_links(
     }
 }
 
-/// `POST /api/panel/artifacts/link`
 async fn artifacts_link(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(auth): Extension<AuthContext>,
@@ -244,7 +232,6 @@ async fn artifacts_link(
     handle_link_or_links(cp, auth, meta, body, false).await
 }
 
-/// `POST /api/panel/artifacts/links`
 async fn artifacts_links(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(auth): Extension<AuthContext>,
@@ -254,7 +241,6 @@ async fn artifacts_links(
     handle_link_or_links(cp, auth, meta, body, true).await
 }
 
-/// `POST /api/panel/artifacts/package`
 async fn artifacts_package(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     Extension(auth): Extension<AuthContext>,

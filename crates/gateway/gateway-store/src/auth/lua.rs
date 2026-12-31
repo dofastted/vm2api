@@ -2,8 +2,6 @@ use super::AccumulatedBillingDelta;
 use redis::Script;
 use std::sync::OnceLock;
 
-// Exact Lua scripts matching `src/lib/cache/billing-cache.mjs` & `concurrency-cache.mjs`.
-// `ARGV[10]` (opId), `ARGV[11]` (opPayload), and optional `KEYS[3]` (inflightKey) prevent replay double-counting.
 const ACCUMULATE_KEY_USAGE_LUA: &str = r#"
 local hashKey = KEYS[1]
 local dirtyKey = KEYS[2]

@@ -1,5 +1,3 @@
-//! Daemon and guest access of slot maintenance ([`vm2_slot::lifecycle::ports::MaintainPort`]).
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -15,7 +13,6 @@ use crate::cp_wire::slotexec::EngineSlotRuntime;
 
 const DF_TIMEOUT: Duration = Duration::from_secs(8);
 const DF_MAX_OUTPUT: usize = 64 * 1024;
-/// `qemu-img resize` only rewrites metadata.
 const RESIZE_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl EngineSlotRuntime {
@@ -86,7 +83,6 @@ impl EngineSlotRuntime {
     }
 }
 
-/// `ensure_state_ext4` of an entry script that expands an existing state disk runs `resize2fs`.
 fn entry_expands_state_disk(entry: &[u8]) -> bool {
     String::from_utf8_lossy(entry).contains("resize2fs")
 }
@@ -156,7 +152,7 @@ impl MaintainPort for EngineSlotRuntime {
                 Err(DockerError::NotFound) => None,
                 Err(e) => return Err(e.to_string()),
             };
-            // The image the boot would pick, not the catalog tag: an unpinned runner keeps its own.
+            // Use replacement image rather than catalog tag so unpinned runners keep their own.
             let image =
                 vm2_slot::recreate::replacement_image(&value, &self.env, old.as_ref(), None).image;
             let entry = image_file(&self.engine, &image, KVM_ENTRY_PATH)
@@ -175,7 +171,6 @@ impl MaintainPort for EngineSlotRuntime {
         Box::pin(async move {
             let value = JsValue::Object(vm.clone());
             let id = vm2_slot::kind::str_or_empty(vm.get("id"));
-            // The image of the stopped runner, else the one a new container would use.
             let image = match self
                 .engine
                 .inspect(&vm2_slot::naming::container_name(&id))

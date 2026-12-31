@@ -1,13 +1,9 @@
-//! Which exit an `api_endpoint_keys` row uses. Real requests, panel tests and model fetches all
-//! resolve through [`ProxyDirectory::egress`], so they cannot disagree.
-
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::scheduler_persistence::{assemble_proxy_url, is_local_direct_proxy};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Why the proxy bound to a key cannot be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyUnavailable {
@@ -33,7 +29,6 @@ pub enum KeyEgress {
     Unavailable(ProxyUnavailable),
 }
 
-/// The proxy page's current state of the proxies some keys are bound to.
 #[derive(Debug, Default)]
 pub struct ProxyDirectory(HashMap<String, KeyEgress>);
 
@@ -75,9 +70,7 @@ impl ProxyDirectory {
                 .map(|r| {
                     let id: String = r.get(0);
                     let (protocol, host): (Option<String>, Option<String>) = (r.get(1), r.get(2));
-                    // A failed probe is only a guess, so the key still tries the address. Probes mark
-                    // the row `dead`, clear `enabled` and leave `last_error`; an operator's disable
-                    // clears `last_error`, which is how the two are told apart (as `apply_probe_result` does).
+                    // Failed probe leaves `last_error` (still tries address); operator disable clears `last_error`.
                     let egress = if r.get(8) {
                         KeyEgress::Unavailable(ProxyUnavailable::Deleted)
                     } else if !r.get::<_, bool>(7) {
@@ -97,7 +90,6 @@ impl ProxyDirectory {
         ))
     }
 
-    /// A bound proxy wins; a key with only an address keeps using it; a key with neither is direct.
     pub fn egress(&self, proxy_id: &str, proxy_url: &str) -> KeyEgress {
         let id = proxy_id.trim();
         if !id.is_empty() {

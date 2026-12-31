@@ -1,5 +1,3 @@
-//! State Redis owns the finite units of each physical node, across pools and
-//! gateway processes. Rust still owns compatibility, priority and lease lifetime.
 use crate::GatewayConfig;
 use futures_util::StreamExt;
 use gateway_store::StoreError;
@@ -48,8 +46,7 @@ if ARGV[5] and redis.call('HLEN',KEYS[2]) == tonumber(ARGV[2])+1 then
 end
 return 1
 "#;
-// A missing or replaced owner is never authority to claim again. Only
-// the exact nonce, generation, capacity and request index prove success.
+// Only exact nonce, generation, capacity, and request index prove a claim; never re-claim on missing/replaced owner.
 const READ_CLAIM: &str = r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
 if redis.call('HGET',KEYS[2],'limit') ~= ARGV[2] then return 0 end
@@ -72,8 +69,6 @@ fn read_claim(board: &str, epoch: &str, node: &str, capacity: u32, owner: &str) 
     cmd
 }
 
-// Every mode offers the unit to the shared line, so a queueing peer need not
-// wait for its next heartbeat. Without a line this is one EXISTS per release.
 const RELEASE: &str = queue_lua!(
     r#"
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return -1 end
@@ -102,8 +97,6 @@ return released
 const RELEASE_BATCH: usize = 64;
 const MAX_HINTS: usize = 8192;
 
-// Hints can only suppress a redundant probe. Initially allow up to the node
-// capacity in flight, then one new local contender per released owner.
 struct Hint {
     capacity: u32,
     probes: u32,
@@ -114,18 +107,14 @@ struct Hint {
 #[derive(Default)]
 struct Hints {
     nodes: HashMap<NodeKey, Hint>,
-    // In flex mode leave the sole/last candidate's probe budget untouched.
     full_for_flex: HashMap<NodeKey, u32>,
     version: u64,
-    // Value is true when the last plan found just this one blocked candidate.
     waiters: HashMap<NodeKey, BTreeMap<u64, bool>>,
     next_ticket: u64,
 }
 
 impl Hints {
     fn prefer_alternative(&self, node: &NodeKey, capacity: u32, flex: bool) -> bool {
-        // The board would suppress this probe anyway. A newer release or
-        // capacity change must immediately make the node eligible again.
         self.nodes
             .get(node)
             .is_some_and(|h| h.capacity == capacity && h.probes == 0)
@@ -143,9 +132,6 @@ impl Hints {
             .nodes
             .get(node)
             .map_or((1, 1), |h| (h.probes as usize, h.capacity));
-        // Let requests without an alternative try the scarce node first, but
-        // only within one capacity window of the oldest waiting ticket. Later
-        // arrivals cannot keep extending the window while that ticket waits.
         let end = first.saturating_add(u64::from(width));
         let constrained = queue.range(..=end).filter(|(_, narrow)| **narrow);
         let rest = queue.iter().filter(|(id, narrow)| **id > end || !**narrow);
@@ -157,7 +143,6 @@ impl Hints {
 
     fn begin(&mut self, node: &NodeKey, capacity: u32) -> Option<u64> {
         if self.nodes.len() >= MAX_HINTS && !self.nodes.contains_key(node) {
-            // Forgetting a hint forces another Redis check. It cannot authorize.
             self.nodes.clear();
         }
         self.version = self.version.wrapping_add(1);
@@ -180,7 +165,6 @@ impl Hints {
     }
 
     fn observe_full(&mut self, node: &NodeKey, version: u64) -> u32 {
-        // A release may arrive before either a busy or a last-grant reply.
         if let Some(hint) = self.nodes.get_mut(node)
             && hint.version == version
         {
@@ -189,9 +173,7 @@ impl Hints {
         0
     }
 
-    // The last grant and each real release publish on the same Redis server.
-    // Process both on one subscription, in wire order. A full notice only
-    // suppresses probes. A release restores one chance to ask Redis.
+    // Process last-grant and release notices on one subscription in wire order.
     fn saturated(&mut self, node: NodeKey, capacity: u32) {
         if self.nodes.len() >= MAX_HINTS && !self.nodes.contains_key(&node) {
             return;
@@ -230,8 +212,6 @@ impl Hints {
     }
 }
 
-// Only registered, compatible waiters compete for a release. This order is
-// local to one gateway and node; the scheduler still chooses the best node.
 struct Interest<'a> {
     hints: &'a Mutex<Hints>,
     events: &'a broadcast::Sender<NodeKey>,
@@ -247,8 +227,6 @@ impl ExecutionWait for Interest<'_> {
         };
         let full = &full[..full.len().min(queue::MAX_LINES)];
         queue.update(self.ticket, full, blocked.len() == 1);
-        // The local order is only for nodes which wait on something else than
-        // the board. A queued ticket there would hide a waiter which can run.
         let full: std::collections::HashSet<_> = full.iter().collect();
         let local: Vec<_> = blocked
             .iter()
@@ -282,8 +260,6 @@ impl ExecutionWait for Interest<'_> {
             if queue.is_empty() {
                 hints.waiters.remove(key);
             } else if eligible {
-                // The chosen waiter was cancelled or matched elsewhere. Relay
-                // any unused opportunity without waiting for a future release.
                 let _ = self.events.send(key.clone());
             }
         }
@@ -326,7 +302,6 @@ struct Probe<'a> {
 impl Drop for Probe<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            // A cancelled or failed probe may never receive a release event.
             self.board.hints.lock().nodes.remove(self.node);
             let _ = self.board.events.send(self.node.clone());
         }
@@ -359,9 +334,7 @@ impl Drop for Board {
     }
 }
 
-// A response and its board claims can finish on different tasks. Carry
-// ownership across the release queue itself, including cancelled EVALs.
-// The permit is Send but its FnOnce drop callback is not Sync.
+// Carry permit ownership across the release queue (including cancelled EVALs); permit is Send but not Sync.
 type Admission = Arc<Mutex<gateway_store::ConcurrencyPermit>>;
 tokio::task_local! {
     static ADMISSION: Admission;
@@ -377,8 +350,6 @@ pub(crate) fn with_admission<F: std::future::Future>(
 }
 
 struct Release {
-    // Keep renewing until both the HTTP body and every release finish.
-    // On unavailable Redis the existing durable PG handoff is the fallback.
     _admission: Option<Admission>,
     node: NodeKey,
     owner: String,
@@ -386,10 +357,6 @@ struct Release {
     ack: Option<oneshot::Sender<bool>>,
 }
 
-// Keep the existing opaque hash field and one fresh nonce per attempt. A
-// surviving owner can be joined to scheduler evidence after a gateway crash,
-// without copying arbitrary client text or another Redis command. The UUID
-// prefix alone is never a release token.
 fn execution_owner(request_id: &str) -> String {
     let nonce = uuid::Uuid::new_v4().simple();
     match uuid::Uuid::try_parse(request_id) {
@@ -413,8 +380,7 @@ fn release_command(prefix: &str, epoch: &str, channel: &str, batch: &[Release]) 
     cmd
 }
 
-// Reserve space for cleanup *before* writing. Even cancellation while awaiting
-// the Redis reply cannot silently discard a release under backpressure.
+// Reserve release channel capacity before writing so cancellation under backpressure cannot drop cleanup.
 struct Grant {
     pending: Option<(mpsc::OwnedPermit<Release>, Release)>,
     authorized: bool,
@@ -439,8 +405,6 @@ impl ExecutionPermit for Grant {
             msg.ack = Some(tx);
         }
         self.enqueue();
-        // Allow the batch writer its four bounded attempts and backoff.
-        // Timing out never cancels the release or authorizes another claim.
         let limit = self
             .command_timeout
             .saturating_mul(4)
@@ -463,7 +427,6 @@ impl Drop for Grant {
             }
             self.enqueue();
         } else if let Some((_, msg)) = &self.pending {
-            // Lease expiry or shutdown is not proof of upstream completion.
             tracing::error!(node=%msg.node,owner=%msg.owner,"shared execution needs reconciliation");
         }
     }
@@ -536,8 +499,6 @@ impl ExecutionBoard for Board {
                 tracing::debug!(target:"gateway_execution::suppressed", %node, %request_id);
                 return Ok(None);
             }
-            // Hints only know the ordinary limit. A returning session always asks Redis,
-            // and so does a waiter whose turn it is.
             let version = if overflow > 0 || offered {
                 Some(0)
             } else {
@@ -579,8 +540,7 @@ impl ExecutionBoard for Board {
             };
             let mut conn = self.conn.clone();
             let start = std::time::Instant::now();
-            // EVAL sends exactly one command, including on a cold server. There
-            // is no deferred EVALSHA retry after a cancelled command.
+            // Use EVAL (not EVALSHA) so a cancelled command never triggers a deferred retry.
             let mut cmd = redis::cmd("EVAL");
             let script = if self.queue.is_some() {
                 queue::CLAIM
@@ -603,8 +563,7 @@ impl ExecutionBoard for Board {
             } else if self.last_grant {
                 cmd.arg("last");
             }
-            // A prior attempt can still be waiting for a batched release on a
-            // different node. Subscribe before EVAL to avoid missing that event.
+            // Subscribe before EVAL so a batched release from a prior attempt cannot be missed.
             let mut changes = self.events.subscribe();
             let reply = timeout(self.command_timeout, async {
                 loop {
@@ -634,8 +593,6 @@ impl ExecutionBoard for Board {
             })
             .await
             .map_err(|_| unavailable())??;
-            // A peer may own the other slots. The last grant is still a
-            // success, but spare local probes would just hit a full board.
             let (outcome, retired) = if self.last_grant && reply == 2 {
                 (1, self.hints.lock().observe_full(node, version))
             } else {
@@ -658,15 +615,12 @@ impl ExecutionBoard for Board {
                     Ok(None)
                 }
                 -4 => {
-                    // Free, but promised to earlier tickets. They may leave
-                    // without a release, so do not remember this as full.
                     self.hints.lock().nodes.remove(node);
                     probe.completed = true;
                     grant.pending.take();
                     Ok(None)
                 }
                 _ => {
-                    // Epoch and capacity mismatch reject before writing.
                     grant.pending.take();
                     Err(unavailable())
                 }
@@ -688,9 +642,6 @@ async fn subscribe(
     Ok(sub)
 }
 
-// Store only already requested releases. An absent heartbeat cannot prove
-// that an upstream stream ended. Replaying the exact epoch and nonce is safe
-// even if Redis executed the first release but the reply was lost.
 async fn save_releases(
     pool: &gateway_store::PgPool,
     board: &str,
@@ -719,9 +670,6 @@ fn release_db_error(err: impl std::fmt::Display) -> StoreError {
     StoreError::Database(format!("execution release recovery: {err}"))
 }
 
-// If both stores are unavailable, keep ownership of this bounded batch in
-// the existing writer. Never turn journal success into a Redis release ACK.
-// No detached retries per request: the bounded sender applies backpressure.
 async fn retain_failed_releases(
     pool: &gateway_store::PgPool,
     board: &str,
@@ -834,9 +782,7 @@ fn spawn_release_recovery(
     })
 }
 
-// PG remembers the first Redis generation, including when both gateways
-// restart. Serialise initial registration, never restore a missing epoch
-// from PG: doing so would re-enable stale owners on an empty board.
+// Never restore a missing Redis epoch from PG; doing so would re-enable stale owners on an empty board.
 async fn pinned_epoch(
     pool: &gateway_store::PgPool,
     conn: &mut ConnectionManager,
@@ -896,8 +842,6 @@ pub(crate) async fn connect(
     let client = Client::open(url).map_err(|_| startup_error())?;
     let ns = format!("{}:{{execution}}:v1", cfg.redis_key_prefix);
     let channel = format!("{ns}:available");
-    // Keep the release protocol compatible with gateways running the
-    // original board. Silence on the extra channel means normal probing.
     let mut queue = None;
     let (full_topic, flex, last_grant) = match std::env::var("KIN_EXECUTION_MATCH").as_deref() {
         Ok(mode @ ("live" | "flex")) => (Some(format!("{ns}:full")), mode == "flex", false),
@@ -918,8 +862,7 @@ pub(crate) async fn connect(
     let command_timeout = Duration::from_millis(cfg.redis_command_timeout_ms.max(1));
     let connect_timeout = Duration::from_millis(cfg.redis_connect_timeout_ms.max(1));
     let (conn, epoch, mut subscriber) = timeout(connect_timeout, async {
-        // The default backoff multiplies by 100: after a one second retry fails,
-        // the next one is minutes away and every claim times out until then.
+        // Default Redis backoff multiplies by 100, turning a 1s retry failure into a multi-minute outage.
         let retry = ConnectionManagerConfig::new()
             .set_connection_timeout(connect_timeout)
             .set_max_delay(250);
@@ -992,8 +935,7 @@ pub(crate) async fn connect(
                     let _ = wake.send(node);
                 }
             }
-            // An interrupted subscription can miss releases. A single rescan
-            // after SUBSCRIBE closes that window; there is no capacity timer.
+            // Rescan once after SUBSCRIBE because an interrupted subscription can miss releases.
             if full.is_some() {
                 published.lock().reset();
             }
@@ -1029,15 +971,12 @@ pub(crate) async fn connect(
     );
     tokio::spawn(async move {
         let mut batch = Vec::with_capacity(RELEASE_BATCH);
-        // Drain only what is already queued. Never delay an isolated release
-        // to fill a batch, and retry the same fenced owners after an ambiguous reply.
         while rx.recv_many(&mut batch, RELEASE_BATCH).await != 0 {
             let started = Instant::now();
             let cmd = release_command(&prefix, &generation, &channel, &batch);
             let mut released = false;
             for delay in [0, 50, 250, 1000] {
                 if delay == 50 {
-                    // Only the first unconfirmed attempt, and never the nonce.
                     for msg in &batch {
                         tracing::debug!(target: "gateway_execution::release_unconfirmed",
                             request_prefix = msg.owner.get(..32).filter(|_| msg.owner.len() == 64));
@@ -1064,8 +1003,7 @@ pub(crate) async fn connect(
                 )
                 .await;
             }
-            // An epoch-checked script returning zero also confirms absence:
-            // a previous attempt may already have deleted this exact owner.
+            // Epoch-checked script returning 0 confirms absence (a prior attempt may have already deleted this owner).
             for msg in &mut batch {
                 if let Some(ack) = msg.ack.take() {
                     let _ = ack.send(released);
@@ -1237,8 +1175,6 @@ mod tests {
             (-3, 1) => ("B", b),
             other => panic!("unexpected authorization {other:?}"),
         };
-        // Model a lost reply. The other client sees exactly the original
-        // grant. No new EVAL of CLAIM is needed or permitted.
         let different = execution_owner(&request);
         for (generation, cap, token, expected) in [
             ("e1", 2, &owner, 1),
@@ -1370,8 +1306,6 @@ mod tests {
             _admission: None,
             ack: None,
         }];
-        // Lose both release routes, then restore Redis while PG is still
-        // unavailable. A stale epoch can never free the replacement owner.
         let unavailable_pg = gateway_store::build_pg_pool(&pg, 1).unwrap();
         unavailable_pg.close();
         let _: () = c.set(&epoch, "e2").await.unwrap();
@@ -1537,17 +1471,14 @@ mod tests {
         b.update(1, std::slice::from_ref(&node), true);
         l.sync(&b).await;
         l.quiet().await;
-        // Released through one gateway, offered to the oldest ticket of the other.
         l.release("n", first).await;
         let notice = l.turn().await;
         assert_eq!(notice, format!("n {}", a.member(1)));
         assert_eq!(a.notice(&notice), Some(node.clone()));
         assert_eq!(b.notice(&notice), None);
         assert!(a.has_turn(1, &node) && !b.has_turn(1, &node));
-        // The unit is free, but neither a newcomer nor the second may take it.
         assert_eq!(l.claim("n", 1, 0, "").await.0, -4);
         assert_eq!(l.claim("n", 1, 0, &b.member(1)).await.0, -4);
-        // A returning session above the ordinary limit does not queue.
         let (over, extra) = l.claim("n", 1, 1, "").await;
         assert_eq!(over, 2);
         assert_eq!(l.claim("n", 1, 0, &a.member(1)).await.0, 0);
@@ -1572,7 +1503,6 @@ mod tests {
         let nodes = [NodeKey::from("m"), NodeKey::from("n")];
         let (_, m) = l.claim("m", 1, 0, "").await;
         let (_, n) = l.claim("n", 1, 0, "").await;
-        // The release came before the registration: joining offers the unit.
         l.release("m", m).await;
         l.quiet().await;
         a.update(1, &nodes, false);
@@ -1581,17 +1511,14 @@ mod tests {
         b.update(1, &nodes, false);
         l.sync(&b).await;
         l.turn().await;
-        // Cancelled with the offer in hand: the next ticket gets it.
         a.cancel(1);
         l.sync(&a).await;
         assert_eq!(l.turn().await, format!("m {}", b.member(1)));
-        // One grant leaves every line, so it cannot be offered a second unit.
         let (won, m) = l.claim("m", 1, 0, &b.member(1)).await;
         assert_eq!(won, 2);
         assert_eq!(l.leftovers().await, Vec::<String>::new());
         l.release("n", n).await;
         l.quiet().await;
-        // A dead gateway: its lease is gone, and the next look drops its ticket.
         let (_, n) = l.claim("n", 1, 0, "").await;
         a.update(2, &nodes, false);
         l.sync(&a).await;
@@ -1629,7 +1556,6 @@ mod tests {
             q.update(ticket, std::slice::from_ref(&node), true);
             l.sync(&q).await;
         }
-        // Capacity one: only the next ticket is inside the window of the oldest.
         for expected in [2, 1, 3, 4] {
             while timeout(Duration::from_millis(50), l.turns.on_message().next())
                 .await

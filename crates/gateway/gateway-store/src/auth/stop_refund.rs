@@ -2,21 +2,14 @@ use super::{GatewayAuthStore, StoreError};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-/// PG ends the statement this much earlier than the caller stops waiting for it.
 const REPLY_MARGIN: Duration = Duration::from_millis(200);
 
 impl GatewayAuthStore {
-    /// Gives back the units of this process's requests which have no bill. Only for a gateway
-    /// about to exit: a request it still runs is refunded too and can no longer be charged.
-    /// Holds with a bill, and those reported for review, stay.
-    ///
-    /// Ends after `within`. An error leaves open whether the units came back. Never cancel this
-    /// from outside: that returns a busy connection to the pool.
+    /// Never cancel externally: that returns a busy connection to the pool.
     pub async fn refund_unbilled_holds(&self, within: Duration) -> Result<u64, StoreError> {
         let error = |e: &dyn std::fmt::Display| StoreError::Database(format!("stop refund: {e}"));
         let deadline = Instant::now() + within;
-        // `report_unresolved` adds an operation to `for_review` before it leaves
-        // `pending_overlay`. Reading in the other order could miss it in both.
+        // Read `pending_overlay` before `for_review`; `report_unresolved` moves ops in the reverse order.
         let mut keep: Vec<String> = Vec::new();
         for ops in self.pending_overlay.iter() {
             keep.extend(ops.keys().cloned());
@@ -30,7 +23,7 @@ impl GatewayAuthStore {
             .saturating_duration_since(Instant::now())
             .saturating_sub(REPLY_MARGIN)
             .as_millis();
-        // Zero would switch the limit off.
+        // Zero disables `statement_timeout` in PG.
         if limit == 0 {
             return Err(error(&"no time left"));
         }
@@ -53,7 +46,6 @@ impl GatewayAuthStore {
             Ok(Err(e)) => error(&e),
             Err(_) => error(&"timed out"),
         };
-        // It may still be busy, and the pool would hand it to the next caller.
         crate::db::abandon(db);
         Err(failed)
     }

@@ -1,8 +1,3 @@
-//! Native port of `legacy/scripts/seed-crag.mjs` (`seedCragFactory`).
-//!
-//! Seeds or safely same-issuer-upgrades the host's CRAG v2 kernel package tree and optional
-//! custom-OS shared store without invoking Node during container startup.
-
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -44,7 +39,6 @@ pub fn run(args: &[String]) -> i32 {
 
     let target = PackageEnv::from_process(root.clone()).target_arch();
     let other = if target == "arm64" { "amd64" } else { "arm64" };
-    // A fresh bind mount must also serve workers with a different CPU.
     if image_root.join("kernels/v2").join(other).is_dir() {
         if let Err(err) = seed_crag_factory(&root, &image_root, other) {
             eprintln!("CRAG {other} factory initialization failed: {err}");
@@ -459,9 +453,6 @@ fn stage_fresh_crag_tree(
     res
 }
 
-// ---------------------------------------------------------------------------
-// Shared store sync (delegated to SSOT `vm2_crag::shared_store`)
-
 fn sync_shared_store_if_present(
     root: &Path,
     arch: &str,
@@ -477,7 +468,6 @@ fn sync_shared_store_if_present(
     if !Path::new(&env.shared_store_dir()).is_dir() {
         return Ok(StoreSyncOutcome::skipped());
     }
-    // The sync checks every destination component before its no-change fast path.
     let outcome = sync_shared_store_crag(
         &store_root,
         arch,
@@ -498,9 +488,6 @@ fn sync_shared_store_if_present(
 fn non_empty_opt(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
-
-// ---------------------------------------------------------------------------
-// Main `seedCragFactory(root, imageRoot, { arch })` entry
 
 pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<Value, String> {
     if !matches!(arch, "amd64" | "arm64") {
@@ -728,7 +715,6 @@ pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<V
         pointer_temp = None;
         update_release_index(&base, arch, &relative, ptr_payload);
 
-        // Keep the factory tree cleanly aligned (without stale claude-code-<old> dirs).
         let factory_stage =
             mkdtemp(&base.join(format!(".{arch}.new-"))).map_err(|e| e.to_string())?;
         let factory_backup = destination
@@ -892,15 +878,12 @@ pub(super) mod tests {
         fs::create_dir_all(&root).unwrap();
         seed_signed_crag_pkg(&image_root.join("kernels/v2/amd64"));
 
-        // 1. Without `<root>/store`, seeding succeeds and skips store creation.
         let r1 = seed_crag_factory(&root, &image_root, "amd64").expect("initial seed failed");
         assert_eq!(r1["ok"], true);
         assert_eq!(r1["seeded"], true);
         assert_eq!(r1["store_changed"], false);
         assert!(!root.join("store").exists());
 
-        // 2. Once `<root>/store` exists (e.g. Docker Compose bind mount `./store:/opt/vm2api/store`),
-        // even with restrictive 0700 mode, seed-crag populates it and fixes permissions to 0755/0555.
         let store = root.join("store");
         fs::create_dir_all(&store).unwrap();
         fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
@@ -920,14 +903,12 @@ pub(super) mod tests {
             0o555
         );
 
-        // 3. Idempotent re-run reports up_to_date / store_changed=false.
         let r3 = seed_crag_factory(&root, &image_root, "amd64").expect("idempotent seed failed");
         assert_eq!(r3["ok"], true);
         assert_eq!(r3["changed"], false);
         assert_eq!(r3["store_changed"], false);
         assert_eq!(r3["reason"], "up_to_date");
 
-        // 4. Restrictive 0500 permission drift on Claude binary is detected and healed.
         fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o500)).unwrap();
         let r4 = seed_crag_factory(&root, &image_root, "amd64").expect("heal seed failed");
         assert_eq!(r4["store_changed"], true);

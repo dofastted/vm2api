@@ -1,26 +1,3 @@
-//! CRAG V5.1 `POST /v1/agent/sessions` native multisession client & contract helpers.
-//!
-//! Aligned 1:1 with `src/lib/protocol/handle-agent-sessions.mjs` and
-//! `src/lib/transport/rust-kernel-client.mjs` (`dispatchRustAgentSession`, `cancelRustKernelRequest`).
-//!
-//! Wire contract:
-//! - Inbound route: `POST /v1/agent/sessions` (streaming NDJSON or SSE when `stream !== false`, JSON when `stream === false`).
-//! - Tenant-scoped kernel session ID:
-//!   `ks_` + first 48 lowercase hex chars of `SHA256("vm2api-agent-session-v1\0" || tenant_principal || "\0" || public_session_id)`.
-//! - Outbound kernel UDS/gate endpoint: `POST /internal/v1/agent/sessions` with headers:
-//!   `content-type: application/json`, `x-kin-internal-token`, `x-internal-token`,
-//!   `x-claude-code-session-id: <kernel_session_id>`, optional `x-tenant-id`, optional `accept`.
-//! - Outbound JSON body merges caller body (stripping nested `body` and dangerous caller-supplied
-//!   control keys `permission_mode`, `initialize`, `inbound`/`control_responses`, `clear_after_turn`)
-//!   + `session_id: kernel_session_id` + `request_id`.
-//! - Cancellation: on client abort or idle timeout (`timeout_ms`, default 600_000ms),
-//!   fire `POST /internal/v1/cancel` with `{ request_id, session_id }`.
-//! - Response rewriting: all protocol `session_id` / `parent_session_id` fields (top-level, `result`,
-//!   `events[*]`, and nested objects/arrays) are recursively remapped back to `public_session_id`,
-//!   and leaked internal UUIDs / kernel session IDs are scrubbed from `stderr` frames.
-//! - Terminal usage extraction: final `type == "result"` frame (`subtype == "success"` or `is_error == true` or
-//!   `subtype.starts_with("error")`) yields `AgentSessionTerminalUsage` from `usage` / `modelUsage` / `total_cost_usd`.
-
 use crate::cluster_direct::{
     ClusterDirectDialer, ClusterDirectLinkConfig, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS,
     GateDialError, GateSocketKind,
@@ -60,8 +37,6 @@ const DEFAULT_NDJSON_CONTENT_TYPE: &str = "application/x-ndjson; charset=utf-8";
 const STREAM_EVENT_CHANNEL_CAPACITY: usize = 64;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Derive tenant-scoped kernel `session_id` (`ks_<48-hex>`) matching
-/// `handle-agent-sessions.mjs:deriveScopedKernelSessionId`.
 pub fn derive_scoped_kernel_session_id(tenant_principal: &str, session_id: &str) -> String {
     let principal = if tenant_principal.is_empty() {
         "panel"
@@ -77,8 +52,6 @@ pub fn derive_scoped_kernel_session_id(tenant_principal: &str, session_id: &str)
     format!("ks_{}", &digest[..48])
 }
 
-/// Resolve canonical `tenant_principal` string matching
-/// `handle-agent-sessions.mjs:resolveAgentTenantPrincipal`.
 pub fn resolve_agent_tenant_principal(
     api_key_id: Option<&str>,
     api_key_kind: Option<&str>,
@@ -105,8 +78,6 @@ pub fn resolve_agent_tenant_principal(
     format!("kind:{kind}")
 }
 
-/// Validate inbound `/v1/agent/sessions` body has a non-empty `prompt`, `message.content`,
-/// or user message in `messages` (matching `handle-agent-sessions.mjs:hasValidAgentPrompt`).
 pub fn has_valid_agent_prompt(body: &serde_json::Value) -> bool {
     let Some(obj) = body.as_object() else {
         return false;
@@ -136,8 +107,6 @@ pub fn has_valid_agent_prompt(body: &serde_json::Value) -> bool {
     false
 }
 
-/// Check whether a JSON frame is a terminal CRAG agent session `result` event
-/// (`rust-kernel-client.mjs:isAgentSessionResult`).
 pub fn is_agent_session_result(event: &serde_json::Value) -> bool {
     let Some(obj) = event.as_object() else {
         return false;
@@ -175,9 +144,6 @@ fn json_nonneg_f64_pair(obj: &Map<String, Value>, primary: &str, alt: &str) -> O
         .filter(|f| f.is_finite() && *f >= 0.0)
 }
 
-/// Extract terminal billing/usage metadata from a CRAG native agent stream's final `result`
-/// event, supporting both top-level `usage` and per-model `modelUsage`
-/// (`rust-kernel-client.mjs:extractAgentSessionTerminalUsage`).
 pub fn extract_agent_session_terminal_usage(
     event: &serde_json::Value,
     fallback_model: Option<&str>,
@@ -287,12 +253,7 @@ pub fn extract_agent_session_terminal_usage(
     })
 }
 
-/// Caller-supplied control keys stripped before forwarding `/v1/agent/sessions` payloads to CRAG.
-///
-/// External API callers must never override resident Claude Code permission modes (e.g.
-/// `bypassPermissions`), inject `initialize` control frames (`hooks`, `mcpServers`), pass raw
-/// `inbound` / `control_responses` stdin frames, override `clear_after_turn` isolation defaults,
-/// or smuggle nested overrides through a `body` wrapper.
+/// Security denylist: external callers must never override CRAG permission modes, hooks, stdin frames, or `body` wrappers.
 pub const FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS: &[&str] = &[
     "body",
     "permission_mode",
@@ -307,8 +268,6 @@ pub const FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS: &[&str] = &[
     "clearAfterTurn",
 ];
 
-/// Strip forbidden caller-supplied control fields from an outbound `/v1/agent/sessions` JSON map
-/// so CRAG always enforces server-side safe defaults.
 pub fn sanitize_agent_session_outbound_map(outbound_map: &mut Map<String, Value>) {
     for key in FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS {
         outbound_map.remove(*key);
@@ -337,7 +296,6 @@ fn is_uuid_at(bytes: &[u8], i: usize) -> bool {
 }
 
 fn kernel_session_id_len_at(bytes: &[u8], i: usize) -> Option<usize> {
-    // Matches `ks_<48-hex>` plus optional `:rg<digits>` reset-generation suffix.
     if i + 51 > bytes.len() || &bytes[i..i + 3] != b"ks_" {
         return None;
     }
@@ -399,11 +357,6 @@ fn scrub_stderr_internal_ids(text: &str, public_session_id: &str) -> String {
     out
 }
 
-/// Recursively rewrite protocol `session_id` / `parent_session_id` fields across the entire
-/// response tree (top-level, `result` regardless of `type`, `events[*]`, and any nested objects
-/// or arrays) back to `public_session_id`, and scrub leaked internal UUIDs / kernel session IDs
-/// from `stderr` frames without mutating assistant message content, `tool_use` `input` arguments,
-/// or `tool_result` outputs (`rust-kernel-client.mjs:publicAgentSessionResponse`).
 pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_id: &str) {
     if public_session_id.is_empty() || !value.is_object() {
         return;
@@ -518,9 +471,6 @@ pub struct AgentSessionNonStreamResponse {
     pub headers: HeaderMap,
     pub body: serde_json::Value,
     pub terminal_usage: Option<AgentSessionTerminalUsage>,
-    /// `true` only when a non-2xx JSON response is an unambiguous pre-execution rejection
-    /// (pure `{ "error": { ... } }` envelope with zero terminal result, events, usage, or
-    /// local `license_*` denial markers).
     pub pre_execution_rejection: bool,
 }
 
@@ -537,24 +487,16 @@ pub enum AgentSessionDispatchResult {
     Json(AgentSessionNonStreamResponse),
 }
 
-/// Client dispatching `POST /internal/v1/agent/sessions` & `POST /internal/v1/cancel`
-/// to CRAG v2 `native_multisession` slots over UDS or direct `kin-slot-gate`.
 #[derive(Clone)]
 pub struct AgentSessionClient {
     crag_client: Arc<CragUdsClient>,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
 }
 
-/// Error returned by [`AgentSessionClient::dispatch_classified`] and
-/// [`AgentSessionClient::dispatch_with_direct_link_classified`], preserving whether failure
-/// happened strictly before any HTTP request bytes were written to the slot connection.
 #[derive(Debug)]
 pub struct AgentSessionDispatchError {
     pub error: GatewayError,
-    /// `true` only when failure occurred before sending the request (reading the slot token or
-    /// opening the UDS/gate connection), meaning cross-slot failover cannot duplicate tool
-    /// execution on the first slot. License denials (`verify_license`) and post-send errors set
-    /// this to `false`.
+    /// `true` only before request bytes leave the gateway so cross-slot failover cannot duplicate tool execution.
     pub pre_send_slot_failure: bool,
 }
 
@@ -605,7 +547,6 @@ impl AgentSessionClient {
         self.dispatch_classified(vm, req).await.map_err(|e| e.error)
     }
 
-    /// Classified variant of [`Self::dispatch`] indicating whether cross-slot replay is safe.
     pub async fn dispatch_classified(
         &self,
         vm: &VmRuntimeRecord,
@@ -615,22 +556,17 @@ impl AgentSessionClient {
             .await
     }
 
-    /// Direct-link dispatch that marks pre-send vs post-send
-    /// dispatch failures so callers never replay an already-submitted Agent Session turn onto a
-    /// different slot.
     pub async fn dispatch_with_direct_link_classified(
         &self,
         vm: &VmRuntimeRecord,
         req: AgentSessionDispatchRequest,
         direct_link: Option<&ClusterDirectLinkConfig>,
     ) -> Result<AgentSessionDispatchResult, AgentSessionDispatchError> {
-        // 1. Fail-closed CRAG slot license verification BEFORE reading token or opening any socket.
+        // Fail-closed license gate BEFORE reading token or opening any socket.
         self.crag_client
             .verify_license(vm, current_unix_sec())
             .map_err(AgentSessionDispatchError::non_retryable)?;
 
-        // 2. Validate & prepare outbound JSON body (strip `body` and forbidden control keys,
-        //    then inject tenant-scoped `session_id` & `request_id`).
         let caller_obj = req.body.as_object().ok_or_else(|| {
             AgentSessionDispatchError::non_retryable(GatewayError::Blocked {
                 http_status: 400,
@@ -694,13 +630,11 @@ impl AgentSessionClient {
             ));
         }
 
-        // 3. Read slot internal token (`x-kin-internal-token` & `x-internal-token`).
         let socket_path = self.crag_client.resolve_socket_path(vm);
         let internal_token = self
             .read_slot_internal_token(vm, &socket_path)
             .map_err(AgentSessionDispatchError::pre_send)?;
 
-        // 4. Build HTTP/1.1 request to `/internal/v1/agent/sessions`.
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri(CRAG_AGENT_SESSIONS_PATH)
@@ -763,15 +697,12 @@ impl AgentSessionClient {
         let idle_timeout = Duration::from_millis(effective_timeout_ms);
         let connect_timeout = self.crag_client.config().connect_timeout.min(idle_timeout);
 
-        // 5. Connect via direct `kin-slot-gate` (if configured & not in backoff) or local UDS.
         let mut sender = self
             .connect_kernel_sender(vm, &socket_path, direct_link, connect_timeout)
             .await
             .map_err(AgentSessionDispatchError::pre_send)?;
 
-        // 6. Await response headers bounded by `idle_timeout`; on timeout fire `/internal/v1/cancel`.
-        //    Any failure here happens after handing `http_req` to hyper `sender`, so execution state
-        //    on the slot is unknown and cross-slot replay must NOT occur.
+        // Once handed to `sender`, slot execution state is unknown; never replay across slots.
         let resp = match tokio::time::timeout(idle_timeout, sender.send_request(http_req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => {
@@ -816,7 +747,6 @@ impl AgentSessionClient {
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
         };
 
-        // 7. Non-streaming OR upstream non-2xx: buffer bounded body with per-chunk `idle_timeout`.
         if !effective_stream || !(200..300).contains(&status_u16) {
             return self
                 .collect_non_streaming_response(
@@ -837,7 +767,6 @@ impl AgentSessionClient {
                 .map_err(AgentSessionDispatchError::non_retryable);
         }
 
-        // 8. Streaming 2xx (NDJSON or SSE): prepare downstream response headers & spawn framing task.
         let content_type = parts
             .headers
             .get(CONTENT_TYPE)
@@ -880,8 +809,7 @@ impl AgentSessionClient {
         let direct_link_clone = direct_link.cloned();
 
         tokio::spawn(async move {
-            // Hold `sender` alive for the duration of the HTTP/1.1 body stream; dropping it on exit
-            // tears down the dedicated kernel socket immediately if cancelled/errored.
+            // Keep `sender` alive for the stream lifetime; dropping it tears down the kernel socket on cancel.
             let _keep_sender = sender;
             drive_agent_session_stream(
                 client_clone,
@@ -920,7 +848,6 @@ impl AgentSessionClient {
             .await
     }
 
-    /// Fire `POST /internal/v1/cancel` (`{ request_id, session_id }`) over direct gate or local UDS.
     pub async fn cancel_with_direct_link(
         &self,
         vm: &VmRuntimeRecord,
@@ -1292,9 +1219,6 @@ impl AgentSessionClient {
             ));
         }
 
-        // Upstream non-2xx: inspect for any terminal result or execution artifacts so partial or
-        // completed turns are never blindly replayed across slots, and synthesize
-        // `invalid_kernel_response` fail-closed when non-JSON.
         match parsed {
             Some(mut val) => {
                 let effective_status = if status == 0 { 502 } else { status };
@@ -1345,9 +1269,6 @@ impl AgentSessionClient {
 
 pub const HEADER_CRAG_EXECUTION_PHASE: &str = "x-crag-execution-phase";
 
-/// Returns `true` iff the upstream response carries an explicit, unambiguous
-/// `x-crag-execution-phase: pre_execution` header (at least one occurrence, every
-/// occurrence valid UTF-8 trimming case-insensitively to `"pre_execution"`).
 pub fn has_explicit_pre_execution_marker(headers: &HeaderMap) -> bool {
     let mut seen = false;
     for val in headers.get_all(HEADER_CRAG_EXECUTION_PHASE) {
@@ -1378,8 +1299,6 @@ fn is_known_crag_license_code(s: &str) -> bool {
     )
 }
 
-/// Extract CRAG license rejection code across all supported wire formats
-/// (aligned 1:1 with `CRAG_LICENSE_CODE_RE` & `extractCragLicenseCode` in `src/lib/core/errors.mjs`).
 pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
     let candidates = [
         body.get("error")
@@ -1415,12 +1334,7 @@ pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
     None
 }
 
-/// Parse raw JSON wire bytes while rejecting duplicate object keys at any nesting depth.
-///
-/// `serde_json::from_slice::<Value>` silently keeps the last value when a JSON object
-/// repeats a key (e.g. `error`, `type`, or `code`). Replay eligibility MUST inspect a tree
-/// verified free of duplicate keys so shadowed execution artifacts or conflicting codes
-/// always fail closed.
+/// Reject duplicate JSON keys at any depth so shadowed execution artifacts cannot bypass replay checks.
 pub(crate) fn parse_json_rejecting_duplicate_keys(bytes: &[u8]) -> Option<Value> {
     struct StrictJsonValue(Value);
 
@@ -1851,7 +1765,7 @@ impl AgentStreamParserState {
         tx: &mpsc::Sender<AgentSessionStreamEvent>,
     ) -> StreamFrameOutcome {
         if self.is_sse {
-            // SSE dispatches strictly on blank lines (`\n\n`). EOF must never complete a truncated frame.
+            // SSE dispatches strictly on blank lines; EOF must never complete a truncated frame.
             self.sse_lines.clear();
             self.sse_frame_bytes = 0;
             self.line_buf.clear();
@@ -2016,8 +1930,7 @@ impl AgentStreamParserState {
         StreamFrameOutcome::Continue
     }
 
-    /// Capture terminal usage BEFORE forwarding the final chunk so a client disconnecting
-    /// immediately upon seeing the result frame cannot erase billing metadata.
+    /// Capture terminal usage BEFORE forwarding the final chunk so immediate client disconnect cannot drop billing.
     async fn capture_result_if_terminal(
         &mut self,
         frame: &Value,
@@ -2426,8 +2339,6 @@ mod tests {
                     let raw = req.into_body().collect().await.unwrap().to_bytes();
                     *body_capture.lock().unwrap() = serde_json::from_slice(&raw).unwrap();
 
-                    // Split multi-byte UTF-8 ("你好🚀") across transport chunks AND embed `ksid` inside
-                    // assistant text to prove caller content is untouched while protocol `session_id` is rewritten.
                     let line1 = serde_json::json!({
                         "type": "assistant",
                         "session_id": ksid,
@@ -2454,7 +2365,6 @@ mod tests {
                     .to_string();
 
                     let full_payload = format!("{line1}\n{line2}\n").into_bytes();
-                    // Split right inside the 3-byte UTF-8 sequence of '好' / 4-byte '🚀'
                     let split_idx = line1.find("好").unwrap() + 1;
                     let part_a = Bytes::copy_from_slice(&full_payload[..split_idx]);
                     let part_b = Bytes::copy_from_slice(&full_payload[split_idx..]);
@@ -2538,7 +2448,6 @@ mod tests {
         while let Some(ev) = stream_resp.rx.recv().await {
             events.push(ev);
         }
-        // Event 0: assistant chunk; Event 1: TerminalUsage (captured BEFORE final chunk!); Event 2: result chunk
         assert_eq!(events.len(), 3);
         let AgentSessionStreamEvent::Chunk(c0) = &events[0] else {
             panic!("expected first event Chunk");
@@ -2609,7 +2518,6 @@ mod tests {
 
                             let n = req_count.fetch_add(1, Ordering::SeqCst);
                             let sse_payload = if n == 0 {
-                                // Valid SSE stream with comment keepalive, event metadata, error_max_turns result, and [DONE]
                                 concat!(
                                     ": keep-alive\n\n",
                                     "event: progress\ndata: {\"type\":\"system\",\"session_id\":\"ks_internal\"}\n\n",
@@ -2617,7 +2525,6 @@ mod tests {
                                     "data: [DONE]\n\n"
                                 )
                             } else {
-                                // Premature [DONE] without any `type: "result"` frame -> must emit agent_session_incomplete!
                                 concat!(
                                     "event: progress\ndata: {\"type\":\"system\",\"session_id\":\"ks_internal\"}\n\n",
                                     "data: [DONE]\n\n"
@@ -2645,7 +2552,6 @@ mod tests {
 
         let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
 
-        // Call 1: Complete SSE stream with `error_max_turns` result
         let mut req1 = sample_dispatch_req(
             "pub-sse-1",
             "master",
@@ -2682,7 +2588,6 @@ mod tests {
         assert!(raw_sse.contains("\"session_id\":\"pub-sse-1\""));
         assert!(!raw_sse.contains("ks_internal"));
 
-        // Call 2: Premature `[DONE]` without terminal result -> `agent_session_incomplete`
         let req2 = sample_dispatch_req(
             "pub-sse-2",
             "master",
@@ -2704,7 +2609,6 @@ mod tests {
         assert_eq!(err_status, 502);
         assert_eq!(err_code.as_str(), "agent_session_incomplete");
 
-        // Wait briefly for spawned best-effort cancel on premature [DONE]
         let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         while cancel_hits.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2790,7 +2694,6 @@ mod tests {
 
         let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
 
-        // 1. Valid non-stream JSON with `events[*]` result
         let req_ok = sample_dispatch_req(
             "pub-json-1",
             "managed:ak_5",
@@ -2809,7 +2712,6 @@ mod tests {
         assert_eq!(usage.output_tokens, 25);
         assert_eq!(usage.official_cost_usd, Some(0.0031));
 
-        // 2. 200 OK without terminal `result` -> 502 `agent_session_incomplete`
         let req_inc = sample_dispatch_req(
             "pub-json-2",
             "managed:ak_5",
@@ -2831,7 +2733,6 @@ mod tests {
             other => panic!("expected GatewayError::Blocked, got {other:?}"),
         }
 
-        // 3. Upstream 403 JSON preserved for caller inspection / license retry
         let req_403 = sample_dispatch_req(
             "pub-json-3",
             "managed:ak_5",
@@ -2903,7 +2804,6 @@ mod tests {
                                         b"{\"type\":\"system\",\"session_id\":\"ks_live\"}\n",
                                     ))))
                                     .await;
-                                // Stall long enough to trigger idle timeout (mode 0) or client drop (mode 1)
                                 let sleep_ms = if current_mode == 0 { 2_000 } else { 5_000 };
                                 tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                             });
@@ -2926,9 +2826,6 @@ mod tests {
 
         let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
 
-        // Case A: Stream idle timeout (`timeout_ms = 400`) fires `/internal/v1/cancel` and emits 504 `worker_timeout`.
-        // `timeout_ms` also bounds connect + response headers, so it must leave room for a loaded CI
-        // runner; the mock stalls 2s after the first chunk, well past the idle window.
         let mut req_timeout = sample_dispatch_req(
             "pub-timeout",
             "managed:ak_t",
@@ -2967,7 +2864,6 @@ mod tests {
             assert_eq!(recorded[0]["session_id"], expected_ks_timeout);
         }
 
-        // Case B: Downstream client drops `rx` mid-stream -> immediately fires `/internal/v1/cancel`
         let mut req_drop = sample_dispatch_req(
             "pub-drop",
             "managed:ak_t",
@@ -3045,7 +2941,6 @@ mod tests {
             }
         });
 
-        // 1. Fail-closed license gate & body_too_large gate never dial UDS
         let (denied_client, denied_vm) = make_test_client_and_vm(
             &sock.0,
             CragLicenseVerdict::Denied {
@@ -3077,8 +2972,6 @@ mod tests {
         assert_eq!(err_413.http_status(), 413);
         assert_eq!(uds_hits.load(Ordering::SeqCst), 0);
 
-        // 2. Direct dialer unreachable -> triggers 30s node backoff via shared ClusterDirectDialer SSOT
-        //    and falls back cleanly to local UDS
         let dialer = Arc::new(ClusterDirectDialer::new());
         dialer.upsert_link(ClusterDirectLinkConfig {
             node_id: CompactString::const_new("node-remote-1"),
@@ -3142,8 +3035,6 @@ mod tests {
             derive_scoped_kernel_session_id("managed:ak_attacker", &victim_ksid)
         );
 
-        // Omitted public_session_id, kernel_session_id, and body.session_id generates a non-ks_ public UUID
-        // and a tenant-scoped `ks_` kernel session ID so internal `ks_` IDs never leak to clients.
         let anon_body = serde_json::json!({ "prompt": "hello" });
         let anon_req = AgentSessionDispatchRequest {
             body: anon_body.clone(),
@@ -3163,7 +3054,6 @@ mod tests {
         let ksid = derive_scoped_kernel_session_id("managed:ak_tenant_1", "pub-123");
         assert!(ksid.starts_with("ks_"));
 
-        // 1. Caller body supplies a non-`ks_` public session_id: preserve it as public_sid.
         let body_with_pub = serde_json::json!({
             "prompt": "hi",
             "session_id": "client-sess-42",
@@ -3185,8 +3075,6 @@ mod tests {
         assert_eq!(pub1, "client-sess-42");
         assert_eq!(kern1, ksid);
 
-        // 2. Caller body has no session_id (or a `ks_` string): generate a fresh UUIDv4 public_sid
-        //    so `ks_<48-hex>` never leaks into response headers or rewritten frames.
         let body_with_ks = serde_json::json!({
             "prompt": "hi",
             "session_id": ksid,
@@ -3221,7 +3109,6 @@ mod tests {
                     "\u{feff}{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{ksid}\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":5}}}}"
                 )
             };
-            // Feed BOM split across 2 chunks (1 byte + rest) to exercise partial-BOM buffering.
             let bytes = raw_payload.as_bytes();
             assert!(matches!(
                 parser.consume_chunk(&bytes[..1], &tx).await,
@@ -3266,7 +3153,6 @@ mod tests {
     async fn dispatch_classified_distinguishes_license_denial_missing_uds_and_post_send_reset() {
         let missing_sock = temp_uds_socket("missing-classified");
 
-        // 1. License denial -> non-retryable (`pre_send_slot_failure == false`)
         let (denied_client, denied_vm) = make_test_client_and_vm(
             &missing_sock.0,
             CragLicenseVerdict::Denied {
@@ -3291,7 +3177,6 @@ mod tests {
         assert!(!lic_err.pre_send_slot_failure);
         assert_eq!(lic_err.error.http_status(), 403);
 
-        // 2. Missing UDS socket (cannot connect) -> safe to fail over (`pre_send_slot_failure == true`)
         let (missing_client, missing_vm) =
             make_test_client_and_vm(&missing_sock.0, CragLicenseVerdict::Allowed);
         let conn_err = missing_client
@@ -3309,8 +3194,6 @@ mod tests {
             .expect("missing socket must fail");
         assert!(conn_err.pre_send_slot_failure);
 
-        // 3. Socket accepts, reads request bytes, and drops before sending headers -> NOT safe
-        //    to replay (`pre_send_slot_failure == false`)
         let reset_sock = temp_uds_socket("post-send-reset");
         let listener = UnixListener::bind(&reset_sock.0).expect("bind reset sock");
         let srv = tokio::spawn(async move {
@@ -3406,7 +3289,6 @@ mod tests {
             .await
         }
 
-        // 0. `has_explicit_pre_execution_marker` strict header contract.
         {
             let empty = HeaderMap::new();
             assert!(!has_explicit_pre_execution_marker(&empty));
@@ -3459,8 +3341,6 @@ mod tests {
             assert!(!has_explicit_pre_execution_marker(&non_utf8));
         }
 
-        // Generic strict-shape 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution`
-        // (and with conflicting duplicate headers) MUST fail closed (`pre_execution_rejection == false`).
         for (status_line, body) in [
             (
                 "429 Too Many Requests",
@@ -3513,7 +3393,6 @@ mod tests {
             );
         }
 
-        // 1. 503 with terminal `result` + `usage`: NOT pre_execution_rejection, extracts usage.
         let r_result = dispatch_raw_response(
             "503 Service Unavailable",
             "application/json",
@@ -3534,7 +3413,6 @@ mod tests {
             .expect("terminal usage extracted on 503 result");
         assert_eq!((usage.input_tokens, usage.output_tokens), (11, 7));
 
-        // 2. 503 with non-empty `events`: NOT pre_execution_rejection.
         let r_events = dispatch_raw_response(
             "503 Service Unavailable",
             "application/json",
@@ -3547,7 +3425,6 @@ mod tests {
         .await;
         assert!(!r_events.pre_execution_rejection);
 
-        // 3. 429 pure error envelope: pre_execution_rejection == true, terminal_usage == None.
         let r_pure_429 = dispatch_raw_response(
             "429 Too Many Requests",
             "application/json",
@@ -3561,7 +3438,6 @@ mod tests {
         assert!(r_pure_429.pre_execution_rejection);
         assert!(r_pure_429.terminal_usage.is_none());
 
-        // 4. 403 `license_invalid` error envelope: NOT pre_execution_rejection.
         let r_license = dispatch_raw_response(
             "403 Forbidden",
             "application/json",
@@ -3574,7 +3450,6 @@ mod tests {
         .await;
         assert!(!r_license.pre_execution_rejection);
 
-        // 5. 503 non-JSON body: NOT pre_execution_rejection (fail-closed).
         let r_non_json = dispatch_raw_response(
             "503 Service Unavailable",
             "text/plain",
@@ -3583,8 +3458,6 @@ mod tests {
         .await;
         assert!(!r_non_json.pre_execution_rejection);
 
-        // 6. 403 CRAG license wire variants: all recognized by `extract_crag_license_code` and
-        //    strictly excluded from `pre_execution_rejection`.
         let r_lic_type = dispatch_raw_response(
             "403 Forbidden",
             "application/json",
@@ -3625,8 +3498,6 @@ mod tests {
             Some("license_invalid")
         );
 
-        // 7. 503 carrying `modelUsage` + `total_cost_usd` or generic `upstream_error` or unknown extra field:
-        //    strictly fail-closed (`pre_execution_rejection == false`).
         let r_model_usage = dispatch_raw_response(
             "503 Service Unavailable",
             "application/json",
@@ -3668,7 +3539,6 @@ mod tests {
         .await;
         assert!(!r_unknown_extra.pre_execution_rejection);
 
-        // 8. Explicit pre-execution 503 `overloaded`: allowed (`pre_execution_rejection == true`).
         let r_explicit_503 = dispatch_raw_response(
             "503 Service Unavailable",
             "application/json",
@@ -3681,9 +3551,6 @@ mod tests {
         .await;
         assert!(r_explicit_503.pre_execution_rejection);
 
-        // 9. Round-3 tightenings: `error.details`, conflicting `type`+`code`, standalone `modelUsage`
-        //    (without cost or execution_interrupted message), generic `service_unavailable`, and
-        //    non-allowlisted `license_custom_unknown` must all fail closed.
         let r_details = dispatch_raw_response(
             "503 Service Unavailable",
             "application/json",
@@ -3746,9 +3613,6 @@ mod tests {
             None
         );
 
-        // 10. Round-5 tightening: duplicate JSON keys in raw wire bytes (top-level `error`,
-        //     top-level `type`, nested `code`, and unicode-escaped duplicate keys) MUST fail
-        //     closed even if the final overwritten object would otherwise match the whitelist.
         for (label, raw) in [
             (
                 "dup_top_error",
@@ -3896,8 +3760,6 @@ mod tests {
         let kernel_sid = derive_scoped_kernel_session_id("managed:ak_1", "pub-rec-1");
         let kernel_sid_rg = format!("{kernel_sid}:rg3");
 
-        // 1. Non-`result` `result` object, deeply nested `events[]`, `parent_session_id`,
-        //    and `stderr` frames/fields are all rewritten/scrubbed recursively.
         let mut payload = serde_json::json!({
             "session_id": kernel_sid,
             "parent_session_id": internal_parent_uuid,
@@ -3993,8 +3855,6 @@ mod tests {
             "trace=[redacted-uuid] model=claude-sonnet-4-6-20250514"
         );
 
-        // 2. Result object with omitted `type` still rewrites nested `session_id` / `parent_session_id`,
-        //    and a UUID `public_session_id` is preserved in stderr while foreign internal UUIDs are scrubbed.
         let pub_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
         let mut untyped_result = serde_json::json!({
             "result": {
@@ -4011,7 +3871,6 @@ mod tests {
             format!("pub={pub_uuid} internal=[redacted-uuid]")
         );
 
-        // 3. Streaming NDJSON `stderr` frame scrubs leaked internal UUIDs and `ks_` IDs end-to-end.
         let (tx, mut rx) = mpsc::channel(8);
         let mut parser = AgentStreamParserState::new(
             false,
@@ -4119,7 +3978,6 @@ mod tests {
 
         rewrite_public_agent_session_in_place(&mut frame, "pub-tool-safe");
 
-        // Enclosing protocol session_id and runtime stderr frame ARE rewritten/scrubbed.
         assert_eq!(frame["session_id"], "pub-tool-safe");
         assert_eq!(frame["events"][0]["session_id"], "pub-tool-safe");
         assert_eq!(frame["events"][1]["session_id"], "pub-tool-safe");
@@ -4128,7 +3986,6 @@ mod tests {
             "runtime stderr leaked [redacted-uuid]"
         );
 
-        // `tool_use` / `mcp_tool_use` `input` arguments are untouched.
         let tool_input = &frame["events"][0]["message"]["content"][0]["input"];
         assert_eq!(tool_input["session_id"], "caller-db-session-42");
         assert_eq!(tool_input["parent_session_id"], "caller-parent-7");
@@ -4141,7 +3998,6 @@ mod tests {
             "mcp-arg-session"
         );
 
-        // `tool_result` `stderr` and `content` payloads are untouched.
         let tool_res = &frame["events"][1]["message"]["content"][0];
         assert_eq!(
             tool_res["stderr"],

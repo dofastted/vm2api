@@ -1,10 +1,3 @@
-//! Background upstream release tracker for `routing.compatibility.client_version_gate`.
-//!
-//! Periodically polls the official Claude Code CLI (GCS primary, npm fallback) and Claude Desktop
-//! (macOS `RELEASES.json` primary, Windows `RELEASES` fallback) feeds off the request hot path and
-//! updates the shared [`vm2_admission::ClientReleaseStore`] read by `Vm2RiskEngine` and the panel
-//! `/api/panel/client-releases*` endpoints.
-
 use gateway_risk::client_release_guard::{
     CLAUDE_CLI_GCS_URL, CLAUDE_CLI_NPM_URL, CLAUDE_DESKTOP_DARWIN_URL, CLAUDE_DESKTOP_WIN_URL,
     ClientReleaseStore, ClientVersionGateConfig, DEFAULT_REFRESH_MINUTES, ReleaseSnapshot,
@@ -30,7 +23,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Shared release tracker coordinating single-flight upstream fetches and background schedule state.
 pub struct ClientReleaseTracker {
     store: Arc<ClientReleaseStore>,
     client: Client,
@@ -73,7 +65,6 @@ impl ClientReleaseTracker {
             .store(minutes.clamp(1, 1440), Ordering::Relaxed);
     }
 
-    /// Triggered by `ProcessRoutingHooks::client_version_gate` on routing save.
     pub fn on_config_saved(self: &Arc<Self>, gate_cfg: &Value) {
         let parsed = ClientVersionGateConfig::from_value(Some(gate_cfg));
         self.set_refresh_minutes(parsed.refresh_minutes);
@@ -87,9 +78,6 @@ impl ClientReleaseTracker {
         }
     }
 
-    /// Periodic tick called by the `client-release-tracker` leader job. Refreshes only when the
-    /// configured interval (from `routing.compatibility.client_version_gate.refresh_minutes`) has
-    /// elapsed or no refresh has been attempted yet.
     pub async fn maybe_refresh(&self, routing: &Value) -> bool {
         let cfg = ClientVersionGateConfig::from_routing(Some(routing));
         if !cfg.enabled {
@@ -106,7 +94,6 @@ impl ClientReleaseTracker {
         true
     }
 
-    /// Single-flight immediate refresh of both official Claude CLI and Claude Desktop feeds.
     pub async fn refresh(&self) -> ReleaseSnapshot {
         let _guard = self.refresh_lock.lock().await;
         let client = self.client.clone();
@@ -130,7 +117,6 @@ impl ClientReleaseTracker {
         .await
     }
 
-    /// Fetch both channels using an injected async HTTP fetcher (used directly by unit tests).
     pub async fn refresh_with<F, Fut>(&self, now_ms: i64, fetch_text: F) -> ReleaseSnapshot
     where
         F: Fn(String) -> Fut + Clone,
@@ -226,7 +212,6 @@ mod tests {
     #[tokio::test]
     async fn disabled_gate_skips_periodic_refresh() {
         let tracker = ClientReleaseTracker::new(Arc::new(ClientReleaseStore::new()));
-        // Hold the lock so even a regression cannot reach the network.
         let _guard = tracker.refresh_lock.lock().await;
         for routing in [
             serde_json::json!({}),
@@ -249,7 +234,6 @@ mod tests {
         let tracker = ClientReleaseTracker::new(Arc::clone(&store));
         let t0 = 1_766_534_400_000_i64;
 
-        // Primary feeds succeed
         let s1 = tracker
             .refresh_with(t0, |url| async move {
                 if url == CLAUDE_CLI_GCS_URL {
@@ -266,7 +250,6 @@ mod tests {
         assert_eq!(s1.claude_desktop.latest.as_deref(), Some("19.56993.0"));
         assert_eq!(s1.claude_desktop.source.as_deref(), Some("darwin_releases"));
 
-        // Primary feeds fail -> secondary (npm & win32) bump versions & preserve previous
         let s2 = tracker
             .refresh_with(t0 + 60_000, |url| async move {
                 if url == CLAUDE_CLI_GCS_URL || url == CLAUDE_DESKTOP_DARWIN_URL {
@@ -287,7 +270,6 @@ mod tests {
         assert_eq!(s2.claude_desktop.previous.as_deref(), Some("19.56993.0"));
         assert_eq!(s2.claude_desktop.source.as_deref(), Some("win32_releases"));
 
-        // All feeds fail -> last known versions stay intact while last_error is recorded
         let s3 = tracker
             .refresh_with(t0 + 120_000, |_url| async move {
                 Err("network unreachable".to_owned())

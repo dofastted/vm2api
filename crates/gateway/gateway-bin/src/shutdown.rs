@@ -1,4 +1,3 @@
-//! What the gateway does between its stop signal and its exit.
 use crate::image_transport::disconnect_clients;
 use crate::{ControlPlaneRuntime, HandoverCoordinator, WiredGatewayRuntime};
 use scheduler_core::SchedulerEngine;
@@ -11,7 +10,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{info, warn};
 
-/// `SIGTERM` and `SIGINT`, or Ctrl-C where those do not exist.
 pub struct StopSignals {
     #[cfg(unix)]
     term: Signal,
@@ -42,19 +40,14 @@ impl StopSignals {
     }
 }
 
-/// From the end of the wait for requests to the exit of the process. The default wait plus this
-/// must stay below the 45s after which an already installed compose file kills the container.
+/// Must keep drain + finish below compose's 45s kill timeout.
 pub const FINISH_BUDGET: Duration = Duration::from_secs(12);
-/// The part of it for tasks which still block a thread.
 pub const RUNTIME_STOP: Duration = Duration::from_secs(1);
-/// For requests cut off at the end of the wait. Codex may report its final usage for 5s.
+/// Codex may report final usage for up to 5s after cutoff.
 const SETTLE_WAIT: Duration = Duration::from_secs(6);
-/// Unused waiting time which the later steps may use, mostly to stop the Codex kernels.
 const MAX_SPARE: Duration = Duration::from_secs(30);
 
-/// Runs after the first stop signal and returns in time for the process to exit. Requests get
-/// `shutdown_drain_timeout` to finish; another signal ends that wait. What is still running then
-/// is settled as if its client had left. Bills go first, since the later steps can use up the time.
+/// Settle billing before slow teardown steps can exhaust the deadline.
 pub async fn graceful_shutdown(
     handover: &Arc<HandoverCoordinator>,
     engine: &Arc<SchedulerEngine>,
@@ -96,7 +89,6 @@ pub async fn graceful_shutdown(
             "ended unfinished requests"
         );
     }
-    // Time for one step, which leaves `rest` seconds to those after it.
     let within = |most: u64, rest: u64| {
         deadline
             .saturating_duration_since(Instant::now())
@@ -113,7 +105,6 @@ pub async fn graceful_shutdown(
             Ok(refunded) => info!(refunded, "returned the units of unbilled requests"),
             Err(e) => warn!(error = %e, "unknown whether unbilled requests got their units back"),
         }
-        // The rows of the requests which just ended.
         if let Err(e) = w.dataplane.log_sink.flush_pending(within(10, 1)).await {
             warn!(error = %e, "log flush error during stop");
         }

@@ -1,6 +1,3 @@
-//! Signature comparison helpers (`decodeSignature`, `signatureSimilarity`, `gramSimilarity`)
-//! shared by the refusal guard and device cooldown repositories.
-
 use std::collections::HashSet;
 
 pub const REFUSAL_SIMILARITY: f64 = 0.9;
