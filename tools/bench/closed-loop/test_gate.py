@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr
 import io
+import json
 import runpy
 import subprocess
 import sys
@@ -16,6 +17,56 @@ from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_ci_requires_the_complete_local_quick_set_and_the_transferred_binary(self):
+        import ci_report
+
+        rows = [dict(case=case, errors=[], state={"board": "local"}) for case in cases.QUICK]
+        data = dict(board="local", tier="quick", identity="sha256:abc", seconds=42.5, passed=40, results=rows)
+        self.assertEqual(ci_report.project(data, 0, "sha256:abc")["outcome"], "passed")
+        for change in (
+            {"board": "redis"},
+            {"tier": "full"},
+            {"identity": "sha256:def"},
+            {"passed": 39},
+            {"results": rows[1:]},
+            {"results": rows[1:] + [rows[1]]},
+            {"results": [{**rows[0], "state": {"board": "redis"}}, *rows[1:]]},
+        ):
+            with self.subTest(fields=list(change)), self.assertRaises(ValueError):
+                ci_report.project({**data, **change}, 0, "sha256:abc")
+        for code in (1, 2):
+            with self.assertRaises(ValueError):
+                ci_report.project(data, code, "sha256:abc")
+
+    def test_ci_publishes_case_and_numeric_difference_without_freeform_payloads(self):
+        import ci_report
+
+        secret = "Authorization: Bearer fake-private-value\n::warning::injected"
+        rows = [dict(case=case, errors=[], state={"board": "local"}) for case in cases.QUICK]
+        difference = "PG.api_keys.cost expected 4710000, received 6960000"
+        row = next(row for row in rows if row["case"] == "claude-short")
+        row.update(
+            errors=[difference, f"client.text expected 'ok', received {secret}", secret],
+            client=secret,
+            replay=secret,
+            logs=secret,
+            debit={"cost": 6960000, "env": secret},
+        )
+        data = dict(
+            board="local", tier="quick", identity="sha256:abc", seconds=42.5, passed=39, results=rows, env=secret
+        )
+        report = ci_report.project(data, 1, "sha256:abc")
+        self.assertEqual(report["outcome"], "failed")
+        summary = ci_report.summary(report)
+        self.assertIn("39/40", summary)
+        self.assertIn("claude-short", summary)
+        self.assertIn(difference, summary)
+        self.assertIn("client.text", summary)
+        self.assertNotIn("fake-private-value", json.dumps(report) + summary)
+        self.assertNotIn("::warning::", json.dumps(report) + summary)
+        with self.assertRaises(ValueError):
+            ci_report.project(data, 0, "sha256:abc")
+
     def test_lease_observations_are_ordered_by_redis_time_across_boards(self):
         delayed = [
             (mode, {"case": "lease", "clock": {"now": start, "oldest": start, "key_ms": 359000}})
