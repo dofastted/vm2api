@@ -33,8 +33,15 @@ const CHIP_PAIR_ARROW_CLASS = 'size-3.5 min-w-0 shrink-[100] opacity-60'
 // 版本号单独占一行且不截断：发布号可能带预发布/构建后缀，截断会丢失关键信息。
 const VERSION_CHIP_CLASS = 'h-auto min-h-10 gap-2 py-1.5 text-base'
 
-export function AppTitle({ version }: { version?: string }) {
+export function AppTitle({
+  version,
+  canOpenSettings = false,
+}: {
+  version?: string
+  canOpenSettings?: boolean
+}) {
   const { setOpenMobile } = useSidebar()
+  const closeMobile = () => setOpenMobile(false)
   return (
     <SidebarMenu>
       <SidebarMenuItem className='rounded-xl border border-primary/25 bg-gradient-to-br from-primary/12 via-primary/[0.03] to-transparent p-2.5 group-data-[collapsible=icon]:border-transparent group-data-[collapsible=icon]:bg-none group-data-[collapsible=icon]:p-0'>
@@ -63,8 +70,16 @@ export function AppTitle({ version }: { version?: string }) {
           <ToggleSidebar className='group-data-[collapsible=icon]:hidden' />
         </div>
         <div className='mt-2.5 grid gap-1.5 group-data-[collapsible=icon]:hidden'>
-          <VersionChip version={version?.replace(/^v/i, '')} />
-          <UpdateNotice version={version?.replace(/^v/i, '')} />
+          <VersionChip
+            version={version?.replace(/^v/i, '')}
+            canOpenSettings={canOpenSettings}
+            onNavigate={closeMobile}
+          />
+          <UpdateNotice
+            version={version?.replace(/^v/i, '')}
+            canOpenSettings={canOpenSettings}
+            onNavigate={closeMobile}
+          />
           <div className='flex min-w-0 gap-1.5'>
             <a
               href={REPO_URL}
@@ -95,13 +110,37 @@ export function AppTitle({ version }: { version?: string }) {
   )
 }
 
-function VersionChip({ version }: { version?: string }) {
+function VersionChip({
+  version,
+  canOpenSettings,
+  onNavigate,
+}: {
+  version?: string
+  canOpenSettings: boolean
+  onNavigate: () => void
+}) {
   if (!version) {
     return (
       <span className={cn(CHIP_CLASS, VERSION_CHIP_CLASS)}>
         <span className='size-2 shrink-0 rounded-full bg-sidebar-foreground/30' />
         <span className='font-mono text-sidebar-foreground/60'>版本 —</span>
       </span>
+    )
+  }
+  if (canOpenSettings) {
+    return (
+      <Link
+        to='/settings/$tab'
+        params={{ tab: 'about' }}
+        onClick={onNavigate}
+        title={`当前版本 v${version}，点击检查更新`}
+        className={cn(CHIP_CLASS, CHIP_LINK_CLASS, VERSION_CHIP_CLASS)}
+      >
+        <span className='size-2.5 shrink-0 rounded-full bg-primary shadow-[0_0_0_3px] shadow-primary/20' />
+        <span className='font-mono font-semibold break-all tabular-nums'>
+          v{version}
+        </span>
+      </Link>
     )
   }
   return (
@@ -124,7 +163,15 @@ function VersionChip({ version }: { version?: string }) {
   )
 }
 
-function UpdateNotice({ version }: { version?: string }) {
+function UpdateNotice({
+  version,
+  canOpenSettings,
+  onNavigate,
+}: {
+  version?: string
+  canOpenSettings: boolean
+  onNavigate: () => void
+}) {
   const [dismissed, setDismissed] = useState(readDismissedRelease)
   const { data: latest } = useQuery({
     queryKey: ['github-latest-release'],
@@ -139,6 +186,17 @@ function UpdateNotice({ version }: { version?: string }) {
     retry: false,
   })
   if (!latest || !hasNewerRelease(version, latest, dismissed)) return null
+  const noticeClassName =
+    'inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded outline-hidden hover:underline focus-visible:ring-2 focus-visible:ring-sidebar-ring'
+  const noticeContent = (
+    <>
+      <Sparkles aria-hidden className='size-4 shrink-0' />
+      <span className='truncate'>现在有更新</span>
+      <span className='truncate font-mono text-xs opacity-75'>
+        v{latest.version}
+      </span>
+    </>
+  )
   return (
     <div
       role='status'
@@ -147,19 +205,27 @@ function UpdateNotice({ version }: { version?: string }) {
         'border-amber-500/45 bg-amber-500/10 pe-1 text-amber-700 dark:text-amber-300'
       )}
     >
-      <a
-        href={latest.url}
-        target='_blank'
-        rel='noreferrer'
-        title={`v${latest.version} 发布说明`}
-        className='inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded outline-hidden hover:underline focus-visible:ring-2 focus-visible:ring-sidebar-ring'
-      >
-        <Sparkles aria-hidden className='size-4 shrink-0' />
-        <span className='truncate'>现在有更新</span>
-        <span className='truncate font-mono text-xs opacity-75'>
-          v{latest.version}
-        </span>
-      </a>
+      {canOpenSettings ? (
+        <Link
+          to='/settings/$tab'
+          params={{ tab: 'about' }}
+          onClick={onNavigate}
+          title={`前往更新至 v${latest.version}`}
+          className={noticeClassName}
+        >
+          {noticeContent}
+        </Link>
+      ) : (
+        <a
+          href={latest.url}
+          target='_blank'
+          rel='noreferrer'
+          title={`v${latest.version} 发布说明`}
+          className={noticeClassName}
+        >
+          {noticeContent}
+        </a>
+      )}
       <button
         type='button'
         aria-label='关闭更新提示'

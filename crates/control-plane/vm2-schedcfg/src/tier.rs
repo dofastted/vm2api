@@ -493,7 +493,10 @@ fn model_key_of(raw: &str) -> String {
 
 fn is_aux_tab_quota_model(model: &str) -> bool {
     let trimmed = js_trim(model);
-    trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("tab_")
+    trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"tab_"))
 }
 
 /// `buildGeminiModelGroupQuotas(account, now, { models })` (scheduler-runtime.mjs:954): per-group
@@ -1104,5 +1107,23 @@ mod tab_quota_exclusion_tests {
         // tab_* models must NOT synthesize auto-tier reset timestamps.
         let env = json!({ "account": ws_account, "models": models });
         assert_eq!(resolve_gemini_auto_reset_at_ms(Some(&env), now), None);
+    }
+
+    #[test]
+    fn v2_p3_aux_tab_quota_model_multibyte_does_not_panic() {
+        assert!(!is_aux_tab_quota_model("中文模型"));
+        assert!(!is_aux_tab_quota_model("😀模型"));
+        assert!(is_aux_tab_quota_model("TAB_flash"));
+
+        let now = 1_800_000_000_000.0;
+        let account = json!({
+            "state": "ok",
+            "quota_groups": [],
+            "quotas": [
+                { "model": "中文模型", "remaining_fraction": 0.5, "reset_at": null }
+            ]
+        });
+        let mgq = build_gemini_model_group_quotas(Some(&account), None, now);
+        assert!(mgq.contains_key("中文模型"));
     }
 }

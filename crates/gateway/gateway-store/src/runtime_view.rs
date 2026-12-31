@@ -288,10 +288,15 @@ impl RuntimeViewStore {
                                     true
                                 }
                             };
-                        if do_vm {
-                            let _ = s.refresh_vm_runtime_states_from_db().await;
-                        }
-                        if ep_failed {
+                        let vm_failed = do_vm
+                            && match s.refresh_vm_runtime_states_from_db().await {
+                                Ok(_) => false,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "vm runtime refresh failed, keeping the last view");
+                                    true
+                                }
+                            };
+                        if ep_failed || vm_failed {
                             drop(s);
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
@@ -492,6 +497,15 @@ impl RuntimeViewStore {
     /// Load `accounts.extra` (`unified.model_denied_until`, `allowed_models`, Gemini group fields)
     /// and `account_runtime.model_states_json` from DB, overlaying them onto in-memory `vms`.
     pub async fn refresh_vm_runtime_states_from_db(&self) -> Result<usize, StoreError> {
+        let res = self.reload_vm_runtime_states().await;
+        if res.is_err() {
+            self.inner.refresh_dirty_vm.store(true, Ordering::Release);
+            self.inner.refresh_wake.notify_one();
+        }
+        res
+    }
+
+    async fn reload_vm_runtime_states(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
             return Ok(self.inner.vms.len());
         };
@@ -2112,23 +2126,26 @@ async fn try_pg_table_columns(
 async fn load_vm_db_overlays_pg(
     pool: &deadpool_postgres::Pool,
 ) -> Result<BTreeMap<CompactString, VmDbRuntimeOverlay>, StoreError> {
-    let client = pool
-        .get()
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let raw_client = tokio::time::timeout_at(deadline, pool.get())
         .await
+        .map_err(|_| StoreError::Timeout("load_vm_db_overlays_pg pool checkout timed out".into()))?
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
+    let client = crate::db::InUse::new(raw_client);
+    let load = async {
+        let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
 
-    if let Ok(rows) = client
-        .query(
-            "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
-                    COALESCE(schedulable, 1), extra
-             FROM accounts
-             WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
-            &[],
-        )
-        .await
-    {
-        for r in rows {
+        let account_rows = client
+            .query(
+                "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
+                        COALESCE(schedulable, 1), extra
+                 FROM accounts
+                 WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for r in account_rows {
             let acc_id: Option<String> = r.get(0);
             let vm_id: String = r.get(1);
             let platform: String = r.get(2);
@@ -2156,18 +2173,17 @@ async fn load_vm_db_overlays_pg(
             ov.schedulable = Some(schedulable != 0);
             merge_extra_json_into_overlay(ov, extra.as_deref());
         }
-    }
 
-    if let Ok(rows) = client
-        .query(
-            "SELECT vm_id, model_states_json
-             FROM account_runtime
-             WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
-            &[],
-        )
-        .await
-    {
-        for r in rows {
+        let runtime_rows = client
+            .query(
+                "SELECT vm_id, model_states_json
+                 FROM account_runtime
+                 WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for r in runtime_rows {
             let vm_id: String = r.get(0);
             let states_raw: Option<String> = r.get(1);
             let vm_key = CompactString::from(vm_id.trim());
@@ -2189,20 +2205,19 @@ async fn load_vm_db_overlays_pg(
                 ov.model_states.insert(k, st);
             }
         }
-    }
 
-    let vm_cols = pg_table_columns(&client, "vms").await;
-    if vm_cols.contains("prompt_mask_override") {
-        if let Ok(rows) = client
-            .query(
-                "SELECT id, prompt_mask_override
-                 FROM vms
-                 WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
-                &[],
-            )
-            .await
-        {
-            for r in rows {
+        let vm_cols = try_pg_table_columns(&client, "vms").await?;
+        if vm_cols.contains("prompt_mask_override") {
+            let vm_rows = client
+                .query(
+                    "SELECT id, prompt_mask_override
+                     FROM vms
+                     WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
+                    &[],
+                )
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            for r in vm_rows {
                 let vm_id: String = r.get(0);
                 let raw_mask: Option<String> = r.get(1);
                 let vm_key = CompactString::from(vm_id.trim());
@@ -2219,9 +2234,15 @@ async fn load_vm_db_overlays_pg(
                 }
             }
         }
-    }
 
-    Ok(out)
+        Ok::<_, StoreError>(out)
+    };
+
+    let res = tokio::time::timeout_at(deadline, load)
+        .await
+        .map_err(|_| StoreError::Timeout("load_vm_db_overlays_pg query timed out".into()))?;
+    let _ = client.release();
+    res
 }
 
 pub(crate) async fn persist_api_endpoint_key_cooldown(

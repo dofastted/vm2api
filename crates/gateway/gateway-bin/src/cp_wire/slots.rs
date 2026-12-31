@@ -1755,6 +1755,73 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn account_import_never_falls_back_to_local_when_external_seats_run_out() {
+        let row = JsObject::new()
+            .with("id", "px-external")
+            .with("scheme", "socks5")
+            .with("host", "proxy.example.org")
+            .with("port", 1080.0)
+            .with("enabled", true)
+            .with("status", "ok");
+        let config = JsObject::new().with("bind_limit", 1.0);
+        let mut pool = ProxyPool::load(&[row], Some(&config), 1_700_000_000_000);
+        pool.pool.ensure_local_for_node(None);
+        let svc = Arc::new(ProxyService::new(
+            pool,
+            SharedSlots::new(
+                Box::new(vm2_slot::exit_control::MemSlots::default()),
+                Arc::new(|| 1_700_000_000_000),
+            ),
+            Arc::new(NoPersistence),
+            Arc::new(HostEgress::default()),
+            Arc::new(NoNet),
+            Arc::new(NoClusterNodes),
+        ));
+        let view = crate::cp_wire::p6r::PoolProxies(svc.clone());
+        let picked = || {
+            view.auto_import_proxy_row(false)
+                .map(|r| r.get("id").unwrap().to_js_string())
+        };
+        assert_eq!(picked().as_deref(), Some("px-external"));
+        svc.write_pool()
+            .await
+            .pool
+            .update_config(
+                &JsObject::new().with("degraded_pool_ids", vec![JsValue::from("px-external")]),
+            )
+            .unwrap();
+        assert_eq!(picked(), None);
+        svc.write_pool()
+            .await
+            .pool
+            .update_config(&JsObject::new().with("degraded_pool_ids", Vec::<JsValue>::new()))
+            .unwrap();
+        let bind = |id: &'static str| {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.write_pool()
+                    .await
+                    .pool
+                    .pool
+                    .bind("px-external", id, false)
+            })
+        };
+        let (first, second) = tokio::join!(bind("vm-a"), bind("vm-b"));
+        let results = [first.unwrap(), second.unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results.contains(&Err(vm2_slot::exit::BindError::BindLimit { max: 1 })));
+        assert_eq!(picked(), None);
+        assert!(
+            svc.write_pool()
+                .await
+                .pool
+                .pool
+                .bind("px-local", "vm-c", false)
+                .is_ok()
+        );
+    }
+
     async fn switch_while_editing(
         disable: bool,
         running: &[u8],

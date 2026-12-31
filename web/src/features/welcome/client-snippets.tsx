@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ArrowUpRight, Check } from 'lucide-react'
+import { buildClientSnippets } from '@/lib/client-snippets'
 import { cn } from '@/lib/utils'
 import { CopyButton, CopyChip } from '@/components/copy-chip'
 import { Reveal } from './reveal'
@@ -14,51 +15,7 @@ const NOTES = [
 
 export function WelcomeClientSnippets({ baseUrl }: { baseUrl: string }) {
   const base = baseUrl.replace(/\/$/, '') || location.origin
-  const tabs = [
-    {
-      id: 'claude',
-      label: 'Claude Code',
-      file: 'shell',
-      hint: 'ANTHROPIC_BASE_URL 是主机，不要带 /v1',
-      code: [
-        `export ANTHROPIC_BASE_URL=${base}`,
-        'export ANTHROPIC_AUTH_TOKEN=sk-vm-xxxx',
-        'claude',
-      ].join('\n'),
-    },
-    {
-      id: 'codex',
-      label: 'Codex',
-      file: '~/.codex/config.toml',
-      hint: 'env_key 指向 VM2API_KEY，不是 Master 的 VM2API_API_KEY',
-      code: [
-        'model = "gpt-5.4"',
-        'model_provider = "vm2api"',
-        '',
-        '[model_providers.vm2api]',
-        'name = "vm2api"',
-        `base_url = "${base}/v1"`,
-        'env_key = "VM2API_KEY"',
-        'wire_api = "responses"',
-      ].join('\n'),
-    },
-    {
-      id: 'curl',
-      label: 'curl',
-      file: 'POST /v1/messages',
-      hint: '鉴权通过且有可调度槽位时返回 content',
-      code: [
-        `curl -sS ${base}/v1/messages \\`,
-        '  -H "Authorization: Bearer sk-vm-xxxx" \\',
-        '  -H "content-type: application/json" \\',
-        "  -d '{",
-        '    "model": "claude-sonnet-5",',
-        '    "max_tokens": 1024,',
-        '    "messages": [{"role": "user", "content": "hello"}]',
-        "  }'",
-      ].join('\n'),
-    },
-  ]
+  const tabs = buildClientSnippets({ baseUrl: base })
   const [activeId, setActiveId] = useState<string>(tabs[0].id)
   const tab = tabs.find((t) => t.id === activeId) ?? tabs[0]
 

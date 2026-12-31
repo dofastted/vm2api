@@ -1054,6 +1054,18 @@ pub async fn commit(
     if let Err((status, code, message)) = validate_account_config(&config_obj, is_codex) {
         return err(status, &code, &message);
     }
+    let patch_map = extract_patch_body(&config_obj, is_codex);
+    if target_vm_id.is_none()
+        && draft_id.is_none()
+        && create_obj.is_empty()
+        && patch_map.is_empty()
+        && manual_cred
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_none_or(Map::is_empty)
+    {
+        return err(400, "invalid_request", "请提供账号凭证、授权草稿或槽位配置");
+    }
 
     let ident = auth.identity();
     let role = ident.role;
@@ -1571,7 +1583,6 @@ pub async fn commit(
         }
     }
 
-    let patch_map = extract_patch_body(&config_obj, is_codex);
     if !patch_map.is_empty() {
         let patch_resp = {
             let lc = cx.lc.clone();
@@ -2548,7 +2559,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_import_routes_reject_siwc_without_invoking_runtime_or_creating_slots() {
+    async fn account_import_rejects_siwc_and_empty_commits_before_side_effects() {
         use crate::IntegrationDelegated;
         use crate::app::panel_app;
         use crate::config::{Env, PanelConfig};
@@ -3063,6 +3074,32 @@ mod tests {
             "SIWC commit must be rejected before creating a slot"
         );
         assert_eq!(cred_rt.codex_import_calls.load(Ordering::SeqCst), 0);
+
+        for payload in [
+            json!({}),
+            json!(null),
+            json!([]),
+            json!({ "platform": "openai" }),
+            json!({ "draft_id": "  ", "manual_credential": {}, "create": {}, "config": {} }),
+            json!({ "config": { "unknown": true } }),
+        ] {
+            let (status, response) = post_json(
+                app.clone(),
+                "/api/panel/vms/account-import/commit",
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(
+                (
+                    status,
+                    create_calls.load(Ordering::SeqCst),
+                    std::fs::read_dir(lc.deps.store.vms_dir()).unwrap().count(),
+                ),
+                (StatusCode::BAD_REQUEST, 0, 0),
+                "payload={payload}"
+            );
+            assert_eq!(response["error"]["code"], "invalid_request");
+        }
 
         let (st_cx, v_cx) = post_json(
             app.clone(),
