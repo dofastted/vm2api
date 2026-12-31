@@ -15,9 +15,17 @@ cargo build --locked -p gateway-bin --bin kin-gateway
 python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --report result.json
 ```
 
-## 完整档和镜像档
+## 执行板与档位
 
-快速档为默认档。完整档在快速档后运行[并发与故障用例](faults.md)，每种故障新建一套隔离环境。镜像档对指定架构的正式镜像执行相同检查。`--image` 单独使用时仍可跑快速档。镜像内直接启动 `kin-gateway`，不启动安装程序或外部工作节点。
+默认快速档在 `local` 运行 40 项。完整档和镜像档各顺序运行 `local` 和 `redis`，每种模式独立跑 40 项快速检查及 14 项[并发与故障用例](faults.md)。每种故障新建一套隔离环境。只指定 `--image` 仍是快速档。镜像内直接启动 `kin-gateway`，不启动安装程序或外部工作节点。
+
+| 参数 | 执行槽、排队与归零证据 |
+| --- | --- |
+| `--board local` | 不设置 `KIN_EXECUTION_BOARD` 或 `KIN_EXECUTION_MATCH`，与网关默认行为一致。通过网关统计和面板的实时池快照检查进程内租约、槽位、会话和队列。临时面板的随机口令和登录令牌仅留在隔离容器内。PG 和状态 Redis 中不得出现共享执行板的代次或占用。 |
+| `--board redis` | 显式启用 `KIN_EXECUTION_BOARD=redis`。检查 PG 与状态 Redis 的执行代次、槽位和所有者。槽位排队及取消两例另设 `KIN_EXECUTION_MATCH=queue`，检查票据的建立与消失。 |
+| `--board both` | 两种模式都跑，适用于比较单条重放或快速档。 |
+
+两种模式都使用 PG、缓存 Redis 和状态 Redis。Key 并发许可和会话观测计数独立于执行板。单模式报告用 `board` 和 `results`，双模式报告用 `board=both`、`boards.local` 和 `boards.redis`，分别记录结果与秒数。控制台按模式分段。失败重放命令固定执行板，单独指定故障 `--case` 默认按完整档选板。
 
 ```sh
 docker pull postgres:18
@@ -55,9 +63,9 @@ python3 -B -m unittest discover -s tools/bench/closed-loop -v
 
 `claude`、`openai`、`codex`、`gemini` 分别有 `tool`、`resume`、`windows` 的 JSON 与 SSE 组合。续接以实际返回的调用 ID 和参数构造第二轮。SSE 使用 HTTP 分块传输，Windows 用例的 `wire` 记录切入中文、emoji 和转义序列的字节位置及实际写出的块长。检查的是分块边界，TCP 可能合并网络包。
 
-1. 上游收到请求后暂缓响应。记录实际调用，读取 PG 已派发预占中的请求 ID、操作 ID，检查状态 Redis 的执行槽、并发计数及缓存 Redis 的在途记录。
+1. 上游收到请求后暂缓响应。记录实际调用，读取 PG 已派发预占中的请求 ID、操作 ID，检查所选执行板的占用、状态 Redis 的并发计数及缓存 Redis 的在途记录。
 2. 放行响应，校验客户端正文、流事件顺序和终帧、工具结果、路径出站改写和内嵌 JSON 解码。网关内部计数与 Redis 的异步写入共享 5 秒排空预算。`live_pending` 记录计数归零后仍在等待的请求和会话。轮询只读取状态，不重发请求。到期后仍按原条件检查快照中的所有残留。
-3. 独立按样本用量和固定单价计算期望值。逐笔比对 PG 使用记录、派发尝试、结算操作 ID 和所有测试密钥的计数及费用变化，核对 Redis 最近记录、执行代次、剩余占用和托管多轮会话绑定。`retry-veto` 预期 HTTP 500 `api_error`、一次上游、一次失败记录、零结算和零扣费。
+3. 独立按样本用量和固定单价计算期望值。逐笔比对 PG 使用记录、派发尝试、结算操作 ID 和所有测试密钥的计数及费用变化，核对 Redis 最近记录、执行板状态、剩余占用和托管多轮会话绑定。`retry-veto` 预期 HTTP 500 `api_error`、一次上游、一次失败记录、零结算和零扣费。
 
 耗时包括临时容器创建、网关初始化、逐请求取证与清理。镜像下载和源码编译单独计时。快速档不覆盖真实上游、生产流量、全量故障注入或跨架构发布验收。
 

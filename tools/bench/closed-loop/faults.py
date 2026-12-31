@@ -5,7 +5,7 @@ import tempfile
 import time
 
 from cases import PAIRED, TEXT, key_id
-from gate import check_state, compare, decode, events, idle, reconcile
+from gate import check_execution, check_state, compare, decode, events, idle, reconcile
 from lab import require_injection
 
 
@@ -124,6 +124,13 @@ def contend(lab, case, evidence):
     lab.ask("second")
 
     def ready(state):
+        if lab.board == "local":
+            live = state["scheduler"]
+            return (
+                len(state["holds"]) == 2
+                and live["active_leases"] == live["inflight"] == live["session_waiters"] == 1
+                and live["global_queue_depth"] == int(case != "same-session")
+            )
         return len(state["holds"]) == 2 and (case == "same-session" or any(":queue:n:" in k for k in tickets(state)))
 
     mid = wait_for(lab.snapshot, ready, "second quota hold and queue position")
@@ -136,6 +143,8 @@ def contend(lab, case, evidence):
     )
     if case == "same-session":
         require_injection(probe["active"]["active_session_gates"] == 1, "session gate not held")
+    elif lab.board == "local":
+        require_injection(mid["scheduler"]["limit"] == 1, "local slot limit not saturated")
     else:
         queue = tickets(mid)
         require_injection(
@@ -147,9 +156,19 @@ def contend(lab, case, evidence):
     if case == "queue-cancel":
         evidence["cancel"] = lab.ask("cancel")["cancelled"]
         require_injection(evidence["cancel"]["status"] == 0, "queued client not disconnected")
-        evidence["withdrawn"] = wait_for(
-            lab.snapshot, lambda r: not tickets(r) and len(r["holds"]) == 1, "ticket still held after cancellation"
-        )
+
+        def withdrawn(state):
+            if len(state["holds"]) != 1 or tickets(state):
+                return False
+            if lab.board == "redis":
+                return True
+            live = state["scheduler"]
+            return (
+                live["active_leases"] == live["inflight"] == 1
+                and live["global_queue_depth"] == live["session_waiters"] == 0
+            )
+
+        evidence["withdrawn"] = wait_for(lab.snapshot, withdrawn, "queue still occupied after cancellation")
     evidence["advance"] = lab.ask("advance")
     if case != "queue-cancel":
         evidence["second_active"] = wait_for(
@@ -243,12 +262,10 @@ def check_ledger(case, before, mid, after, evidence, calls):
         errors += compare(key, owner, "PG.owner")
         snapshot = mid if i == 0 else evidence["second_active"]
         errors += compare(True, [rid, key, op, True] in snapshot["holds"], "PG.dispatch")
-        board, epoch = next(iter(before["epochs"].items()))
-        errors += compare(
-            {board + ":epoch": ["string", epoch], board + ":owners": ["hash", 1]}, snapshot["6380"], "execution board"
-        )
+        errors += compare(before["epochs"], snapshot["epochs"], "PG.active.epoch")
         errors += compare({"loop:live:req:" + rid: ["string", "present"]}, snapshot["6379"], "live request")
         if not count:
+            errors += check_execution(snapshot, "claude_vm", "vm-loop-a")
             errors += compare(held, after["holds"], "unknown dispatch quarantine")
             errors += compare([op], after["unresolved"], "unknown dispatch terminal state")
             continue
@@ -258,9 +275,7 @@ def check_ledger(case, before, mid, after, evidence, calls):
         errors += compare(statuses, [r["upstream_status"] for r in attempts], f"{rid}.dispatch")
         if not rows or not attempts:
             continue
-        errors += compare(
-            {f"{board}:claude_vm:{attempts[0]['vm_id']}": ["hash", 2]}, snapshot["6380"], "execution slot"
-        )
+        errors += check_execution(snapshot, "claude_vm", attempts[0]["vm_id"])
         slot = attempts[-1]["vm_id"]
         if len(statuses) == 2:
             errors += compare(["vm-loop-a", "vm-loop-b"], sorted(a["vm_id"] for a in attempts), "failover slots")

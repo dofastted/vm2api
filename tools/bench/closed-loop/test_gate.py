@@ -15,6 +15,28 @@ from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_board_defaults_and_explicit_replays(self):
+        self.assertEqual(run.boards_for("quick", None), ("local",))
+        for tier in ("full", "image"):
+            self.assertEqual(run.boards_for(tier, None), ("local", "redis"))
+            self.assertEqual(run.boards_for(tier, "redis"), ("redis",))
+        self.assertNotIn("KIN_EXECUTION_BOARD", lab.board_env("local", "slot-queue"))
+        self.assertEqual(lab.board_env("redis", "slot-queue")["KIN_EXECUTION_MATCH"], "queue")
+
+    def test_local_release_requires_live_scheduler_observations(self):
+        state = dict(board="local", epochs=None, holds=[], reservations=0, releases=0)
+        state.update({"6379": {}, "6380": {}})
+        with self.assertRaises((KeyError, RuntimeError)):
+            check_state(state)
+        state["scheduler"] = dict(
+            active_leases=0, active_session_gates=0, global_queue_depth=0, inflight=0, session_waiters=0
+        )
+        self.assertEqual(check_state(state), [])
+        for k in state["scheduler"]:
+            self.assertTrue(check_state({**state, "scheduler": {**state["scheduler"], k: 1}}))
+        self.assertTrue(check_state({**state, "6380": {"loop::{execution}:v1:owners": ["hash", 1]}}))
+        self.assertTrue(check_state({**state, "board": "redis"}))
+
     def test_cli_observation_errors_are_environment_failures(self):
         for exc in (KeyError, IndexError, TypeError):
             with (
@@ -128,6 +150,7 @@ with patch.object(subprocess,'run',fake):
 
     def test_drain_rejects_each_residual_and_epoch_drift(self):
         state = {
+            "board": "redis",
             "epochs": {"board": "one"},
             "holds": [],
             "releases": 0,

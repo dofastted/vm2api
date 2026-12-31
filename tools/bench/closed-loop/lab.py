@@ -2,6 +2,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import socketserver
 import signal
@@ -287,7 +288,59 @@ def stats(port=13800):
     return {k: data[k] for k in BUSY + CONNECTED + ("role",)}
 
 
-def start(binary, log, profile, port=13800):
+def board_env(board, profile):
+    if board == "local":
+        return {}
+    if board != "redis":
+        raise ValueError("unknown execution board")
+    env = {"KIN_EXECUTION_BOARD": "redis"}
+    if profile in ("slot-queue", "queue-cancel"):
+        env["KIN_EXECUTION_MATCH"] = "queue"
+    return env
+
+
+class LocalScheduler:
+    def __init__(self):
+        self.password = secrets.token_urlsafe(24)
+        self.token = None
+
+    def snapshot(self, port):
+        conn = HTTPConnection("localhost", port, timeout=3)
+        try:
+            if self.token is None:
+                body = json.dumps({"username": "admin", "password": self.password})
+                conn.request("POST", "/api/panel/login", body, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                require_injection(response.status == 200, f"lab panel login HTTP {response.status}")
+                self.token = json.loads(response.read())["token"]
+            conn.request("GET", "/api/panel/pool/stream", headers={"x-panel-token": self.token})
+            response = conn.getresponse()
+            require_injection(response.status == 200, f"pool stream HTTP {response.status}")
+            for _ in range(16):
+                line = response.readline(131072)
+                if not line:
+                    break
+                if not line.startswith(b"data:"):
+                    continue
+                data = json.loads(line[5:])
+                if "seats" not in data:
+                    continue
+                seat = data["seats"]["vm-loop-a"]
+                current = stats(port)
+                return dict(
+                    active_leases=current["active_leases"],
+                    active_session_gates=current["active_session_gates"],
+                    global_queue_depth=data["global_queue_depth"],
+                    inflight=seat["inflight"],
+                    session_waiters=seat["queue_depth"],
+                    limit=seat["effective_max_concurrency"],
+                )
+            raise RuntimeError("missing live seat snapshot")
+        finally:
+            conn.close()
+
+
+def start(binary, log, profile, board, scheduler, port=13800):
     env = dict(
         PATH=os.environ["PATH"],
         HOST=socket.gethostbyname("localhost"),
@@ -311,13 +364,14 @@ def start(binary, log, profile, port=13800):
         DATABASE_URL="postgresql://postgres@localhost/postgres?sslmode=disable",
         REDIS_URL="redis://localhost:6379/0",
         REDIS_STATE_URL="redis://localhost:6380/0",
-        KIN_EXECUTION_BOARD="redis",
+        **board_env(board, profile),
         VM2API_REDIS_KEY_PREFIX="loop:",
         VM2API_DASHBOARD_AGGREGATOR_DISABLED="1",
         RUST_LOG="warn",
     )
-    if profile in ("slot-queue", "queue-cancel"):
-        env["KIN_EXECUTION_MATCH"] = "queue"
+    if scheduler:
+        env["VM2API_ADMIN_PASSWORD"] = scheduler.password
+        scheduler.token = None
     if profile == "blue-green":
         env["KIN_STANDBY"] = "1"
         marker = ROOT / f"active-{port}"
@@ -389,8 +443,9 @@ def switch_gateway(blue, green):
     return roles
 
 
-def serve(binary, profile):
+def serve(binary, profile, board):
     configure(profile)
+    scheduler = LocalScheduler() if board == "local" else None
     upstream = Server(("localhost", 41873), Upstream)
     upstream.pool = ThreadPoolExecutor(4)
     upstream.failure = None
@@ -403,17 +458,25 @@ def serve(binary, profile):
     for server in (upstream, health):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     with (ROOT / "gateway.log").open("wb") as log, ThreadPoolExecutor(2) as pool:
-        gateway = start(binary, log, "schema")
+        gateway = start(binary, log, "schema", board, scheduler)
         gateway.terminate()
         gateway.wait(timeout=10)
         emit(schema=True)
         if input() != "seeded":
             raise RuntimeError("seed missing")
-        gateway = start(binary, log, profile)
-        green = start(binary, log, profile, 13802) if profile == "blue-green" else None
+        gateway = start(binary, log, profile, board, scheduler)
+        green = start(binary, log, profile, board, scheduler, 13802) if profile == "blue-green" else None
         port = 13800
+
+        def control():
+            while True:
+                message = sys.stdin.readline()
+                if message.strip() != "scheduler":
+                    return message.strip()
+                emit(**scheduler.snapshot(port))
+
         emit(ready=stats())
-        for command in sys.stdin:
+        while command := control():
             cmd = json.loads(command)
             case = cmd["case"]
             if case == "stats":
@@ -428,20 +491,20 @@ def serve(binary, profile):
             if case in ("pg-pause", "slow-disk"):
                 require_injection(upstream.sent.wait(2), "request delivery")
                 emit(sent=True)
-                while input() == "blocked":
+                while control() == "blocked":
                     emit(pending=not future.done(), calls=len(upstream.calls) - offset)
             while not future.done() and not upstream.arrived.wait(0.02):
                 pass
             emit(active=stats(port), arrived=upstream.arrived.is_set())
             proof = {}
             if case in PAIRED:
-                require_injection(input() == "second", "second client")
+                require_injection(control() == "second", "second client")
                 upstream.sent.clear()
                 other = pool.submit(send, case, None, upstream, True)
                 require_injection(upstream.sent.wait(2), "second request sent")
                 emit(sent=True)
                 while True:
-                    action = input()
+                    action = control()
                     if action == "observe":
                         emit(active=stats(), pending=not other.done(), calls=len(upstream.calls) - offset)
                     elif action == "cancel":
@@ -460,16 +523,18 @@ def serve(binary, profile):
                         break
                     else:
                         raise RuntimeError("invalid pair action")
-            if input() != "release":
+            if control() != "release":
                 raise RuntimeError("release missing")
             if case == "kill-gateway":
                 gateway.kill()
                 proof["exit"] = gateway.wait(timeout=5)
-                gateway = start(binary, log, profile)
+                gateway = start(binary, log, profile, board, scheduler)
                 proof["restarted"] = stats()["role"]
             if case == "blue-green":
                 proof["roles"] = switch_gateway(gateway, green)
                 port = 13802
+                if scheduler:
+                    scheduler.token = None
             upstream.release.set()
             upstream.next_release.set()
             response = future.result(timeout=22)

@@ -109,7 +109,8 @@ def live_pending(previous, snapshot):
 
 
 class Lab:
-    def __init__(self, stack, binary, image, profile="quick", arch=None):
+    def __init__(self, stack, binary, image, profile="quick", arch=None, *, board):
+        self.board = board
         pg_args = ["postgres:18-alpine"]
         if profile == "slow-disk":
             from faults import wal_fixture
@@ -154,7 +155,7 @@ class Lab:
             time.sleep(0.1)
         binary_path = "/gateway" if binary else "/opt/vm2api/image-bin/kin-gateway"
         self.proc = subprocess.Popen(
-            ["docker", "exec", "-i", gateway, "python3", "-B", "/suite/lab.py", binary_path, profile],
+            ["docker", "exec", "-i", gateway, "python3", "-B", "/suite/lab.py", binary_path, profile, board],
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -180,6 +181,9 @@ class Lab:
 
     def snapshot(self):
         state = json.loads(self.sql(SNAPSHOT))
+        state["board"] = self.board
+        if self.board == "local":
+            state["scheduler"] = self.ask("scheduler")
         for port in self.redis:
             state[port] = json.loads(self.redis_cmd(port, "EVAL", REDIS, "0"))
         return state
@@ -222,6 +226,11 @@ class Lab:
             raise RuntimeError("lab shutdown failed")
 
 
+def boards_for(tier, selection):
+    selected = selection or ("local" if tier == "quick" else "both")
+    return ("local", "redis") if selected == "both" else (selected,)
+
+
 def main():
     started = time.monotonic()
     parser = argparse.ArgumentParser()
@@ -230,6 +239,7 @@ def main():
     target.add_argument("--image")
     parser.add_argument("--tier", choices=("quick", "full", "image"), default="quick")
     parser.add_argument("--arch", choices=("amd64", "arm64"))
+    parser.add_argument("--board", choices=("local", "redis", "both"))
     parser.add_argument("--case", choices=(*QUICK, *FAULTS), action="append")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -242,8 +252,7 @@ def main():
         args.tier = "full"
     selected.update({PAIRS[case] for case in selected if case in PAIRS})
     target_args = ["--binary", str(args.binary)] if args.binary else ["--image", args.image]
-    replay = shlex.join(["python3", sys.argv[0], *target_args, *(["--arch", args.arch] if args.arch else [])])
-    rows = []
+    command = ["python3", sys.argv[0], *target_args, *(["--arch", args.arch] if args.arch else [])]
     if args.binary:
         with args.binary.open("rb") as stream:
             identity = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
@@ -254,9 +263,45 @@ def main():
             "image", "inspect", *arch_args, "--format", "{{.Id}} {{.Architecture}}", args.image
         ).split()
         args.image = identity
+    reports = {}
+    for board in boards_for(args.tier, args.board):
+        print(f"tier={args.tier} board={board} arch={architecture}", flush=True)
+        replay = shlex.join([*command, "--board", board])
+        begin = time.monotonic()
+        rows = run_board(args, selected, board, replay)
+        elapsed = round(time.monotonic() - begin, 3)
+        passed = sum(not row["errors"] for row in rows)
+        reports[board] = dict(board=board, passed=passed, seconds=elapsed, results=rows)
+        print(f"board={board} {passed}/{len(rows)} passed in {elapsed}s", flush=True)
+    rows = [row for report in reports.values() for row in report["results"]]
+    passed = sum(report["passed"] for report in reports.values())
+    elapsed = round(time.monotonic() - started, 3)
+    mode = "both" if len(reports) > 1 else next(iter(reports))
+    print(f"board={mode} {passed}/{len(rows)} passed in {elapsed}s")
+    if args.report:
+        report = dict(
+            target=target_args[-1],
+            tier=args.tier,
+            architecture=architecture,
+            identity=identity,
+            board=mode,
+            passed=passed,
+            seconds=elapsed,
+            cost_unit="0.000000001 USD",
+        )
+        if mode == "both":
+            report["boards"] = reports
+        else:
+            report["results"] = rows
+        args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    return 2 if any(r.get("environment") for r in rows) else int(passed != len(rows))
+
+
+def run_board(args, selected, board, replay):
+    rows = []
     if selected.intersection(QUICK):
         with ExitStack() as stack:
-            lab = Lab(stack, args.binary, args.image, arch=args.arch)
+            lab = Lab(stack, args.binary, args.image, arch=args.arch, board=board)
             before = lab.snapshot()
             if check_state(before) or any(before[k] for k in ("usage", "ops", "attempts", "sticky")):
                 raise RuntimeError("dirty initial state")
@@ -305,7 +350,7 @@ def main():
         begin = time.monotonic()
         try:
             with ExitStack() as stack:
-                lab = Lab(stack, args.binary, args.image, case, args.arch)
+                lab = Lab(stack, args.binary, args.image, case, args.arch, board=board)
                 row = exercise(lab, case, docker)
                 lab.close()
         except ENV_ERRORS as exc:
@@ -329,22 +374,7 @@ def main():
                 print("  " + "\n  ".join(row["errors"]), flush=True)
         if row["errors"]:
             print(row["replay"], flush=True)
-    elapsed = round(time.monotonic() - started, 3)
-    passed = sum(not row["errors"] for row in rows)
-    print(f"{passed}/{len(rows)} passed in {elapsed}s")
-    if args.report:
-        report = dict(
-            target=target_args[-1],
-            tier=args.tier,
-            architecture=architecture,
-            identity=identity,
-            passed=passed,
-            seconds=elapsed,
-            cost_unit="0.000000001 USD",
-            results=rows,
-        )
-        args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    return 2 if any(r.get("environment") for r in rows) else int(passed != len(rows))
+    return rows
 
 
 if __name__ == "__main__":

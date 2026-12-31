@@ -273,21 +273,45 @@ def idle(stats):
 
 def check_state(snapshot):
     epochs = snapshot["epochs"]
-    if not epochs or len(epochs) != 1:
+    board = None
+    if snapshot["board"] == "local":
+        errors = compare(None, epochs, "PG.local.epochs")
+        expected = dict(active_leases=0, active_session_gates=0, global_queue_depth=0, inflight=0, session_waiters=0)
+        live = snapshot["scheduler"]
+        errors += compare(expected, {k: live[k] for k in expected}, "scheduler")
+    elif not epochs or len(epochs) != 1:
         return ["PG execution board missing or ambiguous"]
-    board, epoch = next(iter(epochs.items()))
-    errors = compare({board + ":epoch": ["string", epoch]}, snapshot["6380"], "state Redis")
+    else:
+        board, epoch = next(iter(epochs.items()))
+        errors = compare({board + ":epoch": ["string", epoch]}, snapshot["6380"], "state Redis")
     errors += compare({"holds": [], "releases": 0, "reservations": 0}, snapshot, "PG")
     for port in ("6379", "6380"):
         for key in snapshot[port]:
             if port == "6379" and (key == "loop:live:recent" or key.startswith("loop:live:recent:req:")):
                 continue
-            if port == "6380" and key == board + ":epoch":
-                continue
-            if port == "6380" and (key == board + ":queue:seq" or key.startswith(board + ":queue:g:")):
-                continue
+            if port == "6380" and board:
+                if key in (board + ":epoch", board + ":queue:seq") or key.startswith(board + ":queue:g:"):
+                    continue
             errors.append(f"Redis {port} residual {key}")
     return errors
+
+
+def check_execution(snapshot, kind, node):
+    if snapshot["board"] == "local":
+        errors = compare(None, snapshot["epochs"], "PG.local.epochs")
+        errors += compare([], [k for k in snapshot["6380"] if "{execution}" in k], "unexpected shared execution")
+        expected = dict(active_leases=1, global_queue_depth=0, session_waiters=0)
+        if kind == "claude_vm" and node == "vm-loop-a":
+            expected["inflight"] = 1
+        return errors + compare(expected, snapshot["scheduler"], "scheduler.active")
+    (item,) = snapshot["epochs"].items()
+    board, epoch = item
+    expected = {
+        board + ":epoch": ["string", epoch],
+        board + ":owners": ["hash", 1],
+        f"{board}:{kind}:{node}": ["hash", 2],
+    }
+    return compare(expected, snapshot["6380"], "state Redis.active")
 
 
 def added_holds(before, active):
@@ -341,17 +365,9 @@ def reconcile(case, before, record):
         request_id, held_key, operation, armed = current[0]
         errors += compare([key, True], [held_key, armed], "PG.dispatch_intent")
         errors += compare([[key, operation]] if paid else [], ops, "PG.settlement")
-        board, epoch = next(iter(before["epochs"].items()))
-        errors += compare(
-            {
-                f"{board}:epoch": ["string", epoch],
-                f"{board}:owners": ["hash", 1],
-                f"{board}:{kind}:{node}": ["hash", 2],
-                f"loop:conc:slot:key:{key}": ["zset", 1],
-            },
-            mid["6380"],
-            "state Redis.active",
-        )
+        errors += compare(before["epochs"], mid["epochs"], "PG.active.epoch")
+        errors += check_execution(mid, kind, node)
+        errors += compare({f"loop:conc:slot:key:{key}": ["zset", 1]}, mid["6380"], "state Redis.active")
         errors += compare(
             {f"loop:live:req:{request_id}": ["string", "present"], "loop:live:inflight": ["zset", 1]},
             mid["6379"],
@@ -403,6 +419,9 @@ def reconcile(case, before, record):
         "PG.api_keys",
     )
     evidence = dict(
+        board=mid["board"],
+        scheduler_active=mid.get("scheduler"),
+        scheduler_final=after.get("scheduler"),
         active=active,
         active_state=mid["6380"],
         recent=recent,
