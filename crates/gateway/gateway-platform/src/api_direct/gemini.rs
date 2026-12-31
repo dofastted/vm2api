@@ -338,6 +338,11 @@ fn build_gemini_direct_contents(
                     part.insert("functionCall".to_owned(), Value::Object(fc));
                     if let Some(sig) = gemini_valid_signature(signature.as_ref(), ctx) {
                         part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
+                    } else {
+                        part.insert(
+                            "thoughtSignature".to_owned(),
+                            Value::String(SKIP_GEMINI_THOUGHT_SIG.to_owned()),
+                        );
                     }
                     push_part(&mut turns, "model", Value::Object(part));
                 }
@@ -593,24 +598,22 @@ fn build_gemini_direct_tools_and_config(
                 }
             })),
             ToolChoice::Allowed { submode, tools } => {
-                let mode = if submode.eq_ignore_ascii_case("any")
-                    || submode.eq_ignore_ascii_case("required")
-                {
-                    "ANY"
-                } else {
-                    "AUTO"
+                let mode = match submode.trim().to_ascii_uppercase().as_str() {
+                    "ANY" | "REQUIRED" => "ANY",
+                    "NONE" => "NONE",
+                    _ => "AUTO",
                 };
                 let allowed: Vec<&str> = tools
                     .iter()
                     .map(|n| draft.id_map.to_upstream_tool_name(n.trim()))
                     .filter(|n| !n.is_empty())
                     .collect();
-                Some(json!({
-                    "functionCallingConfig": {
-                        "mode": mode,
-                        "allowedFunctionNames": allowed,
-                    }
-                }))
+                let mut fcc = Map::new();
+                fcc.insert("mode".to_owned(), Value::String(mode.to_owned()));
+                if mode == "ANY" && !allowed.is_empty() {
+                    fcc.insert("allowedFunctionNames".to_owned(), json!(allowed));
+                }
+                Some(json!({ "functionCallingConfig": Value::Object(fcc) }))
             }
         }
     } else {
@@ -652,6 +655,12 @@ fn build_gemini_direct_generation_config(
     if let Some(seed) = params.seed {
         cfg.insert("seed".to_owned(), json!(seed));
     }
+    if let Some(fp) = params.frequency_penalty.filter(|v| v.is_finite()) {
+        cfg.insert("frequencyPenalty".to_owned(), json!(fp));
+    }
+    if let Some(pp) = params.presence_penalty.filter(|v| v.is_finite()) {
+        cfg.insert("presencePenalty".to_owned(), json!(pp));
+    }
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
         cfg.insert(
             "imageConfig".to_owned(),
@@ -675,7 +684,10 @@ fn build_gemini_direct_generation_config(
                 .and_then(|js| js.get("schema"))
                 .or_else(|| rf.get("schema"))
             {
-                cfg.insert("responseJsonSchema".to_owned(), schema.clone());
+                cfg.insert(
+                    "responseJsonSchema".to_owned(),
+                    gateway_proto::wire::gemini::lower_openapi_schema_types(schema),
+                );
             }
         } else if let Some(enum_values) = crate::enum_response_format_values(rf) {
             cfg.insert(
@@ -728,7 +740,12 @@ fn build_gemini_direct_thinking_config(
 
     let direct_disabled = || {
         if is_gemini_2 {
-            json!({ "thinkingBudget": 0 })
+            let budget = if is_google_gemini && !is_flash {
+                128
+            } else {
+                0
+            };
+            json!({ "thinkingBudget": budget, "includeThoughts": false })
         } else {
             json!({ "thinkingLevel": "LOW", "includeThoughts": false })
         }

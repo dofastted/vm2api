@@ -5335,3 +5335,15 @@ fn codex_decoder_records_nested_encrypted_content_parts_owner() {
     let err = codex_next_turn(&history, &other).unwrap_err().to_string();
     assert!(err.contains("start a new conversation"), "{err}");
 }
+
+#[test]
+fn normalize_responses_text_format_synthesizes_name_for_anthropic_json_schema() {
+    let anthropic_fmt = json!({
+        "type": "json_schema",
+        "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+    });
+    let norm = normalize_responses_text_format(&anthropic_fmt).unwrap();
+    assert_eq!(norm["type"], "json_schema");
+    assert_eq!(norm["name"], "response");
+    assert!(norm["schema"].is_object());
+}

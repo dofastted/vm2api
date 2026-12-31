@@ -2053,13 +2053,84 @@ fn filter_allowed_keys(val: Value, allowed: &[&str]) -> Value {
     Value::Object(out)
 }
 
+fn collect_local_schema_defs(obj: &Map<String, Value>) -> Map<String, Value> {
+    let mut defs = Map::new();
+    for key in ["$defs", "definitions"] {
+        if let Some(map) = obj.get(key).and_then(Value::as_object) {
+            for (k, v) in map {
+                defs.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    defs
+}
+
+fn resolve_local_schema_ref<'a>(ref_str: &str, defs: &'a Map<String, Value>) -> Option<&'a Value> {
+    let name = ref_str
+        .strip_prefix("#/$defs/")
+        .or_else(|| ref_str.strip_prefix("#/definitions/"))?;
+    defs.get(name)
+}
+
+fn is_null_only_schema(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("null"))
+}
+
+fn is_gemini_supported_schema_format(fmt: &str) -> bool {
+    matches!(
+        fmt.trim().to_ascii_lowercase().as_str(),
+        "float" | "double" | "int32" | "int64" | "enum" | "date-time"
+    )
+}
+
 pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
+    let defs = schema
+        .as_object()
+        .map(collect_local_schema_defs)
+        .unwrap_or_default();
+    let mut resolving = Vec::new();
+    sanitize_gemini_parameters_schema_inner(schema, &defs, depth, &mut resolving)
+}
+
+fn sanitize_gemini_parameters_schema_inner(
+    schema: &Value,
+    defs: &Map<String, Value>,
+    depth: usize,
+    resolving: &mut Vec<String>,
+) -> Value {
     if depth > 24 {
         return json!({ "type": "object" });
     }
     let Some(obj) = schema.as_object() else {
         return json!({ "type": "object" });
     };
+
+    // Inline local `$ref` (`#/$defs/...` or `#/definitions/...`) with cycle protection.
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if !resolving.iter().any(|r| r == ref_str) {
+            if let Some(target) = resolve_local_schema_ref(ref_str, defs) {
+                resolving.push(ref_str.to_owned());
+                let mut merged = target.as_object().cloned().unwrap_or_default();
+                for (k, v) in obj {
+                    if k != "$ref" {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                let res = sanitize_gemini_parameters_schema_inner(
+                    &Value::Object(merged),
+                    defs,
+                    depth + 1,
+                    resolving,
+                );
+                resolving.pop();
+                return res;
+            }
+        }
+    }
+
     const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
         "type",
         "format",
@@ -2085,40 +2156,110 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
     ];
 
     let mut out = Map::new();
+
+    // Merge `allOf` sub-schemas before applying direct keys so sibling overrides win.
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        let mut merged_props = Map::new();
+        let mut merged_req: Vec<Value> = Vec::new();
+        for branch in all_of {
+            let cleaned =
+                sanitize_gemini_parameters_schema_inner(branch, defs, depth + 1, resolving);
+            if let Some(bobj) = cleaned.as_object() {
+                for (bk, bv) in bobj {
+                    match bk.as_str() {
+                        "properties" => {
+                            if let Some(bp) = bv.as_object() {
+                                for (pk, pv) in bp {
+                                    merged_props.insert(pk.clone(), pv.clone());
+                                }
+                            }
+                        }
+                        "required" => {
+                            if let Some(br) = bv.as_array() {
+                                for item in br {
+                                    if !merged_req.contains(item) {
+                                        merged_req.push(item.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            out.entry(bk.clone()).or_insert_with(|| bv.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !merged_props.is_empty() {
+            out.insert("properties".to_owned(), Value::Object(merged_props));
+        }
+        if !merged_req.is_empty() {
+            out.insert("required".to_owned(), Value::Array(merged_req));
+        }
+    }
+
     for (k, v) in obj {
+        if k == "oneOf" {
+            // Handled alongside `anyOf` below.
+            continue;
+        }
         if !SUPPORTED_SCHEMA_KEYS.contains(&k.as_str()) {
             continue;
         }
         match k.as_str() {
             "type" => {
                 if let Some(t_str) = v.as_str() {
-                    out.insert("type".to_owned(), Value::String(t_str.to_owned()));
+                    if t_str.eq_ignore_ascii_case("null") {
+                        out.insert("nullable".to_owned(), Value::Bool(true));
+                    } else {
+                        out.insert("type".to_owned(), Value::String(t_str.to_owned()));
+                    }
                 } else if let Some(arr) = v.as_array() {
-                    let mut primary: Option<String> = None;
+                    let mut non_null: Vec<String> = Vec::new();
                     let mut nullable = false;
                     for item in arr {
                         if let Some(s) = item.as_str() {
                             if s.eq_ignore_ascii_case("null") {
                                 nullable = true;
-                            } else if primary.is_none() {
-                                primary = Some(s.to_owned());
+                            } else if !non_null
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(s))
+                            {
+                                non_null.push(s.to_owned());
                             }
                         }
                     }
-                    if let Some(p) = primary {
-                        out.insert("type".to_owned(), Value::String(p));
+                    if non_null.len() == 1 {
+                        out.insert("type".to_owned(), Value::String(non_null.remove(0)));
+                    } else if non_null.len() > 1 {
+                        out.insert(
+                            "anyOf".to_owned(),
+                            Value::Array(
+                                non_null.into_iter().map(|t| json!({ "type": t })).collect(),
+                            ),
+                        );
                     }
                     if nullable {
                         out.insert("nullable".to_owned(), Value::Bool(true));
                     }
                 }
             }
+            "format" => {
+                if let Some(fmt_str) = v.as_str().filter(|s| is_gemini_supported_schema_format(s)) {
+                    out.insert("format".to_owned(), Value::String(fmt_str.to_owned()));
+                }
+            }
             "properties" => {
                 if let Some(props) = v.as_object() {
-                    let mut clean_props = Map::with_capacity(props.len());
+                    let mut clean_props = out
+                        .remove("properties")
+                        .and_then(|existing| existing.as_object().cloned())
+                        .unwrap_or_else(|| Map::with_capacity(props.len()));
                     for (pk, pv) in props {
-                        clean_props
-                            .insert(pk.clone(), sanitize_gemini_parameters_schema(pv, depth + 1));
+                        clean_props.insert(
+                            pk.clone(),
+                            sanitize_gemini_parameters_schema_inner(pv, defs, depth + 1, resolving),
+                        );
                     }
                     out.insert("properties".to_owned(), Value::Object(clean_props));
                 }
@@ -2127,31 +2268,60 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                 if v.is_object() {
                     out.insert(
                         "items".to_owned(),
-                        sanitize_gemini_parameters_schema(v, depth + 1),
+                        sanitize_gemini_parameters_schema_inner(v, defs, depth + 1, resolving),
                     );
                 } else if let Some(first) = v.as_array().and_then(|a| a.first()) {
                     out.insert(
                         "items".to_owned(),
-                        sanitize_gemini_parameters_schema(first, depth + 1),
+                        sanitize_gemini_parameters_schema_inner(first, defs, depth + 1, resolving),
                     );
                 }
             }
             "anyOf" => {
-                if let Some(arr) = v.as_array() {
-                    let cleaned: Vec<Value> = arr
-                        .iter()
-                        .map(|elem| sanitize_gemini_parameters_schema(elem, depth + 1))
-                        .collect();
-                    if !cleaned.is_empty() {
-                        out.insert("anyOf".to_owned(), Value::Array(cleaned));
-                    }
-                }
+                // Handled uniformly with `oneOf` after the loop so outer metadata is preserved.
             }
             _ => {
                 out.insert(k.clone(), v.clone());
             }
         }
     }
+
+    if let Some(union_arr) = obj
+        .get("anyOf")
+        .or_else(|| obj.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let mut nullable = false;
+        let mut cleaned: Vec<Value> = Vec::new();
+        for elem in union_arr {
+            if is_null_only_schema(elem) {
+                nullable = true;
+                continue;
+            }
+            let c = sanitize_gemini_parameters_schema_inner(elem, defs, depth + 1, resolving);
+            if is_null_only_schema(&c) {
+                nullable = true;
+                continue;
+            }
+            cleaned.push(c);
+        }
+        if cleaned.len() == 1 {
+            if let Some(single_obj) = cleaned.into_iter().next().and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            }) {
+                for (sk, sv) in single_obj {
+                    out.entry(sk).or_insert(sv);
+                }
+            }
+        } else if !cleaned.is_empty() {
+            out.insert("anyOf".to_owned(), Value::Array(cleaned));
+        }
+        if nullable {
+            out.insert("nullable".to_owned(), Value::Bool(true));
+        }
+    }
+
     if !out.contains_key("type") && out.contains_key("properties") && !out.contains_key("anyOf") {
         out.insert("type".into(), json!("object"));
     }
@@ -2615,12 +2785,15 @@ fn build_gemini_tool_config(
                 })
                 .filter(|n| !n.is_empty())
                 .collect();
-            Some(json!({
-                "functionCallingConfig": {
-                    "mode": mode,
-                    "allowedFunctionNames": names
-                }
-            }))
+            let mut fcc = Map::new();
+            fcc.insert("mode".to_owned(), Value::String(mode.to_owned()));
+            if mode == "ANY" && !names.is_empty() {
+                fcc.insert(
+                    "allowedFunctionNames".to_owned(),
+                    Value::Array(names.into_iter().map(Value::String).collect()),
+                );
+            }
+            Some(json!({ "functionCallingConfig": Value::Object(fcc) }))
         }
     }
 }
@@ -2848,6 +3021,16 @@ fn build_gemini_generation_config(
             cfg.insert("seed".to_owned(), Value::from(seed));
         }
     }
+    if let Some(fp) = params.frequency_penalty.filter(|v| v.is_finite()) {
+        if !is_crag {
+            cfg.insert("frequencyPenalty".to_owned(), Value::from(fp));
+        }
+    }
+    if let Some(pp) = params.presence_penalty.filter(|v| v.is_finite()) {
+        if !is_crag {
+            cfg.insert("presencePenalty".to_owned(), Value::from(pp));
+        }
+    }
 
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
         if !is_crag || !cfg.contains_key("imageConfig") {
@@ -3069,9 +3252,14 @@ fn resolve_thinking_config(
             },
         }
     } else {
+        let disabled_budget = if is_google_gemini && !is_flash {
+            128
+        } else {
+            0
+        };
         match mode {
             ThinkingMode::Disabled => Some(json!({
-                "thinkingBudget": 0,
+                "thinkingBudget": disabled_budget,
                 "includeThoughts": false
             })),
             ThinkingMode::Enabled {
@@ -3083,7 +3271,10 @@ fn resolve_thinking_config(
                 display,
             } => {
                 if budget_tokens == &Some(0) {
-                    return Some(json!({ "thinkingBudget": 0, "includeThoughts": false }));
+                    return Some(json!({
+                        "thinkingBudget": disabled_budget,
+                        "includeThoughts": false
+                    }));
                 }
                 let inc = display.as_deref() != Some("omitted");
                 match budget_tokens {
@@ -3092,7 +3283,11 @@ fn resolve_thinking_config(
                         "includeThoughts": inc
                     })),
                     None => match effort_hint {
-                        Some(eff) => Some(gemini25_thinking_config_for_effort(eff, inc)),
+                        Some(eff) => Some(gemini25_thinking_config_for_effort(
+                            eff,
+                            inc,
+                            disabled_budget,
+                        )),
                         None => Some(json!({
                             "thinkingBudget": 8_192,
                             "includeThoughts": inc
@@ -3103,16 +3298,28 @@ fn resolve_thinking_config(
             ThinkingMode::Adaptive { display } => {
                 let inc = display.as_deref() != Some("omitted");
                 match effort_hint {
-                    Some(eff) => Some(gemini25_thinking_config_for_effort(eff, inc)),
+                    Some(eff) => Some(gemini25_thinking_config_for_effort(
+                        eff,
+                        inc,
+                        disabled_budget,
+                    )),
                     None => Some(json!({
                         "thinkingBudget": 8_192,
                         "includeThoughts": inc
                     })),
                 }
             }
-            ThinkingMode::Level { level } => Some(gemini25_thinking_config_for_effort(level, true)),
+            ThinkingMode::Level { level } => Some(gemini25_thinking_config_for_effort(
+                level,
+                true,
+                disabled_budget,
+            )),
             ThinkingMode::Unspecified => match effort_hint {
-                Some(eff) => Some(gemini25_thinking_config_for_effort(eff, true)),
+                Some(eff) => Some(gemini25_thinking_config_for_effort(
+                    eff,
+                    true,
+                    disabled_budget,
+                )),
                 None if is_google_gemini => Some(json!({
                     "thinkingBudget": 8_192,
                     "includeThoughts": true
@@ -3164,10 +3371,14 @@ fn gemini3_thinking_config_for_effort(
     }
 }
 
-fn gemini25_thinking_config_for_effort(raw: &str, include_thoughts: bool) -> Value {
+fn gemini25_thinking_config_for_effort(
+    raw: &str,
+    include_thoughts: bool,
+    disabled_budget: u32,
+) -> Value {
     match classify_gemini_effort(raw) {
         GeminiEffortSignal::Disabled => json!({
-            "thinkingBudget": 0,
+            "thinkingBudget": disabled_budget,
             "includeThoughts": false
         }),
         GeminiEffortSignal::Auto => json!({

@@ -2802,18 +2802,26 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
     match fmt_type {
         "json_object" => Some(json!({ "type": "json_object" })),
         "json_schema" => {
-            if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
-                let mut inner = Map::new();
-                inner.insert("type".to_owned(), Value::String("json_schema".to_owned()));
+            let mut inner = if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
+                let mut m = Map::new();
+                m.insert("type".to_owned(), Value::String("json_schema".to_owned()));
                 for key in ["name", "description", "schema", "strict"] {
                     if let Some(v) = js.get(key) {
-                        inner.insert(key.to_owned(), v.clone());
+                        m.insert(key.to_owned(), v.clone());
                     }
                 }
-                Some(Value::Object(inner))
+                m
             } else {
-                Some(Value::Object(fmt.clone()))
+                fmt.clone()
+            };
+            let has_name = inner
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_name {
+                inner.insert("name".to_owned(), Value::String("response".to_owned()));
             }
+            Some(Value::Object(inner))
         }
         "text" => Some(json!({ "type": "text" })),
         "enum" => None,
@@ -2843,11 +2851,9 @@ pub(crate) fn build_responses_text_config(draft: &AttemptDraft) -> Option<Value>
             }
         }
     }
-    if !out.contains_key("format") {
-        if let Some(rf) = draft.params().response_format.as_ref() {
-            if let Some(norm_fmt) = normalize_responses_text_format(rf) {
-                out.insert("format".to_owned(), norm_fmt);
-            }
+    if let Some(rf) = draft.params().response_format.as_ref() {
+        if let Some(norm_fmt) = normalize_responses_text_format(rf) {
+            out.insert("format".to_owned(), norm_fmt);
         }
     }
     (!out.is_empty()).then_some(Value::Object(out))
