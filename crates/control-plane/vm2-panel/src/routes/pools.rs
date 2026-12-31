@@ -1,5 +1,3 @@
-//! Route table: 池 (18 endpoints from inventory/panel-api.json + 2 the inventory missed).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[
@@ -8,7 +6,6 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/pools").done(),
     post("/api/panel/pools/presets/reset").done(),
     get("/api/panel/pools/:id").done(),
-    // Not in panel-api.json; scheduler-pools-routes.mjs:1746 / :1815, called by web/src/features/pools/api.ts.
     patch("/api/panel/pools/:id").done(),
     delete("/api/panel/pools/:id").done(),
     get("/api/panel/pools/:id/keys").done(),

@@ -1,7 +1,3 @@
-//! `GET /api/panel/vms/:id` (panel-routes.mjs:6416-6441 + panel-api.mjs:1229-1432 `buildVmDetail`):
-//! the drawer view of one slot — the list projection plus account, billing detail, official-CC
-//! status and kernel health. Live facts come from [`DetailFacts`] (slot data source).
-
 use super::billing::{
     apply_cost_fields, apply_lifetime_usage, clear_account_counters, cost_since_change,
     estimate_window, index_billing_accounts, index_lifetime_accounts, lookup_billing,
@@ -18,33 +14,20 @@ use vm2_store::repos::credential_window_summaries::{
     WINDOW_STATUS_CLOSED, WindowSummaryRecord, same_cycle_end,
 };
 
-/// Live facts only the detail view reads (besides the list inputs).
 #[derive(Clone, Debug, Default)]
 pub struct DetailFacts {
-    /// `lifecycleTracker.getSlotLifecycleDetailAsync(id)` (`None` = no tracker; `Some(Null)` = failed).
     pub lifecycle_detail: Option<Value>,
-    /// `supplierTagStore.get('vm', id)`.
     pub supplier_tag: Option<Value>,
-    /// `slotRegistry.resolveSlotIdentity(id)`.
     pub slot_identity: Option<Value>,
-    /// Raw `rustKernelHealth` of the slot kernel (`None` = no health callback).
     pub kernel_health: Option<Value>,
-    /// `readSlotProcessStatus(...)` result (`{ telemetry, process_topology }`).
     pub process_status: Value,
-    /// `readOfficialCcStatus(cli-home)`.
     pub official_cc: Value,
-    /// `requestLog.costByModel({ vmId, accountId })`.
     pub cost_by_model: Vec<Value>,
-    /// `requestLog.vmUsageStats({ vmId, days: 30 })`.
     pub usage_stats: Value,
-    /// `requestLog.costBetween(...)` rows for the last closed 5h / 7d windows.
     pub prev_window_costs: Map<String, Value>,
-    /// Persisted statistical-result-only cycle summaries for the active `(slot_id, credential_key)`.
     pub persisted_window_summaries: Vec<WindowSummaryRecord>,
 }
 
-/// Live snapshot of an active open 5H or 7D cycle for monotonic persistence into
-/// `credential_window_summaries`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenWindowSnapshot {
     pub key: &'static str,
@@ -56,7 +39,6 @@ pub struct OpenWindowSnapshot {
     pub coverage_complete: bool,
 }
 
-/// Closed window metadata for persisting a sealed cycle summary.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClosedWindowMeta {
     pub key: &'static str,
@@ -66,58 +48,35 @@ pub struct ClosedWindowMeta {
     pub coverage_complete: bool,
 }
 
-/// PANELSLOT: what `buildAccountBilling` hands `requestLog` (panel-api.mjs:1340-1347 → :3787):
-/// `vmId: summary.id`, `accountId: acc?.account_id || summary.account_uuid` and the closed 5h / 7d
-/// windows of `acc?.window_history` (`closedWindowView` :3768 asks `costBetween` over
-/// `[win.start, Date.parse(win.end) - 1]`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BillingScope {
     pub vm_id: Option<Value>,
     pub account_id: Option<Value>,
-    /// Canonical single-credential identity key (strictly `None` when unbound).
     pub credential_key: Option<String>,
-    /// Provider name (`"anthropic"` | `"openai"` | `"gemini"`).
     pub provider: String,
-    /// Active owner_user_id on the slot (for tenant scoping of persisted window summaries).
     pub owner_user_id: Option<String>,
-    /// Active credential lifecycle id when present.
     pub lifecycle_id: Option<String>,
-    /// Epoch milliseconds when the active credential was loaded onto this slot, if known.
-    /// Used to clamp raw `usage_logs` reads on reused slots so a newly bound credential never
-    /// absorbs a prior credential's traffic into its own `credential_window_summaries`.
+    /// Clamps raw `usage_logs` reads on reused slots so a new credential never absorbs prior traffic.
     pub credential_loaded_at_ms: Option<i64>,
-    /// Role of caller (`"admin"`, `"super"`, `"user"`).
     pub caller_role: String,
-    /// `(key, start, until_ms)` for `5h` / `7d` (only windows `lastClosedWindow` finds).
     pub closed_windows: Vec<(&'static str, Value, f64)>,
-    /// Structured metadata for closed windows (used to seal summaries monotonically).
     pub closed_window_meta: Vec<ClosedWindowMeta>,
-    /// Active open 5h / 7d cycles (used to persist monotonic statistical snapshots).
     pub open_windows: Vec<OpenWindowSnapshot>,
-    /// The billing aggregate has a cost row for the slot (`lookupBilling(...)` truthy).
     pub has_cost: bool,
-    /// The caller is a tenant and the slot changed tenants: when (ms; `Some(None)` = unknown).
     pub owner_change: Option<Option<i64>>,
-    /// The drawer's clock (`Date.now()` of the build; `vmUsageStats` reads the Shanghai day
-    /// start from it, the closed windows were picked with it).
     pub now: f64,
 }
 
 impl BillingScope {
-    /// True when the drawer should query `vmUsageStats` beyond `costByModel`.
     pub fn reads_beyond_by_model(&self, by_model: &[Value]) -> bool {
         self.has_cost || !by_model.is_empty()
     }
 
-    /// True when closed-window reads / summary persistence should run even if current-period logs
-    /// are empty (e.g. right after a cycle rollover or raw `usage_logs` retention pruning).
     pub fn reads_window_summaries(&self) -> bool {
         !self.closed_windows.is_empty() || self.credential_key.is_some()
     }
 }
 
-/// The drawer's summary + matched account row (`summarizeVm` → `enrichVm` → `findAccount`), the
-/// same path [`build_vm_detail`] takes.
 fn detail_summary(
     raw: &Value,
     inputs: &ListInputs,
@@ -172,9 +131,7 @@ fn detail_summary(
     (lc, summary, acc)
 }
 
-/// Resolves the canonical per-credential isolation key for window summaries.
-/// Returns `None` for unbound slots (`has_token == false`) so a cleared/empty slot never
-/// inherits a previous credential's window comparison history.
+/// Returns `None` for unbound slots (`has_token == false`) so empty slots never inherit prior window history.
 fn resolve_credential_key(summary: &Value, lc: Option<&Value>) -> Option<String> {
     if summary.get("has_token") == Some(&Value::Bool(false)) {
         return None;
@@ -241,10 +198,6 @@ fn resolve_credential_key(summary: &Value, lc: Option<&Value>) -> Option<String>
         .map(|id| format!("{prefix}:slot:{id}"))
 }
 
-/// Resolves `window_history` for both Claude (`accounts.window_history`) and Codex
-/// (`codex_slot_runtime` merged onto `raw.codex.window_history`). Returns `None` for explicitly
-/// unbound slots (`has_token == false`) so a cleared slot never inherits a prior credential's
-/// closed windows.
 fn resolve_window_history<'a>(
     raw: &'a Value,
     summary: &'a Value,
@@ -285,9 +238,6 @@ fn window_span_ms(key: &str) -> f64 {
     }
 }
 
-/// Per-credential window start: prefers this account's own billing row start, then derives
-/// `reset - span` from this slot's own active reset clock, and only falls back to fleet-level
-/// `billing.window_*_start` as a last resort.
 fn resolve_window_start(
     key: &str,
     cost: Option<&Value>,
@@ -321,7 +271,6 @@ fn coverage_covers_start(covered: Option<&Value>, start_iso: &str) -> bool {
     start.is_finite() && cov.is_finite() && cov <= start
 }
 
-/// [`BillingScope`] of one slot (the inputs of the drawer's usage-log reads).
 pub fn detail_billing_scope(
     raw: &Value,
     inputs: &ListInputs,
@@ -481,7 +430,6 @@ pub fn detail_billing_scope(
     }
 }
 
-/// `scopeLifecycleDetailForRole(detail, { role, ownerUserId, vmOwnerUserId })` (panel-api.mjs:3198).
 pub fn scope_lifecycle_detail_for_role(
     detail: &Value,
     role: &str,
@@ -631,7 +579,6 @@ pub fn named_kernel(h: Option<&Value>) -> &'static str {
     }
 }
 
-/// `toPublicKernelHealth(health, 'rust')` (transport/rust-kernel-client.mjs:1140).
 pub fn to_public_kernel_health(h: Option<&Value>) -> Value {
     let process_up = truthy(at(h, "ok"))
         || super::js::number(at(h, "status")) == 200.0
@@ -709,7 +656,6 @@ pub fn to_public_kernel_health(h: Option<&Value>) -> Value {
     o.build()
 }
 
-/// `sanitizeCragTelemetryStatus(raw)`.
 pub fn crag_telemetry_status(raw: Option<&Value>) -> Value {
     let Some(Value::Object(_)) = raw else {
         return Value::Null;
@@ -933,8 +879,7 @@ fn closed_window_view(
         let end_ms = super::js::date_parse(&end_str)
             .filter(|ms| ms.is_finite())
             .map(|ms| ms.trunc() as i64);
-        // Ignore a closed window from `window_history` that ended before the active credential was
-        // loaded onto this reused slot so a prior credential's cycle never leaks onto the new one.
+        // Ignore closed windows that ended before the active credential was loaded onto this reused slot.
         end_ms.is_none_or(|e| loaded_ms <= e.saturating_sub(1))
     });
     let persisted = find_persisted_closed(
@@ -1035,7 +980,6 @@ fn project_window_remaining(
     let none = json!({ "source": null, "total_usd": null, "remaining_usd": null });
     let ratio = super::js::number(closed.get("used_ratio"));
     let cost = super::js::number(closed.get("total_cost"));
-    // `cost > 0` is false for NaN too (Node `!(cost > 0)`).
     if !ratio.is_finite()
         || ratio < 0.05
         || cost.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
@@ -1157,9 +1101,6 @@ fn build_cycle_entry(
     })
 }
 
-/// Projects persisted archived statistical cycle summaries (newest-first, up to 12, zero raw logs)
-/// for a single credential and window kind (`"5h"` / `"7d"`), excluding the currently active open
-/// cycle.
 fn build_recent_cycles(
     summaries: &[WindowSummaryRecord],
     kind: &str,
@@ -1246,7 +1187,6 @@ fn build_recent_cycles(
         .collect()
 }
 
-/// `buildAccountBilling(cost, billing, {...})`.
 #[allow(clippy::too_many_arguments)]
 fn build_account_billing(
     cost: Option<&Value>,
@@ -1483,8 +1423,6 @@ fn build_account_billing(
     (billing_val, upgraded_est5, upgraded_est7)
 }
 
-/// `buildVmDetail({...})` → `Ok(payload)` / `Err((status, body))`.
-// One argument per Node input of buildVmDetail.
 #[allow(clippy::too_many_arguments)]
 pub fn build_vm_detail(
     id: &str,
@@ -1763,7 +1701,6 @@ fn runtime_window(inputs: &ListInputs, account_id: Option<&Value>) -> Value {
     o.build()
 }
 
-/// `path.split('/').pop()` → the raw `:id` segment.
 pub fn last_segment(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or("")
 }
@@ -1848,7 +1785,6 @@ mod tests {
             })),
             billing: Some(json!({
                 "log_coverage_start": "2026-12-10T00:00:00.000Z",
-                // Fleet-wide min is much earlier than acct-a's own windows.
                 "window_5h_start": "2026-12-20T07:00:00.000Z",
                 "window_7d_start": "2026-12-13T00:00:00.000Z",
                 "accounts": [{
@@ -1893,11 +1829,9 @@ mod tests {
             billing["window_7d_start"],
             json!("2026-12-19T00:00:00.000Z")
         );
-        // 5h projection comes from current (12 / 0.5 = 24, rem = 12).
         assert_eq!(billing["window_5h_projection"]["source"], json!("current"));
         assert_eq!(billing["window_5h_projection"]["total_usd"], json!(24));
         assert_eq!(billing["window_5h_projection"]["remaining_usd"], json!(12));
-        // 7d current usage is 2% (<5%), so 7d projection falls back to previous closed 7d (100 / 0.5 = 200, rem = 195).
         assert_eq!(billing["window_7d_projection"]["source"], json!("previous"));
         assert_eq!(billing["window_7d_projection"]["total_usd"], json!(200));
         assert_eq!(billing["window_7d_projection"]["remaining_usd"], json!(195));
@@ -1919,7 +1853,6 @@ mod tests {
             "platform": "anthropic",
             "claude": { "has_access": true, "account_uuid": "acct-b", "email": "b@example.com" }
         });
-        // Short retention: raw usage_logs pruned up to 2 hours ago, AND current billing has no rows!
         let inputs = ListInputs {
             account_snapshot: Some(json!({
                 "accounts": [{
@@ -2006,9 +1939,7 @@ mod tests {
         .unwrap();
         let vm = &detail["data"]["vm"];
         let billing = &detail["data"]["billing"];
-        // Billing MUST NOT be null despite empty cost/by_model!
         assert!(billing.is_object());
-        // Short retention did NOT cause log_gap because persisted open summaries had coverage_complete=true.
         assert_eq!(vm["estimate_5h"]["status"], json!("ok"));
         assert_eq!(vm["estimate_5h"]["total_usd"], json!(20));
         assert_eq!(vm["estimate_7d"]["status"], json!("ok"));
@@ -2090,7 +2021,6 @@ mod tests {
         );
         assert_eq!(persisted.estimated_total_usd, Some(20.0));
 
-        // 1. Live log flush raised total_cost to 15.0 -> estimate MUST update to 30.0 (not stay stale 20.0).
         let mut prev_costs = Map::new();
         prev_costs.insert(
             "5h".into(),
@@ -2113,7 +2043,6 @@ mod tests {
         assert_eq!(v_grown["total_cost"], json!(15));
         assert_eq!(v_grown["estimated_total_usd"], json!(30));
 
-        // 2. Unpriced request arrives -> estimate MUST become null (never keep stale persisted estimate).
         let mut prev_costs_unp = Map::new();
         prev_costs_unp.insert(
             "5h".into(),
@@ -2238,7 +2167,6 @@ mod tests {
             })),
             prev_window_costs: prev_costs,
             persisted_window_summaries: vec![
-                // Active open 5h cycle -> must be excluded from recent_cycles_5h
                 persisted_row(
                     "vm-04",
                     "anthropic:acct-d",
@@ -2250,7 +2178,6 @@ mod tests {
                     5.0,
                     true,
                 ),
-                // Two archived 7d cycles -> both included newest-first
                 persisted_row(
                     "vm-04",
                     "anthropic:acct-d",
@@ -2294,15 +2221,12 @@ mod tests {
         )
         .unwrap();
         let billing = &detail["data"]["billing"];
-        // partial_rollup_gap prevents claiming coverage_complete=true or projecting capacity from partial data.
         assert_eq!(billing["prev_window_5h"]["coverage_complete"], json!(false));
         assert_eq!(
             billing["prev_window_5h"]["estimated_total_usd"],
             Value::Null
         );
-        // Active open 5h cycle is excluded from recent_cycles_5h.
         assert_eq!(billing["cycle_comparison"]["recent_cycles_5h"], json!([]));
-        // Archived 7d cycles are sorted newest-first and contain only statistical fields.
         let r7 = billing["cycle_comparison"]["recent_cycles_7d"]
             .as_array()
             .expect("recent_cycles_7d array");
@@ -2321,7 +2245,6 @@ mod tests {
             "5h": { "prev": { "start": "2026-12-20T05:00:00.000Z", "end": "2026-12-20T10:00:00.000Z", "used_ratio": 0.65 } }
         });
 
-        // 1. Unbound slot with leftover account window_history MUST yield empty closed_windows and null billing.
         let unbound = json!({
             "id": "vm-unbound",
             "platform": "anthropic",
@@ -2358,8 +2281,6 @@ mod tests {
         .unwrap();
         assert_eq!(unbound_detail["data"]["billing"], Value::Null);
 
-        // 2. Reused slot where new credential loaded at 10:30Z (AFTER [05:00, 10:00) ended) MUST NOT
-        //    project the prior credential's closed 5H window even when window_history still holds it.
         let reused = json!({
             "id": "vm-reused",
             "platform": "openai",
@@ -2413,8 +2334,6 @@ mod tests {
         .unwrap();
         assert_eq!(reused_detail["data"]["billing"], Value::Null);
 
-        // 3. Reused slot loaded MID-WINDOW (08:00Z inside [05:00, 10:00)) MUST keep coverage_complete = false
-        //    even if prev_window_costs did not carry partial_rollup_gap.
         let mid_facts = DetailFacts {
             lifecycle_detail: Some(json!({
                 "credential_lifecycle": {
@@ -2454,7 +2373,6 @@ mod tests {
             Value::Null
         );
 
-        // 4. Scoped Claude account (`claude:<uuid>:<org>`) without lifecycle unwraps to base UUID fallback key.
         let scoped_raw = json!({
             "id": "vm-scoped",
             "platform": "anthropic",

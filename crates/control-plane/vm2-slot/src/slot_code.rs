@@ -1,24 +1,12 @@
-//! Slot codes and identities — port of `vm/slot-code.mjs` (pure helpers
-//! :37-181 and the `ensureSlot` allocation of the registry
-//! :413-691 over an abstract repository), plus the Rust-only rule that a
-//! slot's physical id never changes.
-//!
-//! Physical ids (`vm-01`, `gemini-<24hex>`) are bound into CRAG / CRAGGemini
-//! permits, container names, run dirs and the host uid; `slot_code`
-//! (`vm-a-01`) is only the human-facing label. The Rust control plane refuses
-//! `PATCH /vms/:id {id}` with [`SLOT_ID_IMMUTABLE`] (Node renames, vm-rename.mjs:546).
+//! Physical slot ids are bound into permits, container names, and host uids and are immutable.
 
 use crate::jscompat_local::json::{JsValue, js_trim};
 
-/// Error code for an attempted physical-id change (HTTP 400). One place to change.
 pub const SLOT_ID_IMMUTABLE: &str = "slot_id_immutable";
-/// Panel message for [`SLOT_ID_IMMUTABLE`].
 pub const SLOT_ID_IMMUTABLE_MESSAGE: &str = "槽编号不能修改，请改显示名";
 pub const SLOT_CODE_SEQ_SETTING_KEY: &str = "slot_code_seq";
-/// `VM_DISPLAY_NAME_MAX` (vm-registry.mjs:1312).
 pub const VM_DISPLAY_NAME_MAX: usize = 80;
 
-/// Providers that own a code sequence.
 pub const PROVIDERS: [&str; 3] = ["anthropic", "openai", "gemini"];
 
 fn prefix(provider: &str) -> Option<&'static str> {
@@ -30,7 +18,6 @@ fn prefix(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// `normalizeSlotProvider(input)` for a string.
 pub fn normalize_slot_provider_str(input: &str) -> &'static str {
     let s = js_trim(input).to_lowercase();
     match s.as_str() {
@@ -41,7 +28,6 @@ pub fn normalize_slot_provider_str(input: &str) -> &'static str {
     }
 }
 
-/// `formatSlotCode(provider, seq)`.
 pub fn format_slot_code(provider: &str, seq: f64) -> Option<String> {
     let p = normalize_slot_provider_str(provider);
     let pre = prefix(p)?;
@@ -59,7 +45,6 @@ pub fn format_slot_code(provider: &str, seq: f64) -> Option<String> {
     ))
 }
 
-/// `parseSlotCode(code)` → `(provider, seq)`.
 pub fn parse_slot_code(code: &str) -> Option<(&'static str, u64)> {
     let s = js_trim(code).to_lowercase();
     for (p, pre) in [
@@ -79,7 +64,6 @@ pub fn parse_slot_code(code: &str) -> Option<(&'static str, u64)> {
 }
 
 fn parse_int_prefix(digits: &str) -> Option<u64> {
-    // Number.parseInt on a digit string; huge values saturate (JS would go inexact).
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() {
         return Some(0);
@@ -87,7 +71,6 @@ fn parse_int_prefix(digits: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok().or(Some(u64::MAX))
 }
 
-/// `canonicalSlotId(rawId, provider)`: Gemini ids get the `gemini:` prefix once.
 pub fn canonical_slot_id(raw_id: &str, provider: &str) -> String {
     let s = js_trim(raw_id);
     if s.is_empty() {
@@ -99,7 +82,6 @@ pub fn canonical_slot_id(raw_id: &str, provider: &str) -> String {
     s.to_string()
 }
 
-/// `rawIdFromSlotId(slotId)`.
 pub fn raw_id_from_slot_id(slot_id: &str) -> String {
     let s = js_trim(slot_id);
     s.strip_prefix("gemini:").unwrap_or(s).to_string()
@@ -129,7 +111,6 @@ fn legacy_auto_vm_id(id: &str) -> bool {
     false
 }
 
-/// `isLegacyDefaultVmName(name, vmId)`.
 pub fn is_legacy_default_vm_name(name: &str, vm_id: &str) -> bool {
     let t = js_trim(name);
     if t.is_empty() {
@@ -149,7 +130,6 @@ pub fn is_legacy_default_vm_name(name: &str, vm_id: &str) -> bool {
     !id.is_empty() && legacy_auto_vm_id(id) && lower == id.to_lowercase()
 }
 
-/// `parseVmDisplayName(value)` (vm-registry.mjs:1314): trimmed, no control chars, ≤ 80 chars.
 pub fn parse_vm_display_name(value: &JsValue) -> Result<String, &'static str> {
     let Some(raw) = value.as_str() else {
         return Err("名称必须是文本");
@@ -170,8 +150,6 @@ pub fn parse_vm_display_name(value: &JsValue) -> Result<String, &'static str> {
     Ok(name.to_string())
 }
 
-/// Validate a `PATCH /vms/:id` body against the immutable physical id.
-/// `Err(SLOT_ID_IMMUTABLE)` when it carries an `id` that differs from the slot's.
 pub fn check_patch_keeps_id(current_id: &str, patch: &JsValue) -> Result<(), &'static str> {
     match patch.get("id") {
         None | Some(JsValue::Null) => Ok(()),
@@ -180,10 +158,6 @@ pub fn check_patch_keeps_id(current_id: &str, patch: &JsValue) -> Result<(), &'s
     }
 }
 
-// ---------------------------------------------------------------------------
-// Registry allocation (store package implements the repository on PG)
-
-/// One `slot_identities` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotIdentity {
     pub slot_id: String,
@@ -198,16 +172,13 @@ pub struct SlotIdentity {
     pub updated_at: String,
 }
 
-/// What `ensureSlot` needs from storage (`SlotIdentitiesRepo` + `SettingsRepo`).
 pub trait SlotIdentityRepo {
     fn get(&self, slot_id: &str) -> Option<SlotIdentity>;
     fn get_by_raw_id(&self, raw_id: &str) -> Option<SlotIdentity>;
     fn get_by_code(&self, code: &str, active_only: bool) -> Option<SlotIdentity>;
     fn upsert(&mut self, row: SlotIdentity) -> SlotIdentity;
     fn mark_inactive(&mut self, slot_id: &str, now_iso: &str) -> bool;
-    /// `settings.slot_code_seq` (raw counters per provider).
     fn saved_counters(&self) -> [f64; 3];
-    /// `MAX(slot_seq)` per provider over the table.
     fn max_seq_by_provider(&self) -> [f64; 3];
     fn write_counters(&mut self, counters: [u64; 3]);
 }
@@ -220,7 +191,6 @@ fn clean(v: Option<&str>) -> Option<String> {
     v.map(js_trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// Inputs of `ensureSlot`.
 #[derive(Clone, Debug, Default)]
 pub struct EnsureSlot {
     pub raw_id: Option<String>,
@@ -241,8 +211,6 @@ pub enum SlotCodeError {
     MissingId,
 }
 
-/// `ensureSlot(...)`: existing rows are reactivated/updated, new rows take the
-/// carried code, a free preferred sequence, or the next counter value.
 pub fn ensure_slot(
     repo: &mut dyn SlotIdentityRepo,
     args: &EnsureSlot,
@@ -251,8 +219,8 @@ pub fn ensure_slot(
     ensure_slot_inner(repo, args, now_iso, false)
 }
 
-/// An explicit create may reuse an id that an older release left marked active.
-/// Reuse its stable code but never copy the previous occupant's contact details.
+/// Explicit create may reuse an id left active by an older release:
+/// reuse its stable code without copying the prior occupant's contact details.
 pub fn ensure_created_slot(
     repo: &mut dyn SlotIdentityRepo,
     args: &EnsureSlot,
@@ -368,7 +336,6 @@ fn ensure_slot_inner(
     Ok(repo.upsert(row))
 }
 
-/// In-memory repository (tests, and the shape the store package mirrors).
 #[derive(Clone, Debug, Default)]
 pub struct MemoryRepo {
     pub rows: Vec<SlotIdentity>,
@@ -434,7 +401,6 @@ fn clean_value(v: Option<&JsValue>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `extractVmEmail(vm)`.
 pub fn vm_email(vm: &JsValue) -> Option<String> {
     clean_value(vm.get("email"))
         .or_else(|| clean_value(vm.get("claude").and_then(|c| c.get("email"))))

@@ -1,5 +1,3 @@
-//! Route table: 计费用量 (9 endpoints, inventory/panel-api.json).
-
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[

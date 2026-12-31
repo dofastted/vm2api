@@ -1,19 +1,3 @@
-//! One computer per slot, created by the closed `kin-computer` binary —
-//! identity/slot-computer.mjs: `computerBin` (:122), `computerCreateFlags`
-//! (:136), `filterComputerCreateArgv` (:173), `fingerprintDir` (:195),
-//! `readComputerIdentityJson` (:211), `linuxComputer` / `containerComputer`
-//! (:248 / :272), `ensureContainerComputerSourceFile` (:297),
-//! `normalizeFingerprintModes` (:317), `ensureComputerDir` (:777),
-//! `ensureSlotComputer` (:908), `assignComputerFingerprint` (:928),
-//! `rememberComputer` (:957); identity/kvm-fingerprint-uuid.mjs
-//! (`patchQemuSmbiosArgsUuid`, `repairKvmFingerprintUuid`);
-//! identity/rfc4122-uuid.mjs; vm/slot-identity.mjs:170 `detectHostCpuVendor`.
-//!
-//! The binary keeps the algorithm and the device codes; the control plane
-//! builds the same argv (dropping flags an older binary does not list), runs it
-//! with the same timeout, and reads hostname / machine-id / MAC / username back
-//! from the directory it wrote.
-
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Read as _;
@@ -33,12 +17,10 @@ use crate::vm_file::write_atomic_text;
 
 use super::workstation::{TakenKeys, generate_workstation_fingerprint, is_hostname, is_machine_id};
 
-/// Node's message when the binary is missing (`computer_service_missing`).
 pub const SERVICE_MISSING_MESSAGE: &str =
     "计算机服务未安装。放好 kin-computer 后可再次创建，已完成的身份不会重抽。";
 const INCOMPLETE_MESSAGE: &str = "计算机身份不完整，目录已清掉，可再次创建。";
 
-/// An identity failure with Node's `err.code` (`None` = plain `Error`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputerError {
     pub code: Option<String>,
@@ -62,24 +44,15 @@ impl std::fmt::Display for ComputerError {
 
 impl std::error::Error for ComputerError {}
 
-// ---------------------------------------------------------------------------
-// The binary
-
-/// The `kin-computer` executable as the control plane drives it.
 pub trait ComputerTool: Send + Sync {
-    /// `computerBin()`.
     fn bin(&self) -> String;
-    /// `fs.existsSync(bin)`.
     fn exists(&self) -> bool {
         Path::new(&self.bin()).exists()
     }
-    /// `computerCreateFlags(bin)`: the flags `create --help` lists, `None` = unknown.
     fn create_flags(&self) -> Option<BTreeSet<String>>;
-    /// `runChecked(argv, timeout)`: `Err(detail)` on a non-zero exit / timeout.
     fn run(&self, argv: &[String], timeout_ms: u64) -> Result<(), String>;
 }
 
-/// `--[a-z][a-z0-9-]*` matches of a help text.
 pub fn parse_help_flags(text: &str) -> BTreeSet<String> {
     let b = text.as_bytes();
     let mut out = BTreeSet::new();
@@ -101,10 +74,8 @@ pub fn parse_help_flags(text: &str) -> BTreeSet<String> {
     out
 }
 
-/// The real binary: `KIN_COMPUTER_BIN` or `<repo>/bin/kin-computer`.
 pub struct KinComputer {
     bin: String,
-    /// `computerFlagCache` keyed by path + size + mtime (only answers that listed the core flags).
     cache: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
@@ -116,7 +87,6 @@ impl KinComputer {
         }
     }
 
-    /// `computerBin()`: `KIN_COMPUTER_BIN` (trimmed) or `<repo_root>/bin/kin-computer`.
     pub fn from_env(env: &SlotEnv, repo_root: &str) -> Self {
         let from_env = env.trimmed("KIN_COMPUTER_BIN");
         Self::new(if from_env.is_empty() {
@@ -127,7 +97,6 @@ impl KinComputer {
     }
 }
 
-/// Output of a finished child: `(status ok, stdout, stderr)`, `Err` = spawn error / timeout.
 fn run_with_timeout(argv: &[String], timeout_ms: u64) -> Result<(bool, String, String), String> {
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
@@ -162,7 +131,6 @@ fn run_with_timeout(argv: &[String], timeout_ms: u64) -> Result<(bool, String, S
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() >= deadline => {
                 timed_out = true;
-                // execFileSync's default killSignal.
                 // SAFETY: plain kill(2) on our own child's pid.
                 unsafe {
                     libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
@@ -186,7 +154,6 @@ fn run_with_timeout(argv: &[String], timeout_ms: u64) -> Result<(bool, String, S
     Ok((status.is_some_and(|s| s.success()), stdout, stderr))
 }
 
-/// `String(e.stderr || e.stdout || e.message).trim()`.
 fn first_text(stderr: &str, stdout: &str, message: &str) -> String {
     let pick = if !stderr.is_empty() {
         stderr
@@ -248,7 +215,6 @@ impl ComputerTool for KinComputer {
     }
 }
 
-/// `filterComputerCreateArgv(argv, supported)` → `(argv, dropped)`.
 pub fn filter_computer_create_argv(
     argv: &[String],
     supported: Option<&BTreeSet<String>>,
@@ -277,7 +243,6 @@ pub fn filter_computer_create_argv(
         }
         if sup.contains(token) {
             out.push(token.clone());
-            // `argv[i + 1]` (undefined past the end is pushed by Node too; never happens here).
             if let Some(v) = argv.get(i + 1) {
                 out.push(v.clone());
             }
@@ -289,15 +254,10 @@ pub fn filter_computer_create_argv(
     (out, dropped)
 }
 
-// ---------------------------------------------------------------------------
-// The directory
-
-/// `fingerprintDir(projectRoot, vmId)`.
 pub fn fingerprint_dir(project_root: &str, vm_id: &str) -> String {
     jspath::join(&[project_root, "vms", vm_id, "kvm", "fingerprint"])
 }
 
-/// `RFC4122_UUID_RE` (any version / variant nibble), `isRfc4122Uuid`.
 pub fn is_rfc4122_uuid(value: &str) -> bool {
     let s = js_trim(value);
     if s.is_empty() || s == "-" {
@@ -311,7 +271,6 @@ pub fn is_rfc4122_uuid(value: &str) -> bool {
         })
 }
 
-/// `coerceRfc4122Uuid(value)`.
 pub fn coerce_rfc4122_uuid(value: &str, r: &dyn MachineRandom) -> String {
     let s = js_trim(value);
     if is_rfc4122_uuid(s) {
@@ -329,7 +288,6 @@ fn read_json_object(file: &str) -> Option<JsObject> {
     }
 }
 
-/// `readComputerIdentityJson(dir)`: `identity.json`, else `pc_identity.json`.
 pub fn read_computer_identity_json(dir: &str) -> Option<JsObject> {
     for name in ["identity.json", "pc_identity.json"] {
         let file = jspath::join(&[dir, name]);
@@ -343,7 +301,6 @@ pub fn read_computer_identity_json(dir: &str) -> Option<JsObject> {
     None
 }
 
-/// What `linuxComputer` / `containerComputer` (+ `created`) return.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Computer {
     pub hostname: String,
@@ -357,18 +314,13 @@ pub struct Computer {
     pub cpuid_vendor: String,
     pub cpu_model_id: String,
     pub acpi: Option<JsValue>,
-    /// `identity.json` `target_guest_os` (`linux` / `windows` / `macos`; coerced to `"linux"`
-    /// for Claude/Codex VM slots in [`ensure_slot_computer`]).
     pub target_guest_os: String,
-    /// `identity.json` `arch` (`x64` / `arm64`); empty = not written.
     pub arch: String,
-    /// `identity.json` `home_dir`.
     pub home_dir: String,
     pub created: bool,
 }
 
 impl Computer {
-    /// The Node object (for goldens and the panel).
     pub fn to_js(&self) -> JsObject {
         let opt = |v: &Option<JsValue>| v.clone().unwrap_or(JsValue::Null);
         let mut o = JsObject::new();
@@ -403,7 +355,6 @@ fn js_str(v: Option<&JsValue>) -> String {
         .unwrap_or_default()
 }
 
-/// `extractIdentityExtras(data)` onto `c`.
 fn apply_extras(c: &mut Computer, data: Option<&JsObject>) {
     let Some(d) = data else {
         return;
@@ -436,14 +387,12 @@ fn apply_extras(c: &mut Computer, data: Option<&JsObject>) {
     }
 }
 
-/// `linuxComputer(dir)` (KVM): `identity.json` + a non-empty `qemu-smbios.args`.
 pub fn linux_computer(dir: &str) -> Option<Computer> {
     let ident = jspath::join(&[dir, "identity.json"]);
     let smbios = jspath::join(&[dir, "qemu-smbios.args"]);
     if !Path::new(&ident).exists() || !Path::new(&smbios).exists() {
         return None;
     }
-    // Node: `JSON.parse` then `data.hostname` (a `null` document would throw there).
     let data = read_json_object(&ident)?;
     let hostname = js_trim(&js_str(data.get("hostname"))).to_string();
     let mid = js_trim(&js_str(data.get("machine_id"))).to_lowercase();
@@ -465,7 +414,6 @@ pub fn linux_computer(dir: &str) -> Option<Computer> {
     Some(c)
 }
 
-/// `readFileSync(f, 'utf8').replace(/\s+/g, '')`.
 fn read_squeezed(file: &str) -> Option<String> {
     let t = fs::read_to_string(file).ok()?;
     Some(
@@ -487,8 +435,6 @@ fn is_mac(s: &str) -> bool {
         })
 }
 
-/// `containerComputer(dir)` (Docker): `system/etc/{hostname,machine-id}`,
-/// `system/hardware/mac`, a `system/dmi/id` directory.
 pub fn container_computer(dir: &str) -> Option<Computer> {
     let host = jspath::join(&[dir, "system", "etc", "hostname"]);
     let mid = jspath::join(&[dir, "system", "etc", "machine-id"]);
@@ -520,7 +466,6 @@ pub fn container_computer(dir: &str) -> Option<Computer> {
     Some(c)
 }
 
-/// `ensureContainerComputerSourceFile(dir, os)`: `system/etc/kin-computer` = `source=<os>-pc\n`.
 pub fn ensure_container_computer_source_file(dir: &str, os: &str) -> std::io::Result<()> {
     let comp = jspath::join(&[dir, "system", "etc", "kin-computer"]);
     if let Ok(st) = fs::symlink_metadata(&comp) {
@@ -546,10 +491,7 @@ pub fn ensure_container_computer_source_file(dir: &str, os: &str) -> std::io::Re
     std::io::Write::write_all(&mut o.open(&comp)?, format!("source={label}\n").as_bytes())
 }
 
-/// Remove retired 3-OS macOS persona leftovers (`macos_persona.json`, `SystemVersion.plist`,
-/// `persona/`) from a Claude/Codex slot's `kvm/fingerprint` directory without touching
-/// `identity.json`, `hardware.json`, `qemu-smbios.args`, `system/`, or any slot identity/OAuth
-/// state. Never called on Gemini `data/computers/` directories.
+/// Removes retired macOS persona leftovers from Claude/Codex slots; never call on Gemini `data/computers/`.
 pub fn scrub_retired_persona_files(fp_dir: &Path) -> bool {
     let mut removed = false;
     for name in ["macos_persona.json", "SystemVersion.plist", "persona"] {
@@ -569,19 +511,12 @@ pub fn scrub_retired_persona_files(fp_dir: &Path) -> bool {
     removed
 }
 
-/// `normalizeFingerprintModes(dir)`: directories 0755, regular files 0644,
-/// symlinks untouched. Files under a `bin/` or `sbin/` directory of the macOS
-/// persona tree (`persona/usr/local/bin/sw_vers`, …) are the tools the slot
-/// runs: a tool the local `kin-computer` wrote executable stays executable (0755).
-/// The exec bit is never granted here: a file that arrived without it (a
-/// package import writes every file 0644) stays 0644 and never runs in the slot.
+/// Preserves existing exec bits on local persona `bin/`/`sbin/` tools; never grants +x to 0644 files.
 pub fn normalize_fingerprint_modes(path: &str) {
     normalize_modes_in(path, false, false);
 }
 
-/// [`normalize_fingerprint_modes`] for computer files from outside this host (a
-/// package import): every regular file 0644, persona tools included, so nothing an
-/// archive carries becomes an executable on the slot's PATH.
+/// Strips all exec bits so untrusted archive imports cannot place executables on slot PATH.
 pub fn normalize_untrusted_fingerprint_modes(path: &str) {
     normalize_modes_in(path, false, false);
     strip_exec_bits(path);
@@ -602,8 +537,6 @@ fn strip_exec_bits(path: &str) {
     }
 }
 
-/// `in_persona`: `path` is below a `persona/` directory; `in_exec_dir`: the
-/// parent of `path` is a persona `bin/` / `sbin/` directory.
 fn normalize_modes_in(path: &str, in_persona: bool, in_exec_dir: bool) {
     let Ok(st) = fs::symlink_metadata(path) else {
         return;
@@ -636,10 +569,6 @@ fn normalize_modes_in(path: &str, in_persona: bool, in_exec_dir: bool) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// qemu-smbios.args UUID repair
-
-/// `splitSmbios(body)`: `,` separates, `,,` is a literal comma.
 fn split_smbios(body: &str) -> Vec<String> {
     let chars: Vec<char> = body.chars().collect();
     let mut parts = Vec::new();
@@ -685,12 +614,10 @@ fn join_smbios(parts: &[String]) -> String {
         .join(",")
 }
 
-/// JS `String.prototype.trim` on a line.
 fn t(s: &str) -> &str {
     js_trim(s)
 }
 
-/// `/\r?\n/` split.
 fn split_lines(text: &str) -> Vec<&str> {
     text.split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -754,7 +681,6 @@ fn set_type1_uuid(type1: &str, uuid: &str) -> String {
     format!("type=1,{}", join_smbios(&next))
 }
 
-/// `patchQemuSmbiosArgsUuid(text, uuid)`.
 pub fn patch_qemu_smbios_args_uuid(text: &str, uuid: &str) -> String {
     let lines = split_lines(text);
     let mut out: Vec<String> = Vec::new();
@@ -809,8 +735,6 @@ pub fn patch_qemu_smbios_args_uuid(text: &str, uuid: &str) -> String {
     joined
 }
 
-/// `repairKvmFingerprintUuid(dir)`: a valid RFC 4122 UUID in `identity.json`
-/// (and `hardware.hardware_uuid`) and in `qemu-smbios.args` before QEMU reads it.
 pub fn repair_kvm_fingerprint_uuid(dir: &str, r: &dyn MachineRandom) -> bool {
     let ident = jspath::join(&[dir, "identity.json"]);
     let smbios = jspath::join(&[dir, "qemu-smbios.args"]);
@@ -861,7 +785,6 @@ pub fn repair_kvm_fingerprint_uuid(dir: &str, r: &dyn MachineRandom) -> bool {
     changed
 }
 
-/// `detectHostCpuVendor({ env, cpuinfoPath })`.
 pub fn detect_host_cpu_vendor(env: &SlotEnv, cpuinfo_path: &str) -> &'static str {
     let o = env
         .get("KIN_KVM_HOST_CPU_VENDOR")
@@ -895,38 +818,26 @@ pub fn detect_host_cpu_vendor(env: &SlotEnv, cpuinfo_path: &str) -> &'static str
     "any"
 }
 
-// ---------------------------------------------------------------------------
-// ensureComputerDir / ensureSlotComputer / assignComputerFingerprint
-
-/// `ensureComputerDir({...})` options.
 #[derive(Clone, Debug, Default)]
 pub struct ComputerDirOpts {
     pub seed_id: String,
     pub out_dir: String,
     pub runtime: String,
     pub os: String,
-    /// `None` = argument absent (`osKey === 'linux' ? 'debian' : ''`).
     pub os_family: Option<String>,
     pub tz: String,
     pub locale: String,
-    /// `--theme` of the slot preset (empty = the binary's default).
     pub theme: String,
-    /// `None` = detect (KVM) / `any` (Docker).
     pub cpu_vendor: Option<String>,
     pub username: String,
     pub taken_usernames: Option<Vec<String>>,
     pub telemetry: bool,
     pub force: bool,
-    /// A hand-filled spec or user corpus (`computer_source` other than `builtin`): its flag
-    /// (`--spec-file` / `--macos-corpus` / `--pc-corpus`) and `--corpus-mode` are required, so a
-    /// binary that does not list them fails the create instead of building a builtin computer.
     pub custom_input: Option<super::custom_spec::ComputerInput>,
-    /// The slot names a non-builtin source whose pinned copy is unusable: an existing computer
-    /// directory is still reused, but a new one is never built (no silent builtin fallback).
+    /// Unusable pinned copy for a non-builtin source: reuse existing dir, never silently fall back to builtin.
     pub custom_input_error: Option<ComputerError>,
 }
 
-/// `kin-computer` too old for a hand-filled spec or user corpus.
 pub const CUSTOM_CORPUS_UNSUPPORTED_MESSAGE: &str = "当前 kin-computer 不支持自定义规格 / 共享真机数据库（缺少参数：{flags}）。请升级 bin/kin-computer 后再创建，或改用内置真机池。";
 
 fn rm_rf(dir: &str) {
@@ -934,8 +845,6 @@ fn rm_rf(dir: &str) {
     let _ = fs::remove_file(dir);
 }
 
-/// The environment of a computer create: the binary, the RNG for UUID repair,
-/// the env and `/proc/cpuinfo`.
 pub struct ComputerEnv<'a> {
     pub tool: &'a dyn ComputerTool,
     pub random: &'a dyn MachineRandom,
@@ -943,7 +852,6 @@ pub struct ComputerEnv<'a> {
     pub cpuinfo_path: &'a str,
 }
 
-/// `ensureComputerDir(opts)`; also returns the argv it ran (empty when reused).
 pub fn ensure_computer_dir(
     o: &ComputerDirOpts,
     ce: &ComputerEnv<'_>,
@@ -1013,8 +921,7 @@ pub fn ensure_computer_dir(
     }
     let flags = ce.tool.create_flags();
     if let Some(input) = &o.custom_input {
-        // The flags must be listed: an unknown help text (`None`) is not proof of support either,
-        // and `filter_computer_create_argv` would otherwise drop them silently.
+        // Require explicit flag support (None is not proof); filter_computer_create_argv would otherwise drop them silently.
         let missing: Vec<&str> = input
             .required_flags()
             .into_iter()
@@ -1070,12 +977,7 @@ pub fn ensure_computer_dir(
     Ok((c, argv))
 }
 
-/// Empty the output directory and build the `kin-computer create` argv for `os`
-/// (flags the binary does not list are dropped, as Node's `filterComputerCreateArgv`).
-///
-/// Low-level `ensure_computer_dir` preserves `os` (`windows` / `macos` / `linux`) for unified
-/// Gemini desktop identities; Claude/Codex VM slots enter through [`ensure_slot_computer`], which
-/// locks `os = "linux"` and `os_family = Some("debian")`.
+/// Preserves `os` for unified Gemini identities; Claude/Codex slots lock `os = "linux"` via `ensure_slot_computer`.
 #[allow(clippy::too_many_arguments)]
 fn run_computer_create(
     o: &ComputerDirOpts,
@@ -1173,7 +1075,6 @@ fn run_computer_create(
 }
 
 fn tracing_warn(vm: &str, dropped: &[String]) {
-    // Node: console.warn(JSON.stringify({ event: 'kin_computer_flags_unsupported', vm, dropped })).
     let mut o = JsObject::new();
     o.set("event", "kin_computer_flags_unsupported");
     o.set("vm", vm);
@@ -1184,7 +1085,6 @@ fn tracing_warn(vm: &str, dropped: &[String]) {
     eprintln!("{}", jsjson::stringify(&JsValue::Object(o)));
 }
 
-/// `ensureSlotComputer(projectRoot, vm, opts)` options.
 #[derive(Clone, Debug, Default)]
 pub struct SlotComputerOpts<'a> {
     pub timezone: Option<&'a JsValue>,
@@ -1192,19 +1092,15 @@ pub struct SlotComputerOpts<'a> {
     pub cpu_vendor: Option<String>,
     pub username: Option<&'a JsValue>,
     pub taken: Option<&'a TakenKeys>,
-    /// Explicit computer system (`macos` / `linux` / `windows`); wins over the record.
     pub os: Option<String>,
-    /// A new slot: never reuse a computer directory found under its id (an orphan of an older
-    /// failed create); build one, through every check a build runs.
+    /// New slot: never reuse an orphan directory left by a failed create.
     pub fresh: bool,
 }
 
-/// 3-OS emulation is retired: every slot computer is built as `"linux"`.
 pub fn slot_computer_os(_vm: &JsValue, _explicit: Option<&str>) -> &'static str {
     "linux"
 }
 
-/// `ensureSlotComputer(projectRoot, vm, opts)`.
 pub fn ensure_slot_computer(
     project_root: &str,
     vm: &JsValue,
@@ -1243,7 +1139,6 @@ pub fn ensure_slot_computer(
         .and_then(JsValue::as_str)
         .map(|t| js_trim(t).to_string())
         .unwrap_or_default();
-    // A slot created from a hand-filled spec or user corpus rebuilds from its pinned copy.
     let (custom_input, custom_input_error) =
         match super::custom_spec::slot_computer_input(project_root, ce.env, vm) {
             Ok(c) => (c, None),
@@ -1255,15 +1150,11 @@ pub fn ensure_slot_computer(
             out_dir: fingerprint_dir(project_root, &id),
             runtime: if kvm { "kvm" } else { "docker" }.into(),
             os: os.into(),
-            // Only a Linux computer is pinned to a Debian-family PC profile.
             os_family: (os == "linux").then(|| "debian".into()),
-            // `validTimezone(tz)` = `String(tz || '')`.
             tz: js_str(tz),
-            // `String(… ?? '').trim()`.
             locale: js_trim(&super::profile::string_nullish(locale)).to_string(),
             theme,
             cpu_vendor: opts.cpu_vendor.clone(),
-            // `String(username ?? '').trim()` then the slot-user check.
             username: super::profile::string_nullish(username),
             taken_usernames: opts.taken.map(|t| t.username.iter().cloned().collect()),
             telemetry,
@@ -1282,8 +1173,6 @@ pub fn ensure_slot_computer(
     Ok((computer, argv))
 }
 
-/// `assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVendor })` →
-/// the generated pack (and the computer it read).
 pub fn assign_computer_fingerprint(
     project_root: &str,
     vm: &JsValue,
@@ -1338,10 +1227,6 @@ pub fn assign_computer_fingerprint(
     Ok((out, computer, argv))
 }
 
-/// `rememberComputer(projectRoot, vm, computer)`: point the record at the
-/// computer (hostname / `computer_hostname`, machine-id, a first username).
-/// Mutates `vm`; returns the patch for `vms/<id>.json` (`None` = no change),
-/// which the caller applies to the on-disk record together with `updated_at`.
 pub fn remember_computer(
     vm: &mut JsObject,
     computer: &Computer,
@@ -1393,8 +1278,6 @@ pub fn remember_computer(
     Some(patch)
 }
 
-/// `rememberComputer(projectRoot, vm, computer)` including the on-disk record
-/// (`vms/<id>.json`, patched and rewritten 0600 when it exists). `Ok(changed)`.
 pub fn remember_computer_in_project(
     project_root: &str,
     vm: &mut JsObject,
@@ -1411,8 +1294,6 @@ pub fn remember_computer_in_project(
     };
     let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
     let path = jspath::join(&[project_root, "vms", &format!("{id}.json")]);
-    // Node: existsSync → readFileSync → patch → atomicWriteJson in one synchronous block. The
-    // record lock spans the same read → write (SLOTRISK); the write never moves the exit.
     crate::vm_file::with_record_lock(&path, || {
         if !Path::new(&path).exists() {
             return Ok(true);
@@ -1433,7 +1314,6 @@ pub fn remember_computer_in_project(
     })
 }
 
-/// The fingerprint patch of [`remember_computer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RememberPatch {
     pub hostname: String,
@@ -1443,7 +1323,6 @@ pub struct RememberPatch {
 }
 
 impl RememberPatch {
-    /// `{ ...fp, ...buildPatch(profilePresent) }`.
     pub fn apply(&self, fp: &mut JsObject, profile_present: bool) {
         if profile_present {
             fp.set("computer_hostname", self.hostname.as_str());
@@ -1460,8 +1339,6 @@ impl RememberPatch {
         }
     }
 
-    /// The on-disk half of `rememberComputer`: patch `disk` (the record read
-    /// from `vms/<id>.json`) the way Node does; the caller writes it (0600).
     pub fn apply_to_disk(&self, disk: &mut JsObject, mem_has_profile: bool, now_iso: &str) {
         let disk_has_profile = mem_has_profile
             || matches!(
@@ -1483,7 +1360,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::machine_spec::SystemRandom;
 
-    /// Every flag an older binary lists (package tests build a stand-in from it).
     pub(crate) fn tests_flags() -> &'static [&'static str] {
         OLD_FLAGS
     }
@@ -1503,7 +1379,6 @@ pub(crate) mod tests {
         "--exclude-usernames",
     ];
 
-    /// A `kin-computer` stand-in: records every argv and writes a minimal computer.
     struct FakeTool {
         flags: Option<BTreeSet<String>>,
         runs: Mutex<Vec<Vec<String>>>,
@@ -1726,9 +1601,6 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// 3-OS retirement: legacy `macos` / `darwin` / `win32` records coerce cleanly to a Linux
-    /// profile (preserving identity keys, never emitting `/Users/...` or `darwin`), and reset
-    /// rotation always emits Linux.
     #[test]
     fn machine_profile_coerces_legacy_os_to_linux() {
         let root = scratch("profile");
@@ -1772,7 +1644,6 @@ pub(crate) mod tests {
         let user = s(&p, "username").unwrap();
         assert_eq!(s(&p, "machine_home"), Some(format!("/home/{user}")));
 
-        // An existing darwin profile on disk is redrawn to Linux preserving device_id.
         let mut darwin_profile = p.clone();
         darwin_profile.set("os_family", "darwin");
         darwin_profile.set("machine_home", format!("/Users/{user}"));
@@ -1784,7 +1655,6 @@ pub(crate) mod tests {
         assert_eq!(s(&coerced, "device_id"), orig_device_id);
         assert!(s(&coerced, "machine_home").is_some_and(|h| h.starts_with("/home/")));
 
-        // Reset rotation always emits Linux.
         let rotated = super::super::rotated_machine_profile(
             &vm,
             "gen-1-abc",
@@ -1797,7 +1667,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The kernel.json plan of a slot record (cli-node on a plain host, no capabilities).
     fn first_kernel_json(vm: &JsObject) -> JsObject {
         let env = SlotEnv::default();
         let ctx = crate::kernel_config::KernelCtx {
@@ -1824,9 +1693,6 @@ pub(crate) mod tests {
             .config
     }
 
-    /// Every newly created Claude slot emits a Linux machine profile and telemetry identity;
-    /// non-linux computer_os values are rejected at create time; a legacy slot without a
-    /// computer system stays a legacy slot.
     #[tokio::test]
     async fn new_slot_first_kernel_json_carries_the_linux_profile() {
         use crate::lifecycle::create::{BodyFactory, Caller, CreateDefaults, RecordFactory};
@@ -1950,7 +1816,6 @@ pub(crate) mod tests {
             );
         }
 
-        // A slot from before the choice (fingerprint, no computer system) stays legacy.
         let mut legacy = JsObject::new()
             .with("id", "vm-a-99")
             .with("machine_profile_mode", "linux")
@@ -1986,8 +1851,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ------------------------------------------------------------- user spec / corpus input
-
     const CUSTOM_FLAGS: &[&str] = &[
         "--spec-file",
         "--macos-corpus",
@@ -1995,7 +1858,6 @@ pub(crate) mod tests {
         "--corpus-mode",
     ];
 
-    /// A slot pinned to a user spec / database (the copy create would have written).
     fn pinned_vm(root: &str, source: &str, os: &str) -> JsObject {
         use super::super::custom_spec::{ComputerSource, ComputerSpecStore, computer_specs_root};
         let store = ComputerSpecStore::new(computer_specs_root(root, &SlotEnv::empty()));
@@ -2082,7 +1944,6 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&root);
         }
 
-        // Legacy macOS pin on disk falls back safely to builtin Linux without crashing.
         for source in ["custom_spec", "user_db"] {
             let root = scratch("legacy-mac-pin");
             let tool = FakeTool::new(CUSTOM_FLAGS, false);
@@ -2111,7 +1972,6 @@ pub(crate) mod tests {
             );
             assert!(e.message.contains(missing), "{}", e.message);
             assert!(tool.runs().is_empty(), "the binary must not run");
-            // Only the corpus flag listed, not --corpus-mode: still refused.
             let partial = FakeTool::new(&["--pc-corpus"], false);
             if source != "custom_spec" {
                 let e = try_create(&root, pinned_vm(&root, source, os), &partial).unwrap_err();
@@ -2120,7 +1980,6 @@ pub(crate) mod tests {
                     Some("kin_computer_custom_corpus_unsupported")
                 );
             }
-            // An unknown help text is not proof of support either.
             let unknown = FakeTool {
                 flags: None,
                 runs: Mutex::new(Vec::new()),
@@ -2165,7 +2024,6 @@ pub(crate) mod tests {
         let e = try_create(&root, vm.clone(), &tool).unwrap_err();
         assert_eq!(e.code.as_deref(), Some("computer_spec_snapshot_missing"));
         assert!(tool.runs().is_empty());
-        // A computer that already exists is still reused (start path of an existing slot).
         let built = FakeTool::new(&[], false);
         try_create(&root, JsObject::new().with("id", "vm-07"), &built).unwrap();
         let (c, argv) = try_create(&root, vm, &tool).unwrap();
@@ -2186,17 +2044,11 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ----------------------------------------------------- Codex round 1 (#4563) regressions
-
     use std::sync::Arc;
 
-    /// A create-path `CreateEnv` around the real [`super::super::source::SlotIdentity`]: host
-    /// checks pass or fail on demand (`kernels_ok = false` → `kernel_package_missing`).
     struct ToggleHost {
         kernels_ok: std::sync::atomic::AtomicBool,
-        /// Slot ids `ensure_slot_for_provider` registered (an active `slot_identities` row).
         ensured: Mutex<Vec<String>>,
-        /// `(id, provider)` of every registration a failed create gave back.
         released: Mutex<Vec<(String, String)>>,
     }
     impl ToggleHost {
@@ -2212,7 +2064,6 @@ pub(crate) mod tests {
         fn probe_kvm<'a>(&'a self) -> crate::lifecycle::BoxFut<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        /// A CRAG-capable host: every Claude create preflights both kernel packages.
         fn local_crag_supported(&self) -> bool {
             true
         }
@@ -2294,9 +2145,6 @@ pub(crate) mod tests {
         f.build("vm-a-07", 7, &[]).await
     }
 
-    /// P1-4: every check that can refuse a create runs before the computer is built; a create
-    /// that fails anyway leaves no fingerprint directory behind, and a retry under the same id
-    /// never reuses an orphan directory (it builds from its own spec, through the flag check).
     #[tokio::test]
     async fn a_failed_create_leaves_no_computer_and_a_retry_builds_its_own() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -2331,7 +2179,6 @@ pub(crate) mod tests {
         let fp = fingerprint_dir(&root, "vm-a-07");
         let slot = jspath::join(&[&root, "vms", "vm-a-07"]);
 
-        // 1. Spec A with a kernel package missing: refused before any computer is built.
         let tool = Arc::new(FakeTool::new(CUSTOM_FLAGS, false));
         let env = create_env(&root, tool.clone(), false);
         let e = build_slot(&env, body(&a["id"])).await.unwrap_err();
@@ -2342,8 +2189,6 @@ pub(crate) mod tests {
         );
         assert!(!Path::new(&slot).exists(), "{slot} left behind");
 
-        // 2. Spec A builds a computer, then a later step fails (a collision with a live slot's
-        //    hostname): the directory this attempt made is removed again.
         let env = create_env(&root, tool.clone(), true);
         let live = JsObject::new()
             .with("id", "vm-x")
@@ -2369,8 +2214,6 @@ pub(crate) mod tests {
             "orphan {slot} left by a failed create"
         );
 
-        // 3. An orphan directory from an older crash (a complete computer, no record) is never
-        //    reused: an old binary is refused for spec B, a new one rebuilds from spec B.
         let builtin = FakeTool::new(&[], false);
         create(&root, JsObject::new().with("id", "vm-a-07"), &builtin);
         assert!(container_computer(&fp).is_some());
@@ -2403,8 +2246,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Round 2 P1-4: a failure after the record write (the guest machine-id) rolls the whole
-    /// create back (record, computer, pinned copy), so a retry under the same id succeeds.
     #[tokio::test]
     async fn a_failed_machine_id_write_rolls_the_create_back() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -2469,15 +2310,11 @@ pub(crate) mod tests {
             "slot dir left"
         );
         assert!(!Path::new(&pinned(&root, id)).exists(), "pinned copy left");
-        // A retry under the same id goes through.
         lc.create(spec(), &factory(&env)).await.unwrap();
         assert!(Path::new(&pinned(&root, id)).exists());
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Round 2 P1-6: every bin entry of a pinned slot is self-contained: a delete entry whose
-    /// copy is missing is refused (entry kept, nothing restored), and a reset entry carries
-    /// its own copy, so it restores after the live slot was deleted and purged.
     #[tokio::test]
     async fn every_bin_entry_carries_its_pinned_copy() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -2513,7 +2350,6 @@ pub(crate) mod tests {
         };
         let digest = |p: &str| hex::encode(sha2::Sha256::digest(fs::read(p).unwrap()));
 
-        // (a) A delete entry without its computer-spec/ copy: refused, entry kept.
         let vm = create_slot(&lc, &env, id, spec_body(&a["id"]))
             .await
             .unwrap();
@@ -2536,7 +2372,6 @@ pub(crate) mod tests {
         );
         lc.deps.trash.purge(&entry).unwrap();
 
-        // (b) reset → delete the live slot → purge its entry → restore the reset entry.
         create_slot(&lc, &env, id, spec_body(&a["id"]))
             .await
             .unwrap();
@@ -2598,8 +2433,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A lifecycle around the real [`super::super::source::SlotIdentity`] (kin-computer stand-in
-    /// `tool`) and the real recycle bin; runtime, exit and PG are stubs.
     fn real_lifecycle(
         root: &str,
         tool: Arc<FakeTool>,
@@ -2614,7 +2447,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// The PG rows a [`RecordingMirror`] holds: upserted and not deleted since.
     #[derive(Default)]
     struct RecordingMirror(Mutex<BTreeSet<String>>);
     impl crate::lifecycle::VmPgMirror for RecordingMirror {
@@ -2688,9 +2520,6 @@ pub(crate) mod tests {
         (lc, runtime)
     }
 
-    /// Codex round 3 P1-4: a create whose slot queue refuses it (an exclusive job owns the id)
-    /// leaves nothing behind (no record, no PG row, no slot directory, no pinned copy) and the
-    /// same id is created once the job is gone.
     #[tokio::test]
     async fn r3_a_create_refused_by_the_slot_queue_leaves_nothing_behind() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -2708,7 +2537,6 @@ pub(crate) mod tests {
         let env = create_env_on(&root, tool.clone(), host.clone());
         let id = "vm-busy";
 
-        // An exclusive job (a reset, a kernel install …) owns the id's queue.
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let exec = lc.exec.clone();
@@ -2741,15 +2569,12 @@ pub(crate) mod tests {
             !Path::new(&format!("{root}/data/computer-specs/slots/{id}")).exists(),
             "pinned copy left behind"
         );
-        // Round 4 P2-1 ①: the queue refused before anything was built, so the slot registry
-        // was never touched (no active `slot_identities` row, no counter bump).
         assert!(
             host.ensured.lock().unwrap().is_empty(),
             "slot registry row written by a refused create"
         );
         assert!(tool.runs().is_empty(), "computer built by a refused create");
 
-        // The job ends: the same id is created normally.
         release_tx.send(()).unwrap();
         holder.await.unwrap().unwrap();
         let vm = create_slot(&lc, &env, id, spec_body(&a["id"]))
@@ -2763,8 +2588,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A PG mirror whose next `upsert` records the row, signals, and never returns: the create
-    /// future is parked inside `write`, with the record already on disk.
     struct ParkingMirror {
         rows: Mutex<BTreeSet<String>>,
         park: std::sync::atomic::AtomicBool,
@@ -2795,9 +2618,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Round 4 P2-1 ②: a create future dropped while it holds the slot queue, after the
-    /// computer, the pinned copy and the registry row exist and the record is on disk (parked
-    /// inside `write`), leaves nothing behind; the queue moves on and the same id is created.
     #[tokio::test]
     async fn r4_a_create_cancelled_inside_its_write_leaves_nothing_behind() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -2826,7 +2646,6 @@ pub(crate) mod tests {
                 r = &mut fut => panic!("the create finished: {r:?}"),
                 () = mirror.parked.notified() => {}
             }
-            // Parked inside `write`: everything the create made is there right now.
             assert!(Path::new(&format!("{root}/vms/{id}.json")).exists());
             assert!(Path::new(&pinned(&root, id)).exists());
             assert!(Path::new(&format!("{root}/vms/{id}")).exists());
@@ -2857,7 +2676,6 @@ pub(crate) mod tests {
             "the registry row was not given back"
         );
 
-        // The queue is free and the id too: the same create succeeds.
         let vm = create_slot(&lc, &env, id, spec_body(&a["id"]))
             .await
             .unwrap();
@@ -2868,8 +2686,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Round 4 P2-2: a dangling `record.json` symlink in a bin entry (or a symlinked `slot/` /
-    /// `computer-spec/`) is damage: the restore is refused and the entry kept as it was.
     #[tokio::test]
     async fn r4_symlinks_in_a_bin_entry_are_never_restored() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -2929,24 +2745,20 @@ pub(crate) mod tests {
                 assert!(Path::new(&dir).is_dir(), "{what}: entry removed");
             }
         };
-        // ① A dangling record link: refused, the link and the rest of the entry kept.
         std::os::unix::fs::symlink(format!("{root}/nowhere.json"), &record).unwrap();
         check("dangling record.json");
         assert!(is_link(&record));
         assert!(Path::new(&format!("{dir}/slot")).is_dir());
         assert!(Path::new(&format!("{dir}/computer-spec/spec.json")).exists());
-        // ② A record link to a real record: refused all the same.
         fs::remove_file(&record).unwrap();
         std::os::unix::fs::symlink(&real_record, &record).unwrap();
         check("record.json symlink");
         assert!(is_link(&record));
-        // ③ A record that is a directory.
         fs::remove_file(&record).unwrap();
         fs::create_dir(&record).unwrap();
         check("record.json directory");
         fs::remove_dir(&record).unwrap();
         fs::rename(&real_record, &record).unwrap();
-        // ④ A symlinked `slot/` or `computer-spec/`.
         for sub in ["slot", "computer-spec"] {
             let p = format!("{dir}/{sub}");
             let saved = format!("{root}/{sub}.saved");
@@ -2957,15 +2769,12 @@ pub(crate) mod tests {
             fs::remove_file(&p).unwrap();
             fs::rename(&saved, &p).unwrap();
         }
-        // Intact again: the restore goes through.
         lc.deps.trash.restore(&entry).unwrap();
         assert!(Path::new(&format!("{root}/vms/{id}.json")).exists());
         assert!(Path::new(&pinned(&root, id)).exists());
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Codex round 3 P2: a bin entry whose `record.json` cannot be read as a record is damaged:
-    /// the restore is refused and the entry stays as it is (with or without a pinned-spec store).
     #[tokio::test]
     async fn r3_a_broken_record_in_the_bin_is_never_restored() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -3024,9 +2833,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Codex round 3 P1-5 ②: a reset that fails after its rebuild and is rolled back leaves the
-    /// old tree, record, pinned copy and `<id>-chat.json` as they were and drops its temporary
-    /// bin entry; a reset that completes still drops the chat file.
     #[tokio::test]
     async fn r3_a_rolled_back_reset_keeps_the_chat_file() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -3057,8 +2863,6 @@ pub(crate) mod tests {
             hex::encode(sha2::Sha256::digest(fs::read(path).unwrap()))
         };
 
-        // ② The boot fails and the rollback succeeds: tree, record, pin and chat file all back,
-        //    the temporary bin entry gone.
         let id = "vm-r3a";
         create_slot(&lc, &env, id, spec_body(&a["id"]))
             .await
@@ -3095,14 +2899,11 @@ pub(crate) mod tests {
         );
         assert_eq!(digest(&pinned(&root, id)), pin_sha);
         assert!(lc.deps.trash.list().unwrap().is_empty(), "bin entry kept");
-        // A reset that completes still drops the chat file.
         reset(lc.clone(), id).await.unwrap();
         assert!(!Path::new(&chat).exists());
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Codex round 3 P1-5 ①: the boot fails and writing the old record back fails too:
-    /// `reset_rollback_failed`, and the bin entry still holds the old record and the pinned copy.
     #[tokio::test]
     async fn r3_a_reset_whose_record_cannot_be_written_back_keeps_its_backup() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -3212,9 +3013,6 @@ pub(crate) mod tests {
         format!("{root}/data/computer-specs/slots/{id}/spec.json")
     }
 
-    /// P1-5: a traits reset checks the pinned copy and kin-computer's flags before it tears the
-    /// slot down; a refusal is the accurate 409 and the slot is untouched. A rebuild that still
-    /// fails puts the old tree back.
     #[tokio::test]
     async fn reset_checks_the_pinned_copy_before_teardown_and_restores_on_failure() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -3259,7 +3057,6 @@ pub(crate) mod tests {
                 .count()
         };
 
-        // 1. Pinned copy tampered with: 409, nothing torn down, nothing moved.
         let good = fs::read(pinned(&root, id)).unwrap();
         fs::write(pinned(&root, id), b"{}").unwrap();
         let e = reset(lc.clone()).await.unwrap_err();
@@ -3272,7 +3069,6 @@ pub(crate) mod tests {
         assert!(lc.deps.trash.list().unwrap().is_empty());
         fs::write(pinned(&root, id), &good).unwrap();
 
-        // 2. kin-computer lost the flags (downgraded binary): 409 before teardown.
         let (lc_old, rt_old) = real_lifecycle(&root, Arc::new(FakeTool::new(&[], false)));
         let e = reset(lc_old).await.unwrap_err();
         assert_eq!(
@@ -3282,7 +3078,6 @@ pub(crate) mod tests {
         assert_eq!(destroys(&rt_old), 0);
         assert!(fs::read_to_string(&marker).is_ok() && container_computer(&fp).is_some());
 
-        // 3. The rebuild itself fails after the teardown: the old tree comes back.
         struct FailingTool(FakeTool);
         impl ComputerTool for FailingTool {
             fn bin(&self) -> String {
@@ -3298,7 +3093,6 @@ pub(crate) mod tests {
                 Err("boom".into())
             }
         }
-        // The same slot, rebuilt through a binary that lists the flags but exits non-zero.
         let lc_f = {
             let deps = &lc.deps;
             let identity = Arc::new(super::super::source::SlotIdentity::new(
@@ -3346,8 +3140,6 @@ pub(crate) mod tests {
             lc_f.deps.trash.list().unwrap().is_empty(),
             "the reset entry was not dropped"
         );
-        // 1b. (Round 2) A copy whose digest matches the record but whose content is not a
-        //     valid spec (the record's digest rewritten to it): 409 before teardown.
         {
             let rec = lc.deps.store.read(id).unwrap().unwrap();
             let bad = b"{\"not\":\"a spec\"}".to_vec();
@@ -3369,7 +3161,6 @@ pub(crate) mod tests {
             fs::write(pinned(&root, id), &good).unwrap();
             lc.deps.store.write(id, &rec).unwrap();
         }
-        // 4. A step after the record write fails (home seeding): old tree and old record back.
         rt.fail_seed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let e = reset(lc.clone()).await.unwrap_err();
@@ -3390,7 +3181,6 @@ pub(crate) mod tests {
             "the rewritten record was not put back"
         );
         assert!(lc.deps.trash.list().unwrap().is_empty());
-        // 5. (Round 2) The boot after the rebuild fails: old tree and old record back too.
         rt.fail_start
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let e = reset(lc.clone()).await.unwrap_err();
@@ -3411,13 +3201,10 @@ pub(crate) mod tests {
             "the old record was not put back after a failed boot"
         );
         assert!(lc.deps.trash.list().unwrap().is_empty());
-        // A good reset still works afterwards.
         reset(lc.clone()).await.unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// P1-6: the pinned copy goes with the slot into the recycle bin and comes back on restore
-    /// (digest checked); a new slot under the same id pins its own copy; purge leaves nothing.
     #[tokio::test]
     async fn pinned_copies_follow_the_slot_through_trash_restore_and_purge() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -3462,7 +3249,6 @@ pub(crate) mod tests {
         let digest = |path: &str| hex::encode(sha2::Sha256::digest(fs::read(path).unwrap()));
         use sha2::Digest as _;
 
-        // A → bin: the pinned copy leaves the store with the slot.
         let va = create_slot(&lc, &env, id, spec_body(&a["id"]))
             .await
             .unwrap();
@@ -3471,7 +3257,6 @@ pub(crate) mod tests {
         let in_bin = format!("{root}/vms/.slot-trash/{entry_a}/computer-spec/spec.json");
         assert_eq!(digest(&in_bin), sha(&va));
 
-        // B under the same id: its own copy.
         let vb = create_slot(&lc, &env, id, spec_body(&b["id"]))
             .await
             .unwrap();
@@ -3479,7 +3264,6 @@ pub(crate) mod tests {
         assert_eq!(digest(&pinned(&root, id)), sha(&vb));
         let entry_b = delete(lc.clone()).await;
 
-        // Restore A: A's copy is back, matching A's record; B's stays in the bin.
         lc.deps.trash.restore(&entry_a).unwrap();
         assert_eq!(digest(&pinned(&root, id)), sha(&va));
         let in_bin_b = format!("{root}/vms/.slot-trash/{entry_b}/computer-spec/spec.json");
@@ -3494,7 +3278,6 @@ pub(crate) mod tests {
             .is_ok()
         );
 
-        // A restore whose copy was tampered with is refused, the slot id stays free.
         let entry_a2 = delete(lc.clone()).await;
         fs::write(
             format!("{root}/vms/.slot-trash/{entry_a2}/computer-spec/spec.json"),
@@ -3505,7 +3288,6 @@ pub(crate) mod tests {
         assert!(lc.deps.store.read(id).unwrap().is_none());
         assert!(!Path::new(&pinned(&root, id)).exists());
 
-        // Purge (by hand and by expiry) leaves no copy anywhere.
         lc.deps.trash.purge(&entry_a2).unwrap();
         lc.deps.trash.purge(&entry_b).unwrap();
         assert!(lc.deps.trash.list().unwrap().is_empty());
@@ -3517,8 +3299,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// P2-4: a custom spec's preset (locale / timezone / theme) beats the global defaults, an
-    /// explicit slot value beats the preset, and a traits reset keeps the effective values.
     #[tokio::test]
     async fn spec_preset_beats_defaults_and_survives_reset() {
         use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
@@ -3556,7 +3336,6 @@ pub(crate) mod tests {
                 .and_then(JsValue::as_str),
             Some("light")
         );
-        // A traits reset rebuilds with the same effective values (not `dark` / en_US).
         lc.execute(
             "vm-p1",
             SlotCmd::Reset {
@@ -3570,7 +3349,6 @@ pub(crate) mod tests {
         assert_eq!(arg(&argv, "--locale"), Some("zh_CN.UTF-8"));
         assert_eq!(arg(&argv, "--tz"), Some("Asia/Tokyo"));
         assert_eq!(arg(&argv, "--theme"), Some("light"));
-        // (The fake binary writes one fixed hostname: one live slot at a time.)
         let delete = |id: &'static str| {
             let lc = lc.clone();
             async move {
@@ -3586,7 +3364,6 @@ pub(crate) mod tests {
             }
         };
         delete("vm-p1").await;
-        // An explicit slot value beats the preset.
         let body = spec_body(&spec["id"])
             .with("locale", "ja_JP.UTF-8")
             .with("timezone", "Europe/Berlin");
@@ -3599,7 +3376,6 @@ pub(crate) mod tests {
             Some("ja_JP.UTF-8")
         );
         delete("vm-p2").await;
-        // A spec without a locale preset and a request without one: the global default.
         let (plain, _) = store
             .create_spec(Some("u"), &mac_spec_doc("Q", "Mac14,2", "Apple M2"), now)
             .unwrap();
@@ -3614,7 +3390,6 @@ pub(crate) mod tests {
         );
         assert_eq!(arg(&last(), "--locale"), Some("ja_JP.UTF-8"));
         delete("vm-p4").await;
-        // Builtin slots are as before: no preset, the global fallbacks.
         let vm = create_slot(
             &lc,
             &env,
@@ -3637,11 +3412,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Regression for Gemini unified desktop identity: `create_unified_computer_identity` defaults
-    /// to `platform = "windows"` (and may request `"macos"`). Low-level `ensure_computer_dir` must
-    /// pass `--os <os>` WITHOUT `--os-family debian`, write `source=<os>-pc\n`, and keep Windows
-    /// `os_release` intact in `computer-profile.json`, while `ensure_slot_computer` stays locked
-    /// to Linux + `--os-family debian` + `source=linux-pc\n`.
     #[test]
     fn gemini_unified_identity_preserves_windows_and_macos_os_without_debian_family() {
         struct OsAwareTool {
@@ -3706,7 +3476,6 @@ pub(crate) mod tests {
             cpuinfo_path: "/nonexistent/cpuinfo",
         };
 
-        // 1. Gemini default (`windows`): passes `--os windows`, omits `--os-family`, writes `windows-pc`.
         let win_dir = jspath::join(&[&root, "computers", "gemini-win"]);
         let win_res = super::super::native::create_unified_computer_identity(
             &super::super::native::CreateIdentityArgs {
@@ -3745,7 +3514,6 @@ pub(crate) mod tests {
             Some("22631")
         );
 
-        // 2. Gemini explicit `macos`: passes `--os macos`, omits `--os-family`, writes `macos-pc`.
         let mac_dir = jspath::join(&[&root, "computers", "gemini-mac"]);
         let _ = super::super::native::create_unified_computer_identity(
             &super::super::native::CreateIdentityArgs {
@@ -3767,7 +3535,6 @@ pub(crate) mod tests {
             "source=macos-pc\n"
         );
 
-        // 3. Claude/Codex VM slot (`ensure_slot_computer`): locked to Linux + `--os-family debian` + `linux-pc`.
         let slot_vm = JsValue::Object(
             JsObject::new()
                 .with("id", "vm-99")
@@ -3819,7 +3586,6 @@ pub(crate) mod tests {
         assert!(fp.join("identity.json").is_file());
         assert!(fp.join("qemu-smbios.args").is_file());
         assert!(fp.join("system/etc/hostname").is_file());
-        // Idempotent second call returns false.
         assert!(!scrub_retired_persona_files(&fp));
 
         let _ = fs::remove_dir_all(&root);

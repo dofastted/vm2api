@@ -1,8 +1,3 @@
-//! 备份 group: list / create / delete / download / restore / schedule config.
-//!
-//! Ports `src/lib/admin/panel-routes.mjs:5084-5205` over [`crate::backup::BackupService`].
-//! The service lives in [`crate::p5::P5Deps::backup`]; without one these routes answer 503.
-
 use super::RequestMeta;
 use crate::backup::{BackupError, BackupService};
 use crate::body::read_json_body_or_empty;
@@ -48,12 +43,10 @@ fn failed(e: &BackupError) -> Response {
     crate::response::internal_error()
 }
 
-/// The `:id` segment (`p.split('/')[4]`).
 fn id_of(meta: &RequestMeta) -> String {
     meta.path.split('/').nth(4).unwrap_or("").to_owned()
 }
 
-/// `{ ok: false, error: { message, code? } }` (`code` omitted when undefined).
 fn err_body(e: &BackupError) -> Value {
     let mut err = serde_json::Map::new();
     err.insert("message".into(), json!(e.message));
@@ -63,7 +56,6 @@ fn err_body(e: &BackupError) -> Value {
     json!({ "ok": false, "error": err })
 }
 
-/// `GET /api/panel/backups`.
 async fn list(State(state): State<PanelState>) -> Response {
     let Some(s) = service(&state) else {
         return unavailable();
@@ -85,7 +77,6 @@ async fn list(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `POST /api/panel/backups` → 201 `{ ok, item }`.
 async fn create(State(state): State<PanelState>) -> Response {
     let Some(s) = service(&state) else {
         return unavailable();
@@ -107,7 +98,6 @@ async fn create(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `GET /api/panel/backups/config`.
 async fn config_get(State(state): State<PanelState>) -> Response {
     let Some(s) = service(&state) else {
         return unavailable();
@@ -122,7 +112,6 @@ async fn config_get(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// `PUT /api/panel/backups/config`.
 async fn config_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(s) = service(&state) else {
         return unavailable();
@@ -145,7 +134,6 @@ async fn config_put(State(state): State<PanelState>, body: Body) -> Response {
     }
 }
 
-/// `GET /api/panel/backups/:id/download`: the archive, streamed at the service's read rate.
 async fn download(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -248,7 +236,6 @@ fn paced_file_stream(
     })
 }
 
-/// `POST /api/panel/backups/:id/restore` `{ confirm: true }`.
 async fn restore(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -286,7 +273,6 @@ async fn restore(
     }
 }
 
-/// `DELETE /api/panel/backups/:id`.
 async fn remove(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

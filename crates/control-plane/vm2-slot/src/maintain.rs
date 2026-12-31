@@ -1,9 +1,3 @@
-//! Per-slot maintenance: inspection and remediation planning (`vm/vm-maintain.mjs`).
-//!
-//! Everything here reads the record and the slot's files and writes nothing but the record
-//! object handed in, so the preview, the gateway command
-//! ([`crate::lifecycle::SlotCmd::Maintain`]) and the offline CLI share one decision.
-
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -33,15 +27,12 @@ pub const COMPONENTS: [&str; 7] = [
     "circuit",
 ];
 pub const DEFAULT_DISK_WARN_PCT: f64 = 80.0;
-/// Smallest `disk.qcow2` a legacy KVM guest boots from (`kin-kvm-entry ensure_overlay`).
 pub const LEGACY_KVM_QCOW2_FLOOR_GB: f64 = 10.0;
-/// Marker of an interrupted `slot-state.ext4` expansion, shared with `kin-kvm-entry`.
 pub const RESIZE_PENDING_SUFFIX: &str = ".resize-pending";
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MIB: f64 = 1024.0 * 1024.0;
 const ROLLBACK_PREFIX: &str = "crag-rollback-";
 
-/// What to inspect and whether to change it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub apply: bool,
@@ -57,7 +48,6 @@ impl Options {
     }
 }
 
-/// `normalizeMaintainComponents`: `None` = all; an empty or unknown entry refuses the list.
 pub fn normalize_components(raw: Option<&[String]>) -> Option<Vec<String>> {
     let Some(raw) = raw else {
         return Some(COMPONENTS.iter().map(|c| (*c).to_string()).collect());
@@ -81,7 +71,6 @@ pub fn normalize_components(raw: Option<&[String]>) -> Option<Vec<String>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub code: &'static str,
-    /// `fixable` | `warn` | `error`.
     pub severity: &'static str,
     pub detail: String,
 }
@@ -94,15 +83,10 @@ fn fixable(code: &'static str, detail: impl Into<String>) -> Finding {
     }
 }
 
-// ---------------------------------------------------------------- host disk
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskKind {
-    /// No host disk of its own (Docker, host runtime, node slot).
     None,
-    /// custom-erofs `kvm/slot-state.ext4`, expanded by the runner at boot.
     StateExt4,
-    /// legacy KVM `kvm/disk.qcow2`.
     Qcow2,
 }
 
@@ -110,7 +94,6 @@ pub enum DiskKind {
 pub struct HostDisk {
     pub kind: DiskKind,
     pub path: Option<PathBuf>,
-    /// File size (ext4) or virtual size (qcow2); `None` = the image is absent.
     pub bytes: Option<u64>,
     pub resize_pending: bool,
 }
@@ -126,7 +109,6 @@ impl HostDisk {
     }
 }
 
-/// Virtual size from a qcow2 header (`"QFI\xfb"`, big-endian `u64` at offset 24).
 fn qcow2_virtual_bytes(path: &Path) -> Option<u64> {
     let mut header = [0u8; 32];
     fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
@@ -138,7 +120,6 @@ fn qcow2_virtual_bytes(path: &Path) -> Option<u64> {
     Some(u64::from_be_bytes(size)).filter(|n| *n > 0)
 }
 
-/// `inspectLocalHostDisk`.
 pub fn inspect_host_disk(project_root: &str, vm: &JsValue, env: &SlotEnv) -> HostDisk {
     let id = str_or_empty(vm.get("id"));
     if id.is_empty() || vm.get("node_id").is_some_and(JsValue::truthy) || !is_kvm_runtime(vm) {
@@ -175,8 +156,6 @@ pub fn inspect_host_disk(project_root: &str, vm: &JsValue, env: &SlotEnv) -> Hos
     }
 }
 
-// ---------------------------------------------------------------- guest usage
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Df {
     pub total_kb: f64,
@@ -186,7 +165,6 @@ pub struct Df {
     pub mount: String,
 }
 
-/// First mounted row of `df -kP`.
 pub fn parse_df(stdout: &str) -> Option<Df> {
     stdout
         .lines()
@@ -213,7 +191,6 @@ pub fn parse_df(stdout: &str) -> Option<Df> {
         })
 }
 
-/// Mount points tried in order.
 pub fn df_probes(vm: &JsValue, env: &SlotEnv) -> Vec<String> {
     let own = |l: &[&str]| l.iter().map(|s| (*s).to_string()).collect();
     if is_kvm_runtime(vm) {
@@ -230,7 +207,6 @@ pub fn df_probes(vm: &JsValue, env: &SlotEnv) -> Vec<String> {
     ]
 }
 
-/// `computeProactiveDiskGb`: aim at about 50 % occupancy once usage reaches the threshold.
 pub fn proactive_disk_gb(current_gb: f64, host_bytes: u64, df: &Df, warn_pct: f64) -> f64 {
     let baseline = current_gb.trunc().max(VM_DISK_GB_MIN);
     if df.used_pct.clamp(0.0, 100.0) < warn_pct {
@@ -253,8 +229,6 @@ pub fn proactive_disk_gb(current_gb: f64, host_bytes: u64, df: &Df, warn_pct: f6
         .max((used_gib / 0.5).ceil())
         .min(VM_DISK_GB_MAX)
 }
-
-// ---------------------------------------------------------------- config drift
 
 fn tier_floor_gb(vm: &JsValue) -> f64 {
     if is_max_tier_vm(vm) {
@@ -282,17 +256,14 @@ fn integer(n: Option<f64>) -> Option<f64> {
     n.filter(|n| n.is_finite() && n.fract() == 0.0)
 }
 
-/// `machine.disk_gb` the record should carry, and the finding when it does not.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiskTarget {
     pub gb: f64,
     pub finding: Option<Finding>,
-    /// The legacy 10G default on a small custom-erofs image: the value (never the image) may
-    /// be lowered.
+    /// Legacy 10G default on a small custom-erofs image: record value (never image) may lower.
     pub allow_lower: bool,
 }
 
-/// The `disk_gb` part of `inspectVmLogicalDrift` (KVM only).
 pub fn disk_target(vm: &JsValue, routing: &JsValue, host: &HostDisk, env: &SlotEnv) -> DiskTarget {
     let custom = is_custom_kvm_mode(vm, &ModeOpts::default(), env);
     let floor = disk_floor_gb(vm, env);
@@ -363,7 +334,6 @@ fn rollback_dirs(project_root: &str, vm: &JsValue) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Remove leftover `crag-rollback-*` directories; `true` when one was removed.
 pub fn remove_rollback_dirs(project_root: &str, vm: &JsValue) -> bool {
     let mut removed = false;
     for dir in rollback_dirs(project_root, vm) {
@@ -372,7 +342,6 @@ pub fn remove_rollback_dirs(project_root: &str, vm: &JsValue) -> bool {
     removed
 }
 
-/// Inputs of the config inspection besides the record.
 pub struct ConfigCtx<'a> {
     pub project_root: &'a str,
     pub routing: &'a JsValue,
@@ -382,9 +351,6 @@ pub struct ConfigCtx<'a> {
     pub random: &'a dyn MachineRandom,
 }
 
-/// The record side of one apply, decided on the record read inside its lock: the disk size
-/// (`config`: the drift rules, else the slot policy; raised ahead of a full guest disk) and the
-/// logical fixes. Returns the applied actions and the `disk_gb` the record now holds.
 pub fn fix_record(
     record: &mut JsObject,
     ctx: &ConfigCtx<'_>,
@@ -415,9 +381,8 @@ pub fn fix_record(
     (applied, stored)
 }
 
-/// The command an operator runs on the Docker host to redo maintenance of some slots. It uses
-/// the image's binary: `bin/` is refreshed by the leader only, and an older gateway there would
-/// ignore the subcommand and start a second server.
+/// Uses the image binary rather than `bin/` because only the leader refreshes `bin/`;
+/// an older gateway binary there would ignore the subcommand and spawn a second server.
 pub fn rerun_command(env: &SlotEnv, components: &str, ids: &str) -> String {
     let name = env.trimmed("VM2API_CONTAINER_NAME");
     let name = if name.is_empty() { "vm2api" } else { &name };
@@ -426,8 +391,6 @@ pub fn rerun_command(env: &SlotEnv, components: &str, ids: &str) -> String {
     )
 }
 
-/// `inspectVmLogicalDrift` without the disk size (see [`disk_target`]): findings and the
-/// planned action of each.
 pub fn record_drift(vm: &JsObject, ctx: &ConfigCtx<'_>) -> Vec<(Finding, Option<&'static str>)> {
     let value = JsValue::Object(vm.clone());
     let kvm = is_kvm_runtime(&value);
@@ -512,9 +475,6 @@ pub fn record_drift(vm: &JsObject, ctx: &ConfigCtx<'_>) -> Vec<(Finding, Option<
     out
 }
 
-/// The record part of `applyVmLogicalFixes`. `target` is the disk size to store (`None`: leave
-/// it). Call with a freshly read record (inside the record lock) so that no decision is carried
-/// over from an earlier read.
 pub fn apply_record_fixes(
     record: &mut JsObject,
     ctx: &ConfigCtx<'_>,
@@ -562,13 +522,9 @@ pub fn apply_record_fixes(
     applied
 }
 
-// ---------------------------------------------------------------- runtime drift
-
-/// The slot's container as the daemon reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContainerFacts {
     pub inspected: InspectedContainer,
-    /// Local id of the image a new container would use.
     pub target_image_id: Option<String>,
 }
 
@@ -577,11 +533,9 @@ pub struct RuntimeDrift {
     pub findings: Vec<Finding>,
     pub planned: Vec<&'static str>,
     pub needs_recreate: bool,
-    /// The status the record should carry instead.
     pub status: Option<&'static str>,
 }
 
-/// The container part of the Node inspection (local, non-host slots).
 pub fn runtime_drift(
     vm: &JsValue,
     container: &Result<Option<ContainerFacts>, String>,
@@ -671,10 +625,6 @@ pub fn runtime_drift(
     d
 }
 
-// ---------------------------------------------------------------- report
-
-/// One slot of the report (Node `items[]`; `outcome` is derived by the caller after it merged
-/// the fleet-wide checks).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
     pub id: String,
@@ -713,7 +663,6 @@ fn tier_label(vm: &JsValue) -> String {
 }
 
 impl Item {
-    /// The identity columns of a record.
     pub fn of(vm: &JsValue, env: &SlotEnv) -> Self {
         let kvm = is_kvm_runtime(vm);
         let text = |k: &str| Some(str_or_empty(vm.get(k))).filter(|s| !s.is_empty());
@@ -758,8 +707,6 @@ impl Item {
         self.error.is_none() && !self.findings.iter().any(|f| f.severity == "error")
     }
 
-    /// Guest usage and the resize finding of the host image. Returns whether the image needs
-    /// an expansion.
     pub fn inspect_disk(&mut self, host: &HostDisk, df: Option<Df>, warn_pct: f64) -> bool {
         self.host_path = host.path.as_ref().map(|p| p.display().to_string());
         self.host_bytes = host.bytes;

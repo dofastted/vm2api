@@ -1,11 +1,3 @@
-//! WebSocket plumbing: one-time tickets and upgrade routing.
-//!
-//! The four panel WebSockets never see the session: `POST .../shell-ticket` (and friends) mint a
-//! 30-second single-use ticket bound to one resource, and the upgrade presents `?ticket=`
-//! (`slot-shell.mjs:333-363`, same shape in slot-desktop / gemini terminal / cluster shell).
-//! A ticket is burned on first use whether or not it matches. Upgrade dispatch order follows
-//! `server.mjs:3227-3236`: gemini terminal -> cluster shell -> slot desktop -> slot shell.
-
 pub mod console;
 pub mod desktop;
 pub mod node;
@@ -19,12 +11,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub const TICKET_TTL_MS: i64 = 30_000;
-/// Outstanding-ticket cap of slot shell, slot desktop and gemini terminal (each its own map in
-/// Node). The cluster node shell has no cap in Node (`cluster-manager.mjs:1228-1235`); Rust caps it
-/// at the same 64 (DIFFERENCES.md).
 pub const MAX_TICKETS: usize = 64;
 
-/// The four ticketed WebSockets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WsKind {
     GeminiTerminal,
@@ -42,7 +30,6 @@ static SLOT_DESKTOP: LazyLock<Regex> =
 static SLOT_SHELL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/api/panel/vms/([^/]+)/shell$").unwrap());
 
-/// Which WebSocket (if any) an upgrade path belongs to, and its raw resource id.
 pub fn classify_upgrade(path: &str) -> Option<(WsKind, String)> {
     for (kind, re) in [
         (WsKind::GeminiTerminal, &*GEMINI_TERMINAL),
@@ -59,24 +46,20 @@ pub fn classify_upgrade(path: &str) -> Option<(WsKind, String)> {
     None
 }
 
-/// What a ticket was minted for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TicketEntry {
     pub kind: WsKind,
     pub resource_id: String,
     pub exp: i64,
-    /// Handler-specific flags (e.g. slot shell `login`), plus the actor that asked for it.
     pub data: serde_json::Value,
     pub actor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TicketError {
-    /// 429 `shell_limit` (too many outstanding tickets).
     TooMany,
 }
 
-/// In-memory ticket store, one per process (tickets are not shared across a handover).
 #[derive(Default)]
 pub struct TicketStore {
     tickets: Mutex<HashMap<String, TicketEntry>>,
@@ -87,7 +70,6 @@ impl TicketStore {
         Self::default()
     }
 
-    /// Mint a ticket; returns `(ticket, expires_in_seconds)`.
     pub fn issue(
         &self,
         kind: WsKind,
@@ -97,7 +79,6 @@ impl TicketStore {
         now: i64,
     ) -> Result<(String, i64), TicketError> {
         let mut g = self.tickets.lock();
-        // `for (const [t, v] of tickets) if (v.exp <= now) tickets.delete(t)`.
         g.retain(|_, v| v.exp > now);
         let outstanding = g.values().filter(|v| v.kind == kind).count();
         if outstanding >= MAX_TICKETS {
@@ -136,7 +117,6 @@ impl TicketStore {
         self.tickets.lock().len()
     }
 
-    /// Outstanding (unexpired, unused) tickets of one kind.
     pub fn outstanding(&self, kind: WsKind, now: i64) -> usize {
         self.tickets
             .lock()
@@ -149,8 +129,6 @@ impl TicketStore {
         self.len() == 0
     }
 
-    /// Drop every unused ticket of `kind` minted for `resource_id` (cluster-manager.mjs:878: a
-    /// node connection edit revokes that node's outstanding shell tickets). Returns how many.
     pub fn revoke_target(&self, kind: WsKind, resource_id: &str) -> usize {
         let mut g = self.tickets.lock();
         let before = g.len();
@@ -159,7 +137,6 @@ impl TicketStore {
     }
 }
 
-/// `?ticket=` from a query string (form-decoded, first occurrence; missing -> empty).
 pub fn ticket_from_query(query: Option<&str>) -> String {
     let Some(q) = query else { return String::new() };
     url::form_urlencoded::parse(q.as_bytes())

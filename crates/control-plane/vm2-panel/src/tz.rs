@@ -1,14 +1,7 @@
-//! Report time zones: `reportTimezone`, `zonedParts`, `zonedWallToMs`, `zonedDayStartMs`
-//! (`src/lib/core/timezone.mjs:38-124`). Node asks ICU; here the zone name is resolved with the
-//! ICU table vm2-core already carries (`validTimezone`) and offsets come from the system TZif files
-//! (`/usr/share/zoneinfo`), including the POSIX footer rule for instants after the last transition.
-//! A zone whose file is missing is treated as UTC (logged once; DIFFERENCES.md P4-05).
-
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-/// `reportTimezone(value)`: any IANA zone ICU accepts, else `UTC`.
 pub fn report_timezone(value: &str) -> String {
     let z = vm2_core::routing::tz::valid_timezone_str(value);
     if z.is_empty() { "UTC".to_owned() } else { z }
@@ -18,7 +11,6 @@ pub fn report_timezone(value: &str) -> String {
 struct Rule {
     std_off: i64,
     dst_off: i64,
-    /// (month, week, weekday, seconds after local midnight) for DST start / end.
     start: (i64, i64, i64, i64),
     end: (i64, i64, i64, i64),
 }
@@ -38,7 +30,6 @@ impl Zone {
         Self::default()
     }
 
-    /// UTC offset (seconds) in effect at `t` (epoch seconds).
     pub fn offset_at(&self, t: i64) -> i64 {
         if self.transitions.is_empty() || t < self.transitions[0] {
             if self.transitions.is_empty() {
@@ -90,7 +81,6 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Day (since epoch) of the `w`-th `wd` weekday of `month` (`w == 5`: last).
 fn mwd_day(year: i64, month: i64, w: i64, wd: i64) -> i64 {
     let first = days_from_civil(year, month, 1);
     let first_wd = (first + 4).rem_euclid(7);
@@ -121,7 +111,6 @@ fn rule_offset(r: &Rule, t: i64) -> i64 {
     if in_dst { r.dst_off } else { r.std_off }
 }
 
-/// POSIX TZ string (`EST5EDT,M3.2.0,M11.1.0`, `<-03>3`, `CST-8`) → (std offset, rule).
 fn parse_posix(s: &str) -> Option<(i64, Option<Rule>)> {
     let b = s.as_bytes();
     let mut i = 0usize;
@@ -297,7 +286,6 @@ fn zones() -> &'static Mutex<HashMap<String, Arc<Zone>>> {
     Z.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Offsets of a canonical zone name (`UTC` for unknown / missing files).
 pub fn zone(name: &str) -> Arc<Zone> {
     if let Some(z) = zones().lock().get(name) {
         return z.clone();
@@ -319,13 +307,11 @@ pub fn zone(name: &str) -> Arc<Zone> {
     z
 }
 
-/// `seenWallMs(ms, tz)`: the wall clock (second precision) as a UTC-epoch ms.
 fn seen_wall_ms(z: &Zone, ms: i64) -> i64 {
     let s = ms.div_euclid(1000);
     (s + z.offset_at(s)) * 1000
 }
 
-/// `zonedParts(ms, tz)` → (year, month, day, hour, minute, second).
 pub fn zoned_parts(z: &Zone, ms: i64) -> (i64, i64, i64, i64, i64, i64) {
     let wall = seen_wall_ms(z, ms).div_euclid(1000);
     let days = wall.div_euclid(86_400);
@@ -334,14 +320,12 @@ pub fn zoned_parts(z: &Zone, ms: i64) -> (i64, i64, i64, i64, i64, i64) {
     (y, m, d, secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
-/// `Date.UTC(y, m - 1, d, h, min)` with JS day overflow.
 fn date_utc(y: i64, m: i64, d: i64, h: i64, min: i64) -> i64 {
     let ym = y * 12 + (m - 1);
     let (yy, mm) = (ym.div_euclid(12), ym.rem_euclid(12) + 1);
     (days_from_civil(yy, mm, 1) + d - 1) * 86_400_000 + h * 3_600_000 + min * 60_000
 }
 
-/// `zonedWallToMs({ year, month, day, hour, minute }, tz)`.
 pub fn zoned_wall_to_ms(z: &Zone, y: i64, m: i64, d: i64, h: i64, min: i64) -> i64 {
     let target = date_utc(y, m, d, h, min);
     let mut ms = target;
@@ -394,7 +378,6 @@ pub fn zoned_wall_to_ms(z: &Zone, y: i64, m: i64, d: i64, h: i64, min: i64) -> i
     ms
 }
 
-/// `zonedDayStartMs(ms, tz, dayOffset)`.
 pub fn zoned_day_start_ms(tz: &str, ms: i64, day_offset: i64) -> i64 {
     let z = zone(tz);
     let (y, m, d, _, _, _) = zoned_parts(&z, ms);

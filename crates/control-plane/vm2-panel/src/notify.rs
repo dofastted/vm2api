@@ -1,15 +1,3 @@
-//! Notification service: the live notify config (`routing.notify`), the panel's read routes over
-//! PostgreSQL `notify_deliveries` / `notify_incident_state`, the channel dispatch, and the JEV
-//! judge failure alert wired into it.
-//!
-//! Ports notify.mjs `createNotifyMonitor` status / efficiency / deliveries (:1990-2065, :2548),
-//! `notifyChannelsReady` (:1147-1178), `dispatchNotify` (:1746), `isNotifyChannel` (:1742) and
-//! server.mjs:1207 (`setJevFailureNotifier` → `dispatchNotify(routing.notify)` when enabled).
-//!
-//! The pool monitor loop (snapshots, event detection, reports) and the five channel senders
-//! (SMTP, Telegram, WeCom, Feishu, DingTalk HTTP) are behind [`NotifyBackend`] (vm2d); without one
-//! the routes that need it answer like Node with no monitor.
-
 use crate::routing::config::{normalize_notify, public_notify};
 use crate::routing::js::*;
 use async_trait::async_trait;
@@ -19,7 +7,6 @@ use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
 use vm2_store::Store;
 
-/// One alert / message to send (`{ type, title, text }` / formatted message).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotifyMessage {
     pub kind: String,
@@ -27,23 +14,14 @@ pub struct NotifyMessage {
     pub text: String,
 }
 
-/// What actually leaves the process (channel senders, monitor loop, reports).
 #[async_trait]
 pub trait NotifyBackend: Send + Sync {
-    /// Send `message` on one channel with `cfg` (the normalized notify config with secrets).
     async fn send(&self, cfg: &Value, channel: &str, message: &NotifyMessage) -> Value;
-    /// `sendNotifyTest(trial, channel, { baseUrl, snapshot })`.
     async fn send_test(&self, cfg: &Value, channel: &str) -> Result<Value, String>;
-    /// `notifyMonitor.preview(type)`.
     async fn preview(&self, cfg: &Value, kind: &str) -> Result<Value, String>;
-    /// `notifyMonitor.sendReport(type, { force: true })`.
     async fn send_report(&self, cfg: &Value, kind: &str) -> Result<Value, String>;
-    /// `notifyMonitor.runOnce({ send: true, force: false, digest })` → `{ events, dispatched }`.
     async fn run_once(&self, cfg: &Value, digest: bool) -> Value;
-    /// Monitor state for `GET /notify` (`snapshot`, `last_events`, `last_error`, `last_run_at`,
-    /// `next_reports`); `None` = no monitor running.
     fn monitor_state(&self) -> Option<Value>;
-    /// `setConfig` restarts the monitor timers / report crons.
     fn reconfigure(&self, _cfg: &Value) {}
 }
 
@@ -60,7 +38,6 @@ static WECOM_KEY: LazyLock<Regex> =
 
 pub const CHANNELS: [&str; 5] = ["email", "telegram", "wecom", "feishu", "dingtalk"];
 
-/// notify.mjs:1349 `wecomWebhookUrl(value)`.
 pub fn wecom_webhook_url(v: &str) -> String {
     let s_ = trim(v);
     if s_.is_empty() {
@@ -80,7 +57,6 @@ pub fn wecom_webhook_url(v: &str) -> String {
     }
 }
 
-/// notify.mjs:1173 `notifyChannelsReady(cfg)`.
 pub fn channels_ready(cfg: &Value) -> Value {
     let c = Some(cfg);
     let on = |ch: &str| truthy(prop(prop(c, ch), "enabled"));
@@ -116,7 +92,6 @@ pub fn channels_ready(cfg: &Value) -> Value {
     json!({ "email": email, "telegram": telegram, "wecom": wecom, "feishu": feishu, "dingtalk": dingtalk, "any": any })
 }
 
-/// The live notify config + the backend.
 pub struct NotifyService {
     pub store: Store,
     config: RwLock<Value>,
@@ -137,12 +112,10 @@ impl NotifyService {
         self
     }
 
-    /// The normalized config (secrets included).
     pub fn config(&self) -> Value {
         self.config.read().clone()
     }
 
-    /// `notifyMonitor.setConfig(next)`.
     pub fn set_config(&self, next: &Value) {
         let n = normalize_notify(Some(next));
         *self.config.write() = n.clone();
@@ -151,7 +124,6 @@ impl NotifyService {
         }
     }
 
-    /// `getStatusAsync()` (with a backend) or Node's no-monitor fallback.
     pub async fn status(&self) -> vm2_store::Result<Value> {
         let cfg = self.config();
         let Some(state) = self.backend.as_ref().and_then(|b| b.monitor_state()) else {
@@ -173,7 +145,6 @@ impl NotifyService {
         }))
     }
 
-    /// `dispatchNotify(cfg, message)` on every ready channel.
     pub async fn dispatch(&self, cfg: &Value, message: &NotifyMessage) -> Value {
         let ready = channels_ready(cfg);
         if !is_true(ready.get("any")) {
@@ -194,8 +165,6 @@ impl NotifyService {
     }
 }
 
-/// server.mjs:1207: consecutive judge failures alert through the panel's notify channels
-/// (`routing.notify.enabled ? dispatchNotify(routing.notify, message) : skipped`).
 pub struct JevAlertNotifier {
     pub notify: Arc<NotifyService>,
     pub rt: tokio::runtime::Handle,

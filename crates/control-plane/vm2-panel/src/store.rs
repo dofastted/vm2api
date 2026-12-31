@@ -1,8 +1,3 @@
-//! Persistence ports used by the panel foundation: the `settings` key/value table (2FA state),
-//! the `users` table (panel accounts) and `panel_sessions`. Each has an in-memory implementation
-//! (tests, golden replays) and a PostgreSQL implementation that issues the same SQL as Node
-//! (`src/lib/db/repos/settings-repo.mjs`, `users-repo.mjs`, `src/lib/core/security.mjs:801-919`).
-
 use async_trait::async_trait;
 use deadpool_postgres::Pool;
 use parking_lot::Mutex;
@@ -36,9 +31,6 @@ async fn pg_client(pool: &Pool) -> Result<deadpool_postgres::Object, StoreError>
         .map_err(|e| StoreError::Unavailable(e.to_string()))
 }
 
-// ------------------------------------------------------------------------------------ settings
-
-/// `SettingsRepo` subset: values are JSON; a row whose text does not parse reads as missing.
 #[async_trait]
 pub trait SettingsStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<Value>, StoreError>;
@@ -46,7 +38,6 @@ pub trait SettingsStore: Send + Sync {
     async fn remove(&self, key: &str) -> Result<(), StoreError>;
 }
 
-/// In-memory `settings` (raw JSON text, like the table).
 #[derive(Default)]
 pub struct MemorySettings {
     rows: Mutex<BTreeMap<String, String>>,
@@ -65,7 +56,6 @@ impl MemorySettings {
         self.rows.lock().clone()
     }
 
-    /// Replace every row (golden replays start each step from Node's table state).
     pub fn replace_all(&self, rows: BTreeMap<String, String>) {
         *self.rows.lock() = rows;
     }
@@ -93,7 +83,6 @@ impl SettingsStore for MemorySettings {
     }
 }
 
-/// PostgreSQL `settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT)`.
 pub struct PgSettings {
     pool: Pool,
 }
@@ -142,9 +131,6 @@ impl SettingsStore for PgSettings {
     }
 }
 
-// ------------------------------------------------------------------------------------ users
-
-/// The `users` row as `rowToRec` projects it (`enabled` = `status === 'active'`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelUserRecord {
     pub id: String,
@@ -157,15 +143,12 @@ pub struct PanelUserRecord {
 
 #[async_trait]
 pub trait UserStore: Send + Sync {
-    /// `getByUsername` (case-insensitive, soft-deleted rows invisible).
     async fn get_by_username(&self, username: &str) -> Result<Option<PanelUserRecord>, StoreError>;
-    /// `touchLastLogin(id, iso)`: returns the fresh row, `None` when no live row was updated.
     async fn touch_last_login(
         &self,
         id: &str,
         now_iso: &str,
     ) -> Result<Option<PanelUserRecord>, StoreError>;
-    /// `bootstrapFromEnv` insert of the env admin (`INSERT ... RETURNING`); `Ok(None)` on a lost race.
     async fn insert_admin(
         &self,
         id: &str,
@@ -174,22 +157,8 @@ pub trait UserStore: Send + Sync {
         now_iso: &str,
     ) -> Result<Option<PanelUserRecord>, StoreError>;
 
-    /// Compare-and-set one admin account's password hash; `Ok(false)` when nothing matched.
-    ///
-    /// Only the host-side factory-password recovery calls this
-    /// ([`crate::auth::rotate_public_default_admin_password`], #4436); panel password changes keep
-    /// going through the users handler so they stay audited and validated.
-    ///
-    /// Every condition the caller checked on the row it read is re-verified inside the write, so
-    /// a row that changed in between is left alone instead of being overwritten:
-    /// - `expected_password_hash` is the exact hash the caller read. A concurrent session that
-    ///   set a custom password (or another startup that already rotated) moves the hash, and the
-    ///   update then matches nothing.
-    /// - `role = 'admin'` keeps a same-named non-admin account out of a recovery meant for the
-    ///   administrator, even if `VM2API_ADMIN_USER` happens to name one.
-    ///
-    /// `status` is deliberately *not* a condition: a disabled admin must still be recoverable,
-    /// and the rotation leaves the flag as it is.
+    /// Atomic CAS on `(role = 'admin', expected_password_hash)` so concurrent changes win and non-admins
+    /// are excluded; intentionally ignores `status` so disabled admins remain recoverable.
     async fn compare_and_set_password_hash(
         &self,
         id: &str,
@@ -199,7 +168,6 @@ pub trait UserStore: Send + Sync {
     ) -> Result<bool, StoreError>;
 }
 
-/// In-memory users (tests).
 #[derive(Default)]
 pub struct MemoryUsers {
     rows: Mutex<Vec<PanelUserRecord>>,
@@ -286,8 +254,7 @@ impl UserStore for MemoryUsers {
         password_hash: &str,
         _now_iso: &str,
     ) -> Result<bool, StoreError> {
-        // Same predicate as the PG statement, so the in-memory store cannot pass a case the
-        // real one would refuse.
+        // Must match the PG predicate so the in-memory store never accepts what PG rejects.
         let mut rows = self.rows.lock();
         match rows
             .iter_mut()
@@ -302,7 +269,6 @@ impl UserStore for MemoryUsers {
     }
 }
 
-/// PostgreSQL `users`.
 pub struct PgUsers {
     pool: Pool,
 }
@@ -369,7 +335,6 @@ impl UserStore for PgUsers {
         password_hash: &str,
         now_iso: &str,
     ) -> Result<Option<PanelUserRecord>, StoreError> {
-        // Column values follow `users-repo.mjs` `valueForColumn` for a bootstrap record.
         let client = pg_client(&self.pool).await?;
         let email = format!("{username}@panel.local");
         let res = client
@@ -398,8 +363,6 @@ impl UserStore for PgUsers {
         now_iso: &str,
     ) -> Result<bool, StoreError> {
         let client = pg_client(&self.pool).await?;
-        // One statement, so the check and the write cannot be split by a concurrent password
-        // change: the row must still be the live admin row whose hash the caller read.
         let n = client
             .execute(
                 "UPDATE users SET password_hash = $1, updated_at = $2 \
@@ -413,9 +376,6 @@ impl UserStore for PgUsers {
     }
 }
 
-// ------------------------------------------------------------------------------------ sessions
-
-/// A `panel_sessions` row (`expires_at` carried as epoch milliseconds).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
     pub username: String,
@@ -425,7 +385,6 @@ pub struct SessionRow {
     pub exp_ms: i64,
 }
 
-/// Minimal live `users` fields joined onto a `panel_sessions` lookup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSubjectRow {
     pub id: String,
@@ -445,24 +404,19 @@ impl From<&PanelUserRecord> for SessionSubjectRow {
     }
 }
 
-/// Whether the session backend also resolved the active `users` row in the same round-trip.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionUserLookup {
-    /// Resolved atomically alongside the session (`Some` = live user, `None` = no live user).
     Loaded(Option<SessionSubjectRow>),
-    /// Backend does not join `users` (e.g. in-memory backend or in-process fallback); caller
-    /// must query [`UserStore::get_by_username`].
+    /// Backend did not join `users`; caller must query [`UserStore::get_by_username`].
     NotLoaded,
 }
 
-/// A `panel_sessions` row paired with an optional joined user subject.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionWithSubject {
     pub session: SessionRow,
     pub subject: SessionUserLookup,
 }
 
-/// One storage operation, recorded by [`MemorySessions`] for golden comparisons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionOp {
     Upsert(String, SessionRow),
@@ -476,8 +430,6 @@ pub enum SessionOp {
 pub trait SessionBackend: Send + Sync {
     async fn upsert(&self, token_hash: &str, row: &SessionRow) -> Result<(), StoreError>;
     async fn read(&self, token_hash: &str) -> Result<Option<SessionRow>, StoreError>;
-    /// Read the session together with the live `users` subject in a single round-trip when
-    /// supported by the backend.
     async fn read_with_subject(
         &self,
         token_hash: &str,
@@ -490,9 +442,7 @@ pub trait SessionBackend: Send + Sync {
                 subject: SessionUserLookup::NotLoaded,
             }))
     }
-    /// Returns the deleted row's username.
     async fn delete(&self, token_hash: &str) -> Result<Option<String>, StoreError>;
-    /// Returns the deleted token hashes.
     async fn delete_user(
         &self,
         username: &str,
@@ -501,7 +451,6 @@ pub trait SessionBackend: Send + Sync {
     async fn prune(&self, now_ms: i64, limit: i64) -> Result<u64, StoreError>;
 }
 
-/// In-memory `panel_sessions` that records every operation.
 #[derive(Default)]
 pub struct MemorySessions {
     rows: Mutex<BTreeMap<String, SessionRow>>,
@@ -591,7 +540,6 @@ impl SessionBackend for MemorySessions {
     }
 }
 
-/// PostgreSQL `panel_sessions` with the exact statements of `security.mjs`.
 pub struct PgSessions {
     pool: Pool,
 }

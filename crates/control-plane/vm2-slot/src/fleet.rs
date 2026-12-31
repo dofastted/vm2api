@@ -1,59 +1,23 @@
-//! Fleet / batch operations the panel calls:
-//!
-//! * `POST /vms/fleet-update` — `runFleetUpdate` / `updateOneSlot`
-//!   (vm/fleet-update.mjs:366, :440): reload / roll / collect / telemetry over
-//!   the selected slots with a bounded worker pool (1–8, default 4);
-//! * `GET /vms/fleet-status` — `fleetStatus` (:485);
-//! * `POST /fleet/reconcile` — `reconcileFleet` (vm/fleet-reconcile.mjs:127):
-//!   validation, the per-slot CRAG plan (`classifySlotCragAction` :46,
-//!   `isSlotCragUpToDate` :35, `resolveTargetPin` :27), execution through the
-//!   kernel installer, telemetry, `summarizePlan` :99;
-//! * `POST /wrap-cli/sync` — `runKernelSync` (admin/panel-routes.mjs:1034):
-//!   maintenance around every running slot, lay out each slot's kernel
-//!   (`syncWrapSample`, wrap-cli-runtime.mjs:2481) or only inspect
-//!   (`restart: false`, `inspectKernelChanges` :2385), restart changed running
-//!   kernels, `kernel_restart_pending` bookkeeping, CRAG install records
-//!   (`refreshSyncedCragInstallation` :997), `mergeKernelReports` :900.
-//!
-//! The execution steps (reload, health, identity collection, telemetry, CRAG
-//! layout, kernel restart, catalogue) are behind [`FleetOps`]; the plan, the
-//! orchestration and every report shape are here. The exit is never touched;
-//! the image-outdated rule uses [`crate::naming::slot_container_image_mismatch`]
-//! (never true for an unpinned local KVM runner, DIFFERENCES D10).
-
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::kind::{RuntimeKind, is_codex_vm, is_custom_kvm_mode, runtime_kind};
 use crate::lifecycle::{BoxFut, SlotLifecycle, StepError};
 use crate::util::iso_from_ms;
 use crate::vm_file::Patch;
 
-/// The execution layer of the fleet operations (rust/slotexec, S8).
 pub trait FleetOps: Send + Sync {
-    /// `reloadSlotReady(vm, projectRoot, { routing })` → its result object (`{ ok, code?, error?, … }`).
     fn reload<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// `waitWorkerReady(slotExec(...), { timeoutMs })` → `None` when ready, else its error text.
     fn wait_ready<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Option<String>>;
-    /// `collectSlotIdentity(projectRoot, vm)` → its result object.
     fn collect<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// `applyNativeTelemetry(...)` → `{ ok, skipped?, reason?, code?, error? }`.
     fn telemetry<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// `inspectContainer(kin-<id>)` (running local container) for the reconcile plan.
     fn inspect(&self, vm: &JsObject) -> Option<crate::naming::InspectInfo>;
-    /// The image id the slot's container should run (`slotContainerImageMismatch`'s target).
     fn target_image_id(&self, vm: &JsObject) -> Option<String>;
-    /// Resolve the architecture and custom OS mode once for both cache lookup and verification.
+    /// Resolve arch and custom-OS mode once so cache lookup and verification agree.
     fn crag_target(&self, vm: Option<&JsObject>) -> (String, bool);
     fn crag_entry(&self, arch: &str, custom: bool) -> Option<JsObject>;
-    /// `materializeSlotDataplane(project, vm, dataplane, ...)` (sync) →
-    /// `{ ok, kernel_changed, code?, error?, ... }`.
     fn lay_out<'a>(&'a self, vm: &'a JsObject, dataplane: &'a str) -> BoxFut<'a, JsObject>;
-    /// `inspectKernelChanges` for one slot (check-only sync).
     fn inspect_kernel<'a>(&'a self, vm: &'a JsObject, dataplane: &'a str) -> BoxFut<'a, JsObject>;
-    /// `writeKernelConfig(project, vm, …)` + `restartRustKernel(exec)` → `{ ok, reason?, error? }`.
     fn restart_kernel<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, JsObject>;
-    /// CRAG manifest of the slot (`activeCragManifestForSlot`), for install records.
     fn crag_manifest(&self, vm: &JsObject) -> Option<JsObject>;
-    /// `installKernelTargets({ targets })` (the journalled installer, S6 `kernel_op`).
     fn install<'a>(&'a self, targets: &'a [JsObject]) -> BoxFut<'a, JsObject>;
 }
 
@@ -65,7 +29,6 @@ fn ok_of(o: &JsObject) -> bool {
     o.get("ok") == Some(&JsValue::Bool(true))
 }
 
-/// `selectFleetTargets(projectRoot, ids)`: slots in listing order.
 pub fn select_targets(lifecycle: &SlotLifecycle, ids: Option<&[String]>) -> Vec<JsObject> {
     crate::vm_file::scan_vm_records(&lifecycle.deps.store.vms_dir())
         .0
@@ -75,7 +38,6 @@ pub fn select_targets(lifecycle: &SlotLifecycle, ids: Option<&[String]>) -> Vec<
         .collect()
 }
 
-/// `fleetStatus(projectRoot)` rows.
 pub fn fleet_status(lifecycle: &SlotLifecycle) -> Vec<JsObject> {
     select_targets(lifecycle, None)
         .into_iter()
@@ -135,7 +97,6 @@ pub fn fleet_status(lifecycle: &SlotLifecycle) -> Vec<JsObject> {
         .collect()
 }
 
-/// Fleet update action (`ACTIONS`; anything else → `roll`).
 pub fn fleet_action(raw: Option<&str>) -> &'static str {
     match raw {
         Some("collect") => "collect",
@@ -145,14 +106,12 @@ pub fn fleet_action(raw: Option<&str>) -> &'static str {
     }
 }
 
-/// `Math.max(1, Math.min(8, Number(concurrency) || 4))`.
 pub fn fleet_concurrency(raw: Option<&JsValue>) -> usize {
     let n = crate::engine::js_number(raw);
     let n = if n.is_finite() && n != 0.0 { n } else { 4.0 };
     n.clamp(1.0, 8.0) as usize
 }
 
-/// `updateOneSlot(projectRoot, vm, { action })`.
 pub async fn update_one_slot(
     ops: &dyn FleetOps,
     lifecycle: &SlotLifecycle,
@@ -253,8 +212,6 @@ pub async fn update_one_slot(
     r
 }
 
-/// `runFleetUpdate(projectRoot, { action, ids, concurrency })` — items keep
-/// the target order; at most `concurrency` slots run at once.
 pub async fn run_fleet_update(
     ops: &dyn FleetOps,
     lifecycle: &SlotLifecycle,
@@ -289,8 +246,6 @@ pub async fn run_fleet_update(
     out
 }
 
-/// A tiny bounded concurrent map (no extra dependency): `n` workers pull the
-/// next index, results land at their index (Node's `mapPool`).
 mod futures_like {
     use std::future::Future;
     use std::sync::Mutex;
@@ -345,10 +300,6 @@ mod futures_like {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reconcile
-
-/// `isCragPayloadTag(tag)`.
 pub fn is_crag_payload_tag(tag: &str) -> bool {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+)(-legacy)?$")
@@ -357,17 +308,14 @@ pub fn is_crag_payload_tag(tag: &str) -> bool {
     RE.is_match(tag)
 }
 
-/// `isReleaseTag(tag)`.
 pub fn is_release_tag(tag: &str) -> bool {
     static RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^v\d+\.\d+\.\d+$").expect("re"));
     RE.is_match(js_trim(tag))
 }
 
-/// A refused reconcile request (`{ ok: false, status, code, error }`).
 pub type ReconcileRefusal = (u16, &'static str, &'static str);
 
-/// The validated reconcile request.
 #[derive(Clone, Debug, Default)]
 pub struct ReconcileReq {
     pub dry_run: bool,
@@ -379,7 +327,6 @@ pub struct ReconcileReq {
     pub concurrency: usize,
 }
 
-/// The route's body checks + `reconcileFleet`'s own validation.
 pub fn parse_reconcile(body: &JsValue) -> Result<ReconcileReq, ReconcileRefusal> {
     let bad = (
         400,
@@ -487,7 +434,6 @@ pub fn parse_reconcile(body: &JsValue) -> Result<ReconcileReq, ReconcileRefusal>
     })
 }
 
-/// `resolveTargetPin(cragEntry, requestedTag)` → `("payload_tag" | "expected_tag", value)`.
 fn target_pin(entry: Option<&JsObject>, tag: &str) -> Option<(&'static str, String)> {
     if !tag.is_empty() && is_crag_payload_tag(tag) {
         return Some(("payload_tag", tag.into()));
@@ -530,14 +476,12 @@ fn up_to_date(vm: &JsObject, entry: Option<&JsObject>, pin: Option<&(&str, Strin
     }
 }
 
-/// Only these states support an explicit CRAG update through the kernel installer.
 pub fn crag_update_status_supported(status: Option<&str>) -> bool {
     matches!(status, Some("running" | "stopped"))
 }
 
 const UNSUPPORTED_STATUS: &str = "slot_status_unsupported";
 
-/// `classifySlotCragAction(vm, …)` → `(action, reason)`.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_crag_action(
     vm: &JsObject,
@@ -573,7 +517,6 @@ pub fn classify_crag_action(
     let local_running =
         !vm.get("node_id").is_some_and(JsValue::truthy) && status == Some("running");
     let kvm = runtime_kind(&v) == RuntimeKind::Kvm;
-    // `isLocalRunning ? inspectFn(containerName(vm.id)) : null` (asked only here, like Node).
     let container = if local_running { inspect() } else { None };
     let outdated = local_running
         && kvm
@@ -621,7 +564,6 @@ pub fn classify_crag_action(
     )
 }
 
-/// `summarizePlan(items, { dryRun })`.
 fn summarize(items: &[JsObject], dry_run: bool) -> JsObject {
     let keys = [
         "skip",
@@ -669,8 +611,6 @@ fn summarize(items: &[JsObject], dry_run: bool) -> JsObject {
     o
 }
 
-/// `reconcileFleet(projectRoot, opts)` without the release pull (the panel's
-/// kernel-catalogue package pulls first and passes `pulled`).
 pub async fn reconcile_fleet(
     ops: &dyn FleetOps,
     lifecycle: &SlotLifecycle,
@@ -682,7 +622,7 @@ pub async fn reconcile_fleet(
     let want_tel = req.components.iter().any(|c| c == "telemetry");
     let slots = select_targets(lifecycle, req.ids.as_deref());
     let env = &lifecycle.deps.env;
-    // A mixed fleet can have different immutable release pins for the same request.
+    // A mixed fleet can resolve different immutable release pins within one request.
     let mut entries = std::collections::HashMap::new();
     let mut pins = Vec::new();
     let mut pending_pull = false;
@@ -960,10 +900,6 @@ pub async fn reconcile_fleet(
     out
 }
 
-// ---------------------------------------------------------------------------
-// wrap-cli sync
-
-/// `mergeKernelReports(local, null)` + counts.
 fn merge_reports(mut local: JsObject) -> JsObject {
     let items: Vec<JsObject> = local
         .get("items")
@@ -994,9 +930,6 @@ fn merge_reports(mut local: JsObject) -> JsObject {
 }
 
 impl SlotLifecycle {
-    /// `POST /wrap-cli/sync` (`syncInstalledKernels` → `runKernelSync`) for local slots:
-    /// every running target is under maintenance for the whole run (Node nests
-    /// `withSlotMaintenance` over all of them). `body.restart === false` only inspects.
     pub async fn sync_installed_kernels(
         &self,
         ops: &dyn FleetOps,
@@ -1010,7 +943,6 @@ impl SlotLifecycle {
         let selected = select_targets(self, ids.as_deref());
         let check_only = body.get("restart") == Some(&JsValue::Bool(false));
         if !check_only {
-            // Holds + drain for each running slot, in order (nested in Node).
             let mut held: Vec<(String, String, Option<JsValue>)> = Vec::new();
             for vm in &selected {
                 if vm.get("status").and_then(JsValue::as_str) != Some("running") {
@@ -1139,7 +1071,6 @@ impl SlotLifecycle {
                 }
             }
         }
-        // `mode: 'traits'` rebuilds (teardown + new traits) are the reset command's job.
         let mut local = JsObject::new();
         local.set(
             "items",
@@ -1157,7 +1088,6 @@ impl SlotLifecycle {
         report
     }
 
-    /// `refreshSyncedCragInstallation(project, id, vm)`.
     async fn refresh_crag_installation(&self, ops: &dyn FleetOps, id: &str, vm: &JsObject) {
         let manifest = ops.crag_manifest(vm);
         let (arch, custom) = ops.crag_target(Some(vm));

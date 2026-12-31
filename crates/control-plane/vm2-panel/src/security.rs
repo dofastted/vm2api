@@ -1,7 +1,3 @@
-//! Credential extraction and cookies, ported from `src/lib/core/security.mjs`
-//! (`hashKey` :8, `extractApiKey` :28-61, `parseCookie`/`extractPanelToken` :1342-1378,
-//! `panelCookieSecure` :1381-1395, `panelSessionCookie`/`clearPanelSessionCookie` :1398-1414).
-
 use crate::config::Env;
 use crate::jscompat_local::{decode_uri_component, encode_uri_component, js_trim};
 use crate::node_headers::NodeHeaders;
@@ -13,12 +9,10 @@ pub const PANEL_COOKIE: &str = "kin_panel_token";
 pub const LEGACY_PANEL_COOKIE: &str = "kin_console_token";
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 
-/// `hashKey(key)` / `panelSessionKey(token)`: lowercase hex SHA-256.
 pub fn hash_key(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
-/// `auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : None`.
 fn bearer(auth: &str) -> Option<&str> {
     let head = auth.get(..7)?;
     if head.eq_ignore_ascii_case("bearer ") {
@@ -28,7 +22,6 @@ fn bearer(auth: &str) -> Option<&str> {
     }
 }
 
-/// `parseCookie(header)`: later duplicates win; values go through a forgiving `decodeURIComponent`.
 pub fn parse_cookie(header: Option<&str>) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Some(header) = header.filter(|h| !h.is_empty()) else {
@@ -48,7 +41,6 @@ pub fn parse_cookie(header: Option<&str>) -> HashMap<String, String> {
     out
 }
 
-/// `extractPanelToken(req)`: Bearer `kin-panel-*` -> `x-panel-token` -> cookie `kin_panel_token` -> `kin_console_token`.
 pub fn extract_panel_token(headers: &NodeHeaders) -> String {
     if let Some(t) = bearer(headers.get_or_empty("authorization")) {
         if t.starts_with(PANEL_TOKEN_PREFIX) {
@@ -70,9 +62,7 @@ pub fn extract_panel_token(headers: &NodeHeaders) -> String {
     String::new()
 }
 
-/// True when [`extract_panel_token`] takes the token from a cookie (no Bearer `kin-panel-*`, no
-/// `x-panel-token`). A browser attaches cookies by itself; it never adds those headers on its own.
-/// Used by the cross-site write gate (SECURITY.md S-1).
+/// True when auth came from a browser-attached cookie (no Bearer or `x-panel-token` header).
 pub fn panel_token_from_cookie(headers: &NodeHeaders) -> bool {
     if bearer(headers.get_or_empty("authorization"))
         .is_some_and(|t| t.starts_with(PANEL_TOKEN_PREFIX))
@@ -99,7 +89,6 @@ fn is_google_gemini_api_path(raw_url: &str) -> bool {
         || pathname.starts_with("/v1/models/")
 }
 
-/// `extractApiKey(req)` (`raw_url` is the request target as received).
 pub fn extract_api_key(headers: &NodeHeaders, raw_url: &str) -> String {
     if let Some(t) = bearer(headers.get_or_empty("authorization")) {
         if t.starts_with(PANEL_TOKEN_PREFIX) {
@@ -132,7 +121,6 @@ pub fn extract_api_key(headers: &NodeHeaders, raw_url: &str) -> String {
     String::new()
 }
 
-/// `panelCookieSecure(req, env)`: `PUBLIC_SCHEME` -> `X-Forwarded-Proto` -> TLS socket.
 pub fn panel_cookie_secure(headers: &NodeHeaders, encrypted: bool, env: &Env) -> bool {
     let scheme = js_trim(env.get("PUBLIC_SCHEME").unwrap_or("")).to_lowercase();
     if scheme == "https" {
@@ -152,7 +140,6 @@ pub fn panel_cookie_secure(headers: &NodeHeaders, encrypted: bool, env: &Env) ->
     encrypted
 }
 
-/// `panelSessionCookie(token, { secure })` (7 days).
 pub fn panel_session_cookie(token: &str, secure: bool) -> String {
     let mut parts = vec![
         format!("{PANEL_COOKIE}={}", encode_uri_component(token)),
@@ -167,7 +154,6 @@ pub fn panel_session_cookie(token: &str, secure: bool) -> String {
     parts.join("; ")
 }
 
-/// `clearPanelSessionCookie({ secure })`.
 pub fn clear_panel_session_cookie(secure: bool) -> String {
     let mut s = format!("{PANEL_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
     if secure {
@@ -176,7 +162,6 @@ pub fn clear_panel_session_cookie(secure: bool) -> String {
     s
 }
 
-/// `timingSafeEqualStr(a, b)`.
 pub fn timing_safe_equal_str(a: &str, b: &str) -> bool {
     crate::jscompat_local::timing_safe_eq(a.as_bytes(), b.as_bytes())
 }

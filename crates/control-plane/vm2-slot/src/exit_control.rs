@@ -1,36 +1,5 @@
-//! The exit controller (S5 `EgressActor`): every command that touches proxy
-//! rows or a slot's `vm.proxy` goes through here, and the exit rule is
-//! enforced at the single place slot records are written.
-//!
-//! **User rule: a slot's exit IP is never changed silently.** `vm.proxy` may
-//! change through exactly two doors:
-//!
-//! 1. **Explicit operator rebind** — panel `POST /proxies/:id/bind`,
-//!    `/unbind`, `POST /vms/:id/allocate-proxy`, `PUT /proxies/:id` with a
-//!    connection change, import with `bind_vm_id`. Each writes an
-//!    [`ExitAudit`] per slot and the outcome carries `exit_changed`.
-//! 2. **First exit of a new slot** — create only (Node `allocateForVm`: same owner first,
-//!    platform fallback switch, `ok` before `unknown`, fewest bound). A boot of a slot
-//!    without any exit is refused with 409 `proxy_required` (SAFEFIX M1, DIFFERENCES D20:
-//!    Node allocates there; "never had one" cannot be told from "lost it").
-//!
-//! Everything else keeps the recorded exit or fails:
-//!
-//! | event | Node | here |
-//! |---|---|---|
-//! | boot (start / recover / restart / revive / migration start / reset rebuild) with the bound row enabled, any probe status | keeps it | keeps it |
-//! | … bound row parked by the probe (`dead` + error) | moves to another row | keeps it, boots (D13) |
-//! | … bound row disabled by the operator, deleted, or IPv6-blocked | moves / refuses | `proxy_unavailable`, `unschedulable: proxy_required` (D1) |
-//! | … record without any exit (never had one, or lost it) | allocates a new row | 409 `proxy_required`, record and pool untouched (D20) |
-//! | probe verdicts | row health + schedule holds | same; never a binding |
-//! | `DELETE /proxies/:id` | clears `vm.proxy` (next boot allocates anew) | keeps `vm.proxy`; next boot → `proxy_unavailable` (D14) |
-//! | `unbind` | clears `vm.proxy` (next boot allocates anew) | clears it and marks `exit_released`; boot refuses until an explicit bind (D15) |
-//! | `PUT /proxies/:id` connection edit | rewrites the slots the row lists | rewrites and audits every slot whose record names the row (D16) |
-//! | control-plane restart | re-reads rows, respawns helpers lazily | re-reads rows, claims running helpers, changes nothing |
-//!
-//! [`ExitController::write_vm`] runs [`assert_exit_change_allowed`] before
-//! every record write; a violation is refused and kept in
-//! [`ExitController::violations`] (runtime alarm).
+//! Single write gate for `vm.proxy`: a slot's exit IP never changes silently —
+//! only explicit operator actions or first assignment on create may alter it.
 
 use std::collections::BTreeMap;
 
@@ -47,53 +16,38 @@ use crate::schedule_state::{
 };
 use crate::socks::socks_proxy_url;
 
-/// `unschedulable.detail` prefix of a slot whose exit an operator released.
 pub const EXIT_RELEASED_PREFIX: &str = "exit_released:";
-/// `unschedulable.detail` prefix of a slot whose bound exit is unusable.
 pub const BOUND_UNAVAILABLE_PREFIX: &str = "bound_proxy_unavailable:";
 
-/// Why a slot is being booted (all share one exit rule).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootKind {
     Start,
     Recover,
     Restart,
-    /// Automatic revive after a control-plane restart.
     Revive,
     MigrationStart,
-    /// Rebuild after `POST /vms/:id/reset` (the record keeps `vm.proxy`).
     ResetRebuild,
 }
 
-/// What happened to one slot's exit, kept as a lifecycle event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitAudit {
     pub vm_id: String,
-    /// `explicit_bind`, `explicit_unbind`, `explicit_allocate`, `explicit_proxy_edit`,
-    /// `explicit_import_bind`, `first_assign`, `proxy_deleted`, `proxy_unavailable`.
     pub kind: &'static str,
     pub from: Option<String>,
     pub to: Option<String>,
-    /// The slot now leaves from a different place than before (new id, or same id
-    /// with a new endpoint), or lost its exit.
     pub exit_changed: bool,
     pub actor: String,
     pub at_ms: i64,
     pub detail: String,
 }
 
-/// Host-side follow-up the caller performs through [`crate::egress::ops`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EgressAction {
-    /// `ensureProxyEgress(proxy)` (create network / iptables / helper, or SIGHUP).
     Ensure(String),
-    /// `stopProxyEgress(proxyId)`.
     Stop(String),
-    /// Reload the slot so its container follows the (new) network.
     ReloadSlot(String),
 }
 
-/// Result of an explicit operator command (the panel response gets `exit_changed`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExplicitOutcome {
     pub exit_changed: bool,
@@ -102,7 +56,6 @@ pub struct ExplicitOutcome {
     pub row: Option<JsObject>,
 }
 
-/// Errors of the controller.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ControlError {
     #[error("vm_not_found")]
@@ -111,10 +64,8 @@ pub enum ControlError {
     Exit(#[from] ExitError),
     #[error("{0}")]
     Pool(String),
-    /// Boot of an exit-less slot with nothing allocatable (Node 409 `proxy_required`).
     #[error("proxy_required")]
     ProxyRequired,
-    /// `DELETE /proxies/:id` while a running slot is still attached (Node 409).
     #[error("proxy_still_in_use")]
     ProxyStillInUse(Vec<String>),
 }
@@ -131,7 +82,6 @@ impl From<crate::exit::BindError> for ControlError {
     }
 }
 
-/// Slot records the controller reads and writes (the S1 registry in vm2d; a map in tests).
 pub trait SlotRecords {
     fn get(&self, id: &str) -> Option<JsObject>;
     fn ids(&self) -> Vec<String>;
@@ -139,7 +89,6 @@ pub trait SlotRecords {
     fn remove(&mut self, id: &str);
 }
 
-/// In-memory [`SlotRecords`].
 #[derive(Clone, Debug, Default)]
 pub struct MemSlots(pub BTreeMap<String, JsObject>);
 
@@ -158,12 +107,10 @@ impl SlotRecords for MemSlots {
     }
 }
 
-/// The exit controller: proxy pool + slot records + audit trail.
 pub struct ExitController<S: SlotRecords> {
     pub pool: Pool,
     pub slots: S,
     pub audit: Vec<ExitAudit>,
-    /// Refused writes (runtime assertion of design D5).
     pub violations: Vec<ExitError>,
     pub now_ms: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -173,7 +120,6 @@ fn endpoint_of(proxy: Option<&JsValue>) -> Option<String> {
     Some(socks_proxy_url(Some(p), "socks5h").unwrap_or_default())
 }
 
-/// Infer the binding platform of a slot record for bind error details.
 pub fn slot_bind_platform(vm: &JsObject) -> BindPlatform {
     let v = JsValue::Object(vm.clone());
     for key in ["platform", "family", "kind", "credential_kind", "node_type"] {
@@ -209,7 +155,6 @@ impl<S: SlotRecords> ExitController<S> {
         (self.now_ms)()
     }
 
-    /// The only record write: refuses any `vm.proxy` change `change` does not allow.
     pub fn write_vm(
         &mut self,
         id: &str,
@@ -272,21 +217,16 @@ impl<S: SlotRecords> ExitController<S> {
             let now = self.now();
             let _ =
                 apply_unschedulable(&mut vm, "proxy_required", Some(JsValue::from(detail)), now);
-            // Schedule fields only; `vm.proxy` is untouched.
             let _ = self.write_vm(id, vm, ExitChange::Forbidden);
         }
     }
 
-    /// The slot's record names `proxy_id` (a row may still list slots that
-    /// moved elsewhere; those stale listings never rewrite a record).
     fn records_exit(&self, vm_id: &str, proxy_id: &str) -> bool {
         self.slots
             .get(vm_id)
             .is_some_and(|vm| bound_proxy_id(&JsValue::Object(vm)).as_deref() == Some(proxy_id))
     }
 
-    /// Every slot whose record names `proxy_id`, listed by the row or not: they
-    /// all leave through the same `kin-eg-<id>` network and helper.
     fn slots_naming(&self, proxy_id: &str) -> Vec<String> {
         self.slots
             .ids()
@@ -302,8 +242,6 @@ impl<S: SlotRecords> ExitController<S> {
         })
     }
 
-    /// Applies probe / enable / disable side effects as `proxy_cooldown` holds
-    /// (`reconcileProxyScheduleHold`, vm-registry.mjs:1038). Never touches `vm.proxy`.
     pub fn apply_cascades(&mut self, cascades: &[Cascade]) {
         for c in cascades {
             let (vm_id, proxy_id, failure) = match c {
@@ -325,9 +263,6 @@ impl<S: SlotRecords> ExitController<S> {
         }
     }
 
-    // -- the two allowed doors ------------------------------------------------
-
-    /// Create: the brand-new slot (already written without an exit) gets its first exit.
     pub fn create_exit(
         &mut self,
         vm_id: &str,
@@ -341,8 +276,6 @@ impl<S: SlotRecords> ExitController<S> {
         self.resolve(vm_id, &purpose, "create")
     }
 
-    /// Create with an operator-picked exit (`proxyPool.bind(picked, id)` + `bindVmProxy`):
-    /// only for a record that has no exit yet (the create door).
     pub fn create_bind(&mut self, vm_id: &str, proxy_id: &str) -> Result<ExitAudit, ControlError> {
         let vm = self.slots.get(vm_id).ok_or(ControlError::VmNotFound)?;
         if has_bound_exit(vm.get("proxy")) {
@@ -364,12 +297,6 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(self.record(a))
     }
 
-    /// Start / recover / restart / revive / migration start / reset rebuild.
-    /// Keeps the bound exit (any probe status, probe quarantine included);
-    /// fails with `proxy_unavailable` — pool untouched — when the bound row is
-    /// operator-disabled, deleted or blocked. A slot without any exit is refused
-    /// (`proxy_required`, pool and record untouched): a boot never allocates (SAFEFIX M1);
-    /// the exit comes from create or an explicit allocate / bind.
     pub fn boot(
         &mut self,
         vm_id: &str,
@@ -386,9 +313,6 @@ impl<S: SlotRecords> ExitController<S> {
         self.resolve(vm_id, &purpose, "boot")
     }
 
-    /// Whether [`Self::boot`] would accept this slot, changing nothing: no record write, no
-    /// `proxy_required` mark, no audit, pool rows as before. Asked before stopping a running
-    /// slot that has to come back.
     pub fn check_boot(
         &mut self,
         vm_id: &str,
@@ -401,7 +325,7 @@ impl<S: SlotRecords> ExitController<S> {
             owner_user_id: owner.map(str::to_string),
             allow_platform_fallback,
         };
-        // `ensure_exit` may re-attach the slot to its row: undo, this is a question only.
+        // `ensure_exit` may re-attach the slot to its row; restore rows since `check_boot` is read-only.
         let rows = self.pool.pool.rows.clone();
         let decision =
             crate::exit::ensure_exit(&mut self.pool.pool, &JsValue::Object(vm), &purpose);
@@ -423,8 +347,6 @@ impl<S: SlotRecords> ExitController<S> {
                 reason: "exit_released".into(),
             }));
         }
-        // Record and pool untouched (as Node's "nothing allocatable" answer); the callers
-        // that mark 不可调度 on this refusal (reset rebuild) keep doing so.
         Err(ControlError::ProxyRequired)
     }
 
@@ -438,8 +360,6 @@ impl<S: SlotRecords> ExitController<S> {
         let rows_before = self.pool.pool.rows.clone();
         match crate::exit::ensure_exit(&mut self.pool.pool, &JsValue::Object(vm.clone()), purpose) {
             Ok(ExitDecision::Keep(row)) => {
-                // Same id: refresh the record's endpoint fields from the row (Node
-                // `bindVmProxy`). A legacy record without an id is left as it is.
                 let same_id = bound_proxy_id(&JsValue::Object(vm.clone()))
                     == row.get("id").map(JsValue::to_js_string);
                 let mut next = vm.clone();
@@ -461,7 +381,7 @@ impl<S: SlotRecords> ExitController<S> {
             }
             Ok(ExitDecision::NoneAvailable) => Err(ControlError::ProxyRequired),
             Err(e) => {
-                // ensure_exit never moves rows on refusal; keep that a hard guarantee.
+                // Roll back pool rows on refusal so a failed boot never mutates bindings.
                 self.pool.pool.rows = rows_before;
                 if let ExitError::ProxyUnavailable { proxy_id, reason } = &e {
                     self.mark_proxy_required(
@@ -484,8 +404,6 @@ impl<S: SlotRecords> ExitController<S> {
             }
         }
     }
-
-    // -- explicit operator commands -------------------------------------------
 
     fn explicit_rewrite(
         &mut self,
@@ -523,7 +441,6 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(self.record(a))
     }
 
-    /// `POST /proxies/:id/bind { vm_id }`.
     pub fn explicit_bind(
         &mut self,
         proxy_id: &str,
@@ -545,8 +462,6 @@ impl<S: SlotRecords> ExitController<S> {
         })
     }
 
-    /// `POST /proxies/:id/unbind { vm_id? }`: the slots lose their exit and stay
-    /// `proxy_required` until an explicit bind (boot will not allocate for them).
     pub fn explicit_unbind(
         &mut self,
         proxy_id: &str,
@@ -571,7 +486,6 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(out)
     }
 
-    /// `POST /vms/:id/allocate-proxy` (Node `allocateForVm(vmId)`: no owner, no fallback).
     pub fn explicit_allocate(
         &mut self,
         vm_id: &str,
@@ -581,8 +495,6 @@ impl<S: SlotRecords> ExitController<S> {
         self.explicit_allocate_with_filter(vm_id, actor, &empty, false)
     }
 
-    /// `POST /vms/:id/allocate-proxy` enforcing same-pool `/24` exclusivity and optional
-    /// zero-inject datacenter ISP exclusion.
     pub fn explicit_allocate_with_filter(
         &mut self,
         vm_id: &str,
@@ -609,7 +521,6 @@ impl<S: SlotRecords> ExitController<S> {
         })
     }
 
-    /// `PUT /proxies/:id`: a connection change moves every bound slot's exit with the row.
     pub fn explicit_update_proxy(
         &mut self,
         proxy_id: &str,
@@ -645,7 +556,6 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(out)
     }
 
-    /// `POST /proxies/import` (+ `bind_vm_id`: explicit bind of the first new row).
     pub fn import(
         &mut self,
         text: &str,
@@ -685,7 +595,6 @@ impl<S: SlotRecords> ExitController<S> {
         Ok((result, bound))
     }
 
-    /// `POST /proxies/:id/enable|disable`: row state + holds only.
     pub fn set_enabled(&mut self, proxy_id: &str, on: bool) -> Result<JsObject, ControlError> {
         let row = self.pool.set_enabled(proxy_id, on)?;
         let now = self.now();
@@ -697,7 +606,6 @@ impl<S: SlotRecords> ExitController<S> {
             let before = vm.clone();
             if on {
                 apply_clear_hold(&mut vm, HOLD_PROXY, Some(&JsValue::from(proxy_id)), now);
-                // A boot attempted while disabled also set the persistent refusal.
                 if vm.get("unschedulable").is_some_and(|u| {
                     str_or_empty(u.get("reason")) == "proxy_required"
                         && str_or_empty(u.get("detail")) == unavailable
@@ -714,10 +622,7 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(row)
     }
 
-    /// `DELETE /proxies/:id`. Refused while a running slot is still attached to
-    /// the exit's network (`attached`, from Docker). The bound slots keep
-    /// `vm.proxy` and become `proxy_required` — their next boot reports
-    /// `proxy_unavailable` instead of quietly taking another exit.
+    /// Keeps bound slots' `vm.proxy` as `proxy_required` so next boot fails instead of rebinding.
     pub fn delete_proxy(
         &mut self,
         proxy_id: &str,
@@ -750,12 +655,10 @@ impl<S: SlotRecords> ExitController<S> {
         Ok(out)
     }
 
-    /// `PUT /proxies/config`.
     pub fn update_config(&mut self, patch: &JsObject) -> Result<Vec<String>, ControlError> {
         Ok(self.pool.update_config(patch)?)
     }
 
-    /// One probe verdict: row health + holds; bindings never move.
     pub fn probe_result(
         &mut self,
         proxy_id: &str,
@@ -768,15 +671,11 @@ impl<S: SlotRecords> ExitController<S> {
         cascades
     }
 
-    /// Slot deletion (after the container is confirmed gone): the slot leaves every row.
     pub fn slot_deleted(&mut self, vm_id: &str) {
         self.pool.pool.unbind_vm(vm_id);
         self.slots.remove(vm_id);
     }
 
-    /// vm2d restart: rows are re-read from the store as they are. Bindings and
-    /// records stay exactly as persisted; helpers are claimed separately
-    /// ([`crate::egress::ops::Egress::claim`]).
     pub fn reload_rows(
         &mut self,
         rows: &[JsObject],
@@ -797,7 +696,6 @@ impl<S: SlotRecords> ExitController<S> {
     }
 }
 
-/// `_withAuth(p)`: what `bindVmProxy` copies into `vm.proxy`.
 pub fn with_auth(p: &JsObject) -> JsObject {
     let pv = JsValue::Object(p.clone());
     let mut o = JsObject::new();
@@ -855,7 +753,6 @@ pub fn with_auth(p: &JsObject) -> JsObject {
 }
 
 fn automatic_proxy_hold(message: &str) -> bool {
-    // /^(egress_down|proxy_probe_failed)(:|$)|\|proxy=/
     for p in ["egress_down", "proxy_probe_failed"] {
         if let Some(rest) = message.strip_prefix(p) {
             if rest.is_empty() || rest.starts_with(':') {
@@ -866,8 +763,6 @@ fn automatic_proxy_hold(message: &str) -> bool {
     message.contains("|proxy=")
 }
 
-/// `reconcileProxyScheduleHold(projectRoot, id, proxyId, failure)` on a record;
-/// true when the record changed.
 pub fn reconcile_proxy_hold(
     vm: &mut JsObject,
     proxy_id: &str,
@@ -895,7 +790,6 @@ pub fn reconcile_proxy_hold(
         return false;
     }
     let manual = message == "proxy_manually_disabled";
-    // Older gateways could leave the previous exit's manual hold on a rebound slot.
     let previous_exit = tag
         .as_ref()
         .and_then(JsValue::as_str)
@@ -977,7 +871,6 @@ mod check_boot_tests {
         c.import(text, &JsObject::new(), None, "admin").unwrap();
         assert!(listed(&c).is_empty());
 
-        // Same host:port, other credentials: only the row that has them is listed.
         let extra = object(json!({ "degradedPool": true }));
         let text = "user-b:pass-b@192.0.2.1:1080\n[2001:db8::1]:1080\n192.0.2.9:1080";
         let (result, _) = c.import(text, &extra, None, "admin").unwrap();
@@ -1003,7 +896,6 @@ mod check_boot_tests {
             .update_config(&patch(json!([" px-1 ", "", "px-1"])))
             .unwrap();
         assert_eq!(listed(&c), ["px-1"]);
-        // The check a degraded switch repeats under the lock that binds.
         assert!(c.pool.allows_degraded_switch("px-1"));
         assert!(!c.pool.allows_degraded_switch("px-2"));
         for (ids, code) in [
@@ -1014,7 +906,6 @@ mod check_boot_tests {
             let err = c.pool.update_config(&patch(ids)).unwrap_err();
             assert_eq!(err.code_str(), code);
         }
-        // A deleted row stays listed and may be saved again; `[]` clears the list.
         c.pool.remove("px-1").unwrap();
         c.pool.update_config(&patch(json!(["px-1"]))).unwrap();
         assert_eq!(listed(&c), ["px-1"]);
@@ -1038,14 +929,12 @@ mod check_boot_tests {
             (saved.map_err(|e| e.code_str().to_owned()).err(), listed(&c))
         };
         save(json!({ "degraded_pool_ids": ["px-1"] }));
-        // Both opened the page while the list was `px-1`.
         save(json!({ "degraded_pool_add": [" px-2 ", "px-2"], "degraded_pool_remove": [] }));
         let (error, ids) =
             save(json!({ "degraded_pool_add": ["px-3"], "degraded_pool_remove": ["px-1"] }));
         assert_eq!(error, None);
         assert_eq!(ids, ["px-2", "px-3"]);
 
-        // A refused patch changes nothing; an unknown id to remove and `null` are no change.
         for (patch, code) in [
             (
                 json!({ "degraded_pool_add": "px-1" }),
@@ -1072,7 +961,6 @@ mod check_boot_tests {
             assert_eq!(error.as_deref(), code, "{patch}");
             assert_eq!(ids, ["px-2", "px-3"], "{patch}");
         }
-        // Sent together, the edits apply on top of the replacement.
         let (_, ids) = save(json!({ "degraded_pool_ids": ["px-1", "px-2"],
             "degraded_pool_remove": ["px-2"], "degraded_pool_add": ["px-3"] }));
         assert_eq!(ids, ["px-1", "px-3"]);
@@ -1124,7 +1012,6 @@ mod check_boot_tests {
         let vm = "vm-a-01";
         let mut c = controller(Value::Null, vec![row(true, &[])]);
         c.explicit_bind("px-1", vm, "admin").unwrap();
-        // A record saved by an older gateway after switching from a disabled exit.
         let detail = object(json!({"tag":"px-old", "message":"proxy_manually_disabled"}));
         apply_hold(
             c.slots.0.get_mut(vm).unwrap(),
@@ -1195,9 +1082,7 @@ mod check_boot_tests {
     fn answers_like_a_boot_and_changes_nothing() {
         let bound = json!({ "id": "px-1", "host": "10.0.0.1", "port": 1080 });
         let cases = [
-            // usable
             (bound.clone(), vec![row(true, &["vm-a-01"])], None),
-            // usable, the row lost the slot: a boot re-attaches, the question must not
             (bound.clone(), vec![row(true, &[])], None),
             (
                 bound.clone(),

@@ -1,11 +1,3 @@
-//! 用户/租户: panel operator accounts and the admin user/slot directory.
-//!
-//! Ports `src/lib/admin/panel-routes.mjs:3454-3567` (`GET/POST /users`, `GET /users/vms`,
-//! `PATCH/DELETE /users/:id`, `DELETE /users/:id/2fa`), `src/lib/admin/panel-users.mjs`
-//! (`PanelUserStore.createAsync/updateAsync/removeAsync`, validation, `publicUserView`) and
-//! `src/lib/admin/user-vm-directory.mjs`. Every route here is admin-only; the gate has already
-//! applied auth and RBAC. Rows go through `vm2_store::repos::users::UsersRepo` (Node's SQL).
-
 use super::RequestMeta;
 use super::jsval::{
     is_integer, is_nullish, js_len, locale_compare, math_round, search_param, string_or_empty,
@@ -46,9 +38,6 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
-// ------------------------------------------------------------------------------- validation
-
-/// A `PanelUserStore` rejection (`err.code`, `err.message`).
 #[derive(Debug)]
 struct UserError {
     code: &'static str,
@@ -68,7 +57,6 @@ const USER_CONCURRENCY_MAX: i64 = 1000;
 static USERNAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9._-]{1,31}$").expect("username regex"));
 
-/// `normalizeRole(role)`.
 pub fn normalize_role(role: &str) -> String {
     let r = js_trim(role).to_lowercase();
     match r.as_str() {
@@ -79,13 +67,12 @@ pub fn normalize_role(role: &str) -> String {
 }
 
 fn assert_username(v: Option<&Value>) -> Result<String, UserError> {
-    // `String(username || '').trim()`
     let name = if truthy(v) {
         js_trim(&js_string(v)).to_owned()
     } else {
         String::new()
     };
-    // `$` in a JS regex without the `m` flag only matches at the very end.
+    // Anchor rejects trailing newline that regex `$` alone would allow.
     if !USERNAME_RE.is_match(&name) || name.ends_with('\n') {
         return Err(UserError::new(
             "invalid_username",
@@ -128,7 +115,6 @@ fn string_or_empty_falsy(v: Option<&Value>) -> String {
     super::jsval::string_or_empty_falsy(v)
 }
 
-/// `clampVmCreateQuota(value, fallback)` (resource-owner.mjs:84).
 pub fn clamp_vm_create_quota(v: Option<&Value>, fallback: f64) -> f64 {
     let n = to_number(v);
     if !n.is_finite() {
@@ -137,7 +123,6 @@ pub fn clamp_vm_create_quota(v: Option<&Value>, fallback: f64) -> f64 {
     math_round(n).clamp(0.0, 100.0)
 }
 
-/// `publicUserView(rec)`.
 pub fn public_user_view(rec: &UserRecord) -> Value {
     json!({
         "id": rec.id,
@@ -190,32 +175,25 @@ fn services(state: &PanelState) -> Result<&crate::services::PanelData, NoData> {
     state.data.as_ref().ok_or(NoData)
 }
 
-/// `readBody(req, 8192).catch(() => ({}))`.
 async fn read_body_or_empty(body: Body) -> Value {
     read_json_body(body, 8192)
         .await
         .unwrap_or_else(|_| Value::Object(Map::new()))
 }
 
-/// `body.<key>` the way JS reads a property of any parsed JSON value (`null` throws in Node).
 fn prop<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
     body.as_object().and_then(|o| o.get(key))
 }
 
-/// `body.a || body.b` (first truthy, else the last operand).
 fn either<'a>(body: &'a Value, a: &str, b: &str) -> Option<&'a Value> {
     let first = prop(body, a);
     if truthy(first) { first } else { prop(body, b) }
 }
 
-/// `TypeError` text V8 gives for `null.<key>`.
 fn null_read(key: &str) -> String {
     format!("Cannot read properties of null (reading '{key}')")
 }
 
-// ------------------------------------------------------------------------------- handlers
-
-/// `GET /api/panel/users`.
 async fn list_users(State(state): State<PanelState>) -> Response {
     let svc = match services(&state) {
         Ok(s) => s,
@@ -225,7 +203,6 @@ async fn list_users(State(state): State<PanelState>) -> Response {
         Ok(r) => r,
         Err(_) => return crate::response::internal_error(),
     };
-    // `twoFactorEnabledForAsync`: one scan of `panel_2fa:%`, enabled && secret.
     let enabled = match two_factor_enabled_keys(svc).await {
         Ok(k) => k,
         Err(_) => return crate::response::internal_error(),
@@ -263,7 +240,6 @@ async fn two_factor_enabled_keys(
     Ok(out)
 }
 
-/// `POST /api/panel/users`.
 async fn create_user(State(state): State<PanelState>, body: Body) -> Response {
     let svc = match services(&state) {
         Ok(s) => s,
@@ -320,7 +296,6 @@ async fn create(
         Some(assert_concurrency(concurrency_in)?)
     };
     let quota_in = prop(body, "vm_create_quota");
-    // Destructuring default: `vm_create_quota = 0` applies only to `undefined`.
     let quota = if quota_in.is_none() {
         0.0
     } else {
@@ -356,7 +331,6 @@ async fn create(
     }
 }
 
-/// `PATCH /api/panel/users/:id`.
 async fn update_user(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -369,7 +343,6 @@ async fn update_user(
         Err(r) => return r.into_response(),
     };
     let body = read_body_or_empty(body).await;
-    // `body || {}`
     let patch_body = if truthy(Some(&body)) {
         body.clone()
     } else {
@@ -416,7 +389,6 @@ async fn update_user(
     )
 }
 
-/// `PanelUserStore.updateAsync(id, patch, { actorId })` + `_buildUpdatedUser`.
 async fn update(
     state: &PanelState,
     svc: &crate::services::PanelData,
@@ -475,7 +447,6 @@ async fn update(
     users.update(&next).await.map_err(fail)
 }
 
-/// `DELETE /api/panel/users/:id`.
 async fn delete_user(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -539,7 +510,6 @@ async fn delete_user(
     json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
 }
 
-/// `DELETE /api/panel/users/:id/2fa`.
 async fn reset_user_two_factor(
     State(state): State<PanelState>,
     Path(id): Path<String>,
@@ -569,8 +539,6 @@ async fn reset_user_two_factor(
     )
 }
 
-// ------------------------------------------------------------------------- user/VM directory
-
 const USER_VM_PAGE_DEFAULT: f64 = 50.0;
 const USER_VM_PAGE_MAX: f64 = 200.0;
 const PLATFORM_ROW_ID: &str = "__platform__";
@@ -592,7 +560,6 @@ const VM_FIELDS: &[&str] = &[
     "chatgpt_plan_type",
 ];
 
-/// `normalizeOwnerId(id)`: `String(id || '').trim() || null`.
 fn normalize_owner_id(v: Option<&Value>) -> Option<String> {
     if !truthy(v) {
         return None;
@@ -601,7 +568,6 @@ fn normalize_owner_id(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// `String(x || '')` for the sort keys.
 fn str_or_empty(v: Option<&Value>) -> String {
     super::jsval::string_or_empty_falsy(v)
 }
@@ -615,11 +581,9 @@ fn entry_name_key(e: &Map<String, Value>) -> String {
     }
 }
 
-/// `parseUserVmPage(searchParams)`: `limit` 1..200 (default 50), `offset` >= 0 (JS numbers).
 fn parse_user_vm_page(search: &str) -> (f64, f64) {
     let raw_limit = search_param(search, "limit");
     let raw_offset = search_param(search, "offset");
-    // `Math.trunc(Number(raw)) || fallback`
     let trunc_or = |raw: Option<&str>, or: f64| -> f64 {
         let n = raw.map_or(0.0, crate::config::js_number).trunc();
         if n.is_nan() || n == 0.0 { or } else { n }
@@ -632,7 +596,6 @@ fn parse_user_vm_page(search: &str) -> (f64, f64) {
     (limit, offset)
 }
 
-/// A JS number as JSON (`JSON.stringify` turns non-finite values into `null`).
 fn js_num(n: f64) -> Value {
     if !n.is_finite() {
         Value::Null
@@ -643,7 +606,6 @@ fn js_num(n: f64) -> Value {
     }
 }
 
-/// `buildUserVmDirectory({ users, vms, geminiOwners, q, limit, offset })`.
 pub fn build_user_vm_directory(
     users: &[Value],
     vms: &[Value],
@@ -652,7 +614,6 @@ pub fn build_user_vm_directory(
     limit: f64,
     offset: f64,
 ) -> Value {
-    // groupByOwner (insertion-ordered map).
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<Map<String, Value>>> = HashMap::new();
     let mut add = |owner: String, entry: Map<String, Value>| {
@@ -694,7 +655,6 @@ pub fn build_user_vm_directory(
         });
     }
 
-    // buildRows
     let mut known: HashSet<String> = HashSet::new();
     let mut sorted_users: Vec<&Value> = users.iter().collect();
     sorted_users.sort_by(|a, b| {
@@ -790,7 +750,6 @@ pub fn build_user_vm_directory(
         .iter()
         .map(|r| r.get("vm_count").and_then(Value::as_u64).unwrap_or(0))
         .sum();
-    // `slice(offset, offset + limit)` with non-negative JS numbers.
     let clamp_idx = |x: f64| -> usize {
         if x.is_nan() {
             0
@@ -814,7 +773,6 @@ pub fn build_user_vm_directory(
     })
 }
 
-/// `GET /api/panel/users/vms`.
 async fn user_vm_directory(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,

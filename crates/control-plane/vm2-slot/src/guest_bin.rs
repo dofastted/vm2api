@@ -1,14 +1,5 @@
-//! Staging binaries in `data/run/slot-guest-bin/` (compat point 12).
-//!
-//! The directory is bind-mounted read-only into every slot (Docker
-//! `/usr/local/bin`, KVM runner `/opt/kin-guest/usr/local/bin`). Binaries are
-//! replaced by `link(2)` (or copy) to `<dest>.<pid>.tmp` + `rename(2)`, so a
-//! running slot sees the new file without a restart — a single-file bind
-//! mount would pin the old inode. Identical files (same inode, or same size and
-//! SHA-256) are left alone; a missing source removes nothing but its own entry.
-//!
-//! OAuth runs inside `kin-gateway`. Remove only the staged copy of the retired
-//! `kin-worker` on upgrade. Older images restage their own binary on rollback.
+//! Staged into a bind-mounted directory and replaced via temp link/copy + `rename(2)`
+//! so running slots see updates without restart (a single-file bind mount pins the old inode).
 
 use std::fs;
 use std::io::Read as _;
@@ -19,8 +10,6 @@ use sha2::{Digest, Sha256};
 
 use crate::jscompat_local::path as jspath;
 
-/// Entries an older control plane staged that no slot uses any more; removed from the stage
-/// (only these names, only regular files or symlinks — never a directory, never anything else).
 pub const RETIRED_GUEST_BINS: [&str; 1] = ["kin-worker"];
 
 fn file_digest(p: &Path) -> std::io::Result<Vec<u8>> {
@@ -37,20 +26,14 @@ fn file_digest(p: &Path) -> std::io::Result<Vec<u8>> {
     Ok(h.finalize().to_vec())
 }
 
-/// What happened to one entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkOutcome {
-    /// No source configured: entry untouched.
     Skipped,
-    /// Source missing: entry removed.
     Removed,
-    /// Already the same file.
     Unchanged,
-    /// Replaced by rename.
     Replaced,
 }
 
-/// Stage one binary under `dir/name`.
 pub fn link_guest_bin(
     dir: &str,
     name: &str,
@@ -92,8 +75,6 @@ pub fn link_guest_bin(
     res.map(|_| LinkOutcome::Replaced)
 }
 
-/// `ensureSlotGuestBinDir(projectRoot, { kernelBin, oauthAuthBin })` minus `kin-worker` (see the
-/// module note): stages `kin-kernel` / `kin-oauth-auth` and removes the retired entries.
 pub fn ensure_slot_guest_bin_dir(
     project_root: &str,
     kernel_bin: Option<&str>,
@@ -113,9 +94,6 @@ pub fn ensure_slot_guest_bin_dir(
     Ok(dir)
 }
 
-/// Remove [`RETIRED_GUEST_BINS`] at gateway startup and when staging binaries.
-/// A missing stage is left missing.
-/// Returns the names removed.
 pub fn prune_retired_guest_bins(dir: &str) -> std::io::Result<Vec<&'static str>> {
     let mut removed = Vec::new();
     for name in RETIRED_GUEST_BINS {
