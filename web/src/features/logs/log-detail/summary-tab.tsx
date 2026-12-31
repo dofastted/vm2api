@@ -24,6 +24,7 @@ import {
 } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import {
   Tooltip,
   TooltipContent,
@@ -503,6 +504,90 @@ function RiskAuditCard({
   )
 }
 
+type FailureAction =
+  | { label: string; to: '/vm/$id'; params: { id: string } }
+  | {
+      label: string
+      to: '/vm' | '/keys' | '/import'
+      search?: Record<string, string>
+    }
+
+function resolveFailureGuidance(
+  row: UsageLogRow,
+  canLinkVm: boolean
+): { hint: string; actions: FailureAction[] } | null {
+  const code = String(row.errorCode || row.upstreamType || '').toLowerCase()
+  const state = String(row.finalState || '').toLowerCase()
+  const msg = String(row.errorMessage || '').toLowerCase()
+  const status = row.statusCode ?? row.upstreamStatus ?? 0
+  const isGeminiVm = Boolean(
+    row.vmId && String(row.vmId).toLowerCase().startsWith('gemini:')
+  )
+  const vmTarget =
+    canLinkVm && row.vmId
+      ? { to: '/vm/$id' as const, params: { id: row.vmId } }
+      : isGeminiVm
+        ? { to: '/vm' as const, search: { platform: 'gemini' } }
+        : { to: '/vm' as const }
+
+  if (
+    status === 401 ||
+    code.includes('oauth') ||
+    code.includes('reauth') ||
+    code.includes('auth_failed') ||
+    code.includes('token_revoked') ||
+    code.includes('credential') ||
+    state === 'auth_failed'
+  ) {
+    return {
+      hint: '账号凭证已失效或被撤销，请前往对应槽位重新授权或更换账号。',
+      actions: [{ label: '前往槽位重新授权', ...vmTarget }],
+    }
+  }
+  if (
+    status === 503 ||
+    code.includes('no_available_slot') ||
+    code.includes('seats_full') ||
+    code.includes('sessions_full') ||
+    state === 'queue_timeout'
+  ) {
+    return {
+      hint: '当前没有可调度的空闲账号（可能已满载、限流或未开启调度）。',
+      actions: [
+        { label: '查看虚拟机状态', to: '/vm' },
+        { label: '导入新账号', to: '/import', search: { tab: 'account' } },
+      ],
+    }
+  }
+  if (
+    status === 429 ||
+    code.includes('rate_limit') ||
+    code.includes('quota') ||
+    state === 'cooldown'
+  ) {
+    return {
+      hint: '命中额度或速率限制，账号处于冷却窗口内，可等待重置或增配账号分流。',
+      actions: [
+        { label: '查看槽位额度', ...vmTarget },
+        { label: '导入新账号', to: '/import', search: { tab: 'account' } },
+      ],
+    }
+  }
+  if (
+    status === 403 ||
+    code.includes('key_') ||
+    code.includes('model_not_allowed') ||
+    code.includes('scope') ||
+    msg.includes('not allowed')
+  ) {
+    return {
+      hint: '当前 API 密钥权限、可用范围或允许模型不包含此请求。',
+      actions: [{ label: '检查密钥范围', to: '/keys' }],
+    }
+  }
+  return null
+}
+
 /** 「概览」：hub SummaryTab 的各区块，按 vm2api 实有字段取舍。 */
 export function SummaryTab({
   row,
@@ -607,6 +692,96 @@ export function SummaryTab({
                 : null,
           }
         : null
+
+  const isFailure = !inFlight && (!success || committedFailure)
+  const failureGuidance = isFailure
+    ? resolveFailureGuidance(row, canLinkVm)
+    : null
+  const hasErrorBlock = Boolean(
+    row.errorMessage ||
+    row.errorCode ||
+    row.upstreamType ||
+    visibleErrorDetails.length > 0 ||
+    failureGuidance
+  )
+  const showBillingCard =
+    !image &&
+    row.actualCostUsd != null &&
+    !(isFailure && totalTokens === 0 && Number(row.actualCostUsd) === 0)
+
+  const errorBlock = hasErrorBlock ? (
+    <div className='space-y-2'>
+      <SectionTitle icon={AlertCircle} color='text-rose-600'>
+        错误信息
+      </SectionTitle>
+      <div className='space-y-2.5 rounded-lg border bg-rose-50 p-3 dark:bg-rose-950/20'>
+        {failureGuidance ? (
+          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-200/80 bg-background/80 px-3 py-2 text-xs dark:border-rose-800/70'>
+            <span className='min-w-0 flex-1 text-foreground'>
+              {failureGuidance.hint}
+            </span>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              {failureGuidance.actions.map((action) => (
+                <Button key={action.label} asChild size='sm' variant='outline'>
+                  {'params' in action ? (
+                    <Link to={action.to} params={action.params}>
+                      {action.label}
+                      <ArrowRight className='size-3.5' aria-hidden='true' />
+                    </Link>
+                  ) : (
+                    <Link to={action.to} search={action.search}>
+                      {action.label}
+                      <ArrowRight className='size-3.5' aria-hidden='true' />
+                    </Link>
+                  )}
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+        {row.errorCode || row.upstreamType || row.errorOwner ? (
+          <div className='flex flex-wrap gap-1'>
+            {row.errorCode ? (
+              <Badge variant='outline' className='font-mono text-[10px]'>
+                {row.errorCode}
+              </Badge>
+            ) : null}
+            {row.upstreamType && row.upstreamType !== row.errorCode ? (
+              <Badge variant='outline' className='font-mono text-[10px]'>
+                {row.upstreamType}
+              </Badge>
+            ) : null}
+            {row.errorOwner ? (
+              <Badge variant='outline' className='text-[10px]'>
+                归属 {row.errorOwner}
+              </Badge>
+            ) : null}
+          </div>
+        ) : null}
+        {row.errorMessage ? (
+          <p className='font-mono text-xs break-words whitespace-pre-wrap text-rose-800 dark:text-rose-200'>
+            {row.errorMessage}
+          </p>
+        ) : null}
+        {visibleErrorDetails.length > 0 ? (
+          <div className='flex flex-wrap gap-1.5 border-t border-rose-200/70 pt-2 dark:border-rose-800/60'>
+            {visibleErrorDetails.map(([key, value]) => (
+              <Badge
+                key={key}
+                variant='outline'
+                className='max-w-full font-mono text-[10px] break-all whitespace-normal'
+              >
+                {key}=
+                {typeof value === 'object' && value !== null
+                  ? JSON.stringify(value)
+                  : String(value)}
+              </Badge>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  ) : null
 
   useEffect(() => {
     if (!scrollToRedirect) return
@@ -733,6 +908,8 @@ export function SummaryTab({
           ) : null}
         </div>
       </div>
+
+      {isFailure ? errorBlock : null}
 
       {row.actualCostUsd != null ||
       totalTokens > 0 ||
@@ -1023,7 +1200,7 @@ export function SummaryTab({
             </BillingRow>
           </div>
         </div>
-      ) : row.actualCostUsd != null ? (
+      ) : showBillingCard ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息
@@ -1370,58 +1547,7 @@ export function SummaryTab({
         </div>
       ) : null}
 
-      {row.errorMessage ||
-      row.errorCode ||
-      row.upstreamType ||
-      visibleErrorDetails.length > 0 ? (
-        <div className='space-y-2'>
-          <SectionTitle icon={AlertCircle} color='text-rose-600'>
-            错误信息
-          </SectionTitle>
-          <div className='space-y-2 rounded-lg border bg-rose-50 p-3 dark:bg-rose-950/20'>
-            {row.errorCode || row.upstreamType || row.errorOwner ? (
-              <div className='flex flex-wrap gap-1'>
-                {row.errorCode ? (
-                  <Badge variant='outline' className='font-mono text-[10px]'>
-                    {row.errorCode}
-                  </Badge>
-                ) : null}
-                {row.upstreamType && row.upstreamType !== row.errorCode ? (
-                  <Badge variant='outline' className='font-mono text-[10px]'>
-                    {row.upstreamType}
-                  </Badge>
-                ) : null}
-                {row.errorOwner ? (
-                  <Badge variant='outline' className='text-[10px]'>
-                    归属 {row.errorOwner}
-                  </Badge>
-                ) : null}
-              </div>
-            ) : null}
-            {row.errorMessage ? (
-              <p className='font-mono text-xs break-words whitespace-pre-wrap text-rose-800 dark:text-rose-200'>
-                {row.errorMessage}
-              </p>
-            ) : null}
-            {visibleErrorDetails.length > 0 ? (
-              <div className='flex flex-wrap gap-1.5 border-t border-rose-200/70 pt-2 dark:border-rose-800/60'>
-                {visibleErrorDetails.map(([key, value]) => (
-                  <Badge
-                    key={key}
-                    variant='outline'
-                    className='max-w-full font-mono text-[10px] break-all whitespace-normal'
-                  >
-                    {key}=
-                    {typeof value === 'object' && value !== null
-                      ? JSON.stringify(value)
-                      : String(value)}
-                  </Badge>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+      {!isFailure ? errorBlock : null}
       <RiskAuditCard row={row} foreignSession={foreignSession} />
       {row.jevState ? (
         <div className='space-y-2'>

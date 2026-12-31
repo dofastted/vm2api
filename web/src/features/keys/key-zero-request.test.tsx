@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { shanghaiDay } from '../vm/vm-stats-model'
 import { KeysPage } from './index'
+import { KeyRevealDialog } from './key-reveal-dialog'
 import { KeyStatsDialog } from './key-stats-dialog'
 import { keyStatsQueryOptions } from './queries'
 
@@ -296,6 +297,29 @@ describe('key zero request wording', () => {
     expect(await render(0, 0)).toContain('此期间无请求')
     expect(await render(3, 0)).toContain('全部成功')
     expect(await render(3, 1)).toContain('含 1 次失败')
+  })
+
+  it('shows ready-to-copy client commands with the created key in KeyRevealDialog', () => {
+    vi.stubGlobal('location', { origin: 'https://gw.example.test' })
+    try {
+      const html = renderToStaticMarkup(
+        <KeyRevealDialog
+          value={{
+            title: '密钥已创建',
+            name: '办公机',
+            key: 'sk-vm-ready-key-1234',
+          }}
+          onClose={() => undefined}
+        />
+      )
+      expect(html).toContain('立即接入')
+      expect(html).toContain('ANTHROPIC_BASE_URL=https://gw.example.test')
+      expect(html).toContain('ANTHROPIC_AUTH_TOKEN=sk-vm-ready-key-1234')
+      expect(html).toContain('复制接入命令')
+      expect(html).toContain('去日志看请求')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

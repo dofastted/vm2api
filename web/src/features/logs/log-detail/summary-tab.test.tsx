@@ -673,4 +673,80 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(html).not.toContain('data-slot="cooldown-summary-card"')
   })
+
+  it('hoists error details with next-step resolution actions above metrics and hides zero-cost billing on failed requests', () => {
+    const authHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 401,
+            upstreamStatus: 401,
+            vmId: 'vm-a-02',
+            vmCode: 'A-02',
+            actualCostUsd: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            sessionId: 'sess_auth_1',
+            errorCode: 'oauth_token_revoked',
+            errorLabel: '凭证失效',
+            errorMessage: 'OAuth token has been revoked',
+            finalState: 'auth_failed',
+            errorDetails: { upstream_status: 401 },
+          })}
+        />
+      </TooltipProvider>
+    )
+    const errPos = authHtml.indexOf('错误信息')
+    const metricPos = authHtml.indexOf('关键指标')
+    const sessionPos = authHtml.indexOf('会话信息')
+    expect(errPos).toBeGreaterThan(-1)
+    expect(errPos).toBeLessThan(metricPos)
+    expect(errPos).toBeLessThan(sessionPos)
+    expect(authHtml).toContain('前往槽位重新授权')
+    expect(authHtml).not.toContain('计费信息')
+
+    const noSlotHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 503,
+            upstreamStatus: null,
+            vmId: null,
+            vmName: null,
+            actualCostUsd: 0,
+            errorCode: 'no_available_slot',
+            errorLabel: '无可用槽位',
+            errorMessage: 'No schedulable slot available',
+            finalState: 'queue_timeout',
+            errorDetails: {},
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(noSlotHtml).toContain('查看虚拟机状态')
+    expect(noSlotHtml).toContain('导入新账号')
+
+    const quotaHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          scrollToRedirect={false}
+          row={baseRow({
+            statusCode: 429,
+            upstreamStatus: 429,
+            vmId: 'vm-a-01',
+            vmCode: 'A-01',
+            actualCostUsd: 0,
+            errorCode: 'rate_limit_error',
+            errorMessage: '5-hour quota limit reached',
+            finalState: 'cooldown',
+            errorDetails: {},
+          })}
+        />
+      </TooltipProvider>
+    )
+    expect(quotaHtml).toContain('查看槽位额度')
+  })
 })

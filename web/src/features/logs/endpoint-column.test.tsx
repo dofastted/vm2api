@@ -54,6 +54,11 @@ describe('「端点」 column spec', () => {
     })
   })
 
+  it('places 状态 right after 时间 so failures are visible at 1280px without horizontal scroll', () => {
+    expect(LOGS_COLUMN_ORDER[0]).toBe('time')
+    expect(LOGS_COLUMN_ORDER[1]).toBe('status')
+  })
+
   it('counts the endpoint column in the table min width', () => {
     expect(
       computeTableMinWidth(LOGS_COLUMN_ORDER) -
