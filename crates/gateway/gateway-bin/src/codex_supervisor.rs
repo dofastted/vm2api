@@ -1117,7 +1117,18 @@ impl CodexKernelSupervisor {
             .ensure_shared_codex_kernel(routing)
             .await
             .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
-        let mut env_generation = self.registered_generation(vm, routing).await?;
+        let register = async || {
+            self.upsert_shared_codex_account(vm, routing)
+                .await
+                .map_err(|_| {
+                    CodexKernelOpError::new(
+                        503,
+                        "codex_identity_sync_failed",
+                        "共享内核账户登记失败",
+                    )
+                })
+        };
+        let mut env_generation = register().await?;
         let path = format!(
             "/internal/v1/accounts/{}/credential",
             encode_path_segment(&vm_id)
@@ -1165,7 +1176,7 @@ impl CodexKernelSupervisor {
                         continue;
                     }
                     "account_generation_mismatch" => {
-                        env_generation = self.registered_generation(vm, routing).await?;
+                        env_generation = register().await?;
                         last = Some(err);
                         continue;
                     }
@@ -1173,10 +1184,7 @@ impl CodexKernelSupervisor {
                 }
             }
             if attempt == 0 && resp.status == 404 && err.code == "account_unknown" {
-                env_generation = self
-                    .upsert_shared_codex_account(vm, routing)
-                    .await
-                    .map_err(account_upsert_error)?;
+                env_generation = register().await?;
                 last = Some(err);
                 continue;
             }
@@ -1727,8 +1735,19 @@ impl CodexKernelSupervisor {
             .trim()
             .to_owned();
         let ps = self.per_slot_paths(&vm_id);
-        let identity = resolve_codex_identity(&self.project_root, vm, &ps.installation_id_path);
-        let device_id = identity.device_id;
+        let (device_id, telemetry_runtime) =
+            match gateway_upstream::resolve_codex_slot_identity(&self.project_root, &vm_id) {
+                Some(gateway_upstream::ResolvedCodexSlotIdentity {
+                    device_id: Some(id),
+                    telemetry_runtime,
+                    ..
+                }) => (id, telemetry_runtime),
+                _ => {
+                    let identity =
+                        resolve_codex_identity(&self.project_root, vm, &ps.installation_id_path);
+                    (identity.device_id, identity.telemetry_runtime)
+                }
+            };
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let env_generation = vm
             .get("slot_epoch")
@@ -1747,7 +1766,7 @@ impl CodexKernelSupervisor {
             json!(ps.cred_path.to_string_lossy()),
         );
         spec.insert("device_id".into(), json!(device_id));
-        if let Some(tr) = identity.telemetry_runtime {
+        if let Some(tr) = telemetry_runtime {
             spec.insert("telemetry_runtime".into(), tr);
         }
         spec.insert("proxy_url".into(), json!(proxy_url));
