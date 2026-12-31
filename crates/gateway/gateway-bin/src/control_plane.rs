@@ -750,7 +750,8 @@ impl ControlPlaneRuntime {
 
         // 7. P6Runtime + AccountQuotaBook (hydrated from PG) + Usage plane + PR #4294 Codex.
         let quota_flusher = QuotaFlusher::new(vm2_store.clone());
-        let account_quota_book = AccountQuotaBook::new(Some(quota_flusher.clone()));
+        let account_quota_book =
+            AccountQuotaBook::with_store(Some(quota_flusher.clone()), vm2_store.clone());
         hydrate_account_book(&vm2_store, &account_quota_book).await;
         let codex_cred = Arc::new(
             GatewaySlotCredRuntime::new(

@@ -1000,6 +1000,123 @@ def test_sync_payload_agy_check_only_exit_codes():
         assert run_check(manifest_future) == 1
 
 
+def test_kernel_driven_160_vs_161_upgrade_reuse_and_downgrade_protection():
+    """0.6.65 upgrades 1.6.0 -> 1.6.1 and keeps 1.6.1; 0.6.64 stays on 1.6.0 and rejects 1.6.1."""
+    pin_161, archive_161, raw_161, expected_161 = _agy_fixture("1.6.1")
+    pin_160, archive_160, raw_160, expected_160 = _agy_fixture("1.6.0")
+    assert raw_161 == expected_161 and raw_160 == expected_160
+    pubkey_bytes = b"test-pubkey-pem"
+    pubkey_pin = {"size": len(pubkey_bytes), "sha256": _sha256_hex(pubkey_bytes)}
+
+    def make_manifest(software_version, *, supports_161):
+        caps = ["agy_1_6_0_canonical_gate_v1", "rolling_spec_lock_v1"]
+        proto = {"agy_1_6_0_canonical_gate_v1": True, "min_agy_version": "1.6.0"}
+        agy_sha = pin_160["unpatched_sha256"]
+        if supports_161:
+            caps += ["agy_1_6_1_canonical_gate_v1", "native_office_documents_v1", "native_media_options_v1"]
+            proto.update({
+                "agy_1_6_1_canonical_gate_v1": True,
+                "native_office_documents_v1": True,
+                "native_media_options_v1": True,
+                "native_media_options_min_agy_version": "1.6.1",
+            })
+            agy_sha = pin_161["unpatched_sha256"]
+        return {
+            "family": "crag",
+            "encrypted": True,
+            "software_version": software_version,
+            "min_agy_version": "1.6.0",
+            "capabilities": caps,
+            "protocol_capabilities": proto,
+            "sha256": {
+                "craggemini": _sha256_hex(b"k-" + software_version.encode()),
+                "craggemini.payload.enc": _sha256_hex(b"e-" + software_version.encode()),
+                "libagy_bridge.so": _sha256_hex(b"b-" + software_version.encode()),
+                "crag-license-public.pem": _sha256_hex(pubkey_bytes),
+                "agy": agy_sha,
+            },
+        }
+
+    def fail_patch(_path):
+        raise AssertionError("stock 1.6.x must never be patched")
+
+    m64 = make_manifest("0.6.64", supports_161=False)
+    m65 = make_manifest("0.6.65", supports_161=True)
+
+    with _using_pins(pin_161, pin_160), tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        m64_path = root / "m64.json"
+        m65_path = root / "m65.json"
+        m64_path.write_text(json.dumps(m64), encoding="utf-8")
+        m65_path.write_text(json.dumps(m65), encoding="utf-8")
+        live_agy = root / "agy"
+
+        # 1. Fresh install on 0.6.64 -> installs 1.6.0 (never 1.6.1)
+        op64 = _FakeOpener({pin_160["url"]: archive_160})
+        res = impl.sync_payload_agy(live_agy, payload_manifest=m64_path, opener=op64, patch_agy=fail_patch)
+        assert res["ok"] and res["version"] == "1.6.0" and live_agy.read_bytes() == raw_160
+        assert op64.requests == [pin_160["url"]]
+
+        # 2. Re-check 0.6.64 with 1.6.0 -> reused untouched
+        before64 = live_agy.stat()
+        chk64 = impl.sync_payload_agy(live_agy, payload_manifest=m64_path, check_only=True)
+        assert chk64["ok"] is True and chk64["action"] == "reused" and chk64["version"] == "1.6.0"
+        res = impl.sync_payload_agy(live_agy, payload_manifest=m64_path, reuse_agy=live_agy, opener=_FakeOpener({}), patch_agy=fail_patch)
+        assert res["action"] == "reused" and live_agy.stat().st_ino == before64.st_ino
+
+        # 3. Upgrade 0.6.64 (1.6.0) -> 0.6.65 -> upgrades agy 1.6.0 -> 1.6.1
+        chk65 = impl.sync_payload_agy(live_agy, payload_manifest=m65_path, check_only=True)
+        assert chk65["ok"] is False and chk65["action"] == "needs_upgrade" and chk65["target_version"] == "1.6.1"
+        op65 = _FakeOpener({pin_161["url"]: archive_161})
+        res = impl.sync_payload_agy(live_agy, payload_manifest=m65_path, reuse_agy=live_agy, opener=op65, patch_agy=fail_patch)
+        assert res["ok"] and res["action"] == "upgraded" and res["previous_version"] == "1.6.0" and res["version"] == "1.6.1"
+        assert live_agy.read_bytes() == raw_161
+        assert op65.requests == [pin_161["url"]]
+
+        # 4. Re-check 0.6.65 with 1.6.1 -> reused untouched (never downgraded)
+        before65 = live_agy.stat()
+        chk65_ok = impl.sync_payload_agy(live_agy, payload_manifest=m65_path, check_only=True)
+        assert chk65_ok["ok"] is True and chk65_ok["action"] == "reused" and chk65_ok["version"] == "1.6.1"
+        res = impl.sync_payload_agy(live_agy, payload_manifest=m65_path, reuse_agy=live_agy, opener=_FakeOpener({}), patch_agy=fail_patch)
+        assert res["action"] == "reused" and live_agy.stat().st_ino == before65.st_ino
+
+        # 5. Pairing 1.6.1 with 0.6.64 (1.6.0-only): check fails, sync aligns back to 1.6.0, explicit 1.6.1 rejected
+        chk_mismatch = impl.sync_payload_agy(live_agy, payload_manifest=m64_path, check_only=True)
+        assert chk_mismatch["ok"] is False and chk_mismatch["target_version"] == "1.6.0"
+        try:
+            impl.sync_payload_agy(live_agy, payload_manifest=m64_path, version="1.6.1", opener=_FakeOpener({}))
+        except ValueError as err:
+            assert "1.6.0" in str(err), str(err)
+        else:
+            raise AssertionError("0.6.64 manifest accepted explicit agy 1.6.1")
+        op64_back = _FakeOpener({pin_160["url"]: archive_160})
+        res = impl.sync_payload_agy(live_agy, payload_manifest=m64_path, reuse_agy=live_agy, opener=op64_back, patch_agy=fail_patch)
+        assert res["ok"] and res["version"] == "1.6.0" and live_agy.read_bytes() == raw_160
+
+        # 6. prepare_remote_tag upgrading 0.6.64 (reuse 1.6.0) -> 0.6.65 installs 1.6.1 alongside 0.6.65
+        parent = root / "private"
+        parent.mkdir(mode=0o700)
+        os.chmod(parent, 0o700)
+        tag65 = "payload-2026.12.30-gemini-0.6.65"
+        rel65 = RELEASE_PREFIX + tag65
+        assets65 = {
+            f"{rel65}/crag-license-public.pem": pubkey_bytes,
+            f"{rel65}/manifest.json": json.dumps(m65).encode("utf-8"),
+            f"{rel65}/craggemini": b"k-0.6.65",
+            f"{rel65}/craggemini.payload.enc": b"e-0.6.65",
+            f"{rel65}/libagy_bridge.so": b"b-0.6.65",
+            pin_161["url"]: archive_161,
+        }
+        dest65 = parent / "staged-0665"
+        op_remote = _FakeOpener(assets65)
+        ver = impl.prepare_remote_tag(
+            dest65, tag65, pubkey_pin, reuse_agy=live_agy, opener=op_remote,
+            verify=lambda _s, _v: None, patch_agy=fail_patch,
+        )
+        assert ver == "0.6.65" and (dest65 / "agy").read_bytes() == raw_161
+        assert pin_161["url"] in op_remote.requests
+
+
 def load_tests(loader, tests, pattern):
     import unittest
 

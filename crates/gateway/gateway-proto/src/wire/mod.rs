@@ -8,12 +8,14 @@ pub mod openai_chat;
 pub mod openai_responses;
 
 use bytes::{Bytes, BytesMut};
+use flate2::read::DeflateDecoder;
 use gateway_ir::{
     CollectedFlatResponse, FlatBlock, FlatMedia, FlatStreamEvent, IrError, MediaKind, MediaSource,
     NormalizedFlatRequest, RoutingFacts, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value};
+use std::io::{Cursor, Read};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -109,8 +111,56 @@ pub trait InboundParser: Send + Sync {
 
 const INLINE_PDF_ITEM_LIMIT: usize = 20 * 1024 * 1024;
 const INLINE_PDF_TURN_LIMIT: usize = 30 * 1024 * 1024;
+const OFFICE_ZIP_EXPANSION_LIMIT: usize = 64 * 1024 * 1024;
+const OFFICE_ZIP_COMPRESSION_RATIO_LIMIT: usize = 100;
+const OFFICE_ZIP_RATIO_MIN_UNCOMPRESSED_SIZE: usize = 8 * 1024 * 1024;
 
-/// Converts a complete ACP/MCP resource block carrying an inline PDF into the canonical media form.
+const NATIVE_OFFICE_MIMES: &[&str] = &[
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+];
+
+fn normalized_mime(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or(mime).trim()
+}
+
+pub fn is_native_office_document_mime(mime: &str) -> bool {
+    let mime = normalized_mime(mime);
+    NATIVE_OFFICE_MIMES
+        .iter()
+        .any(|allowed| mime.eq_ignore_ascii_case(allowed))
+}
+
+fn is_legacy_office_mime(mime: &str) -> bool {
+    matches!(
+        normalized_mime(mime).to_ascii_lowercase().as_str(),
+        "application/msword"
+            | "application/vnd.ms-excel"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.ms-word"
+    )
+}
+
+fn is_macro_enabled_office_mime(mime: &str) -> bool {
+    normalized_mime(mime)
+        .to_ascii_lowercase()
+        .contains("macroenabled")
+}
+
+fn is_office_family_mime(mime: &str) -> bool {
+    let mime = normalized_mime(mime).to_ascii_lowercase();
+    is_native_office_document_mime(&mime)
+        || is_legacy_office_mime(&mime)
+        || is_macro_enabled_office_mime(&mime)
+        || mime.starts_with("application/vnd.oasis.opendocument.")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+}
+
+/// Converts a complete ACP/MCP resource block carrying inline document bytes into canonical media.
 /// Unknown or incomplete resource blocks remain available to the caller's protocol parser.
 pub(crate) fn parse_inline_document_resource(
     obj: &Map<String, Value>,
@@ -130,7 +180,7 @@ pub(crate) fn parse_inline_document_resource(
     let Some(mime) = mime else {
         return Ok(None);
     };
-    if !mime.eq_ignore_ascii_case("application/pdf") {
+    if !mime.eq_ignore_ascii_case("application/pdf") && !is_native_office_document_mime(mime) {
         return Ok(None);
     }
     let Some(blob) = resource.get("blob").and_then(Value::as_str) else {
@@ -157,9 +207,9 @@ pub(crate) fn parse_inline_document_resource(
                 })
             })
         });
-    Ok(Some(FlatMedia {
+    let mut media = FlatMedia {
         kind: MediaKind::Document,
-        media_type: "application/pdf".into(),
+        media_type: normalized_mime(mime).into(),
         source: MediaSource::Base64 {
             data: blob.to_owned(),
         },
@@ -169,34 +219,51 @@ pub(crate) fn parse_inline_document_resource(
         citations: None,
         video_metadata: None,
         media_resolution: None,
-    }))
+        media_options: None,
+    };
+    crate::wire::gemini::apply_part_media_options(&mut media, obj);
+    crate::wire::gemini::apply_part_media_options(&mut media, resource);
+    Ok(Some(media))
 }
 
-fn resource_link_points_to_pdf(obj: &Map<String, Value>) -> bool {
+fn resource_link_points_to_native_document(obj: &Map<String, Value>) -> bool {
     let mime = obj
         .get("mimeType")
         .or_else(|| obj.get("mime_type"))
         .and_then(Value::as_str)
         .map(str::trim);
-    if mime.is_some_and(|value| value.eq_ignore_ascii_case("application/pdf")) {
+    if mime.is_some_and(|value| {
+        value.eq_ignore_ascii_case("application/pdf")
+            || is_native_office_document_mime(value)
+            || is_office_family_mime(value)
+    }) {
         return true;
     }
     obj.get("uri")
         .and_then(Value::as_str)
         .map(str::trim)
         .and_then(|uri| uri.split(['?', '#']).next())
-        .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".pdf"))
+        .is_some_and(|uri| {
+            let uri = uri.to_ascii_lowercase();
+            [
+                ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".doc", ".xls", ".ppt",
+                ".docm", ".xlsm", ".pptm", ".dotx", ".dotm", ".xltx", ".xltm", ".potx", ".potm",
+                ".ppsx", ".ppsm", ".odg", ".odf", ".odm", ".ott", ".ots", ".otp", ".otg",
+            ]
+            .iter()
+            .any(|suffix| uri.ends_with(suffix))
+        })
 }
 
-/// Applies the strict inline-PDF rejection rules only to Gemini's native media path.
+/// Applies the strict native-document rejection rules only to Gemini's native media path.
 pub(crate) fn parse_gemini_inline_document_resource(
     obj: &Map<String, Value>,
 ) -> Result<Option<FlatMedia>, WireError> {
     match obj.get("type").and_then(Value::as_str) {
         Some("resource_link") => {
-            if resource_link_points_to_pdf(obj) {
+            if resource_link_points_to_native_document(obj) {
                 return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: PDF resource_link references are not supported"
+                    "unsupported_media_type: native document resource_link references are not supported"
                         .to_owned(),
                 ));
             }
@@ -215,18 +282,40 @@ pub(crate) fn parse_gemini_inline_document_resource(
             let Some(mime) = mime else {
                 if resource.contains_key("blob") {
                     return Err(WireError::InvalidRequest(
-                        "unsupported_media_type: inline PDF resource must declare mimeType"
+                        "unsupported_media_type: inline document resource must declare mimeType"
                             .to_owned(),
                     ));
                 }
                 return Ok(None);
             };
-            if !mime.eq_ignore_ascii_case("application/pdf") {
+            if !mime.eq_ignore_ascii_case("application/pdf")
+                && !is_native_office_document_mime(mime)
+                && !is_office_family_mime(mime)
+            {
                 return Ok(None);
             }
             if resource.get("blob").and_then(Value::as_str).is_none() {
                 return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: inline PDF resource must include blob".to_owned(),
+                    "unsupported_media_type: inline document resource must include blob".to_owned(),
+                ));
+            }
+            if is_legacy_office_mime(mime) {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: legacy Office formats are not supported".to_owned(),
+                ));
+            }
+            if is_macro_enabled_office_mime(mime) {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: macro-enabled Office formats are not supported"
+                        .to_owned(),
+                ));
+            }
+            if !mime.eq_ignore_ascii_case("application/pdf")
+                && !is_native_office_document_mime(mime)
+            {
+                return Err(WireError::InvalidRequest(
+                    "unsupported_media_type: this Office/OpenDocument MIME is not supported by the native document path; use DOCX, XLSX, PPTX, ODT, ODS, or ODP"
+                        .to_owned(),
                 ));
             }
             parse_inline_document_resource(obj)
@@ -242,6 +331,16 @@ fn is_pdf_media(media: &FlatMedia) -> bool {
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+}
+
+fn is_native_office_media(media: &FlatMedia) -> bool {
+    media.kind == MediaKind::Document && is_native_office_document_mime(media.media_type.as_str())
+}
+
+fn is_legacy_or_macro_office_media(media: &FlatMedia) -> bool {
+    media.kind == MediaKind::Document
+        && (is_legacy_office_mime(media.media_type.as_str())
+            || is_macro_enabled_office_mime(media.media_type.as_str()))
 }
 
 fn has_exact_pdf_encrypt_token(bytes: &[u8]) -> bool {
@@ -275,12 +374,399 @@ fn is_pdf_name_char(byte: u8) -> bool {
     )
 }
 
-/// Validates and compacts every inline Gemini PDF after protocol parsing, including attachments
-/// nested in tool results. The compacted base64 remains byte-identical after decoding upstream.
-pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<(), WireError> {
+fn zip_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    bytes
+        .get(offset..offset.checked_add(2)?)
+        .map(|value| u16::from_le_bytes([value[0], value[1]]))
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    bytes
+        .get(offset..offset.checked_add(4)?)
+        .map(|value| u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn zip_entry_path_is_safe(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = name.split('/').peekable();
+    while let Some(component) = components.next() {
+        let is_trailing_directory_marker = component.is_empty() && components.peek().is_none();
+        if (!is_trailing_directory_marker && component.is_empty())
+            || component == "."
+            || component == ".."
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_ascii_case_insensitive(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_ole2_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+}
+
+fn validate_office_zip(bytes: &[u8], mime: &str) -> Result<(), WireError> {
+    let invalid_zip = || {
+        WireError::InvalidRequest(
+            "unsupported_media_type: Office/OpenDocument container is corrupt or unsupported"
+                .to_owned(),
+        )
+    };
+    if bytes.len() < 22 {
+        return Err(invalid_zip());
+    }
+    let eocd_start = bytes.len().saturating_sub(65_557);
+    let eocd = (eocd_start..=bytes.len() - 22)
+        .rev()
+        .find(|offset| {
+            zip_u32(bytes, *offset) == Some(0x0605_4b50)
+                && zip_u16(bytes, *offset + 20)
+                    .and_then(|comment_len| offset.checked_add(22 + usize::from(comment_len)))
+                    == Some(bytes.len())
+        })
+        .ok_or_else(invalid_zip)?;
+    let entries = zip_u16(bytes, eocd + 10).ok_or_else(invalid_zip)?;
+    let entries_on_disk = zip_u16(bytes, eocd + 8).ok_or_else(invalid_zip)?;
+    let disk = zip_u16(bytes, eocd + 4).ok_or_else(invalid_zip)?;
+    let central_disk = zip_u16(bytes, eocd + 6).ok_or_else(invalid_zip)?;
+    let central_size = usize::try_from(zip_u32(bytes, eocd + 12).ok_or_else(invalid_zip)?)
+        .map_err(|_| invalid_zip())?;
+    let central_offset = usize::try_from(zip_u32(bytes, eocd + 16).ok_or_else(invalid_zip)?)
+        .map_err(|_| invalid_zip())?;
+    if disk != 0
+        || central_disk != 0
+        || entries != entries_on_disk
+        || entries == u16::MAX
+        || central_size == u32::MAX as usize
+        || central_offset == u32::MAX as usize
+        || central_offset.checked_add(central_size) != Some(eocd)
+    {
+        return Err(invalid_zip());
+    }
+    let mut central_cursor = central_offset;
+    let mut expanded_total = 0usize;
+    let mut saw_content_types = false;
+    let mut saw_manifest = false;
+    let mut saw_mimetype = false;
+    let mut content_types = Vec::new();
+    let mut manifest = Vec::new();
+    let is_odf = normalized_mime(mime)
+        .to_ascii_lowercase()
+        .starts_with("application/vnd.oasis.opendocument.");
+
+    for entry_index in 0..usize::from(entries) {
+        if zip_u32(bytes, central_cursor) != Some(0x0201_4b50) {
+            return Err(invalid_zip());
+        }
+        let flags = zip_u16(bytes, central_cursor + 8).ok_or_else(invalid_zip)?;
+        let method = zip_u16(bytes, central_cursor + 10).ok_or_else(invalid_zip)?;
+        let expected_crc = zip_u32(bytes, central_cursor + 16).ok_or_else(invalid_zip)?;
+        let compressed_size =
+            usize::try_from(zip_u32(bytes, central_cursor + 20).ok_or_else(invalid_zip)?)
+                .map_err(|_| invalid_zip())?;
+        let uncompressed_size =
+            usize::try_from(zip_u32(bytes, central_cursor + 24).ok_or_else(invalid_zip)?)
+                .map_err(|_| invalid_zip())?;
+        let name_len = usize::from(zip_u16(bytes, central_cursor + 28).ok_or_else(invalid_zip)?);
+        let extra_len = usize::from(zip_u16(bytes, central_cursor + 30).ok_or_else(invalid_zip)?);
+        let comment_len = usize::from(zip_u16(bytes, central_cursor + 32).ok_or_else(invalid_zip)?);
+        let local_offset =
+            usize::try_from(zip_u32(bytes, central_cursor + 42).ok_or_else(invalid_zip)?)
+                .map_err(|_| invalid_zip())?;
+        let central_end = central_cursor
+            .checked_add(46)
+            .and_then(|offset| offset.checked_add(name_len))
+            .and_then(|offset| offset.checked_add(extra_len))
+            .and_then(|offset| offset.checked_add(comment_len))
+            .ok_or_else(invalid_zip)?;
+        if central_end > eocd || flags & 1 != 0 || !matches!(method, 0 | 8) {
+            return Err(invalid_zip());
+        }
+        let name = bytes
+            .get(central_cursor + 46..central_cursor + 46 + name_len)
+            .ok_or_else(invalid_zip)?;
+        if !zip_entry_path_is_safe(name) {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: Office/OpenDocument archive contains an unsafe path"
+                    .to_owned(),
+            ));
+        }
+        if uncompressed_size > OFFICE_ZIP_EXPANSION_LIMIT
+            || (compressed_size == 0 && uncompressed_size > 0)
+            || (compressed_size > 0
+                && uncompressed_size >= OFFICE_ZIP_RATIO_MIN_UNCOMPRESSED_SIZE
+                && uncompressed_size
+                    > compressed_size.saturating_mul(OFFICE_ZIP_COMPRESSION_RATIO_LIMIT))
+            || expanded_total.saturating_add(uncompressed_size) > OFFICE_ZIP_EXPANSION_LIMIT
+        {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: Office/OpenDocument archive exceeds expansion limits"
+                    .to_owned(),
+            ));
+        }
+        let local_name_len =
+            usize::from(zip_u16(bytes, local_offset + 26).ok_or_else(invalid_zip)?);
+        let local_extra_len =
+            usize::from(zip_u16(bytes, local_offset + 28).ok_or_else(invalid_zip)?);
+        let local_flags = zip_u16(bytes, local_offset + 6).ok_or_else(invalid_zip)?;
+        let local_crc = zip_u32(bytes, local_offset + 14).ok_or_else(invalid_zip)?;
+        let local_compressed_size = zip_u32(bytes, local_offset + 18).ok_or_else(invalid_zip)?;
+        let local_uncompressed_size = zip_u32(bytes, local_offset + 22).ok_or_else(invalid_zip)?;
+        if zip_u32(bytes, local_offset) != Some(0x0403_4b50)
+            || local_flags & 1 != 0
+            || local_flags != flags
+            || zip_u16(bytes, local_offset + 8).ok_or_else(invalid_zip)? != method
+            || bytes.get(local_offset + 30..local_offset + 30 + local_name_len) != Some(name)
+            || (local_flags & 0x08 == 0
+                && (local_crc != expected_crc
+                    || local_compressed_size != u32::try_from(compressed_size).unwrap_or(u32::MAX)
+                    || local_uncompressed_size
+                        != u32::try_from(uncompressed_size).unwrap_or(u32::MAX)))
+        {
+            return Err(invalid_zip());
+        }
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|offset| offset.checked_add(local_name_len))
+            .and_then(|offset| offset.checked_add(local_extra_len))
+            .ok_or_else(invalid_zip)?;
+        let data_end = data_start
+            .checked_add(compressed_size)
+            .ok_or_else(invalid_zip)?;
+        let compressed = bytes.get(data_start..data_end).ok_or_else(invalid_zip)?;
+        let mut decoded = Vec::with_capacity(uncompressed_size.min(8192));
+        match method {
+            0 => decoded.extend_from_slice(compressed),
+            8 => {
+                let mut decoder = DeflateDecoder::new(Cursor::new(compressed));
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let read = decoder.read(&mut chunk).map_err(|_| invalid_zip())?;
+                    if read == 0 {
+                        break;
+                    }
+                    if decoded.len().saturating_add(read) > OFFICE_ZIP_EXPANSION_LIMIT
+                        || expanded_total
+                            .saturating_add(decoded.len())
+                            .saturating_add(read)
+                            > OFFICE_ZIP_EXPANSION_LIMIT
+                    {
+                        return Err(WireError::InvalidRequest(
+                            "unsupported_media_type: Office/OpenDocument archive exceeds expansion limits"
+                                .to_owned(),
+                        ));
+                    }
+                    decoded.extend_from_slice(&chunk[..read]);
+                }
+            }
+            _ => unreachable!(),
+        }
+        if decoded.len() != uncompressed_size || crc32(&decoded) != expected_crc {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: Office/OpenDocument archive CRC or header mismatch"
+                    .to_owned(),
+            ));
+        }
+        let name_string = std::str::from_utf8(name).map_err(|_| invalid_zip())?;
+        let name_lower = name_string.to_ascii_lowercase();
+        if name_lower.ends_with("vbaproject.bin")
+            || name_lower.contains("/basic/")
+            || name_lower.contains("/scripts/")
+            || name_lower.starts_with("basic/")
+            || name_lower.starts_with("scripts/")
+        {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: macro-enabled Office/OpenDocument files are not supported"
+                    .to_owned(),
+            ));
+        }
+        if name_string == "[Content_Types].xml" {
+            saw_content_types = true;
+            content_types = decoded.clone();
+        }
+        if name_string == "META-INF/manifest.xml" {
+            saw_manifest = true;
+            manifest = decoded.clone();
+        }
+        if name_string == "mimetype" {
+            if entry_index != 0 || method != 0 || decoded != normalized_mime(mime).as_bytes() {
+                return Err(invalid_zip());
+            }
+            saw_mimetype = true;
+        }
+        expanded_total = expanded_total.saturating_add(decoded.len());
+        central_cursor = central_end;
+    }
+    if central_cursor != eocd {
+        return Err(invalid_zip());
+    }
+    if is_odf {
+        if !saw_mimetype
+            || !saw_manifest
+            || contains_ascii_case_insensitive(&manifest, b"encryption-data")
+        {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: encrypted or malformed OpenDocument files are not supported"
+                    .to_owned(),
+            ));
+        }
+    } else if !saw_content_types {
+        return Err(invalid_zip());
+    }
+    if contains_ascii_case_insensitive(&content_types, b"macroenabled")
+        || contains_ascii_case_insensitive(&content_types, b"vbaproject")
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: macro-enabled Office files are not supported".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_inline_media(media: &mut FlatMedia, total: &mut usize) -> Result<(), WireError> {
     use base64::Engine;
 
+    let mime = normalized_mime(media.media_type.as_str());
+    let is_pdf = is_pdf_media(media);
+    let is_office = is_native_office_media(media);
+    if is_legacy_or_macro_office_media(media) {
+        return Err(WireError::InvalidRequest(
+            if is_macro_enabled_office_mime(mime) {
+                "unsupported_media_type: macro-enabled Office formats are not supported".to_owned()
+            } else {
+                "unsupported_media_type: legacy Office formats are not supported".to_owned()
+            },
+        ));
+    }
+    if !is_pdf && !is_office {
+        return Ok(());
+    }
+    let MediaSource::Base64 { data } = &mut media.source else {
+        return Ok(());
+    };
     const MAX_ENCODED_ITEM_LEN: usize = INLINE_PDF_ITEM_LIMIT.div_ceil(3) * 4;
+    let has_ascii_whitespace = data.bytes().any(|byte| byte.is_ascii_whitespace());
+    let compact = has_ascii_whitespace.then(|| {
+        data.bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .map(char::from)
+            .collect::<String>()
+    });
+    let encoded = compact.as_deref().unwrap_or(data.as_str());
+    if encoded.len() > MAX_ENCODED_ITEM_LEN {
+        return Err(WireError::InvalidRequest(format!(
+            "unsupported_media_type: {} exceeds the 20 MiB per-item limit",
+            if is_pdf {
+                "PDF"
+            } else {
+                "Office/OpenDocument document"
+            }
+        )));
+    }
+    if encoded.is_empty()
+        || encoded.len() % 4 != 0
+        || encoded.bytes().any(|byte| {
+            !matches!(
+                byte,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'='
+            )
+        })
+    {
+        return Err(WireError::InvalidRequest(format!(
+            "unsupported_media_type: {} data must be standard base64",
+            if is_pdf {
+                "PDF"
+            } else {
+                "Office/OpenDocument document"
+            }
+        )));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| {
+            WireError::InvalidRequest(format!(
+                "unsupported_media_type: {} data must be standard base64",
+                if is_pdf {
+                    "PDF"
+                } else {
+                    "Office/OpenDocument document"
+                }
+            ))
+        })?;
+    if decoded.len() > INLINE_PDF_ITEM_LIMIT {
+        return Err(WireError::InvalidRequest(format!(
+            "unsupported_media_type: {} exceeds the 20 MiB per-item limit",
+            if is_pdf {
+                "PDF"
+            } else {
+                "Office/OpenDocument document"
+            }
+        )));
+    }
+    *total = total.saturating_add(decoded.len());
+    if *total > INLINE_PDF_TURN_LIMIT {
+        return Err(WireError::InvalidRequest(if is_pdf {
+            "unsupported_media_type: PDFs exceed the 30 MiB per-turn limit".to_owned()
+        } else {
+            "unsupported_media_type: documents exceed the 30 MiB per-turn limit".to_owned()
+        }));
+    }
+    if is_pdf {
+        let trimmed_end = decoded
+            .iter()
+            .rposition(|byte| !byte.is_ascii_whitespace())
+            .map_or(0, |idx| idx + 1);
+        if !decoded.starts_with(b"%PDF-") || !decoded[..trimmed_end].ends_with(b"%%EOF") {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: PDF must have a %PDF- header and %%EOF trailer".to_owned(),
+            ));
+        }
+        if has_exact_pdf_encrypt_token(&decoded) {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: encrypted PDF documents are not supported".to_owned(),
+            ));
+        }
+    } else {
+        if is_ole2_container(&decoded) {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: encrypted or legacy Office containers are not supported"
+                    .to_owned(),
+            ));
+        }
+        validate_office_zip(&decoded, mime)?;
+    }
+    if let Some(compact) = compact {
+        *data = compact;
+    }
+    Ok(())
+}
+
+/// Validates and compacts every inline Gemini native document after protocol parsing, including
+/// attachments nested in tool results. The compacted base64 remains byte-identical after decoding.
+pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<(), WireError> {
     let mut total = 0usize;
     for item in &mut req.items {
         let attachments = match &mut item.block {
@@ -289,79 +775,7 @@ pub fn validate_inline_pdf_request(req: &mut NormalizedFlatRequest) -> Result<()
             _ => continue,
         };
         for media in attachments {
-            if !is_pdf_media(media) {
-                continue;
-            }
-            let MediaSource::Base64 { data } = &mut media.source else {
-                continue;
-            };
-            let has_ascii_whitespace = data.bytes().any(|byte| byte.is_ascii_whitespace());
-            let compact = has_ascii_whitespace.then(|| {
-                data.bytes()
-                    .filter(|byte| !byte.is_ascii_whitespace())
-                    .map(char::from)
-                    .collect::<String>()
-            });
-            let encoded = compact.as_deref().unwrap_or(data.as_str());
-            if encoded.len() > MAX_ENCODED_ITEM_LEN {
-                return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: PDF exceeds the 20 MiB per-item limit".to_owned(),
-                ));
-            }
-            if encoded.is_empty()
-                || encoded.len() % 4 != 0
-                || encoded.bytes().any(|byte| {
-                    !matches!(
-                        byte,
-                        b'A'..=b'Z'
-                            | b'a'..=b'z'
-                            | b'0'..=b'9'
-                            | b'+'
-                            | b'/'
-                            | b'='
-                    )
-                })
-            {
-                return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: PDF data must be standard base64".to_owned(),
-                ));
-            }
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| {
-                    WireError::InvalidRequest(
-                        "unsupported_media_type: PDF data must be standard base64".to_owned(),
-                    )
-                })?;
-            if decoded.len() > INLINE_PDF_ITEM_LIMIT {
-                return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: PDF exceeds the 20 MiB per-item limit".to_owned(),
-                ));
-            }
-            total = total.saturating_add(decoded.len());
-            if total > INLINE_PDF_TURN_LIMIT {
-                return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: PDFs exceed the 30 MiB per-turn limit".to_owned(),
-                ));
-            }
-            let trimmed_end = decoded
-                .iter()
-                .rposition(|byte| !byte.is_ascii_whitespace())
-                .map_or(0, |idx| idx + 1);
-            if !decoded.starts_with(b"%PDF-") || !decoded[..trimmed_end].ends_with(b"%%EOF") {
-                return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: PDF must have a %PDF- header and %%EOF trailer"
-                        .to_owned(),
-                ));
-            }
-            if has_exact_pdf_encrypt_token(&decoded) {
-                return Err(WireError::InvalidRequest(
-                    "unsupported_media_type: encrypted PDF documents are not supported".to_owned(),
-                ));
-            }
-            if let Some(compact) = compact {
-                *data = compact;
-            }
+            validate_inline_media(media, &mut total)?;
         }
     }
     Ok(())
@@ -402,6 +816,86 @@ pub fn request_has_non_inline_pdf(req: &NormalizedFlatRequest) -> bool {
         };
         attachments.iter().any(|media| {
             is_pdf_media(media) && !matches!(&media.source, MediaSource::Base64 { .. })
+        })
+    })
+}
+
+/// Returns whether a normalized request contains an inline Office/OpenDocument item.
+pub fn request_has_inline_office_documents(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            is_native_office_media(media) && matches!(&media.source, MediaSource::Base64 { .. })
+        })
+    })
+}
+
+/// Returns whether a normalized request contains any Office/OpenDocument item.
+pub fn request_has_office_documents(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(is_native_office_media)
+    })
+}
+
+/// Returns whether a normalized request contains a non-inline Office/OpenDocument reference.
+pub fn request_has_non_inline_office_documents(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            is_native_office_media(media) && !matches!(&media.source, MediaSource::Base64 { .. })
+        })
+    })
+}
+
+/// Returns whether a request contains any explicit part-level agy media option.
+///
+/// This predicate controls capability negotiation. The document and spreadsheet subset has a
+/// separate gate because older workers must reject those fields instead of silently dropping them.
+pub fn request_has_native_media_options(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            media.video_metadata.is_some()
+                || media.media_resolution.is_some()
+                || media.media_options.as_ref().is_some_and(|options| {
+                    options.document_metadata.is_some()
+                        || options.spreadsheet_metadata.is_some()
+                        || options.audio_metadata.is_some()
+                        || options.media_processing.is_some()
+                })
+        })
+    })
+}
+
+/// Returns whether a request contains the agy 1.6.1 document or spreadsheet metadata fields.
+pub fn request_has_native_document_options(req: &NormalizedFlatRequest) -> bool {
+    req.items.iter().any(|item| {
+        let attachments = match &item.block {
+            FlatBlock::Media(media) => std::slice::from_ref(media),
+            FlatBlock::ToolResult { attachments, .. } => attachments.as_slice(),
+            _ => return false,
+        };
+        attachments.iter().any(|media| {
+            media.media_options.as_ref().is_some_and(|options| {
+                options.document_metadata.is_some() || options.spreadsheet_metadata.is_some()
+            })
         })
     })
 }

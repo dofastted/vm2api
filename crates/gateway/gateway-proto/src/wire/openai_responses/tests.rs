@@ -760,6 +760,7 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             },
         },
         FlatStreamEvent::Usage(FlatUsage {

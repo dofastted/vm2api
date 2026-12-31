@@ -73,6 +73,9 @@ pub struct AdmissionTicket {
     pub session_key: ScopedSessionKey,
     pub continuing_node: Option<NodeKey>,
     pub own_continuing_node: Option<NodeKey>,
+    /// `stood_in` flag of the session's own live L1 stick (`own_continuing_node`), preserved when
+    /// a queued ticket wakes on its own pinned home node instead of inheriting `preserve_machine_home`.
+    pub own_stick_stood_in: bool,
     /// When set (`wait_single_node`), only accepts a handoff from this exact node.
     pub only_node: Option<NodeKey>,
     pub machine_home_key: Option<NodeKey>,

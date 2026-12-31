@@ -646,11 +646,30 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         && at(profile, "account_uuid") == at(c, "account_uuid")
         && at(profile, "org_uuid") == at(c, "org_uuid")
     {
-        json!({
-            "subscription_type": at(profile, "subscription_type").cloned(),
-            "rate_limit_tier": at(profile, "rate_limit_tier").cloned(),
-            "seat_tier": at(profile, "seat_tier").cloned(),
-        })
+        let mut obj = Map::new();
+        obj.insert(
+            "subscription_type".into(),
+            at(profile, "subscription_type")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "rate_limit_tier".into(),
+            at(profile, "rate_limit_tier")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "seat_tier".into(),
+            at(profile, "seat_tier").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(org_role) = at(profile, "organization_role")
+            .or_else(|| at(c, "organization_role"))
+            .filter(|v| truthy(Some(v)))
+        {
+            obj.insert("organization_role".into(), org_role.clone());
+        }
+        Value::Object(obj)
     } else {
         Value::Null
     };

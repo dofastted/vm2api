@@ -1,10 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type {
-  JevInterceptConfig,
-  RefusalGuardConfig,
-  RiskAuditPolicy,
-} from '@/types/panel-routing'
+import type { RefusalGuardConfig, RiskAuditPolicy } from '@/types/panel-routing'
 import { ArrowRight, Info } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -13,7 +9,6 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { JumpBar } from '@/features/mobile/jump-bar'
 import { SaveBar } from '@/features/settings/save-bar'
@@ -22,7 +17,7 @@ import { Fold, Group, Panel, ToggleItem, ToggleList } from './blocks'
 import { DistillSettings } from './distill-settings'
 import { HardRegexSettings } from './hard-regex-settings'
 import { JevUsagePanel } from './jev-usage'
-import type { PolicySection } from './model'
+import { type PolicySection } from './model'
 import { ModelSettings } from './model-settings'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { RiskPolicyForm } from './risk-policy-form'
@@ -96,9 +91,8 @@ export function RiskPolicyView({
   const [scopeDirty, setScopeDirty] = useState(false)
   const [distillDirty, setDistillDirty] = useState(false)
   const [regexDirty, setRegexDirty] = useState(false)
-  const [tier3CoreDirty, setTier3CoreDirty] = useState(false)
   const [routingDirty, setRoutingDirty] = useState(false)
-  const [jevAdvancedDirty, setJevAdvancedDirty] = useState(false)
+  const [jevDirty, setJevDirty] = useState(false)
 
   const anyDirty =
     tier1PolicyDirty ||
@@ -107,9 +101,8 @@ export function RiskPolicyView({
     scopeDirty ||
     distillDirty ||
     regexDirty ||
-    tier3CoreDirty ||
     routingDirty ||
-    jevAdvancedDirty
+    jevDirty
 
   useEffect(() => onDirtyChange(anyDirty), [anyDirty, onDirtyChange])
 
@@ -141,9 +134,8 @@ export function RiskPolicyView({
       </div>
       <div id='jump-tier3'>
         <Tier3Section
-          onTier3CoreDirty={setTier3CoreDirty}
           onRoutingDirty={setRoutingDirty}
-          onJevAdvancedDirty={setJevAdvancedDirty}
+          onJevDirty={setJevDirty}
         />
       </div>
     </div>
@@ -1036,95 +1028,16 @@ function HardRuleTile({
   )
 }
 
-type Tier3CoreDraft = {
-  enabled: boolean
-  base_url: string
-  model: string
-  safety_threshold: number
-  safety_instruction: string
-}
-
-function tier3DraftOf(data: JevInterceptConfig): Tier3CoreDraft {
-  return {
-    enabled: data.enabled,
-    base_url: data.base_url || '',
-    model: data.model || '',
-    safety_threshold: data.safety_threshold ?? 0.5,
-    safety_instruction: data.safety_instruction || '',
-  }
-}
-
 function Tier3Section({
-  onTier3CoreDirty,
   onRoutingDirty,
-  onJevAdvancedDirty,
+  onJevDirty,
 }: {
-  onTier3CoreDirty: (dirty: boolean) => void
   onRoutingDirty: (dirty: boolean) => void
-  onJevAdvancedDirty: (dirty: boolean) => void
+  onJevDirty: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
   const jev = useQuery(jevInterceptQueryOptions())
   const guards = useQuery(refusalGuardsQueryOptions())
-
-  const [draft, setDraft] = useState<Tier3CoreDraft | null>(null)
-  const [syncedSig, setSyncedSig] = useState('')
-
-  useEffect(() => {
-    if (!jev.data) return
-    const next = tier3DraftOf(jev.data)
-    const sig = JSON.stringify(next)
-    if (!draft || sig !== syncedSig) {
-      setDraft(next)
-      setSyncedSig(sig)
-    }
-  }, [jev.data, draft, syncedSig])
-
-  const saved = jev.data ? tier3DraftOf(jev.data) : null
-  const dirty =
-    !!draft && !!saved && JSON.stringify(draft) !== JSON.stringify(saved)
-  useEffect(() => onTier3CoreDirty(dirty), [dirty, onTier3CoreDirty])
-
-  const saveCore = useMutation({
-    mutationFn: () => {
-      if (!jev.data || !draft) throw new Error('没有可保存的配置')
-      const nextBase = draft.base_url.trim()
-      const body: Record<string, unknown> = {
-        enabled: draft.enabled,
-        base_url: nextBase,
-        model: draft.model.trim(),
-        safety_threshold: Number(draft.safety_threshold ?? 0.5),
-        safety_instruction: draft.safety_instruction,
-      }
-      const existingEndpoints = jev.data.endpoints ?? []
-      if (!nextBase) {
-        body.endpoints = []
-        body.api_keys = []
-      } else if (
-        existingEndpoints.length > 0 &&
-        existingEndpoints[0]?.base_url !== nextBase
-      ) {
-        body.endpoints = existingEndpoints.map((ep, index) => ({
-          base_url: index === 0 ? nextBase : ep.base_url,
-          from_base_url: ep.base_url,
-          append: true,
-          api_keys: [],
-        }))
-      }
-      return api<JevInterceptConfig>('/api/panel/jev-intercept', {
-        method: 'PUT',
-        body: JSON.stringify(body),
-      })
-    },
-    onSuccess: (data) => {
-      toast.success('已保存 Tier 3 JEV 核心配置')
-      const next = tier3DraftOf(data)
-      setDraft(next)
-      setSyncedSig(JSON.stringify(next))
-      qc.setQueryData(jevInterceptQueryOptions().queryKey, data)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
 
   const saveRouting = useMutation({
     mutationFn: (risk_audit: RiskAuditPolicy) =>
@@ -1139,8 +1052,8 @@ function Tier3Section({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const jevEnabled = draft?.enabled ?? jev.data?.enabled
-  const baseEmpty = !(draft?.base_url ?? jev.data?.base_url ?? '').trim()
+  const jevEnabled = jev.data?.enabled
+  const baseEmpty = !(jev.data?.base_url ?? '').trim()
   const tone =
     jevEnabled && baseEmpty && !jev.isError
       ? STATE_TONE.unset
@@ -1153,115 +1066,19 @@ function Tier3Section({
       action={<StatusMark tone={tone} />}
     >
       <div className='space-y-6 p-4'>
-        {jev.error ? (
-          <p className='text-sm text-destructive' role='alert'>
-            {jev.error.message}
-          </p>
-        ) : !draft ? (
-          <div className='h-36 animate-pulse bg-muted/40' aria-busy='true' />
-        ) : (
-          <div className='space-y-4'>
-            <ToggleList>
-              <ToggleItem
-                label='启用 JEV 决策模型'
-                desc='未配置接口地址时自动跳过。低于安全阈值触发拦截；命中边缘分差按下方目标降级出站。'
-              >
-                <Switch
-                  checked={draft.enabled}
-                  disabled={saveCore.isPending}
-                  onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
-                />
-              </ToggleItem>
-            </ToggleList>
+        <p className='flex items-start gap-2 rounded-lg border border-select-border/40 bg-select-surface/60 px-3 py-2 text-xs text-foreground'>
+          <Info
+            className='mt-0.5 size-3.5 shrink-0 text-select-fg'
+            aria-hidden='true'
+          />
+          <span>
+            送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
+            <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
+            <strong>8,000 tokens</strong>，优先保留最新一轮。
+          </span>
+        </p>
 
-            <p className='flex items-start gap-2 rounded-lg border border-select-border/40 bg-select-surface/60 px-3 py-2 text-xs text-foreground'>
-              <Info
-                className='mt-0.5 size-3.5 shrink-0 text-select-fg'
-                aria-hidden='true'
-              />
-              <span>
-                送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
-                <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
-                <strong>8,000 tokens</strong>，优先保留最新一轮。
-              </span>
-            </p>
-
-            <div className='grid gap-3 sm:grid-cols-3'>
-              <div className='space-y-1.5 sm:col-span-2'>
-                <Label htmlFor='tier3-base-url'>JEV 主接口地址</Label>
-                <div className='flex gap-2'>
-                  <Input
-                    id='tier3-base-url'
-                    className='font-mono text-xs'
-                    value={draft.base_url}
-                    placeholder='https://api.typesafe.ai'
-                    onChange={(e) =>
-                      setDraft({ ...draft, base_url: e.target.value })
-                    }
-                  />
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='outline'
-                    onClick={() =>
-                      setDraft({
-                        ...draft,
-                        base_url: 'https://api.typesafe.ai',
-                      })
-                    }
-                  >
-                    默认
-                  </Button>
-                </div>
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='tier3-model'>模型</Label>
-                <Input
-                  id='tier3-model'
-                  className='font-mono text-xs'
-                  value={draft.model}
-                  placeholder='jev-latest'
-                  onChange={(e) =>
-                    setDraft({ ...draft, model: e.target.value })
-                  }
-                />
-              </div>
-            </div>
-
-            <div className='grid gap-3 sm:grid-cols-[10rem_minmax(0,1fr)]'>
-              <div className='space-y-1.5'>
-                <Label htmlFor='tier3-threshold'>安全阈值 (0–1)</Label>
-                <Input
-                  id='tier3-threshold'
-                  type='number'
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  className='tabular-nums'
-                  value={draft.safety_threshold}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      safety_threshold: Number(e.target.value),
-                    })
-                  }
-                />
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='tier3-instruction'>简短自定义审核提示词</Label>
-                <Textarea
-                  id='tier3-instruction'
-                  rows={2}
-                  value={draft.safety_instruction}
-                  placeholder='留空则仅使用内置题库；填写后会额外附带该审核要求。'
-                  onChange={(e) =>
-                    setDraft({ ...draft, safety_instruction: e.target.value })
-                  }
-                />
-              </div>
-            </div>
-          </div>
-        )}
+        <ModelSettings onDirtyChange={onJevDirty} />
 
         {guards.data ? (
           <Group
@@ -1279,21 +1096,7 @@ function Tier3Section({
           </Group>
         ) : null}
 
-        <div className='space-y-3'>
-          <Fold title='高级：多节点 Key 健康、前置小模型预筛与题库管理'>
-            <ModelSettings onDirtyChange={onJevAdvancedDirty} />
-          </Fold>
-          <JevUsagePanel />
-        </div>
-
-        {dirty && saved ? (
-          <SaveBar
-            saving={saveCore.isPending}
-            summary='Tier 3 JEV 核心配置有未保存修改'
-            onSave={() => saveCore.mutate()}
-            onDiscard={() => setDraft(saved)}
-          />
-        ) : null}
+        <JevUsagePanel />
       </div>
     </Panel>
   )

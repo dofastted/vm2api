@@ -2132,6 +2132,104 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_native_pdf_runtime_ready.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.native_pdf_runtime_ready));
 
+    let cap_list_has_native_office_documents = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().filter_map(Value::as_str).any(|s| {
+                matches!(
+                    s.trim(),
+                    "native_office_documents_v1" | "supports_office_documents"
+                )
+            })
+        });
+    let native_office_documents = caps_obj
+        .as_ref()
+        .and_then(|c| {
+            c.get("native_office_documents_v1")
+                .or_else(|| c.get("supports_office_documents"))
+        })
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_office_documents_v1")
+                .or_else(|| routing_raw.get("supports_office_documents"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_office_documents.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_office_documents_v1));
+
+    let cap_list_has_native_office_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_office_documents_runtime_ready")
+        });
+    let native_office_documents_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_office_documents_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_office_documents_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_office_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_office_documents_runtime_ready));
+
+    let cap_list_has_native_media_options = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().filter_map(Value::as_str).any(|s| {
+                matches!(
+                    s.trim(),
+                    "native_media_options_v1" | "supports_media_options"
+                )
+            })
+        });
+    let native_media_options = caps_obj
+        .as_ref()
+        .and_then(|c| {
+            c.get("native_media_options_v1")
+                .or_else(|| c.get("supports_media_options"))
+        })
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_media_options_v1")
+                .or_else(|| routing_raw.get("supports_media_options"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_media_options.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_media_options_v1));
+
+    let cap_list_has_native_media_options_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_media_options_runtime_ready")
+        });
+    let native_media_options_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_media_options_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_media_options_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_media_options_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_media_options_runtime_ready));
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2152,6 +2250,54 @@ pub(super) fn populate_acp_extra_fields(
         extra.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
+    }
+    if let Some(supported) = native_office_documents {
+        extra.insert(
+            "native_office_documents_v1".to_owned(),
+            Value::Bool(supported),
+        );
+        extra.insert(
+            "supports_office_documents".to_owned(),
+            Value::Bool(supported),
+        );
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert(
+            "native_office_documents_v1".to_owned(),
+            Value::Bool(supported),
+        );
+        map.insert(
+            "supports_office_documents".to_owned(),
+            Value::Bool(supported),
+        );
+    }
+    if let Some(ready) = native_office_documents_runtime_ready {
+        extra.insert(
+            "native_office_documents_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert(
+            "native_office_documents_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+    }
+    if let Some(supported) = native_media_options {
+        extra.insert("native_media_options_v1".to_owned(), Value::Bool(supported));
+        extra.insert("supports_media_options".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_media_options_v1".to_owned(), Value::Bool(supported));
+        map.insert("supports_media_options".to_owned(), Value::Bool(supported));
+    }
+    if let Some(ready) = native_media_options_runtime_ready {
+        extra.insert(
+            "native_media_options_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert(
+            "native_media_options_runtime_ready".to_owned(),
+            Value::Bool(ready),
+        );
     }
     if let Some(caps) = merged_caps {
         extra.insert(

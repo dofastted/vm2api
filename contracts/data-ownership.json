@@ -112,6 +112,11 @@
     "rust"
    ]
   },
+  "credential_window_summaries": {
+   "writers": [
+    "rust"
+   ]
+  },
   "evidence_files": {
    "writers": [
     "rust"

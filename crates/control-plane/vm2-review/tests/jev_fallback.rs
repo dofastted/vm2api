@@ -115,7 +115,13 @@ impl JudgeTransport for SafePrimaryTransport {
             })
             .collect();
         let body = serde_json::to_vec(&serde_json::json!({ "answers": answers })).unwrap();
-        Box::pin(async move { Ok(JudgeReply::Ok { status: 200, body }) })
+        Box::pin(async move {
+            Ok(JudgeReply::Ok {
+                status: 200,
+                body,
+                request_id: None,
+            })
+        })
     }
 }
 
@@ -167,6 +173,7 @@ async fn primary_down_triggers_deepseek_fallback_block_and_caches_replay() {
         Ok(JudgeReply::Ok {
             status: 200,
             body: serde_json::to_vec(&ds_block).unwrap(),
+            request_id: None,
         }),
     ]));
     let sink = Arc::new(RecordingSink::default());
@@ -319,6 +326,7 @@ fn benign() -> Result<JudgeReply, JudgeFailure> {
     Ok(JudgeReply::Ok {
         status: 200,
         body: serde_json::to_vec(&body).unwrap(),
+        request_id: None,
     })
 }
 
@@ -461,6 +469,7 @@ async fn other_failures_do_not_try_another_key() {
         Ok(JudgeReply::Ok {
             status: 200,
             body: b"not json".to_vec(),
+            request_id: None,
         }),
     ];
     for failure in failures {

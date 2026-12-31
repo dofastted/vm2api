@@ -1868,9 +1868,14 @@ pub(crate) async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         );
     }
 
-    // The panel's model switch (`gemini-nano-banana-3` is off by default) covers conversations only:
+    // The panel's model switch (with `gemini-nano-banana-3` turned off) covers conversations only:
     // direct image requests keep working with that model and with no model at all.
-    let policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+    let mut policy = vm2_catalog::gemini_policy::policy::ModelPolicy::seed();
+    for row in &mut policy.rows {
+        if row.id == "gemini-nano-banana-3" {
+            row.enabled = false;
+        }
+    }
     let switch = Arc::new(move |model: &str| {
         vm2_catalog::gemini_policy::catalog::gemini_model_switch(&policy, model, None)
             == Some(false)

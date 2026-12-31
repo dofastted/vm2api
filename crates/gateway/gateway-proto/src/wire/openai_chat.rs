@@ -1355,6 +1355,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
             }
             if let Some((mime, data)) = split_data_url(raw_url) {
@@ -1368,6 +1369,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 })
             } else {
                 Some(FlatMedia {
@@ -1382,6 +1384,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 })
             }
         }
@@ -1452,6 +1455,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 });
             }
             let raw_data = fobj.get("file_data").and_then(Value::as_str)?.trim();
@@ -1477,6 +1481,7 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             })
         }
         _ => None,
@@ -1578,7 +1583,8 @@ fn parse_chat_user_content(
                     "image_url" | "input_image" | "input_audio" | "audio" | "audio_url"
                     | "video_url" | "file" => {
                         validate_chat_media_part(pobj)?;
-                        if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                        if let Some(mut media) = parse_chat_media_part(ptype, pobj) {
+                            crate::wire::gemini::apply_part_media_options(&mut media, pobj);
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role: FlatRole::User,
@@ -1659,7 +1665,8 @@ fn extract_chat_tool_result_content(
                     }
                 } else {
                     validate_chat_media_part(pobj)?;
-                    if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                    if let Some(mut media) = parse_chat_media_part(ptype, pobj) {
+                        crate::wire::gemini::apply_part_media_options(&mut media, pobj);
                         attachments.push(media);
                     } else if matches!(ptype, "resource" | "resource_link") {
                         if let Some(media) = parse_inline_document_resource(pobj)? {
@@ -3219,6 +3226,7 @@ mod tests {
                     citations: None,
                     video_metadata: None,
                     media_resolution: None,
+                    media_options: None,
                 },
             },
             FlatStreamEvent::Stop {

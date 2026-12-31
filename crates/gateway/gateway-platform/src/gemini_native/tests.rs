@@ -5,6 +5,8 @@ use gateway_ir::{
 };
 use std::sync::Arc;
 
+mod media_options;
+
 #[test]
 fn gemini_native_keeps_pdf_inside_function_response_parts() {
     use crate::api_direct::GeminiApiDirectBuilder;
@@ -81,6 +83,120 @@ fn gemini_native_keeps_pdf_inside_function_response_parts() {
         direct_function_response["parts"][0]["inlineData"]["data"],
         pdf
     );
+}
+
+#[test]
+fn gemini_native_keeps_office_inside_function_response_parts() {
+    let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let data = "UEsDBOFFICE-bytes-日本語😀";
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-2.5-pro",
+        false,
+    ));
+    req.items.push(FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::Media(FlatMedia {
+            kind: MediaKind::Document,
+            media_type: CompactString::const_new(mime),
+            source: MediaSource::Base64 {
+                data: data.to_owned(),
+            },
+            detail: None,
+            filename: Some("报告-日本語😀.docx".to_owned()),
+            context: None,
+            citations: None,
+            video_metadata: None,
+            media_resolution: None,
+            media_options: None,
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "call-office".to_owned(),
+            name: "lookup".to_owned(),
+            args_json: "{}".to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "call-office".to_owned(),
+            tool_name: Some("lookup".to_owned()),
+            output_text: "办公数据 日本語 😀".to_owned(),
+            attachments: vec![FlatMedia {
+                kind: MediaKind::Document,
+                media_type: CompactString::const_new(mime),
+                source: MediaSource::Base64 {
+                    data: data.to_owned(),
+                },
+                detail: None,
+                filename: Some("报告-日本語😀.docx".to_owned()),
+                context: None,
+                citations: None,
+                video_metadata: None,
+                media_resolution: None,
+                media_options: None,
+            }],
+            is_error: false,
+            loaded_tools: Vec::new(),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.after_parse();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+
+    for target in [TargetChannel::GeminiCrag, TargetChannel::GoogleAiPlan] {
+        let mut slot = SlotContext::new(target, "slot-office");
+        slot.account_id = CompactString::const_new("acct-office");
+        let built = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+        let all_parts = built
+            .payload
+            .contents
+            .iter()
+            .filter_map(|content| content["parts"].as_array())
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(all_parts.iter().any(|part| {
+            part["inlineData"]["mimeType"] == mime && part["inlineData"]["data"] == data
+        }));
+        let function_response = all_parts
+            .iter()
+            .find_map(|part| part.get("functionResponse"))
+            .expect("Office tool result must remain in functionResponse");
+        assert_eq!(
+            function_response["parts"][0]["inlineData"]["mimeType"],
+            mime
+        );
+        assert_eq!(function_response["parts"][0]["inlineData"]["data"], data);
+        assert_eq!(
+            all_parts
+                .iter()
+                .filter(|part| part["inlineData"]["mimeType"] == mime)
+                .count(),
+            1,
+            "tool-result Office must not be emitted as a sibling part"
+        );
+    }
 }
 
 /// Production entry (Gemini / OpenAI Chat / OpenAI Responses wire -> `GeminiNativeBuilder`):
@@ -168,9 +284,19 @@ fn gemini_builder_carries_audio_video_parts_across_inbound_wires_and_channels() 
         );
         assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mp3", "{label}");
         assert_eq!(parts[2]["inlineData"]["data"], "SUQz", "{label}");
-        // CRAGGemini 400s on unknown part keys: Part-level hints never reach it.
-        assert!(parts[1].get("videoMetadata").is_none(), "{label}");
-        assert!(parts[1].get("mediaResolution").is_none(), "{label}");
+        // Published CRAGGemini 0.6.64 accepts these two historical Part-level hints.
+        if label != "responses" {
+            assert_eq!(
+                parts[1]["videoMetadata"],
+                json!({"startOffset": "1.5s", "endOffset": "9s", "fps": 2}),
+                "{label}"
+            );
+            assert_eq!(
+                parts[1]["mediaResolution"],
+                json!({"level": "MEDIA_RESOLUTION_LOW"}),
+                "{label}"
+            );
+        }
         assert!(
             parts[3].get("fileData").is_none(),
             "{label}: CRAG must not get fileData"
@@ -305,6 +431,7 @@ fn builder_fills_craggemini_envelope_tool_response_object_thinking_and_none_tool
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }],
             is_error: false,
             loaded_tools: Vec::new(),
@@ -2927,6 +3054,7 @@ fn compact_builder_strips_thinking_media_and_thinking_config_and_trims_oversized
             citations: None,
             video_metadata: None,
             media_resolution: None,
+            media_options: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -3298,6 +3426,7 @@ fn gemini_crag_zero_mode_preserves_inline_image_and_image_generation_bridge() {
                 citations: None,
                 video_metadata: None,
                 media_resolution: None,
+                media_options: None,
             }),
             block_boundary: true,
             cache_ttl: None,

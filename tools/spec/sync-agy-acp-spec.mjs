@@ -133,10 +133,7 @@ export function validateAgyAcpSpecObject(spec, sourceLabel = 'agy-acp-spec.json'
   if (!media.allowed_inline_document_mimes.some((mime) => mime.toLowerCase() === 'application/pdf')) {
     throw new Error(`${sourceLabel}: media.allowed_inline_document_mimes must include application/pdf`)
   }
-  if (
-    typeof media.native_pdf_min_agy_version !== 'string' ||
-    !SEMVER_RE.test(media.native_pdf_min_agy_version)
-  ) {
+  if (typeof media.native_pdf_min_agy_version !== 'string' || !SEMVER_RE.test(media.native_pdf_min_agy_version)) {
     throw new Error(`${sourceLabel}: invalid media.native_pdf_min_agy_version`)
   }
   if (typeof media.native_av_min_agy_version !== 'string' || !SEMVER_RE.test(media.native_av_min_agy_version)) {

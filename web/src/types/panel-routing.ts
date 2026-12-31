@@ -368,15 +368,40 @@ export type JevEndpoint = {
   keys: JevEndpointKey[]
 }
 
-export interface JevPrescreenConfig {
-  enabled: boolean
+export type JevProviderId = 'jev' | 'laya' | 'modernbert' | 'safe_jev'
+
+export interface JevProviderProfile {
   base_url: string
-  api_key?: string
-  api_key_set?: boolean
-  clear_api_key?: boolean
   model: string
-  system_prompt: string
-  timeout_ms: number
+  api_key_set: boolean
+  api_key_count: number
+  endpoints?: JevEndpoint[]
+}
+
+export interface JevLegacyMixedNotice {
+  active_provider: JevProviderId
+  separated_provider: JevProviderId
+  separated_endpoints: string[]
+  active_endpoints_empty: boolean
+  message: string
+}
+
+export interface SafeJevFeedbackStats {
+  sent: number
+  failed: number
+  dropped: number
+  queued: number
+}
+
+export interface SafeJevConfig {
+  consent_accepted: boolean
+  consent_version: string
+  consent_required_version: string
+  consent_text: string
+  feedback_enabled: boolean
+  feedback_api_key_ids: string[]
+  feedback_api_key_count: number
+  stats?: SafeJevFeedbackStats
 }
 
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
@@ -397,13 +422,15 @@ export type JevInterceptConfig = {
   /** Only skip the semantic judge for this authenticated key record. */
   jev_only_api_key_id?: string
   account_scope?: JevScopeInventory
-  provider: 'jev' | 'laya' | 'modernbert'
+  provider: JevProviderId
   providers?: {
     id: string
     label: string
     default_model: string
     default_base_url?: string
   }[]
+  provider_profiles?: Partial<Record<JevProviderId, JevProviderProfile>>
+  legacy_mixed_notice?: JevLegacyMixedNotice | null
   defaults?: {
     safety_instruction: string
     question_ids: string[]
@@ -418,13 +445,6 @@ export type JevInterceptConfig = {
     openai_platform_enabled: boolean
     google_platform_enabled?: boolean
     timeout_ms: number
-    prescreen?: {
-      enabled: boolean
-      base_url: string
-      model: string
-      system_prompt: string
-      timeout_ms: number
-    }
   }
   base_url: string
   model: string
@@ -449,7 +469,7 @@ export type JevInterceptConfig = {
   rules?: PolicyRule[]
   rules_customized?: boolean
   patterns: string[]
-  prescreen?: JevPrescreenConfig
+  safe_jev?: SafeJevConfig
 }
 
 export type NotifyQuotaScope = 'all' | 'hard_only'

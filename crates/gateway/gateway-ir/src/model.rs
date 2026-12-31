@@ -736,11 +736,39 @@ pub struct FlatVideoMetadata {
     pub end_offset: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_layers: Option<Vec<CompactString>>,
 }
 
 impl FlatVideoMetadata {
     pub fn is_empty(&self) -> bool {
-        self.start_offset.is_none() && self.end_offset.is_none() && self.fps.is_none()
+        self.start_offset.is_none()
+            && self.end_offset.is_none()
+            && self.fps.is_none()
+            && self.content_layers.is_none()
+    }
+}
+
+/// Explicit agy 1.6.1 media options carried by a client request.
+/// Missing fields remain absent so the upstream tool defaults are never synthesized here.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatMediaOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spreadsheet_metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_processing: Option<Value>,
+}
+
+impl FlatMediaOptions {
+    pub fn is_empty(&self) -> bool {
+        self.document_metadata.is_none()
+            && self.spreadsheet_metadata.is_none()
+            && self.audio_metadata.is_none()
+            && self.media_processing.is_none()
     }
 }
 
@@ -763,6 +791,9 @@ pub struct FlatMedia {
     /// Gemini Part-level `mediaResolution` (string enum or `{level}` object), carried verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_resolution: Option<Value>,
+    /// Explicit agy 1.6.1 document, spreadsheet, audio and processing options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_options: Option<FlatMediaOptions>,
 }
 
 /// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).

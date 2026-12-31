@@ -451,7 +451,11 @@ impl ProxyPool {
         match proxy_id {
             Some(id) => self
                 .row(id)
-                .filter(|p| enabled(p) && status(p) != "dead" && self.blocked(p).is_none())
+                .filter(|p| {
+                    enabled(p)
+                        && !matches!(status(p).as_str(), "dead" | "fail")
+                        && self.blocked(p).is_none()
+                })
                 .map_or(0, free),
             None => self
                 .rows
@@ -1105,6 +1109,7 @@ mod proxy_geo_tests {
                     r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4","bound_vm_ids":["vm-a"]}"#,
                 ),
                 obj(r#"{"id":"p2","enabled":true,"status":"unknown","host":"1.2.3.5"}"#),
+                obj(r#"{"id":"fail","enabled":true,"status":"fail","host":"1.2.3.9"}"#),
                 obj(r#"{"id":"dead","enabled":true,"status":"dead","host":"1.2.3.6"}"#),
                 obj(r#"{"id":"off","enabled":false,"status":"ok","host":"1.2.3.7"}"#),
                 obj(
@@ -1118,6 +1123,7 @@ mod proxy_geo_tests {
         );
         assert_eq!(pool.open_seats(None), 3);
         assert_eq!(pool.open_seats(Some("p1")), 1);
+        assert_eq!(pool.open_seats(Some("fail")), 0);
         assert_eq!(pool.open_seats(Some("dead")), 0);
         assert_eq!(pool.open_seats(Some("missing")), 0);
         pool.bind("p1", "vm-b", false).unwrap();

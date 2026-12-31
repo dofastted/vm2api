@@ -428,6 +428,21 @@ fn credw_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         ),
         (
             Method::Post,
+            "/api/panel/vms/account-import/auth-url",
+            post(credw::account_import::auth_url),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/account-import/exchange",
+            post(credw::account_import::exchange),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/account-import/commit",
+            post(credw::account_import::commit),
+        ),
+        (
+            Method::Post,
             "/api/panel/codex/batch/preview",
             post(credw::batch::preview),
         ),

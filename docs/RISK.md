@@ -5,7 +5,7 @@
 适用于 Messages、Chat Completions、Completions、Responses（含 Responses WebSocket）、Gemini、`/v1/alpha/search` 和 `/v1/images/*` 的推理与生成入口。面板入口是「风险审计」。`count_tokens` 入口（受 `routing.compatibility.count_tokens` 控制，默认开启、显式 `false` 返回 404）在本地估算、不选账号也不请求上游，因此只做选号前的准入检查。
 
 - **前置**：配置蒸馏、硬正则、拒答缓存、封禁和禁用工具。账号范围在这里设置，同时作用于三档风控（封禁、拒答缓存、硬规则与 JEV）。
-- **JEV**：配置决策模型、评分和降级放行，查看模型调用用量。
+- **JEV**：配置决策模型、评分和降级放行，查看模型调用用量。页面仅保留唯一一个「启用 JEV 决策模型」总开关（已移除废弃的「前置小模型预筛」界面及后端死代码，存量 `prescreen` 字段升级后自动忽略不报错）。判定服务商采用单选互斥：支持 `jev`（TypeSafe）、`laya`、`modernbert` 与 `safe_jev`（Safe-JEV 测试用预设，`https://jevtest.tersemind.cn`、默认模型 `M84`、单次最多 16 题）；选了 Safe-JEV 只请求 Safe-JEV，选了其他服务商不请求 Safe-JEV，禁止在同一组地址内混用（前后端同步校验），Safe-JEV 不可用时按「失败放行」处理且不回落至其他服务商。切换服务商时自动保留各自已填的地址、Key 与模型（切回无需重填）；升级前已有的混用配置保留当前所选服务商和拦截开关，自动隔离非当前服务商地址并在面板提示。Safe-JEV 升级不会自动切换默认服务商，启用前须在面板主动阅读并确认数据外发说明且显式携带匹配的 `consent_version`（缺版本视为未确认，后端同步强校验）。可选开启上游内容策略拒绝遥测回传（独立遥测选项，默认关闭，非第二个 JEV 开关，须指定允许回传的 API Key，未选任何 Key 时不回传）：仅在选用 `safe_jev` 且实际返回判定的主机为 `https://jevtest.tersemind.cn` 且随后上游因内容策略拒绝（含非 2xx 内容策略报错及 HTTP 200 结构化 `refusal` / `content_filter` / Gemini 安全阻断，不含模型自身正常文本婉拒及 Gemini `RECITATION` / `LANGUAGE`）时，将原始请求句柄异步入队并在后台 `spawn_blocking` 完成全协议字段脱敏（含 camelCase 归一）与 gzip 压缩，固定发往 `https://jevtest.tersemind.cn/v1/feedbacks`（不跟随跳转）；同一网关请求最多回传一次，队列受条数（64）和总字节数（32 MiB）双重上限保护，关闭开关、切换离开 Safe-JEV 或从白名单移除 Key 后立即丢弃未发项并取消在途请求。
 - **封禁文案**：独立页面配置被封锁会话续发的返回文案与默认关闭的商用 400 警告文案（5 组预设风格切换与逐项预览）。
 - **状态**：默认打开，查看今日计数、拦截流水、封禁记录、上游 HTTP 400 与放行统计。
 

@@ -1969,6 +1969,307 @@ pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_wo
     srv.abort();
 }
 
+pub(super) async fn gemini_media_options_negotiate_for_new_and_legacy_workers() {
+    use serde_json::{Value, json};
+
+    let health_mode = Arc::new(AtomicUsize::new(0));
+    let envelopes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mode_srv, env_srv) = (Arc::clone(&health_mode), Arc::clone(&envelopes));
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (mode, envs) = (Arc::clone(&mode_srv), Arc::clone(&env_srv));
+            tokio::spawn(async move {
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let (mode, envs) = (Arc::clone(&mode), Arc::clone(&envs));
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let raw = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|b| b.to_bytes())
+                                    .unwrap_or_default();
+                                let (status, content_type, body) = if path == "/internal/health" {
+                                    let health = match mode.load(Ordering::SeqCst) {
+                                        0 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": true
+                                            }
+                                        }),
+                                        1 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": false
+                                            }
+                                        }),
+                                        3 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {
+                                                "native_media_options_runtime_ready": null
+                                            }
+                                        }),
+                                        4 => json!({
+                                            "capabilities": ["streaming", "native_media_options_v1"],
+                                            "protocol_capabilities": {}
+                                        }),
+                                        _ => json!({"capabilities": ["streaming"]}),
+                                    };
+                                    (
+                                        StatusCode::OK,
+                                        "application/json",
+                                        Bytes::from(health.to_string()),
+                                    )
+                                } else {
+                                    let envelope =
+                                        serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                                    let unready = matches!(
+                                        mode.load(Ordering::SeqCst),
+                                        1 | 3 | 4
+                                    );
+                                    let has_unready_media_options = envelope
+                                        .pointer("/body/contents/0/parts/0")
+                                        .is_some_and(|part| {
+                                            part.get("audioMetadata").is_some()
+                                                || part.get("mediaProcessing").is_some()
+                                        });
+                                    envs.lock().unwrap().push(envelope);
+                                    if unready && has_unready_media_options {
+                                        (
+                                            StatusCode::BAD_REQUEST,
+                                            "application/json",
+                                            Bytes::from_static(
+                                                br#"{"error":"audio and processing media options require agy 1.6.1"}"#,
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            StatusCode::OK,
+                                            "text/event-stream",
+                                            Bytes::from_static(
+                                                b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"MEDIA_OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}\n\n",
+                                            ),
+                                        )
+                                    }
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header("content-type", content_type)
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move { Ok::<_, Infallible>(Frame::data(body)) },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let make_runner = || {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-media-options"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-media-options"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-media-options"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                    codex_trust_theta: None,
+                    codex_plan_kappa: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-media-options"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-media-options"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let mut fleet = MockFleetStore {
+            routing_raw: json!({
+                "compatibility": {"craggemini_persona_preset": "official_full"},
+                "gemini": {"waf_sanitizer": {"enabled": true}}
+            }),
+            ..MockFleetStore::default()
+        };
+        let token_path = PathBuf::from("/virtual/genv-media-options/token");
+        fleet
+            .tokens
+            .insert(token_path.clone(), Arc::from("tok-media-options"));
+        fleet.vms.insert(
+            "genv-media-options".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-media-options"),
+                node_key: CompactString::const_new("gemini_env:genv-media-options"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("genv-media-options")),
+                proxy_url: Some(format!("http://{addr}")),
+                worker_token_file: Some(token_path),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        )
+    };
+
+    let key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_media_options"),
+        tier_policy: Some(json!({"group_type": "gemini"})),
+        rate_multiplier: 1.0,
+        ..ApiKeyAuthRecord::default()
+    };
+    let path = "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse";
+    let make_body = |with_document: bool| {
+        let mut part = json!({
+            "inlineData": {"mimeType": "video/mp4", "data": "AQID"},
+            "videoMetadata": {"startOffset": "1s", "endOffset": "2s", "fps": 2.0, "contentLayers": ["AUDIO"]},
+            "audioMetadata": {"startOffset": "1s", "endOffset": "2s"},
+            "mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"},
+            "mediaProcessing": "STATIC"
+        });
+        if with_document {
+            part["documentMetadata"] = json!({"startPage": 2, "endPage": 3});
+        }
+        json!({"contents": [{"role": "user", "parts": [part]}]})
+    };
+    let send = |mode: usize, request_id: &'static str, body: Value| {
+        health_mode.store(mode, Ordering::SeqCst);
+        let runner = make_runner();
+        let path = path.to_owned();
+        let key = key.clone();
+        async move {
+            runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::const_new(request_id),
+                    endpoint_kind: InboundEndpointKind::Gemini {
+                        path_and_query: path.clone(),
+                    },
+                    method: "POST".to_owned(),
+                    path,
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                    api_key: key,
+                    client_ip: None,
+                    device_id: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let assert_success_fields = |expected_all_fields: bool| {
+        let envelopes = envelopes.lock().unwrap();
+        let part =
+            &envelopes.last().expect("captured worker envelope")["body"]["contents"][0]["parts"][0];
+        assert!(part.get("videoMetadata").is_some());
+        assert!(part.get("mediaResolution").is_some());
+        assert_eq!(part.get("audioMetadata").is_some(), expected_all_fields);
+        assert_eq!(part.get("mediaProcessing").is_some(), expected_all_fields);
+    };
+
+    for (mode, id, expected_all_fields) in [
+        (0, "media_new_ready", true),
+        (1, "media_new_runtime_off", false),
+        (2, "media_old", false),
+        (3, "media_new_runtime_null", false),
+        (4, "media_new_runtime_missing", false),
+    ] {
+        let before = envelopes.lock().unwrap().len();
+        let out = send(mode, id, make_body(false)).await;
+        let UnifiedExecutionOutcome::Stream(stream) = out else {
+            panic!("{id}: video-only media request must reach the worker");
+        };
+        let _ = collect_rx_bytes(stream.body_rx).await;
+        assert_eq!(envelopes.lock().unwrap().len(), before + 1, "{id}");
+        assert_success_fields(expected_all_fields);
+    }
+
+    for (mode, id) in [(1, "document_runtime_off"), (2, "document_old")] {
+        let before = envelopes.lock().unwrap().len();
+        let out = send(mode, id, make_body(true)).await;
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("{id}: documentMetadata must be rejected locally");
+        };
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{id}");
+        assert_eq!(
+            resp.headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(
+            envelopes.lock().unwrap().len(),
+            before,
+            "{id}: no worker retry or account switch"
+        );
+    }
+
+    srv.abort();
+}
+
 pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes()
  {
     use serde_json::{Value, json};
