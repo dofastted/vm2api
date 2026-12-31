@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
+  GEMINI_AUTH_LINK_TIMEOUT_MS,
+  geminiAuthWaitMessage,
   formatTerminalCloseNote,
   isGeminiOfficialLogin,
   loginTerminalInput,
@@ -17,6 +19,14 @@ const shortUrl =
   'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
+  it('shows a recovery action when a connected Gemini login never emits a link', () => {
+    expect(GEMINI_AUTH_LINK_TIMEOUT_MS).toBe(30_000)
+    expect(geminiAuthWaitMessage(false, false)).toContain('正在连接')
+    expect(geminiAuthWaitMessage(true, false)).toContain('正在等待')
+    expect(geminiAuthWaitMessage(true, true)).toContain('30 秒')
+    expect(geminiAuthWaitMessage(true, true)).toContain('重启终端')
+  })
+
   it('keeps enough PTY rows for the official login pager on small screens', () => {
     expect(loginTerminalRows(9, true, 'gemini')).toBe(200)
     expect(loginTerminalRows(30, true, 'gemini')).toBe(200)

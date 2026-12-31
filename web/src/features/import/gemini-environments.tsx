@@ -50,7 +50,11 @@ import {
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
-import { loginAuthCode } from '@/lib/login-terminal'
+import {
+  GEMINI_AUTH_LINK_TIMEOUT_MS,
+  geminiAuthWaitMessage,
+  loginAuthCode,
+} from '@/lib/login-terminal'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
@@ -1612,6 +1616,7 @@ export function GeminiLogin({
   const [submitted, setSubmitted] = useState(false)
   const [loggedIn, setLoggedIn] = useState(false)
   const [credentialStepStarted, setCredentialStepStarted] = useState(false)
+  const [authWaitTimedOut, setAuthWaitTimedOut] = useState(false)
   // After the login frame the panel shows the onboarding progress instead of the terminal.
   const [onboarding, setOnboarding] = useState<{
     initial: GeminiOnboarding | null
@@ -1653,6 +1658,7 @@ export function GeminiLogin({
 
   const resetConnection = () => {
     setConnected(false)
+    setAuthWaitTimedOut(false)
     setAuthUrl(initialAuthUrl)
     setCodeError(null)
     setCopyState(null)
@@ -1660,6 +1666,27 @@ export function GeminiLogin({
     setLoggedIn(false)
     setCredentialStepStarted(false)
   }
+
+  const restartTerminal = () => {
+    setAuthWaitTimedOut(false)
+    if (terminalRef.current?.reconnect) {
+      terminalRef.current.reconnect()
+    } else {
+      resetConnection()
+    }
+  }
+
+  useEffect(() => {
+    if (!canStart || !connected || authUrl || loggedIn) {
+      setAuthWaitTimedOut(false)
+      return
+    }
+    const timer = window.setTimeout(
+      () => setAuthWaitTimedOut(true),
+      GEMINI_AUTH_LINK_TIMEOUT_MS
+    )
+    return () => window.clearTimeout(timer)
+  }, [authUrl, canStart, connected, loggedIn])
 
   const loginStep = loggedIn
     ? 4
@@ -1785,11 +1812,23 @@ export function GeminiLogin({
           )}
         </div>
       ) : canStart ? (
-        <p role='status' className='text-xs text-muted-foreground'>
-          {connected
-            ? '正在等待 agy CLI 终端输出 Google 授权链接…'
-            : '正在连接 agy CLI 授权终端…'}
-        </p>
+        <div
+          role={authWaitTimedOut ? 'alert' : 'status'}
+          className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'
+        >
+          <span>{geminiAuthWaitMessage(connected, authWaitTimedOut)}</span>
+          {authWaitTimedOut ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              onClick={restartTerminal}
+              disabled={!canStart || loggedIn}
+            >
+              重启终端
+            </Button>
+          ) : null}
+        </div>
       ) : null}
 
       <form
@@ -1831,13 +1870,7 @@ export function GeminiLogin({
             size='sm'
             variant='outline'
             disabled={!canStart || loggedIn}
-            onClick={() => {
-              if (terminalRef.current?.reconnect) {
-                terminalRef.current.reconnect()
-              } else {
-                resetConnection()
-              }
-            }}
+            onClick={restartTerminal}
           >
             重启终端
           </Button>
@@ -1869,18 +1902,21 @@ export function GeminiLogin({
             onReconnect={resetConnection}
             onAuthUrl={(url) => {
               if (url) {
+                setAuthWaitTimedOut(false)
                 setAuthUrl(url)
                 setCredentialStepStarted(false)
                 setSubmitted(false)
               }
             }}
             onAuthError={(message) => {
+              setAuthWaitTimedOut(false)
               setSubmitted(false)
               setCodeError(message)
             }}
             onConnectionChange={(next) => {
               setConnected(next)
               if (!next) {
+                setAuthWaitTimedOut(false)
                 if (connected && !loggedIn)
                   setCodeError(
                     (previous) =>

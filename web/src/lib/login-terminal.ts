@@ -23,6 +23,7 @@ const CALLBACK_ORIGINS: Record<string, true> = {
 const CODE_PART = /^[A-Za-z0-9._~+/%=-]+$/
 const URL_TAIL = 4096
 export const OFFICIAL_LOGIN_MIN_ROWS = 200
+export const GEMINI_AUTH_LINK_TIMEOUT_MS = 30_000
 
 export function loginTerminalRows(
   rows: number,
@@ -32,6 +33,17 @@ export function loginTerminalRows(
   return isGeminiOfficialLogin(officialLogin, provider)
     ? Math.max(rows, OFFICIAL_LOGIN_MIN_ROWS)
     : rows
+}
+
+export function geminiAuthWaitMessage(
+  connected: boolean,
+  timedOut: boolean
+): string {
+  if (!connected) return '正在连接 agy CLI 授权终端…'
+  if (timedOut) {
+    return `agy CLI 已连接，但 ${GEMINI_AUTH_LINK_TIMEOUT_MS / 1000} 秒内没有输出 Google 授权链接。请点击“重启终端”生成新链接。`
+  }
+  return '正在等待 agy CLI 终端输出 Google 授权链接…'
 }
 
 function isAllowedAuthOriginPath(
