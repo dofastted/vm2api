@@ -1,4 +1,3 @@
-//! Redaction for native JSON requests that bypass the normalized inference draft.
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
@@ -20,16 +19,13 @@ impl NativeRedaction {
             return Ok(Self::default());
         }
         let (_, engine) = gateway_upstream::build_redactor_from_routing(routing);
-        // CRAG retains past turns. Only this request owns the inverse map, so a
-        // previous turn's token must never refer to a new value on this turn.
+        // Per-request nonce prevents reusing a previous turn's token for a new value.
         let nonce = uuid::Uuid::new_v4().as_u128();
         Self::prepare_json(engine.with_request_nonce(nonce), body)
     }
 
     fn prepare_json(engine: NativeRedactor, body: &mut Value) -> Result<Self, ()> {
         let mut context = Self::default();
-        // Preserve the authorized model and transport identifiers even when a
-        // custom literal also matches them. All other fields can carry content.
         let object = body.as_object_mut().ok_or(())?;
         let mut selectors = serde_json::Map::new();
         for field in [
@@ -75,8 +71,6 @@ impl NativeRedaction {
         self.ids.has_redactions()
     }
 
-    // AgentSessionClient already emits a complete NDJSON line or SSE event per
-    // chunk. Keep both the usage and debug taps upstream of this adapter.
     pub(crate) fn stream(mut self, body: Body) -> Body {
         if !self.has_redactions() {
             return body;
@@ -139,8 +133,7 @@ impl NativeRedaction {
                 false
             });
         } else {
-            // Remove the streamed field before restoring the rest of the event.
-            // Otherwise a literal that resembles a placeholder could be decoded twice.
+            // Strip streamed delta before restoring the rest so placeholder-like literals are not decoded twice.
             for (path, channel) in DELTA_FIELDS {
                 let Some(Value::String(delta)) = target.pointer_mut(path) else {
                     continue;
@@ -166,7 +159,6 @@ impl NativeRedaction {
     }
 }
 
-// A block can carry its first fragment on the start event itself.
 const DELTA_FIELDS: &[(&str, &str)] = &[
     ("/delta", "delta"),
     ("/delta/text", "text"),
@@ -212,7 +204,6 @@ fn encode(value: &Value, sse: bool, original: &str) -> Bytes {
     output.into()
 }
 
-// A literal suffix such as `[` can still be pending at a block boundary.
 fn tail_delta(stop: &Value, index: u64, channel: &str, tail: String) -> Value {
     let google = stop.get("event_type").is_some();
     let delta = match channel {

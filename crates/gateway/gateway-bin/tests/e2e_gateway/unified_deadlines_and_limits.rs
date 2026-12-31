@@ -356,7 +356,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         )
     };
 
-    // Subcase A: No body progress within 150ms returns 504 with zero upstream dispatches.
     let slow_body = Body::from_stream(stream::once(async move {
         tokio::time::sleep(Duration::from_millis(450)).await;
         Ok::<Bytes, Infallible>(msg_body())
@@ -383,8 +382,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
-    // Subcase A2 (#4711): a body that stalls after a partial upload leaves a structured warn log
-    // with the stage and the wire bytes read so far, not a silent 504.
     #[derive(Clone, Default)]
     struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for LogBuf {
@@ -403,9 +400,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         }
     }
     let logs = LogBuf::default();
-    // With only one registered dispatch, tracing caches the first emitting thread's
-    // interest. A parallel timeout without our thread-local subscriber can disable
-    // this shared warn! callsite. Keep both interests registered during capture.
     let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let log_guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
@@ -481,7 +475,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         assert_eq!(details["content_length"], 4096);
     }
 
-    // Wire and decoded limits apply before admission. Never attribute an invalid key or log opt-out.
     for (key, mode, compressed) in [
         ("invalid", "normal", false),
         ("sk-unified-ingress-dl", "off", false),
@@ -518,7 +511,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(auth_concrete.billing_calls.load(Ordering::SeqCst), 0);
     assert_eq!(auth_concrete.ingress_cap.load(Ordering::SeqCst), 0);
 
-    // Subcase B: Slow auth lookup (>150ms) returns 504 with zero upstream dispatches.
     auth_concrete.auth_delay_ms.store(450, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
     let t_auth = Instant::now();
@@ -543,7 +535,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
-    // Subcase C: Slow concurrency permit + detached RPM rollback returns 504 immediately and rolls back RPM.
     auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(450, Ordering::SeqCst);
     auth_concrete.rpm_limit.store(100, Ordering::SeqCst);
@@ -561,8 +552,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         .await
         .unwrap();
     assert_eq!(resp_conc.status(), StatusCode::GATEWAY_TIMEOUT);
-    // A lost Redis reply can retain the original permit without a second acquisition.
-    // The one-account watermark must already apply to the combined admission.
     assert_eq!(auth_concrete.ingress_cap.load(Ordering::SeqCst), 3);
     assert!(
         t_conc.elapsed() < Duration::from_millis(350),
@@ -574,7 +563,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
     assert_eq!(rollback_rpm_calls.load(Ordering::SeqCst), 1);
 
-    // Subcase D: Fast ingress leaves enough shared budget for 80ms upstream (within 150ms) -> 200 OK.
     auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
     auth_concrete.rpm_limit.store(0, Ordering::SeqCst);
@@ -596,7 +584,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_ok + 1);
     assert_eq!(engine.health().active_leases, 0);
 
-    // #4711: chunked upload longer than the entire pre-commit budget, followed by an 80ms upstream.
     let progressing = Body::from_stream(stream::unfold(0, move |step| async move {
         match step {
             0..=4 => {
@@ -622,7 +609,6 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_ok + 2);
 
-    // Subcase E: Shared budget across ingress + upstream: 90ms auth + 120ms upstream = 210ms > 150ms -> 502/504!
     auth_concrete.auth_delay_ms.store(90, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(0, Ordering::SeqCst);
     upstream_delay_ms.store(120, Ordering::SeqCst);
@@ -1055,7 +1041,6 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
         "wait_inflight_drain must wait while detached unified billing task is still stalled"
     );
 
-    // Follow-up request while billing gate is STILL closed sees staged overlay and rejects with 429!
     let resp2 = app
         .oneshot(
             Request::post("/v1/messages")
@@ -1290,7 +1275,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
         br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"pin"}]}"#,
     );
 
-    // #4711: 2 MiB at ~26 KiB/s should reach JSON validation, even with the normal 55s cap.
     let upload = |chunks, size| {
         Body::from_stream(stream::unfold(chunks, move |left| async move {
             if left == 0 {
@@ -1316,7 +1300,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(started.elapsed() >= Duration::from_secs(80));
 
-    // Long uploads must re-check authority. An unverified request gets no extension at all.
     for (key, expected) in [
         ("sk-revoked", StatusCode::UNAUTHORIZED),
         ("invalid", StatusCode::GATEWAY_TIMEOUT),
@@ -1334,7 +1317,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
         assert_eq!(resp.status(), expected);
     }
 
-    // Neither empty frames nor a trickle can buy arbitrary time. Even sustained input is bounded.
     for (size, cap) in [(0, 55), (1, 55), (256 * 1024, 600)] {
         let started = tokio::time::Instant::now();
         let resp = app
@@ -1352,7 +1334,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
         assert_eq!(started.elapsed().as_secs(), cap, "chunk size {size}");
     }
 
-    // Subcase A: Unauthenticated request with forged pin header must still cap body read at 55s, NOT 90s.
     let slow_body = Body::from_stream(stream::once(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         Ok::<Bytes, Infallible>(Bytes::new())
@@ -1381,7 +1362,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     );
     assert!(body_text_a.contains("55000ms"), "{body_text_a}");
 
-    // Subcase A2: Non-master slow body with forged pin header must still cap at 55s, NOT 90s.
     let slow_body_nm = Body::from_stream(stream::once(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         Ok::<Bytes, Infallible>(Bytes::new())
@@ -1411,7 +1391,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     );
     assert!(body_text_a2.contains("55000ms"), "{body_text_a2}");
 
-    // Subcase A3: Verified master key with pin header preserves full 90s budget across slow body read.
     let slow_body_master = Body::from_stream(stream::once(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         Ok::<Bytes, Infallible>(Bytes::new())
@@ -1447,7 +1426,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     );
     assert!(body_text_a3.contains("90000ms"), "{body_text_a3}");
 
-    // Subcase B: Stalled auth with forged pin header must also cap at 55s, NOT 90s.
     auth_concrete.auth_delay_ms.store(120_000, Ordering::SeqCst);
     let t_auth = tokio::time::Instant::now();
     let resp_auth = app
@@ -1474,7 +1452,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     );
     assert!(body_text_b.contains("55000ms"), "{body_text_b}");
 
-    // Subcase C: Authenticated non-master key with forged pin header caps post-auth concurrency wait at 55s.
     auth_concrete.auth_delay_ms.store(0, Ordering::SeqCst);
     auth_concrete.conc_delay_ms.store(120_000, Ordering::SeqCst);
     let t_non_master = tokio::time::Instant::now();
@@ -1509,7 +1486,6 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     );
     assert!(body_text_c.contains("55000ms"), "{body_text_c}");
 
-    // Subcase D: Authenticated master key with pin header receives configured 90s deadline.
     let t_master = tokio::time::Instant::now();
     let resp_master = app
         .oneshot(
@@ -2014,7 +1990,6 @@ pub(crate) async fn unified_auth_rpm_handler_drop_rolls_back_late_commit_and_hol
         _ = entered => {}
     }
 
-    // Simulate client disconnect cancelling the handler future BEFORE the timeout branch runs!
     drop(req_fut);
 
     assert_eq!(rpm_committed.load(Ordering::SeqCst), 0);

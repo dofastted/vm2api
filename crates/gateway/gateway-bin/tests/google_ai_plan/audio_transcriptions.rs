@@ -43,7 +43,6 @@ fn media_gateway(tag: &str, protocol: Value) -> MediaGateway {
     let log_sink = Arc::new(TestLogSink::default());
     let engine = bootstrap_gemini_engine(&["env-audio", "env-spare"]);
 
-    // CRAGGemini mock: records each envelope; `reply` picks the model output.
     let sock = dir.join("media.sock");
     let health = Bytes::from(json!({"protocol_capabilities":protocol}).to_string());
     let listener = UnixListener::bind(&sock).unwrap();
@@ -476,8 +475,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     let json_of = |s: &str| serde_json::from_str::<Value>(s).unwrap();
     let wav_fields = [("model", "whisper-1"), ("language", "en")];
 
-    // 1. No API key -> OpenAI-shaped 401 before the upload is inspected (a bogus file would
-    //    otherwise be a 400); nothing reaches upstream.
     let (st, _, body) = post(
         app.clone(),
         None,
@@ -489,7 +486,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert!(json_of(&body)["error"]["type"].is_string());
     assert!(captured.lock().unwrap().is_empty());
 
-    // 2. whisper-1 -> Gemini Flash with the audio as inlineData; thought parts are dropped.
     *reply.lock().unwrap() =
         r#"[{"thought":true,"text":"Listening"},{"text":"Hello from the meeting."}]"#.to_owned();
     let (st, ct, body) = post(
@@ -520,7 +516,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         assert_eq!(row.status, Some(200));
     }
 
-    // 3. Alias path + srt: one cue spanning the exact WAV length (1 s).
     let (st, ct, body) = post(
         app.clone(),
         Some("sk-user-all"),
@@ -539,7 +534,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
         "1\n00:00:00,000 --> 00:00:01,000\nHello from the meeting.\n\n"
     );
 
-    // 4. A renamed non-audio payload is refused before dispatch.
     let before = captured.lock().unwrap().len();
     let (st, _, body) = post(
         app.clone(),
@@ -552,7 +546,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert_eq!(json_of(&body)["error"]["code"], "invalid_audio_file");
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 5. Key scope: a key limited to another model cannot reach the transcription model.
     let (st, _, body) = post(
         app.clone(),
         Some("sk-user-hydrogen-only"),
@@ -564,7 +557,6 @@ pub(crate) async fn audio_transcriptions_route_through_gemini_with_auth_scope_bi
     assert_eq!(json_of(&body)["error"]["code"], "model_not_allowed");
     assert_eq!(captured.lock().unwrap().len(), before);
 
-    // 6. A short "please provide the audio" reply is a refusal, not a transcript.
     *reply.lock().unwrap() =
         r#"[{"text":"Please provide the audio file you would like me to transcribe."}]"#.to_owned();
     let (st, _, body) = post(

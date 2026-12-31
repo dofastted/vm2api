@@ -6,21 +6,14 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 const MAX_WAITING: usize = 64;
 const MAX_BATCH: usize = MAX_WAITING / 2;
-// A partial group already at BEGIN costs no extra wait. Leaving it in the
-// lane forces another checkout and two durable commits for the same burst.
 fn peers_for_commit(waiting: usize) -> usize {
     waiting.min(MAX_BATCH - 1)
 }
 pub(super) const LOCAL_WAIT: Duration = Duration::from_secs(2);
 
-// Extra batches a resident writer may run on one client while others queue.
 const RESIDENT_REUSES: usize = 3;
-// A resident must leave at least two clients circulating for everyone else.
 const RESIDENT_MIN_POOL: usize = 3;
 
-// One writer per gateway may keep its client across batches under pool
-// pressure. Every other writer still yields. So a single hot key does not
-// queue behind the pool for each batch, and many hot keys cannot take it all.
 pub(super) struct Residency {
     seat: Arc<tokio::sync::Mutex<()>>,
     held: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -36,7 +29,6 @@ impl Residency {
         }
     }
 
-    // Giving the client back also gives up the seat, so another key can win it.
     pub(super) fn leave(&mut self) {
         self.held = None;
         self.kept = 0;
@@ -58,8 +50,7 @@ impl Residency {
     }
 }
 
-// A sender belongs to exactly one location: the queue or a checked-out writer.
-// Before checkout cancellation only closes a receiver, never starts a transaction.
+// Sender lives in either queue or writer; pre-checkout cancel only closes rx.
 pub(super) struct Peer {
     ticket: Arc<Notify>,
     pub queued: tokio::time::Instant,
@@ -86,8 +77,6 @@ struct Queue {
 }
 
 impl Queue {
-    // An expired or cancelled head can only fail after it is scheduled. Never
-    // spend the serial writer turn on that wakeup while live callers wait.
     fn drop_stale_heads(&mut self) {
         let now = tokio::time::Instant::now();
         while let Some((head, _)) = self.pending.front() {
@@ -113,8 +102,6 @@ impl Queue {
     }
 }
 
-// A batch can remove several groups of callers. None of them should have to
-// run on Tokio to pass a writer permit on to the next *unselected* ticket.
 pub(super) struct Writer(Arc<Lane>);
 
 impl Drop for Writer {
@@ -125,8 +112,7 @@ impl Drop for Writer {
     }
 }
 
-// The registration is scoped to the exclusive writer permit. It is never
-// kept across a transaction or after cancellation of the pool wait.
+// Scoped to exclusive writer permit; never kept across transactions or cancel.
 type Handoff = parking_lot::Mutex<Option<oneshot::Sender<Client>>>;
 struct Waiting<'a>(&'a Handoff);
 
@@ -136,8 +122,6 @@ impl Drop for Waiting<'_> {
     }
 }
 
-// A cancelled waiter must leave the deque before its place is reused. A
-// writer which has already taken the ticket owns its receipt exclusively.
 struct Registration<'a> {
     lane: &'a Lane,
     ticket: Option<Arc<Notify>>,
@@ -180,8 +164,6 @@ impl Lane {
         !self.queue.lock().pending.is_empty()
     }
 
-    // A draining writer must not queue for a client longer than its last
-    // live caller can wait. Candidate waits may reorder deadlines.
     pub(super) fn latest_live_deadline(&self) -> Option<tokio::time::Instant> {
         self.queue
             .lock()
@@ -192,10 +174,6 @@ impl Lane {
             .max()
     }
 
-    // Keep a client while nobody else wants one. Under pool pressure a fresh
-    // client may serve one more batch, then it must go back to the pool.
-    // Settlement and snapshot waiters go first. Only a resident writer may
-    // stay longer, see Residency.
     pub(super) fn may_reuse(&self, pool_waiting: usize, donated: bool) -> bool {
         pool_waiting == 0
             || (!donated
@@ -203,9 +181,6 @@ impl Lane {
                 && self.waiting_snapshot.lock().is_none())
     }
 
-    // The running writer selects its next leader only after it has a client.
-    // No request task has to be polled, and no pool wait inherits the nearly
-    // spent budget of whichever caller happens to be at the head.
     pub(super) fn continuation(&self, writer: &Writer) -> Option<Peer> {
         if !std::ptr::eq(self, writer.0.as_ref()) {
             return None;
@@ -213,7 +188,6 @@ impl Lane {
         let mut queue = self.queue.lock();
         queue.drop_stale_heads();
         let (first, _) = queue.pending.front()?;
-        // Without a registration the caller has to record its own intent.
         if first.registration.is_none() {
             return None;
         }
@@ -248,8 +222,6 @@ impl Lane {
                 return Ok(Admission::Write(Writer(self.clone())));
             }
         }
-        // Overflow joins the next free candidate slot, not a separate line
-        // of solo writers. Both waits spend the same original deadline.
         let start = tokio::time::Instant::now();
         let place = tokio::time::timeout_at(deadline, self.candidates.clone().acquire_owned())
             .await
@@ -287,8 +259,6 @@ impl Lane {
                 place,
             ));
         }
-        // A closed channel is either an expired ticket removed during handoff,
-        // or a failed writer. Both are final, neither may reserve again.
         let closed = |err: oneshot::error::RecvError| {
             if tokio::time::Instant::now() >= deadline {
                 db_error("quota writer checkout budget expired")
@@ -303,12 +273,8 @@ impl Lane {
                 return receipt.map(Admission::Joined).map_err(closed);
             }
             _ = ticket.notified() => {
-                // A head that expired between wakeup and poll falls through,
-                // and withdraws. That wakes the next live caller directly.
                 if tokio::time::Instant::now() < deadline {
                     let mut queue = self.queue.lock();
-                    // Notification is reserved for the idle head. A new arrival
-                    // cannot bypass it, even before this future is polled.
                     if queue.writing || !queue.pending.front().is_some_and(|(p, _)| Arc::ptr_eq(&p.ticket, &ticket)) {
                         return Err(db_error("invalid quota writer handoff"));
                     }
@@ -321,8 +287,7 @@ impl Lane {
             }
             _ = tokio::time::sleep_until(deadline) => {}
         }
-        // If a writer already removed us, timeout must never submit a second
-        // reservation. A repeated external request ID isn't a unique ticket.
+        // If a writer already took our ticket, timeout must never submit a second reservation.
         if !registration.withdraw() {
             return rx.await.map(Admission::Joined).map_err(closed);
         }
@@ -346,8 +311,6 @@ impl Lane {
         pending.drain(..n).map(|(peer, _place)| peer).collect()
     }
 
-    // Each slot has one exclusive owner. A received client must go back to
-    // the pool after use, even when both same-key waiters remain saturated.
     async fn borrow(
         slot: &Handoff,
         pool: &crate::PgPool,
@@ -372,8 +335,6 @@ impl Lane {
         Self::borrow(&self.waiting_writer, pool, timeouts).await
     }
 
-    // Caller holds the per-key settlement mutex. The journal is still open
-    // while this races a completed intent against the normal pool queue.
     pub(in crate::auth) async fn checkout_settlement(
         &self,
         pool: &crate::PgPool,
@@ -386,8 +347,7 @@ impl Lane {
         pool: &crate::PgPool,
         timeouts: &deadpool_postgres::Timeouts,
     ) -> Result<(Client, bool), StoreError> {
-        // A rotation can leave two hashes pointing to one lane. Never
-        // overwrite a live registration or queue behind the old hash.
+        // Key rotation can alias two hashes to one lane; never overwrite a live registration.
         let Ok(_guard) = self.snapshot.try_lock() else {
             return pool
                 .timeout_get(timeouts)
@@ -419,8 +379,6 @@ impl Lane {
         self.offer_writer(db, "intent");
     }
 
-    // The writer goes first. Without one, a same-key authentication snapshot
-    // takes the client. It uses a donation once and returns it to the pool.
     pub(in crate::auth) fn offer_committed(&self, db: Client) {
         if db.is_closed() {
             return;
@@ -448,7 +406,6 @@ impl Lane {
         }
         let waiter = self.waiting_writer.lock().take();
         if let Some(waiter) = waiter {
-            // A cancelled or already serviced borrower returns db to the pool.
             if waiter.send(db).is_ok() {
                 tracing::debug!(target:"gateway_dispatch::quota_handoff", source,dest="reservation");
             }
@@ -533,8 +490,6 @@ mod tests {
         assert!(live.as_mut().poll(&mut cx).is_pending());
         tokio::time::sleep_until(soon + Duration::from_millis(5)).await;
         drop(writer);
-        // The expired future has not run since its deadline. Its successor
-        // must already own the wakeup, without waiting for that poll.
         let std::task::Poll::Ready(Ok(Admission::Write(next))) = live.as_mut().poll(&mut cx) else {
             panic!("expired head retained the writer turn");
         };
@@ -626,14 +581,11 @@ mod tests {
             assert!(hot.keep(1, 4));
         }
         assert!(!hot.keep(1, 4));
-        // The exhausted run has freed the seat for a different key.
         assert!(other.keep(1, 4));
         assert!(!hot.keep(1, 4));
-        // Without pressure nobody needs the seat.
         assert!(!other.keep(0, 4));
         assert!(hot.keep(1, 4));
         drop(hot);
-        // Two clients are too few to reserve one of them.
         assert!(!other.keep(1, 2));
         assert!(seat.try_lock().is_ok());
     }

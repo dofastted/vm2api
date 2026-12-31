@@ -1,12 +1,3 @@
-//! Proxy pool network prober (`vm2-proxyprobe`) wired into `kin-gateway`.
-//!
-//! Ported from `vm2d/src/wire/probe.rs`:
-//! - [`HelperCheck`]: checks the selected helper runtime and repairs via `HostEgress::repair_probe`;
-//! - [`ClusterProbeNodes`]: live cluster node link health and remote latency probe over SSH;
-//! - [`build`]: constructs `ProbeLoop` with real `egress`, `nodes`, `vm_site`,
-//!   `uses_host_egress`, `on_change`, and `on_cascade`, and attaches it to `SlotPlane.probe_net`,
-//!   `SlotPlane.runtime.probe`, and `SlotPlane.probe`.
-
 use crate::cp_wire::slots::{HostEgress, ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -117,7 +108,6 @@ impl EgressHelper for HelperCheck {
     }
 }
 
-/// Cluster side of proxy probes (link state + SSH curl latency measurement).
 pub struct ClusterProbeNodes {
     pub cluster: Arc<vm2_cluster::manager::ClusterManager>,
 }
@@ -235,7 +225,6 @@ impl NodeExec for SshExec {
     }
 }
 
-/// Build [`ProbeLoop`] over [`SlotPlane`] and attach it to `probe_net`, `runtime.probe`, and `probe`.
 pub fn build(
     slots: &Arc<SlotPlane>,
     env: &vm2_core::EnvMap,

@@ -1,5 +1,3 @@
-//! One Redis decision for RPM and the configured concurrency scopes.
-//! No execution slot or PG quota is granted here.
 use super::{
     ApiKeyAuthRecord, ConcurrencyPermit, GatewayAuthStore, RpmCheckResult, RpmReservation,
     StoreError, request_quota, slot_lease::SlotLease,
@@ -15,9 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Redis determines the bucket. Only -1 (before any write) permits replay.
-// Status 2 spends RPM once, leaving the existing bounded slot wait and refund
-// logic responsible for a busy key or owner. Neither scope is partially held.
+// Only status -1 (no write) permits replay; status 2 spends RPM once without holding partial scopes.
 const ADMIT: &str = r#"
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])
@@ -61,22 +57,12 @@ redis.call('SADD', KEYS[#KEYS-2], unpack(ARGV,7))
 return reply(1,count,clear)
 "#;
 
-// The first EVAL primes Redis without a separate SCRIPT LOAD. This flag
-// is only a transport hint: a replacement server may have an empty cache.
 pub(super) static ADMIT_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(ADMIT));
 static ADMIT_WARM: AtomicBool = AtomicBool::new(false);
 type AdmissionReply = (i32, u32, u64, i32, u64);
 
-// A fresh nonce appears in all scopes only after the same Lua invocation
-// charged RPM. A bucket count alone can belong to another caller. Return
-// the grant's minute, not the verification minute, for a later refund.
-//
-// With ARGV[4]=1 a missing grant also voids the nonce in the same step. An
-// original script still queued on an old socket then refuses before writing.
-// ADMIT only accepts its own minute or the next, so 180 seconds outlive it.
-// "Missing" includes a partial, mismatched or expired pair. Remove whatever is
-// left of this nonce first, or -3 would hide a slot that is still occupied.
+// ARGV[4]=1 voids a missing/partial grant after removing remnants so stale queued ADMIT refuses.
 const READ_ADMISSION: &str = r#"
 local now = tonumber(redis.call('TIME')[1])
 local function grant()
@@ -131,9 +117,6 @@ pub(super) async fn recover_admission(
         .await
 }
 
-// Settle an unconfirmed admission: status 1 returns the original grant, -3
-// means this nonce now holds no slot and never will. An RPM charge it may have
-// made is kept. It can't grant or charge. No reply leaves the fate unknown.
 pub(super) async fn resolve_admission(
     conn: &mut redis::aio::ConnectionManager,
     buckets: &[String; 2],
@@ -155,8 +138,6 @@ pub(super) async fn admission_command(
     cached_command(conn, build, missed, &ADMIT_WARM).await
 }
 
-// Prime each script in the first real command. A cold server must not turn a
-// lease release into EVALSHA + SCRIPT LOAD + EVALSHA on the admission socket.
 pub(super) async fn cached_command<T: redis::FromRedisValue>(
     conn: &mut redis::aio::ConnectionManager,
     build: impl Fn(bool) -> redis::Cmd,
@@ -165,8 +146,7 @@ pub(super) async fn cached_command<T: redis::FromRedisValue>(
 ) -> redis::RedisResult<T> {
     if warm.load(Ordering::Relaxed) {
         match build(true).query_async(conn).await {
-            // NOSCRIPT proves no Lua code ran. Never repeat an ambiguous
-            // timeout, connection failure, or an error from inside the script.
+            // Only NOSCRIPT proves Lua did not run; never retry ambiguous timeouts/errors.
             Err(e) if e.kind() == redis::ErrorKind::NoScriptError => *missed = true,
             result => return result,
         }
@@ -176,8 +156,6 @@ pub(super) async fn cached_command<T: redis::FromRedisValue>(
     Ok(decision)
 }
 
-// This measures wake-to-repoll on the requesting task. Redis and PG drivers
-// run separately, so time before wake is not pure server CPU or wire time.
 struct WakeStamp {
     parent: Waker,
     at: OnceLock<Instant>,
@@ -241,7 +219,6 @@ impl GatewayAuthStore {
             .flatten();
         let Some(conn) = route else {
             if combined {
-                // No script was sent, so there is no lease digest to look for.
                 tracing::debug!(target:"gateway_dispatch::admission_bypass", %request_id, "state Redis unavailable");
             }
             return Ok((
@@ -361,8 +338,6 @@ impl GatewayAuthStore {
                 recovered = confirmed;
                 Ok(reply)
             });
-            // Redis TIME can be frozen during a script. Sample server-side
-            // commandstats outside the client request for isolated diagnostics.
             let response = if tracing::enabled!(target:"gateway_dispatch::admission",tracing::Level::DEBUG)
             {
                 let start = Instant::now();
@@ -370,15 +345,11 @@ impl GatewayAuthStore {
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok();
                 let (res, wait, runnable, polling) = measured(op).await;
-                // Only meaningful on a shared clock. Preserve signed skew so
-                // off-host observations cannot silently look like zero latency.
                 let to_script_us = res
                     .filter(|_| !recovered)
                     .zip(wall)
                     .map(|(r, t)| (r.2 * 1_000_000 + r.4) as i64 - t.as_micros() as i64);
                 let elapsed_us = start.elapsed().as_micros() as u64;
-                // A digest joins the AOF to this request without publishing a
-                // usable release token or relying on concurrent arrival order.
                 let lease_digest = crate::crypto::sha256_hex(token.as_bytes());
                 tracing::debug!(target:"gateway_dispatch::admission",%request_id,attempt,script_miss=missed,%lease_digest,
                     to_script_us,
@@ -393,9 +364,6 @@ impl GatewayAuthStore {
             let (status, count, now, clear, _) = match response {
                 Some(reply) => reply,
                 None => {
-                    // Ask for the fate of this nonce before anyone issues another
-                    // one. The fallback used to spend this wait on a new permit.
-                    // Not a new breaker failure: the original was counted above.
                     let keys = [bucket, bucket + 1]
                         .map(|b| self.cache.redis_key(&format!("rpm:key:{}:{b}", key.id)));
                     let fate = tokio::time::timeout(
@@ -427,8 +395,6 @@ impl GatewayAuthStore {
                     }
                     match fate {
                         Some(grant) if grant.0 == 1 => grant,
-                        // This nonce holds nothing, so the ordinary concurrency
-                        // step may issue another. Never refund the Redis charge.
                         Some(void) if void.0 == -3 => {
                             return Ok((
                                 self.check_and_incr_local_rpm(&key.id, limit, now_ms),
@@ -450,7 +416,7 @@ impl GatewayAuthStore {
             if !matches!(status, 0..=2) || !(bucket..=bucket + 1).contains(&(now / 60)) {
                 return Err(StoreError::Redis("invalid ingress decision".into()));
             }
-            // Refund and reset must use the actual bucket selected by Redis.
+            // Refund and reset must use Redis's selected bucket.
             bucket = now / 60;
             let allowed = status != 0;
             let reset = (bucket + 1) * 60;
@@ -486,10 +452,7 @@ impl GatewayAuthStore {
         ))
     }
 
-    // Redis may have granted this nonce, or may still do so. Returning no permit
-    // would make the gateway issue a second one. Degrade to the local limits
-    // under the same token instead. The permit also keeps the Redis lease, so a
-    // late grant belongs to this request and is released with it.
+    // Keep Redis lease on unconfirmed grant so a late commit stays owned and is released with this request.
     async fn hold_unconfirmed<const N: usize>(
         &self,
         key: &ApiKeyAuthRecord,
@@ -508,7 +471,6 @@ impl GatewayAuthStore {
         {
             Ok(held) => held,
             Err(full) => {
-                // The error carries no reservation for the gateway to refund.
                 if let Some(charge) = &rpm.reservation {
                     self.rollback_local_rpm_bucket(&key.id, charge.bucket);
                 }
@@ -525,7 +487,6 @@ impl GatewayAuthStore {
                 });
             }
         };
-        // Renewal only refreshes a grant that did land. It never creates one.
         guard.activate(self.slot_ttl_sec);
         let release = move || {
             drop(held);

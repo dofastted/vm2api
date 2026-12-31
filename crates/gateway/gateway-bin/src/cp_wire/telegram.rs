@@ -1,14 +1,3 @@
-//! HOT-N1 (FIX2): notify/telegram-client.mjs, the whole Telegram sender.
-//!
-//! | Node | here |
-//! |---|---|
-//! | `escapeTelegramHtml` / `stripTelegramHtml` | [`escape_html`] / [`strip_html`] |
-//! | `splitTelegramMessage(text, maxLen)` (UTF-16 lengths, line boundaries, hard cut of long lines) | [`split_message`] |
-//! | `redactProxyUrl` / `proxyUrlHasCredentials` / `redactTelegramError` | [`redact_proxy_url`] / [`proxy_url_has_credentials`] / [`redact_error`] |
-//! | `applyChatRateLimit` (module-global: private chat 1 msg/s, group 250 ms + 20 msg/min) | [`RateLimiter`] (one per process) |
-//! | `sendTelegramMessage(cfg, message, opts)` (HTML / text body, chunks, `message_thread_id`, `disable_notification` for p2/info, 429 `retry_after` retries, error text) | [`send_message`] over a [`Post`] transport |
-//! | direct: IPv4-only agent; `proxy_url`: `createProxyAgent` (http / https / socks5 / socks5h) | [`ReqwestPost`] (`local_address(0.0.0.0)` direct; `reqwest::Proxy::all` for a proxy) |
-
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -23,7 +12,6 @@ fn truthy(v: Option<&Value>) -> bool {
     vm2_core::jscompat_local::value::truthy(v)
 }
 
-/// A JS number as JSON (integers without `.0`).
 fn num(n: f64) -> Value {
     if n.is_finite() && n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
         json!(n as i64)
@@ -32,7 +20,6 @@ fn num(n: f64) -> Value {
     }
 }
 
-/// `escapeTelegramHtml(text)`.
 pub fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -40,7 +27,6 @@ pub fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// `stripTelegramHtml(html)`.
 pub fn strip_html(html: &str) -> String {
     static A: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)<a\s+href="([^"]*)"[^>]*>(.*?)</a>"#).unwrap()
@@ -57,9 +43,7 @@ pub fn strip_html(html: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// `splitTelegramMessage(text, maxLen)`: lengths and cuts in UTF-16 code units like JS.
 pub fn split_message(text: &str, max_len: Option<f64>) -> Vec<String> {
-    // `Math.max(64, Math.floor(Number(maxLen) || 4096))`.
     let limit = max_len
         .filter(|m| *m != 0.0 && !m.is_nan())
         .unwrap_or(TELEGRAM_MAX_CHARS)
@@ -119,7 +103,6 @@ pub fn split_message(text: &str, max_len: Option<f64>) -> Vec<String> {
     }
 }
 
-/// `redactProxyUrl(raw)`.
 pub fn redact_proxy_url(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
@@ -139,7 +122,6 @@ pub fn redact_proxy_url(raw: &str) -> String {
     }
 }
 
-/// `proxyUrlHasCredentials(raw)`.
 pub fn proxy_url_has_credentials(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() {
@@ -173,7 +155,6 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// `redactTelegramError(text, { bot_token, proxy_url })` (180 UTF-16 units).
 pub fn redact_error(text: &str, token: &str, proxy_url: &str) -> String {
     static BOT: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"bot\d+:[A-Za-z0-9_-]{10,}").unwrap());
@@ -195,7 +176,6 @@ pub fn redact_error(text: &str, token: &str, proxy_url: &str) -> String {
             .join(&redact_proxy_url(proxy_url));
         if let Ok(u) = url::Url::parse(proxy_url) {
             if let Some(p) = u.password().filter(|p| !p.is_empty()) {
-                // `decodeURIComponent` throwing ends the `try` before either split.
                 if let Some(d) = decode_uri_component(p) {
                     out = out.split(d.as_str()).collect::<Vec<_>>().join("***");
                     out = out.split(p).collect::<Vec<_>>().join("***");
@@ -217,7 +197,6 @@ fn utf16_prefix(s: &str, n: usize) -> String {
     }
 }
 
-/// `applyChatRateLimit` state (`lastSendByChat`, `groupWindowByChat`).
 #[derive(Default)]
 pub struct RateLimiter {
     last: parking_lot::Mutex<HashMap<String, f64>>,
@@ -225,7 +204,6 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// `resetTelegramRateLimiters()`.
     pub fn reset(&self) {
         self.last.lock().clear();
         self.window.lock().clear();
@@ -265,20 +243,17 @@ impl RateLimiter {
     }
 }
 
-/// Time source of a send (`opts.now` / `opts.sleep`).
 pub trait Clock: Send + Sync {
     fn now(&self) -> f64;
     fn sleep(&self, ms: f64) -> BoxFuture<'_, ()>;
 }
 
-/// The real clock.
 pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> f64 {
         vm2_jscompat::time::now_millis()
     }
     fn sleep(&self, ms: f64) -> BoxFuture<'_, ()> {
-        // `setTimeout(resolve, ms)`: NaN / ≤ 0 / > 2^31-1 run after 1 ms.
         let d = if (1.0..=2_147_483_647.0).contains(&ms) {
             ms
         } else {
@@ -290,15 +265,12 @@ impl Clock for SystemClock {
     }
 }
 
-/// A transport failure (`fetch` threw): `codes` are `err.code`, `err.cause.code`, the first four
-/// `err.cause.errors[].code`.
 #[derive(Debug, Clone)]
 pub struct NetError {
     pub codes: Vec<String>,
     pub message: String,
 }
 
-/// `fetchFn(url, { method: 'POST', json body, timeout: 10 s })` → `(status, raw text)`.
 pub trait Post: Send + Sync {
     fn post<'a>(
         &'a self,
@@ -307,7 +279,6 @@ pub trait Post: Send + Sync {
     ) -> BoxFuture<'a, Result<(u16, String), NetError>>;
 }
 
-/// `sendTelegramMessage` options (`maxChars`, `maxRetries`, `skipRateLimit`, `enforceRateLimit`).
 #[derive(Clone, Debug, Default)]
 pub struct Opts {
     pub max_chars: Option<f64>,
@@ -316,7 +287,6 @@ pub struct Opts {
     pub enforce_rate_limit: bool,
 }
 
-/// Resolved Telegram delivery target `(bot_token, chat_id, thread_id)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTelegramTarget {
     pub bot_token: String,
@@ -325,9 +295,6 @@ pub struct ResolvedTelegramTarget {
     pub route_key: Option<&'static str>,
 }
 
-/// Resolve the Telegram target for `message` using optional `telegram.routes`
-/// (`ops_alert`, `ops_summary`, `supplier_notice`), falling back to top-level
-/// `bot_token` / `chat_id` / `thread_id`.
 pub fn resolve_route_target(tg: Option<&Value>, message: &Value) -> ResolvedTelegramTarget {
     let g = |k: &str| tg.and_then(|t| t.get(k));
     let s_or_empty = |v: Option<&Value>| if truthy(v) { js_str(v) } else { String::new() };
@@ -387,9 +354,6 @@ pub fn resolve_route_target(tg: Option<&Value>, message: &Value) -> ResolvedTele
     }
 }
 
-/// telegram-client.mjs:170 `sendTelegramMessage(cfg, message, opts)`. `message` is the Node
-/// message object (`title`, `text`, `html`, `severity`, optional `telegram_route`). The proxy
-/// (if any) is the transport's.
 pub async fn send_message(
     cfg: &Value,
     message: &Value,
@@ -432,7 +396,6 @@ pub async fn send_message(
         ),
     );
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-    // `Math.max(0, Math.min(4, Number(opts.maxRetries ?? 2)))`: NaN stays NaN (no retries).
     let max_retries = {
         let n = opts.max_retries.unwrap_or(2.0);
         if n.is_nan() {
@@ -547,16 +510,12 @@ pub async fn send_message(
     }))
 }
 
-/// The production transport: reqwest, 10 s timeout, IPv4 direct or through `proxy_url`.
 pub struct ReqwestPost {
     client: reqwest::Client,
-    /// Tests only (`VM2D_NOTIFY_TEST_ENDPOINT`): every request goes to `<endpoint>/telegram`.
     redirect_to: Option<String>,
 }
 
 impl ReqwestPost {
-    /// `createProxyAgent(proxyUrl)` / the IPv4 `directAgent`. A bad proxy URL is the caller's
-    /// error (`invalid_proxy_url`, redacted).
     pub fn new(proxy_url: &str, redirect_to: Option<String>) -> Result<Self, String> {
         let mut b = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -565,7 +524,6 @@ impl ReqwestPost {
         if p.is_empty() {
             b = b.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         } else {
-            // proxy-agent.mjs:22: `new URL(proxyUrl)` (TypeError "Invalid URL"), then the scheme check.
             let u = url::Url::parse(p).map_err(|_| "Invalid URL".to_owned())?;
             if !matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") {
                 return Err(format!("unsupported proxy scheme {}:", u.scheme()));
@@ -611,7 +569,6 @@ impl Post for ReqwestPost {
     }
 }
 
-/// Node-style error codes for a reqwest failure (`ETIMEDOUT`, `ECONNREFUSED`, …).
 fn net_codes(e: &reqwest::Error) -> Vec<String> {
     let mut out = Vec::new();
     if e.is_timeout() {
@@ -676,7 +633,6 @@ mod route_tests {
         assert_eq!(report.thread_id, "30");
         assert_eq!(report.route_key, Some("ops_summary"));
 
-        // Fallback when no routes configured
         let plain_tg = json!({
             "bot_token": "tok-default",
             "chat_id": "-100default",

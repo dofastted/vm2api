@@ -1,5 +1,3 @@
-//! Account quota peek endpoint (`GET /v1/usage`).
-
 use super::{parse_iso_timestamp, parse_query_params, resolve_pool_for_models_or_usage};
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, authenticate_and_peek_quota, current_time_ms,
@@ -17,10 +15,6 @@ use scheduler_proto::{
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
-
-// ============================================================================
-// Account Usage Peek (`GET /v1/usage`, `src/lib/protocol/user-count-tokens.mjs`)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum UsagePlatformParam {

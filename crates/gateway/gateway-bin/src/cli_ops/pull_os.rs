@@ -1,8 +1,3 @@
-//! Native port of `docker/kin-os/build.mjs`.
-//!
-//! Prewarms or builds guest OS images from the shared `vm2_slot::naming` OS catalog without
-//! invoking Node during container boot.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use vm2_slot::env::SlotEnv;

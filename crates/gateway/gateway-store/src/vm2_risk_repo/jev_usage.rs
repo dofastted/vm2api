@@ -1,6 +1,3 @@
-//! `jev_usage_events` (with additive `phase` column from PG migration `037`) +
-//! `jev_usage_totals` (strictly preserving upstream `(period)` primary key and `017` `fillfactor = 70`).
-
 use super::js_compat::{iso_from_ms, shanghai_usage_day};
 use super::{Vm2Result, Vm2RiskStore, map_pg_err};
 use crate::error::StoreError;
@@ -20,7 +17,6 @@ pub struct JevUsageEvent {
     pub provider: String,
     pub model: String,
     pub key_fingerprint: String,
-    /// `primary` | `shadow` (`jev_usage_events.phase` CHECK constraint).
     pub phase: String,
     pub http_status: Option<i32>,
     pub outcome: String,
@@ -60,9 +56,7 @@ impl JevTotals {
     }
 }
 
-/// Inserts a batch of `jev_usage_events` rows and adds the rows that were really inserted to
-/// `jev_usage_totals` (`'all'` + Asia/Shanghai day), so writing the same ids again changes nothing.
-/// Totals rows are locked `'all'` first, then by day, in every writer.
+/// Lock totals rows `'all'` first, then by day, in every writer to prevent deadlocks.
 const RECORD_SQL: &str = "WITH src AS (
   SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
     $7::text[], $8::int4[], $9::text[], $10::int8[], $11::int8[], $12::int8[], $13::int8[],
@@ -99,7 +93,6 @@ ON CONFLICT (period) DO UPDATE SET
   estimated_cost_nano_usd = t.estimated_cost_nano_usd + excluded.estimated_cost_nano_usd,
   unknown_cost_requests = t.unknown_cost_requests + excluded.unknown_cost_requests";
 
-/// Tries of one statement before its rows are given up.
 const WRITE_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
@@ -107,8 +100,6 @@ fn usage_day(e: &JevUsageEvent) -> Option<String> {
     shanghai_usage_day(&e.created_at).filter(|d| !d.is_empty() && d != "all")
 }
 
-/// PG refused the values themselves (class 22 / 23): the same statement can never succeed, but
-/// the other rows of the batch can.
 fn is_bad_row(err: &StoreError) -> bool {
     matches!(err, StoreError::Database(msg)
         if msg.contains("(sqlstate=22") || msg.contains("(sqlstate=23"))
@@ -124,9 +115,7 @@ impl JevUsageRepo {
         Self { store }
     }
 
-    /// Write `events` in one statement and return how many could not be written. Retries keep the
-    /// ids, so a commit whose reply was lost is not counted twice. A row PG refuses is left out
-    /// alone.
+    /// Retries preserve ids so lost COMMIT replies never double-count; bad rows are isolated.
     pub async fn record_batch(&self, events: &[JevUsageEvent]) -> usize {
         let mut seen = HashSet::with_capacity(events.len());
         let mut failed = 0;
@@ -145,7 +134,6 @@ impl JevUsageRepo {
                     match self.write_with_retry(std::slice::from_ref(row)).await {
                         Ok(()) => {}
                         Err(e) if is_bad_row(&e) => failed += 1,
-                        // The database went away: the rest would only wait for it one by one.
                         Err(e) => {
                             tracing::warn!(error = %e, rows = rows.len() - i, "jev usage rows lost");
                             failed += rows.len() - i;
@@ -308,7 +296,6 @@ mod tests {
         Some((pg, repo))
     }
 
-    /// Every row of both tables, as PG prints them.
     async fn dump(pg: &IsolatedPgSchema) -> Vec<String> {
         let c = pg.pool.get().await.unwrap();
         c.query(
@@ -359,7 +346,6 @@ mod tests {
         }
     }
 
-    /// Two days inside the retention, so that the prune leaves the rows alone.
     fn two_days() -> [String; 2] {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -398,10 +384,8 @@ mod tests {
         let day = shanghai_usage_day(&today).unwrap();
         assert_eq!(totals(&pg, &day).await, [2, 1, 100, 7, 1, 900, 1]);
 
-        // The reply of a commit can be lost: the same ids again must not count twice.
         assert_eq!(repo.record_batch(&events).await, 0);
         assert_eq!(dump(&pg).await, written);
-        // Only the new row of a mixed batch counts, and a repeated id counts once.
         let mixed = [event("b", &today), event("d", &today), event("d", &today)];
         assert_eq!(repo.record_batch(&mixed).await, 0);
         assert_eq!(totals(&pg, "all").await, [4, 3, 300, 21, 1, 2700, 1]);
@@ -420,7 +404,6 @@ mod tests {
             event("a", &today),
             event("no-day", "not a date"),
             JevUsageEvent {
-                // PG refuses NUL in text, which fails the whole statement.
                 request_id: "req\0".into(),
                 ..event("nul", &today)
             },

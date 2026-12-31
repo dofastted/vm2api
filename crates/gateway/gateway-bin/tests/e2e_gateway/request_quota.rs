@@ -40,10 +40,7 @@ mod dispatch;
 #[path = "nonstream.rs"]
 mod nonstream;
 
-// Run the same wired gateway as the dataplane E2E, once per OS process. Only the
-// upstream is mocked. Each process owns its engine, pools, local cache and tasks.
 async fn serve(dir: std::path::PathBuf) {
-    // Set only by the stop tests: how long this gateway waits for requests after a signal.
     let drain_ms = env::var("E2E_QUOTA_DRAIN_MS").ok();
     let handover = Arc::new(HandoverCoordinator::with_options(
         GatewayRole::Leader,
@@ -65,7 +62,6 @@ async fn serve(dir: std::path::PathBuf) {
         app
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    // Before the address is published: a signal may follow at once.
     let mut stop = StopSignals::listen().unwrap();
     fs::write(
         dir.join("addr.tmp"),
@@ -76,7 +72,6 @@ async fn serve(dir: std::path::PathBuf) {
     if drain_ms.is_none() {
         return axum::serve(listener, app).await.unwrap();
     }
-    // The listener and the stop sequence of `main.rs`.
     let (stop_accepting, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(
@@ -252,7 +247,6 @@ async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
     db.batch_execute("ALTER TABLE unavailable RENAME TO request_quota_holds")
         .await
         .unwrap();
-    // Vary the body as well as the correlation ID to avoid the rejection cache.
     for id in ["reject", "retry"] {
         let failed = request(&client, &url, id).send().await.unwrap();
         assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
@@ -283,8 +277,6 @@ async fn failed_admission_never_dispatches_and_unbilled_failure_releases() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
-/// A local rule refuses the request after its dispatch was registered. The unit comes back exactly
-/// once, and the next request still pays for itself.
 #[tokio::test]
 async fn local_refusal_after_registered_dispatch_refunds_exactly_once() {
     let Some(pg) = TestPg::open_own_database("local_refusal").await else {
@@ -315,7 +307,6 @@ async fn local_refusal_after_registered_dispatch_refunds_exactly_once() {
     .await;
     let up = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let db = pg.pool.get().await.unwrap();
-    // Every removed hold, and whether it was a refund of a registered dispatch.
     db.batch_execute(
         "UPDATE api_keys SET quota_requests=1, quota_requests_used=0 WHERE id='ak_e2e_1';
          CREATE TABLE IF NOT EXISTS billing_applied_ops (
@@ -336,7 +327,6 @@ async fn local_refusal_after_registered_dispatch_refunds_exactly_once() {
     let dir = TempDir::new("local-refusal");
     let (mut child, url) = launch(&pg, &dir).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    // (used, open holds, refunds of a registered dispatch, all removed holds)
     let ledger = async || {
         let row = db
             .query_one(
@@ -381,7 +371,6 @@ async fn local_refusal_after_registered_dispatch_refunds_exactly_once() {
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     settles((0, 0, 1, 1)).await;
 
-    // The only unit is free again, and this time it is spent.
     let served = request(&client, &url, "served").send().await.unwrap();
     assert_eq!(served.status(), StatusCode::OK);
     assert!(served.text().await.unwrap().contains("message_stop"));
@@ -467,7 +456,6 @@ async fn stream_quota_scenario(crash: bool) {
     }
     let (mut b, url_b) = launch(&pg, &dirs[1]).await;
     assert_ne!(pid, b.id());
-    // Hold the first SSE open until B has made its admission decision.
     let second = request(&client, &url_b, "stream-b").send().await.unwrap();
     let pending = db
         .query_one(
@@ -548,7 +536,6 @@ async fn stream_quota_scenario(crash: bool) {
     assert_eq!(totals, (1, 1, 1));
 }
 
-/// What a stopped gateway left behind.
 #[derive(Debug, PartialEq)]
 struct Stopped {
     exited: bool,
@@ -573,8 +560,6 @@ const REFUNDED: Stopped = Stopped {
     tokens_in: 0,
 };
 
-/// Stops a gateway while its only request is unfinished. The upstream never finishes it, and the
-/// client never goes away. `twice` sends a second signal during the wait.
 async fn stop_unfinished(stream: bool, usage: bool, drain_ms: u64, twice: bool) -> Option<Stopped> {
     let pg = TestPg::open("stop").await?;
     let (_never_opens, gate) = tokio::sync::watch::channel(false);
@@ -621,7 +606,6 @@ async fn stop_unfinished(stream: bool, usage: bool, drain_ms: u64, twice: bool) 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let (text_seen, saw_text) = tokio::sync::oneshot::channel();
     let call = request(&client, &url, "unfinished")
-        // Longer than the test: only the gateway may end this request.
         .timeout(Duration::from_secs(120))
         .json(&serde_json::json!({
             "model":"claude-sonnet-4-6", "max_tokens":16, "stream":stream,
@@ -648,7 +632,6 @@ async fn stop_unfinished(stream: bool, usage: bool, drain_ms: u64, twice: bool) 
             .expect("first text before the stop")
             .unwrap();
     } else {
-        // Nothing reaches the client. The gateway reads the first upstream bytes during its wait.
         timeout(Duration::from_secs(10), async {
             while hits.load(Ordering::SeqCst) == 0 {
                 sleep(Duration::from_millis(20)).await;
@@ -728,7 +711,6 @@ async fn stop_settles_unfinished_non_streaming_requests() {
 
 #[tokio::test]
 async fn second_stop_signal_ends_the_wait() {
-    // Alone, the first signal would wait for ten minutes.
     let Some(stopped) = stop_unfinished(true, true, 600_000, true).await else {
         return;
     };

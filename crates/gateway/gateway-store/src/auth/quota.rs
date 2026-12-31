@@ -117,12 +117,11 @@ impl AccumulatedBillingDelta {
     }
 }
 
-/// Deterministic ascending `key_id` ordering for PG `UNNEST` batches to prevent `40P01` deadlocks.
+/// Ascending `key_id` order prevents PG `40P01` deadlocks in `UNNEST` batches.
 pub fn sort_billing_entries_by_key_id(entries: &mut [AccumulatedBillingDelta]) {
     entries.sort_by(|a, b| a.key_id.cmp(&b.key_id));
 }
 
-/// Evaluate a rolling USD spend window (`5h` / `1d` / `7d`), matching `api-keys.mjs` `rollSpendWindow`.
 pub fn roll_spend_window(
     current: &WindowQuotaState,
     window_ms: u64,
@@ -150,7 +149,6 @@ pub fn roll_spend_window(
     }
 }
 
-/// Inspect active spend in a rolling window at `now_ms`. Closed/expired windows read `used = 0.0`.
 pub fn active_window_usage(
     win: &WindowQuotaState,
     window_ms: u64,
@@ -191,7 +189,6 @@ pub enum QuotaCheckVerdict {
     },
 }
 
-/// Extract `(quota_requests, quota_requests_used)` from `ApiKeyAuthRecord`.
 pub fn extract_request_quota(rec: &ApiKeyAuthRecord) -> (i64, i64) {
     (
         rec.effective_quota_requests(),
@@ -199,7 +196,6 @@ pub fn extract_request_quota(rec: &ApiKeyAuthRecord) -> (i64, i64) {
     )
 }
 
-/// Check static status, expiration, request quota, USD quota, and open 5h/1d/7d rolling spend windows.
 pub fn check_api_key_quota(rec: &ApiKeyAuthRecord, now_ms: u64) -> QuotaCheckVerdict {
     let req_limit = rec.effective_quota_requests();
     let req_used = rec.effective_quota_requests_used();

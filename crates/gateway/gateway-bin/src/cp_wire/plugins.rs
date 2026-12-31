@@ -1,5 +1,3 @@
-//! Built-in panel plugins (`openai-degraded`, `claude-translation`) wired into `kin-gateway`.
-
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,8 +45,6 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 
 pub(crate) type DegradedUpdate = Arc<dyn Fn(&PluginSlotStateRecord) + Send + Sync>;
 
-/// Production [`OpenAiDegradedWorld`] over `SlotPlane`, `MonitorShared`, `SlotPatchRuntime`,
-/// `CpRoutesState`, and `vm2_store::Store`.
 #[derive(Clone)]
 pub struct GatewayOpenAiDegradedWorld {
     pub slots: Arc<SlotPlane>,
@@ -69,8 +65,6 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The email and plan of the slot's current account: the runtime row's metadata only when it
-/// belongs to that account, through the same overlay every other reader uses (#4663 review P2-2).
 fn slot_identity(
     vm: &Value,
     runtime: Option<&Value>,
@@ -88,8 +82,7 @@ fn slot_identity(
     (email, plan, level as u8)
 }
 
-/// GPT slots, except those signed in with ChatGPT: their token is not valid for the Codex backend
-/// the audio probe talks to.
+/// Exclude ChatGPT SIWC slots: their token is not valid for the Codex audio-probe backend.
 fn is_audio_probe_slot(vm: &Value) -> bool {
     vm2_schedcfg::codex::is_codex_vm(vm) && !vm.pointer("/codex/siwc").is_some_and(Value::is_object)
 }
@@ -106,8 +99,6 @@ pub(super) fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
     Some((identity, version))
 }
 
-/// The healthy non-local rows a degraded slot may be switched to. A non-empty `degraded_pool_ids`
-/// limits them to that list, with no fallback to the rest of the pool. Full rows are excluded.
 fn switch_candidates(
     pool: &vm2_slot::proxy_pool::Pool,
     running_by_proxy: &HashMap<String, u32>,
@@ -354,7 +345,6 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     if !world.binding_matches(&target) {
                         return Err("probe_account_changed".into());
                     }
-                    // The list may have changed since the candidates were read.
                     patch_rt
                         .rebind_exit(&target.id, Some(pid.as_str()), true)
                         .await
@@ -554,8 +544,6 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
     }
 }
 
-/// World of the active-probe plugins (`pelican-bicycle`, `dubias-fingerprint`). Their verdicts
-/// reach the `openai-degraded` slot state only through its monitor, which owns the state lock.
 struct ProbePluginWorld {
     base: Arc<GatewayOpenAiDegradedWorld>,
     degraded: Arc<OpenAiDegradedMonitor>,
@@ -907,8 +895,6 @@ fn map_err(err: PluginRunError) -> PluginApiError {
     }
 }
 
-/// Production [`TranslationWorld`] over `vm2_store::Store`: the `plugins` table and its column
-/// cipher.
 pub struct GatewayTranslationWorld {
     pub store: vm2_store::Store,
 }
@@ -973,10 +959,7 @@ impl TranslationWorld for GatewayTranslationWorld {
     }
 }
 
-/// Build the `claude-translation` engine for the data plane. It starts disabled; the control
-/// plane loads the stored settings once the database is reachable.
 pub fn new_translation_engine() -> Arc<Engine> {
-    // `VM2API_TRANSLATION_VALIDATOR`: `legacy` | `shadow` (default) | `v2`.
     let validator = std::env::var("VM2API_TRANSLATION_VALIDATOR")
         .ok()
         .and_then(|v| v.parse::<Validator>().ok())
@@ -991,7 +974,6 @@ pub fn new_translation_engine() -> Arc<Engine> {
     Arc::new(Engine::new(transport, validator))
 }
 
-/// What the plugin sent, in the gateway's cache Redis.
 pub struct GatewaySentStore(pub Arc<gateway_store::GatewayCache>);
 
 #[async_trait::async_trait]
@@ -1005,13 +987,8 @@ impl gateway_translation::memory::SentStore for GatewaySentStore {
     }
 }
 
-/// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 
-/// The engine's reply handle as the gateway's response path sees it: the segment shape
-/// (annotation + translation) stays in the plugin crate, the injection points stay in the
-/// gateway, and this newtype is the only seam between them (the orphan rule makes a direct
-/// impl impossible: the trait and the type live in different crates than this one).
 pub struct GatewayReplyInjection(pub std::sync::Arc<gateway_translation::engine::ReplyHandle>);
 
 #[async_trait::async_trait]
@@ -1028,8 +1005,6 @@ impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInject
         if cancelled {
             return String::new();
         }
-        // The handle bounds itself: its own timeout, its per-request attempt budget, and a
-        // passthrough (empty) on failure — the gateway's answer never waits on the provider.
         let cancel = gateway_translation::cancel::Cancel::new();
         self.0.translate_block(text, &cancel).await
     }
@@ -1062,8 +1037,7 @@ impl PromptTranslator for GatewayPromptTranslator {
         redaction: RedactionFilter<'_>,
         reply_filter: Option<OwnedFilter>,
     ) -> PromptTranslation {
-        // Nothing around Step 2 enforces the request's deadline, so the engine is given it and
-        // stops there by itself; the token covers a cancellation of this future only.
+        // Step 2 has no outer request-deadline guard; pass remaining budget directly to the engine.
         let cancel = Cancel::new();
         let now = gateway_translation::cancel::now_ms();
         let left_ms = budget
@@ -1071,9 +1045,6 @@ impl PromptTranslator for GatewayPromptTranslator {
             .saturating_duration_since(Instant::now())
             .as_secs_f64()
             * 1000.0;
-        // The slot's redaction boundary crosses into the engine as a plain borrow: what the
-        // deployment's redactor would mask never leaves to the provider. The future the engine
-        // returns is awaited inside this method, so the borrow never outlives `redaction`.
         let outbound_filter = redaction.map(|blocks| blocks as OutboundFilter<'_>);
         let outcome = self
             .0
@@ -1097,7 +1068,6 @@ impl PromptTranslator for GatewayPromptTranslator {
                     status = outcome.meta.as_ref().map(|meta| meta.status),
                     "[plugin:claude-translation] prompt"
                 );
-                // 工具回合可能只需翻译最终答复，是否保留句柄由引擎决定。
                 if let Some(reply) = outcome.reply {
                     let translator = Arc::new(GatewayReplyInjection(reply));
                     if outcome.changed {
@@ -1138,15 +1108,11 @@ fn unknown_plugin(id: &str) -> PluginApiError {
     PluginApiError::not_found("plugin_not_found", format!("未知插件: {id}"))
 }
 
-/// Registry of built-in panel plugins: `openai-degraded`, `pelican-bicycle`,
-/// `dubias-fingerprint` and `claude-translation`.
 pub struct GatewayPlugins {
     pub openai_degraded: Arc<OpenAiDegradedMonitor>,
     pub pelican_bicycle: Arc<PelicanBicycleMonitor>,
     pub dubias_fingerprint: Arc<DubiasFingerprintMonitor>,
     pub claude_translation: Arc<TranslationPlugin>,
-    /// The deployment's routing document, as of now. A panel preview is bound by the same
-    /// redaction rules a real request meets: the boundary is rebuilt per preview from this.
     routing: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
 }
 
@@ -1183,10 +1149,6 @@ impl GatewayPlugins {
         }
     }
 
-    /// The redaction boundary of the deployment's current routing: `true` means the text may
-    /// not leave. A deployment that has not switched redaction on has no boundary — `false`,
-    /// matching the data plane, where `NativeRedactor::sanitize` is a no-op until
-    /// `redaction_enabled` (review 3.3).
     fn translation_redaction(&self) -> impl Fn(&str) -> bool + '_ {
         move |text: &str| {
             let routing = (self.routing)();
@@ -1196,14 +1158,6 @@ impl GatewayPlugins {
         }
     }
 
-    /// Read the stored translation settings into the engine; run once the store is reachable.
-    /// Every read carries a 5 s timeout. At a promotion the read goes through the plugin's
-    /// `changes` lock, serialized with panel saves (review 6.2): a read cannot land on
-    /// pre-save data, and a failure marks stale under the same lock. The stale failure mode
-    /// is review 4.1's: the last-known `on_failure` applies, nothing leaves for the
-    /// provider, and the background loop retries until a reload succeeds. At boot the
-    /// failure is milder (review 5.1): the engine still holds its defaults — the plugin is
-    /// off, requests pass through untranslated — while the same loop retries.
     pub async fn load_translation(&self, at_promotion: bool) {
         let plugin = Arc::clone(&self.claude_translation);
         let load = async move {
@@ -1220,11 +1174,8 @@ impl GatewayPlugins {
         match outcome {
             Ok(()) => {}
             Err(error) if at_promotion => {
-                // `locked_load` marks stale itself on a read error; a *timeout* outside it
-                // needs the mark too — straight to the engine, without waiting on the
-                // `changes` lock: a wedged panel save must not hold up the promotion
-                // (review #4905). Worst case a just-saved setting waits one 30 s retry
-                // cycle before taking effect.
+                // Mark stale directly on timeout without acquiring `changes` so a wedged panel save
+                // cannot block promotion.
                 self.claude_translation.engine().mark_stale();
                 tracing::warn!(
                     %error,
@@ -1242,9 +1193,6 @@ impl GatewayPlugins {
         }
     }
 
-    /// Retry the stored settings every 30 s until a read succeeds. The retried `load` is
-    /// serialized with panel saves through the plugin's `changes` lock, and carries the
-    /// same 5 s timeout so a stuck database cannot wedge the lock.
     fn spawn_translation_reload_loop(&self) {
         let plugin = Arc::clone(&self.claude_translation);
         tokio::spawn(async move {
@@ -1286,7 +1234,6 @@ impl PluginRuntime for GatewayPlugins {
 
     async fn get_plugin(&self, id: &str, runs_limit: i64) -> Result<Value, PluginApiError> {
         if id == TRANSLATION_PLUGIN_ID {
-            // No slots and no runs: the summary is the whole detail.
             return self
                 .claude_translation
                 .summary()
@@ -1338,8 +1285,6 @@ impl PluginRuntime for GatewayPlugins {
 
     async fn run_plugin(&self, id: &str, body: &Value) -> Result<Value, PluginApiError> {
         if id == TRANSLATION_PLUGIN_ID {
-            // "Run" is a preview with the settings of the request; nothing is stored. The
-            // preview meets the same redaction boundary a real request does.
             let redaction = self.translation_redaction();
             return self
                 .claude_translation
@@ -1455,7 +1400,6 @@ impl PluginRuntime for GatewayPlugins {
     }
 }
 
-/// Late-bound plugin runtime holder attached to `PanelState` before monitors are constructed.
 #[derive(Default)]
 pub struct LatePlugins {
     inner: OnceLock<Arc<GatewayPlugins>>,
@@ -1538,7 +1482,6 @@ impl PluginRuntime for LatePlugins {
     }
 }
 
-/// Register the Leader-only scheduled job for built-in plugins on [`JobRunner`].
 pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
     // No job timeout: every sample is time-bounded, and a pool-wide abort would lose the round.
     let dubias = Arc::clone(&plugins.dubias_fingerprint);
@@ -1629,11 +1572,9 @@ mod slot_identity_tests {
         let whole = ids(&[]);
         assert_eq!(whole, ["px-a", "px-b"]);
         assert_eq!(ids(&["px-b", "px-new"]), ["px-b"]);
-        // Unprobed or deleted: nothing to switch to, and no fallback to the whole pool.
         assert!(ids(&["px-new"]).is_empty());
         assert!(ids(&["px-deleted"]).is_empty());
 
-        // A listed IPv6 row is a candidate only while the pool allows IPv6.
         let rows = [row("px-v6", "2001:db8::1", "ok")];
         for ipv6 in [false, true] {
             let config = JsObject::new()
@@ -1643,7 +1584,6 @@ mod slot_identity_tests {
             assert_eq!(found.len(), usize::from(ipv6));
         }
 
-        // A Codex or Claude slot takes one seat against the same limit.
         let bound = |id: &str, host: &str, vm: &str| {
             row(id, host, "ok").with("bound_vm_ids", vec![JsValue::from(vm)])
         };
@@ -1676,8 +1616,6 @@ mod slot_identity_tests {
         assert_ne!(binding, probe_binding(&vm("a", 2)));
     }
 
-    /// #4663 review P2-2: after a switch to A the row still holds B's email and plan; the plugin
-    /// must not report them for A. The row of the current account is used as before.
     #[test]
     fn plugin_identity_follows_the_current_account() {
         let vm = |id: &str| {
@@ -1716,7 +1654,6 @@ mod translation_tests {
         provider::{Answer, Body, Endpoint, Failure, Transport},
     };
 
-    /// A provider that never answers.
     struct Stalled;
 
     #[async_trait::async_trait]
@@ -1742,12 +1679,9 @@ mod translation_tests {
 
     #[test]
     fn a_routing_document_without_redaction_never_blocks_a_preview() {
-        // Review 3.3 (kept green through round 4): a deployment that has not switched
-        // redaction on has no boundary — not even the built-in detectors apply.
         let redaction_off = serde_json::json!({});
         let (_, redactor) = gateway_upstream::build_redactor_from_routing(&redaction_off);
         assert!(redactor.would_redact("我的电话 13800138000"));
-        // The gate the panel uses: `enabled` decides, not the detectors.
         let gate = |text: &str| {
             let (enabled, redactor) = gateway_upstream::build_redactor_from_routing(&redaction_off);
             enabled && redactor.would_redact(text)
@@ -1783,7 +1717,6 @@ mod translation_tests {
         };
         let config = TranslationConfig {
             enabled: true,
-            // Far beyond the gateway's time: only the deadline can end the attempt.
             timeout_ms: 30_000,
             ..TranslationConfig::default()
         };
@@ -1794,7 +1727,6 @@ mod translation_tests {
             .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
-        // Time is paused, so the clock only moves to a timer that fired: 300 ms, not 30 s.
         assert!(
             began.elapsed() < Duration::from_secs(5),
             "only the gateway's deadline can end the attempt this early: {:?}",
@@ -1908,7 +1840,6 @@ mod translation_tests {
     }
 
     fn world(secret: Option<&str>) -> GatewayTranslationWorld {
-        // A pool no test connects to: only the column codec runs here.
         let pool =
             gateway_store::build_pg_pool("postgresql://t:t@127.0.0.1:1/t", 1).expect("lazy pool");
         GatewayTranslationWorld {
@@ -1932,7 +1863,6 @@ mod translation_tests {
         assert!(secret.starts_with(vm2_store::secure::PREFIX));
         assert!(!secret.contains("sk-fixture-key"), "{secret}");
         assert_eq!(sealed.open(&secret).unwrap(), "sk-fixture-key");
-        // The secret was changed, or is gone after a restart: the stored key stays closed.
         for other in [world(Some("another-secret")), world(None)] {
             assert_eq!(
                 other.open(&secret).unwrap_err().code,
@@ -1943,7 +1873,6 @@ mod translation_tests {
 
     #[test]
     fn without_a_database_secret_no_key_is_stored_in_the_clear() {
-        // `maybe_encrypt` would pass the clear key through: the plugin refuses instead.
         let bare = world(None);
         assert!(!bare.can_seal());
         assert_eq!(
@@ -1955,10 +1884,6 @@ mod translation_tests {
 
 #[cfg(test)]
 mod translation_store_tests {
-    //! The plugin row against a real PostgreSQL: the repository, the column cipher and a reload.
-    //! Like the other database-backed tests this needs `VM2API_TEST_PG_URL`, and
-    //! returns at once without one.
-
     use super::*;
     use gateway_translation::prompt::Validator;
     use gateway_translation::provider::{Answer, Body, Endpoint, Failure, Transport};
@@ -1966,7 +1891,6 @@ mod translation_store_tests {
     use std::collections::VecDeque;
     use vm2_jscompat::json;
 
-    /// A `finish_reason: "stop"` answer with the given translation.
     fn ok(content: &str) -> Answer {
         let mut message = json::Object::new();
         message.set(
@@ -1988,7 +1912,6 @@ mod translation_store_tests {
         }
     }
 
-    /// Answers from a script and records the bearer token of every request.
     struct Answering {
         answers: Mutex<VecDeque<Answer>>,
         keys: Mutex<Vec<String>>,
@@ -2023,10 +1946,8 @@ mod translation_store_tests {
         }
     }
 
-    /// The gateway's own DDL for the plugin tables.
     const PLUGIN_TABLES: &str = include_str!("../../../../../migrations/039_plugins.sql");
 
-    /// A throwaway schema holding the plugin tables.
     async fn pg_pool() -> Option<(String, deadpool_postgres::Pool)> {
         let base_url = gateway_store::test_pg_url()?;
         let unique = std::time::SystemTime::now()
@@ -2057,7 +1978,6 @@ mod translation_store_tests {
         Some((schema, pool))
     }
 
-    /// The store as the control plane builds it, cache included, with the given database secret.
     fn store(pool: &deadpool_postgres::Pool, secret: Option<&str>) -> vm2_store::Store {
         vm2_store::Store::new(
             vm2_store::pool::Db::from_pool(pool.clone()),
@@ -2067,7 +1987,6 @@ mod translation_store_tests {
         )
     }
 
-    /// Start the plugin the way the control plane does: the stored settings are read into the engine.
     async fn start(
         pool: &deadpool_postgres::Pool,
         secret: Option<&str>,
@@ -2104,7 +2023,6 @@ mod translation_store_tests {
         let Some((schema, pool)) = pg_pool().await else {
             return;
         };
-        // A fresh installation is off, and switching it on takes a key.
         let plugin = start(&pool, Some("secret-a"), None, Answering::new(Vec::new())).await;
         let fresh = plugin.summary().await.unwrap();
         assert_eq!(
@@ -2123,7 +2041,6 @@ mod translation_store_tests {
             "translation_key_missing"
         );
 
-        // Saving a key: the row keeps the ciphertext, the panel sees neither form of it.
         let saved = plugin
             .update(&json!({"enabled": true, "api_key": "sk-store-fixture-key"}))
             .await
@@ -2142,7 +2059,6 @@ mod translation_store_tests {
             assert!(!saved.to_string().contains(hidden), "{saved}");
         }
 
-        // A restart: the stored key is decrypted and used, with no key in the environment.
         let transport = Answering::new(vec![ok("Continue")]);
         let restarted = start(&pool, Some("secret-a"), None, transport.clone()).await;
         assert!(restarted.engine().enabled());
@@ -2155,7 +2071,6 @@ mod translation_store_tests {
         );
         assert_eq!(transport.keys(), ["sk-store-fixture-key"]);
 
-        // A later change keeps the key: the stored settings and the key load together again.
         restarted
             .update(&json!({"timeout_ms": 5000}))
             .await
@@ -2172,8 +2087,6 @@ mod translation_store_tests {
             .unwrap();
         assert_eq!(transport.keys(), ["sk-store-fixture-key"]);
 
-        // The database secret is gone after a restart: the key stays closed, an environment key
-        // does not quietly replace it, and the panel says so.
         let transport = Answering::new(vec![ok("Continue")]);
         let locked = start(&pool, None, Some("sk-env-fixture"), transport.clone()).await;
         assert!(locked.engine().enabled());

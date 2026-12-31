@@ -1,6 +1,3 @@
-//! Account Remediation Reconciler, AFO Sync Outbox Dispatcher, Safe Resource Reaper,
-//! Recovery Hook (`POST /api/integration/v1/remediation/recover`), and Integration Route wrapper.
-
 use crate::cp_wire::gemini::GeminiPlane;
 use crate::cp_wire::notify::ProcessNotify;
 use crate::cp_wire::slots::ResyncCallback;
@@ -36,7 +33,6 @@ pub const REAPER_CONFIG_SETTING_KEY: &str = "remediation_reaper_config";
 pub const AFO_SUPPLIER_TAGS_KEY: &str = "afo_supplier_tags";
 pub const MAX_OUTBOX_ATTEMPTS: i32 = 10;
 
-/// Hot-reloadable AFO webhook config stored in `settings['afo_remediation_webhook']`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AfoWebhookConfig {
     #[serde(default)]
@@ -53,7 +49,6 @@ fn default_timeout_ms() -> u64 {
     10_000
 }
 
-/// Hot-reloadable safe reaper config stored in `settings['remediation_reaper_config']`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReaperConfig {
     #[serde(default)]
@@ -82,7 +77,6 @@ impl Default for ReaperConfig {
     }
 }
 
-/// Ownership classification resolved from `vms.origin` and `settings['afo_supplier_tags']`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnershipInfo {
     pub ownership_type: String,
@@ -90,7 +84,6 @@ pub struct OwnershipInfo {
     pub supplier_name: Option<String>,
 }
 
-/// Mask an email address as `ab***@domain.com` (keeping at most 2 leading chars of local part).
 pub fn mask_email(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
@@ -104,9 +97,6 @@ pub fn mask_email(raw: &str) -> String {
     format!("{prefix}***@{domain}")
 }
 
-/// Returns true when a supplier tag entry represents a platform-owned pool/group
-/// (e.g. `supplier_id = "platform-self"` / `"platform-zero"` / `"__platform__"`)
-/// rather than an external third-party supplier.
 pub fn is_platform_owned_tag(supplier_id: Option<&str>, supplier_name: Option<&str>) -> bool {
     if let Some(sid) = supplier_id.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = sid.to_ascii_lowercase();
@@ -127,7 +117,6 @@ pub fn is_platform_owned_tag(supplier_id: Option<&str>, supplier_name: Option<&s
     false
 }
 
-/// Resolve account ownership from `vms.origin` and `settings['afo_supplier_tags']`.
 pub fn resolve_ownership(
     platform: &str,
     node_id: &str,
@@ -204,7 +193,6 @@ pub fn resolve_ownership(
     }
 }
 
-/// Compute HMAC-SHA256 signature over `"{timestamp}.{event_id}.{body}"` -> `"sha256=<hex>"`.
 pub fn compute_afo_hmac_signature(
     secret: &str,
     timestamp: i64,
@@ -219,14 +207,11 @@ pub fn compute_afo_hmac_signature(
     format!("sha256={hex_sig}")
 }
 
-/// Exponential backoff in seconds: `15 * 2^(attempts - 1)`, capped at 3600s (1 hour).
 pub fn outbox_backoff_secs(attempts: i32) -> i64 {
     let shift = attempts.saturating_sub(1).clamp(0, 10) as u32;
     (15i64.saturating_mul(1i64 << shift)).min(3600)
 }
 
-/// Enforce that a node with an open Class-A banned remediation action cannot be recovered
-/// unless `force_unban == true`.
 pub fn check_class_a_force_unban_guard(
     open_actions: &[RemediationActionRow],
     force_unban: bool,
@@ -292,7 +277,6 @@ fn build_afo_event_base(
     obj
 }
 
-/// Build the AFO webhook JSON payload for `account.class_a_banned` / `account.class_b_action_required`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_remediation_event_payload(
     event_id: &str,
@@ -333,8 +317,6 @@ pub fn build_remediation_event_payload(
     )
 }
 
-/// Build the AFO webhook JSON payload with supplier remediation metadata
-/// (`recommended_action` and `proxy_risk_flags`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_remediation_event_payload_with_risk(
     event_id: &str,
@@ -386,7 +368,6 @@ pub fn build_remediation_event_payload_with_risk(
     Value::Object(obj)
 }
 
-/// Build the AFO webhook JSON payload for `account.recovered`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_recovered_event_payload(
     event_id: &str,
@@ -459,7 +440,6 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Shared runtime backing the 3 remediation background jobs and the recovery endpoint.
 pub struct RemediationRuntime {
     pub store: Vm2Store,
     pub engine: Arc<SchedulerEngine>,
@@ -469,17 +449,13 @@ pub struct RemediationRuntime {
     pub on_resync: ResyncCallback,
     pub public_base_url: String,
     pub http: reqwest::Client,
-    /// The routing document the gateway serves right now.
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
-/// `failover.account_auto_stop`: off unless it is exactly `true`.
 fn auto_stop_enabled(routing: &Value) -> bool {
     routing.pointer("/failover/account_auto_stop") == Some(&Value::Bool(true))
 }
 
-/// The verdicts of a platform may stop accounts only while its health mode is `enforce` and no
-/// fleet-wide incident is open (`platform`: `claude`, `codex`, `gemini`).
 fn may_stop(health: &HealthShadowReportResponse, platform: &str) -> bool {
     health.platforms.iter().any(|p| {
         p.platform == platform && p.mode == CredentialHealthMode::Enforce && !p.breaker_tripped
@@ -571,8 +547,6 @@ impl RemediationRuntime {
             .await;
     }
 
-    /// Reconciler pass (every 30s, leader-only). With `failover.account_auto_stop` off it stops
-    /// nothing and records nothing.
     pub async fn run_reconciler_once(&self) -> Result<(), String> {
         if !auto_stop_enabled(&(self.routing)()) {
             return Ok(());
@@ -592,7 +566,6 @@ impl RemediationRuntime {
         let mut alerts: Vec<RemediationAlertItem> = Vec::new();
         let mut mutated_topology = false;
 
-        // 1. Reconcile Claude accounts with terminal health states.
         let claude_candidates = if may_stop(&health, "claude") {
             self.store
                 .remediation()
@@ -618,8 +591,7 @@ impl RemediationRuntime {
                 committed.publish(self.store.cache().as_ref());
                 mutated_topology = true;
             }
-            // Avoid duplicate remediation actions/alerts when we only reconciled a lagging
-            // `vms.schedulable` flag for a node that already has an open action of this class.
+            // Skip duplicate actions/alerts if an open action already exists and we only synced a lagging schedulable flag.
             if self
                 .store
                 .remediation()
@@ -731,7 +703,6 @@ impl RemediationRuntime {
             }
         }
 
-        // 2. Reconcile Gemini environments with terminal health states.
         let gemini_candidates = if may_stop(&health, "gemini") {
             self.store
                 .remediation()
@@ -764,7 +735,6 @@ impl RemediationRuntime {
                     let Some(sev) = classify_severity(&cand.code) else {
                         continue;
                     };
-                    // Skip orphan health rows not present on the live Gemini host (reaper cleans them).
                     let Some(env_val) = env_by_id.get(cand.node_id.as_str()).copied() else {
                         continue;
                     };
@@ -923,7 +893,6 @@ impl RemediationRuntime {
             }
         }
 
-        // 2b. Reconcile Codex VMs with terminal health states.
         let codex_candidates = if may_stop(&health, "codex") {
             self.store
                 .remediation()
@@ -1060,7 +1029,6 @@ impl RemediationRuntime {
             (self.on_resync)("account_remediation");
         }
 
-        // 3. Dispatch Telegram notifications if enabled.
         if !alerts.is_empty() {
             let notify_cfg = self.notify_svc.config();
             if notify_cfg.get("enabled") == Some(&Value::Bool(true))
@@ -1105,7 +1073,6 @@ impl RemediationRuntime {
         Ok(())
     }
 
-    /// Outbox dispatcher pass (every 5s, leader-only).
     pub async fn run_outbox_dispatcher_once(&self) -> Result<(), String> {
         let cfg = self.read_webhook_config().await;
         if !cfg.enabled || cfg.url.trim().is_empty() {
@@ -1161,14 +1128,13 @@ impl RemediationRuntime {
         Ok(())
     }
 
-    /// Safe Resource Reaper pass (hourly, leader-only).
     pub async fn run_reaper_once(&self) -> Result<(), String> {
         let cfg = self.read_reaper_config().await;
         if !cfg.enabled {
             return Ok(());
         }
 
-        // 1. Collect live Gemini env IDs (None if host unavailable so we never false-orphan).
+        // None when Gemini host is unreachable so reaper never false-orphans live envs.
         let live_gemini_ids: Option<Vec<String>> = self
             .gemini_plane
             .host
@@ -1183,7 +1149,6 @@ impl RemediationRuntime {
                 })
             });
 
-        // 2. Orphan scheduler_credential_health_states cleanup.
         let orphans = self
             .store
             .remediation()
@@ -1211,7 +1176,6 @@ impl RemediationRuntime {
             }
         }
 
-        // 3. Gemini host orphan dir reaper.
         match self
             .gemini_plane
             .host
@@ -1230,7 +1194,6 @@ impl RemediationRuntime {
             ),
         }
 
-        // 4. Reclaim Class-A open remediation actions past grace period with ok_24h == 0.
         let due = self
             .store
             .remediation()
@@ -1322,7 +1285,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             "account"
         };
 
-        // Resolve canonical `(node_id, vm_id)` when applicable.
         let (canonical_node_id, resolved_vm_id): (String, Option<String>) = if is_gemini {
             (node_id.to_owned(), None)
         } else if is_codex {
@@ -1340,7 +1302,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             }
         };
 
-        // Gather open remediation actions (for Claude, check both account_id and vm_id).
         let related_claude_ids = if is_gemini || is_codex {
             Vec::new()
         } else {
@@ -1364,7 +1325,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             }
         }
 
-        // Reject Class-A recovery unless `force_unban=true`.
         check_class_a_force_unban_guard(&open_actions, force_unban)?;
 
         let supplier_tags = self
@@ -1402,7 +1362,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
         let (pool_active, pool_total): (i64, i64);
 
         if is_gemini {
-            // 1. Enable on Gemini host first — propagate error if host enable fails.
             self.gemini_plane
                 .host
                 .call("enable", json!({ "id": node_id }))
@@ -1418,9 +1377,7 @@ impl RemediationRecoveryHook for RemediationRuntime {
                     )
                 })?;
 
-            // 2. Clear persisted health states & unrest in SchedulerEngine before optional recheck.
-            //    Keep `schedulable = false` until after `retest()` passes so a failed recheck
-            //    never leaves an unhealthy environment schedulable.
+            // Keep `schedulable = false` until `retest()` passes so a failed recheck never exposes an unhealthy env.
             cleared_health = self
                 .store
                 .remediation()
@@ -1442,7 +1399,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 model_scope: None,
             });
 
-            // 3. If trigger_recheck, run model retest and verify it succeeded and is not quarantined.
             if trigger_recheck {
                 let run = self
                     .gemini_plane
@@ -1483,7 +1439,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
-            // 4. Only now restore schedulable flag and resolve open remediation actions.
             let _ = self.gemini_plane.prefs.patch(
                 node_id,
                 &Map::from_iter([("schedulable".to_owned(), Value::Bool(true))]),
@@ -1505,7 +1460,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 vec!["auth_state=enabled".into(), "schedulable=1".into()]
             };
 
-            // Compute Gemini pool watermark (best-effort).
             let (active, total) = self
                 .gemini_plane
                 .host
@@ -1522,7 +1476,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             pool_active = active;
             pool_total = total;
         } else if is_codex {
-            // Codex VM recovery (`codex_vm:<vm_id>`).
             let committed = self
                 .store
                 .remediation()
@@ -1574,7 +1527,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             pool_active = wm.active;
             pool_total = wm.total;
         } else {
-            // Claude dual-key recovery (`account_id` + optional `vm_id`).
             let committed = self
                 .store
                 .remediation()
@@ -1585,7 +1537,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             reenabled = outcome.any_changed();
             committed.publish(self.store.cache().as_ref());
 
-            // Clear `scheduler_credential_health_states` for all related Claude ids across both node_types.
             for id in &related_claude_ids {
                 for nt in ["account", "claude_vm"] {
                     cleared_health += self
@@ -1599,7 +1550,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
-            // Notify SchedulerEngine for both `account:<id>` and `claude_vm:<id>`.
             for id in &related_claude_ids {
                 for nk in [
                     NodeKey::new(format!("account:{id}")),
@@ -1621,7 +1571,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
                 }
             }
 
-            // Resolve open actions for all related Claude ids.
             let mut total_resolved: u64 = 0;
             for id in &related_claude_ids {
                 for nt in ["account", "claude_vm"] {
@@ -1674,7 +1623,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
 
-        // Enqueue `account.recovered` into `afo_sync_outbox`.
         let ts = now_unix_secs();
         let event_id = format!("rec_{norm_platform}_{canonical_node_id}_{ts}");
         let evidence_summary = format!(
@@ -1753,7 +1701,6 @@ impl RemediationRecoveryHook for RemediationRuntime {
     }
 }
 
-/// Register the 3 Leader-only remediation jobs on `JobRunner`.
 pub fn register_jobs(runner: &Arc<JobRunner>, rt: Arc<RemediationRuntime>) {
     {
         let r = Arc::clone(&rt);
@@ -1802,9 +1749,6 @@ pub fn register_jobs(runner: &Arc<JobRunner>, rt: Arc<RemediationRuntime>) {
     }
 }
 
-/// Integration API extension wrapper that exposes `POST /api/integration/v1/remediation/recover`
-/// (delegating to `POST /api/panel/remediation/recover` under full Integration API auth) while
-/// forwarding all other extension routes to `inner`.
 pub struct RemediationIntegrationExt {
     pub inner: Option<Arc<dyn IntegrationExt>>,
 }
@@ -1927,7 +1871,6 @@ mod tests {
         assert_eq!(own4.supplier_id, None);
         assert_eq!(own4.supplier_name, None);
 
-        // Platform-owned tag prefixes must resolve as `owned` while retaining tag labels.
         let platform_tags = json!({
             "vm:cf-self": { "supplier_id": "platform-self", "supplier_name": "平台自有" },
             "vm:cf-zero": { "supplier_id": "platform-zero", "supplier_name": "平台自有-零注入" },
@@ -2005,7 +1948,6 @@ mod tests {
         };
         let actions = vec!["status=disabled".to_owned(), "schedulable=0".to_owned()];
 
-        // Claude with vm_id -> external_id = vm_id
         let claude_p = build_remediation_event_payload(
             "rem_1_100",
             "account.class_a_banned",
@@ -2045,7 +1987,6 @@ mod tests {
         assert_eq!(claude_p["recommended_action"], "replace_banned");
         assert_eq!(claude_p["proxy_risk_flags"], json!([]));
 
-        // Gemini verify_account with proxy risk flags -> rebind_proxy_first
         let gem_risky = build_remediation_event_payload_with_risk(
             "rem_risk_100",
             "account.class_b_action_required",
@@ -2071,7 +2012,6 @@ mod tests {
             json!(["shared_slash24", "high_risk_isp"])
         );
 
-        // Gemini verify_account without proxy risk flags -> verify
         let gem_clean = build_remediation_event_payload_with_risk(
             "rem_clean_100",
             "account.class_b_action_required",
@@ -2094,7 +2034,6 @@ mod tests {
         assert_eq!(gem_clean["recommended_action"], "verify");
         assert_eq!(gem_clean["proxy_risk_flags"], json!([]));
 
-        // Claude without vm_id -> external_id falls back to account_id
         let claude_no_vm = build_remediation_event_payload(
             "rem_2_100",
             "account.class_b_action_required",
@@ -2115,7 +2054,6 @@ mod tests {
         );
         assert_eq!(claude_no_vm["external_id"], "acc-2");
 
-        // Gemini -> external_id = env_id
         let gem_p = build_remediation_event_payload(
             "rem_3_100",
             "account.class_b_action_required",
@@ -2142,7 +2080,6 @@ mod tests {
         assert_eq!(gem_p["pool_total"], 8);
         assert_eq!(gem_p["supplier_user_id"], "sup-42");
 
-        // account.recovered payload
         let rec_p = build_recovered_event_payload(
             "rec_claude_acc-1_200",
             "claude",
@@ -2177,7 +2114,6 @@ mod tests {
             "operator_recovery; force_unban=true, trigger_recheck=false"
         );
 
-        // Codex -> external_id = vm_id, platform = openai, node_type = codex_vm
         let codex_p = build_remediation_event_payload(
             "rem_4_100",
             "account.class_a_banned",

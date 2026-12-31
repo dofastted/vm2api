@@ -1,10 +1,3 @@
-//! Direct upload control plane and the restricted MCP endpoint for video and Sound (Codex kernel
-//! ABI 2). What only concerns Sound is in `codex_sound`.
-//!
-//! The client uploads straight to the signed upstream URL, so media bytes never reach the
-//! gateway. Only `file_id` ownership is kept (see `CodexFileOwnershipRegistry`): confirming a
-//! file or calling a tool must come from the key that created it and runs on the same account.
-
 use super::codex_media::{MediaCall, MediaOperation, json_rpc_failure};
 use super::codex_sound::{self, SoundCharge};
 use super::inference_extra::{
@@ -47,11 +40,8 @@ use vm2_core::routing::{CodexMedia, CodexMediaPrices};
 const FILES_PATH: &str = "/v1/openai/backend-api/files";
 const MCP_PATH: &str = "/v1/openai/backend-api/ps/mcp";
 const DEFAULT_MODEL: &str = "gpt-5.4";
-/// The only video tool that is charged.
 const VIDEO_VIEW: &str = "video_understanding.video_view";
-/// The kernel rejects larger operation bodies.
 const MAX_BODY_BYTES: usize = 128 * 1024;
-/// Tool results inline frames and audio as Base64; the kernel caps the upstream reply at 64 MiB.
 const MAX_RESPONSE_BYTES: usize = 65 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +98,6 @@ fn sound_disabled() -> Response {
     )
 }
 
-/// Unknown, expired and foreign files share one answer so IDs cannot be probed.
 fn unavailable() -> Response {
     reject(
         404,
@@ -132,7 +121,6 @@ pub(super) fn url_hash(url: &str) -> String {
         .collect()
 }
 
-/// `notifications/initialized` and `ping` need no upstream account.
 fn mcp_control_reply(message: &Value) -> Option<Response> {
     if message["jsonrpc"] != "2.0" {
         return None;
@@ -147,7 +135,6 @@ fn mcp_control_reply(message: &Value) -> Option<Response> {
     }
 }
 
-/// File a `tools/call` refers to, plus the hash of the `download_url` it presents.
 fn tool_call_file(message: &Value) -> Result<(String, Option<String>), Response> {
     let args = &message["params"]["arguments"];
     let (id, hash) = match message["params"]["name"].as_str() {
@@ -179,7 +166,7 @@ pub(crate) async fn handle_codex_video(
     inflight: InflightGuard,
 ) -> Response {
     let req_id = resolve_request_id(req.headers());
-    // Keep the large video future out of the shared router's poll frame, even on other routes.
+    // Keep the large video future out of the shared router's poll frame.
     let resp = match Box::pin(handle_inner(state, route, req_id.clone(), req, inflight)).await {
         Ok(resp) | Err(resp) => resp,
     };
@@ -212,8 +199,6 @@ async fn handle_inner(
     let deadline_ms = cfg.total_retry_deadline_ms.max(1);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
 
-    // Authenticate and admit before reading the body. Which tool is called, and so whether a
-    // used-up key may still collect its audio with it, only shows afterwards.
     let paid_work = (media.sound && route == CodexVideoRoute::Mcp).then_some(PaidWork::Unread);
     let (api_key, rpm) = authenticate_and_gate_quota_bounded(
         dp,
@@ -260,7 +245,6 @@ async fn handle_inner(
     if paid_work.is_some() && !codex_sound::collects_paid_task(&body) {
         refusal = used_up_refusal(&api_key, WireProtocol::OpenAiResponses);
     }
-    // Confirming only finishes an upload that was created while its switch was still on.
     if refusal.is_none() && !matches!(route, CodexVideoRoute::Confirm(_)) {
         refusal = match kind {
             CodexMediaKind::Video if !media.video => Some(video_disabled()),
@@ -278,7 +262,6 @@ async fn handle_inner(
     let mut session = None;
     let mut model = default_model;
     let mut billing = MediaBilling::LogOnly;
-    // File this request works on, plus the hash of the `download_url` it presents.
     let mut file = None;
     let mut task_id = None;
     let list_both = route == CodexVideoRoute::Mcp
@@ -290,7 +273,6 @@ async fn handle_inner(
             if let Some(m) = body["codex_model"].as_str() {
                 model = check_codex_key_scope(&api_key, Some(m), DEFAULT_MODEL)?;
             }
-            // The thread only steers scheduling towards the conversation's account.
             let thread = body
                 .as_object_mut()
                 .and_then(|o| o.remove("codex_thread_id"));
@@ -444,7 +426,6 @@ async fn handle_inner(
     Ok(resp)
 }
 
-/// Log protocol and channel of each kind.
 fn channel(kind: CodexMediaKind) -> (&'static str, &'static str) {
     match kind {
         CodexMediaKind::Video => ("openai.video", "codex-video"),
@@ -452,8 +433,6 @@ fn channel(kind: CodexMediaKind) -> (&'static str, &'static str) {
     }
 }
 
-/// What a request is for. A confirmation only learns that from the stored file, and discovery is
-/// answered by video unless only Sound is on.
 fn requested_kind(route: &CodexVideoRoute, body: &Value, media: CodexMedia) -> CodexMediaKind {
     let sound = match route {
         CodexVideoRoute::Create => body["codex_connector_id"] == codex_sound::CONNECTOR,
@@ -470,8 +449,6 @@ fn requested_kind(route: &CodexVideoRoute, body: &Value, media: CodexMedia) -> C
 
 type OwnedFile = (String, CodexFileOwnership, CodexVideoFile);
 
-/// A tool only takes a confirmed file of its own kind, presented with the `download_url` it was
-/// confirmed with.
 async fn usable_file(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -602,13 +579,10 @@ pub(super) struct Operation<'a> {
     capability: &'static str,
     model: &'a str,
     body: &'a Value,
-    /// Set for operations on an existing file or task, which only its own account can serve.
     owner: Option<&'a CodexFileOwnership>,
-    /// The answer when `owner` is no longer on its slot.
     gone: fn() -> Response,
     session: Option<CompactString>,
-    /// Never sent twice, whatever becomes of the first try: the upstream may already be working
-    /// on it, and a second one would use the account's allowance again.
+    /// Never retry: the upstream may already be working on it and spend allowance twice.
     once: bool,
 }
 
@@ -716,7 +690,6 @@ pub(super) async fn dispatch(
                     accounts = %refused_accounts(&err),
                     "codex media got no account"
                 );
-                // Prefer the upstream answer over "no more accounts".
                 if last.is_none() && operation.kind == CodexMediaKind::Sound {
                     last = codex_sound::no_paid_account(&err, &excluded);
                 }
@@ -776,7 +749,6 @@ pub(super) async fn dispatch(
             Ok::<_, CodexKernelFeatureError>((resp.status, resp.headers, raw, binding))
         };
         match tokio::time::timeout_at(deadline, exchange).await {
-            // A reply that fills the limit was cut off there.
             Ok(Ok((status, _, body, _)))
                 if status.is_success() && body.len() >= MAX_RESPONSE_BYTES =>
             {
@@ -803,7 +775,6 @@ pub(super) async fn dispatch(
                     status = status.as_u16(),
                     "codex media rejected upstream"
                 );
-                // The slot was re-bound to another login, which does not hold this file.
                 if operation.owner.is_some()
                     && status == StatusCode::CONFLICT
                     && body_is_account_binding_changed(&body)
@@ -811,9 +782,7 @@ pub(super) async fn dispatch(
                     guard.release_aborted(Some("media_owner_gone".into()));
                     return Err((operation.gone)());
                 }
-                // Many accounts simply lack video or Sound access. Only a rejected login says something
-                // about the account itself; anything else must neither cool it down for text
-                // turns nor count as a success that clears its recorded failures.
+                // Only 401 indicates an account problem; other failures must neither cool down text turns nor clear errors.
                 if status == StatusCode::UNAUTHORIZED {
                     guard.release_failure(
                         ReleaseOutcome::Error,
@@ -876,9 +845,6 @@ pub(super) async fn dispatch(
     Err(last.unwrap_or_else(|| reject(504, "worker_timeout", "Codex media deadline exceeded")))
 }
 
-/// Why the accounts this operation could use were refused: full ones stay in `order`, the rest are
-/// in `excluded`. The nodes it ruled out itself (every other account, for an existing file) would
-/// bury the one that matters.
 fn refused_accounts(err: &ScheduleError) -> String {
     let Some(explain) = err.explain() else {
         return String::new();
@@ -907,9 +873,7 @@ fn refused_accounts(err: &ScheduleError) -> String {
         .join(", ")
 }
 
-/// Upstream error bodies may describe the account, so only the status and retry hint pass through.
 fn upstream_rejection(kind: CodexMediaKind, status: StatusCode, headers: &HeaderMap) -> Response {
-    // A rejected upstream login is not the caller's credential problem.
     let public = if status == StatusCode::UNAUTHORIZED {
         502
     } else {

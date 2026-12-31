@@ -12,14 +12,12 @@ pub const DEFAULT_REDIS_KEY_PREFIX: &str = "vm2api:";
 pub const DEFAULT_REDIS_COMMAND_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 3_000;
 
-/// Per-body Unicode scalar limit, independent of the byte budget for the entire PG row.
 pub const DEFAULT_MAX_DEBUG_BODY_CHARS: usize = 200_000;
 pub const MIN_DEBUG_BODY_CHARS: usize = 1_000;
 pub const MAX_DEBUG_BODY_CHARS: usize = 500_000;
 
 pub fn debug_body_chars_override(value: &serde_json::Value) -> Option<usize> {
-    // The panel's JS-compatible parser canonicalizes e.g. 50000.0 to an integer,
-    // while the file watcher reads the original JSON number with serde_json.
+    // Accept float integers like 50000.0 from JSON alongside integer values.
     let chars = value.as_f64()?;
     if chars.fract() != 0.0
         || !(MIN_DEBUG_BODY_CHARS as f64..=MAX_DEBUG_BODY_CHARS as f64).contains(&chars)
@@ -29,7 +27,6 @@ pub fn debug_body_chars_override(value: &serde_json::Value) -> Option<usize> {
     Some(chars as usize)
 }
 
-/// Missing/null routing values inherit the environment without pinning it on unrelated saves.
 pub fn resolve_debug_body_chars(logging: Option<&serde_json::Value>) -> usize {
     let env = std::env::var("KIN_REQUEST_LOG_DEBUG_CHARS").ok();
     resolve_debug_body_chars_with_env(logging, env.as_deref())
@@ -79,7 +76,6 @@ pub enum DbBackend {
     Postgres,
 }
 
-/// Panel session backing mode matching `src/lib/core/security.mjs` (`VM2API_SESSION_STORE`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PanelSessionStoreMode {
@@ -88,8 +84,6 @@ pub enum PanelSessionStoreMode {
     File,
 }
 
-/// Configured env-admin identity metadata matching `getPanelAdmin()` without retaining
-/// the plaintext password in memory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PanelAdminConfig {
     pub username: String,
@@ -183,8 +177,6 @@ fn percent_encode_userinfo(input: &str) -> String {
     out
 }
 
-/// Resolve PostgreSQL connection URL from environment variables, aligned 1:1 with
-/// `src/lib/db/pg/config.mjs` (`resolvePgConfig` + `buildPgConnectionString`).
 pub fn resolve_pg_database_url_from_env() -> Option<String> {
     resolve_pg_database_url_from_lookup(env_get)
 }
@@ -243,9 +235,6 @@ where
     ))
 }
 
-/// Resolve optional Redis connection URL from environment variables, aligned 1:1 with
-/// `src/lib/db/pg/config.mjs` (`resolveRedisConfig`).
-/// Returns `None` when `VM2API_REDIS_DISABLED` is truthy or no Redis URL/host is configured.
 pub fn resolve_redis_url_from_env() -> Option<String> {
     resolve_redis_url_from_lookup(env_get)
 }
@@ -329,11 +318,6 @@ fn extract_url_host(raw: &str) -> Option<String> {
     }
 }
 
-/// Resolve optional dedicated stateful Redis (`redis-state`) connection URL from environment
-/// variables, aligned 1:1 with Node's `REDIS_STATE_URL` contract.
-/// Returns `None` when `VM2API_REDIS_DISABLED` / `VM2API_REDIS_STATE_DISABLED` is truthy, when no
-/// dedicated state Redis URL/host is configured, or when Compose injects a loopback
-/// `REDIS_STATE_HOST` fallback while primary `REDIS_URL`/`REDIS_HOST` targets an external host.
 pub fn resolve_redis_state_url_from_env() -> Option<String> {
     resolve_redis_state_url_from_lookup(env_get)
 }
@@ -399,8 +383,6 @@ where
     Some(format!("{scheme}://{auth}{host}:{port}/{db}"))
 }
 
-/// Resolve active database driver (`postgres` only) from env, matching `resolveDbDriver`.
-/// Rejects explicit `sqlite` / `sqlite3` selection fail-closed with [`SQLITE_REMOVED_ERROR`].
 pub fn resolve_db_driver_from_env() -> Result<DbBackend, StoreError> {
     resolve_db_driver_from_lookup(env_get)
 }
@@ -425,8 +407,6 @@ where
     Ok(DbBackend::Postgres)
 }
 
-/// Resolve PG pool max connections (`VM2API_PG_POOL_MAX` / `VM2API_DB_MAX_OPEN_CONNS` /
-/// `DATABASE_MAX_OPEN_CONNS`), clamped to `4..=200`, defaulting to `24`.
 pub fn resolve_pg_pool_max_from_env() -> usize {
     resolve_pg_pool_max_from_lookup(env_get)
 }
@@ -483,8 +463,6 @@ pub fn resolve_redis_connect_timeout_ms_from_env() -> u64 {
     )
 }
 
-/// Resolve panel session store switch matching `src/lib/core/security.mjs`
-/// (`VM2API_SESSION_STORE=file|redis`, default `redis`).
 pub fn resolve_panel_session_store_mode_from_env() -> PanelSessionStoreMode {
     resolve_panel_session_store_mode_from_lookup(env_get)
 }
@@ -503,8 +481,6 @@ where
     }
 }
 
-/// Resolve configured env-admin metadata matching `src/lib/core/security.mjs` (`getPanelAdmin`),
-/// without retaining the plaintext password in memory.
 pub fn resolve_panel_admin_from_env() -> PanelAdminConfig {
     resolve_panel_admin_from_lookup(env_get)
 }

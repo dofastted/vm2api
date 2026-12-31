@@ -1,5 +1,3 @@
-//! Experimental shared admission in front of the wired gateway, never a production flag.
-//! PG hard quota and local scheduler leases stay mandatory on both arms.
 use super::*;
 use gateway_store::PgPool;
 use redis::{aio::MultiplexedConnection, streams::StreamRangeReply};
@@ -28,7 +26,6 @@ pub(super) struct Board {
     queues: [String; 3],
     mode: String,
     pub on_eof: bool,
-    // Per-event projection latency, in us, keyed by synthetic request ID.
     lag: Arc<Mutex<HashMap<String, u64>>>,
 }
 
@@ -147,7 +144,6 @@ impl Board {
             let before = Instant::now();
             let (slot, pending, free) = self.step(&self.mode, &op, rid, restricted, body).await?;
             let after = Instant::now();
-            // Redis receipt and first match share a single script round trip.
             if attempt == 0 && self.mode == "redis" {
                 receipt = us(after, start);
             }
@@ -216,8 +212,6 @@ impl Board {
         }
         Err("rejection not projected".into())
     }
-    // Single consumer. PG autocommit must finish before XDEL. Starting a fresh
-    // consumer after a crash repeats the same immutable (op, phase) rows.
     pub async fn project(&self, ack: bool) -> Result<usize> {
         let mut c = self.conn.clone();
         let batch: StreamRangeReply = redis::cmd("XRANGE")
@@ -249,7 +243,6 @@ impl Board {
         let payload = serde_json::to_string(&data)?;
         let inserted = db.execute(&stmt, &[&payload]).await?;
         if inserted != ids.len() as u64 {
-            // A key collision is safe to acknowledge only for the same immutable event.
             let identical: i64 = db
                 .query_one(
                     "SELECT count(*) FROM jsonb_to_recordset($1::text::jsonb)
@@ -361,8 +354,6 @@ impl Board {
             .get(0);
         assert_eq!(count, 4 * n as i64);
         if !rows.is_empty() {
-            // The pre-gateway event carries the workload ID. Bind it to the
-            // independent Rust ingress returned by that exact HTTP response.
             let links = serde_json::to_string(rows)?;
             let joined = db
                 .query_one(
@@ -394,8 +385,6 @@ impl Board {
     }
 }
 
-// Each phase is a new OS process. The runner controls only its own two
-// disposable containers, and preserves their volumes across SIGKILL.
 #[tokio::test]
 #[ignore = "run-dispatch.sh controls PG and Redis restarts"]
 async fn recovery() -> Result<()> {
@@ -416,7 +405,6 @@ async fn recovery() -> Result<()> {
             if mode == "pg" {
                 b.receipt(op, op, op).await?;
             }
-            // Older d needs a compatible slot. It must not block e on 66.
             assert_eq!(b.step(&mode, op, op, restricted, op).await?.0, want);
         }
         if mode == "pg" {
@@ -475,8 +463,6 @@ async fn recovery() -> Result<()> {
     assert_eq!(n, if mode == "pg" { 4 } else { 10 });
     assert_eq!(b.project(true).await?, 0);
     let replay = us(Instant::now(), start);
-    // An ambiguous side effect stays quarantined. A retry is not permission
-    // to send it again; only the simulated owner's terminal evidence releases.
     assert_eq!(b.step(&mode, "a", "a", false, "a").await?.0, -1);
     if mode == "pg" {
         b.receipt("f", "f", "f").await?;

@@ -1,25 +1,3 @@
-//! SLOTFIX 12-13: the refresh monitor's / in-hop refresh's view of a slot record, kept in one
-//! place so the two background writers stay equal to Node.
-//!
-//! * [`write_whole_record`]: a vm2-oauth record transform (`persistOauthToVm`,
-//!   `markVmRefreshError`, `clearUpgradeRequired`) is the next vm.json **as a whole**, like Node's
-//!   `atomicWriteJson(vmPath, vm)` after mutating the parsed record (oauth-credentials.mjs:1369-1375).
-//!   Merging it into the old record (`Patch::Assign`, set-only) kept every key the transform
-//!   deleted: a pending `auto_stop` of a refresh-recovered organization_disabled slot (so the reaper
-//!   still stopped it), the top-level `temp_unschedulable_*`, a `no_credential` / `oauth_cleared`
-//!   `unschedulable` next to `schedulable: true`. The panel refresh path (credw/refresh.rs) and the
-//!   usage probe (usage.rs) already write the whole record.
-//!
-//!   The read, the transform and the write happen inside one `VmStore::patch` closure on the slot
-//!   queue, so the transform sees the record as it is at that moment (a `proxy` written by another
-//!   writer just before is read here and written back unchanged — the transforms never touch it).
-//! * [`pool_ipv6_enabled`]: `configuredIpv6Enabled()` (proxy-policy.mjs:5-7) =
-//!   `proxy_pool_config.ipv6_enabled === true`, read from the exit controller's pool config like the
-//!   panel instead of a hard-coded `false`.
-//! * [`dead_slot_reap`]: `routingConfig.dead_slot_reap` (server.mjs:1428-1431), normalized.
-//! * [`refresh_slot_ref`] / [`oauth_slot_ref`]: the refresh single writer's view of a slot's CLI
-//!   home and bound egress.
-
 use serde_json::Value;
 use std::sync::{Arc, Weak};
 use vm2_cluster::egress_socks::{NodeEgressSocks, resolve_max_connections};
@@ -28,7 +6,6 @@ use vm2_panel::handlers::proxies::ProxyService;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::vm_file::Patch;
 
-// The slot plane owns the listener. Background and in-hop refreshes only have a VM record.
 static NODE_EGRESS: parking_lot::RwLock<Weak<NodeEgress>> = parking_lot::RwLock::new(Weak::new());
 
 pub(crate) struct NodeEgress {
@@ -77,8 +54,7 @@ pub(crate) fn local_egress_url(vm: &Value) -> Result<String, &'static str> {
     Ok(egress.socks.url(&node))
 }
 
-/// Apply a vm2-oauth transform to the record and replace it with the result (see module docs).
-/// A transform that leaves a non-object is ignored (the record stays as it was).
+/// Replace the whole record rather than merging so transform-deleted keys (e.g. `auto_stop`) do not linger.
 pub fn write_whole_record(vm: &mut JsObject, f: impl FnOnce(&mut Value)) -> Patch {
     let mut v = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
     f(&mut v);
@@ -91,8 +67,6 @@ pub fn write_whole_record(vm: &mut JsObject, f: impl FnOnce(&mut Value)) -> Patc
     }
 }
 
-/// `proxy_pool_config.ipv6_enabled === true` of the live exit controller (`false` when the pool
-/// is gone, stays busy for five seconds or cannot be read from this thread).
 pub fn pool_ipv6_enabled(svc: Option<&ProxyService>) -> bool {
     let Some(svc) = svc else {
         return false;
@@ -106,14 +80,11 @@ pub fn pool_ipv6_enabled(svc: Option<&ProxyService>) -> bool {
     crate::cp_wire::egress::ipv6_enabled(Some(&ctl.pool.config))
 }
 
-/// `normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)`.
 pub fn dead_slot_reap(routing: &Value) -> vm2_oauth::revocation::DeadSlotReapConfig {
     vm2_oauth::revocation::normalize_dead_slot_reap_config(routing.get("dead_slot_reap"))
 }
 
-/// The refresh slot of a record: `<project>/vms/<id>/cli-home` + the egress view of its proxy.
-/// Only an exit the IPv6 rule blocks asks for the switch (`configuredIpv6Enabled()`,
-/// proxy-policy.mjs:5-12), so the others never wait for the pool lock.
+/// Only query the pool lock for IPv6 config when the exit would otherwise be blocked by IPv6 policy.
 pub fn refresh_slot_ref(
     project_root: &std::path::Path,
     id: &str,
@@ -141,8 +112,6 @@ pub fn refresh_slot_ref(
     }
 }
 
-/// The refresh single writer's view of a slot: its home and its exit (`resolvePanelOauthEgress`:
-/// blocked, local egress, or the bound SOCKS5; none = fail closed) under the live pool switch.
 pub fn oauth_slot_ref(
     project_root: &std::path::Path,
     vm: &Value,

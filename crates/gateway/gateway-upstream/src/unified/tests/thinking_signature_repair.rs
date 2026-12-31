@@ -1,6 +1,3 @@
-//! `failover.signature_repair` against the wording Anthropic really sends.
-//! <https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting>
-
 use super::super::*;
 use super::support::{
     QaAllowAllGate, QaTestAuthStore, QaTestFleetStore, QaTestLogSink, make_qa_endpoint,
@@ -49,9 +46,6 @@ fn other_thinking_400s_are_not_signature_faults() {
     }
 }
 
-/// The risk classifier's `thinking_history_broken` blocks the session for 10 minutes even with
-/// repair off, so it must keep passing the official wording through. The gateway hands it the raw
-/// body on the HTTP path and the bare message on the stream path.
 #[test]
 fn official_signature_400_does_not_block_the_session() {
     for text in [OFFICIAL.to_owned(), error_body(OFFICIAL)] {
@@ -74,9 +68,6 @@ impl gateway_risk::CragLicenseVerifier for AllowLicense {
     }
 }
 
-/// One Anthropic API endpoint that answers [`OFFICIAL`] to every request carrying a signature
-/// (to every request at all with `reject_always`). Returns the client status and the bodies the
-/// upstream received.
 async fn run_with_preserve(
     preserve_override: Option<bool>,
     repair: bool,
@@ -223,9 +214,6 @@ async fn run(repair: bool, reject_always: bool) -> (u16, Vec<String>) {
     run_with_preserve(Some(true), repair, reject_always).await
 }
 
-/// Two Anthropic API endpoints where primary (`sig-a`, higher weight) fails with 503 to trigger
-/// slot-switch failover onto backup (`sig-b`), which rejects any body carrying `"signature"` with
-/// [`OFFICIAL`]. Returns `(status, bodies_seen_by_a, bodies_seen_by_b)`.
 async fn run_failover_switch(
     preserve_inbound: Option<bool>,
     preserve_on_switch: Option<bool>,
@@ -455,8 +443,6 @@ async fn signature_repair_defaults_to_stripping_when_key_omitted_and_respects_ex
 
 #[tokio::test]
 async fn slot_switch_signature_policy_is_independent_across_all_four_combinations() {
-    // 1. Default omitted (`inbound = false, on_switch = false`): both primary and backup strip
-    //    pre-dispatch so backup succeeds with 200 even with `signature_repair = false`.
     let (status, a, b) = run_failover_switch(None, None, false).await;
     assert_eq!(status, 200);
     assert_eq!(a.len(), 1);
@@ -464,8 +450,6 @@ async fn slot_switch_signature_policy_is_independent_across_all_four_combination
     assert_eq!(b.len(), 1);
     assert!(!has_old_thinking(&b[0]), "{}", b[0]);
 
-    // 1b. Explicit (`inbound = true, on_switch = false`): primary preserves, switch strips
-    //     pre-dispatch so backup succeeds with 200 even with `signature_repair = false`.
     let (status, a, b) = run_failover_switch(Some(true), Some(false), false).await;
     assert_eq!(status, 200);
     assert_eq!(a.len(), 1);
@@ -473,7 +457,6 @@ async fn slot_switch_signature_policy_is_independent_across_all_four_combination
     assert_eq!(b.len(), 1);
     assert!(!has_old_thinking(&b[0]), "{}", b[0]);
 
-    // 2. (`inbound = true, on_switch = true`, `repair = false`): both preserve -> backup returns 400.
     let (status, a, b) = run_failover_switch(Some(true), Some(true), false).await;
     assert_eq!(status, 400);
     assert_eq!(a.len(), 1);
@@ -481,7 +464,6 @@ async fn slot_switch_signature_policy_is_independent_across_all_four_combination
     assert_eq!(b.len(), 1);
     assert!(b[0].contains("\"signature\""));
 
-    // 3. (`inbound = true, on_switch = true`, `repair = true`): backup hop 1 preserves, hop 2 strips -> 200.
     let (status, a, b) = run_failover_switch(Some(true), Some(true), true).await;
     assert_eq!(status, 200);
     assert_eq!(a.len(), 1);
@@ -490,7 +472,6 @@ async fn slot_switch_signature_policy_is_independent_across_all_four_combination
     assert!(b[0].contains("\"signature\""));
     assert!(!has_old_thinking(&b[1]), "{}", b[1]);
 
-    // 4. (`inbound = false, on_switch = false`, `repair = false`): both primary and backup strip -> 200.
     let (status, a, b) = run_failover_switch(Some(false), Some(false), false).await;
     assert_eq!(status, 200);
     assert_eq!(a.len(), 1);
@@ -498,8 +479,6 @@ async fn slot_switch_signature_policy_is_independent_across_all_four_combination
     assert_eq!(b.len(), 1);
     assert!(!has_old_thinking(&b[0]), "{}", b[0]);
 
-    // 5. (`inbound = false, on_switch = true`, `repair = true`): primary strips, backup preserves on hop 1
-    //    and `signature_repair` still recovers on hop 2 -> 200.
     let (status, a, b) = run_failover_switch(Some(false), Some(true), true).await;
     assert_eq!(status, 200);
     assert_eq!(a.len(), 1);
@@ -687,7 +666,6 @@ async fn thinking_signature_pool_replaces_every_inbound_anthropic_request_end_to
         }
     };
 
-    // 1. First request without thinking block -> MUST NOT add any thinking block or signature.
     let s1 = send(
         "req-pool-t1",
         json!({
@@ -705,7 +683,6 @@ async fn thinking_signature_pool_replaces_every_inbound_anthropic_request_end_to
         assert!(!has_old_thinking(&bodies[0]));
     }
 
-    // 2. Second request with 2 tampered/inbound thinking signatures -> BOTH replaced from pool!
     let s2 = send(
         "req-pool-t2",
         json!({
@@ -742,8 +719,6 @@ async fn thinking_signature_pool_replaces_every_inbound_anthropic_request_end_to
         }
     }
 
-    // 3. When upstream rejects the pool signature with official 400 and `signature_repair = true`,
-    //    retry once with replacement disabled and signatures stripped -> 200.
     reject_pool_sig.store(true, std::sync::atomic::Ordering::Relaxed);
     let before = seen.lock().unwrap().len();
     let s3 = send(
@@ -837,7 +812,6 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         Arc::new(req)
     };
 
-    // Prime and commit prefix cache on Turn 2.
     let mut draft_t2 = AttemptDraft::from_shared(make_req(false));
     let mut pending = run_sanitizer_with_prefix_cache(
         &cache,
@@ -859,8 +833,6 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
             .confirm_for_channel(pending.0, &mut pending.1, 1_000, None)
     );
 
-    // Run 30 Turn-3 requests hitting the committed prefix cache for Turn 1..2; the cached Turn-1
-    // thinking signature MUST be freshly randomized across requests instead of frozen to Turn 2's pick.
     let shared_t3 = make_req(true);
     let mut seen_turn1_sigs = std::collections::HashSet::new();
     for i in 0..30u64 {
@@ -910,9 +882,6 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         "prefix-cached turn 1 signature must be re-randomized on every inbound request, saw {seen_turn1_sigs:?}"
     );
 
-    // Verify diff-only Passthrough: an unchanged >512 KiB assistant turn with a thinking signature
-    // MUST stay a lightweight Passthrough record (0 oversized_skips) rather than copying the whole
-    // turn as an Override just because its signature is replaced per request.
     let big_body = "x".repeat(600 * 1024);
     let make_big_req = |extra_turn: bool| {
         let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
@@ -998,7 +967,6 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         .expect("replaced sig on reused big turn");
     assert!(pool.contains(&big_sig));
 
-    // Mid-session pool mutation under live cache: replacing pool entries must NEVER leak old entries.
     let pool_v2 = vec![
         "EpMCCosBCBAYAipA_POOL_V2_X".to_owned(),
         "EvUCCosBCBAYAipA_POOL_V2_Y".to_owned(),
@@ -1041,7 +1009,6 @@ fn prefix_cache_re_randomizes_thinking_signatures_on_every_inbound_request() {
         "mid-session pool mutation must only emit new pool entries, got {v2_sigs:?}"
     );
 
-    // Mid-session disable (`enabled: true -> false`) under live cache: zero stale pool leakage.
     let cfg_disabled_preserve = AnthropicSanitizerConfig::from_routing_json(&json!({
         "compatibility": { "preserve_thinking_signatures": true },
         "anthropic": {
@@ -1121,7 +1088,6 @@ fn anthropic_sanitizer_config_cache_reuses_snapshot_prevents_aba_and_refreshes_o
         AnthropicSanitizerConfig::from_routing_json(raw)
     };
 
-    // 1. Same Arc<RoutingSnapshot> (even with 2048 signatures) parses once and returns Arc::ptr_eq.
     let big_pool: Vec<String> = (0..2048)
         .map(|i| format!("EpMCCosBCBAYAipA_CACHE_BENCH_{i:04}"))
         .collect();
@@ -1147,7 +1113,6 @@ fn anthropic_sanitizer_config_cache_reuses_snapshot_prevents_aba_and_refreshes_o
     }
     assert_eq!(parse_calls.load(Ordering::SeqCst), 1);
 
-    // Concurrent multi-thread misses on a fresh snapshot still parse at most once.
     let snap_conc = Arc::new(RoutingSnapshot {
         version: 2,
         loaded_at_ms: 2000,
@@ -1181,8 +1146,6 @@ fn anthropic_sanitizer_config_cache_reuses_snapshot_prevents_aba_and_refreshes_o
     drop(snap_big);
     drop(snap_conc);
 
-    // 2. ABA immunity: dropping an old snapshot and allocating new ones (even with identical
-    //    version=0, loaded_at_ms=0) must never return stale config, and dead Weaks are pruned.
     let aba_cache = AnthropicSanitizerConfigCache::new();
     for i in 0..64usize {
         let sig = format!("SIG_ABA_{i}");
@@ -1202,10 +1165,8 @@ fn anthropic_sanitizer_config_cache_reuses_snapshot_prevents_aba_and_refreshes_o
             1,
             "previous dropped snapshot Weak must be pruned on miss"
         );
-        // `snap` drops at end of loop iteration; next iteration allocates a brand-new Arc.
     }
 
-    // 3. Bounded capacity when many snapshots are simultaneously live.
     let bounded_cache = AnthropicSanitizerConfigCache::new();
     let live_snaps: Vec<_> = (0..12usize)
         .map(|i| {
@@ -1225,7 +1186,6 @@ fn anthropic_sanitizer_config_cache_reuses_snapshot_prevents_aba_and_refreshes_o
     }
     assert!(bounded_cache.cached_len() <= 8);
 
-    // 4. Real RuntimeViewStore hot reload immediately refreshes the cached config.
     let tmp = std::env::temp_dir().join(format!(
         "vm2-sig-cache-reload-{}-{}",
         std::process::id(),
@@ -1549,7 +1509,6 @@ async fn failover_runner_skips_anthropic_cache_for_openai_and_hot_reloads_pool()
         )),
     );
 
-    // 1. OpenAI request must NOT parse or populate `anthropic_sanitizer_cache`.
     let oai_out = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-oai-bypass"),
@@ -1642,7 +1601,6 @@ async fn failover_runner_skips_anthropic_cache_for_openai_and_hot_reloads_pool()
         }
     };
 
-    // 2. Anthropic request populates cache once and replaces signature from V1 pool.
     assert_eq!(send_anthropic("req-ant-v1-a", "TAMPERED_1").await, 200);
     assert_eq!(runner.anthropic_sanitizer_cache().cached_len(), 1);
     assert_eq!(send_anthropic("req-ant-v1-b", "TAMPERED_2").await, 200);
@@ -1657,7 +1615,6 @@ async fn failover_runner_skips_anthropic_cache_for_openai_and_hot_reloads_pool()
         assert!(["EpMCCos_HOT_V1_A", "EvUCCos_HOT_V1_B"].contains(&sigs2[0].as_str()));
     }
 
-    // 3. Hot reload routing.json to V2 pool -> next request immediately uses V2.
     write_routing(true, &["EswECos_HOT_V2_ONLY"]);
     view.reload_routing_now();
     assert_eq!(send_anthropic("req-ant-v2", "TAMPERED_3").await, 200);
@@ -1670,7 +1627,6 @@ async fn failover_runner_skips_anthropic_cache_for_openai_and_hot_reloads_pool()
         );
     }
 
-    // 4. Hot reload routing.json to disable pool -> next request preserves inbound signature as-is.
     write_routing(false, &["EswECos_HOT_V2_ONLY"]);
     view.reload_routing_now();
     assert_eq!(
@@ -1806,8 +1762,6 @@ pub(super) async fn exec_anthropic_json_or_sse(
     }
 }
 
-/// End-to-end continuous 5-turn conversation (text -> text -> 2-step interleaved tool loop -> SSE
-/// streaming + mid-tool-loop failover switch) comparing preserve, strip, and pool-replace schemes.
 #[tokio::test]
 async fn continuous_multi_turn_and_tool_loop_sse_and_json_signature_schemes() {
     let pool = vec![
@@ -1903,8 +1857,6 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
         "input_schema": { "type": "object", "properties": { "k": { "type": "string" } }, "required": ["k"] }
     }]);
 
-    // Turn 1: fresh conversation (no inbound thinking) -> must NOT inject any signature, and must
-    // return the model's newly produced signature untouched.
     let (s1, b1) = exec_anthropic_json_or_sse(
         &runner,
         "cont-t1",
@@ -1920,8 +1872,6 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
     assert!(b1.contains("EpgCCosBCBAYAipA_UPSTREAM_NEW_SIG_1"));
     assert!(extract_wire_thinking_signatures(&seen.lock().unwrap()[0]).is_empty());
 
-    // Turn 2..4: continuous conversation escalating through text turn -> active tool loop ->
-    // 2-step interleaved tool loop via SSE streaming (`stream: true`).
     let (s2, b2) = exec_anthropic_json_or_sse(
         &runner,
         "cont-t2",
@@ -1950,8 +1900,6 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
         assert_ne!(sigs[0], "EpgCCosBCBAYAipA_UPSTREAM_NEW_SIG_1");
     }
 
-    // Turn 3 (SSE streaming, 2-step active tool loop + 1 prior text turn = 3 historical signatures,
-    // including an Opus 4.7/5 empty-text `thinking: ""` block!).
     let (s3, b3) = exec_anthropic_json_or_sse(
         &runner,
         "cont-t3-sse-tool-loop",
@@ -1987,7 +1935,6 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
     )
     .await;
     assert_eq!(s3, 200);
-    // Downstream SSE response preserves the upstream model's newly streamed signature intact.
     assert!(b3.contains("signature_delta"));
     let reassembled_sse_sig: String = b3
         .lines()
@@ -2020,9 +1967,6 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
 
     server.abort();
 
-    // Mid-conversation slot-switch failover during an active open tool loop:
-    // compare `on_switch=false, pool=off` (strips & downgrades thinking) vs
-    // `on_switch=false, pool=on` (replaces from pool & keeps thinking enabled!).
     for use_pool in [false, true] {
         let seen_b: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let seen_b_srv = Arc::clone(&seen_b);
@@ -2203,11 +2147,6 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
     }
 }
 
-/// Resumed 4-turn conversation (foreign/corrupted signatures across V0/V1/V2 + empty thinking +
-/// `redacted_thinking` + active tool loop) tested against BOTH:
-/// 1. A silent-downgrade upstream (returning HTTP 200 without thinking whenever
-///    any inbound signature is unrecognized, so reactive 400 `signature_repair` never triggers);
-/// 2. A strict HTTP 400 upstream (returning official `Invalid signature in thinking`).
 #[tokio::test]
 async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams() {
     let valid_pool = vec![
@@ -2324,11 +2263,8 @@ async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams(
             })
     };
 
-    // 1. Silent-downgrade upstream (models relays that silently drop thinking instead of 400):
     let (silent_url, silent_srv, silent_seen) = spawn_mode_server(true).await;
 
-    // Scheme A: `preserve=true, pool=off, repair=true` -> reactive repair NEVER fires because
-    // upstream returns HTTP 200 without thinking!
     let r_preserve = build_single_anthropic_runner(
         &silent_url,
         None,
@@ -2351,8 +2287,6 @@ async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams(
     );
     assert_eq!(silent_seen.lock().unwrap().len(), 1);
 
-    // Scheme B: `preserve=false, pool=off` -> text resume strips broken history and KEEPS thinking,
-    // while tool-loop resume strips history and safely downgrades thinking.
     let r_strip = build_single_anthropic_runner(
         &silent_url,
         None,
@@ -2378,8 +2312,6 @@ async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams(
     assert_eq!(st_b_tool, 200);
     assert!(!resp_has_thinking(&body_b_tool));
 
-    // Scheme C: `pool=on` (proactive replacement with valid compact pool + `preserve=false`) ->
-    // recovers full thinking on BOTH text resume AND mixed `redacted_thinking`+`thinking` tool-loop resume!
     let r_pool = build_single_anthropic_runner(
         &silent_url,
         None,
@@ -2416,7 +2348,6 @@ async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams(
     assert!(wire_has_enabled_thinking(&last_tool_wire));
     silent_srv.abort();
 
-    // 2. Strict HTTP 400 upstream (models official Anthropic):
     let (strict_url, strict_srv, strict_seen) = spawn_mode_server(false).await;
     let r_strict_pool = build_single_anthropic_runner(
         &strict_url,
@@ -2444,8 +2375,6 @@ async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams(
         "valid pool succeeds on first attempt without needing 400 retry"
     );
 
-    // If pool entries are themselves rejected by strict upstream, `signature_repair=true` retries
-    // once with replacement suppressed and signatures stripped.
     let r_strict_bad_pool = build_single_anthropic_runner(
         &strict_url,
         None,
@@ -2474,9 +2403,6 @@ async fn resumed_conversation_against_silent_downgrade_and_strict_400_upstreams(
     );
     assert!(extract_wire_thinking_signatures(&strict_seen.lock().unwrap()[before + 1]).is_empty());
 
-    // 3. Default `preserve_thinking_signatures = true` + `pool = on` on an adaptive-only model
-    //    (`claude-opus-4-7`, `thinking: { "type": "adaptive" }`) with omitted `thinking: ""`
-    //    and a co-located `redacted_thinking` block inside an active tool loop.
     let r_default_adaptive = build_single_anthropic_runner(
         &strict_url,
         None,
@@ -2550,9 +2476,6 @@ fn live_thinking_param_for_model(model: &str) -> (Value, bool) {
     }
 }
 
-/// Opt-in live end-to-end verification driving the real `FailoverRunner` + `ApiDirectClient` +
-/// `AnthropicPreSanitizer` against a live Anthropic-compatible upstream configured via env vars:
-/// `VM2_LIVE_ANTHROPIC_BASE_URL` and `VM2_LIVE_ANTHROPIC_API_KEY`.
 #[tokio::test]
 #[ignore = "requires live upstream env vars VM2_LIVE_ANTHROPIC_BASE_URL and VM2_LIVE_ANTHROPIC_API_KEY"]
 async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
@@ -2591,7 +2514,6 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
         None
     };
 
-    // 1. Harvest 2 compact verified signatures directly through `FailoverRunner`.
     let harvest_runner = build_single_anthropic_runner(
         &base_url,
         Some(&api_key),
@@ -2627,8 +2549,6 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
         pool.push(sig);
     }
 
-    // 2. Resumed conversation with 2 broken foreign signatures through `thinking_signature_pool`
-    //    under default `preserve_thinking_signatures = true` (most common deployment config).
     let default_pool_runner = build_single_anthropic_runner(
         &base_url,
         Some(&api_key),
@@ -2669,7 +2589,6 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
         panic!("pool-replaced resumed conversation must keep thinking: {raw_resume}")
     });
 
-    // 3. Continuous SSE streaming follow-up turn through `FailoverRunner`.
     let (st_sse, raw_sse) = exec_anthropic_json_or_sse(
         &default_pool_runner,
         "live-continuous-sse",
@@ -2707,8 +2626,6 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
         "pool-replaced continuous SSE turn must stream a thinking signature_delta: {raw_sse}"
     );
 
-    // 4. Continuous follow-up turn inside an active tool loop with mixed foreign `redacted_thinking`
-    //    under strict `preserve_thinking_signatures = false` + `pool = on`.
     let strict_pool_runner = build_single_anthropic_runner(
         &base_url,
         Some(&api_key),
@@ -2936,7 +2853,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         }
     };
 
-    // Case 1: zero_inject pool with mode=On, global enabled=false, explicit preserve=true -> MUST replace!
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
         scheduler_proto::ThinkingSignatureReplaceMode::On,
@@ -2945,7 +2861,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "req_zero_on",
     )
     .await;
-    // Case 2: zero_inject pool with mode=Off, global enabled=true, explicit preserve=true -> keeps original!
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
         scheduler_proto::ThinkingSignatureReplaceMode::Off,
@@ -2954,7 +2869,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "req_zero_off",
     )
     .await;
-    // Case 3: non-zero_inject (Official) pool with mode=On, global enabled=false, preserve=true -> ignored!
     run_case(
         scheduler_proto::SystemPromptMode::Official,
         scheduler_proto::ThinkingSignatureReplaceMode::On,
@@ -2963,8 +2877,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "req_official_ignored",
     )
     .await;
-    // Case 4: default routing (preserve_thinking_signatures omitted -> false) + zero_inject mode=On
-    //         + global enabled=false -> MUST replace from pool despite default StripAll!
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
         scheduler_proto::ThinkingSignatureReplaceMode::On,
@@ -2973,8 +2885,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "req_zero_on_default_strip",
     )
     .await;
-    // Case 5: default routing (preserve_thinking_signatures omitted -> false) + zero_inject mode=Off
-    //         + global enabled=true -> suppresses pool AND strips inbound thinking block!
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
         scheduler_proto::ThinkingSignatureReplaceMode::Off,
@@ -2983,8 +2893,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "req_zero_off_default_strip",
     )
     .await;
-    // Case 6: default routing (preserve omitted -> false, signature_repair omitted -> true)
-    //         + zero_inject mode=On + upstream single-quoted 400 -> auto-repairs on retry with stripped thinking!
     fail_next_with_400.store(true, std::sync::atomic::Ordering::SeqCst);
     run_case(
         scheduler_proto::SystemPromptMode::ZeroInject,
@@ -2999,33 +2907,28 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
     let captured = seen.lock().unwrap();
     assert_eq!(captured.len(), 7);
 
-    // Case 1 replaced with pool signature.
     assert!(
         !captured[0].contains("INBOUND_ORIG_SIG_1")
             && pool_sigs.iter().any(|s| captured[0].contains(s)),
         "zero_inject + On must replace even when global enabled=false: {}",
         captured[0]
     );
-    // Case 2 kept original signature despite global enabled=true.
     assert!(
         captured[1].contains("INBOUND_ORIG_SIG_1"),
         "zero_inject + Off must suppress replacement even when global enabled=true: {}",
         captured[1]
     );
-    // Case 3 kept original signature because pool is Official (not zero_inject).
     assert!(
         captured[2].contains("INBOUND_ORIG_SIG_1"),
         "non-zero_inject pool must ignore pool thinking_signature_replace_mode: {}",
         captured[2]
     );
-    // Case 4 replaced despite omitted preserve_thinking_signatures (default false).
     assert!(
         !captured[3].contains("INBOUND_ORIG_SIG_1")
             && pool_sigs.iter().any(|s| captured[3].contains(s)),
         "zero_inject + On must replace even under default preserve_thinking_signatures=false: {}",
         captured[3]
     );
-    // Case 5 suppressed replacement and stripped inbound thinking under default preserve=false.
     assert!(
         !captured[4].contains("INBOUND_ORIG_SIG_1")
             && !pool_sigs.iter().any(|s| captured[4].contains(s))
@@ -3033,7 +2936,6 @@ async fn zero_inject_pool_thinking_signature_replace_mode_overrides_global_toggl
         "zero_inject + Off under default preserve=false must strip inbound thinking: {}",
         captured[4]
     );
-    // Case 6 attempt 1 replaced from pool, triggered single-quoted 400, attempt 2 stripped and succeeded!
     assert!(
         !captured[5].contains("INBOUND_ORIG_SIG_1")
             && pool_sigs.iter().any(|s| captured[5].contains(s)),
@@ -3131,7 +3033,6 @@ async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_t
         }),
     );
 
-    // 1. Prime Turn 1 so the runner's target account records `genuine_sig` as its own signature.
     let (st1, _) = exec_anthropic_json_or_sse(
         &runner,
         "compat-prime",
@@ -3146,7 +3047,6 @@ async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_t
     assert_eq!(st1, 200);
     seen.lock().unwrap().clear();
 
-    // 2. Same-account Turn 2 carrying `genuine_sig`: must pass through 100% untouched in 1 hop!
     let (st2, _) = exec_anthropic_json_or_sse(
         &runner,
         "compat-same-acct",
@@ -3177,11 +3077,6 @@ async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_t
     }
     seen.lock().unwrap().clear();
 
-    // 3. Unknown external signature (`foreign_unknown_sig`):
-    //    - Hop 1 sends it untouched -> upstream returns 400 Invalid signature;
-    //    - Hop 2 re-signs from pool (preserving `thinking` block!) -> upstream returns 200;
-    //    - Turn 3 carrying both `foreign_unknown_sig` and `genuine_sig` proactively replaces ONLY
-    //      `foreign_unknown_sig` in 1 hop while keeping `genuine_sig` untouched!
     let (st3, _) = exec_anthropic_json_or_sse(
         &runner,
         "compat-external-first",
@@ -3259,8 +3154,6 @@ async fn compat_mode_preserves_genuine_retries_unknown_via_pool_and_falls_back_t
     }
     seen.lock().unwrap().clear();
 
-    // 4. Two-stage fallback: if upstream rejects even `pool_sig`, Pass 1 tries pool, Pass 2 strips
-    //    all historical thinking blocks and still succeeds with 200!
     pool_accept.store(false, std::sync::atomic::Ordering::SeqCst);
     let brand_new_unknown = "EvUBGgyfeWS8IC1G_COMPAT_STAGE2_STRIP_FALLBACK".to_owned();
     let (st5, _) = exec_anthropic_json_or_sse(

@@ -1,5 +1,3 @@
-//! The container entrypoint refuses a Node setting with the same judgment as the upgrade preflight:
-//! it runs the image's own `kin-gateway` before anything in the data directory is replaced.
 #![cfg(unix)]
 
 use std::path::Path;

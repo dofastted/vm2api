@@ -1,5 +1,3 @@
-//! `refusal_guards` adapter over `GatewayStore`'s PG pool.
-
 use super::js_compat::{iso_from_ms, js_trim, parse_date_ms, utf16_prefix};
 use super::{RISK_GUARDS_PREFIX, Vm2Result, Vm2RiskStore, clamp_limit, map_pg_err};
 use serde::{Deserialize, Serialize};

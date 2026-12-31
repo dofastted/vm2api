@@ -1,13 +1,3 @@
-//! Native Rust handlers for the `other` route group (5 routes):
-//! - `OPTIONS *` (CORS preflight — exact parity with `src/lib/http/cors.mjs` + `src/server.mjs:2759`)
-//! - `GET /` (dispatched in `proxy.rs` to `handle_leader_health`, matching `src/server.mjs:2870`)
-//! - `GET /cc` (+ aliases `/cc/`, `/console`, `/console/`) -> `web/dist/index.html` or 404 console-not-found
-//! - `POST /admin/models/refresh` (admin-gated via `vm2-panel`, returns live gateway model catalog)
-//! - `GET /**` -> bounded LRU `WebDistServer` (`src/lib/http/web-dist.mjs` 1:1 port) + 404 fallback
-//!
-//! Static hosting never preempts `/v1`, `/v1beta`, `/health`, `/healthz`, `/api`, `/internal`,
-//! `/admin`, `/`, or any API/panel/inference/WS route.
-
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_catalog::build_gateway_model_catalog;
 use axum::Extension;
@@ -33,10 +23,8 @@ use vm2_panel::response::json as panel_json;
 use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
 
-/// Exact match with `src/lib/http/cors.mjs:4` (`CORS_ALLOW_HEADERS`).
 pub const CORS_ALLOW_HEADERS: &str = "authorization, content-type, x-api-key, x-integration-token, x-goog-api-key, x-goog-api-client, anthropic-version, anthropic-beta, x-session-id, x-kin-rewrite, x-panel-token, x-request-id, x-kin-debug, x-kin-log, x-kin-vm, x-kin-backend, x-kin-queue, idempotency-key";
 
-/// Exact match with `src/lib/http/cors.mjs:6` (`CORS_ALLOW_METHODS`).
 pub const CORS_ALLOW_METHODS: &str = "GET,POST,OPTIONS,PUT,DELETE,PATCH";
 
 const SKIP_PREFIXES: &[&str] = &[
@@ -57,7 +45,6 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 512;
 const DEFAULT_MAX_SINGLE_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_HASHED_REVALIDATE_MS: i64 = 60_000;
 
-/// Panel/admin-gated `other` routes mounted inside `vm2-panel` (`panel_app_with`).
 pub fn panel_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![(
         Method::Post,
@@ -66,8 +53,6 @@ pub fn panel_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)>
     )]
 }
 
-/// `POST /admin/models/refresh` (`src/server.mjs:3099` + `panel-routes.mjs:2765`).
-/// Admin role is enforced by `vm2-panel`'s gate middleware for all `/admin*` routes.
 async fn admin_models_refresh(
     Extension(cp): Extension<Arc<CpRoutesState>>,
     body: Body,
@@ -77,9 +62,6 @@ async fn admin_models_refresh(
     cp.notify_topology_resync("admin_models_refresh", &["settings"]);
     panel_json(StatusCode::OK, &catalog)
 }
-
-// ---------------------------------------------------------------------------
-// CORS Preflight (`OPTIONS *`) — 1:1 port of `src/lib/http/cors.mjs`
 
 fn normalize_http_origin(value: &str) -> Option<String> {
     let trimmed = value.trim();
@@ -125,7 +107,6 @@ fn parse_panel_cors_origins(public_base_url: Option<&str>) -> HashSet<String> {
     allowed
 }
 
-/// Populate CORS response headers matching `corsHeadersForRequest(req)`.
 pub fn apply_cors_headers(
     req_headers: &HeaderMap,
     resp_headers: &mut HeaderMap,
@@ -164,7 +145,6 @@ pub fn apply_cors_headers(
     );
 }
 
-/// `OPTIONS *` (`src/server.mjs:2759`): `204 No Content` with CORS headers.
 pub fn handle_options_preflight(
     req_headers: &HeaderMap,
     public_base_url: Option<&str>,
@@ -175,7 +155,6 @@ pub fn handle_options_preflight(
     resp
 }
 
-/// Node `src/server.mjs:3566` final 404 JSON response with CORS headers.
 pub fn server_not_found_response(
     path: &str,
     req_headers: &HeaderMap,
@@ -190,10 +169,6 @@ pub fn server_not_found_response(
     resp
 }
 
-// ---------------------------------------------------------------------------
-// Static Console & Asset Server (`web/dist`) — 1:1 port of `src/lib/http/web-dist.mjs`
-
-/// Exact match with `shouldSkipWebDistPath(pathname)` (`src/lib/http/web-dist.mjs:79`).
 pub fn should_skip_web_dist_path(pathname: &str) -> bool {
     if pathname.is_empty() || pathname == "/" {
         return true;
@@ -209,7 +184,6 @@ pub fn should_skip_web_dist_path(pathname: &str) -> bool {
     false
 }
 
-/// Exact match with `isConsoleEntry(pathname)` (`src/lib/http/web-dist.mjs:282`).
 pub fn is_console_entry(pathname: &str) -> bool {
     CONSOLE_ENTRIES.contains(&pathname)
 }
@@ -340,7 +314,6 @@ fn if_none_match_matches(header_val: Option<&str>, etag: &str) -> bool {
     false
 }
 
-/// RFC 9110 §12.5.3 `Accept-Encoding` negotiation (1:1 port of `respond.mjs:negotiateEncoding`).
 fn negotiate_encoding(
     header_val: Option<&str>,
     available: &[&'static str],
@@ -514,7 +487,6 @@ impl LruAssetCache {
     }
 }
 
-/// Bounded LRU static console / asset server matching `src/lib/http/web-dist.mjs`.
 pub struct WebDistServer {
     dist_dir: PathBuf,
     public_base_url: Option<String>,
@@ -530,14 +502,6 @@ impl WebDistServer {
         }
     }
 
-    /// Try serving a static file from `web/dist` for `GET`/`HEAD` requests.
-    ///
-    /// Returns:
-    /// - `Some(resp)` if a `web/dist` file matched (`200`/`304`), OR if the path is a console
-    ///   entry (`/cc`, `/cc/`, `/console`, `/console/`) and `index.html` is absent (`404` with
-    ///   exact Node message `"console not found; run pnpm -C web build"`).
-    /// - `None` if skipped or no file exists on disk (allowing inference routes like `GET /models`
-    ///   to run unhindered before any catch-all 404).
     pub async fn try_serve(
         &self,
         method: &HttpMethod,
@@ -907,7 +871,6 @@ mod tests {
             assert!(empty_body.is_empty(), "304 {path} must have empty body");
         }
 
-        // Mismatched If-None-Match falls back to 200 OK with full body.
         let mut stale_headers = HeaderMap::new();
         stale_headers.insert(
             header::IF_NONE_MATCH,
@@ -926,7 +889,6 @@ mod tests {
             Some("no-cache")
         );
 
-        // Hashed asset keeps immutable long-term cache and also supports 304.
         let asset_resp = srv
             .try_serve(
                 &HttpMethod::GET,
@@ -967,7 +929,6 @@ mod tests {
             Some("public, max-age=31536000, immutable")
         );
 
-        // Unhashed root static assets keep 1-day public cache.
         let svg_resp = srv
             .try_serve(&HttpMethod::GET, "/favicon.svg", &HeaderMap::new())
             .await
@@ -985,8 +946,6 @@ mod tests {
     #[tokio::test]
     async fn web_dist_prefers_fresh_smaller_sidecars_and_ignores_oversized_ones() {
         let tmp = TempDist::new("sidecars");
-        // Small raw payload (< BROTLI_MIN_BYTES) so runtime fallback would not create br,
-        // proving the precompressed .br sidecar was picked up from disk.
         let raw_js =
             b"export const v = 'repeated-repeated-repeated-repeated-repeated-repeated-repeated';";
         let side_br = b"br-side";
@@ -995,7 +954,6 @@ mod tests {
         tmp.write("assets/chunk-1111.js.br", side_br);
         tmp.write("assets/chunk-1111.js.gz", side_gz);
 
-        // Oversized sidecar (>= raw_len) must be ignored.
         let tiny_raw = b"ok";
         tmp.write("assets/tiny-2222.js", tiny_raw);
         tmp.write("assets/tiny-2222.js.br", b"bigger-than-raw");

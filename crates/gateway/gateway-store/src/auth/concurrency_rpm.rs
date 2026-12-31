@@ -14,11 +14,9 @@ const CONC_ACTIVE_INDEX_KEY: &str = "conc:active:scopes";
 const RPM_KEY_PREFIX: &str = "rpm:";
 const WIN_SEC: u64 = 60;
 const MAX_LOCAL_RPM_ENTRIES: usize = 16_384;
-// Same bounds as the gateway's wait in `acquire_key_and_user_conc_or_429`.
 const LOCAL_SLOT_WAIT: Duration = Duration::from_millis(3_000);
 const LOCAL_SLOT_POLL: Duration = Duration::from_millis(25);
 
-// Keep the first release independent of the retry budget, even during recovery.
 static SLOT_RELEASE_RETRIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(512);
 
 pub(super) async fn release_redis_slot<F: Future<Output = redis::RedisResult<i32>>>(
@@ -32,8 +30,7 @@ pub(super) async fn release_redis_slot<F: Future<Output = redis::RedisResult<i32
         tracing::warn!("Redis slot release retry limit reached; falling back to slot TTL");
         return;
     };
-    // Only replay token-scoped removals. Counting every retry as a new failure
-    // would keep extending the shared Redis circuit breaker's cooldown.
+    // Token-scoped retries only; do not count retries as new circuit-breaker failures.
     let retry = async {
         for delay_ms in [100, 300, 1_000, 2_000, 4_000, 6_000] {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -156,8 +153,7 @@ impl GatewayAuthStore {
                     return Err(());
                 }
                 None => {
-                    // `pending_guard` stays armed on drop in case Redis committed before timeout/circuit trip.
-                    // Fail-open to local concurrency tracker if Redis timed out / tripped circuit.
+                    // Keep `pending_guard` armed on drop in case Redis committed before timeout.
                 }
             }
         }
@@ -165,9 +161,6 @@ impl GatewayAuthStore {
         self.acquire_local_scope_slot(scope, token, max)
     }
 
-    /// Hold every scope locally under the caller's token, or none of them.
-    /// Redis is never asked, so this cannot put another token there. A full
-    /// scope gets the same bounded wait as ordinary admission, then its index.
     pub(super) async fn acquire_local_scopes(
         &self,
         scopes: &[String],
@@ -193,7 +186,6 @@ impl GatewayAuthStore {
     ) -> Result<Vec<ScopeSlotGuard>, usize> {
         let mut held = Vec::with_capacity(scopes.len());
         for (i, (scope, max)) in scopes.iter().zip(limits).enumerate() {
-            // An early return drops the scopes already held.
             let release = self
                 .acquire_local_scope_slot(scope, token, max)
                 .map_err(|()| i)?;
@@ -270,7 +262,6 @@ impl GatewayAuthStore {
         user_max: u32,
         #[cfg(test)] pause_before_user: Option<(&tokio::sync::Notify, &tokio::sync::Notify)>,
     ) -> Result<ConcurrencyPermit, StoreError> {
-        // PIDs and per-process counters can coincide on separate gateways.
         let token = uuid::Uuid::new_v4().simple().to_string();
 
         let key_guard = if key_max > 0 {
@@ -371,8 +362,6 @@ impl GatewayAuthStore {
             .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"))
     }
 
-    // Reads stay read-only. Pipeline the likely GET with TIME, and discard
-    // the speculative value if the server is in a different window.
     async fn redis_rpm_count(&self, key_id: &str, now_ms: u64) -> Option<(u64, u32)> {
         let mut conn = self.cache.state_redis_connection()?;
         let guess = now_ms / 1_000 / WIN_SEC;
@@ -414,8 +403,6 @@ impl GatewayAuthStore {
         }
         if let Some(mut conn) = self.cache.state_redis_connection() {
             let mut bucket = now_ms / 1_000 / WIN_SEC;
-            // One correction for clock skew and one for a rollover between
-            // replies. Only an explicit no-write response permits another try.
             for attempt in 0..3 {
                 let res: Option<(i32, i64, u64)> = self
                     .cache
@@ -474,7 +461,6 @@ impl GatewayAuthStore {
         limit: u32,
         now_ms: u64,
     ) -> RpmCheckResult {
-        // Local fixed-window bucket fallback matching `ConcurrencyCache.checkAndIncrRpm`.
         let now_sec = now_ms / 1_000;
         let bucket = now_sec / WIN_SEC;
         let reset_sec = (bucket + 1) * WIN_SEC;

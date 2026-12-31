@@ -5,7 +5,6 @@ pub(super) async fn failover_pre_commit_switch_across_two_nodes_and_account_cap(
     let h2 = Arc::new(AtomicUsize::new(0));
     let h3 = Arc::new(AtomicUsize::new(0));
 
-    // ep1 returns 429 + 5h=99% quota header; ep2 returns 200 SSE stream; ep3 is unused.
     let (url1, t1) = spawn_mock_http_endpoint(
         StatusCode::TOO_MANY_REQUESTS,
         vec![
@@ -100,7 +99,6 @@ pub(super) async fn failover_pre_commit_switch_across_two_nodes_and_account_cap(
     assert_eq!(h2.load(Ordering::SeqCst), 1);
     assert_eq!(h3.load(Ordering::SeqCst), 0);
 
-    // Passive quota write-back updated both ep1 (99%) and ep2 (25%) via DataPlane.
     let live = engine.live_snapshot();
     let ep1_snap = live
         .nodes
@@ -115,7 +113,6 @@ pub(super) async fn failover_pre_commit_switch_across_two_nodes_and_account_cap(
     assert!((ep1_snap.quota_util_5h_pct - 99.0).abs() < 0.01);
     assert!((ep2_snap.quota_util_5h_pct - 25.0).abs() < 0.01);
 
-    // Telemetry + billing + inflight cleanup verified.
     assert_eq!(log_sink.attempts.lock().unwrap().len(), 2);
     assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
     assert!(log_sink.inflight.lock().unwrap().is_empty());
@@ -131,7 +128,6 @@ pub(super) async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails
     let h2 = Arc::new(AtomicUsize::new(0));
     let reset = "4102444800"; // 2100-01-01T00:00:00Z, far beyond any ladder step
 
-    // ep1: Fable window rejected, 5h/7d still allowed. ep2: healthy.
     let (url1, t1) = spawn_mock_http_endpoint(
         StatusCode::TOO_MANY_REQUESTS,
         vec![
@@ -214,7 +210,6 @@ pub(super) async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails
     wait_until_zero_leases(&engine, 1000).await;
     assert_eq!(h1.load(Ordering::SeqCst), 1);
 
-    // ep1 is cooled for the Fable family only: the node itself stays open.
     let live = engine.live_snapshot();
     let ep1 = live
         .nodes
@@ -311,7 +306,6 @@ pub(super) async fn failover_respects_max_accounts_per_request_cap() {
     );
     assert_eq!(h1.load(Ordering::SeqCst), 1);
     assert_eq!(h2.load(Ordering::SeqCst), 1);
-    // Hard cap: max_accounts_per_request = 2 -> ep3 MUST NOT be called!
     assert_eq!(h3.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
@@ -323,7 +317,6 @@ pub(super) async fn failover_respects_max_accounts_per_request_cap() {
 pub(super) async fn failover_post_commit_realtime_stops_switch() {
     use tokio::io::AsyncWriteExt;
 
-    // ep1 writes HTTP 200 chunked headers + first SSE chunk, then drops TCP mid-chunk (invalid EOF)!
     let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr1 = listener1.local_addr().unwrap();
     let h1 = Arc::new(AtomicUsize::new(0));
@@ -343,7 +336,6 @@ pub(super) async fn failover_post_commit_realtime_stops_switch() {
                 let _ = sock.write_all(first_chunk).await;
                 let _ = sock.write_all(b"\r\n").await;
                 let _ = sock.flush().await;
-                // Give client time to commit on first chunk, then drop without terminating `0\r\n\r\n`!
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 drop(sock);
             });
@@ -424,7 +416,6 @@ pub(super) async fn failover_post_commit_realtime_stops_switch() {
 
     wait_until_zero_leases(&engine, 1000).await;
     assert_eq!(engine.health().active_leases, 0);
-    // Commit-stops-switch: ep2 MUST NOT be called after ep1 committed!
     assert_eq!(h1.load(Ordering::SeqCst), 1);
     assert_eq!(h2.load(Ordering::SeqCst), 0);
 
@@ -500,7 +491,6 @@ pub(super) async fn failover_upstream_400_and_refusal_are_non_retryable() {
     assert_eq!(engine.health().active_leases, 0);
     assert!(log_sink.inflight.lock().unwrap().is_empty());
 
-    // Refusal 400 also must not retry.
     let h_ref1 = Arc::new(AtomicUsize::new(0));
     let h_ref2 = Arc::new(AtomicUsize::new(0));
     let (url_r1, tr1) = spawn_mock_http_endpoint(
@@ -576,7 +566,6 @@ pub(super) async fn failover_upstream_400_and_refusal_are_non_retryable() {
 pub(super) async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_release() {
     use tokio::io::AsyncWriteExt;
 
-    // Server A: accepts connection and hangs BEFORE writing response headers.
     let listener_hang = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_hang = listener_hang.local_addr().unwrap();
     let t_hang = tokio::spawn(async move {
@@ -618,7 +607,6 @@ pub(super) async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_
         Arc::new(ApiDirectClient::default()),
     ));
 
-    // 1. Pre-header task abort -> LeaseGuard::drop guarantees 0 ghost leases.
     let r_clone = Arc::clone(&runner);
     let task = tokio::spawn(async move {
         let _ = r_clone
@@ -641,7 +629,6 @@ pub(super) async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_
     assert_eq!(engine.health().active_leases, 0);
     assert!(log_sink.inflight.lock().unwrap().is_empty());
 
-    // 2. Post-commit client disconnect (dropping body_rx while upstream hangs) -> 0 ghost leases.
     let listener_slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_slow = listener_slow.local_addr().unwrap();
     let t_slow = tokio::spawn(async move {
@@ -658,7 +645,6 @@ pub(super) async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_
                 let _ = sock.write_all(chunk).await;
                 let _ = sock.write_all(b"\r\n").await;
                 let _ = sock.flush().await;
-                // Hold stream open indefinitely after first chunk!
                 tokio::time::sleep(Duration::from_secs(60)).await;
             });
         }
@@ -708,7 +694,6 @@ pub(super) async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_
     assert!(String::from_utf8_lossy(&first).contains("message_start"));
     assert_eq!(engine2.health().active_leases, 1);
 
-    // Simulate client disconnect by dropping body_rx.
     drop(resp);
 
     wait_until_zero_leases(&engine2, 1000).await;
@@ -773,7 +758,6 @@ pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush
     use gateway_proto::CacheTtl;
     use gateway_store::WindowQuotaState;
 
-    // 1. claude-sonnet-4-6: input=$3/M, output=$15/M, cache_read=$0.30/M, cache_5m=$3.75/M, cache_1h=$6/M
     let usage = AnthropicPricingInput {
         input_tokens: 1_000_000,
         output_tokens: 100_000,
@@ -789,7 +773,6 @@ pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush
     assert_eq!(cost.pricing_model, Some("claude-sonnet-4-6"));
     assert_eq!(cost.price_source, Some(BUILTIN_PRICE_SOURCE));
     assert_eq!(cost.price_version, Some(BUILTIN_PRICE_VERSION));
-    // 3.0 + 1.5 + 0.15 + 0.375 + 0.60 = 5.625
     assert!((cost.input_cost - 3.0).abs() < 1e-8);
     assert!((cost.output_cost - 1.5).abs() < 1e-8);
     assert!((cost.cache_read_cost - 0.15).abs() < 1e-8);
@@ -797,7 +780,6 @@ pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush
     assert!((cost.total_cost - 5.625).abs() < 1e-8);
     assert!((cost.actual_cost - 8.4375).abs() < 1e-8);
 
-    // 2. claude-opus-5-5 fast mode: input=$8/M, output=$40/M
     let fast_usage = AnthropicPricingInput {
         input_tokens: 100_000,
         output_tokens: 50_000,
@@ -809,7 +791,6 @@ pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush
     assert_eq!(fast_cost.speed, "fast");
     assert!((fast_cost.total_cost - (0.8 + 2.0)).abs() < 1e-8);
 
-    // 3. claude-haiku-5-5 >100k long context tier: input=$0.50/M, output=$2.50/M
     let long_usage = AnthropicPricingInput {
         input_tokens: 150_000,
         output_tokens: 10_000,
@@ -820,7 +801,6 @@ pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush
     assert!(long_cost.long_context);
     assert!((long_cost.total_cost - (0.075 + 0.025)).abs() < 1e-8);
 
-    // 4. force_sync_flush triggers on total quota hit and active window >= 95%, not on expired window
     let now_ms = 1_796_550_000_000u64;
     let mut key = sample_api_key();
     key.quota_limit = Some(10.0);
@@ -836,7 +816,6 @@ pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush
     };
     assert!(should_force_sync_flush(&key, 0.02, now_ms));
 
-    // Expired 5h window (6h ago) resets to 0 so does not trigger sync flush.
     key.window_5h.window_start = Some(error::format_utc_rfc3339_ms(now_ms - 6 * 3_600_000));
     assert!(!should_force_sync_flush(&key, 0.02, now_ms));
 }
@@ -904,8 +883,6 @@ pub(super) async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on
     let _ = collect_rx_bytes(resp.body_rx).await;
     wait_until_zero_leases(&engine, 1000).await;
 
-    // claude-sonnet-4-6: 1k in ($0.003) + 500 out ($0.0075) + 2k cache_read ($0.0006) + 1k unsplit cache write at the official 5m default ($0.00375) = $0.01485
-    // rate_multiplier = 2.0 -> actual_cost = $0.0297; quota_used(0.04) + 0.0297 >= 0.05 -> force_sync_flush = true!
     let deltas = auth_store.deltas.lock().unwrap();
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].tokens_in, 1000);
@@ -1055,8 +1032,6 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
         sample_unified_ctx(req_id, raw, headers)
     };
 
-    // 1. First request hits 400 rejecting `advanced-tool-use-2025-11-20` -> atomically strips
-    //    it, records it in sticky cache, and retries on the SAME account to 200!
     let out1 = runner
         .execute_unified(make_beta_req("req-beta-1"))
         .await
@@ -1071,7 +1046,6 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
         ["advanced-tool-use-2025-11-20"]
     );
 
-    // 2. Subsequent request reuses sticky cache and strips the rejected beta on attempt 1!
     let out2 = runner
         .execute_unified(make_beta_req("req-beta-2"))
         .await
@@ -1082,7 +1056,6 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     assert_eq!(resp2.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    // A missing requirement must reach the caller without a strip-and-retry on this account.
     let resume = |id: &str| {
         let mut headers = HeaderMap::new();
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
@@ -1135,7 +1108,6 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     assert!(!captured[2].contains("advanced-tool-use-2025-11-20"));
     assert_eq!(engine.health().active_leases, 0);
 
-    // A rejection after a comma must survive removal of the preceding requirement.
     runner.clear_sticky_rejected_betas("acc-beta-1");
     let UnifiedExecutionOutcome::Immediate(resp) = runner
         .execute_unified(make_beta_req("req-beta-5"))
@@ -1203,8 +1175,6 @@ pub(super) fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
     assert_eq!(eff.stream_idle_timeout_ms, 240_000);
     assert_eq!(eff.delivery_mode, SseMode::Verified);
     assert_eq!(eff.resolve_gemini_timeouts_ms(&routing), (90_000, 150_000));
-    // Video turns double the resolved first-byte budget (180s baseline -> 360s), capped at
-    // the 1h ceiling; non-video turns keep the configured budget byte-for-byte.
     assert_eq!(
         FailoverConfig::weight_gemini_first_byte_ms(180_000, false),
         180_000
@@ -1218,15 +1188,12 @@ pub(super) fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
         STREAM_IDLE_TIMEOUT_MAX_MS
     );
     assert_eq!(eff.resolve_gemini_max_switches(&routing), 2);
-    // Without `gemini.pool.first_byte_timeout_ms`, Gemini waits the 180s pool default, not
-    // the generic 600s `failover.first_byte_timeout_ms`.
     assert_eq!(
         base.resolve_gemini_timeouts_ms(&serde_json::json!({})).0,
         crate::GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS
     );
     assert_eq!(crate::GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS, 180_000);
 
-    // Out-of-range clamps match Node `config.mjs` & `gemini/routing-config.mjs`.
     let clamped = base.resolve_with_routing(&serde_json::json!({
         "failover": {
             "max_accounts_per_request": 99,
@@ -1366,8 +1333,6 @@ async fn anthropic_sub_key_auth_error(veto: bool) {
     srv.await.unwrap();
 }
 
-/// The only key's proxy was deleted: a clear error, no upstream request, no penalty. With a second
-/// channel in the pool the request moves on, also for a session that lives on the broken one.
 pub(super) async fn api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized() {
     let ok_body: &[u8] = br#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
     let hits = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
@@ -1454,7 +1419,6 @@ pub(super) async fn api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_n
     assert!(!live.nodes[0].restricted);
     assert_eq!(live.nodes[0].sink_seq, 0);
 
-    // ep1 is preferred and holds the session after the first request.
     let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
     let resp = run(
         "req-home",

@@ -21,8 +21,6 @@ use Input::*;
 
 impl Input {
     fn extra(self) -> Value {
-        // Node extraFromRateLimit({secondary_window:{limit_window_seconds:604800,
-        // used_percent:20}}, T). Missing keys and own nulls have different semantics.
         let mut extra = json!({
             "codex_usage_updated_at":SAMPLE,
             "codex_secondary_used_percent":20,

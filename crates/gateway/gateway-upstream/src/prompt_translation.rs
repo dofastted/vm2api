@@ -1,9 +1,3 @@
-//! Data-plane hook of the optional `claude-translation` plugin.
-//!
-//! The gateway knows only this trait. The plugin lives in its own crate, stays off until an
-//! administrator switches it on, and is attached by the binary. With nothing attached, or while
-//! the plugin is disabled, a request is not looked at.
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,56 +5,36 @@ use async_trait::async_trait;
 use compact_str::CompactString;
 use gateway_ir::{CanonicalStreamError, FlatItem, NormalizedFlatRequest};
 
-/// Which traffic the plugin is asked about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptTranslationScope<'a> {
-    /// The request is bound for a managed Claude Code slot: the only upstream the plugin serves.
     pub claude_slot: bool,
-    /// Only the Anthropic protocol carries typed `AskUserQuestion` answers.
     pub anthropic_inbound: bool,
-    /// Opaque internal ID of the inbound API key. Never the presented credential.
     pub api_key_id: Option<&'a str>,
-    /// ID of the slot, and so of the Claude account, that serves the attempt.
     pub account_id: Option<&'a str>,
 }
 
-/// The gateway's time for the request being translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptTranslationBudget {
-    /// When the gateway gives up on the request.
     pub deadline: Instant,
-    /// The time the gateway allowed from receiving the request to `deadline`.
     pub total_ms: u64,
 }
 
-/// The slot's data boundary, when its native redaction is on: answers `true` when `text`
-/// carries content the deployment's redactor would mask, meaning it may not be sent to the
-/// third-party translation provider. `None` when the slot's redaction is off.
 pub type RedactionFilter<'a> = Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>;
 
-/// The same boundary in the owned form the reply side needs: the stream task keeps its handle
-/// past the call, so the borrowed [`RedactionFilter`] cannot cross. Structurally identical to
-/// the plugin's own owned alias — the binary hands the same closure to both.
 pub type OwnedFilter = std::sync::Arc<dyn for<'a> Fn(&'a str) -> bool + Send + Sync>;
 
-/// What the plugin did with a request.
 #[derive(Clone)]
 pub enum PromptTranslation {
-    /// The plugin is off, or the current turn needed no translation.
+    /// Plugin is off, or current turn needed no translation.
     Untouched,
-    /// Items were rewritten; the request's derived facts are stale until `after_parse()` runs.
+    /// Items changed; derived request facts are stale until `after_parse()` runs.
     Changed,
-    /// The request was rewritten and its response is to carry a bilingual transcript: the
-    /// append-translator of #4058's reply side. The gateway runs it over the answer's text
-    /// blocks (streaming and non-streaming) after the answer is committed; the first byte
-    /// of the English answer never waits on it.
     ChangedWithReply {
-        /// Feeds one text block; returns the appended segment (see the trait below).
+        /// Feeds one text block; returns the appended segment.
         translator: Arc<dyn ReplyInjection>,
     },
-    /// 工具回合无需改写请求，但最终答复仍需翻译。不能因此重跑 `after_parse()`。
+    /// Tool turn needs reply translation only; must not re-run `after_parse()`.
     ReplyOnly { translator: Arc<dyn ReplyInjection> },
-    /// The plugin is configured to fail closed: the request must not be forwarded.
     Rejected {
         code: &'static str,
         reason: &'static str,
@@ -99,7 +73,7 @@ impl PartialEq for PromptTranslation {
         match (self, other) {
             (Self::Untouched, Self::Untouched) => true,
             (Self::Changed, Self::Changed) => true,
-            // Two translators are the same request's only if they are the same object.
+            // Translators compare equal only by pointer identity.
             (
                 Self::ChangedWithReply { translator: a },
                 Self::ChangedWithReply { translator: b },
@@ -115,53 +89,32 @@ impl PartialEq for PromptTranslation {
 
 impl Eq for PromptTranslation {}
 
-/// The response side of the `claude-translation` plugin, as the gateway sees it. The
-/// implementation (the plugin crate) owns the provider, the per-request attempt budget and
-/// the echo block; the gateway owns where in the answer the injection runs.
 #[async_trait]
 pub trait ReplyInjection: Send + Sync {
-    /// 默认延续逐块翻译；仅最终轮模式需等到确认正常结束。
     fn final_only(&self) -> bool {
         false
     }
 
-    /// The echo block to inject ahead of the first upstream block; empty when there is
-    /// none. Asked once, before the stream starts.
     fn echo(&self) -> String;
-    /// The translation of one English text block, or an empty string when the block passes
-    /// through unchanged. The implementation bounds itself and returns empty on failure,
-    /// timeout or cancellation; dropping the future aborts the provider call.
     async fn translate(&self, text: &str, cancelled: bool) -> String;
-    /// The verified segment (#4058's annotation format, implementation-defined) that carries
-    /// `translated` behind `shown`. Both are the exact text the client receives: the next
-    /// request verifies the segment against what the client stored.
     fn segment(&self, shown: &str, translated: &str) -> String;
 }
 
-/// The `claude-translation` plugin, as the gateway sees it.
 #[async_trait]
 pub trait PromptTranslator: Send + Sync {
-    /// Whether requests are translated at all. Answered from a snapshot; nothing is locked.
     fn enabled(&self) -> bool;
-    /// The direction `scope` is translated in, `None` for no translation. A failover onto an
-    /// account with another direction has to start over from the original request.
+    /// Failover onto an account with a different direction must restart from the original request.
     fn direction(&self, scope: PromptTranslationScope<'_>) -> Option<&'static str>;
-    /// Rewrite the current user turn of `items` in place. History, tool calls, tool results and
-    /// read-only assets are the plugin's to leave alone. `redaction` is the slot's data
-    /// boundary: text it rejects may not leave to the provider.
     async fn translate(
         &self,
         items: &mut [FlatItem],
         scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
-        // The same boundary in an owned form, for the reply side the outcome carries: the
-        // stream task outlives this call. `None` when the slot's redaction is off.
         reply_filter: Option<OwnedFilter>,
     ) -> PromptTranslation;
 }
 
-/// The direction in force for an attempt, `None` when the request goes out as typed.
 pub(crate) fn prompt_direction(
     translator: Option<&Arc<dyn PromptTranslator>>,
     scope: PromptTranslationScope<'_>,
@@ -171,7 +124,6 @@ pub(crate) fn prompt_direction(
         .and_then(|translator| translator.direction(scope))
 }
 
-/// Step 2b: let the plugin rewrite the current user turn of an already normalised request.
 pub(crate) async fn translate_prompt(
     translator: Option<&Arc<dyn PromptTranslator>>,
     parsed: &mut NormalizedFlatRequest,
@@ -189,7 +141,6 @@ pub(crate) async fn translate_prompt(
     let outcome = translator
         .translate(&mut parsed.items, scope, budget, redaction, reply_filter)
         .await;
-    // The items changed under the repairs and facts `after_parse()` derived from them.
     if matches!(
         outcome,
         PromptTranslation::Changed | PromptTranslation::ChangedWithReply { .. }
@@ -242,7 +193,6 @@ mod tests {
         ) -> PromptTranslation {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // A real plugin asks before text leaves to the provider.
             if let Some(blocks) = redaction
                 && blocks("anything")
             {
@@ -251,7 +201,6 @@ mod tests {
                     reason: "translation_redaction_blocked",
                 };
             }
-            // The fake plugin translates the current turn only, like the real one.
             if self.outcome == PromptTranslation::Changed
                 && let Some(FlatItem {
                     role: FlatRole::User,
@@ -259,7 +208,6 @@ mod tests {
                     ..
                 }) = items.last_mut()
             {
-                // The placeholder is something a translation may carry into a turn.
                 *text = "Continue [undefined]".to_owned();
             }
             self.outcome.clone()
@@ -328,15 +276,12 @@ mod tests {
             api_key_id: Some("key-1"),
             account_id: Some("slot-1"),
         };
-        // No plugin attached.
         translate_prompt(None, &mut req, claude, budget(), None, None)
             .await
             .unwrap();
-        // Plugin attached but switched off.
         translate_prompt(Some(&translator), &mut req, claude, budget(), None, None)
             .await
             .unwrap();
-        // Switched on, but the request goes to a Codex slot.
         let on: Arc<dyn PromptTranslator> = Arc::new(Recorder {
             enabled: true,
             outcome: PromptTranslation::Changed,
@@ -389,7 +334,6 @@ mod tests {
             calls: Arc::default(),
         });
         let mut req = request();
-        // 仅用作重跑探针：after_parse() 会清除消息块上的 global 标记。
         req.items[0].cache_scope = Some("global".into());
         let original = req.clone();
         let outcome = translate_prompt(
@@ -449,8 +393,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The rewritten items went through the request's invariants again: the placeholder is
-        // scrubbed exactly as it would have been on the way in. History is not touched.
         assert_eq!(text_of(&req.items[2]), "Continue ");
         assert_eq!(text_of(&req.items[0]), "历史需求");
         let error = translate_prompt(
@@ -487,8 +429,6 @@ mod tests {
             account_id: Some("slot-1"),
         };
         let mut req = request();
-        // The slot's redactor would mask something in the outbound text: nothing leaves, the
-        // request continues in its original language.
         let blocks = |_: &str| true;
         let error = translate_prompt(Some(&on), &mut req, claude, budget(), Some(&blocks), None)
             .await

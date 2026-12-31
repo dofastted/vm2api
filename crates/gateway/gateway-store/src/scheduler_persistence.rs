@@ -1,14 +1,3 @@
-//! Native Rust scheduler persistence & metadata snapshot store (1.4 closure).
-//!
-//! Aligned 1:1 with `src/lib/scheduler/scheduler-runtime.mjs` (`persistDrainBatchToPg` /
-//! `#persistDrainBatch` / `saveResetWatermarks*`), `src/lib/db/repos/scheduler-pools-repo.mjs`,
-//! `src/lib/db/repos/settings-repo.mjs`, and `src/lib/db/repos/cluster-nodes-repo.mjs`:
-//! - PostgreSQL 18 (`UNNEST` inside a transaction).
-//! - Persists `scheduler_sticky_bindings` (13 cols), `scheduler_node_penalties` (7 cols), and
-//!   `settings['scheduler_sticky_reset_watermarks']` (7d TTL, max 4096 entries).
-//! - Reads `settings['model_price_overrides']` & `settings['price_catalog_modelsdev']` for
-//!   3-layer `PriceCatalog` hot-reload, and `cluster_node_direct_links` for `ClusterDirectDialer`.
-
 use crate::auth::{current_time_ms, ms_to_iso};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
@@ -37,9 +26,6 @@ pub const RESET_WATERMARKS_MAX_ENTRIES: usize = 4_096;
 pub const SETTINGS_KEY_PRICE_OVERRIDES: &str = "model_price_overrides";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
 
-/// Keep the final operation for each resolved business key. For older
-/// senders the two arrays retain their historical upserts-then-deletes order.
-/// Non-Codex keys keep the two SQL phases independent for compatibility.
 async fn coalesce_deltas<U, D, K: Eq + std::hash::Hash + Serialize>(
     tx: &deadpool_postgres::Transaction<'_>,
     epoch: i64,
@@ -89,9 +75,7 @@ async fn coalesce_deltas<U, D, K: Eq + std::hash::Hash + Serialize>(
         indices.push(index);
     }
     if !ids.is_empty() {
-        // The scope tuple is a string for P and a three-element array for H.
-        // Revision zero is the old wire format. It can only follow another
-        // unsequenced writer, never a sequenced write or tombstone.
+        // Revision 0 (legacy wire) can only follow unsequenced writes, never sequenced writes/tombstones.
         let rows = tx.query(
             "WITH incoming AS (
                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
@@ -152,7 +136,6 @@ impl<K> DeltaKey<K> {
     }
 }
 
-/// Raw row loaded from `cluster_node_direct_links`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClusterDirectLinkDbRow {
     pub node_id: String,
@@ -162,19 +145,13 @@ pub struct ClusterDirectLinkDbRow {
     pub cert_sha256: Option<String>,
 }
 
-/// Result of resolving an explicit `proxies.id` in PG18.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProxyIdLookup {
-    /// Active, non-dead proxy with a normalized upstream URL.
     Url(String),
-    /// Explicitly configured local direct egress (`px-local*` / `protocol='local'` / `host='local'`).
     LocalDirect,
-    /// Missing, deleted, disabled, marked `dead`, or missing usable connection fields.
     Unavailable,
 }
 
-/// Terminal dispositions for one committed drain. Rejections retire stale
-/// grants, while duplicates and unmatched deletes require no further work.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainOutcome {
     pub written: usize,
@@ -182,8 +159,6 @@ pub struct DrainOutcome {
     pub no_op: usize,
 }
 
-/// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
-/// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
     codex_epoch: AtomicI64,
@@ -197,8 +172,7 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    // A store belongs to one gateway writer. Reserve its epoch before accepting
-    // traffic so a deferred first drain cannot outrank the next leader.
+    // Reserve writer epoch before traffic so a deferred first drain cannot outrank the next leader.
     pub async fn prepare_codex_writer(&self) -> Result<(), StoreError> {
         let StoreDatabase::Postgres(pool) = &self.db;
         let client = pool
@@ -238,7 +212,6 @@ impl SchedulerPersistenceStore {
         &self.db
     }
 
-    /// Load all unexpired `scheduler_sticky_bindings` rows (gracefully empty if table is absent).
     pub async fn load_active_sticky_bindings(
         &self,
         now_ms: u64,
@@ -303,8 +276,7 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Only the revision row proves a committed binding while vm.json still
-    /// has a slot fallback. A penalty alone could belong to a retired account.
+    /// Only the revision row proves a committed binding; a penalty alone may belong to a retired account.
     pub async fn load_codex_bindings(
         &self,
         ids: &[String],
@@ -342,8 +314,7 @@ impl SchedulerPersistenceStore {
             .collect()
     }
 
-    /// Bootstrap and promotion both run this fence before loading health. Include
-    /// health-only slots: a pre-048 revocation may be their only admission guard.
+    /// Include health-only slots: a pre-048 revocation may be their only admission guard.
     pub async fn load_penalties_for_topology(
         &self,
         now_ms: u64,
@@ -399,7 +370,6 @@ impl SchedulerPersistenceStore {
                 .await
                 .map_err(db_error)?
             {
-                // The revision may predate this legacy row (rolling upgrade).
                 crate::codex_grant::adopt_legacy_state(
                     &tx,
                     &id,
@@ -414,7 +384,6 @@ impl SchedulerPersistenceStore {
         self.load_active_node_penalties(now_ms).await
     }
 
-    /// Load all active `scheduler_node_penalties` rows (gracefully empty if table is absent).
     pub async fn load_active_node_penalties(
         &self,
         now_ms: u64,
@@ -458,7 +427,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Load active sticky reset watermarks from `settings['scheduler_sticky_reset_watermarks']`.
     pub async fn load_reset_watermarks(
         &self,
         now_ms: u64,
@@ -467,7 +435,6 @@ impl SchedulerPersistenceStore {
         Ok(parse_and_filter_watermarks(raw.as_ref(), now_ms))
     }
 
-    /// Persist `api_endpoint_keys.cooldown_until` (`None` clears cooldown).
     pub async fn set_api_endpoint_key_cooldown(
         &self,
         key_id: &str,
@@ -476,8 +443,6 @@ impl SchedulerPersistenceStore {
         persist_api_endpoint_key_cooldown(&self.db, key_id, cooldown_until_ms).await
     }
 
-    /// Load recent `vm_daily_session_creations` rows (`created_at >= since_ms`) for cross-day
-    /// session continuation across restarts.
     pub async fn load_daily_session_creations(
         &self,
         since_ms: u64,
@@ -525,7 +490,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Delete stale `vm_daily_session_creations` rows with `created_at < before_ms`.
     pub async fn prune_daily_session_creations(&self, before_ms: u64) -> Result<usize, StoreError> {
         let before_i64 = before_ms as i64;
         match &self.db {
@@ -550,7 +514,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Load persisted long-lived credential health states (gracefully empty if table is absent).
     pub async fn load_credential_health_states(
         &self,
         now_ms: u64,
@@ -635,9 +598,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
-    /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
-    /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
         Ok(self.persist_drain_outcome(batch).await?.written)
     }
@@ -648,7 +608,6 @@ impl SchedulerPersistenceStore {
     ) -> Result<DrainOutcome, StoreError> {
         let mut client = None;
         let outcome = self.persist_drain_with(&mut client, batch).await;
-        // Not reached when a stop or a handover gives up on it.
         drop(client.map(crate::db::InUse::release));
         outcome
     }
@@ -673,7 +632,7 @@ impl SchedulerPersistenceStore {
         let mut written = 0_u64;
         let mut rejected = 0;
 
-        // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
+        // Dedup by PK (last-write-wins) to prevent PG `21000` on UNNEST.
         let mut sticky_map: HashMap<
             (StickyScopeKind, String, ModelFamily, String),
             StickyBindingDto,
@@ -870,8 +829,7 @@ impl SchedulerPersistenceStore {
                         .map_err(|e| StoreError::Database(e.to_string()))?;
                 }
 
-                // Keep all identities until the slot lock is held. A stale key in one
-                // delta must not veto its sibling's already claimed account.
+                // Hold all identities until slot lock so one stale delta cannot veto a sibling's claimed account.
                 let mut grants = BTreeMap::new();
                 for (id, grant) in penalty_upserts
                     .iter()
@@ -911,9 +869,6 @@ impl SchedulerPersistenceStore {
                 };
                 let mut accepted = HashMap::new();
                 for (id, candidates) in grants {
-                    // A higher generation retires all older ones. For a tie, prefer
-                    // the identified account on first claim. A held revision always
-                    // wins, including an as-yet unbound slot fallback.
                     let mut candidates = candidates.into_values().rev().peekable();
                     let newest = candidates.peek().and_then(|g| g.version);
                     for grant in candidates.take_while(|g| g.version == newest) {
@@ -924,8 +879,6 @@ impl SchedulerPersistenceStore {
                             accepted.insert(id, grant);
                             break;
                         }
-                        // A batch containing only pre-bind observations may arrive
-                        // after the CAS. An exact owner in a mixed batch wins first.
                         if let Some(version) = grant.version
                             && scheduler_proto::codex_quota::quota_account(&grant.account_key).is_none()
                             && let Some(row) = tx.query_opt(
@@ -943,7 +896,6 @@ impl SchedulerPersistenceStore {
                         }
                     }
                 }
-                // A revision identifies the owner, not the winning operation.
                 // Reject stale evidence before comparing revisions per SQL key.
                 let resolve = |nt: &str, id: &str, grant: &mut scheduler_proto::CodexGrant| {
                     if nt == "codex_vm" {
@@ -1358,8 +1310,7 @@ impl SchedulerPersistenceStore {
                             .map_err(|e| StoreError::Database(e.to_string()))?;
                         }
                     } else {
-                        // ACK covers the whole transaction. Leave every delta pending
-                        // until migration makes both health upserts and deletes durable.
+                        // ACK covers the whole tx; fail batch if health table migration is pending.
                         return Err(StoreError::Database(
                             "scheduler_credential_health_states migration pending".into(),
                         ));
@@ -1382,14 +1333,12 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Load `settings['model_price_overrides']` and `settings['price_catalog_modelsdev']`.
     pub async fn load_price_settings(&self) -> Result<(Option<Value>, Option<Value>), StoreError> {
         let overrides = self.load_setting_json(SETTINGS_KEY_PRICE_OVERRIDES).await?;
         let models_dev = self.load_setting_json(SETTINGS_KEY_MODELS_DEV).await?;
         Ok((overrides, models_dev))
     }
 
-    /// Load all rows from `cluster_node_direct_links` (gracefully empty if table is absent).
     pub async fn load_cluster_direct_links(
         &self,
     ) -> Result<Vec<ClusterDirectLinkDbRow>, StoreError> {
@@ -1427,7 +1376,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Load a JSON value stored under `settings.key` (returns `Ok(None)` if absent or table missing).
     pub async fn load_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
         let key_owned = key.to_owned();
         match &self.db {
@@ -1451,7 +1399,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Upsert a JSON value into `settings(key, value, updated_at)`.
     pub async fn save_setting_json(&self, key: &str, value: &Value) -> Result<(), StoreError> {
         let key_owned = key.to_owned();
         let serialized = serde_json::to_string(value)?;
@@ -1480,8 +1427,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Read live `settings.proxy_pool_config.ipv6_enabled` (fail-closed: `false` when unset,
-    /// malformed, or table missing).
     pub async fn load_proxy_pool_ipv6_enabled(&self) -> Result<bool, StoreError> {
         match &self.db {
             StoreDatabase::Postgres(pool) => {
@@ -1512,8 +1457,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Resolve an explicit `proxies.id`, distinguishing active URLs, explicit `local` direct
-    /// egress (`px-local*`), and unavailable/dead/disabled/deleted rows.
     pub async fn resolve_proxy_by_id(&self, proxy_id: &str) -> Result<ProxyIdLookup, StoreError> {
         let pid = proxy_id.trim().to_owned();
         if pid.is_empty() {
@@ -1581,7 +1524,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Resolve `(proxy_id, proxy_url)` for an account bound in `proxies.bound_vm_id`.
     pub async fn load_proxy_for_bound_targets(
         &self,
         bound_targets: &[String],
@@ -1646,11 +1588,6 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    /// Directly hydrate a scheduler topology [`ConfigSnapshot`] from PG18 (`scheduler_pools`,
-    /// `scheduler_pool_members`, `proxies`) plus [`FleetSnapshotStore`] (`vms` / `api_endpoints`),
-    /// synthesizing the 5 built-in virtual pools (`__virtual_{claude,codex,gemini,api,all}__`).
-    /// Returns `Ok(None)` when `scheduler_pools` does not exist (`42P01`) or both DB pools and
-    /// discovered backend nodes are empty.
     pub async fn load_topology_snapshot(
         &self,
         fleet: &dyn FleetSnapshotStore,
@@ -1923,7 +1860,6 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let routing_strategies = resolve_routing_strategies(&routing_snap.raw);
-        // Use the same virtual pool policy during PG startup and control-plane refresh.
         let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
             .virtual_pools(vec![], vec![], vec![], vec![])
             .into_iter()
@@ -1994,7 +1930,6 @@ impl SchedulerPersistenceStore {
                 routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
-            // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
             let vendor = virtual_pools
                 .iter()
                 .find(|p| p.main_pool.is_some() && p.main_pool == main_pool)
@@ -2091,7 +2026,6 @@ impl SchedulerPersistenceStore {
                 ProviderScope::Api => api_members.clone(),
                 ProviderScope::Mixed => all_members.clone(),
             };
-            // Capacity waits follow Settings even before the first control-plane sync.
             let vp = PoolConfig {
                 members,
                 ..settings
@@ -2345,9 +2279,6 @@ fn parse_system_prompt_mode(raw: &str, scope: ProviderScope) -> SystemPromptMode
     }
 }
 
-/// Mirror `resolveGlobalPromptPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
-/// PG18 snapshot hydration preserves `/system` global prompt settings (`persona_preset` >
-/// `persona_inject` > `crag_persona_preset`) instead of falling back to `Default::default()`.
 pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromptPolicy {
     let compat = routing.get("compatibility");
     let read_str = |key: &str| {
@@ -2409,9 +2340,6 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
     }
 }
 
-/// Mirror `normalizeCredentialHealthPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
-/// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
-/// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
 pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
     let parse_mode = |vendor: &str, legacy_key: &str| -> CredentialHealthMode {
         let raw = routing
@@ -2746,7 +2674,6 @@ mod strategy_resolution_tests {
         assert_eq!(resolved.gemini, IntraTierStrategy::CacheFirst);
         assert_eq!(resolved.idle_first_window_seconds, 120);
 
-        // Inherited DB pools resolve per scope.
         assert_eq!(
             resolve_db_pool_intra_tier_strategy("inherit", ProviderScope::Anthropic, resolved),
             IntraTierStrategy::CacheFirst
@@ -2764,7 +2691,6 @@ mod strategy_resolution_tests {
             IntraTierStrategy::CacheFirst
         );
 
-        // Explicit DB pool strategies stay untouched.
         assert_eq!(
             resolve_db_pool_intra_tier_strategy("ordered", ProviderScope::Anthropic, resolved),
             IntraTierStrategy::Ordered
@@ -2782,7 +2708,6 @@ mod strategy_resolution_tests {
             IntraTierStrategy::Fill
         );
 
-        // Every provider inherits the global window unless explicitly overridden.
         for (value, expected) in [
             (Some(450), 450),
             (Some(0), 0),

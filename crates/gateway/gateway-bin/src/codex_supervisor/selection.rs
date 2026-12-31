@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 pub const CODEX_KERNEL_BIN: &str = "kin-codex-kernel";
 
-/// True when `value` is a 64-char lowercase hex SHA-256 digest (`isCodexDigest`).
 pub fn is_codex_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -14,7 +13,6 @@ pub fn is_codex_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `<KIN_DATA_DIR || <project_root>/data>/codex-kernels` (`codexMaintenanceDir`).
 pub fn codex_maintenance_dir(project_root: &Path) -> PathBuf {
     let base = std::env::var("KIN_DATA_DIR")
         .ok()
@@ -25,8 +23,6 @@ pub fn codex_maintenance_dir(project_root: &Path) -> PathBuf {
     base.join("codex-kernels")
 }
 
-/// True on Linux x86_64 when `bundled` resolves to `<project_root>/bin/kin-codex-kernel`
-/// (`codexMaintenanceSupported`).
 pub fn codex_maintenance_supported(project_root: &Path, bundled: &Path) -> bool {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return false;
@@ -36,12 +32,10 @@ pub fn codex_maintenance_supported(project_root: &Path, bundled: &Path) -> bool 
     norm(bundled) == norm(&expected)
 }
 
-/// `<codexMaintenanceDir>/selection.json`.
 pub fn codex_selection_path(project_root: &Path) -> PathBuf {
     codex_maintenance_dir(project_root).join("selection.json")
 }
 
-/// `<codexMaintenanceDir>/<sha256>/kin-codex-kernel` (`installedCodexPath`).
 pub fn installed_codex_path(project_root: &Path, sha256: &str) -> Option<PathBuf> {
     if !is_codex_digest(sha256) {
         return None;
@@ -62,7 +56,6 @@ pub struct CodexKernelSelectionState {
     pub controller: Option<String>,
 }
 
-/// Atomically persist `selection.json` (`writeCodexSelection`).
 pub fn write_codex_selection(
     project_root: &Path,
     controller: &str,
@@ -93,7 +86,6 @@ pub fn write_codex_selection(
     Ok(())
 }
 
-/// Resolve operator-selected Codex kernel state matching `selectedCodexKernel(bundled, digest)`.
 pub fn selected_codex_kernel_state(
     project_root: &Path,
     bundled: &Path,
@@ -167,7 +159,6 @@ pub fn selected_codex_kernel_state(
     }
 }
 
-/// Bundled `kin-codex-kernel` binary path inside the repo (`bundledCodexKernelPath`).
 pub fn bundled_codex_kernel_path(project_root: &Path) -> PathBuf {
     let candidates = [
         project_root.join("bin").join(CODEX_KERNEL_BIN),
@@ -190,8 +181,6 @@ pub fn bundled_codex_kernel_path(project_root: &Path) -> PathBuf {
     candidates[0].clone()
 }
 
-/// Effective `kin-codex-kernel` binary path respecting env override > installed selection > bundled
-/// (`codexKernelBinPath`).
 pub fn codex_kernel_bin_path(project_root: &Path) -> (PathBuf, &'static str) {
     if let Ok(raw) = std::env::var("KIN_CODEX_KERNEL_BIN") {
         let trimmed = raw.trim();

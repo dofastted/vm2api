@@ -1,13 +1,3 @@
-//! Model policy store (`PolicyStore` + `GptPolicyCache`), synchronous PG settings persistence,
-//! kernel config sync (`syncClaudeKernelConfigs`), and live upstream `CatalogSyncs` for Claude
-//! (`POST /api/panel/model-policy/sync-worker`) and Gemini (`POST /api/panel/model-policy/sync-gemini`).
-//!
-//! Ported from vm2d `wire/catalog.rs` and extended to:
-//! - await real PostgreSQL writes in `PgPolicySettings::set` (no fire-and-forget);
-//! - preserve `Platform::OpenAi` via PR #4294's `GptPolicyCache`;
-//! - wire real `GatewayCatalogSyncs` so Claude and Gemini sync buttons never report
-//!   `catalog_sync_unwired`.
-
 use crate::cp_routes::api_endpoints::{channel_http_client, channel_proxy_url};
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::refresh_record::oauth_slot_ref;
@@ -22,9 +12,7 @@ use vm2_catalog::{PolicySettings, PolicyStore, Which};
 use vm2_gemini_admin::host_api::HostApi;
 use vm2_panel::p10::{ModelCatalog, Platform, PriceCatalog as PanelPriceCatalog};
 
-/// `admin/catalog-monitor.mjs` `CATALOG_SYNC_KEY`.
 pub const CATALOG_SYNC_KEY: &str = "model_catalog_sync";
-/// The settings rows the store owns.
 pub const KEYS: [&str; 3] = [
     vm2_catalog::claude::SETTINGS_KEY,
     vm2_catalog::gemini::SETTINGS_KEY,
@@ -34,13 +22,10 @@ pub const KEYS: [&str; 3] = [
 const CLAUDE_ACCOUNTS_PER_SYNC: usize = 3;
 const GEMINI_SLOTS_PER_SYNC: usize = 2;
 
-/// `new Date().toISOString()`.
 fn now_iso() -> String {
     vm2_store::jscompat_local::iso_from_ms(vm2_jscompat::time::now_millis() as i64)
 }
 
-/// Settings rows loaded once from PG and written synchronously via `store.settings().set`
-/// (with `GatewayCache` invalidation so every reader sees the persisted update immediately).
 pub struct PgPolicySettings {
     rows: parking_lot::Mutex<Map<String, Value>>,
     store: vm2_store::Store,
@@ -117,7 +102,6 @@ impl PolicySettings for PgPolicySettings {
     }
 }
 
-/// Load the store from PostgreSQL (before panel build).
 pub async fn load(
     store: &vm2_store::Store,
     gateway_store: Arc<gateway_store::GatewayStore>,
@@ -126,8 +110,6 @@ pub async fn load(
     Arc::new(PolicyStore::load(settings, Arc::new(now_iso)))
 }
 
-/// Push every change to `HostPlane.model_policy_models` so kernel.json `model_effort` stays
-/// synced immediately on every policy mutation.
 pub fn attach(models: &Arc<PolicyStore>, host: &Arc<crate::cp_wire::host::HostPlane>) {
     *host.model_policy_models.write() = models.claude_doc().get("models").cloned();
     let host = Arc::downgrade(host);
@@ -140,10 +122,8 @@ pub fn attach(models: &Arc<PolicyStore>, host: &Arc<crate::cp_wire::host::HostPl
     });
 }
 
-/// `syncClaudeKernelConfigs(projectRoot, routing)`.
 pub type KernelSync = Arc<dyn Fn() + Send + Sync>;
 
-/// Rewrite `kernel.json` for every non-Codex Claude slot record after a Claude policy save/reset.
 pub fn kernel_sync(
     vm_store: Arc<vm2_slot::vm_file::VmStore>,
     exec: Arc<vm2_hostports::execution::ExecDeps>,
@@ -170,16 +150,12 @@ pub fn kernel_sync(
     })
 }
 
-/// The upstream catalogue syncs behind the panel buttons (`sync-worker` / `sync-gemini`).
 #[async_trait]
 pub trait CatalogSyncs: Send + Sync {
-    /// `syncClaudeCatalog({ projectRoot })` → `{ at, status, added, error }`.
     async fn sync_claude(&self) -> Value;
-    /// `syncGeminiCatalog({ ..., refreshModelsDev: true })` → `{ ok, error?, synced, added, sources }`.
     async fn sync_gemini(&self) -> Value;
 }
 
-/// `readCatalogSync()`.
 pub fn read_catalog_sync(settings: &dyn PolicySettings) -> Value {
     let mut out = json!({ "claude": null, "codex": null, "gemini": null });
     if let Some(Value::Object(m)) = settings.get(CATALOG_SYNC_KEY) {
@@ -190,7 +166,6 @@ pub fn read_catalog_sync(settings: &dyn PolicySettings) -> Value {
     out
 }
 
-/// `writeCatalogSync(platform, status)` → status.
 pub fn write_catalog_sync(settings: &dyn PolicySettings, platform: &str, status: Value) -> Value {
     let mut cur = read_catalog_sync(settings);
     cur[platform] = status.clone();
@@ -198,16 +173,10 @@ pub fn write_catalog_sync(settings: &dyn PolicySettings, platform: &str, status:
     status
 }
 
-/// `syncStatus(status, { added, error })`.
 pub fn sync_status(status: &str, added: &[String], error: Option<&str>) -> Value {
     json!({ "at": now_iso(), "status": status, "added": added, "error": error })
 }
 
-// --------------------------------------------------------------------------- live upstream syncs
-
-/// Live `CatalogSyncs` implementation for Claude (`POST /api/panel/model-policy/sync-worker`)
-/// and Gemini (`POST /api/panel/model-policy/sync-gemini`), ported from
-/// `src/lib/admin/catalog-monitor.mjs`.
 pub struct GatewayCatalogSyncs {
     pub policy_store: Arc<PolicyStore>,
     pub slots: Arc<SlotPlane>,
@@ -563,7 +532,6 @@ impl CatalogSyncs for GatewayCatalogSyncs {
         let mut sources: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
 
-        // 1. Live authorized Gemini slots via HostApi `list` / `models`.
         if let Some(host) = self.gemini_host.get().cloned() {
             match host.call("list", json!({})).await {
                 Ok(view) => {
@@ -634,7 +602,6 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             }
         }
 
-        // 2. Enabled Gemini API endpoints via `/v1beta/models`.
         if let Ok(endpoints) = self.store.api_endpoints().list_hydrated().await {
             let mut api_hit = false;
             for ep in endpoints
@@ -716,7 +683,6 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             }
         }
 
-        // 3. `models.dev` google provider snapshot (refresh via PanelPriceCatalog).
         let read_md_google =
             |cat: &GatewayPriceCatalog| -> Vec<(String, Option<String>, Option<u64>)> {
                 let snap = cat.snapshot();
@@ -737,7 +703,6 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             }
             md_google = read_md_google(&self.price_catalog);
         } else {
-            // Refresh models.dev when requested by panel button (`refreshModelsDev: true`).
             let md_res = self.panel_prices.sync_models_dev().await;
             if let Some(err) = md_res.get("error").and_then(Value::as_str) {
                 if last_error.is_none() {
@@ -871,8 +836,6 @@ impl CatalogSyncs for GatewayCatalogSyncs {
     }
 }
 
-/// The panel's P10 `ModelCatalog` over `PolicyStore` (Anthropic + Google) + `GptPolicyCache`
-/// (OpenAI/Codex) + live `CatalogSyncs`.
 pub struct PanelModelCatalog {
     pub store: Arc<PolicyStore>,
     pub gpt_policy: Arc<GptPolicyCache>,
@@ -885,7 +848,6 @@ pub struct PanelModelCatalog {
 }
 
 impl PanelModelCatalog {
-    /// The Google policy over what the accounts were probed to offer, as `GET /v1/models` lists it.
     fn probed_gemini(&self) -> Option<vm2_catalog::gemini::ProbedCatalog> {
         crate::p2_routes::probed_gemini_accounts(
             &self.engine,
@@ -897,8 +859,7 @@ impl PanelModelCatalog {
     }
 }
 
-// Apply the same constraints as a save. A raw seed can contain legacy actions
-// that normalize back to passthrough, leaving a perpetual diff in the editor.
+// Normalize seed presets like a save so legacy actions do not leave a perpetual editor diff.
 fn editable_claude_presets() -> Value {
     vm2_catalog::claude::normalize(&json!({}), "")["models"].take()
 }
@@ -912,7 +873,6 @@ impl ModelCatalog for PanelModelCatalog {
     fn policy(&self, platform: Platform) -> Value {
         match platform {
             Platform::Anthropic => (*self.store.claude_doc()).clone(),
-            // Discovered models get an editable row here; saving the editor keeps it.
             Platform::Google => self
                 .probed_gemini()
                 .map_or_else(|| (*self.store.gemini_doc()).clone(), |c| c.policy),

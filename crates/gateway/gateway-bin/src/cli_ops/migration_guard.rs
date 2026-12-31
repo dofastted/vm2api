@@ -1,9 +1,3 @@
-//! Native port of `deploy/bluegreen/migration-guard.mjs`.
-//!
-//! Classifies added PostgreSQL 18 migration SQL files as additive-only (`exit 0`) or requiring a
-//! downtime restart (`exit 3`), querying `pg_class` / bounded `COUNT(*)` over PG18 when needed.
-//! On any configuration or query failure prints `{ additive: false, error }` and exits `1`.
-
 use gateway_store::{
     SQLITE_REMOVED_ERROR, StoreConfig, resolve_pg_connect_timeout_ms_from_env,
     resolve_pg_database_url_from_lookup,
@@ -94,7 +88,6 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Strip quotes and schema prefix, lowercasing the identifier.
 pub fn normalize_ident(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some(m) = regexes().ident_end.find(trimmed) else {
@@ -116,8 +109,6 @@ pub fn normalize_ident(raw: &str) -> String {
     unquoted.to_lowercase()
 }
 
-/// Strip SQL comments and split on semicolons while skipping `'...'`, `"..."`, `` `...` ``,
-/// and PostgreSQL `$tag$...$tag$` dollar-quoted blocks.
 pub fn split_statements(sql: &str) -> Vec<String> {
     let re = regexes();
     let bytes = sql.as_bytes();

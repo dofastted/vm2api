@@ -1,10 +1,3 @@
-//! Hidden `kin-gateway codex-kernel-owner <socket> <config> <term_ms> <kill_ms>`: stop a detached
-//! `kin-codex-kernel` through a verified pidfd, never through a recorded or peer-reported PID.
-//!
-//! Prints `{"ok": bool, "reason": string}` and exits 0 either way. A process is stopped only when
-//! it is the single one that runs as this user, has the config path as a whole argument and holds
-//! the listening socket, both before and after the pidfd was opened.
-
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
@@ -16,7 +9,6 @@ use std::time::{Duration, Instant};
 
 pub const NAME: &str = "codex-kernel-owner";
 
-/// `SO_ACCEPTCON` in the `Flags` column of `/proc/net/unix`: a listening socket.
 const LISTENING_FLAGS: &str = "00010000";
 
 pub fn run(args: &[String]) -> i32 {
@@ -38,8 +30,6 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// `"exited"`, `"unverified_kernel_owner"` or `"recycle_timeout"`. A step with a timeout of zero or
-/// less sends nothing.
 fn stop_owner(socket: &str, config: &str, term_ms: i64, kill_ms: i64) -> io::Result<&'static str> {
     let table = fs::read_to_string("/proc/net/unix")?;
     let links: HashSet<PathBuf> = listening_inodes(&table, socket)
@@ -89,7 +79,6 @@ fn stop_owner(socket: &str, config: &str, term_ms: i64, kill_ms: i64) -> io::Res
     Ok("recycle_timeout")
 }
 
-/// The errors that only mean "not a candidate"; anything else fails the whole run.
 fn process_gone_or_foreign(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -97,8 +86,6 @@ fn process_gone_or_foreign(e: &io::Error) -> bool {
     ) || e.raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Inodes of the listening sockets bound to exactly `socket`. Columns of `/proc/net/unix`:
-/// `Num RefCount Protocol Flags Type St Inode Path`; the path is the rest of the line.
 fn listening_inodes(table: &str, socket: &str) -> Vec<String> {
     table
         .lines()
@@ -117,8 +104,7 @@ fn listening_inodes(table: &str, socket: &str) -> Vec<String> {
         .collect()
 }
 
-/// Field 22 of `/proc/<pid>/stat`. `comm` can contain spaces and parentheses, so count from the
-/// final `)`.
+/// Field 22 of `/proc/<pid>/stat`; count from the final `)` because `comm` can contain spaces/parens.
 fn start_time(proc_dir: &Path) -> io::Result<String> {
     let stat = fs::read_to_string(proc_dir.join("stat"))?;
     stat.rsplit_once(')')
@@ -146,8 +132,7 @@ fn owns(proc_dir: &Path, uid: u32, links: &HashSet<PathBuf>, config: &[u8]) -> i
     Ok(false)
 }
 
-/// Keep the handle only when the same process (same start time) owns the socket before and after
-/// the handle was opened, so a recycled PID is never signalled.
+/// Verify same start time before and after opening pidfd so a recycled PID is never signalled.
 fn pin_owner<H>(
     mut observe: impl FnMut() -> io::Result<Option<String>>,
     open: impl FnOnce() -> io::Result<H>,
@@ -199,7 +184,6 @@ fn pidfd_send_signal(_handle: &OwnedFd, _signal: libc::c_int) -> io::Result<()> 
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-/// A pidfd polls readable once its process has terminated.
 fn wait_exit(handle: &OwnedFd, timeout: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -259,7 +243,6 @@ mod tests {
             }
         }
 
-        /// One process with `config` in its arguments; `tail` never forks, so there is exactly one.
         fn spawn(&mut self, holds_socket: bool, ignore_term: bool) {
             let script = if ignore_term {
                 r#"trap "" TERM; exec tail -f "$1""#
@@ -278,7 +261,6 @@ mod tests {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            // `sh` execs `tail` shortly after `spawn` returns; wait so the trap is already set.
             let cmdline = format!("/proc/{}/cmdline", child.id());
             let deadline = Instant::now() + Duration::from_secs(10);
             while !fs::read(&cmdline).unwrap().starts_with(b"tail\0") {
@@ -330,11 +312,9 @@ mod tests {
     #[test]
     fn leaves_processes_it_cannot_identify() {
         let mut fx = Fixture::new();
-        // Right config, but does not hold the socket.
         fx.spawn(false, false);
         assert_eq!(fx.stop(1_000, 1_000), "unverified_kernel_owner");
         assert!(fx.alive(0));
-        // Holds the socket, but the config argument only shares a prefix.
         fx.spawn(true, false);
         let other = &fx.config[..fx.config.len() - 1];
         assert_eq!(
@@ -342,7 +322,6 @@ mod tests {
             "unverified_kernel_owner"
         );
         assert!(fx.alive(1));
-        // Two owners: neither is signalled.
         fx.spawn(true, false);
         assert_eq!(fx.stop(1_000, 1_000), "unverified_kernel_owner");
         assert!(fx.alive(1) && fx.alive(2));

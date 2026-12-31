@@ -1,5 +1,3 @@
-//! Only successful subscription turns establish a baseline. Pending turns live
-//! inside the same bounded store so resizing or disabling also evicts them.
 use gateway_ir::{AttemptDraft, FlatBlock, FlatItem, FlatUsage, TargetChannel};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -36,8 +34,7 @@ fn pruned(current: &str, original: &str) -> bool {
         && original.chars().count() > 8192
 }
 
-// Compare markers only at protocol-defined positions. In particular, a tool
-// argument named `cache_control` is user data and must still match exactly.
+// Strip `cache_control` only at protocol positions; a tool argument named `cache_control` is user data.
 fn remove_marker(block: &mut Value) {
     if let Some(map) = block.as_object_mut() {
         map.remove("cache_control");
@@ -56,8 +53,6 @@ fn history_digest(items: &[FlatItem]) -> Option<Fingerprint> {
     Some(hash.finalize().into())
 }
 
-// Fingerprint the original message structure before restoration. The second
-// digest checks every normalized block, including the recovered tool text.
 fn envelope(
     raw: &Value,
     items: &[FlatItem],
@@ -241,8 +236,7 @@ impl Snapshot {
         if history_digest(&items[..self.length]) != Some(self.history) {
             return false;
         }
-        // The last upstream usage already prices old images and documents.
-        // Only new expanded content has no safe text-byte upper bound.
+        // Prior upstream usage already prices old media; only newly appended media lacks a safe text-byte upper bound.
         let tail = &items[self.length..];
         if tail.iter().any(|item| match &item.block {
             FlatBlock::Media(_) | FlatBlock::InlineToolOp(_) => true,
@@ -467,7 +461,6 @@ pub(crate) fn begin(
     Some(ticket)
 }
 
-/// Only paid Anthropic endpoints allow the caller to set the upstream limit.
 pub(crate) fn apply_minimum(draft: &mut AttemptDraft, channel: TargetChannel, config: &Value) {
     if !matches!(
         channel,

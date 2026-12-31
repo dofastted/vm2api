@@ -129,10 +129,8 @@ pub(super) async fn crag_uds_streaming_and_pool_reuse() {
     assert_eq!(env_json["gateway_policy"]["provider_result_v2"], true);
     assert_eq!(env_json["body"]["model"], "claude-sonnet-4-6");
 
-    // Clean EOF returns persistent connection to UDS pool.
     assert_eq!(client.pooled_idle_connections(&sock_guard.0), 1);
 
-    // Second request reuses the pooled connection cleanly.
     let mut resp2 = client
         .dispatch_messages(&vm, &dispatch_req)
         .await
@@ -216,7 +214,6 @@ pub(super) async fn crag_uds_license_denied_is_fail_closed() {
         }
         other => panic!("expected GatewayError::Blocked, got {other:?}"),
     }
-    // Fail-closed: socket was NEVER even dialed!
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     server_task.abort();
 }
@@ -268,7 +265,6 @@ pub(super) async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_wr
 
     let client = ApiDirectClient::default();
 
-    // Verify proxy + TLS mode pool key normalization and reuse.
     let _c1 = client.client_for_proxy(None).unwrap();
     let _c2 = client.client_for_proxy(Some("")).unwrap();
     let _c3 = client.client_for_proxy(Some("direct")).unwrap();
@@ -329,10 +325,8 @@ pub(super) async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_wr
     let streamed = resp.body.collect_bounded(65536).await.unwrap();
     assert!(String::from_utf8_lossy(&streamed).contains("message_stop"));
 
-    // Exact raw bytes forwarded without double JSON.stringify!
     assert_eq!(*seen_raw_body.lock().unwrap(), raw_body);
 
-    // Endpoint auth + builder headers verified.
     let hdrs = seen_headers.lock().unwrap().clone();
     assert_eq!(hdrs.get("x-api-key").unwrap(), "sk-ant-upstream-key");
     assert!(hdrs.get(http::header::AUTHORIZATION).is_none());
@@ -340,7 +334,6 @@ pub(super) async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_wr
     let beta = hdrs.get("anthropic-beta").unwrap().to_str().unwrap();
     assert!(beta.contains("interleaved-thinking-2025-05-14"));
 
-    // Apply passive quota headers to SchedulerEngine under TelemetrySource::DataPlane.
     let engine = engine_with_api_endpoints(&["ep1"]);
     let upd = apply_upstream_response_telemetry(
         &engine,
@@ -383,7 +376,6 @@ pub(super) async fn crag_uds_stream_idle_timeout_drops_connection() {
                 let _ = stream.write_all(chunk).await;
                 let _ = stream.write_all(b"\r\n").await;
                 let _ = stream.flush().await;
-                // Hang after first chunk to trigger stream_idle_timeout_ms.
                 tokio::time::sleep(Duration::from_secs(30)).await;
             });
         }
@@ -445,7 +437,6 @@ pub(super) async fn crag_uds_stream_idle_timeout_drops_connection() {
         .expect("should yield error")
         .unwrap_err();
     assert_eq!(second_err.kind, UpstreamTransportKind::IdleTimeout);
-    // Dirty timed-out connection must NOT be returned to UDS pool.
     assert_eq!(client.pooled_idle_connections(&sock_guard.0), 0);
 
     server_task.abort();
@@ -502,7 +493,6 @@ pub(super) async fn failover_crag_uds_end_to_end_and_license_fail_closed() {
     );
     let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
-    // 1. Valid license -> routes to CRAG UDS, streams SSE, updates DataPlane quota, 0 ghost leases.
     let engine = sample_engine_with_claude_vm();
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
     let auth_store = Arc::new(MockAuthStore::default());
@@ -545,7 +535,6 @@ pub(super) async fn failover_crag_uds_end_to_end_and_license_fail_closed() {
         .unwrap();
     assert!((vm1_live.quota_util_5h_pct - 55.0).abs() < 0.01);
 
-    // 2. Denied license -> fail-closed 403/503, 0 additional UDS hits, 0 ghost leases.
     let runner_denied = FailoverRunner::new(
         Arc::clone(&engine),
         Arc::new(MockAuthStore::default()),
@@ -704,7 +693,6 @@ pub(super) async fn crag_uds_reload_spec_over_real_unix_socket_enforces_token_an
         .expect("reload_spec without path must succeed");
     assert_eq!(res2.source, "embedded");
 
-    // Reject parent directory traversal fail-closed before touching socket.
     let bad = client
         .reload_spec("vm-rel", Some(Path::new("/etc/../etc/passwd")))
         .await;

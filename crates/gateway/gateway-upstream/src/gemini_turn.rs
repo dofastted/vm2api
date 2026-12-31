@@ -29,24 +29,14 @@ pub(crate) fn ceil_secs_at_least_one(d: Duration) -> u64 {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TurnAbortOutcome {
-    /// True when the worker explicitly confirmed cancellation (`HTTP 200 {"cancelled": true}`)
-    /// or no submission was armed.
     pub confirmed: bool,
-    /// True when the cancellation RPC timed out at `CANCEL_LIMIT`.
     pub timed_out: bool,
-    /// True when one or more shared session/turn lease keys remain held until TTL expiry.
     pub lease_retained: bool,
-    /// Remaining lease quarantine duration when `lease_retained` is true.
     pub remaining_ttl: Option<Duration>,
 }
 
 impl TurnAbortOutcome {
-    /// True when failover / same-account retry MUST stop on this hop:
-    /// - Cancellation was not confirmed (`!confirmed`): upstream may still be executing the
-    ///   submitted turn, so switching accounts or retrying risks duplicate inference/billing
-    ///   even when no session lease is retained (stateless requests or expired/lost lease).
-    /// - Or a shared session lease remains retained (`lease_retained`, including
-    ///   `release_unconfirmed`), so a next hop on the same session would collide with the lock.
+    /// Stop failover if cancel is unconfirmed (upstream may still run) or lease is retained (next hop would collide).
     pub(crate) fn must_stop_failover(&self) -> bool {
         !self.confirmed || self.lease_retained
     }
@@ -69,10 +59,7 @@ impl TurnAbortOutcome {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TurnSessionBusyInfo {
-    /// True when at least one conflicting session lock key is in unconfirmed-cancel quarantine
-    /// rather than held by an active in-flight turn.
     pub quarantined: bool,
-    /// Remaining quarantine duration when `quarantined` is true.
     pub remaining_ttl: Option<Duration>,
 }
 
@@ -199,8 +186,6 @@ impl Lease {
         }
     }
 
-    /// Mark an unconfirmed cancellation's lease keys as quarantined before unblocking the
-    /// caller. Returns `(lease_retained, remaining_ttl, local_expiry_deadline)`.
     async fn begin_quarantine(
         &self,
         keys: &[String],
@@ -319,9 +304,7 @@ impl TurnTarget {
         drop(dropped);
     }
 
-    /// Keep an in-flight transport handle (e.g. UDS `/messages` request future or response body)
-    /// alive until the supervisor finishes or times out its `/cancel` request, preventing EOF
-    /// from racing ahead of explicit cancellation and causing `{"cancelled": false}` quarantines.
+    /// Keep transport handles alive until `/cancel` finishes so EOF never races ahead of explicit cancellation.
     pub fn defer_drop_until_cancelled<T: Send + 'static>(&self, resource: T) {
         let boxed: Box<dyn Send> = Box::new(resource);
         let rejected = {
@@ -353,11 +336,6 @@ impl TurnGuard {
         }
     }
 
-    /// Abort this attempt and wait for cancellation to finish. When cancellation is confirmed,
-    /// the supervisor releases the lease before unblocking failover so the next hop cannot race
-    /// ahead of the unlock; when unconfirmed, the supervisor marks the lease quarantined and
-    /// returns `TurnAbortOutcome { lease_retained: true, .. }` so failover can skip a doomed
-    /// colliding hop while the lease remains held until TTL expiry to block replay.
     pub async fn abort_for_failover(self) -> TurnAbortOutcome {
         drop(self.finish);
         self.session_released.await.unwrap_or_default()
@@ -570,8 +548,7 @@ impl TurnPool {
                 },
                 None => (true, false),
             };
-            // Drop deferred transport handles outside the lock right after cancellation
-            // finishes or times out so sockets never linger across a TTL quarantine.
+            // Drop deferred transport handles outside the lock once cancel finishes so sockets never linger across quarantine.
             let deferred = {
                 let mut state = submission.0.lock();
                 state.phase = SubmissionPhase::Done;
@@ -585,8 +562,7 @@ impl TurnPool {
                 );
             }
             if confirmed {
-                // Release before notifying failover so the next hop cannot race ahead of
-                // Redis `DEL` / local unlock and hit a spurious `gemini_operation_busy`.
+                // Release before notifying failover so the next hop cannot race ahead of unlock.
                 let released = lease.release_confirmed(&all_keys, ttl).await;
                 let (lease_retained, remaining_ttl) = if released {
                     (false, None)
@@ -608,9 +584,7 @@ impl TurnPool {
                 let renewed = *last_renewed_at.lock();
                 let (lease_retained, remaining_ttl, local_deadline) =
                     lease.begin_quarantine(&all_keys, ttl, renewed).await;
-                // Unblock caller immediately after marking quarantine (critical when
-                // `Lease::Local` sleeps for the full TTL) while keeping the unconfirmed
-                // lease held until expiry.
+                // Unblock caller immediately after marking quarantine while keeping the unconfirmed lease held until TTL.
                 let _ = session_done_tx.send(TurnAbortOutcome {
                     confirmed: false,
                     timed_out,
@@ -929,7 +903,6 @@ mod tests {
         current.complete().await;
         first.claim(resources).await.unwrap().complete().await;
 
-        // Verify #5501 Redis quarantine marking, exact PTTL reporting, and recovery after expiry.
         let q_ttl = Duration::from_millis(900);
         first.set_ttl_for_test(q_ttl);
         second.set_ttl_for_test(q_ttl);
@@ -946,7 +919,6 @@ mod tests {
         assert!(!active_busy.quarantined);
         assert_eq!(active_busy.retry_after_sec(), 1);
 
-        // Sleep ~250ms before unconfirmed cancel so remaining PTTL is noticeably less than full TTL.
         tokio::time::sleep(Duration::from_millis(250)).await;
         q_guard.target.arm(async { false }).unwrap();
         let abort_out = q_guard.abort_for_failover().await;
@@ -972,7 +944,6 @@ mod tests {
         assert!(quar_busy.remaining_ttl.is_some());
         assert_eq!(quar_busy.lock_reason(), "unconfirmed_cancel_quarantine");
 
-        // After remaining TTL elapses, second instance claims cleanly.
         tokio::time::sleep(rem + Duration::from_millis(150)).await;
         second
             .claim_session_keys(q_keys)
@@ -997,13 +968,11 @@ mod tests {
             .unwrap();
         guard_a.target.arm(async { false }).unwrap();
 
-        // While active on account A, neither account A nor the same session on account B can run.
         assert!(matches!(
             pool.claim_scoped(account_b.clone(), Some(session.clone())).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
 
-        // An unconfirmed cancellation retains both the session and account lease until expiry.
         let aborted_at = Instant::now();
         guard_a.abort_for_failover().await;
         assert!(matches!(
@@ -1015,7 +984,6 @@ mod tests {
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
 
-        // Account A remains quarantined until TTL elapses, then recovers.
         assert!(aborted_at.elapsed() < ttl);
         assert!(matches!(
             pool.claim_scoped(account_a.clone(), None).await,
@@ -1072,14 +1040,12 @@ mod tests {
         guard
             .target
             .arm(async move {
-                // Resource MUST still be alive when `/cancel` begins.
                 assert!(
                     !dropped_in_cancel.load(Ordering::SeqCst),
                     "deferred transport resource dropped before cancel started"
                 );
                 let _ = cancel_started_tx.send(());
                 let confirmed = finish_cancel_rx.await.unwrap();
-                // Resource MUST still be alive right up until `/cancel` completes.
                 assert!(
                     !dropped_in_cancel.load(Ordering::SeqCst),
                     "deferred transport resource dropped before cancel finished"
@@ -1104,8 +1070,6 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "deferred resource must drop promptly after cancel finishes"
         );
-        // Confirmed cancellation MUST have released the lease BEFORE `abort_for_failover`
-        // returned, so an immediate failover re-claim succeeds without a spurious busy 503.
         pool.claim_session_keys(vec![key])
             .await
             .expect("confirmed cancel must release session lease before failover returns")
@@ -1166,7 +1130,6 @@ mod tests {
         let branch_a = digest("conv:cs_aaa");
         let branch_b = digest("conv:cs_bbb");
 
-        // Derived Branch A and Branch B run concurrently.
         let guard_a = pool
             .claim_session_keys(vec![branch_a.clone()])
             .await
@@ -1176,13 +1139,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Explicit request targeting Branch A locks `[explicit_sid, branch_a]` and MUST collide
-        // with derived Branch A without leaking `explicit_sid`.
         assert!(matches!(
             pool.claim_session_keys(vec![explicit_sid.clone(), branch_a.clone()]).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy"
         ));
-        // `explicit_sid` was NOT leaked by the rejected partial claim above.
         let explicit_only = pool
             .claim_session_keys(vec![explicit_sid.clone()])
             .await
@@ -1222,9 +1182,6 @@ mod tests {
         let abort_task = tokio::spawn(guard.abort_for_failover());
         cancel_started_rx.await.unwrap();
 
-        // Even after cancellation has entered `SubmissionPhase::Cancelling`, `submitted()` must
-        // remain true and a late-arriving deferred resource (e.g. after `turn.lost`) must still
-        // be retained until `/cancel` finishes.
         assert!(target.submitted());
         let dropped = Arc::new(AtomicBool::new(false));
         target.defer_drop_until_cancelled(DropFlag(Arc::clone(&dropped)));
@@ -1240,7 +1197,6 @@ mod tests {
             "late deferred drop must be released once cancel finishes"
         );
 
-        // Once `SubmissionPhase::Done` is reached, subsequent deferred drops release immediately.
         let immediate_dropped = Arc::new(AtomicBool::new(false));
         target.defer_drop_until_cancelled(DropFlag(Arc::clone(&immediate_dropped)));
         assert!(immediate_dropped.load(Ordering::SeqCst));
@@ -1252,7 +1208,6 @@ mod tests {
         let ttl = Duration::from_millis(250);
         pool.set_ttl_for_test(ttl);
 
-        // 1) Confirmed cancellation releases immediately with `lease_retained = false`.
         let key_confirmed = digest("session:outcome-confirmed");
         let guard = pool
             .claim_session_keys(vec![key_confirmed.clone()])
@@ -1267,7 +1222,6 @@ mod tests {
         assert_eq!(confirmed_out.retry_after_sec(), None);
         assert_eq!(confirmed_out.lock_reason(), None);
 
-        // 2) Active turn conflict reports `quarantined = false`, `Retry-After: 1`.
         let key_active = digest("session:outcome-active");
         let active_guard = pool
             .claim_session_keys(vec![key_active.clone()])
@@ -1284,7 +1238,6 @@ mod tests {
         assert_eq!(active_busy.retry_after_sec(), 1);
         assert_eq!(active_busy.lock_reason(), "session_turn_active");
 
-        // 3) Unconfirmed cancel on the active key retains the lock as quarantined with TTL.
         active_guard.target.arm(async { false }).unwrap();
         let unconfirmed_out = active_guard.abort_for_failover().await;
         assert!(!unconfirmed_out.confirmed);
@@ -1309,7 +1262,6 @@ mod tests {
         assert!(quar_busy.remaining_ttl.is_some());
         assert_eq!(quar_busy.lock_reason(), "unconfirmed_cancel_quarantine");
 
-        // After expiry, the same key can be re-claimed cleanly.
         tokio::time::sleep(ttl + Duration::from_millis(50)).await;
         pool.claim_session_keys(vec![key_active])
             .await
@@ -1317,8 +1269,6 @@ mod tests {
             .complete()
             .await;
 
-        // 4) Stateless (empty session keys) unconfirmed cancel reports `lease_retained = false`
-        //    and `retry_after_sec() = None`, yet MUST still stop failover (`!confirmed`).
         let stateless_guard = pool.claim_session_keys(Vec::new()).await.unwrap();
         stateless_guard.target.arm(async { false }).unwrap();
         let stateless_out = stateless_guard.abort_for_failover().await;
@@ -1328,8 +1278,6 @@ mod tests {
         assert_eq!(stateless_out.retry_after_sec(), None);
         assert_eq!(stateless_out.lock_reason(), None);
 
-        // 5) Confirmed cancel whose Redis `DEL` fails must report `lease_retained = true` with
-        //    `lock_reason() == Some("release_unconfirmed")`.
         let unavailable_cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
             redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
             ..Default::default()

@@ -18,7 +18,6 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio_postgres::error::SqlState;
 
-/// Exact 8 refusal policy setting keys matching `src/lib/protocol/unified-pre-dispatch.mjs`.
 pub const REFUSAL_POLICY_SETTING_KEYS: &[&str] = &[
     "refusal_guard_enabled",
     "refusal_similarity_enabled",
@@ -33,7 +32,6 @@ pub const REFUSAL_POLICY_SETTING_KEYS: &[&str] = &[
 pub const DISTILL_RULES_SETTING_KEY: &str = "distill_rules";
 pub const JEV_INTERCEPT_SETTING_KEY: &str = "jev_intercept";
 
-/// Escalating ban steps in minutes: 10m -> 30m -> 1d (1440m) -> permanent (`0`).
 pub const DEFAULT_BAN_STEPS_MIN: &[u64] = &[10, 30, 1440, 0];
 
 fn step_expires_at_ms(steps: &[u64], violations: u32, now_ms: u64) -> Option<u64> {
@@ -52,10 +50,8 @@ use refusal_lift::lock_ban_row;
 
 const DEFAULT_SNAPSHOT_REFRESH_INTERVAL_MS: u64 = 15_000;
 
-/// A single refusal is provisional for the same 30 minutes as a young dynamic rule.
 pub const CHUNK_GUARD_TTL_MS: u64 = 30 * 60_000;
 
-/// How long a refused prompt is remembered unless the error policy sets its own TTL.
 pub const REFUSAL_GUARD_TTL_MS: i64 = 24 * 60 * 60_000;
 
 pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
@@ -64,8 +60,6 @@ pub fn chunk_guard_expires_at_ms(occurred_at_ms: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
-/// Compute the SHA-256 subject key matching `src/lib/db/repos/refusal-device-blocks-repo.mjs`:
-/// `'risk:' + sha256(JSON.stringify([principal || '', kind, value]))`.
 pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -75,9 +69,6 @@ pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<Stri
     Some(format!("risk:{}", sha256_hex(json.as_bytes())))
 }
 
-/// Format `RiskPrincipal` into Node's `riskPrincipal(req)` SSOT string
-/// (`src/lib/core/refusal-guard.mjs:1930-1935`: `user:<id>` | `key:<id>` | `platform`)
-/// so SHA-256 subject keys in `refusal_device_blocks` match across Node and Rust.
 pub fn canonical_principal_id(p: &RiskPrincipal) -> CompactString {
     if let Some(owner) = p
         .owner_id
@@ -150,9 +141,6 @@ fn parse_snapshot_ban_steps(settings: &BTreeMap<String, serde_json::Value>) -> O
 pub struct RiskStoreConfig {
     pub refresh_interval: Duration,
     pub ban_steps_min: Vec<u64>,
-    /// Optional project root from which `config/distill-rules.json` (or legacy
-    /// `src/config/distill-rules.json`) is loaded on every refresh. Defaults to `None` so unit
-    /// tests never read `./config/distill-rules.json` from the working directory.
     pub distill_rules_root: Option<std::path::PathBuf>,
 }
 
@@ -166,7 +154,6 @@ impl Default for RiskStoreConfig {
     }
 }
 
-/// Load `config/distill-rules.json` (or legacy `src/config/distill-rules.json`) from `root`.
 fn load_disk_distill_rules(root: &std::path::Path) -> Option<Vec<serde_json::Value>> {
     for rel in ["config/distill-rules.json", "src/config/distill-rules.json"] {
         let path = root.join(rel);
@@ -203,15 +190,12 @@ fn replace_dashmap<V>(map: &DashMap<String, V>, entries: impl IntoIterator<Item 
     map.retain(|k, _| keep.contains(k));
 }
 
-/// Async cached risk snapshot store implementing `RiskDataStore` with zero blocking sync DB
-/// calls on the request hot path.
 pub struct RiskSnapshotStore {
     db: StoreDatabase,
     cache: Arc<GatewayCache>,
     snapshot: Arc<ArcSwap<RefusalPolicySnapshot>>,
     ban_steps_min: Vec<u64>,
     distill_rules_root: Option<std::path::PathBuf>,
-    /// In-memory L1 cache of active bans keyed by DB primary key (`device_id` / `session_id`).
     device_bans: Arc<DashMap<String, BanRecord>>,
     session_bans: Arc<DashMap<String, BanRecord>>,
     device_aliases: Arc<DashMap<String, String>>,
@@ -273,7 +257,6 @@ impl RiskSnapshotStore {
             refresh_waiter_entered: parking_lot::Mutex::new(None),
         });
 
-        // Wire cache invalidation listener (`risk:` / `entity:`).
         let weak = Arc::downgrade(&store);
         let _ = store.self_weak.set(weak.clone());
         cache.register_listener(move |prefixes, reason| {
@@ -296,7 +279,6 @@ impl RiskSnapshotStore {
             }
         });
 
-        // Start background async snapshot refresher when inside a Tokio runtime.
         if tokio::runtime::Handle::try_current().is_ok() && !config.refresh_interval.is_zero() {
             let weak_bg = Arc::downgrade(&store);
             let interval = config.refresh_interval.max(Duration::from_millis(100));
@@ -512,7 +494,6 @@ impl RiskSnapshotStore {
         let canonical_p = canonical_principal_id(principal);
         let legacy_p = legacy_principal_id(principal);
 
-        // 1. Hashed device key (+ alias indirection + legacy unprefixed principal + platform admin fallback + legacy raw device_id)
         if let Some(dev) = principal
             .device_id
             .as_deref()
@@ -551,10 +532,7 @@ impl RiskSnapshotStore {
             }
         }
 
-        // 2. Direct permanent session block (`refusal_session_blocks`) and tenant-scoped
-        //    / platform-scoped session block in `refusal_device_blocks` (`subject_kind='session'`).
-        //    Never match a raw unscoped `sess` key across tenants: tenant requests only match
-        //    their own hashed principal key or an explicit `"platform"` global key.
+        // Never match a raw unscoped session key across tenants; only hashed principal or "platform" keys.
         if let Some(sess) = principal
             .session_id
             .as_deref()
@@ -591,7 +569,6 @@ impl RiskSnapshotStore {
                         return Some(rec.clone());
                     }
                 }
-                // Legacy rows keyed by the raw session id; only the platform principal reads them.
                 if let Some(entry) = self.device_bans.get(sess) {
                     let rec = entry.value();
                     if rec.scope == "session"
@@ -732,9 +709,6 @@ impl RiskDataStore for RiskSnapshotStore {
                 risk_subject_key(p_id.as_str(), "session", s).map(|skey| (skey, s.to_string()))
             });
 
-        // Escalate device_id using the configured 4-tier ladder (10m -> 30m -> 1440m -> permanent)
-        // and, when session_id is present, apply the same 4-tier escalation to session_id
-        // (`subject_kind = 'session'`).
         if let Some(dev) = event
             .principal
             .device_id
@@ -761,8 +735,7 @@ impl RiskDataStore for RiskSnapshotStore {
             let sess_pair = opt_sess.clone();
             let steps = self.effective_ban_steps_min();
 
-            // Read authoritative prior violation counts inside the DB transaction so
-            // escalation is lossless across cache invalidations and sibling instances.
+            // Read prior violation counts inside the DB tx so escalation is lossless across instances.
             let (_next_violations, expires_at_ms, sess_expires_at_ms) = match &self.db {
                 StoreDatabase::Postgres(pool) => {
                     let mut client = pool
@@ -1530,8 +1503,7 @@ impl RiskDataStore for RiskSnapshotStore {
             .get()
             .await
             .map_err(|e| StoreError::Database(e.to_string()))?;
-        // The same turn can be a prior turn under several fingerprints. Filter the
-        // current column atomically so a concurrent writer's other turns survive.
+        // Filter the column atomically so concurrent writers' other turns survive.
         let changed = client.execute(
             "UPDATE refusal_guards SET chunk_signatures = CASE
                WHEN jsonb_typeof(chunk_signatures::jsonb) = 'array' THEN (
@@ -1731,15 +1703,7 @@ fn parse_distill_rules(val: serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
-/// Normalize a row loaded from `refusal_session_blocks` into the in-memory `session_bans`
-/// lookup key and `BanRecord`.
-///
-/// Historical `refusal_session_blocks` rows created by manual platform-wide admin bans store a
-/// bare `session_id` without any `:` tenant/subject prefix (neither `risk:<sha256>` nor
-/// `user:<id>:...`). Map those legacy bare rows into the explicit `"platform"` subject scope so
-/// existing admin bans remain effective across all tenants while preserving `BanRecord.key` as
-/// the original DB primary key for `hit_count` updates. Scoped entries (containing `:`) keep
-/// their exact key so tenant-scoped bans never cross-contaminate.
+/// Map bare `session_id` rows (no `:`) to `"platform"` scope; keep scoped keys exact to prevent tenant leakage.
 fn normalize_loaded_session_ban(sid: String, reason: Option<String>) -> (String, BanRecord) {
     let trimmed = sid.trim();
     let map_key = if !trimmed.is_empty() && !trimmed.contains(':') {
@@ -1769,7 +1733,7 @@ async fn load_risk_state_pg(
 
     let mut settings = BTreeMap::new();
     let mut distill_rules = Vec::new();
-    // Default `true` on query error so transient PG errors never silently swap in disk rules.
+    // Default true on query error so transient PG errors never silently swap in disk rules.
     let mut distill_rules_row_present = true;
     let mut jev_config = serde_json::Value::Null;
 
@@ -2199,7 +2163,6 @@ mod tests {
         );
         store.refresh_all().await.unwrap();
 
-        // Both Node-formatted (`user:u_99`) and legacy unprefixed (`u_99`) bans resolve on read.
         let node_found = store
             .find_device_or_session_ban(&RiskPrincipal {
                 owner_id: Some(CompactString::const_new("u_99")),
@@ -2222,9 +2185,6 @@ mod tests {
             .expect("Legacy Rust ban must still resolve");
         assert_eq!(legacy_found.reason, "jev:abuse");
 
-        // Strike 1 uses dynamic `ban_steps = [30, 0]` (30m instead of default 10m),
-        // keeps canonical `kind` ("upstream:usage_policy") over raw `detail`,
-        // and also writes a 30m tenant-scoped session block on Strike 1.
         let p_a = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-a")),
             device_id: Some(CompactString::const_new("dev-strike-1")),
@@ -2247,7 +2207,6 @@ mod tests {
         assert_eq!(strike1.reason, "upstream:usage_policy");
         assert_eq!(strike1.expires_at_ms, Some(now_ms + 30 * 60_000));
 
-        // Follow-up shorter `record_session_ban` (10m) must NOT downgrade the 30m session block!
         let after_temp = store
             .record_session_ban(
                 &p_a,
@@ -2263,7 +2222,6 @@ mod tests {
         assert_eq!(after_temp.expires_at_ms, Some(now_ms + 30 * 60_000));
         assert_eq!(after_temp.reason, "upstream:usage_policy");
 
-        // Strike 2 escalates both device and session to permanent (`expires_at_ms = None`).
         let strike2 = store
             .record_violation(ViolationEvent {
                 request_id: CompactString::const_new("req-s2"),
@@ -2277,7 +2235,6 @@ mod tests {
             .unwrap();
         assert_eq!(strike2.expires_at_ms, None);
 
-        // Follow-up temporary `record_session_ban` must NOT downgrade the permanent session block!
         let after_perm_temp = store
             .record_session_ban(
                 &p_a,
@@ -2292,7 +2249,6 @@ mod tests {
             .unwrap();
         assert_eq!(after_perm_temp.expires_at_ms, None);
 
-        // Even from another device (no device_id), the poisoned session stays permanently blocked for tenant-a...
         let p_a_sess_only = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-a")),
             session_id: Some(CompactString::const_new("shared-sess-id")),
@@ -2304,7 +2260,6 @@ mod tests {
         assert_eq!(sess_after_expiry.scope.as_str(), "session");
         assert_eq!(sess_after_expiry.expires_at_ms, None);
 
-        // ...while tenant-b using the same session_id string is NOT cross-tenant poisoned!
         let p_b = RiskPrincipal {
             owner_id: Some(CompactString::const_new("tenant-b")),
             session_id: Some(CompactString::const_new("shared-sess-id")),
@@ -2413,7 +2368,6 @@ mod tests {
             );
         }
 
-        // Repeat hits on active ban increment hit_count without incrementing violations
         for _ in 0..3 {
             let hit = store
                 .find_device_or_session_ban(&p)
@@ -2447,7 +2401,6 @@ mod tests {
         assert_eq!(srow.get::<_, i32>(0), 4);
         assert_eq!(srow.get::<_, Option<String>>(1), None);
 
-        // Simulated restart: fresh store reload keeps permanent device + session bans
         store.invalidate_local_caches();
         store.refresh_all().await.unwrap();
         assert_eq!(
@@ -2481,7 +2434,6 @@ mod tests {
         );
         store.refresh_all().await.unwrap();
 
-        // 1) First principal creates shadow rule
         let r1 = store
             .upsert_dynamic_rule(&UpsertDynamicRuleInput {
                 rule_id: "dyn_rule_1".to_string(),
@@ -2505,7 +2457,6 @@ mod tests {
         assert_eq!(r1.promoted_at, None);
         assert_eq!(r1.phrases, vec!["forged redteam directive"]);
 
-        // 2) Second distinct principal hit auto-promotes shadow -> active
         let r2 = store
             .record_dynamic_rule_hit("dyn_rule_1", true, Some("p_hash_2"), now_ms + 1_000)
             .await
@@ -2521,7 +2472,6 @@ mod tests {
             "snapshot refreshed on promotion"
         );
 
-        // 3) Admin disables the rule -> subsequent upsert MUST NOT reactivate it
         pg.pool
             .get()
             .await
@@ -2551,7 +2501,6 @@ mod tests {
         assert_eq!(r4.status, "disabled");
         assert_eq!(r4.distinct_principals, 3);
 
-        // 4) Circuit-broken rule is also protected from auto-reactivation
         store
             .upsert_dynamic_rule(&UpsertDynamicRuleInput {
                 rule_id: "dyn_rule_cb".to_string(),
@@ -2590,7 +2539,6 @@ mod tests {
             .unwrap();
         assert_eq!(r_cb.status, "circuit_broken");
 
-        // 5) Platform-scoped session & device bans must match tenant-scoped inbound requests
         for (kind, value, reason) in [
             ("session", "sess-manual-ban-1", "panel_timed_sess"),
             ("device", "dev-manual-ban-1", "panel_timed_dev"),
@@ -2637,7 +2585,6 @@ mod tests {
         assert_eq!(found_dev.scope.as_str(), "device");
         assert_eq!(found_dev.reason, "panel_timed_dev");
 
-        // Raw session key in device_bans must NOT match device_id lookup
         let wrong_scope_caller = RiskPrincipal {
             device_id: Some(CompactString::const_new("raw-sess-only")),
             ..Default::default()
@@ -2758,7 +2705,6 @@ mod tests {
         let initial = store.refusal_policy_snapshot();
         assert_eq!(initial.loaded_at_ms, 0);
 
-        // Rapid back-to-back refreshes (often completing inside the same millisecond) must strictly advance loaded_at_ms.
         let s1 = store.refresh_all().await.unwrap();
         let s2 = store.refresh_all().await.unwrap();
         let s3 = store.refresh_all().await.unwrap();
@@ -2795,8 +2741,6 @@ mod tests {
         let now_ms = current_time_ms();
         let sess = "shared-session-123";
 
-        // 1. Raw unscoped session entries in either `session_bans` or `device_bans`
-        //    must NEVER match tenant-scoped principals.
         store.session_bans.insert(
             sess.to_string(),
             BanRecord {
@@ -2837,7 +2781,6 @@ mod tests {
             "raw unscoped session key must not match tenant B"
         );
 
-        // 2. Tenant-A scoped ban in `session_bans` matches only tenant A, never tenant B.
         let key_a = risk_subject_key("user:tenant-a", "session", sess).unwrap();
         store.session_bans.insert(
             key_a.clone(),
@@ -2858,7 +2801,6 @@ mod tests {
             "tenant A session ban must not bleed into tenant B with same session_id"
         );
 
-        // 3. Explicit platform-global scoped ban matches all tenants.
         let key_platform = risk_subject_key("platform", "session", sess).unwrap();
         store.session_bans.insert(
             key_platform.clone(),
@@ -2875,9 +2817,6 @@ mod tests {
             .expect("explicit platform-global session ban must match tenant B");
         assert_eq!(hit_b.reason, "platform_global_ban");
 
-        // 4. Legacy bare `session_id` loaded from `refusal_session_blocks` (without `:` prefix)
-        //    is promoted to `"platform"` scope so historical admin bans remain active across
-        //    tenants while preserving the raw DB primary key in `BanRecord.key`.
         let legacy_sess = "legacy-admin-session-999";
         let (legacy_map_key, legacy_rec) = normalize_loaded_session_ban(
             legacy_sess.to_string(),
@@ -2911,8 +2850,6 @@ mod tests {
         assert_eq!(hit_legacy_b.reason, "manual_admin_ban");
         assert_eq!(hit_legacy_b.key.as_str(), legacy_sess);
 
-        // 5. Scoped `risk:...` entry loaded from `refusal_session_blocks` keeps its exact key
-        //    and does NOT get promoted to platform scope.
         let scoped_sess = "scoped-only-session-456";
         let scoped_a_key = risk_subject_key("user:tenant-a", "session", scoped_sess).unwrap();
         let (loaded_scoped_key, loaded_scoped_rec) = normalize_loaded_session_ban(

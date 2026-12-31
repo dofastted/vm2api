@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Codex ranks by weekly reset. Keep both samples well inside their daily tiers.
 pub(crate) fn codex_weekly_order(
     now_ms: u64,
     first: &str,
@@ -25,7 +24,6 @@ pub(crate) fn codex_weekly_order(
         .collect()
 }
 
-// Host-managed Gemini nodes stay in initializing until their first successful model test.
 pub(crate) fn seed_gemini_model_test(
     engine: &scheduler_core::SchedulerEngine,
     node_key: &str,
@@ -41,8 +39,6 @@ pub(crate) fn seed_gemini_model_test(
     assert!(result.ok, "Gemini model test for {node_key}: {result:?}");
 }
 
-/// RPM counts per wall-clock minute, and the gateway reads the system clock. Wait out a nearly
-/// finished minute so the requests that follow are counted together.
 pub(crate) async fn wait_for_fresh_rpm_window() {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

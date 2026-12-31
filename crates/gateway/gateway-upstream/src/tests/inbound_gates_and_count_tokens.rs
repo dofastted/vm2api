@@ -1130,7 +1130,84 @@ pub(super) async fn claude_tool_continuation_breaker_stops_retry_storm_after_una
         );
     }
 
-    // 3. A fresh normal user turn (no trailing `tool_result`) in the SAME session still succeeds!
+    // 3. A second rejected ID opens the session circuit; new user content passes both blocks.
+    for (request_id, tool_id, extra, expected_hits, state) in [
+        ("req_cont_3", "toolu_denied_2", None, 2, None),
+        (
+            "req_cont_4",
+            "toolu_unseen_3",
+            None,
+            2,
+            Some("tool_continuation_blocked"),
+        ),
+        (
+            "req_cont_5",
+            "toolu_unseen_3",
+            Some("Stop, do X instead."),
+            3,
+            None,
+        ),
+        (
+            "req_cont_6",
+            "toolu_denied_1",
+            Some("Stop, do X instead."),
+            4,
+            None,
+        ),
+        (
+            "req_cont_7",
+            "toolu_unseen_4",
+            Some("<system-reminder>todo list</system-reminder>"),
+            4,
+            Some("tool_continuation_blocked"),
+        ),
+    ] {
+        let mut tail = vec![
+            serde_json::json!({ "type": "tool_result", "tool_use_id": tool_id, "content": "ok" }),
+        ];
+        if let Some(text) = extra {
+            tail.push(serde_json::json!({ "type": "text", "text": text }));
+        }
+        let body = serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "tools": [{ "name": "Bash", "input_schema": { "type": "object" } }],
+            "messages": [
+                { "role": "user", "content": "run ls" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": tool_id, "name": "Bash", "input": {} }] },
+                { "role": "user", "content": tail }
+            ]
+        });
+        runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(request_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: hdrs.clone(),
+                raw_body: Bytes::from(body.to_string()),
+                api_key: key.clone(),
+                client_ip: None,
+                device_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            expected_hits,
+            "{tool_id} {extra:?}"
+        );
+        let blocked = logs
+            .usage
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|r| r.final_state.clone())
+            .filter(|s| s == "tool_continuation_blocked");
+        assert_eq!(blocked.as_deref(), state, "{tool_id} {extra:?}");
+    }
+
+    // 4. A fresh normal user turn (no trailing `tool_result`) in the SAME session still succeeds!
     let fresh_body = Bytes::from_static(
         br#"{"model":"claude-sonnet-5-5","max_tokens":1024,"messages":[{"role":"user","content":"Never mind, just explain the error."}]}"#,
     );
@@ -1152,6 +1229,6 @@ pub(super) async fn claude_tool_continuation_breaker_stops_retry_storm_after_una
         panic!("expected 200 on fresh non-tool user turn");
     };
     assert_eq!(fresh_resp.status, StatusCode::OK);
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
     srv.abort();
 }
