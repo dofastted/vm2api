@@ -763,3 +763,9 @@ async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
 async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats() {
     ranking_and_swrr::hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats().await;
 }
+
+#[tokio::test]
+async fn v2_s3_gemini_health_group_429_sets_cold_inspect_and_blocks_acquire() {
+    gemini_pool_and_quota::v2_s3_gemini_health_group_429_sets_cold_inspect_and_blocks_acquire()
+        .await;
+}

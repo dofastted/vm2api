@@ -1878,12 +1878,14 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(html).toContain(
       '<span class="logs-text-mono font-mono text-muted-foreground">-</span>'
     )
-    // Header order: 计费模型 → 端点 → 状态.
+    // Header order: 时间 → 状态 → 计费模型 → 端点.
+    const time = html.indexOf('aria-label="调整时间列宽"')
+    const status = html.indexOf('aria-label="调整状态列宽"')
     const model = html.indexOf('aria-label="调整计费模型列宽"')
     const endpoint = html.indexOf('aria-label="调整端点列宽"')
-    const status = html.indexOf('aria-label="调整状态列宽"')
+    expect(time).toBeLessThan(status)
+    expect(status).toBeLessThan(model)
     expect(model).toBeLessThan(endpoint)
-    expect(endpoint).toBeLessThan(status)
   })
 
   it('clips the 性能 cell so long TTFT / rate text cannot spill into 状态', () => {

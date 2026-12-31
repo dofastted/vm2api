@@ -46,7 +46,10 @@ static UNPROBEABLE_PLAN_NAME_RE: LazyJsRegex = js_re!(
 /// stand in for shared Gemini 5h/weekly quotas or mask unprobeable Business/Workspace plans.
 pub fn is_aux_tab_quota_model(model: &str) -> bool {
     let trimmed = js::trim(model);
-    trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("tab_")
+    trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"tab_"))
 }
 
 /// True when a Gemini OAuth account belongs to a plan without proactive quota buckets
@@ -1188,5 +1191,22 @@ mod tests {
             "windows": [{ "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.8, "reset_at": iso(NOW_MS + 3_600_000) }]
         }]);
         assert!(!is_gemini_quota_unprobeable(Some(&ws_with_windows)));
+    }
+
+    #[test]
+    fn v2_p3_aux_tab_quota_model_multibyte_does_not_panic() {
+        assert!(!is_aux_tab_quota_model("中文模型"));
+        assert!(!is_aux_tab_quota_model("😀模型"));
+        assert!(is_aux_tab_quota_model("TAB_flash"));
+
+        let account = json!({
+            "state": "ok",
+            "plan_id": "ws-gemini-teams-premium-tier",
+            "quota_groups": [],
+            "quotas": [
+                { "model": "中文模型", "remaining_fraction": 0.5, "reset_at": null }
+            ]
+        });
+        assert!(!is_gemini_quota_unprobeable(Some(&account)));
     }
 }

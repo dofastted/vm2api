@@ -303,6 +303,15 @@ impl JobRunner {
             entry.idle.notify_waiters();
             return Some(Err("not_allowed".to_owned()));
         }
+        struct EntryGuard(Arc<Entry>);
+        impl Drop for EntryGuard {
+            fn drop(&mut self) {
+                *self.0.current.lock() = None;
+                self.0.running.store(false, Ordering::Release);
+                self.0.idle.notify_waiters();
+            }
+        }
+        let guard = EntryGuard(Arc::clone(entry));
         c.runs.fetch_add(1, Ordering::Relaxed);
         let ctx = JobCtx {
             name: entry.spec.name,
@@ -320,52 +329,57 @@ impl JobRunner {
         {
             abort.abort();
         }
-        let joined = match entry.spec.timeout {
-            Some(t) => match tokio::time::timeout(t, task).await {
-                Ok(j) => Some(j),
-                Err(_) => {
-                    abort.abort();
-                    None
+        let driver = self.handle.spawn(async move {
+            let guard = guard;
+            let entry = &guard.0;
+            let c = &entry.counters;
+            let joined = match entry.spec.timeout {
+                Some(t) => match tokio::time::timeout(t, task).await {
+                    Ok(j) => Some(j),
+                    Err(_) => {
+                        abort.abort();
+                        None
+                    }
+                },
+                None => Some(task.await),
+            };
+            let result = match joined {
+                None => {
+                    c.timeouts.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(job = entry.spec.name, "job run timed out");
+                    Err("timeout".to_owned())
                 }
-            },
-            None => Some(task.await),
-        };
-        let result = match joined {
-            None => {
-                c.timeouts.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(job = entry.spec.name, "job run timed out");
-                Err("timeout".to_owned())
-            }
-            Some(Err(join)) if join.is_panic() => {
-                c.panics.fetch_add(1, Ordering::Relaxed);
-                tracing::error!(job = entry.spec.name, "job run panicked");
-                Err("panic".to_owned())
-            }
-            Some(Err(_)) => {
-                c.cancelled.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(job = entry.spec.name, "job run cancelled");
-                Err("cancelled".to_owned())
-            }
-            Some(Ok(Ok(JobOutcome::Done))) => {
-                c.done.fetch_add(1, Ordering::Relaxed);
-                Ok(JobOutcome::Done)
-            }
-            Some(Ok(Ok(JobOutcome::Skipped(why)))) => {
-                c.skipped_by_job.fetch_add(1, Ordering::Relaxed);
-                Ok(JobOutcome::Skipped(why))
-            }
-            Some(Ok(Err(e))) => {
-                c.failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(job = entry.spec.name, error = %e, "job run failed");
-                Err(e)
-            }
-        };
-        let ms = started.elapsed().as_millis() as u64;
-        c.last_ms.store(ms, Ordering::Relaxed);
-        c.max_ms.fetch_max(ms, Ordering::Relaxed);
-        *entry.current.lock() = None;
-        entry.running.store(false, Ordering::Release);
-        entry.idle.notify_waiters();
+                Some(Err(join)) if join.is_panic() => {
+                    c.panics.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(job = entry.spec.name, "job run panicked");
+                    Err("panic".to_owned())
+                }
+                Some(Err(_)) => {
+                    c.cancelled.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(job = entry.spec.name, "job run cancelled");
+                    Err("cancelled".to_owned())
+                }
+                Some(Ok(Ok(JobOutcome::Done))) => {
+                    c.done.fetch_add(1, Ordering::Relaxed);
+                    Ok(JobOutcome::Done)
+                }
+                Some(Ok(Ok(JobOutcome::Skipped(why)))) => {
+                    c.skipped_by_job.fetch_add(1, Ordering::Relaxed);
+                    Ok(JobOutcome::Skipped(why))
+                }
+                Some(Ok(Err(e))) => {
+                    c.failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(job = entry.spec.name, error = %e, "job run failed");
+                    Err(e)
+                }
+            };
+            let ms = started.elapsed().as_millis() as u64;
+            c.last_ms.store(ms, Ordering::Relaxed);
+            c.max_ms.fetch_max(ms, Ordering::Relaxed);
+            drop(guard);
+            result
+        });
+        let result = driver.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
         Some(result)
     }
 
@@ -521,4 +535,62 @@ where
     Fut: Future<Output = Result<JobOutcome, String>> + Send + 'static,
 {
     move |ctx: JobCtx| -> JobFuture { Box::pin(f(ctx)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_core::role::{Role, RoleCell};
+
+    #[tokio::test]
+    async fn v2_p5_dropped_trigger_future_does_not_wedge_job_or_shutdown() {
+        let role = RoleCell::new(Role::Leader);
+        let runner = JobRunner::new(
+            tokio::runtime::Handle::current(),
+            role.subscribe(),
+            Duration::ZERO,
+        );
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        runner.register(
+            JobSpec::leader("j", Duration::from_secs(60)),
+            job(move |_ctx| {
+                let s = Arc::clone(&s);
+                let r = Arc::clone(&r);
+                async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(JobOutcome::Done)
+                }
+            }),
+        );
+
+        let mut trig = Box::pin(runner.trigger("j"));
+        tokio::select! {
+            res = &mut trig => panic!("trigger finished before release: {res:?}"),
+            _ = started.notified() => {}
+        }
+        drop(trig);
+        release.notify_one();
+
+        for _ in 0..50 {
+            if !runner.stats()[0].running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !runner.stats()[0].running,
+            "dropping trigger future must not leave entry.running wedged"
+        );
+
+        release.notify_one();
+        assert_eq!(
+            runner.trigger("j").await,
+            TriggerResult::Ran(Ok(JobOutcome::Done))
+        );
+        assert!(runner.shutdown(Duration::from_millis(500)).await);
+    }
 }

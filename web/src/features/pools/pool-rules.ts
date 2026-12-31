@@ -36,8 +36,8 @@ export const POOL_LOCKED_DEFAULTS = {
   machine_ttl_seconds: 604800, // 7 天
   session_sticky_enabled: true,
   session_ttl_seconds: 86400, // 24 小时
-  session_overflow_policy: 'spill_immediately' as SessionOverflowPolicy, // D2: 满了就换
-  session_busy_wait_ms: 0, // D2: 零干等
+  session_overflow_policy: 'wait_then_spill' as SessionOverflowPolicy,
+  session_busy_wait_ms: 5000,
   unbound_idle_first_window_seconds: null as number | null,
   system_prompt_mode: 'inherit_global' as SystemPromptMode,
   system_prompt_preset: 'official_full' as SystemPromptPreset,
@@ -169,8 +169,8 @@ export const SESSION_OVERFLOW_POLICY_LABELS: Record<
   SessionOverflowPolicy,
   string
 > = {
-  spill_immediately: '满了就换（spill_immediately · 默认）',
-  wait_then_spill: '短等后切（wait_then_spill）',
+  spill_immediately: '满了就换（spill_immediately）',
+  wait_then_spill: '短等后切（wait_then_spill · 默认）',
   strict: '严格守槽（strict）',
 }
 

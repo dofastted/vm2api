@@ -17,6 +17,7 @@ import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { useOnboardingAction } from './queries'
+import { scrollToSection } from './scroll'
 import {
   docsHref,
   hasPanelView,
@@ -169,6 +170,17 @@ export function WelcomeChecklist({
                             文档
                             <ArrowUpRight aria-hidden className='size-3' />
                           </a>
+                          {step.id === 'first_request' && !step.done ? (
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='outline'
+                              className='h-8 rounded-lg px-2.5 text-xs'
+                              onClick={() => scrollToSection('welcome-clients')}
+                            >
+                              查看接入命令
+                            </Button>
+                          ) : null}
                           {showPanel ? (
                             <Button
                               asChild

@@ -758,6 +758,10 @@ impl NodeMutable {
             || self.temp_park_live_authoritative
             || !self.model_group_quotas.is_empty()
             || !self.model_group_cooldowns.is_empty()
+            || self
+                .gemini_health
+                .as_ref()
+                .is_some_and(|h| !h.groups.is_empty())
             || self.quota_override_live.is_some()
             || !self.model_allowlist_live.is_empty()
             || self.active_hours_window_live.is_some()

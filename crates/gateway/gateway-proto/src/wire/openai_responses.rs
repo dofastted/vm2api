@@ -2685,9 +2685,18 @@ impl CustomInputStreamState {
                         self.pending.clear();
                     }
                 },
-                3..=5 => {}
+                3..=5 => {
+                    if !ch.is_ascii_hexdigit() {
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
                 6 => {
-                    if let Ok(code) = u16::from_str_radix(&self.pending[2..6], 16) {
+                    if ch.is_ascii_hexdigit()
+                        && let Some(hex) = self.pending.get(2..6)
+                        && let Ok(code) = u16::from_str_radix(hex, 16)
+                    {
                         if !(0xD800..=0xDBFF).contains(&code) {
                             delta.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
                             self.pending.clear();
@@ -2726,11 +2735,28 @@ impl CustomInputStreamState {
                         }
                     }
                 }
-                9..=11 => {}
+                9..=11 => {
+                    if !ch.is_ascii_hexdigit() {
+                        delta.push('\u{FFFD}');
+                        self.mode = CustomInputStreamMode::FallbackAtClose;
+                        self.pending.clear();
+                        break;
+                    }
+                }
                 12 => {
-                    let hi = u16::from_str_radix(&self.pending[2..6], 16).unwrap_or(0);
-                    if let Ok(lo) = u16::from_str_radix(&self.pending[8..12], 16) {
-                        if (0xDC00..=0xDFFF).contains(&lo) {
+                    let hi = self
+                        .pending
+                        .get(2..6)
+                        .and_then(|s| u16::from_str_radix(s, 16).ok());
+                    let lo = if ch.is_ascii_hexdigit() {
+                        self.pending
+                            .get(8..12)
+                            .and_then(|s| u16::from_str_radix(s, 16).ok())
+                    } else {
+                        None
+                    };
+                    if let (Some(hi), Some(lo)) = (hi, lo) {
+                        if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
                             let cp =
                                 0x10000 + (u32::from(hi - 0xD800) << 10) + u32::from(lo - 0xDC00);
                             delta.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));

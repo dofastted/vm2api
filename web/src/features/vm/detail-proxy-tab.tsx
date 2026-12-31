@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
-import { Check, ChevronsUpDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
   localProxyText,
@@ -10,28 +9,17 @@ import {
 } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import {
-  Command,
-  CommandEmpty,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from '@/components/ui/command'
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from '@/components/ui/popover'
 import { TabsContent } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { HealthDonut } from '@/features/overview/health-gauge'
 import {
-  proxyIsLocal,
-  proxyLabel,
-  proxyMatchesQuery,
-  proxyStatusLabel,
-} from '@/features/proxies/proxy-sort'
+  vmProxyOptions,
+  PROXY_RANDOM,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
+import { proxyIsLocal, proxyStatusLabel } from '@/features/proxies/proxy-sort'
 import {
   proxyFieldClass,
   proxyLatencyTone,
@@ -44,18 +32,16 @@ type VmProxyTabProps = {
   vm: Vm
   proxy: VmProxySnap
   boundId: string
-  free: VmProxySnap[]
-  /** 整个池（父组件仍传入；标签已改走节点名，不再读出口 IP）。 */
+  poolLimit?: number
+  dedicated?: ReadonlySet<string>
   pool: VmProxySnap[]
-  /** 已按候选回落过：不在 free 里的旧值不会传进来。 */
   bindId: string
   /** 只有管理员能绑定 / 解绑 / 测通 / 测地理 / 分配。 */
   canManage: boolean
   busy: (key: string) => boolean
   onBindIdChange: (id: string) => void
   onUnbind: () => Promise<boolean | void> | void
-  onAllocate: () => void
-  onBind: () => void
+  onBind: (id: string) => void
   onProbe: () => void
   onGeo: () => void
 }
@@ -65,13 +51,14 @@ export function VmProxyTab(props: VmProxyTabProps) {
     vm,
     proxy,
     boundId,
-    free,
+    poolLimit = 5,
+    dedicated,
+    pool,
     bindId,
     canManage,
     busy,
     onBindIdChange,
     onUnbind,
-    onAllocate,
     onBind,
     onProbe,
     onGeo,
@@ -82,21 +69,19 @@ export function VmProxyTab(props: VmProxyTabProps) {
   const labelOpts = localProxyOptsFromProxy(proxy, fallbackOpts)
   const localLabel = localProxyText(labelOpts)
   // 本地代理行的地理/延迟是控制面那台；节点槽从节点出网，那份探测不代表它。
-  const selectedId = bindId
-  const selected = free.find((p) => p.id === selectedId)
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [nodeQuery, setNodeQuery] = useState('')
-  const [confirmUnbind, setConfirmUnbind] = useState(false)
+  const options = vmProxyOptions(pool, poolLimit, {
+    vmId: vm.id,
+    owner: vm.owner_user_id,
+    nodeId: vm.node_id ?? null,
+    labelOpts,
+    dedicated,
+    excludeId: boundId,
+  })
   const unbinding = busy('proxy:unbind')
-  const q = nodeQuery.trim().toLowerCase()
-  // 下拉里显示的是带节点名的标签（本地代理），裸地址匹配不到它，两边都比。
-  const matched = q
-    ? free.filter(
-        (p) =>
-          proxyMatchesQuery(p, q, () => '') ||
-          proxyLabel(p, labelOpts).toLowerCase().includes(q)
-      )
-    : free
+  const [confirmUnbind, setConfirmUnbind] = useState(false)
+  const [next, setNext] = useState('')
+  const choice = bindId || PROXY_RANDOM
+  const target = options.find((p) => p.id === next)
 
   return (
     <TabsContent value='proxy' className='space-y-3 pt-4'>
@@ -249,14 +234,6 @@ export function VmProxyTab(props: VmProxyTabProps) {
               </Button>
             </>
           ) : null}
-          <Button
-            size='sm'
-            variant='outline'
-            loading={busy('/allocate-proxy')}
-            onClick={onAllocate}
-          >
-            分配空闲出口
-          </Button>
           <Button size='sm' variant='ghost' asChild>
             <Link to='/settings/$tab' params={{ tab: 'socks5' }}>
               设置里管理池
@@ -264,84 +241,44 @@ export function VmProxyTab(props: VmProxyTabProps) {
           </Button>
         </div>
       ) : null}
-      {!canManage ? null : free.length ? (
-        <div className='flex flex-wrap items-center gap-2'>
-          <Popover
-            open={pickerOpen}
-            onOpenChange={(open) => {
-              setPickerOpen(open)
-              if (!open) setNodeQuery('')
-            }}
-          >
-            <PopoverTrigger asChild>
-              <Button
-                variant='outline'
-                role='combobox'
-                aria-expanded={pickerOpen}
-                aria-label='选择出口'
-                className='h-9 w-full min-w-0 flex-1 justify-between px-3 font-normal sm:w-64 sm:flex-none'
-              >
-                <span className='truncate'>
-                  {selected ? proxyLabel(selected, labelOpts) : '选择出口'}
-                </span>
-                <ChevronsUpDown
-                  aria-hidden='true'
-                  className='size-4 shrink-0 opacity-50'
-                />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent
-              align='start'
-              className='w-[min(20rem,calc(100vw-2rem))] p-0'
-            >
-              {/* 自己过滤：与代理页同一套子串匹配，cmdk 默认的模糊打分会把不相干的地址也排进来。 */}
-              <Command shouldFilter={false}>
-                <CommandInput
-                  value={nodeQuery}
-                  onValueChange={setNodeQuery}
-                  placeholder='筛选可用节点：名称、地址、国家或时区'
-                />
-                <CommandList>
-                  <CommandEmpty>没有匹配的可用节点</CommandEmpty>
-                  {matched.map((p) => (
-                    <CommandItem
-                      key={p.id}
-                      value={p.id}
-                      onSelect={() => {
-                        onBindIdChange(p.id || '')
-                        setPickerOpen(false)
-                        setNodeQuery('')
-                      }}
-                    >
-                      <span className='truncate'>
-                        {proxyLabel(p, labelOpts)}
-                      </span>
-                      <Check
-                        aria-hidden='true'
-                        className={cn(
-                          'ms-auto size-4 shrink-0',
-                          p.id === selectedId ? 'opacity-100' : 'opacity-0'
-                        )}
-                      />
-                    </CommandItem>
-                  ))}
-                </CommandList>
-              </Command>
-            </PopoverContent>
-          </Popover>
+      {canManage && (
+        <div className='flex flex-wrap items-end gap-2'>
+          <AccountProxySelect
+            className='min-w-0 flex-1'
+            options={options}
+            ariaLabel='选择出口'
+            value={choice}
+            onChange={onBindIdChange}
+          />
           <Button
             size='sm'
-            onClick={onBind}
+            onClick={() => setNext(resolveAccountProxy(choice, options))}
             loading={busy('proxy:bind')}
             disabled={
-              !selectedId || selectedId === boundId || busy('proxy:unbind')
+              busy('proxy:unbind') ||
+              (choice === PROXY_RANDOM
+                ? !options.some((p) => p.random)
+                : !options.some((p) => p.id === choice))
             }
           >
-            绑定
+            {boundId ? '更换代理' : '绑定'}
           </Button>
         </div>
-      ) : (
-        <p className='text-sm text-muted-foreground'>池里没有可绑的空闲出口</p>
+      )}
+      {target && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setNext('')
+          }}
+          title='确认绑定代理'
+          desc={`${vm.name || vm.id} 将使用 ${target.label}，连接可能中断。`}
+          confirmText='确认绑定'
+          handleConfirm={() => {
+            onBind(target.id)
+            setNext('')
+          }}
+        />
       )}
       <ConfirmDialog
         open={confirmUnbind}

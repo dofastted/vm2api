@@ -50,7 +50,9 @@ describe('proxy action outcomes', () => {
   })
 
   it('spells out that bound slots stop scheduling', () => {
-    expect(disableConfirmText(3)).toContain('3 台槽位会全部停止调度')
-    expect(deleteConfirmText(2)).toContain('2 台槽位会解绑并停止调度')
+    expect(disableConfirmText(3)).toContain('禁用将影响 3 个账号。保留原绑定')
+    expect(deleteConfirmText(2)).toContain(
+      '删除将影响 2 个账号。原出口将不可用，需重新绑定代理才能恢复。'
+    )
   })
 })

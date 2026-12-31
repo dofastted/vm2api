@@ -439,7 +439,7 @@ pub(super) async fn load_api_key_pg_with_client_schema(
     let quota_requests_used: i64 = row.get(24);
     let rpm: i32 = row.get(25);
     let owner_role: Option<String> = row.get(27);
-    let rate_multiplier: f64 = row.get(28);
+    let rate_multiplier = super::effective_group_rate(row.get(28));
     let key_owner_id: Option<String> = row
         .get::<_, Option<String>>(29)
         .filter(|s| !s.is_empty())

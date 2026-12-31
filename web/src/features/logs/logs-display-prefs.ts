@@ -29,6 +29,7 @@ export type LogsColumnSpec = {
 
 export const LOGS_COLUMN_ORDER: readonly LogsColumnId[] = [
   'time',
+  'status',
   'user',
   'key',
   'sessionId',
@@ -41,7 +42,6 @@ export const LOGS_COLUMN_ORDER: readonly LogsColumnId[] = [
   'cache',
   'cost',
   'performance',
-  'status',
 ] as const
 
 /** 与 `virtualized-logs-table.tsx` 原有列比例（min-w / flex）一致的单一规格表。 */

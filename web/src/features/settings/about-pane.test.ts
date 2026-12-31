@@ -1,4 +1,4 @@
-import { createElement } from 'react'
+import { createElement, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
@@ -6,7 +6,8 @@ import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { AppTitle } from '@/components/layout/app-title'
 import { AboutPane } from './about-pane'
 import {
   geminiHostUpgradeHint,
@@ -18,6 +19,49 @@ import {
   versionQueryOptions,
   type ReleaseStatus,
 } from './queries'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    children,
+    to,
+    params,
+    hash,
+    title,
+    className,
+  }: {
+    children?: ReactNode
+    to: string
+    params?: Record<string, string>
+    hash?: string
+    title?: string
+    className?: string
+  }) => {
+    let href = to
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        href = href.replace(`$${k}`, v)
+      }
+    }
+    if (hash) href = `${href}#${hash}`
+    return createElement('a', { href, title, className }, children)
+  },
+}))
+
+vi.mock('@/components/ui/sidebar', () => ({
+  SidebarMenu: ({ children }: { children?: ReactNode }) =>
+    createElement('ul', null, children),
+  SidebarMenuItem: ({
+    children,
+    className,
+  }: {
+    children?: ReactNode
+    className?: string
+  }) => createElement('li', { className }, children),
+  useSidebar: () => ({
+    setOpenMobile: () => {},
+    toggleSidebar: () => {},
+  }),
+}))
 
 function renderStatus(
   overrides: Partial<ReleaseStatus>,
@@ -109,6 +153,8 @@ describe('release check display', () => {
     const html = renderStatus({ needs_wrap_cli_sync: true })
     expect(html).toContain('需要重装槽内 kernel')
     expect(html).toContain('/api/panel/wrap-cli/sync')
+    expect(html).toContain('前往内核页重装')
+    expect(html).toContain('href="/wrap"')
     expect(html).not.toContain('>wrap-cli/sync<')
   })
 
@@ -427,4 +473,109 @@ describe('Google host notice in the panel upgrade result', () => {
       }
     }
   )
+
+  it('offers one-click host sync, maintenance link, and collapsible manual fallback when sync is supported', () => {
+    const html = renderStatus(
+      upgraded(),
+      hostSnapshot('2.0.261', {
+        ...outdated,
+        host_sync: {
+          state: 'failed',
+          reason: 'gemini_maintenance_sync_apply_failed',
+          runtime: 'pending',
+          stage: 'maintenance',
+          phase: null,
+          gave_up: true,
+          queued_update: false,
+          queue_error: null,
+        },
+      })
+    )
+    expect(html).toContain('立即同步宿主脚本')
+    expect(html).toContain('前往宿主维护')
+    expect(html).toContain('href="/settings/google-host#gemini-maintenance"')
+    expect(html).toContain('<details')
+    expect(html).toContain('查看手动同步命令（备用）')
+    expect(html).toContain('prepare-gemini --dir /srv/vm2api')
+  })
+
+  it('links to host maintenance even when only manual sync is available', () => {
+    const html = renderStatus(upgraded(), hostSnapshot('2.0.261', outdated))
+    expect(html).not.toContain('立即同步宿主脚本')
+    expect(html).toContain('前往宿主维护')
+    expect(html).toContain('href="/settings/google-host#gemini-maintenance"')
+  })
+
+  it('disables one-click host sync when another maintenance job is running', () => {
+    const html = renderStatus(
+      upgraded(),
+      hostSnapshot('2.0.261', {
+        ...outdated,
+        job: {
+          id: 'job-running',
+          action: 'diagnose',
+          status: 'running',
+          phase: 'checking',
+          error_code: null,
+          started_at: '2026-12-31T00:00:00Z',
+          finished_at: null,
+        },
+        host_sync: {
+          state: 'failed',
+          reason: 'gemini_maintenance_sync_apply_failed',
+          runtime: 'pending',
+          stage: 'maintenance',
+          phase: null,
+          gave_up: true,
+          queued_update: false,
+          queue_error: null,
+        },
+      })
+    )
+    expect(html).toMatch(
+      /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*立即同步宿主脚本/
+    )
+  })
+})
+
+describe('sidebar version and update links', () => {
+  function renderTitle(canOpenSettings: boolean) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['github-latest-release'], {
+      version: '2.0.290',
+      url: 'https://github.com/dofastted/vm2api/releases/tag/v2.0.290',
+    })
+    try {
+      return renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(AppTitle, {
+            version: 'v2.0.289',
+            canOpenSettings,
+          } as { version?: string; canOpenSettings?: boolean })
+        )
+      )
+    } finally {
+      client.clear()
+    }
+  }
+
+  it('routes VersionChip and UpdateNotice to in-console /settings/about when user can open settings', () => {
+    const html = renderTitle(true)
+    expect(html).toContain('v2.0.289')
+    expect(html).toContain('现在有更新')
+    expect(html).toContain('href="/settings/about"')
+    expect(html).not.toContain('releases/tag/v2.0.289')
+    expect(html).not.toContain('releases/tag/v2.0.290')
+  })
+
+  it('falls back to external GitHub release links when user cannot open settings', () => {
+    const html = renderTitle(false)
+    expect(html).toContain('releases/tag/v2.0.289')
+    expect(html).toContain('releases/tag/v2.0.290')
+    expect(html).not.toContain('href="/settings/about"')
+  })
 })
