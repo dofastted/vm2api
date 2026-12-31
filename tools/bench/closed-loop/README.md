@@ -48,6 +48,17 @@ python3 tools/bench/closed-loop/run.py --tier image --arch "$arch" --image "$ima
 
 输出逐请求的 HTTP 状态、上游次数、使用记录数、结算次数、扣费次数和美元金额。退出码 `0` 表示全部通过，`1` 表示出现差异，`2` 表示环境或运行错误。缺失依赖、没有实际执行、环境错误都不能作为通过证据。`--report` 可省略。报告内金额单位是 `0.000000001` 美元，例如 `960000` 代表 `0.000960000` 美元。
 
+## 强杀重启后的独立影响实验
+
+以下命令不计入日常三档。`now` 分别检查原会话、单并发 Key、限次 Key 和单并发槽位。`ttl` 在独立环境里分别等到单成员逻辑租期和整个 Key 并发集合的实际过期，再测限次与槽位。两种模式默认都测，`ttl` 最多同时保留八套测试环境约七分钟，按需加 `--board local` 或 `--board redis`。
+
+```sh
+python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --impact now --report immediate.json
+python3 tools/bench/closed-loop/run.py --binary target/debug/kin-gateway --impact ttl --report expiry.json
+```
+
+`probes` 记录重启至发起请求的时间、派发或拒绝等待时间、客户端状态、上游次数、预占与费用变化。`residual` 是归零检查，未知派发仍占额时实验可正常结束并返回 1。SIGTERM 退出 2 并清理本次容器、匿名卷。强制杀死验证脚本自身或 Docker 服务不可用时无法保证清理。
+
 ## 单独重放
 
 报错时复制该行下面的重放命令。`--case` 可重复使用。单测 `claude-resume` 会先实际调用 `claude-tool`，使用客户端收到的工具 ID 和参数续接。每次执行使用新的隔离环境。

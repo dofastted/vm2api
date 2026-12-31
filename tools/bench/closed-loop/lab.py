@@ -78,7 +78,7 @@ def configure(profile):
             "dataplane": "crag",
             "crag_kernel_version": "v2",
             "schedulable": True,
-            "policy": {"maxConcurrency": 1 if profile in ("slot-queue", "queue-cancel") else 4},
+            "policy": {"maxConcurrency": 1 if profile in ("slot-queue", "queue-cancel", "impact-slot") else 4},
             "proxy_cli_enabled": True,
             "proxy": {"scheme": "local", "host": "local"},
             "proxy_ready": True,
@@ -390,10 +390,14 @@ def start(binary, log, profile, board, scheduler, port=13800):
     raise RuntimeError(f"gateway unavailable (exit {gateway.poll()})")
 
 
-def send(case, tool, upstream, second=False):
+def send(case, tool, upstream, second=False, session_override=None, probe_id=None):
     platform = CASES[case][0]
     path, body = request(case, tool)
     session = PAIRS.get(case, case)
+    if session_override:
+        session = session_override
+        if case == "kill-gateway":
+            body["messages"][:0] = [{"role": "user", "content": "开始测试"}, {"role": "assistant", "content": "好"}]
     if second:
         body["messages"][-1]["content"] += " second"
         if case != "same-session":
@@ -401,7 +405,7 @@ def send(case, tool, upstream, second=False):
     key = key_id(case)
     headers = {
         "Content-Type": "application/json",
-        "x-request-id": "loop-" + case + ("-second" if second else ""),
+        "x-request-id": "loop-" + (probe_id or case) + ("-second" if second else ""),
         "x-session-id": "loop-" + session,
     }
     if platform == "anthropic":
@@ -475,7 +479,9 @@ def serve(binary, profile, board):
                     return message.strip()
                 emit(**scheduler.snapshot(port))
 
-        emit(ready=stats())
+        emit(
+            ready=stats(), slot_limit=json.loads((ROOT / "vms/vm-loop-a.json").read_text())["policy"]["maxConcurrency"]
+        )
         while command := control():
             cmd = json.loads(command)
             case = cmd["case"]
@@ -487,7 +493,8 @@ def serve(binary, profile, board):
                 getattr(upstream, flag).clear()
             upstream.offset = offset = len(upstream.calls)
             start_pos = log.tell()
-            future = pool.submit(send, case, cmd.get("tool"), upstream)
+            sent_at = time.monotonic()
+            future = pool.submit(send, case, cmd.get("tool"), upstream, False, cmd.get("session"), cmd.get("probe_id"))
             if case in ("pg-pause", "slow-disk"):
                 require_injection(upstream.sent.wait(2), "request delivery")
                 emit(sent=True)
@@ -495,7 +502,7 @@ def serve(binary, profile, board):
                     emit(pending=not future.done(), calls=len(upstream.calls) - offset)
             while not future.done() and not upstream.arrived.wait(0.02):
                 pass
-            emit(active=stats(port), arrived=upstream.arrived.is_set())
+            emit(active=stats(port), arrived=upstream.arrived.is_set(), sent_at=sent_at, observed_at=time.monotonic())
             proof = {}
             if case in PAIRED:
                 require_injection(control() == "second", "second client")
@@ -530,6 +537,7 @@ def serve(binary, profile, board):
                 proof["exit"] = gateway.wait(timeout=5)
                 gateway = start(binary, log, profile, board, scheduler)
                 proof["restarted"] = stats()["role"]
+                proof["ready_at"] = time.monotonic()
             if case == "blue-green":
                 proof["roles"] = switch_gateway(gateway, green)
                 port = 13802

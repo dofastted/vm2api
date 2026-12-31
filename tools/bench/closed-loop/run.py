@@ -163,7 +163,12 @@ class Lab:
         if not read(self.proc)["schema"]:
             raise RuntimeError("gateway schema unavailable")
         self.sql((HERE / "seed.sql").read_text())
-        errors = idle(ask(self.proc, "seeded")["ready"])
+        if profile in ("impact-key", "impact-lease", "impact-expiry"):
+            self.sql("UPDATE api_keys SET max_concurrency=1 WHERE id='anthropic';")
+        if profile == "impact-quota":
+            self.sql("UPDATE api_keys SET quota_requests=2 WHERE id='anthropic';")
+        self.seed = ask(self.proc, "seeded")
+        errors = idle(self.seed["ready"])
         if errors:
             raise RuntimeError(f"gateway not ready: {errors}")
 
@@ -240,6 +245,7 @@ def main():
     parser.add_argument("--tier", choices=("quick", "full", "image"), default="quick")
     parser.add_argument("--arch", choices=("amd64", "arm64"))
     parser.add_argument("--board", choices=("local", "redis", "both"))
+    parser.add_argument("--impact", choices=("now", "ttl"))
     parser.add_argument("--case", choices=(*QUICK, *FAULTS), action="append")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -247,6 +253,8 @@ def main():
         parser.error("image tier requires --image and --arch")
     if args.arch and not args.image:
         parser.error("--arch requires --image")
+    if args.impact and (args.case or args.tier != "quick"):
+        parser.error("--impact runs separately from --case and --tier")
     selected = set(args.case or (QUICK if args.tier == "quick" else (*QUICK, *FAULTS)))
     if args.tier == "quick" and selected.intersection(FAULTS):
         args.tier = "full"
@@ -263,6 +271,10 @@ def main():
             "image", "inspect", *arch_args, "--format", "{{.Id}} {{.Architecture}}", args.image
         ).split()
         args.image = identity
+    if args.impact:
+        from impact import measure
+
+        return measure(args, command, target_args[-1], architecture, identity, Lab)
     reports = {}
     for board in boards_for(args.tier, args.board):
         print(f"tier={args.tier} board={board} arch={architecture}", flush=True)
