@@ -200,6 +200,11 @@ async fn openai_recovery_warmup_caps_effective_concurrency_until_expiry_or_redeg
 }
 
 #[tokio::test]
+async fn openai_recovery_warmup_expiry_wakes_queued_waiter_without_telemetry() {
+    admission_affinity::continuing_and_telemetry_gates::openai_recovery_warmup_expiry_wakes_queued_waiter_without_telemetry().await;
+}
+
+#[tokio::test]
 async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_session() {
     admission_affinity::continuing_and_telemetry_gates::kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_session().await;
 }

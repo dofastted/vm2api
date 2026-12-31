@@ -24,6 +24,7 @@ pub const FLAG_NEW_SESSIONS_BLOCKED: u16 = 1 << 7;
 pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
+pub const FLAG_RECOVERY_WARMUP: u16 = 1 << 11;
 
 const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
 const GEMINI_KERNEL_LIMIT: u32 = 64;
@@ -757,6 +758,11 @@ impl NodeMutable {
         if self.sink_seq > 0 && self.sink_is_rate_limit {
             f |= FLAG_SINK_RATE_LIMIT;
         }
+        if self.recovery_warmup_until_ms != 0
+            && self.recovery_warmup_max_concurrency.is_some_and(|c| c > 0)
+        {
+            f |= FLAG_RECOVERY_WARMUP;
+        }
         if !self.model_cooldowns.is_empty()
             || self.temp_unschedulable_until_ms.is_some()
             || self.temp_park_live_authoritative
@@ -1325,7 +1331,7 @@ impl NodeMutable {
                     }
                 }
                 _ => {
-                    if self.recovery_warmup_until_ms > 0 {
+                    if self.recovery_warmup_until_ms > 0 && !self.codex_degraded() {
                         became_freer = true;
                     }
                     self.recovery_warmup_max_concurrency = None;
@@ -3096,5 +3102,29 @@ mod fast_snapshot_quota_tests {
         assert_eq!(unset.quota_util_5h_pct, 45.0);
         assert_eq!(unset.quota_util_7d_pct, 30.0);
         assert_eq!(unset.soonest_reset_at_ms, None);
+    }
+
+    #[test]
+    fn recovery_warmup_flag_is_isolated_from_canary_and_other_cold_inspect_states() {
+        let fast = AtomicNodeFast::default();
+        let canary = NodeMutable {
+            canary_until_ms: 99_000,
+            has_spendable_credits_live: Some(true),
+            ..Default::default()
+        };
+        canary.sync_fast(&fast);
+        let (_, _, _, flags_canary) = fast.load_packed();
+        assert_ne!(flags_canary & FLAG_COLD_INSPECT, 0);
+        assert_eq!(flags_canary & FLAG_RECOVERY_WARMUP, 0);
+
+        let warming = NodeMutable {
+            recovery_warmup_max_concurrency: Some(1),
+            recovery_warmup_until_ms: 99_000,
+            ..Default::default()
+        };
+        warming.sync_fast(&fast);
+        let (_, _, _, flags_warming) = fast.load_packed();
+        assert_ne!(flags_warming & FLAG_COLD_INSPECT, 0);
+        assert_ne!(flags_warming & FLAG_RECOVERY_WARMUP, 0);
     }
 }

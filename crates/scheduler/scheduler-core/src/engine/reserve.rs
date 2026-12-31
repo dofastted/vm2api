@@ -141,13 +141,12 @@ fn seat_limits(node: &BackendNodeConfig, overflow: u32) -> (u32, Option<u32>) {
 
 fn available_capacity(node: &BackendNodeConfig, rt: &NodeRuntimeState, now_ms: u64) -> (u32, u32) {
     let (local, external, effective, flags) = rt.fast.load_packed();
-    let eff = if (flags & crate::node_state::FLAG_COLD_INSPECT) != 0 {
-        rt.inner
-            .lock()
-            .effective_max_concurrency_at(&node.capacity, now_ms)
-    } else {
-        node.capacity.max_concurrency.min(u32::from(effective))
-    };
+    let mut eff = node.capacity.max_concurrency.min(u32::from(effective));
+    if (flags & crate::node_state::FLAG_RECOVERY_WARMUP) != 0
+        && let Some(warmup_cap) = rt.inner.lock().active_recovery_warmup_at(now_ms)
+    {
+        eff = eff.min(warmup_cap);
+    }
     let cap = eff.saturating_sub(u32::from(external));
     (u32::from(local), cap)
 }
@@ -198,7 +197,12 @@ impl SchedulerEngine {
         if home.as_ref() != Some(&node.node_key) {
             return 0;
         }
-        rt.inner.lock().usable_overflow_at(node, now)
+        let st = rt.inner.lock();
+        if st.active_recovery_warmup_at(now).is_some() {
+            0
+        } else {
+            st.usable_overflow(node)
+        }
     }
 
     pub(super) async fn authorize_candidate(

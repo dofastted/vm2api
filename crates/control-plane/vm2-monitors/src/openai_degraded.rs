@@ -1236,6 +1236,29 @@ impl OpenAiDegradedMonitor {
                 .save_plugin(&rec)
                 .await
                 .map_err(PluginRunError::internal)?;
+            if !enabled || next_cfg.recovery_warmup_concurrency == 0 {
+                let states = self
+                    .world
+                    .load_slot_states()
+                    .await
+                    .map_err(PluginRunError::internal)?;
+                let ts = self.now_iso();
+                for mut st in states.into_values() {
+                    if parse_recovery_warmup(st.last_signals.as_ref()).is_some() {
+                        if let Some(signals) =
+                            st.last_signals.as_mut().and_then(Value::as_object_mut)
+                        {
+                            signals.remove("recovery_warmup");
+                        }
+                        st.updated_at = ts.clone();
+                        self.world
+                            .save_slot_state(&st)
+                            .await
+                            .map_err(PluginRunError::internal)?;
+                        self.world.publish_degradation(&st);
+                    }
+                }
+            }
         }
         self.world.on_state_changed();
         self.detail(50).await
@@ -4622,5 +4645,63 @@ mod tests {
             .unwrap();
         assert_eq!(warm_after_expiry["warmup_max_concurrency"], Value::Null);
         assert_eq!(warm_after_expiry["warmup_until"], Value::Null);
+
+        world
+            .st
+            .lock()
+            .slot_states
+            .insert("vm-warm".into(), state("vm-warm", "degraded", true, 3));
+        let rec_again = mon.recover_slot("vm-warm").await.unwrap();
+        assert_eq!(rec_again["slot"]["warmup_max_concurrency"], 1);
+        let publish_before_zero = world.st.lock().restrict_calls.len();
+        let detail_after_zero = mon
+            .update(&json!({ "config": { "recovery_warmup_concurrency": 0 } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_recovery_warmup(world.st.lock().slot_states["vm-warm"].last_signals.as_ref()),
+            None
+        );
+        let slot_after_zero = detail_after_zero["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(slot_after_zero["warmup_max_concurrency"], Value::Null);
+        assert_eq!(slot_after_zero["warmup_until"], Value::Null);
+        let vm_view_after_zero = ScheduleContext::from_record(
+            world.st.lock().plugin.as_ref(),
+            clock.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .vm_view("running", world.st.lock().slot_states.get("vm-warm"));
+        assert_eq!(vm_view_after_zero["warmup_max_concurrency"], Value::Null);
+        assert!(world.st.lock().restrict_calls.len() > publish_before_zero);
+
+        mon.update(&json!({ "config": { "recovery_warmup_concurrency": 1 } }))
+            .await
+            .unwrap();
+        world
+            .st
+            .lock()
+            .slot_states
+            .insert("vm-warm".into(), state("vm-warm", "degraded", true, 3));
+        let rec_before_disable = mon.recover_slot("vm-warm").await.unwrap();
+        assert_eq!(rec_before_disable["slot"]["warmup_max_concurrency"], 1);
+        let publish_before_disable = world.st.lock().restrict_calls.len();
+        let detail_after_disable = mon.update(&json!({ "enabled": false })).await.unwrap();
+        assert_eq!(
+            parse_recovery_warmup(world.st.lock().slot_states["vm-warm"].last_signals.as_ref()),
+            None
+        );
+        let slot_after_disable = detail_after_disable["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["vm_id"] == "vm-warm")
+            .unwrap();
+        assert_eq!(slot_after_disable["warmup_max_concurrency"], Value::Null);
+        assert_eq!(slot_after_disable["warmup_until"], Value::Null);
+        assert!(world.st.lock().restrict_calls.len() > publish_before_disable);
     }
 }

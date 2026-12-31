@@ -1868,3 +1868,101 @@ pub(crate) async fn openai_recovery_warmup_caps_effective_concurrency_until_expi
         3
     );
 }
+
+pub(crate) async fn openai_recovery_warmup_expiry_wakes_queued_waiter_without_telemetry() {
+    let now_ms = 1_770_000_000_000u64;
+    let clock = Arc::new(scheduler_core::ManualClock::new(now_ms));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_warmup_wake"),
+            queue_max: 8,
+            queue_wait_ms: 2_500,
+            recovery_wait_ms: 2_500,
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg(
+                "codex_vm:vm_wake",
+                NodeType::CodexVm,
+                "vm_wake",
+                0,
+            )],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "codex_vm:vm_wake",
+            NodeType::CodexVm,
+            "vm_wake",
+            Provider::Openai,
+            6,
+            3,
+            16,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_warmup_wake"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        ..Default::default()
+    });
+
+    let warmup_until = now_ms + 500;
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("codex_vm:vm_wake"),
+            openai_recovery_warmup: Some(Some(RecoveryWarmupTelemetry {
+                max_concurrency: 1,
+                until_ms: warmup_until,
+            })),
+            ..Default::default()
+        }],
+    });
+
+    let l1 = eng
+        .acquire(base_req(
+            "req_1",
+            "pool_warmup_wake",
+            "gpt-5.4",
+            ModelFamily::Openai,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire(base_req(
+                "req_2",
+                "pool_warmup_wake",
+                "gpt-5.4",
+                ModelFamily::Openai,
+                "s2",
+                None,
+            ))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
+
+    clock.advance_ms(600);
+    let acq = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("warmup expiry must wake queued waiter via cooldown heap")
+        .unwrap()
+        .expect("waiter must acquire once warmup expires without telemetry");
+    assert_eq!(acq.selected_node.node_key, "codex_vm:vm_wake");
+    release_ok(&eng, &l1.lease_id);
+    release_ok(&eng, &acq.lease_id);
+}
