@@ -135,5 +135,7 @@ ENV HOST=127.0.0.1 \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
     KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]
