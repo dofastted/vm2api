@@ -201,6 +201,12 @@ CLI_MARKER = b"\x02agy-start\x03"
 DISPLAY_CSI = re.compile(r"\x1b\[[?=>]?[0-9;:]*[A-HJKSTXcdfhlmnrsu]")
 TERMINAL_OAUTH = "gemini_terminal_requires_oauth"
 OAUTH_MENU = "> 1. Google OAuth"
+OAUTH_MENU_TEXTS = (
+    OAUTH_MENU,
+    "> 1. Continue with Google",
+    "> 1. Continue with Google account",
+    "> 1. Sign in with Google",
+)
 OAUTH_MENU_OPTION = re.compile(
     r"(?im)^\s*>\s*1\.\s+(?:Google\s+OAuth|Continue\s+with\s+Google(?:\s+account)?|Sign\s+in\s+with\s+Google)\s*$"
 )
@@ -7564,10 +7570,10 @@ class Display:
         markers = credentials if allow_oauth else (credentials + OAUTH_OUTPUT)
         if not allow_oauth and startup_replies is not None:
             # After startup the same menu text can come from a prompt or model.
-            markers += (OAUTH_MENU,)
+            markers += OAUTH_MENU_TEXTS
         for marker in markers:
             if marker in plain:
-                raise Failure(409, TERMINAL_OAUTH if marker == OAUTH_MENU else None)
+                raise Failure(409, TERMINAL_OAUTH if marker in OAUTH_MENU_TEXTS else None)
             # Hold potential fragments across PTY reads and ANSI styling.
             start = max(0, len(plain) - len(marker) + 1)
             while True:
