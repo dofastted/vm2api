@@ -109,7 +109,6 @@ function writeRailCollapsed(next: boolean) {
   }
 }
 
-/** 某类单条操作当前在哪些代理上进行中。支持多行同时转圈。 */
 function usePendingIds(mutationKey: readonly string[]): Set<string> {
   const ids = useMutationState({
     filters: { mutationKey, status: 'pending' },
@@ -135,7 +134,6 @@ export function ProxiesPage() {
     ...proxiesQueryOptions(),
     enabled: !!me.data && !tenant,
   })
-  // 测通、测地理、启停、绑定、池设置都是管理员接口。租户不开放代理。
   const canManage = me.data?.role === 'admin'
   const canBatch = canUseProxyBatch(me.data?.role)
   const { list: vms } = useVmIndex()
@@ -147,12 +145,10 @@ export function ProxiesPage() {
   const [query, setQuery] = useState('')
   const [region, setRegion] = useState<ProxyRegionFilter>(REGION_ANY)
   const [railCollapsed, setRailCollapsed] = useState(readRailCollapsed)
-  // 关闭时只收 open，内容保持到滑出动画结束，不会在关的那一刻闪成另一个面板。
   const [drawer, setDrawer] = useState<{
     open: boolean
     kind: 'import' | 'settings'
   }>({ open: false, kind: 'import' })
-  // 池设置改成草稿提交后，关闭抽屉会丢掉未保存的改动，所以要拦一下。
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [discardOpen, setDiscardOpen] = useState(false)
   const [dragVm, setDragVm] = useState('')
@@ -184,7 +180,6 @@ export function ProxiesPage() {
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])
   const tot = px.data?.totals || {}
   const cfg = px.data?.config || {}
-  // 回落序对齐 index.html:7756 的 proxyBindLimit()：totals 先于 config。
   const bindLimit = readPositive(
     tot,
     'bind_limit',
@@ -246,8 +241,6 @@ export function ProxiesPage() {
     for (const p of list) for (const id of proxyBoundIds(p)) out.set(id, p)
     return out
   }, [list])
-  // 地区之外的全部筛选；地区栏的计数也按它算，所以单独留一个谓词。
-  // 搜索严格遵循当前选中的筛选档（全部 / 有空位 / 已满 / 健康状态），不再强行藏掉已满、禁用或失效代理。
   const matchesOthers = useCallback(
     (p: VmProxySnap) =>
       (geminiFilterSeats
@@ -470,12 +463,6 @@ export function ProxiesPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  /**
-   * 取回含账密的 SOCKS5 地址并写入剪贴板。
-   *
-   * URI 只在这个回调里存活，不进 state、不渲染 —— 复制到剪贴板与显示在页面上
-   * 是两个风险级别，后者会进 DOM、DevTools 和截图。见 api-contract.md。
-   */
   const copyUri = useMutation({
     mutationKey: COPY_KEY,
     mutationFn: (id: string) =>
@@ -493,8 +480,6 @@ export function ProxiesPage() {
         await navigator.clipboard.writeText(uri)
         toast.success('已复制 SOCKS5 地址（含账密）')
       } catch {
-        // 剪贴板 API 需要安全上下文（HTTPS 或 localhost），失败要说明白，
-        // 而不是静默什么都没发生。这里也不把 uri 兜底渲染出来。
         toast.error('浏览器拒绝了剪贴板写入，请检查是否在 HTTPS 下访问')
       }
     },
@@ -814,7 +799,6 @@ export function ProxiesPage() {
         open={drawer.open}
         onOpenChange={(open) => {
           if (open) return
-          // 池设置是草稿提交：有未保存的改动就先问一句，别让滑出动画把改动带走。
           if (drawer.kind === 'settings' && settingsDirty) {
             setDiscardOpen(true)
             return
@@ -824,8 +808,6 @@ export function ProxiesPage() {
       >
         <SheetContent
           side='right'
-          // 窄屏不再糊满整屏：留出可见的遮罩边，让「这是一层浮层」看得出来。
-          // p-0 + flex 把滚动交给内容区，底部确认栏才能常驻可见。
           className='flex w-[88vw] max-w-[360px] flex-col gap-0 p-0 sm:max-w-[420px]'
         >
           <SheetHeader className='border-b'>

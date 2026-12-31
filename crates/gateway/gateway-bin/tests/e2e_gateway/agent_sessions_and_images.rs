@@ -29,10 +29,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tower::ServiceExt;
 
-/// Regression tests for `POST /v1/agent/sessions` blind cross-slot replay prevention:
-/// 1. Post-2xx HTTP header `AgentSessionStreamEvent::Error` must NOT replay onto slot 2.
-/// 2. Post-send request stream reset (before response headers) must NOT replay onto slot 2.
-/// 3. Pre-send connect failure (`pre_send_slot_failure == true`) DOES safely switch to slot 2.
 #[cfg(unix)]
 pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_switches_pre_send()
  {
@@ -294,7 +290,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
         })
     }
 
-    // --- Case 1: Post-2xx stream error must NOT replay onto slot 2 ---
     {
         let tmp = TempDir::new("agent-no-replay-post-2xx");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -311,8 +306,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
                     hits.fetch_add(1, Ordering::SeqCst);
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf).await;
-                    // Send valid HTTP 200 chunked header then abruptly close without terminator chunk
-                    // so `drive_agent_session_stream` emits `AgentSessionStreamEvent::Error { status: 502 }`.
                     let _ = stream
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -420,7 +413,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
         srv2.abort();
     }
 
-    // --- Case 2: Post-send reset (before headers) must NOT replay onto slot 2 ---
     {
         let tmp = TempDir::new("agent-no-replay-post-send");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -539,7 +531,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
         srv2.abort();
     }
 
-    // --- Case 3: Pre-send connect failure DOES safely switch to slot 2 ---
     {
         let tmp = TempDir::new("agent-replay-pre-send");
         let missing_sock1 = tmp.path.join("vm-1-missing.sock");
@@ -639,7 +630,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
         srv2.abort();
     }
 
-    // --- Case 4: Non-2xx JSON carrying terminal result/usage on slot 1 MUST NOT replay onto slot 2 ---
     {
         let tmp = TempDir::new("agent-replay-non2xx-result");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -771,8 +761,6 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
         srv2.abort();
     }
 
-    // --- Case 5: Local CRAG `403 license_*` denial must fail closed WITHOUT replaying and
-    //     WITHOUT applying upstream `AuthError` cooldown or failure strike to the selected slot! ---
     {
         struct DenyTestLicense;
         impl CragLicenseVerifier for DenyTestLicense {
@@ -1357,7 +1345,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         .await
     }
 
-    // --- Case 6a: Upstream 403 with `error.type = license_invalid` must NOT replay and must NOT cool down slot ---
     {
         let tmp = TempDir::new("agent-r3-lic-type");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1395,7 +1382,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 6b: Upstream 403 with top-level `code = license_expired` must NOT replay and must NOT cool down slot ---
     {
         let tmp = TempDir::new("agent-r3-lic-top");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1433,7 +1419,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 7a & 7b: 503 with `modelUsage` + `total_cost_usd` or `total_cost_usd` alone must NEVER replay ---
     for (label, body) in [
         (
             "modelUsage_and_cost",
@@ -1485,7 +1470,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 7c: Explicit `x-crag-execution-phase: pre_execution` + unambiguous 503 `overloaded` DOES safely switch to slot 2 ---
     {
         let tmp = TempDir::new("agent-r3-explicit-503");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1520,8 +1504,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 7d: Generic 429/503/403 WITHOUT `x-crag-execution-phase: pre_execution` (or with conflicting
-    //     duplicate headers) MUST fail closed: NEVER replay onto slot 2 and NEVER rewrite 429 to pool-busy ---
     for (label, status, hdrs, body) in [
         (
             "missing_phase_429",
@@ -1587,11 +1569,9 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 8: Live `routing.failover.max_account_switches = 0` forbids switching on pre-send connect failure AND 429 ---
     {
         let routing_zero = json!({ "failover": { "max_account_switches": 0 } });
 
-        // 8a: Pre-send connect failure on missing socket
         let tmp_conn = TempDir::new("agent-r3-noswitch-conn");
         let missing_sock1 = tmp_conn.path.join("missing-vm-1.sock");
         let sock2 = tmp_conn.path.join("vm-2.sock");
@@ -1619,7 +1599,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         assert_eq!(engine.health().active_leases, 0);
         srv2.abort();
 
-        // 8b: Explicit pre-execution 429 rate_limited
         let tmp_429 = TempDir::new("agent-r3-noswitch-429");
         let sock1 = tmp_429.path.join("vm-1.sock");
         let sock2 = tmp_429.path.join("vm-2.sock");
@@ -1658,7 +1637,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 9: Mixed / conflicting / nested-details / standalone-modelUsage 503 envelopes must NEVER replay onto slot 2 ---
     for (label, body) in [
         (
             "nested_error_details_usage",
@@ -1727,7 +1705,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 10: Raw wire-byte duplicate JSON keys MUST fail closed and NEVER replay onto slot 2 ---
     for (label, raw_body) in [
         (
             "dup_top_error_key",
@@ -1774,8 +1751,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 11: Non-stream 429/529 rewrite to `429 pool_overloaded` ONLY when pure pre-execution ---
-    // (a) Post-execution / ambiguous 429 (with usage or non-pre-execution code) MUST pass through verbatim as 429.
     for (label, body) in [
         (
             "429_with_usage",
@@ -1831,7 +1806,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // (b) Pure pre-execution 429 (explicit header + strict body) without usage when retries exhausted still maps to 429 `pool_overloaded`.
     {
         let tmp = TempDir::new("429_pure_pre_exec_exhausted");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -1879,8 +1853,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 12: Dot-segment Agent Sessions paths (`/v1/./agent/sessions`, `/v1/foo/../agent/sessions`)
-    //     MUST match Rust `handle_agent_sessions_http` and enforce no-blind-replay ---
     for path in [
         "/v1/./agent/sessions",
         "/v1/foo/../agent/sessions",
@@ -1923,8 +1895,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 13: Restore-in-progress 429 guard rejects all canonical & normalized Agent Sessions
-    //     routes with zero upstream dispatches, and dispatches normally once restore clears ---
     {
         let tmp = TempDir::new("agent-restore-guard");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -2000,8 +1970,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 14: Boundary-size 413 `body_too_large` after injecting `session_id`/`request_id`
-    //     never touches upstream slots and never penalizes/cools down healthy slot 1 ---
     {
         let tmp = TempDir::new("agent-boundary-413");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -2071,8 +2039,6 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
         srv2.abort();
     }
 
-    // --- Case 15: HTTP ingress strips caller control overrides before CRAG and recursively
-    //     rewrites nested session_id/parent_session_id + scrubs stderr UUIDs ---
     {
         let tmp = TempDir::new("agent-control-hardening");
         let sock1 = tmp.path.join("vm-1.sock");
@@ -2577,7 +2543,6 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
         Some(dp),
     ));
 
-    // 1. Failoverable 404 on genv-1 must switch to genv-2 and return 200 OK
     let (st_ok, _, body_ok) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -2601,7 +2566,6 @@ pub(crate) async fn e2e_gemini_images_failoverable_404_switches_account_and_non_
     );
     assert_eq!(engine.health().active_leases, 0);
 
-    // 2. Non-failoverable 404 on genv-1 must stop immediately on attempt 1
     visited.lock().unwrap().clear();
     failoverable_404.store(false, Ordering::SeqCst);
     let (st_stop, _, body_stop) = resp_json_and_status(
@@ -2774,7 +2738,6 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     );
     let app = build_gateway_router(state);
 
-    // 1. Chat Completions non-streaming generation
     let chat_resp = app
         .clone()
         .oneshot(
@@ -2810,7 +2773,6 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     assert_eq!(chat_body["usage"]["prompt_tokens"], 10);
     assert_eq!(chat_body["usage"]["completion_tokens"], 120);
 
-    // 2. Responses SSE edit with `input_image`
     let resp_sse_res = app
         .clone()
         .oneshot(
@@ -3050,8 +3012,6 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
     );
     let app = build_gateway_router(state);
 
-    // 1-5: Disabled `gpt-image-2` and its snapshot must return 400 `model_disabled` across
-    // `/v1/images/generations`, `/v1/images/edits`, `/v1/chat/completions`, and `/v1/responses`.
     let blocked_cases = [
         (
             "/v1/images/generations",
@@ -3106,7 +3066,6 @@ pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_
         "disabled image models must never reach the Codex kernel"
     );
 
-    // 6: Enabled `gpt-image-2.6-flare` still succeeds.
     let ok_resp = app
         .clone()
         .oneshot(

@@ -272,7 +272,6 @@ const SWITCH_RESULTS_KEY = ['panel', 'crag-shop', 'switch-results'] as const
 const SWITCH_POLL_MS = 2_000
 const SWITCH_POLL_MISSES = 5
 
-/** 等一个切换任务结束。读取偶尔失败不算任务失败，连续读不到才放弃。 */
 async function waitForSwitch(
   vmId: string,
   started: VmKernelSwitchJob
@@ -328,7 +327,6 @@ function SwitchSection({
   const section = useRef<HTMLElement>(null)
   const [picked, setPicked] = useState<string[]>([])
   const [confirming, setConfirming] = useState(false)
-  // 结果放进查询缓存：切换期间收起折叠区再打开，进度还在。
   const { data: results } = useQuery<Record<string, SwitchResult>>({
     queryKey: SWITCH_RESULTS_KEY,
     queryFn: () => ({}),
@@ -370,7 +368,6 @@ function SwitchSection({
         ids.map((id) => [id, { state: 'queued', text: '等待切换' }])
       )
     )
-    // 逐个来：同时提交会互相撞上 crag_subscription_busy。
     for (const id of ids) {
       report(id, { state: 'running', text: '正在切换，槽会重启' })
       try {
@@ -506,7 +503,6 @@ function SwitchSection({
         }
         confirmText='确认切换'
         cancelBtnText='取消'
-        // 确认框开着时额度也可能变化，所以这里再核对一次。
         disabled={!selected.length || over > 0}
         handleConfirm={() => void switchSelected()}
       />
@@ -737,7 +733,6 @@ function GeminiRunners() {
   )
 }
 
-/** 「槽位与激活详情」折叠区内容。 */
 export default function CragSlotsPanel({
   product,
   isAdmin,

@@ -71,7 +71,6 @@ const SEAT_FILTERS: { key: ProxyFilter; label: string }[] = [
   { key: 'full', label: '已满' },
 ]
 
-/** 表头：可排序的列给按钮，其余只是标签。顺序与 `PROXY_ROW_GRID` 一一对应。 */
 const COLUMNS: { label: string; sort?: ProxySortKey }[] = [
   { label: '节点', sort: 'host' },
   { label: '地区', sort: 'geo' },
@@ -113,9 +112,7 @@ export function ProxyList({
   onGeminiFilter,
   locateRequest,
 }: {
-  /** 已排序全集，用于筛选计数。 */
   all: VmProxySnap[]
-  /** 筛选 + 搜索后的可见行。 */
   rows: VmProxySnap[]
   vms: Vm[]
   vmById: Map<string, Vm>
@@ -125,12 +122,10 @@ export function ProxyList({
   onQuery: (next: string) => void
   filter: ProxyFilter
   onFilter: (next: ProxyFilter) => void
-  /** 当前地区筛选的显示名；空串表示不限地区。 */
   regionText: string
   onClearRegion: () => void
   sortKey: ProxySortKey
   sortDir: 'asc' | 'desc'
-  /** 点表头：同一列翻转方向，换列落到该列的自然方向。 */
   onSort: (key: ProxySortKey) => void
   onSortKey: (next: ProxySortKey) => void
   onSortDir: () => void
@@ -200,7 +195,6 @@ export function ProxyList({
     )
   }, [locateRequest, rows, virtualized, hover])
 
-  // `/` 聚焦搜索，和日志页、命令面板的习惯一致；输入框里按 `/` 不拦截。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
@@ -307,7 +301,6 @@ export function ProxyList({
 
         {toolbarAction}
 
-        {/* 名称和地址共用节点列，宽屏也需要完整的排序菜单。 */}
         <div className='ms-auto flex items-center gap-1'>
           <Select
             value={sortKey}
@@ -409,7 +402,6 @@ export function ProxyList({
                       label={c.label}
                       active={sortKey === c.sort}
                       dir={sortDir}
-                      // 行首有展开箭头，表头文字对齐到名称上。
                       onClick={() => onSort(c.sort as ProxySortKey)}
                     />
                   </div>

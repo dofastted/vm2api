@@ -1,5 +1,3 @@
-//! Session-scoped state stores (`PreviousResponseStore`, Gemini preset/tool continuation stores, outbound epoch & last message IDs).
-
 use super::{
     Arc, AttemptDraft, BTreeMap, BTreeSet, CollectedFlatResponse, CompactString, DirectivePos,
     DirectiveRole, Duration, FlatBlock, FlatItem, FlatRole, FlatToolDef, FlatUsage,
@@ -28,9 +26,6 @@ struct SessionHomePathEntry {
     updated_at: Instant,
 }
 
-/// Bounded in-memory store of per-session + per-slot home-path unification bindings so
-/// multi-turn and incremental (`previous_response_id`) requests keep identical 2-layer home
-/// mappings and restore responses even when a follow-up delta carries no paths.
 #[derive(Debug, Default)]
 pub struct SessionHomePathStore {
     inner: Mutex<HashMap<String, SessionHomePathEntry>>,
@@ -105,9 +100,6 @@ struct SessionBrandEntry {
     updated_at: Instant,
 }
 
-/// Bounded in-memory store of per-session + per-slot reversible brand aliasing state so
-/// multi-turn conversations and prefix-cache hits keep identical numbered brand aliases and 100%
-/// lossless response restoration.
 #[derive(Debug, Default)]
 pub struct SessionBrandStore {
     inner: Mutex<HashMap<String, SessionBrandEntry>>,
@@ -205,7 +197,6 @@ fn estimate_turn_bytes(
 pub struct CodexResponseOwner {
     pub node_key: CompactString,
     pub account_id: Option<CompactString>,
-    /// The exact ABI2 generation sent on the successful hop. Dedicated slots have no ABI2 account.
     pub kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
 }
 
@@ -213,8 +204,6 @@ pub struct CodexResponseOwner {
 pub struct ResponseMetadata {
     pub api_key_id: CompactString,
     pub root_session_id: Option<CompactString>,
-    /// Root session of a child thread whose own key is `root_session_id`. Continuations that
-    /// drop the child markers restore the child key, `subagent` source and this parent.
     pub subagent_parent: Option<CompactString>,
     pub codex_owner: Option<CodexResponseOwner>,
     pub input_audio: bool,
@@ -286,9 +275,6 @@ impl Default for PreviousResponseStoreState {
 }
 
 impl PreviousResponseStoreState {
-    // Per-session eviction and direct expiry can remove an entry in the middle
-    // of the FIFO. Leaving its id behind both retains memory behind a fresh
-    // head and makes a later insertion of that id inherit the old position.
     fn remove_id(&mut self, id: &str) -> bool {
         if !self.remove_turn(id) {
             return false;
@@ -299,7 +285,6 @@ impl PreviousResponseStoreState {
         true
     }
 
-    // FIFO consumers already popped the id and need no linear scan.
     fn remove_turn(&mut self, id: &str) -> bool {
         let Some(prev) = self.map.remove(id) else {
             return false;
@@ -538,7 +523,6 @@ impl PreviousResponseStore {
             return;
         }
         metadata.root_session_id = metadata.root_session_id.filter(|s| !s.trim().is_empty());
-        // Local WS warmups have no upstream owner but can still contribute audio.
         metadata.input_audio |= items.iter().any(|item| {
             matches!(&item.block, FlatBlock::Media(media) if media.kind == gateway_ir::MediaKind::Audio)
         });
@@ -560,7 +544,6 @@ impl PreviousResponseStore {
         guard.record_metadata(&id, &metadata, now);
         guard.remove_id(&id);
 
-        // A delta following a raw upstream ID is never a complete replay snapshot.
         let Some(estimated_bytes) =
             estimated_bytes.filter(|n| *n <= guard.max_entry_bytes && *n <= guard.max_bytes)
         else {
@@ -649,9 +632,6 @@ impl PreviousResponseStore {
         self.metadata(response_id)?.root_session_id
     }
 
-    /// Returns any `image_generation`/`image_gen` tool `model` values cached on a non-expired
-    /// previous Responses turn so continuation turns that omit `tools` still honor
-    /// `gpt_model_policy.image_tools`.
     pub fn lookup_image_tool_models(&self, response_id: &str) -> Vec<String> {
         let trimmed = response_id.trim();
         if trimmed.is_empty() {
@@ -684,7 +664,6 @@ impl PreviousResponseStore {
         None
     }
 
-    /// Expands `req.passthrough.previous_response_id` in-place if cached in memory.
     pub fn expand_into_request(&self, req: &mut NormalizedFlatRequest) -> bool {
         self.expand_if(req, |_| true)
     }
@@ -723,8 +702,6 @@ impl PreviousResponseStore {
         let Some(mut prev_turn) = prev_turn else {
             return false;
         };
-        // Only the current input uses indices relative to the new turn. Move its
-        // leading messages behind history before after_parse classifies them.
         let offset = prev_turn.items.len();
         let instructions = req
             .passthrough
@@ -747,8 +724,6 @@ impl PreviousResponseStore {
                 DirectivePos::Leading => {}
             }
         }
-        // Only generate=false warmups retain a pending system prompt. An explicit
-        // empty string overrides it just like a replacement prompt.
         let inherited_top_level =
             prev_turn.directives.iter().any(is_leading_system) && instructions.is_none();
         if prev_turn.directives.iter().any(is_leading_system) {
@@ -797,16 +772,12 @@ impl PreviousResponseStore {
         }
         prev_turn.items.append(&mut req.items);
         req.items = prev_turn.items;
-        // Clear `previous_response_id` once materialized into full flat items so cross-protocol
-        // targets (Anthropic / Gemini / Chat) receive the complete conversation without error.
         req.passthrough.previous_response_id = None;
         req.passthrough.responses_prev_expanded = true;
         req.after_parse();
         true
     }
 
-    /// Expands `req.passthrough.previous_response_id` in-place if cached in memory, then
-    /// guarantees `req.after_parse()` invariants are enforced on the resulting request.
     pub fn expand_and_finalize(&self, req: &mut NormalizedFlatRequest) -> bool {
         if self.expand_into_request(req) {
             return true;
@@ -820,8 +791,6 @@ pub(super) fn is_leading_system(dir: &SystemDirective) -> bool {
     dir.position == DirectivePos::Leading && dir.role_hint == DirectiveRole::System
 }
 
-// Completed turns carry input messages only. As in the Responses parser, mark
-// input system messages as developer when sharing a prefix with instructions.
 pub(super) fn response_history_directives(req: &NormalizedFlatRequest) -> Vec<SystemDirective> {
     let has_top = req
         .passthrough
@@ -895,10 +864,6 @@ pub(super) fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks
     }
 }
 
-// ============================================================================
-// Gemini Tool-Continuation Binding Store (`tool_call_id` & `conversation_id`)
-// ============================================================================
-
 pub(super) const GEMINI_TOOL_CONTINUATION_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub(super) const GEMINI_TOOL_CONTINUATION_MAX: usize = 2048;
@@ -922,9 +887,6 @@ pub(super) fn normalize_frozen_gemini_preset(raw: Option<&str>) -> CompactString
     }
 }
 
-/// ACP capabilities (`acp_admission_v1` / `acp_custom_agent_v1`) negotiated with the target
-/// CRAGGemini worker on a session's first zero-mode turn, frozen per `account_id`.
-/// `caps: None` is itself a frozen decision (probe failed / worker declared nothing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiSessionAcp {
     pub account_id: CompactString,
@@ -1003,7 +965,6 @@ impl GeminiSessionPresetInner {
         Some((preset, acp))
     }
 
-    /// Insert/refresh `key`. `acp: None` keeps any ACP decision already frozen on the entry.
     pub(super) fn upsert(
         &mut self,
         key: String,
@@ -1027,13 +988,6 @@ impl GeminiSessionPresetInner {
     }
 }
 
-/// Per-session frozen CRAGGemini prompt preset (`"official_full"` vs `"zero"`).
-/// Turn 1 freezes the active global preset so in-flight sessions keep their original mode
-/// across multi-turn chats & tool continuations when the operator toggles the global mode,
-/// while brand-new sessions pick up the latest global mode. The worker ACP capabilities
-/// negotiated on the first zero-mode turn are frozen alongside ([`GeminiSessionAcp`]), so a
-/// session never switches onto / off the custom agent mid-conversation when a later probe
-/// succeeds, fails or the worker's capabilities change.
 #[derive(Default)]
 pub struct GeminiSessionPresetStore {
     pub(super) inner: Mutex<GeminiSessionPresetInner>,
@@ -1044,7 +998,6 @@ impl GeminiSessionPresetStore {
         Self::default()
     }
 
-    /// Resolve a previously frozen preset for `(session_key, conv_id)` or freeze `default_preset`.
     pub fn resolve_or_freeze(
         &self,
         session_key: Option<&str>,
@@ -1081,9 +1034,6 @@ impl GeminiSessionPresetStore {
         chosen
     }
 
-    /// ACP decision frozen for `(session_key, conv_id)` on `account_id`, if any. The outer
-    /// `None` means "not frozen yet" (negotiate with the worker); a session that moved to a
-    /// different account/worker is treated as not frozen.
     pub fn frozen_acp(
         &self,
         session_key: Option<&str>,
@@ -1101,8 +1051,6 @@ impl GeminiSessionPresetStore {
             .map(|acp| acp.caps)
     }
 
-    /// Freeze the first negotiated ACP decision for `(session_key, conv_id)` on `account_id`
-    /// (first writer wins for the same account) and return the decision the session must use.
     pub fn freeze_acp(
         &self,
         session_key: Option<&str>,
@@ -1139,12 +1087,10 @@ impl GeminiSessionPresetStore {
         frozen.caps
     }
 
-    /// Mirror a turn's frozen preset onto a newly reported upstream `conversation_id`.
     pub fn remember_conv_id(&self, conv_id: &str, preset: Option<&str>) {
         self.remember_conv_id_with_acp(conv_id, preset, None);
     }
 
-    /// Mirror a turn's frozen preset and ACP decision onto an upstream `conversation_id`.
     pub fn remember_conv_id_with_acp(
         &self,
         conv_id: &str,
@@ -1168,10 +1114,6 @@ impl GeminiSessionPresetStore {
     }
 }
 
-/// Sticky tool-continuation binding recorded when CRAGGemini emits tool call(s)
-/// with `awaiting_tool_results: true`. Lets subsequent zero-token local tool-drain
-/// turns reuse the exact account/conversation and fold back into `parent_request_id`
-/// (SSOT parity with `src/lib/gemini/scheduler.mjs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiToolContinuationEntry {
     pub account_id: CompactString,
@@ -1179,8 +1121,6 @@ pub struct GeminiToolContinuationEntry {
     pub session_id: Option<CompactString>,
     pub parent_request_id: String,
     pub pending_tool_calls: Vec<GeminiObservedToolCall>,
-    /// Calls this live conversation already received results for. Some proxies merge those
-    /// earlier results into the next batch, which CRAGGemini accepts.
     pub resolved_call_ids: Arc<HashSet<String>>,
     pub updated_at: Instant,
 }
@@ -1464,10 +1404,6 @@ impl GeminiToolContinuationStore {
     }
 }
 
-/// Extracts trailing tool-result call IDs (after the last assistant/model turn) across all
-/// 4 client wire protocols, plus `trailing_result_count` (> 0 even when a Gemini
-/// `functionResponse` omits an explicit `id` so `by_conv_id` fallback still activates and
-/// gateway-side ID restoration can verify the raw inbound batch size).
 pub(super) fn extract_trailing_tool_result_call_ids(
     proto: WireProtocol,
     body: &Value,
@@ -1600,7 +1536,6 @@ pub(super) fn extract_trailing_tool_result_call_ids(
 
 const CC_USER_INTERJECTION_MARKER: &str = "The user sent a new message while you were working";
 
-// Clients re-attach their own wrapper blocks to every retry; counting them would disable the breaker.
 fn is_new_user_text(text: &str) -> bool {
     text.contains(CC_USER_INTERJECTION_MARKER)
         || !gateway_risk::strip_sdk_wrapper_boilerplate(text).is_empty()
@@ -1682,20 +1617,6 @@ pub(super) fn gemini_tool_names_match(candidate: &str, pending: &str) -> bool {
             == gateway_proto::wire::gemini::strip_gemini_tool_transport_prefixes(p)
 }
 
-/// Restores exact upstream CRAGGemini `call_id`s onto id-less trailing Gemini tool calls
-/// and tool results when a client (e.g. New API / Google GenAI Go SDK) strips `functionCall.id`
-/// and `functionResponse.id` on continuation turns.
-///
-/// Strictly fail-open (leaves `draft` untouched) unless ALL invariants hold:
-/// - `inbound_continuation_call_ids` is empty (never masks partial-ID malformed batches),
-/// - `trailing_result_count == binding.pending_tool_calls.len()` (never masks missing/extra
-///   results or `flush_unpaired_calls` synthetic error stubs),
-/// - every `pending_tool_call` carries a unique, non-empty, non-synthetic `raw_call_id` whose
-///   `draft.id_map.to_upstream_tool_id` mapping is identity,
-/// - every trailing `ToolResult` in `draft` is id-less or carries a synthetic `call_auto_*` ID,
-/// - trailing `ToolResult`s (and their paired preceding `Assistant` `ToolCall`s, when synthetic)
-///   match `binding.pending_tool_calls` 1:1 by tool name (FIFO for duplicate names, preserving
-///   exact `call_auto_*` pairing across reordered results).
 pub(crate) fn restore_gemini_idless_continuation_call_ids(
     draft: &mut AttemptDraft,
     binding: &GeminiToolContinuationEntry,
@@ -1937,9 +1858,6 @@ fn tool_call_has_id(tc: &GeminiObservedToolCall, id: &str) -> bool {
     tc.call_id.trim() == id || tc.raw_call_id.as_deref().map(str::trim) == Some(id)
 }
 
-/// Verifies whether an inbound trailing tool-result batch actually matches a
-/// candidate `by_conv_id` continuation entry so unrelated tabs/branches sharing
-/// the same `X-Session-Id` never bind to or fold into another turn's pending tools.
 pub(super) fn continuation_binding_matches_inbound(
     binding: &GeminiToolContinuationEntry,
     continuation_call_ids: &[String],
@@ -2595,10 +2513,6 @@ fn validate_flat_items_tool_history(items: &[FlatItem]) -> DraftToolHistoryValid
     }
 }
 
-/// Validates both raw inbound JSON (before `gateway-ir` `invariants.rs` repairs
-/// missing/orphan tool results!) and post-expansion / post-sanitizer `AttemptDraft`
-/// items so reactive 400 retry and branch isolation never mask genuinely broken
-/// client tool histories or unresolved `previous_response_id` references.
 pub(crate) fn validate_gemini_tool_history_strictly_paired(
     inbound_proto: WireProtocol,
     raw_body: Option<&Value>,
@@ -2643,10 +2557,6 @@ pub(crate) fn validate_gemini_tool_history_strictly_paired(
         DraftToolHistoryValidation::CleanNoTools
     }
 }
-
-// ============================================================================
-// Gemini Conversation Lineage Store (Stateful Branch Isolation & Continuity)
-// ============================================================================
 
 pub(super) const GEMINI_CONVERSATION_LINEAGE_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -2693,10 +2603,6 @@ fn hash_len_prefixed(hasher: &mut sha2::Sha256, tag: &str, data: &str) {
     hasher.update(b";");
 }
 
-/// Computes a canonical SHA-256 digest over contiguous role-merged non-thinking
-/// substantive blocks (`Text`, `ToolCall`, `ToolResult`, `Media`, `InlineToolOp`)
-/// so Turn N's settled head digest matches Turn N+1's `items[..=last_assistant_idx]`
-/// prefix digest even when clients drop `Thinking` blocks or re-serialize JSON keys.
 pub(crate) fn compute_gemini_items_lineage_digest(items: &[FlatItem]) -> Option<String> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -2842,8 +2748,6 @@ pub(crate) fn compute_gemini_prefix_through_last_assistant_digest(
     compute_gemini_items_lineage_digest(&items[..=last_assistant_idx])
 }
 
-/// Derives a deterministic isolated branch `conversation_id` (`cs_<24hex>`) that
-/// satisfies `is_valid_gemini_conversation_id` without resetting shared `base_conv_id`.
 pub(crate) fn derive_branched_gemini_conversation_id(
     base_conv_id: &str,
     branch_seed: &str,
@@ -2861,9 +2765,6 @@ pub(crate) fn derive_branched_gemini_conversation_id(
     format!("cs_{}", &digest[..24])
 }
 
-/// Derives a deterministic `call_<32hex>` ID scoped to an isolated branch `conversation_id`
-/// so cold-seeded trailing tool batches never collide with a suspended sibling conversation's
-/// `call_id` ownership table on the same CRAGGemini account.
 pub(crate) fn derive_isolated_branch_tool_call_id(
     branch_conv_id: &str,
     orig_call_id: &str,
@@ -2878,12 +2779,6 @@ pub(crate) fn derive_isolated_branch_tool_call_id(
     format!("call_{}", &digest[..32])
 }
 
-/// Rewrites ONLY the trailing 1:1-paired `(Assistant ToolCall <-> User ToolResult)` batch
-/// onto `branch_conv_id`-scoped `call_<32hex>` IDs without touching `draft.id_map`, so newly
-/// emitted `functionCall`s in the branch response keep normal client-ID mapping.
-///
-/// Strictly fail-open (returns `0` and leaves `draft` untouched) unless the trailing batch
-/// forms an exact bijection of unique, non-empty, non-synthetic call IDs.
 pub(crate) fn isolate_trailing_branch_tool_call_ids(
     draft: &mut AttemptDraft,
     branch_conv_id: &str,
@@ -3643,7 +3538,6 @@ pub(super) fn evaluate_gemini_tool_continuation(
         .and_then(|m| m.provider_model_version.as_deref())
         .is_some_and(|s| !s.trim().is_empty());
 
-    // Exact SSOT parity with `src/lib/gemini/scheduler.mjs:6562-6575` (#2435 included).
     let is_local_tool_drain = effective_binding
         .as_ref()
         .is_some_and(|b| b.account_id.as_str() == account_id)
@@ -3804,20 +3698,6 @@ pub(super) fn finalize_gemini_tool_continuation(
     plan.action
 }
 
-// ============================================================================
-// Upstream Stream Abstraction & Non-Streaming JSON -> FlatStreamEvent Bridge
-// ============================================================================
-
-/// Compute the stable monotonic outbound session epoch generation for an acquired lease.
-///
-/// `scheduler-core` treats `reset_generation` as a one-shot watermark signal (`> 0` on the
-/// first attempt after a fault/reset unbind, then `0` once committed at `sticky_generation`),
-/// while `sticky_generation` stays monotonically pinned across all settled turns on the new
-/// slot. Deriving the outbound epoch generation from
-/// `sticky_generation.saturating_sub(1).max(reset_generation)` keeps `outbound_epoch` and
-/// `X-Claude-Code-Session-Id` identical across `B1`, `B2`, and auxiliary follow-ups on the
-/// switched slot, while keeping `0` on fresh `gen=1` sessions and bumping cleanly on every
-/// switch or reset.
 pub(super) fn resolve_stable_outbound_epoch_generation(
     sticky_generation: u64,
     reset_generation: u64,
@@ -3950,13 +3830,6 @@ impl GeminiSystemPrefixAffinityInner {
     }
 }
 
-/// Bounded in-memory affinity ledger mapping `(api_key_id, canonical_model, system_prefix_fp)`
-/// to the most recently committed Gemini scheduler `session_id`.
-///
-/// Used as a secondary `legacy_session_id` sticky hint for rolling-window or varied-first-user
-/// Gemini traffic that shares a long static `systemInstruction` (>= 2048 chars) without an
-/// explicit caller session ID. Keeping distinct primary `session_id`s preserves concurrent
-/// `SessionGate` parallelism while steering requests onto the warm Gemini account.
 pub struct GeminiSystemPrefixAffinityStore {
     inner: Mutex<GeminiSystemPrefixAffinityInner>,
     ttl: Duration,
@@ -4055,8 +3928,6 @@ const TOOL_CONTINUATION_BREAKER_WINDOW: Duration = Duration::from_secs(5 * 60);
 const TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD: u32 = 2;
 const MAX_TOOL_CONTINUATION_BREAKER_SESSIONS: usize = 4_096;
 
-/// Why a client tool-continuation request (`messages` ending in `tool_result`) was short-circuited
-/// locally before reaching CRAG / Anthropic.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolContinuationBlockReason {
     NonResumableToolId { tool_use_id: String },
@@ -4103,10 +3974,6 @@ impl Default for NonResumableToolContinuationState {
     }
 }
 
-/// True when a `tool_use_id` carries enough random entropy (e.g. Anthropic `toolu_01...`,
-/// OpenAI `call_<random24>`, UUIDs) that it will not collide across unrelated users sharing
-/// the same relay API key. Short or sequential IDs (`call_1`, `toolu_1`, `tool_call_0001`)
-/// return `false` and are therefore scoped to `(api_key_id, session_scope)`.
 fn is_high_entropy_tool_id(id: &str) -> bool {
     if id.len() < 16 {
         return false;
@@ -4143,8 +4010,6 @@ fn scoped_tool_id_key(
     if is_high_entropy_tool_id(id) {
         return Some(format!("{tenant}\0{id}"));
     }
-    // Short / deterministic IDs (`call_1`, `toolu_1`) MUST be bound to a session scope so
-    // unrelated users sharing a multi-user relay API key never block each other's tool calls.
     let scope = session_scope.map(str::trim).filter(|s| !s.is_empty())?;
     Some(format!("{tenant}\0s:{scope}\0{id}"))
 }
@@ -4215,9 +4080,6 @@ impl NonResumableToolContinuationState {
     }
 }
 
-/// Bounded in-memory circuit-breaker stopping client tool-continuation retry loops after an
-/// upstream Claude refusal or a `"provider stop did not authorize tool continuation"`
-/// HTTP 400 (Cloudify audit: 16/16 occurrences hit confirmed banned accounts).
 #[derive(Debug, Default)]
 pub struct NonResumableToolContinuationStore {
     inner: parking_lot::Mutex<NonResumableToolContinuationState>,
@@ -4246,10 +4108,6 @@ impl NonResumableToolContinuationStore {
         }
     }
 
-    /// Proactively records `tool_use` IDs emitted by a refused Claude turn.
-    /// High-entropy IDs are scoped to `api_key_id`; short/deterministic IDs (`call_1`, `toolu_1`)
-    /// are scoped to `(api_key_id, session_scope)` so shared multi-user relay API keys never
-    /// collide across users.
     pub fn record_non_resumable_tool_ids<I, S>(
         &self,
         api_key_id: &str,
@@ -4275,11 +4133,6 @@ impl NonResumableToolContinuationStore {
         }
     }
 
-    /// Reactively records a `"provider stop did not authorize tool continuation"` HTTP 400:
-    /// immediately blocks all trailing `tool_use_id`s from this request (scoped to `api_key_id`,
-    /// plus `session_scope` for short/deterministic IDs) and tracks per-session strikes (opening
-    /// a 5-minute session tool-continuation circuit breaker on the 2nd strike). Returns `true`
-    /// when the session-level breaker is now open.
     pub fn record_unauthorized_continuation_400(
         &self,
         api_key_id: &str,
@@ -4330,9 +4183,6 @@ impl NonResumableToolContinuationStore {
         false
     }
 
-    /// Checks whether an inbound Claude tool-continuation request (`has_trailing_tool_results`)
-    /// must be rejected locally before reaching CRAG / Anthropic. Letting a request through uses
-    /// up one grace of every recorded ID it carries, under the same lock.
     pub fn check_blocked(
         &self,
         api_key_id: &str,
@@ -4374,7 +4224,6 @@ impl NonResumableToolContinuationStore {
     }
 }
 
-/// Scopes the tool-continuation circuit breaker to `(api_key_id, session_id)` without Device ID.
 pub(crate) fn tool_continuation_session_scope(
     api_key_id: &str,
     effective_pre_session_id: Option<&str>,
@@ -4392,8 +4241,6 @@ pub(crate) fn tool_continuation_session_scope(
     }
 }
 
-/// True when an upstream HTTP 4xx error indicates a non-authorized tool continuation
-/// (e.g. CRAG `crag-runtime/src/runtime/tools.rs:1058` `"provider stop did not authorize tool continuation"`).
 pub(crate) fn is_unauthorized_tool_continuation_error(
     status: u16,
     code: Option<&str>,
@@ -4415,7 +4262,6 @@ pub(crate) fn is_unauthorized_tool_continuation_error(
         || (lower.contains("tool") && lower.contains("not resumable"))
 }
 
-/// True when a Claude turn ended in a refusal; upstream accepts `tool_result` after any other stop.
 pub(crate) fn stop_reason_denies_tool_continuation(
     stop_reason: Option<&str>,
     ended_as_refusal: bool,
@@ -4451,7 +4297,6 @@ mod non_resumable_tool_continuation_tests {
             4,
         );
 
-        // Only a refusal denies continuation; normal stops and truncation never do.
         assert!(!stop_reason_denies_tool_continuation(
             Some("tool_use"),
             false
@@ -4478,7 +4323,6 @@ mod non_resumable_tool_continuation_tests {
         }
         assert!(stop_reason_denies_tool_continuation(Some("tool_use"), true));
 
-        // Exact CRAG error classifier.
         assert!(is_unauthorized_tool_continuation_error(
             400,
             Some("invalid_request_error"),
@@ -4495,9 +4339,6 @@ mod non_resumable_tool_continuation_tests {
             "messages.0.content: field required"
         ));
 
-        // Proactive capture blocks immediate retry with a short/deterministic tool_use_id ONLY
-        // for the same `(api_key_id, session_scope)` — unrelated users sharing a multi-user relay
-        // API key (`key1` with `sess2`) must NOT be blocked by `sess1`'s refused `"call_1"`.
         store.record_non_resumable_tool_ids("key1", Some("key1:sess1"), 0, ["call_1"]);
         assert_eq!(
             store.check_blocked("key1", Some("key1:sess1"), &["call_1".to_owned()]),
@@ -4520,7 +4361,6 @@ mod non_resumable_tool_continuation_tests {
             None
         );
 
-        // Short/deterministic IDs without a session scope must NEVER poison an API key globally.
         store.record_non_resumable_tool_ids("key1", None, 0, ["call_9"]);
         assert_eq!(
             store.check_blocked("key1", None, &["call_9".to_owned()]),
@@ -4531,8 +4371,6 @@ mod non_resumable_tool_continuation_tests {
             None
         );
 
-        // High-entropy random tool IDs block retries on the same API key even without session scope,
-        // while staying strictly isolated from other API keys.
         let high_entropy_id = "toolu_01AbCdEfGhIjKlMnOpQrSt";
         store.record_non_resumable_tool_ids("key1", None, 0, [high_entropy_id]);
         assert_eq!(
@@ -4552,7 +4390,6 @@ mod non_resumable_tool_continuation_tests {
             None
         );
 
-        // Reactive 400: 1st strike blocks those tool_use_ids immediately; 2nd strike opens session breaker.
         assert!(!store.record_unauthorized_continuation_400(
             "key1",
             Some("key1:sess_spam"),
@@ -4587,7 +4424,6 @@ mod non_resumable_tool_continuation_tests {
             Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec })
                 if retry_after_sec >= 1
         ));
-        // Other API key with same session ID is isolated.
         assert_eq!(
             store.check_blocked(
                 "key2",
@@ -4597,7 +4433,6 @@ mod non_resumable_tool_continuation_tests {
             None
         );
 
-        // Capacity bound evicts oldest tool_use_ids cleanly.
         for i in 0..12 {
             store.record_non_resumable_tool_ids(
                 "key1",
@@ -4822,14 +4657,12 @@ mod gemini_system_prefix_affinity_tests {
         assert_eq!(store.lookup("key_2", "gemini-4-carbon", "fp_a"), None);
         assert_eq!(store.lookup("key_1", "gemini-4-neon", "fp_a"), None);
 
-        // Overwriting advances to the latest warm session ID without inflating capacity.
         store.record("key_1", "gemini-4-carbon", "fp_a", "sess_2");
         assert_eq!(
             store.lookup("key_1", "gemini-4-carbon", "fp_a").as_deref(),
             Some("sess_2")
         );
 
-        // Exceeding max_entries (2) evicts the oldest entry.
         store.record("key_1", "gemini-4-carbon", "fp_b", "sess_b");
         store.record("key_1", "gemini-4-carbon", "fp_c", "sess_c");
         assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
@@ -4905,7 +4738,6 @@ mod prev_response_store_memory_tests {
         let sess_a = Some(CompactString::from("sess-a"));
         let sess_b = Some(CompactString::from("sess-b"));
 
-        // 4 turns in sess-a must only retain the newest 2 turns (breaking O(T^2) hoarding).
         for idx in 1..=4 {
             store.record_with_session(
                 format!("resp_a_{idx}"),
@@ -4919,7 +4751,6 @@ mod prev_response_store_memory_tests {
         assert!(store.contains_fresh("resp_a_3"));
         assert!(store.contains_fresh("resp_a_4"));
 
-        // Oversized single entry must be rejected without evicting existing sessions.
         store.record_with_session(
             "resp_giant",
             Vec::new(),
@@ -4929,7 +4760,6 @@ mod prev_response_store_memory_tests {
         assert!(!store.contains_fresh("resp_giant"));
         assert!(store.contains_fresh("resp_a_4"));
 
-        // Filling past max_bytes evicts oldest entries globally and keeps total_bytes <= max_bytes.
         for idx in 1..=8 {
             store.record_with_session(
                 format!("resp_b_{idx}"),
@@ -4968,7 +4798,6 @@ mod prev_response_store_memory_tests {
         );
         let bytes_before = store.total_bytes();
 
-        // Turn exceeding `max_entry_bytes` drops full items but keeps lightweight id -> root_session_id.
         let seed_turn = parse_responses(json!({
             "model": "gpt-5.4",
             "instructions": "keep sticky",
@@ -4990,7 +4819,6 @@ mod prev_response_store_memory_tests {
         assert!(store.contains_fresh("resp_normal"));
         assert_eq!(store.total_bytes(), bytes_before);
 
-        // Expansion failure matches missing/expired behavior: previous_response_id stays intact.
         let mut req_oversized = parse_responses(json!({
             "model": "gpt-5.4",
             "previous_response_id": "resp_oversized_1",
@@ -5011,7 +4839,6 @@ mod prev_response_store_memory_tests {
         assert_eq!(req_oversized.items.len(), req_missing.items.len());
         assert_eq!(req_oversized.directives.len(), req_missing.directives.len());
 
-        // Chained oversized turns collapse back to the same root session.
         let chained_root = store.lookup_session_root("resp_oversized_1");
         store.record_with_session(
             "resp_oversized_2",
@@ -5024,8 +4851,6 @@ mod prev_response_store_memory_tests {
             Some("sess-sticky")
         );
 
-        // Overwriting an existing normal turn with an oversized turn evicts its stale payload
-        // while keeping the updated lightweight root_session_id mapping.
         store.record_with_session(
             "resp_normal",
             Vec::new(),
@@ -5040,7 +4865,6 @@ mod prev_response_store_memory_tests {
         );
         assert_eq!(store.total_bytes(), 0);
 
-        // Lightweight session_roots table itself stays bounded by max_items (4).
         for idx in 1..=6 {
             store.record_with_session(
                 format!("resp_over_cap_{idx}"),
@@ -5055,7 +4879,6 @@ mod prev_response_store_memory_tests {
             Some("sess-cap-6")
         );
 
-        // Expired lightweight session_root entries are cleaned up by prune_expired / lookup.
         if let Some(expired_at) =
             Instant::now().checked_sub(PREV_RESPONSE_TTL + Duration::from_secs(1))
         {
