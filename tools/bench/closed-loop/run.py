@@ -40,8 +40,9 @@ return cjson.encode(result)
 
 
 def docker(*args, data=None):
-    return subprocess.run(["docker", *args], input=data, text=True, stdout=subprocess.PIPE,
-                          check=True, timeout=60).stdout.strip()
+    return subprocess.run(
+        ["docker", *args], input=data, text=True, stdout=subprocess.PIPE, check=True, timeout=60
+    ).stdout.strip()
 
 
 def start(stack, *args):
@@ -73,8 +74,19 @@ class Lab:
         self.redis = {}
         for port, policy in [("6379", "volatile-lru"), ("6380", "noeviction")]:
             durability = ["--appendonly", "yes", "--appendfsync", "always"] if port == "6380" else []
-            self.redis[port] = start(stack, net, "redis:8-alpine", "redis-server", "--port", port,
-                                     "--save", "", "--maxmemory-policy", policy, *durability)
+            self.redis[port] = start(
+                stack,
+                net,
+                "redis:8-alpine",
+                "redis-server",
+                "--port",
+                port,
+                "--save",
+                "",
+                "--maxmemory-policy",
+                policy,
+                *durability,
+            )
         args = [net, "-v", f"{HERE}:/suite:ro", "--entrypoint", "sleep"]
         if binary:
             args.extend(["-v", f"{binary.resolve(strict=True)}:/gateway:ro"])
@@ -86,13 +98,19 @@ class Lab:
                 self.identity = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
         gateway = start(stack, *args, image_id, "infinity")
         until = time.monotonic() + 15
-        while subprocess.call(["docker", "exec", self.pg, "pg_isready", "-qh", "localhost", "-U", "postgres"], timeout=3):
+        while subprocess.call(
+            ["docker", "exec", self.pg, "pg_isready", "-qh", "localhost", "-U", "postgres"], timeout=3
+        ):
             if time.monotonic() >= until:
                 raise TimeoutError("PostgreSQL startup")
             time.sleep(0.1)
         binary_path = "/gateway" if binary else "/opt/vm2api/image-bin/kin-gateway"
-        self.proc = subprocess.Popen(["docker", "exec", "-i", gateway, "python3", "-B", "/suite/lab.py", binary_path],
-                                     text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.proc = subprocess.Popen(
+            ["docker", "exec", "-i", gateway, "python3", "-B", "/suite/lab.py", binary_path],
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
         if not read(self.proc)["schema"]:
             raise RuntimeError("gateway schema unavailable")
         self.sql((HERE / "seed.sql").read_text())
@@ -169,8 +187,11 @@ def main():
             if case == "claude-tool":
                 tool = row["client"].get("tool")
             label = "FAIL" if row["errors"] else "PASS"
-            print(f"{label} {case} HTTP {row['status']} upstream={row['calls']} usage={len(row['usage'])} "
-                  f"ops={len(row['ops'])} debits={row['debit']['debited']} USD={row['debit']['cost']/1e9:.9f}", flush=True)
+            print(
+                f"{label} {case} HTTP {row['status']} upstream={row['calls']} usage={len(row['usage'])} "
+                f"ops={len(row['ops'])} debits={row['debit']['debited']} USD={row['debit']['cost'] / 1e9:.9f}",
+                flush=True,
+            )
             if row["errors"]:
                 print("  " + "\n  ".join(row["errors"] + [row["replay"]]), flush=True)
         lab.close()
@@ -178,8 +199,14 @@ def main():
     passed = sum(not row["errors"] for row in rows)
     print(f"{passed}/{len(rows)} passed in {elapsed}s")
     if args.report:
-        report = dict(target=target_args[-1], identity=lab.identity, passed=passed, seconds=elapsed,
-                      cost_unit="0.000000001 USD", results=rows)
+        report = dict(
+            target=target_args[-1],
+            identity=lab.identity,
+            passed=passed,
+            seconds=elapsed,
+            cost_unit="0.000000001 USD",
+            results=rows,
+        )
         args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return int(passed != len(rows))
 

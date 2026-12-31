@@ -26,11 +26,22 @@ class GateTests(unittest.TestCase):
             self.assertTrue(any("client.text" in error for error in errors))
 
     def test_drain_rejects_each_residual_and_epoch_drift(self):
-        state = {"epochs": {"board": "one"}, "holds": [], "releases": 0, "reservations": 0,
-                 "6379": {}, "6380": {"board:epoch": ["string", "one"]}}
+        state = {
+            "epochs": {"board": "one"},
+            "holds": [],
+            "releases": 0,
+            "reservations": 0,
+            "6379": {},
+            "6380": {"board:epoch": ["string", "one"]},
+        }
         self.assertEqual(check_state(state), [])
-        for key, value in [("holds", ["stale"]), ("releases", 1), ("reservations", 1),
-                           ("epochs", {"board": "two"}), ("6379", {"loop:live:inflight": ["zset", 1]})]:
+        for key, value in [
+            ("holds", ["stale"]),
+            ("releases", 1),
+            ("reservations", 1),
+            ("epochs", {"board": "two"}),
+            ("6379", {"loop:live:inflight": ["zset", 1]}),
+        ]:
             self.assertTrue(check_state({**state, key: value}), key)
         for key in ("queue:n:slot", "owners", "loop:conc:slot", "loop:live:sess:owners"):
             self.assertTrue(check_state({**state, "6380": {**state["6380"], key: ["hash", 1]}}), key)

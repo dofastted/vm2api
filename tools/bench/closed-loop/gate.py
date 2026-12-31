@@ -6,9 +6,11 @@ from lab import BUSY, CONNECTED
 
 def expected_usage(case):
     platform = CASES[case][0]
-    regular = {"anthropic": 120 * 3000 + 40 * 15000,
-               "openai": 120 * 1750 + 40 * 14000,
-               "gemini": 120 * 1250 + 40 * 10000}
+    regular = {
+        "anthropic": 120 * 3000 + 40 * 15000,
+        "openai": 120 * 1750 + 40 * 14000,
+        "gemini": 120 * 1250 + 40 * 10000,
+    }
     cost = regular[platform]
     read = write = long_write = 0
     inputs = 120
@@ -22,9 +24,16 @@ def expected_usage(case):
         read, write = 40, 64
         inputs -= read + write
         cost = (inputs + 16 * 5 // 4 + 48 * 5 // 2) * 1750 + read * 175 + 40 * 14000
-    return dict(input_tokens=inputs, output_tokens=40, cache_read_tokens=read, cache_creation_tokens=write,
-                cache_creation_5m_tokens=write if case == "claude-short" else 0,
-                cache_creation_1h_tokens=long_write, total=cost, cost=cost)
+    return dict(
+        input_tokens=inputs,
+        output_tokens=40,
+        cache_read_tokens=read,
+        cache_creation_tokens=write,
+        cache_creation_5m_tokens=write if case == "claude-short" else 0,
+        cache_creation_1h_tokens=long_write,
+        total=cost,
+        cost=cost,
+    )
 
 
 def expected_response(case):
@@ -68,7 +77,7 @@ def events(raw):
 
 
 def text_of(message):
-    block, = message["content"]
+    (block,) = message["content"]
     return block["text"]
 
 
@@ -78,9 +87,9 @@ def decode(platform, stream, raw):
         if platform == "anthropic":
             return {"text": text_of(data), "stop": data["stop_reason"]}
         if platform == "openai":
-            message, = data["output"]
+            (message,) = data["output"]
             return {"text": text_of(message), "stop": data["status"]}
-        candidate, = data["candidates"]
+        (candidate,) = data["candidates"]
         return {"text": "".join(p["text"] for p in candidate["content"]["parts"]), "stop": candidate["finishReason"]}
     frames = list(events(raw))
     if not frames:
@@ -88,17 +97,27 @@ def decode(platform, stream, raw):
     if platform == "gemini":
         parts = []
         for i, frame in enumerate(frames):
-            candidate, = frame["candidates"]
+            (candidate,) = frame["candidates"]
             if candidate.get("index", 0) != 0 or ("finishReason" in candidate and i != len(frames) - 1):
                 raise ValueError("invalid candidate index or early finish")
             parts.extend(p["text"] for p in candidate["content"]["parts"])
         return {"text": "".join(parts), "stop": candidate["finishReason"]}
     types = [f["type"] for f in frames]
     if platform == "openai":
-        expected = ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added",
-                    "response.output_text.delta", "response.output_text.done", "response.content_part.done",
-                    "response.output_item.done", "response.completed"]
-        compact = [t for i, t in enumerate(types) if not (i and t == "response.output_text.delta" and t == types[i - 1])]
+        expected = [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+        compact = [
+            t for i, t in enumerate(types) if not (i and t == "response.output_text.delta" and t == types[i - 1])
+        ]
         if compact != expected or [f["sequence_number"] for f in frames] != list(range(len(frames))):
             raise ValueError(f"Responses event order {types}")
         text = "".join(f["delta"] for f in frames if f["type"] == "response.output_text.delta")
@@ -106,10 +125,13 @@ def decode(platform, stream, raw):
         if text != frames[-4]["text"] or text != text_of(terminal["output"][0]):
             raise ValueError("Responses delta and final output disagree")
         return {"text": text, "stop": terminal["status"]}
-    if (len(types) < 6 or types[:2] != ["message_start", "content_block_start"]
-            or any(t != "content_block_delta" for t in types[2:-3])
-            or types[-3:] != ["content_block_stop", "message_delta", "message_stop"]
-            or any(f["index"] != 0 for f in frames[1:-2])):
+    if (
+        len(types) < 6
+        or types[:2] != ["message_start", "content_block_start"]
+        or any(t != "content_block_delta" for t in types[2:-3])
+        or types[-3:] != ["content_block_stop", "message_delta", "message_stop"]
+        or any(f["index"] != 0 for f in frames[1:-2])
+    ):
         raise ValueError(f"Messages event order {types}")
     block = frames[1]["content_block"]
     deltas = [f["delta"] for f in frames[2:-3]]
@@ -122,9 +144,13 @@ def decode(platform, stream, raw):
 
 def outbound_checks(case, call):
     platform = CASES[case][0]
-    paths = {"anthropic": "/v1/messages", "openai": "/openai/v1/responses",
-             "gemini": "/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent" if CASES[case][1]
-             else "/gemini/v1beta/models/gemini-2.5-pro:generateContent"}
+    paths = {
+        "anthropic": "/v1/messages",
+        "openai": "/openai/v1/responses",
+        "gemini": "/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+        if CASES[case][1]
+        else "/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+    }
     path = {"claude-short": "/direct/v1/messages", "codex-sse": "/codex/responses"}.get(case, paths[platform])
     errors = compare(path, call["path"].split("?")[0], "upstream.route")
     payload = call["body"]
@@ -136,10 +162,14 @@ def outbound_checks(case, call):
             errors += compare({"path": "/home/demo/中文/项目"}, json.loads(text.split(" JSON ")[1]), "upstream.json")
     elif case == "claude-resume":
         previous, current = payload["messages"][-2:]
-        errors += compare({"id": TOOL["id"], "input": TOOL["input"], "type": "tool_use"},
-                          previous["content"][0], "upstream.tool")
-        errors += compare({"tool_use_id": TOOL["id"], "type": "tool_result", "content": "读取完毕🌙"},
-                          current["content"][0], "upstream.result")
+        errors += compare(
+            {"id": TOOL["id"], "input": TOOL["input"], "type": "tool_use"}, previous["content"][0], "upstream.tool"
+        )
+        errors += compare(
+            {"tool_use_id": TOOL["id"], "type": "tool_result", "content": "读取完毕🌙"},
+            current["content"][0],
+            "upstream.result",
+        )
     elif case == "claude-short":
         control = payload["system"][0]["cache_control"]
         if control != {"type": "ephemeral"}:
@@ -154,8 +184,9 @@ def client_checks(case, result):
     response = result["response"]
     stream = CASES[case][1]
     status = 500 if case == "retry-veto" else 200
-    errors += compare({"status": status, "media": "text/event-stream" if stream else "application/json"},
-                      response, "client")
+    errors += compare(
+        {"status": status, "media": "text/event-stream" if stream else "application/json"}, response, "client"
+    )
     decoded = {}
     try:
         if result["calls"]:
@@ -231,14 +262,33 @@ def reconcile(case, before, record):
         errors += compare([[key, operation]] if paid else [], ops, "PG.settlement")
         board, epoch = next(iter(before["epochs"].items()))
         kind = "codex_vm" if key == "codex" else "claude_vm" if sticky or failed else "api_endpoint"
-        errors += compare({f"{board}:epoch": ["string", epoch], f"{board}:owners": ["hash", 1],
-                           f"{board}:{kind}:{node}": ["hash", 2],
-                           f"loop:conc:slot:key:{key}": ["zset", 1]}, mid["6380"], "state Redis.active")
-        errors += compare({f"loop:live:req:{request_id}": ["string", "present"],
-                           "loop:live:inflight": ["zset", 1]}, mid["6379"], "cache Redis.active")
+        errors += compare(
+            {
+                f"{board}:epoch": ["string", epoch],
+                f"{board}:owners": ["hash", 1],
+                f"{board}:{kind}:{node}": ["hash", 2],
+                f"loop:conc:slot:key:{key}": ["zset", 1],
+            },
+            mid["6380"],
+            "state Redis.active",
+        )
+        errors += compare(
+            {f"loop:live:req:{request_id}": ["string", "present"], "loop:live:inflight": ["zset", 1]},
+            mid["6379"],
+            "cache Redis.active",
+        )
         identity = dict(request_id=request_id, vm_id=node, account_id=account)
-        errors += compare(dict(identity, api_key_id=key, status=500 if failed else 200,
-                               attempt_count=1, error_code="api_error" if failed else None), row, "PG.usage")
+        errors += compare(
+            dict(
+                identity,
+                api_key_id=key,
+                status=500 if failed else 200,
+                attempt_count=1,
+                error_code="api_error" if failed else None,
+            ),
+            row,
+            "PG.usage",
+        )
         if attempts:
             errors += compare(dict(identity, attempt_no=1, upstream_status=200), attempts[0], "PG.attempt")
         recent = after["6379"].get(f"loop:live:recent:req:{request_id}")
@@ -258,13 +308,42 @@ def reconcile(case, before, record):
     for other, counters in before["keys"].items():
         if other != key and after["keys"][other] != counters:
             errors.append(f"unexpected change to PG.api_keys.{other}")
-    errors += compare(dict(requests=paid, debited=paid, cost=usage_expected["cost"] or 0,
-                           input=usage_expected["input_tokens"], output=usage_expected["output_tokens"],
-                           read=usage_expected.get("cache_read_tokens", 0),
-                           write=usage_expected.get("cache_creation_tokens", 0)), delta, "PG.api_keys")
-    evidence = dict(active=active, active_state=mid["6380"], recent=recent, final_state=after["6380"],
-                    epochs=after["epochs"], holds=after["holds"], reservations=after["reservations"],
-                    releases=after["releases"], stats=final["stats"])
-    return dict(case=case, errors=errors, client=decoded, status=result["response"]["status"],
-                panics=result["panics"], calls=len(result["calls"]), usage=usage, attempts=attempts,
-                holds=mid["holds"], ops=ops, debit=delta, sticky=after["sticky"], state=evidence)
+    errors += compare(
+        dict(
+            requests=paid,
+            debited=paid,
+            cost=usage_expected["cost"] or 0,
+            input=usage_expected["input_tokens"],
+            output=usage_expected["output_tokens"],
+            read=usage_expected.get("cache_read_tokens", 0),
+            write=usage_expected.get("cache_creation_tokens", 0),
+        ),
+        delta,
+        "PG.api_keys",
+    )
+    evidence = dict(
+        active=active,
+        active_state=mid["6380"],
+        recent=recent,
+        final_state=after["6380"],
+        epochs=after["epochs"],
+        holds=after["holds"],
+        reservations=after["reservations"],
+        releases=after["releases"],
+        stats=final["stats"],
+    )
+    return dict(
+        case=case,
+        errors=errors,
+        client=decoded,
+        status=result["response"]["status"],
+        panics=result["panics"],
+        calls=len(result["calls"]),
+        usage=usage,
+        attempts=attempts,
+        holds=mid["holds"],
+        ops=ops,
+        debit=delta,
+        sticky=after["sticky"],
+        state=evidence,
+    )
