@@ -1,9 +1,10 @@
 use super::{
     AnyUpstreamDecoder, AttemptDiagnostics, Duration, FailoverRunner, HashMap, HeaderMap, Instant,
-    NodeKey, PendingAttemptFailure, StatusCode, Value, response_stream, stream_tasks,
+    NodeKey, PendingAttemptFailure, StatusCode, UnifiedRawStream, Value, response_stream,
+    stream_tasks,
 };
 use crate::codex_degraded::{CodexTransportKind, extract_codex_header_signals};
-use crate::codex_uds::{CodexCancelOutcome, ResolvedCodexTarget};
+use crate::codex_uds::{CodexBodyStream, CodexCancelOutcome, ResolvedCodexTarget};
 use crate::codex_ws::CodexSessionTransportRecovery;
 use crate::error::UpstreamTransportKind;
 use gateway_ir::PlatformPassthrough;
@@ -179,25 +180,16 @@ impl FailoverRunner {
         fallback: &CodexHttpFallback,
         vm: Option<&gateway_store::VmRuntimeRecord>,
         request_id: &str,
-        stream_error: Option<&str>,
+        response: Option<(&AnyUpstreamDecoder, &mut UnifiedRawStream)>,
     ) -> bool {
         let Some(target) = fallback.kernel_turn.as_ref() else {
             return true;
         };
-        if let Some(code) = stream_error
-            && !matches!(
-                code,
-                "upstream_timeout"
-                    | "upstream_stream_error"
-                    | "upstream_precommit_disconnect"
-                    | "upstream_truncated"
-                    | "upstream_truncated_empty"
-                    | "upstream_empty_stream"
-                    | "truncated_response"
-                    | "upstream_decode_error"
-            )
-        {
-            return true;
+        if let Some((decoder, stream)) = response {
+            if matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.received_terminal_event()) {
+                return true;
+            }
+            *stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(None));
         }
         let outcome = match vm {
             Some(vm) => {

@@ -22,6 +22,7 @@ enum Turn {
     Reset(&'static [&'static str]),
     Trailer(&'static [&'static str], &'static str),
     Hang,
+    Oversize,
     Stall(&'static [&'static str]),
     Complete,
 }
@@ -40,6 +41,15 @@ impl Kernel {
     }
 
     fn with_cancel(turns: Vec<Turn>, status: StatusCode, body: &'static str) -> Self {
+        Self::serve(turns, status, body, false)
+    }
+
+    fn serve(
+        turns: Vec<Turn>,
+        status: StatusCode,
+        body: &'static str,
+        wait_for_close: bool,
+    ) -> Self {
         let root = PathBuf::from("/tmp").join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&root).unwrap();
         let sock = root.join("codex.sock");
@@ -49,9 +59,14 @@ impl Kernel {
         let cancels = Arc::new(AtomicUsize::new(0));
         let (seen, cancelled) = (Arc::clone(&transports), Arc::clone(&cancels));
         let server = tokio::spawn(async move {
+            let closed = Arc::new(tokio::sync::Notify::new());
+            let mut first = Some(closed.clone());
             while let Ok((stream, _)) = listener.accept().await {
                 let (turns, seen, cancelled) = (turns.clone(), seen.clone(), cancelled.clone());
+                let on_close = first.take();
+                let wait = closed.clone();
                 let service = service_fn(move |req: Request<Incoming>| {
+                    let wait = wait.clone();
                     let (turns, seen, cancelled) = (turns.clone(), seen.clone(), cancelled.clone());
                     async move {
                         let path = req.uri().path().to_owned();
@@ -63,6 +78,9 @@ impl Kernel {
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         if path == "/internal/v1/cancel" {
                             cancelled.fetch_add(1, Ordering::SeqCst);
+                            if wait_for_close {
+                                wait.notified().await;
+                            }
                             return Ok(full(status, body));
                         }
                         if !path.ends_with("/responses") {
@@ -98,6 +116,9 @@ impl Kernel {
                     let _ = hyper_http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
+                    if let Some(closed) = on_close {
+                        closed.notify_one();
+                    }
                 });
             }
         });
@@ -154,6 +175,7 @@ fn respond(turn: Turn, negotiated: bool) -> Response<MockBody> {
             (frames, false, false)
         }
         Turn::Trailer(frames, _) | Turn::Reset(frames) => (frames, true, false),
+        Turn::Oversize => (&[CREATED], false, true),
         Turn::Stall(frames) => (frames, false, true),
         Turn::Complete => (&[CREATED, TEXT, COMPLETED], false, false),
     };
@@ -162,6 +184,14 @@ fn respond(turn: Turn, negotiated: bool) -> Response<MockBody> {
         for frame in frames {
             let frame = Frame::data(Bytes::from_static(frame.as_bytes()));
             let _ = tx.send(Ok(frame)).await;
+        }
+        if matches!(turn, Turn::Oversize) {
+            let block = Bytes::from(format!(":{}\n\n", "x".repeat(65533)));
+            for _ in 0..512 {
+                if tx.send(Ok(Frame::data(block.clone()))).await.is_err() {
+                    return;
+                }
+            }
         }
         if reset {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -468,6 +498,99 @@ async fn keepalive_deadline_before_the_idle_timeout_counts_as_a_stall() {
         kernel.transports(),
         ["prefer_websocket", "prefer_websocket", "http", "http"]
     );
+}
+
+#[tokio::test]
+async fn codex_cancel_oversize_while_kernel_still_open() {
+    check_cancel_failure(
+        Turn::Oversize,
+        false,
+        30_000,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_cancel_local_tool_mismatch_while_kernel_still_open() {
+    const FRAMES: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_a\",\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"echo\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_a\",\"delta\":\"{\\\"arg\\\":1}\"}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_a\",\"arguments\":\"{\\\"arg\\\":2}\"}\n\n",
+    );
+    check_cancel_failure(
+        Turn::Stall(&[CREATED, FRAMES]),
+        false,
+        10_000,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_cancel_explicit_failure_uses_event_not_code() {
+    const FAILED: &str = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"upstream_timeout\",\"message\":\"Timed out\"}}}\n\n";
+    let kernel = Kernel::with_cancel(
+        vec![Turn::Stall(&[CREATED, FAILED])],
+        StatusCode::BAD_GATEWAY,
+        "{}",
+    );
+    let backup = Kernel::spawn(vec![Turn::Complete]);
+    let slots = [
+        ("cvm-terminal-a", kernel.sock.as_path()),
+        ("cvm-terminal-b", backup.sock.as_path()),
+    ];
+    let (runner, engine, _, _) = codex_uds_runner_for_slots(&kernel.root, &slots, json!({}), 300);
+    let result = run(&runner, &engine, "terminal").await;
+    assert_eq!(kernel.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(kernel.transports(), ["prefer_websocket"]);
+    assert_eq!(backup.transports(), ["prefer_websocket"]);
+    assert!(result.unwrap().contains("response.completed"));
+}
+
+#[tokio::test]
+async fn codex_cancel_drops_response_before_waiting_for_ack() {
+    for stream in [true, false] {
+        let kernel = Kernel::serve(
+            vec![Turn::Stall(&[CREATED]), Turn::Complete],
+            StatusCode::OK,
+            r#"{"ok":true,"cancelled":false}"#,
+            true,
+        );
+        let (runner, engine, _, _) = codex_uds_runner_for_slot(
+            &kernel.root,
+            &kernel.sock,
+            json!({}),
+            "cvm-close-first",
+            300,
+        );
+        let mut request = responses_sse_request("close-first");
+        if !stream {
+            request.raw_body =
+                Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello","stream":false}"#);
+        }
+        let outcome = runner.execute_unified(request).await.unwrap();
+        assert_eq!(kernel.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            kernel.transports(),
+            ["prefer_websocket", "http"],
+            "stream={stream}"
+        );
+        match outcome {
+            UnifiedExecutionOutcome::Immediate(response) if !stream => {
+                assert_eq!(response.status, StatusCode::OK)
+            }
+            other => assert!(
+                finish(other, &engine)
+                    .await
+                    .unwrap()
+                    .contains("response.completed")
+            ),
+        }
+        wait_until_zero_leases(&engine, 3000).await;
+    }
 }
 
 #[tokio::test]

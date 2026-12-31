@@ -5470,7 +5470,7 @@ impl FailoverRunner {
                                         &codex_http_fallback,
                                         vm_rec.as_deref(),
                                         ctx.request_id.as_str(),
-                                        Some(&err.code),
+                                        Some((&decoder, &mut up_stream)),
                                     )
                                     .await;
                             if !codex_cancel_unconfirmed
@@ -6659,7 +6659,7 @@ impl FailoverRunner {
                                         &codex_http_fallback,
                                         vm_rec.as_deref(),
                                         ctx.request_id.as_str(),
-                                        Some(&err.code),
+                                        Some((&decoder, &mut up_stream)),
                                     )
                                     .await;
                             if !codex_cancel_unconfirmed && codex_zero_output.is_some() {
