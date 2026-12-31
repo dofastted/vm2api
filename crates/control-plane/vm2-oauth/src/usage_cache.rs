@@ -1,11 +1,4 @@
-//! oauth/usage-cache.mjs: the in-memory cache in front of official `GET /api/oauth/usage` hops.
-//!
-//! 3 min success TTL, 1 min error TTL, per-account single flight, 0–800 ms jitter on a miss; `force` still honors
-//! the success TTL and may only replace a negative entry. `clear(id)` bumps that account's epoch so a flight that
-//! started before the clear never writes its (stale) answer back.
-//!
-//! The fetcher here never throws (the probe answers failures as values), so an error entry always carries its
-//! result; Node's `throw cached.error` branch (fetcher exceptions) has no Rust counterpart.
+//! `clear(id)` bumps that account's epoch so an in-flight fetch started before the clear cannot write back.
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -21,14 +14,12 @@ pub const API_ERROR_CACHE_TTL_MS: i64 = 60_000;
 pub const API_QUERY_MAX_JITTER_MS: u64 = 800;
 const MAX_USAGE_CACHE_ENTRIES: usize = 4096;
 
-/// `attachUsageFetchMeta` (the non-enumerable `startedAt` / `resetGenerations` of a probe result).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FetchMeta {
     pub started_at: Option<i64>,
     pub reset_generations: Option<Value>,
 }
 
-/// A probe result with its fetch meta.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fetched {
     pub result: Value,
@@ -56,7 +47,6 @@ struct Metrics {
 }
 
 struct State {
-    /// Insertion-ordered (Node `Map`): `order` holds keys oldest first.
     store: HashMap<String, Entry>,
     order: Vec<String>,
     flights: HashMap<String, Flight>,
@@ -65,7 +55,6 @@ struct State {
     metrics: Metrics,
 }
 
-/// Peek outcome (`peek(accountId)`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Peek {
     Ok { result: Fetched, age: i64 },
@@ -75,7 +64,6 @@ pub enum Peek {
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type Random = Arc<dyn Fn() -> f64 + Send + Sync>;
 
-/// `createUsageCache({ now, random, jitter, maxEntries })`.
 pub struct UsageCache {
     state: Mutex<State>,
     now: Clock,
@@ -85,7 +73,6 @@ pub struct UsageCache {
     started_at: String,
 }
 
-/// `isFailureResult(result)`.
 pub fn is_failure_result(result: &Value) -> bool {
     if !result.is_object() {
         return true;
@@ -128,7 +115,6 @@ impl UsageCache {
         }
     }
 
-    /// The process-wide cache (`getUsageCache()`): wall clock, `Math.random`, jitter on.
     pub fn production() -> Self {
         Self::new(Arc::new(crate::js::now_ms), Arc::new(rand_unit), true, None)
     }
@@ -155,7 +141,6 @@ impl UsageCache {
         None
     }
 
-    /// `peek(accountId)`.
     pub fn peek(&self, id: &str) -> Option<Peek> {
         if id.is_empty() {
             return None;
@@ -212,7 +197,6 @@ impl UsageCache {
         st.order.push(id.to_owned());
     }
 
-    /// `load(accountId, fetcher, { force, skipJitter })`.
     pub async fn load<F, Fut>(
         &self,
         id: &str,
@@ -326,7 +310,6 @@ impl UsageCache {
         got
     }
 
-    /// `clear(accountId)`; `None` clears everything.
     pub fn clear(&self, id: Option<&str>) {
         let mut st = self.state.lock();
         match id {
@@ -363,7 +346,6 @@ impl UsageCache {
         self.state.lock().store.len()
     }
 
-    /// `stats()`.
     pub fn stats(&self) -> Value {
         let st = self.state.lock();
         let observed_at = (self.now)();
@@ -410,7 +392,6 @@ impl UsageCache {
     }
 }
 
-/// A uniform `[0, 1)` draw for the miss jitter (no `rand` dependency: process-seeded SipHash of a counter).
 fn rand_unit() -> f64 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};

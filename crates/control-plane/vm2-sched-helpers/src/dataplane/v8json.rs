@@ -1,8 +1,3 @@
-//! The exact `SyntaxError` message V8 (Node 22/24) gives for `JSON.parse(text)`; Node puts it in the
-//! `invalid_json` error body (respond.mjs:276). Only run on the failure path: a separate validator that
-//! follows V8's `JsonParser` (json-parser.cc: `ParseJsonValue`, `ScanJsonString`, `ParseJsonNumber`,
-//! `ScanLiteral`, `ReportUnexpectedToken`, `CalculateFileLocation`) over UTF-16 code units.
-
 const MAX_CONTEXT: usize = 10;
 const MIN_LEN_FOR_CONTEXT: usize = MAX_CONTEXT * 2 + 1;
 
@@ -24,7 +19,6 @@ enum Tok {
     Eos,
 }
 
-/// `one_char_json_tokens` (Latin-1 table; anything above is ILLEGAL).
 fn tok_of(c: Option<u16>) -> Tok {
     let Some(c) = c else { return Tok::Eos };
     if c > 0xFF {
@@ -91,7 +85,6 @@ impl P<'_> {
         }
     }
 
-    /// `CalculateFileLocation`: `\r\n`, `\r` and `\n` end a line.
     fn location(&self) -> (usize, usize) {
         let mut line = 1;
         let mut last_break = 0;
@@ -128,7 +121,6 @@ impl P<'_> {
         .then_some(src)
     }
 
-    /// `ReportUnexpectedToken(token, errorMessage)`.
     fn report(&self, tok: Tok, explicit: Option<&str>) -> String {
         if let Some(m) = explicit {
             return self.positioned(m);
@@ -170,7 +162,6 @@ impl P<'_> {
         }
     }
 
-    /// `ReportUnexpectedCharacter(CurrentCharacter())`.
     fn report_char(&self) -> String {
         self.report(self.peek(), None)
     }
@@ -199,7 +190,6 @@ impl P<'_> {
         self.expect(t, msg)
     }
 
-    /// `ScanJsonString` after the opening quote.
     fn string(&mut self) -> R {
         loop {
             let Some(c) = self.cur() else {
@@ -236,7 +226,6 @@ impl P<'_> {
         }
     }
 
-    /// `ParseJsonNumber`.
     fn number(&mut self) -> R {
         if self.cur() == Some(u16::from(b'-')) {
             self.i += 1;
@@ -278,7 +267,6 @@ impl P<'_> {
         Ok(())
     }
 
-    /// `ScanLiteral(word)`: the first character already matched.
     fn literal(&mut self, word: &str) -> R {
         let w: Vec<u16> = word.encode_utf16().collect();
         let remaining = self.s.len() - self.i;
@@ -380,7 +368,6 @@ impl P<'_> {
     }
 }
 
-/// The message of the `SyntaxError` `JSON.parse(text)` throws, or `None` when V8 accepts `text`.
 pub fn json_parse_error_message(text: &str) -> Option<String> {
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut p = P { s: &units, i: 0 };

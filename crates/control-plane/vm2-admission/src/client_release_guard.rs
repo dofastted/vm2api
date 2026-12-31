@@ -1,19 +1,3 @@
-//! Client latest-release version gate (`routing.compatibility.client_version_gate`).
-//!
-//! Enforces or shadows minimum release versions for official Claude Code CLI (standalone and
-//! IDE/embedded entrypoints) and Claude Desktop (Electron app and headless `claude-desktop-3p` /
-//! `local-agent` requests) using cached upstream release metadata polled asynchronously off the
-//! request hot path.
-//!
-//! Design invariants:
-//! - Independent of `claude_code_only` / `claude_client_policy`.
-//! - Hot path reads an in-memory [`ReleaseSnapshot`] via a lock-free/short-read `RwLock`; no
-//!   network I/O ever occurs while serving a request.
-//! - Fail-open when upstream release feeds are unreachable and no static `min_version` fallback is
-//!   configured.
-//! - Anti-spoofing: cross-checks `User-Agent` `claude-cli/<ver>` against `body.system`
-//!   `x-anthropic-billing-header: ... cc_version=<ver>` and takes the lower semver.
-
 use crate::errors::{ErrorResult, PERMISSION_ERROR};
 use crate::headers::NodeHeaders;
 use crate::js;
@@ -67,8 +51,6 @@ static BILLING_CC_ENTRYPOINT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static WIN_RELEASES_NUPKG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"AnthropicClaude-(\d+\.\d+\.\d+)-full\.nupkg").unwrap());
 
-// ----------------------------------------------------------------------------- Semver
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Semver {
     pub major: u64,
@@ -108,9 +90,6 @@ pub fn subtract_patch_lag(version: &str, lag: u32) -> Option<String> {
     Some(sv.to_canonical())
 }
 
-// ----------------------------------------------------------------------------- Time / ISO-8601
-
-/// Format UTC epoch milliseconds as `YYYY-MM-DDTHH:MM:SS.sssZ` without external crates.
 pub fn format_iso_millis(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000) as u32;
@@ -123,8 +102,6 @@ pub fn format_iso_millis(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Parse an RFC 3339 / ISO-8601 timestamp (e.g. `2026-12-24T00:00:00Z` or
-/// `2026-12-24T08:00:00.123+08:00`) into UTC epoch milliseconds.
 pub fn parse_iso_millis(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 19 {
@@ -234,8 +211,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let year = y + i64::from(m <= 2);
     (year, m as u32, d as u32)
 }
-
-// ----------------------------------------------------------------------------- Config
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateMode {
@@ -705,8 +680,6 @@ pub fn validate_client_version_gate_config(raw: Option<&Value>) -> Vec<String> {
     problems
 }
 
-// ----------------------------------------------------------------------------- Upstream feed parsers
-
 pub fn parse_claude_cli_gcs_body(text: &str) -> Option<String> {
     normalize_semver(text)
 }
@@ -759,8 +732,6 @@ pub fn parse_claude_desktop_win_body(text: &str) -> Option<String> {
     }
     best.map(|(_, s)| s)
 }
-
-// ----------------------------------------------------------------------------- Snapshot & Store
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelReleaseSnapshot {
@@ -823,8 +794,6 @@ pub struct ReleaseSnapshot {
     pub claude_desktop: ChannelReleaseSnapshot,
 }
 
-/// Thread-safe in-memory release snapshot shared between the background poller,
-/// panel HTTP routes, and the hot-path admission gate.
 #[derive(Debug, Default)]
 pub struct ClientReleaseStore {
     inner: RwLock<ReleaseSnapshot>,
@@ -871,8 +840,6 @@ impl ClientReleaseStore {
         self.inner.write().claude_desktop.apply_error(err, now_ms);
     }
 }
-
-// ----------------------------------------------------------------------------- Inbound Extraction
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientKind {
@@ -1031,8 +998,6 @@ pub fn extract_client_version_info(headers: &NodeHeaders, body: &Value) -> Clien
         ua_spoofed,
     }
 }
-
-// ----------------------------------------------------------------------------- Evaluation
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveTarget {
@@ -1441,7 +1406,6 @@ pub fn evaluate_client_version_gate(
                 };
             }
 
-            // Headless Desktop (no desktop_version, only embedded claude-cli version).
             match cfg.claude_desktop.embedded_cli_policy {
                 EmbeddedCliPolicy::Off => VersionGateDecision {
                     action: VersionGateAction::Skip,
@@ -1575,8 +1539,6 @@ fn evaluate_headless_desktop_cli(
     }
 }
 
-// ----------------------------------------------------------------------------- Error Builder
-
 pub fn client_version_outdated_error(decision: &VersionGateDecision) -> ErrorResult {
     let current = decision.current_version.as_deref().unwrap_or("未知");
     let required = decision.required_version.as_deref().unwrap_or("最新");
@@ -1627,8 +1589,6 @@ pub fn client_version_outdated_error(decision: &VersionGateDecision) -> ErrorRes
         body: json!({ "error": error }),
     }
 }
-
-// ----------------------------------------------------------------------------- Panel Payload Builder
 
 pub fn build_client_releases_payload(
     snapshot: Option<&ReleaseSnapshot>,
@@ -1786,20 +1746,17 @@ mod tests {
 
     #[test]
     fn extract_all_client_shapes_and_anti_spoofing() {
-        // 1. Standalone CLI
         let h = headers(&[("user-agent", "claude-cli/2.1.357 (external, cli)")]);
         let info = extract_client_version_info(&h, &json!({}));
         assert_eq!(info.kind, ClientKind::ClaudeCli);
         assert_eq!(info.cli_version.as_deref(), Some("2.1.357"));
         assert!(!info.ua_spoofed);
 
-        // 2. Embedded IDE CLI
         let h = headers(&[("user-agent", "claude-cli/2.1.354 (external, claude-vscode)")]);
         let info = extract_client_version_info(&h, &json!({}));
         assert_eq!(info.kind, ClientKind::ClaudeCliEmbedded);
         assert_eq!(info.entrypoint.as_deref(), Some("claude-vscode"));
 
-        // 3. Anti-spoofing: UA says 2.1.357, billing says 2.1.320 -> takes 2.1.320 + spoofed
         let h = headers(&[("user-agent", "claude-cli/2.1.357 (external, cli)")]);
         let body = json!({
             "system": [{ "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.320; cc_entrypoint=cli;" }]
@@ -1809,7 +1766,6 @@ mod tests {
         assert_eq!(info.cli_version.as_deref(), Some("2.1.320"));
         assert!(info.ua_spoofed);
 
-        // 4. Proxied official CC (non-cli UA + billing header)
         let h = headers(&[("user-agent", "python-httpx/0.27")]);
         let body = json!({
             "system": "x-anthropic-billing-header: cc_version=2.1.355; cc_entrypoint=sdk-cli;"
@@ -1819,7 +1775,6 @@ mod tests {
         assert_eq!(info.subkind, "proxied_standalone");
         assert_eq!(info.cli_version.as_deref(), Some("2.1.355"));
 
-        // 5. Desktop Electron UA + header
         let h = headers(&[
             (
                 "user-agent",
@@ -1833,7 +1788,6 @@ mod tests {
         assert_eq!(info.subkind, "desktop_electron");
         assert_eq!(info.desktop_version.as_deref(), Some("19.56994.1"));
 
-        // 6. Headless Desktop (claude-desktop-3p)
         let h = headers(&[(
             "user-agent",
             "claude-cli/2.1.353 (external, claude-desktop-3p)",
@@ -1844,7 +1798,6 @@ mod tests {
         assert_eq!(info.desktop_version, None);
         assert_eq!(info.cli_version.as_deref(), Some("2.1.353"));
 
-        // 7. Unknown client
         let h = headers(&[("user-agent", "curl/8.7.1")]);
         let info = extract_client_version_info(&h, &json!({}));
         assert_eq!(info.kind, ClientKind::Unknown);
@@ -1866,7 +1819,6 @@ mod tests {
             }
         });
 
-        // Outdated standalone CLI rejected
         let d = evaluate_client_version_gate(
             &headers(&[("user-agent", "claude-cli/2.1.356 (external, cli)")]),
             &json!({}),
@@ -1883,7 +1835,6 @@ mod tests {
         assert!(err.message().contains("2.1.356"));
         assert!(err.message().contains("2.1.357"));
 
-        // Latest standalone CLI allowed
         let d_ok = evaluate_client_version_gate(
             &headers(&[("user-agent", "claude-cli/2.1.357 (external, cli)")]),
             &json!({}),
@@ -1894,7 +1845,6 @@ mod tests {
         );
         assert_eq!(d_ok.action, VersionGateAction::Allow);
 
-        // Embedded CLI within lag (2.1.352 >= 2.1.357 - 5) allowed; 2.1.351 rejected
         let d_emb_ok = evaluate_client_version_gate(
             &headers(&[("user-agent", "claude-cli/2.1.352 (external, claude-vscode)")]),
             &json!({}),
@@ -1915,7 +1865,6 @@ mod tests {
         assert_eq!(d_emb_bad.action, VersionGateAction::Reject);
         assert_eq!(d_emb_bad.reason, "embedded_cli_version_outdated");
 
-        // Headless desktop within lag allowed; below lag rejected
         let d_desk_ok = evaluate_client_version_gate(
             &headers(&[(
                 "user-agent",
@@ -1942,7 +1891,6 @@ mod tests {
         assert_eq!(d_desk_bad.action, VersionGateAction::Reject);
         assert_eq!(d_desk_bad.reason, "desktop_embedded_cli_outdated");
 
-        // Desktop Electron probe exempt by default, rejected when gate_connection_probe=true
         let probe_h = headers(&[(
             "user-agent",
             "Mozilla/5.0 (Macintosh) Claude/19.56993.0 Electron/34.0.0",
@@ -1966,7 +1914,6 @@ mod tests {
         assert_eq!(d_probe_rej.action, VersionGateAction::Reject);
         assert_eq!(d_probe_rej.reason, "desktop_version_outdated");
 
-        // Grace window: just-released 2.1.357 allows previous 2.1.356
         let mut grace_snap = snap.clone();
         grace_snap.claude_cli.first_seen_at_ms = Some(now - 5 * 60 * 1000);
         let d_grace = evaluate_client_version_gate(
@@ -1980,7 +1927,6 @@ mod tests {
         assert_eq!(d_grace.action, VersionGateAction::Allow);
         assert!(d_grace.in_grace_window);
 
-        // Shadow mode never rejects
         let shadow_routing = json!({
             "compatibility": {
                 "client_version_gate": { "enabled": true, "mode": "shadow" }
@@ -1996,7 +1942,6 @@ mod tests {
         );
         assert_eq!(d_shadow.action, VersionGateAction::Shadow);
 
-        // Fail-open when snapshot empty and no min_version
         let d_open = evaluate_client_version_gate(
             &headers(&[("user-agent", "claude-cli/2.1.300 (external, cli)")]),
             &json!({}),

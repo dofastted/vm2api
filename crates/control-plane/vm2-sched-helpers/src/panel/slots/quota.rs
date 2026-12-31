@@ -1,8 +1,3 @@
-//! Quota windows, gate zones, tier policies, per-slot overrides, weekly split and Claude tier —
-//! the pure helpers `enrichVm` reads (`src/lib/pool/quota-window.mjs`, `quota-gate.mjs`,
-//! `quota-tiers.mjs`, `vm-quota-override.mjs`, `weekly-split.mjs`, `claude-tier.mjs`,
-//! `credential-weight.mjs`, `slot-model-gate.mjs`; `admin/panel-api.mjs` `quotaFromAccount`).
-
 use super::js::{
     Obj, at, coalesce, date_parse, num, number, or, path, present, round, string, string_or_empty,
     trim, truthy,
@@ -24,7 +19,6 @@ fn is_numeric_text(s: &str) -> bool {
     }
 }
 
-/// `parseResetMs(reset)` (quota-window.mjs:26) → NaN when unknown.
 pub fn parse_reset_ms(v: Option<&Value>) -> f64 {
     match v {
         None | Some(Value::Null) => f64::NAN,
@@ -55,7 +49,6 @@ pub fn parse_reset_ms(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `parseUsedAtMs(value)` (quota-window.mjs:138).
 pub fn parse_used_at_ms(v: Option<&Value>) -> f64 {
     match v {
         None | Some(Value::Null) => 0.0,
@@ -88,7 +81,6 @@ fn is_official_source(v: Option<&Value>) -> bool {
     )
 }
 
-/// `officialWindow(unified, key)`.
 pub fn official_window(unified: Option<&Value>, key: &str) -> Value {
     let o = path(unified, &["official", key]);
     if window_has_data(o) {
@@ -102,7 +94,6 @@ pub fn official_window(unified: Option<&Value>, key: &str) -> Value {
     json!({ "utilization": 0, "reset": null, "status": "active" })
 }
 
-/// `headerWindow(unified, key)`.
 pub fn header_window(unified: Option<&Value>, key: &str) -> Value {
     let h = path(unified, &["headers", key]);
     if window_has_data(h) {
@@ -115,7 +106,6 @@ fn is_lifted_no_reset_reject(w: Option<&Value>) -> bool {
     at(w, "stale_reason").and_then(Value::as_str) == Some(REJECT_WITHOUT_RESET_EXPIRED)
 }
 
-/// `headerWindowOrEmpty(unified, key, { now })`.
 pub fn header_window_or_empty(unified: Option<&Value>, key: &str, now: f64) -> Value {
     let raw = header_window(unified, key);
     if !window_has_data(Some(&raw)) {
@@ -190,7 +180,6 @@ fn is_rejected_status(s: Option<&Value>) -> bool {
     t == "rejected" || t == "rate_limited"
 }
 
-/// `noResetRejectUntilMs(unified, key)` (`None` = not a reset-less rejected window).
 pub fn no_reset_reject_until_ms(unified: Option<&Value>, key: &str) -> Option<f64> {
     let w = path(unified, &["headers", key]);
     if !truthy(w) || !is_rejected_status(at(w, "status")) {
@@ -209,7 +198,6 @@ fn no_reset_reject_expired(unified: Option<&Value>, key: &str, now: f64) -> bool
     no_reset_reject_until_ms(unified, key).is_some_and(|u| u <= now)
 }
 
-/// `wipeElapsedHeaderWindows(unified, { now })` → `(headers, oi, changed)`.
 fn wipe_elapsed_header_windows(
     unified: Option<&Value>,
     now: f64,
@@ -256,7 +244,6 @@ fn wipe_elapsed_header_windows(
     (next, oi, changed)
 }
 
-/// `listQuotaFromHeaders(unified, { now })`.
 pub fn list_quota_from_headers(unified: Option<&Value>, now: f64) -> Value {
     let (headers, oi_wiped, _) = wipe_elapsed_header_windows(unified, now);
     let wiped = if truthy(headers.as_ref()) {
@@ -317,7 +304,6 @@ fn is_percent_reading(v: Option<&Value>) -> bool {
     n.is_finite() && n > 1.5
 }
 
-/// `headerHardBlocked(unified, key, now)`.
 pub fn header_hard_blocked(unified: Option<&Value>, key: &str, now: f64) -> bool {
     let h = header_window(unified, key);
     if !is_rejected_status(h.get("status")) {
@@ -359,7 +345,6 @@ fn cleared(w: Option<&Value>, reason: &str) -> Value {
     })
 }
 
-/// `effectiveRateWindow(window, { now, lastUsedAt, source, durationMs })`.
 pub fn effective_rate_window(
     w: &Value,
     now: f64,
@@ -413,7 +398,6 @@ pub fn effective_rate_window(
     keep()
 }
 
-/// `isOfficialWindowLimited(window, { now })`.
 pub fn is_official_window_limited(w: Option<&Value>, now: f64) -> bool {
     if !is_limited(at(w, "status"), at(w, "utilization")) {
         return false;
@@ -422,7 +406,6 @@ pub fn is_official_window_limited(w: Option<&Value>, now: f64) -> bool {
     !(reset_ms.is_finite() && reset_ms <= now)
 }
 
-/// `toPercentUsed(value)`.
 pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -445,8 +428,6 @@ pub fn to_percent_used(v: Option<&Value>) -> Option<f64> {
         }
     }
 }
-
-// ------------------------------------------------------------------------------ quota-gate.mjs
 
 pub const GATE_OPEN: &str = "open";
 pub const GATE_DRAINING: &str = "draining";
@@ -480,7 +461,6 @@ pub fn quota_gate_of(q: Option<&Value>) -> Gate {
     }
 }
 
-/// `gateZone(util, limit, gate)`.
 pub fn gate_zone(util: f64, limit: f64, g: Gate) -> &'static str {
     // Node `!(limit > 0) || !(util > 0)`: NaN counts as not positive.
     let positive = |n: f64| n.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
@@ -511,8 +491,6 @@ fn gate_overshoot_accepts_percentage_points_and_caps_the_stop() {
         );
     }
 }
-
-// ----------------------------------------------------------------------------- quota-tiers.mjs
 
 fn tier_defaults(key: &str) -> Value {
     match key {
@@ -551,7 +529,6 @@ fn clamp_rpm(v: Option<&Value>, fallback: f64) -> f64 {
     round(n).min(1e6)
 }
 
-/// One normalized tier (`normalizeTiers(raw)[key]`).
 fn normalize_tier(raw: Option<&Value>, key: &str) -> Value {
     let t = match at(raw, key) {
         Some(v @ Value::Object(_)) => Some(v),
@@ -594,7 +571,6 @@ fn resolve_tier_key(tier: &str) -> &'static str {
     }
 }
 
-/// `resolveTierPolicy({ tiers }, tier)`.
 pub fn resolve_tier_policy(tiers: Option<&Value>, tier: &str) -> Value {
     let raw = match tiers {
         Some(v @ Value::Object(_)) => Some(v),
@@ -602,8 +578,6 @@ pub fn resolve_tier_policy(tiers: Option<&Value>, tier: &str) -> Value {
     };
     normalize_tier(raw, resolve_tier_key(tier))
 }
-
-// ----------------------------------------------------------------------- vm-quota-override.mjs
 
 const QUOTA_FIELDS: [&str; 7] = [
     "limit_5h",
@@ -635,7 +609,6 @@ fn parse_quota_field(key: &str, v: &Value) -> Option<Value> {
     }
 }
 
-/// `vmQuotaOverrideOf(vm)` (reads `policy.quota ?? quota_override`).
 pub fn vm_quota_override_of(vm: Option<&Value>) -> Option<Value> {
     let raw = coalesce(&[path(vm, &["policy", "quota"]), at(vm, "quota_override")]);
     let Some(Value::Object(m)) = raw else {
@@ -659,7 +632,6 @@ pub fn vm_quota_override_of(vm: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// `applyVmQuotaPolicy(policy, override)`.
 pub fn apply_vm_quota_policy(policy: &Value, ov: Option<&Value>) -> Value {
     let Some(ov) = ov else {
         return policy.clone();
@@ -685,7 +657,6 @@ pub fn apply_vm_quota_policy(policy: &Value, ov: Option<&Value>) -> Value {
     Value::Object(next)
 }
 
-/// `applyVmQuotaConfig(quota, override)`.
 pub fn apply_vm_quota_config(quota: Option<&Value>, ov: Option<&Value>) -> Value {
     let base = match quota {
         Some(v @ Value::Object(_)) => v.clone(),
@@ -722,7 +693,6 @@ fn clean_daily_session_limit(v: Option<&Value>) -> Option<f64> {
     (f.fract() == 0.0 && (0.0..=100_000.0).contains(&f)).then_some(f)
 }
 
-/// `vmQuotaView(policy, quota, { daily_session_limit })`.
 pub fn vm_quota_view(policy: &Value, quota: &Value, extra_limit: f64) -> Value {
     let extra = clean_daily_session_limit(Some(&num(extra_limit)));
     let dsl = clean_daily_session_limit(quota.get("daily_session_limit"))
@@ -739,9 +709,6 @@ pub fn vm_quota_view(policy: &Value, quota: &Value, extra_limit: f64) -> Value {
     })
 }
 
-// --------------------------------------------------------------------------- weekly-split.mjs
-
-/// `weeklySplitConfig(quota)` → `(enabled, fable_share)`.
 pub fn weekly_split_config(q: Option<&Value>) -> (bool, f64) {
     let raw = match at(q, "weekly_split") {
         Some(v @ Value::Object(_)) => Some(v),
@@ -771,7 +738,6 @@ fn normalize_util(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `publicWeeklySplit(computeWeeklySplit(...))` (null when disabled).
 pub fn public_weekly_split(
     enabled: bool,
     share: f64,
@@ -812,8 +778,6 @@ pub fn public_weekly_split(
     }))
 }
 
-// ---------------------------------------------------------------------------- claude-tier.mjs
-
 fn norm_oi_util(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -828,7 +792,6 @@ fn norm_oi_util(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `isInventedFableWindow(fb, quota)` (crs-usage-probe.mjs:230).
 fn is_invented_fable_window(fb: Option<&Value>, q: &Value) -> bool {
     let st = number_or0(at(fb, "status"));
     if truthy(at(fb, "ok")) {
@@ -887,7 +850,6 @@ pub fn is_pro_rate_limit_tier(tier: Option<&Value>) -> bool {
     trim(&string_or_empty(tier)).to_lowercase() == "default_claude_ai"
 }
 
-/// `inferClaudeTier(vm, quota).key`.
 pub fn infer_claude_tier(vm: &Value, quota: &Value) -> &'static str {
     let has_token = truthy(vm.get("has_token")) || truthy(vm.get("has_access"));
     if !has_token {
@@ -933,8 +895,6 @@ pub fn infer_claude_tier(vm: &Value, quota: &Value) -> &'static str {
     "pro"
 }
 
-// ------------------------------------------------------------------------- credential-weight.mjs
-
 fn normalized_manual_level(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => return None,
@@ -948,7 +908,6 @@ fn normalized_manual_level(v: Option<&Value>) -> Option<f64> {
     (level.fract() == 0.0 && (1.0..=10.0).contains(&level)).then_some(level)
 }
 
-/// `manualScheduleLevelOf(vm)` (raw record: `policy.priority`).
 pub fn manual_schedule_level_of(vm: Option<&Value>) -> Option<f64> {
     normalized_manual_level(path(vm, &["policy", "priority"]))
 }
@@ -972,7 +931,6 @@ fn weekly_reset_at(unified: Option<&Value>, now: f64) -> Value {
     }
 }
 
-/// `resolveCredentialScheduleLevel({ manualLevel, unified, resetPriority })` → `(level, mode)`.
 pub fn resolve_credential_schedule_level(
     manual: Option<&Value>,
     unified: Option<&Value>,
@@ -994,9 +952,6 @@ pub fn resolve_credential_schedule_level(
     ((7.0 - full_days).clamp(1.0, 7.0), "auto")
 }
 
-// -------------------------------------------------------------------------- slot-model-gate.mjs
-
-/// API keys are metered separately. Subscription slots need a qualifying plan or seat.
 pub fn fable_plan_eligible(vm: &Value) -> bool {
     let mode = vm
         .pointer("/claude/mode")
@@ -1029,8 +984,6 @@ pub fn slot_denies_fable_for_plan(vm: &Value, _account: Option<&Value>, routing:
         != Some(&Value::Bool(false))
         && !fable_plan_eligible(vm)
 }
-
-// ------------------------------------------------------------------- panel-api.mjs quota view
 
 fn active_fable_credits_required(u: Option<&Value>, now: f64) -> Value {
     let mark = at(u, "fable_credits_required");
@@ -1089,7 +1042,6 @@ fn quota_observations(u: Option<&Value>) -> Value {
     })
 }
 
-/// `quotaFromAccount(acc, quotaConfig)` (panel-api.mjs:2441).
 pub fn quota_from_account(acc: Option<&Value>, quota_config: Option<&Value>, now: f64) -> Value {
     let u_owned = match at(acc, "unified") {
         Some(v) if truthy(Some(v)) => v.clone(),
@@ -1237,7 +1189,6 @@ pub fn quota_from_account(acc: Option<&Value>, quota_config: Option<&Value>, now
     q.build()
 }
 
-/// `hardBlockOf(state, now)`.
 pub fn hard_block_of(state: Option<&Value>, now: f64) -> Option<(String, f64)> {
     if !truthy(state) {
         return None;

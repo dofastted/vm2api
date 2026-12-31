@@ -1,17 +1,3 @@
-//! The CRAG zombie guard's power cycle (vm2-slotjobs [`GuardRecover`], server.mjs:2017-2066):
-//!
-//! * `recover(vm, { beforeStop, verifyAfter })` = `withVmLock` (the slot's serial queue), re-read the
-//!   record and refuse (`slot_state_changed`) unless it is still a guard target and schedulable, then
-//!   `recoverSlot({ internal: true, clearUnschedulable: false, beforeStop, verifyAfter })` — vm2-slot's
-//!   [`SlotLifecycle::recover_with`] (maintenance hold, watchdog hold, drain, stop, boot through the exit
-//!   port: the bound exit is kept or the boot refused, never rebound);
-//! * `park` = `markUnschedulable(id, 'maintenance_failed', detail)`;
-//! * `notify` = `dispatchNotify(routing.notify, …)` only when notifications are on;
-//! * `lockBusy` = the slot queue is busy; `nativeHealth` = `rustKernelHealth(…, { timeoutMs: 2000 })`.
-//!
-//! A slot that is migrating, `needs_attention`, deleted or queued for PG deletion is never cycled
-//! (the target check below + the lifecycle's migration gate).
-
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -27,7 +13,6 @@ use vm2_slotjobs::guards::{
 };
 use vm2_slotjobs::world::{BoxFut, KernelPort};
 
-/// `rustKernelHealth(slotExec(...), { timeoutMs: 2000 })` of the guard.
 pub const NATIVE_HEALTH_TIMEOUT_MS: u64 = 2000;
 
 pub type Notify = Arc<dyn Fn(String, String) + Send + Sync>;
@@ -36,10 +21,8 @@ pub struct LifecycleGuardRecover {
     pub lifecycle: Arc<SlotLifecycle>,
     pub routing: Arc<dyn Fn() -> Arc<JsValue> + Send + Sync>,
     pub kernel: Arc<dyn KernelPort>,
-    /// PG pending-delete queue (`PgVmMirror::pending_deletes`): never cycle a deleted slot.
+    /// PG pending-delete queue: never cycle a deleted slot.
     pub pending_deletes: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-    /// `dispatchNotify(routing.notify, { eventType: 'vm_down', title, text })`; called only when
-    /// `routing.notify.enabled`.
     pub notify: Option<Notify>,
 }
 
@@ -134,7 +117,6 @@ impl GuardRecover for LifecycleGuardRecover {
                         })),
                         verify_after: Some(Box::new(move |cur: Option<JsObject>| {
                             Box::pin(async move {
-                                // `runPostChecks` → `{ ok, code?, zombies? }`.
                                 match verify_after(cur).await {
                                     Ok(z) => {
                                         from_serde(&serde_json::json!({ "ok": true, "zombies": z }))
@@ -148,7 +130,6 @@ impl GuardRecover for LifecycleGuardRecover {
                     };
                     match lc.recover_with(&id2, opts).await {
                         Ok(r) => outcome_of(r),
-                        // `recoverSlot` returned an outer `{ ok: false, code }` before stop/start.
                         Err(e) => refused(&e.code),
                     }
                 })
@@ -162,10 +143,8 @@ impl GuardRecover for LifecycleGuardRecover {
         let lc = self.lifecycle.clone();
         let id = vm_id.to_string();
         let detail = from_serde(&detail);
-        // `markUnschedulable` is synchronous in Node and lands before `withSlotMaintenance` restores
-        // the previous hold. Here it goes onto the slot's queue: called from `verifyAfter` (inside the
-        // recover job) it runs right after that job, i.e. after the maintenance hold is restored, so
-        // the two record writes never interleave.
+        // Queue `markUnschedulable` after the recover job finishes so it runs after maintenance-hold
+        // restoration and the two record writes never interleave.
         tokio::spawn(async move {
             let lc2 = lc.clone();
             let id2 = id.clone();

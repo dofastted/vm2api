@@ -1,7 +1,3 @@
-//! Local stand-in for the JS-semantics helpers this crate needs until `vm2-jscompat` (review package)
-//! is merged; then these call sites move over and this module goes away. Dependency direction stays
-//! `jscompat ← core`. Everything here is checked against Node in `tests/golden/jscompat.json`.
-
 pub mod json;
 pub mod number;
 pub mod string;

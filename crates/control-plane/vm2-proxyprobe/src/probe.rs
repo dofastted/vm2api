@@ -1,22 +1,5 @@
-//! The probe orchestration of `ProxyPool` (vm/proxy-pool.mjs) over the S5 pool:
-//!
-//! | Node | here |
-//! |---|---|
-//! | `probeOne` :2043, `_egressState` :2137 | [`ProbeLoop::probe_one`], [`ProbeLoop::egress_state`] |
-//! | `_measureLatency` :2159 (serialised), `_measureLatencyMin` :2172 | [`ProbeLoop::measure_latency`] |
-//! | `_probeSocks` :2193 | [`ProbeLoop::probe_socks`] |
-//! | `_probeRow` :2421, `_probeAndApply` :2518, `probeById` :2537 | [`ProbeLoop::probe_row`], [`ProbeLoop::probe_by_id`] |
-//! | `_probeSplit` :975, `_probeNodeSite` :999, `_probeNodeSites` :1055, `_applyNodeOnlyVerdict` :1071, `_probeControlAdvisory` :1147 | node-site methods |
-//! | `probeAll` :2681, `probeAnthropicStale` :2660, `startScheduler` tick :2967 | [`ProbeLoop::probe_all`], [`ProbeLoop::probe_anthropic_stale`], [`ProbeLoop::tick`] |
-//! | `probeAnthropicById` :2556, `_runAnthropicProbe` :2609 | [`ProbeLoop::probe_anthropic_by_id`] |
-//! | `detectGeo` :2729, `detectGeoAll` :2784, `_applyGeoResult` :2820, `exitGeo` :2861 | geo methods |
-//! | `probeLocalNode` :1382 | [`ProbeLoop::probe_local_node`] |
-//!
-//! Locking: the pool lives in the panel's `ProxyService` (one async mutex). Network I/O never
-//! holds it; each verdict re-takes it, checks the row is still the same object (Node's
-//! `stillCurrent`, [`vm2_slot::proxy_pool::Pool::row_identity`]) and applies through
-//! `ExitController::probe_result` (row health + `proxy_cooldown` holds). **Nothing here moves a
-//! binding or rewrites `vm.proxy`.**
+//! Never hold `ProxyService`'s mutex across network I/O; re-check `row_identity` before applying verdicts.
+//! Invariant: probes update row health and schedule holds only—never rebind or rewrite `vm.proxy`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -46,21 +29,14 @@ use crate::tls::Trust;
 pub const LATENCY_SAMPLES: usize = 3;
 pub const PROBE_REMOTE_STAGGER_MS: u64 = 400;
 pub const ANTHROPIC_AUTO_MAX_AGE_MS: i64 = 30 * 60_000;
-/// Maximum age of cached exit geo metadata before automatic background refresh (6 hours).
 pub const GEO_AUTO_REFRESH_MAX_AGE_MS: i64 = 6 * 3_600_000;
-/// Cap how many stale proxies are geo-refreshed per `ProbeLoop::tick()` to avoid hammering geo APIs.
 pub const GEO_AUTO_REFRESH_MAX_PER_TICK: usize = 20;
-/// Total wall-clock / clock-source budget per background `refresh_stale_geo` sweep (90 seconds).
 pub const GEO_AUTO_REFRESH_BUDGET_MS: i64 = 90_000;
 pub const GEO_SAVE_BATCH_SIZE: usize = 50;
-/// Upper bound on in-memory `ip_drifts` entries to prevent unbounded growth across proxy churn.
 const MAX_IP_DRIFT_RECORDS: usize = 512;
 const LATENCY_KIND_HTTPS: &str = "https_ttfb";
 const LATENCY_KIND_DIRECT: &str = "direct";
 
-// ---------------------------------------------------------------------------------------- ports
-
-/// `egressCheck(proxy)` result (`proxyEgressReadyAsync`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EgressCheck {
     pub ok: bool,
@@ -92,17 +68,12 @@ impl EgressCheck {
     }
 }
 
-/// The control plane's egress helper of a row (`egressCheck` / `repairEgress`, server.mjs:926).
 #[async_trait]
 pub trait EgressHelper: Send + Sync {
-    /// `proxyEgressReadyAsync(proxy, projectRoot)`.
     async fn check(&self, proxy: &JsObject) -> EgressCheck;
-    /// `ensureProxyEgress(projectRoot, proxy, { shouldStart })`: (re)start the helper of this
-    /// row. `should_start` is re-evaluated right before starting (Node passes a closure).
     async fn repair(&self, proxy: &JsObject, should_start: &(dyn Fn() -> bool + Send + Sync));
 }
 
-/// No helper port (Node without `egressCheck`): `{ ok: true, checked: false }`.
 pub struct NoEgress;
 
 #[async_trait]
@@ -113,15 +84,10 @@ impl EgressHelper for NoEgress {
     async fn repair(&self, _proxy: &JsObject, _s: &(dyn Fn() -> bool + Send + Sync)) {}
 }
 
-/// Node-side facts (server.mjs:887-919): link state, node latency, the node's exit URL.
 #[async_trait]
 pub trait NodePort: Send + Sync {
-    /// `clusterNodeIds()`.
     fn cluster_node_ids(&self) -> Vec<String>;
-    /// `localExitHealth(nodeId)` → `{ ok, latency_ms }` / `{ pending, error }` / `{ ok: false, error }`.
     async fn local_exit_health(&self, node_id: &str) -> Value;
-    /// `nodeLatencyProbe({ nodeId, proxy, target, timeoutMs })` (`None` = not configured: every
-    /// slot then counts as control plane).
     async fn latency(
         &self,
         node_id: &str,
@@ -130,11 +96,9 @@ pub trait NodePort: Send + Sync {
         timeout_ms: Option<u64>,
     ) -> Option<Value>;
     fn has_latency_probe(&self) -> bool;
-    /// `localExitUrl(nodeId)` → `nodeEgressProxyUrl(nodeId)`; `Err(code)` when unavailable.
     fn local_exit_url(&self, node_id: &str) -> Result<String, String>;
 }
 
-/// No cluster: every slot is a control-plane slot, node rows have no health source.
 pub struct NoNodes;
 
 #[async_trait]
@@ -156,18 +120,12 @@ impl NodePort for NoNodes {
     }
 }
 
-/// Slots of a row grouped by node, in first-seen order.
 pub type NodeGroups = Vec<(String, Vec<String>)>;
 
-/// `usesHostEgress(vmId, proxyId)`.
 pub type UsesHostEgressFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
-/// `vmNodeOf(vmId)`: `None` = no such slot, `Some(None)` = control plane, `Some(Some(n))` = node.
 pub type VmSite = Arc<dyn Fn(&str) -> Option<Option<String>> + Send + Sync>;
 
-// ---------------------------------------------------------------------------------------- state
-
-/// One node's record for one row (`_nodeLatency` entry).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeRec {
     pub status: String,
@@ -179,7 +137,6 @@ pub struct NodeRec {
     pub synced: bool,
 }
 
-/// `_controlAdvisory` entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Advisory {
     pub status: String,
@@ -189,7 +146,6 @@ pub struct Advisory {
     pub consecutive_failures: i64,
 }
 
-/// Recorded exit IP drift event observed during periodic or explicit geo detection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpDriftRecord {
     pub proxy_id: String,
@@ -199,21 +155,17 @@ pub struct IpDriftRecord {
     pub bound_vm_ids: Vec<String>,
 }
 
-/// Runtime state the Node pool keeps in memory (never saved).
 #[derive(Default)]
 pub struct ProbeState {
     pub node_latency: HashMap<String, Vec<(String, NodeRec)>>,
     pub control_advisory: HashMap<String, Advisory>,
-    /// `_exitGeo` (`node:<id>` → geo).
     pub exit_geo: HashMap<String, Value>,
-    /// Latest detected exit IP drift per proxy row.
     pub ip_drifts: HashMap<String, IpDriftRecord>,
     pub probing: bool,
     pub anthropic_sweeping: bool,
     pub geo_sweeping: bool,
 }
 
-/// Everything the loop needs.
 pub struct ProbeDeps {
     pub dialer: Arc<dyn Dialer>,
     pub trust: Trust,
@@ -222,29 +174,21 @@ pub struct ProbeDeps {
     pub egress: Arc<dyn EgressHelper>,
     pub nodes: Arc<dyn NodePort>,
     pub vm_site: VmSite,
-    /// `usesHostEgress(vmId, proxyId)` (control-plane slot, running/paused, bound to this row).
     pub uses_host_egress: UsesHostEgressFn,
     pub anthropic_target: Target,
     pub dns_id: DnsId,
     pub now: Clock,
-    /// Sleep between remote rows (`PROBE_REMOTE_STAGGER_MS`; tests pass 0).
     pub stagger: Duration,
-    /// Pool change notifications (Node `emit('change')`), e.g. the panel live stream.
     pub on_change: Arc<dyn Fn() + Send + Sync>,
-    /// `console.warn` sink.
     pub warn: Arc<dyn Fn(&str) + Send + Sync>,
-    /// Every schedule-hold side effect applied (`onDisableVm` / `onEnableVm`), for logs and tests.
     pub on_cascade: Arc<dyn Fn(&vm2_slot::proxy_pool::Cascade) + Send + Sync>,
 }
 
-/// The probe loop over the one `ProxyService`.
 pub struct ProbeLoop {
     pub svc: Arc<ProxyService>,
     pub deps: ProbeDeps,
     pub state: parking_lot::Mutex<ProbeState>,
-    /// `_latencyQueue`: one latency measurement at a time across the pool.
     latency_lane: tokio::sync::Mutex<()>,
-    /// `_activeProbes`: one probe per row object at a time (keyed by row identity).
     active: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<Value>>>>>,
     anthropic_active: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<Value>>>>>,
 }
@@ -257,7 +201,6 @@ fn st_result(ok: bool, scope: &str, error: Option<&str>) -> Value {
     json!({ "ok": ok, "scope": scope, "error": error, "latency_ms": Value::Null })
 }
 
-/// `{ ok: false, scope: 'pending', error: 'probe_superseded', latency_ms: null }`.
 fn superseded() -> Value {
     st_result(false, "pending", Some("probe_superseded"))
 }
@@ -270,7 +213,6 @@ fn full_null(ok: bool, scope: &str, error: &str) -> Value {
     })
 }
 
-/// A row snapshot taken under the lock.
 #[derive(Clone)]
 pub struct RowSnap {
     pub row: JsObject,
@@ -298,14 +240,12 @@ impl RowSnap {
     fn local(&self) -> bool {
         is_local_egress_proxy(Some(&JsValue::Object(self.row.clone())))
     }
-    /// `probe_timeout_ms || 8000`.
     fn timeout(&self) -> u64 {
         match self.config.get("probe_timeout_ms").filter(|v| v.truthy()) {
             Some(v) => js_number(Some(v)).max(0.0) as u64,
             None => 8000,
         }
     }
-    /// `Number.isFinite(configured) && configured > 0 ? Math.max(1000, configured) : undefined`.
     fn latency_timeout(&self) -> Option<u64> {
         let n = js_number(self.config.get("probe_timeout_ms"));
         (n.is_finite() && n > 0.0).then(|| n.max(1000.0) as u64)
@@ -342,8 +282,6 @@ impl ProbeLoop {
         (self.deps.on_change)();
     }
 
-    // ------------------------------------------------------------------ pool access
-
     async fn snap(&self, id: &str) -> Option<RowSnap> {
         let mut ctl = self.svc.ctl.lock().await;
         let identity = ctl.pool.row_identity(id)?;
@@ -357,7 +295,6 @@ impl ProbeLoop {
         })
     }
 
-    /// `stillCurrent()`: `this.state.proxies.includes(proxy)`.
     async fn still_current(&self, s: &RowSnap) -> bool {
         let mut ctl = self.svc.ctl.lock().await;
         ctl.pool.row_identity(&s.id()) == Some(s.identity)
@@ -371,7 +308,6 @@ impl ProbeLoop {
             .collect()
     }
 
-    /// Current host-egress slots of the row (re-read: Node reads the live row object).
     async fn host_egress_now(&self, id: &str) -> Vec<String> {
         let row = {
             let ctl = self.svc.ctl.lock().await;
@@ -383,8 +319,6 @@ impl ProbeLoop {
         }
     }
 
-    /// `_applyProbeResult(p, result, opts)` under the lock, only while the row is the same object.
-    /// Returns false when the row changed (Node would have returned `superseded` before applying).
     async fn apply(&self, s: &RowSnap, result: &Value, vm_ids: Option<Vec<String>>) -> bool {
         let Some(pr) = ProbeResult::from_js(&vm2_slot::json_bridge::from_serde(result)) else {
             return true;
@@ -406,7 +340,6 @@ impl ProbeLoop {
         true
     }
 
-    /// `this.save()`.
     async fn save(&self) {
         let ctl = self.svc.write_pool().await;
         if let Err(e) = self
@@ -426,7 +359,6 @@ impl ProbeLoop {
         (self.deps.vm_site)(vm_id)
     }
 
-    /// `_probeSplit(p)`.
     fn probe_split(&self, row: &JsObject) -> (Vec<String>, NodeGroups, usize) {
         let mut control = Vec::new();
         let mut nodes: Vec<(String, Vec<String>)> = Vec::new();
@@ -447,7 +379,6 @@ impl ProbeLoop {
         (control, nodes, in_use)
     }
 
-    /// `_measuringNodes(nodes)`: cluster nodes, then nodes hosting a slot (Set order).
     fn measuring_nodes(&self, nodes: &[(String, Vec<String>)]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for n in self.deps.nodes.cluster_node_ids() {
@@ -463,9 +394,6 @@ impl ProbeLoop {
         out
     }
 
-    // ------------------------------------------------------------------ probeOne
-
-    /// `_probeSocks(proxy)`.
     async fn probe_socks(&self, s: &RowSnap) -> Value {
         if let Some(b) = s.blocked() {
             return st_result(false, "policy", Some(b));
@@ -531,7 +459,7 @@ impl ProbeLoop {
             )
             .await
         };
-        // `finish` re-checks the policy (an IPv6 flip mid-probe answers policy).
+        // Re-check policy after probe in case IPv6 was flipped mid-probe.
         if let Some(cur) = self.snap(&s.id()).await {
             if let Some(b) = cur.blocked() {
                 return st_result(false, "policy", Some(b));
@@ -551,7 +479,6 @@ impl ProbeLoop {
         }
     }
 
-    /// `_egressState(proxy, stillCurrent)`.
     async fn egress_state(&self, s: &RowSnap) -> Value {
         let mut eg = self.deps.egress.check(&s.row).await;
         if !eg.ok && !eg.pending {
@@ -559,7 +486,6 @@ impl ProbeLoop {
             let id = s.id();
             let identity = s.identity;
             let uses = self.deps.uses_host_egress.clone();
-            // shouldStart: stillCurrent() && this._hostEgressVmIds(proxy).length > 0
             let should_start = move || -> bool {
                 let Ok(mut ctl) = svc.ctl.try_lock() else {
                     return false;
@@ -591,7 +517,6 @@ impl ProbeLoop {
         json!({ "ok": false, "checked": true, "reason": eg.reason.unwrap_or_else(|| "egress_down".into()) })
     }
 
-    /// `_measureLatency(proxy)`: serialised across the pool, min of up to 3 samples.
     pub async fn measure_latency(&self, s: &RowSnap) -> Value {
         let _turn = self.latency_lane.lock().await;
         let url =
@@ -633,7 +558,6 @@ impl ProbeLoop {
         }
     }
 
-    /// `probeOne(proxy, stillCurrent)`.
     pub async fn probe_one(&self, s: &RowSnap) -> Value {
         if let Some(b) = s.blocked() {
             return full_null(false, "policy", b);
@@ -716,9 +640,6 @@ impl ProbeLoop {
         })
     }
 
-    // ------------------------------------------------------------------ node sites
-
-    /// `_probeNodeSite(p, nodeId, vmIds, prev)`.
     async fn probe_node_site(
         &self,
         s: &RowSnap,
@@ -816,7 +737,6 @@ impl ProbeLoop {
         }
     }
 
-    /// `_cascadeDisableVm` / `_cascadeEnableVm` for a node site: holds only.
     async fn cascade(&self, s: &RowSnap, reason: &str, vm_ids: &[String], disable: bool) {
         use vm2_slot::proxy_pool::Cascade;
         let id = s.id();
@@ -846,7 +766,6 @@ impl ProbeLoop {
         }
     }
 
-    /// `_probeNodeSites(p, nodes)`.
     async fn probe_node_sites(
         &self,
         s: &RowSnap,
@@ -875,7 +794,6 @@ impl ProbeLoop {
         next
     }
 
-    /// `_applyNodeOnlyVerdict(p, byNode)` (only nodes whose slots use the row).
     async fn apply_node_only(&self, s: &RowSnap, by_node: &[(String, NodeRec)]) -> Value {
         let judged: Vec<&(String, NodeRec)> = by_node
             .iter()
@@ -957,7 +875,6 @@ impl ProbeLoop {
         json!({ "ok": !healthy.is_empty(), "scope": "node", "error": error, "latency_ms": row_lat })
     }
 
-    /// `_probeControlAdvisory(p)`.
     async fn probe_control_advisory(&self, s: &RowSnap) {
         let prev = self.state.lock().control_advisory.get(&s.id()).cloned();
         let measured = self.measure_latency(s).await;
@@ -982,9 +899,6 @@ impl ProbeLoop {
         self.state.lock().control_advisory.insert(s.id(), rec);
     }
 
-    // ------------------------------------------------------------------ _probeRow
-
-    /// `_probeRow(p, stillCurrent)`.
     pub async fn probe_row(&self, s: &RowSnap) -> Value {
         if s.local() || s.blocked().is_some() {
             {
@@ -1009,7 +923,7 @@ impl ProbeLoop {
             }
             result = Some(r);
         }
-        // `p.enabled` read after the control step (the verdict may have disabled the row).
+        // Re-read `enabled` after control probe because the verdict may have disabled the row.
         let enabled_now = match self.snap(&s.id()).await {
             Some(cur) if cur.identity == s.identity => cur.enabled(),
             _ => false,
@@ -1037,8 +951,7 @@ impl ProbeLoop {
         self.apply_node_only(s, &used).await
     }
 
-    /// `_probeAndApply(proxy)`: one probe per row object at a time; an internal failure is
-    /// `pending` (`proxy_probe_internal_error`), never evidence that the exit is down.
+    /// One probe per row identity at a time; internal errors map to `pending`, never down.
     pub async fn probe_and_apply(&self, s: &RowSnap) -> Value {
         let slot = {
             let mut a = self.active.lock().await;
@@ -1071,7 +984,6 @@ impl ProbeLoop {
         result
     }
 
-    /// `probeById(proxyId)` → `{ ok, proxy, probe }` (the panel builds `proxy`) or `proxy_not_found`.
     pub async fn probe_by_id(&self, id: &str) -> Value {
         let Some(s) = self.snap(id).await else {
             return json!({ "ok": false, "error": "proxy_not_found" });
@@ -1081,7 +993,6 @@ impl ProbeLoop {
         json!({ "ok": true, "probe": result })
     }
 
-    /// `probeLocalNode(nodeId)` (link state changed).
     pub async fn probe_local_node(&self, node_id: &str) -> Option<Value> {
         let id = local_egress_id_for_node(node_id);
         let s = self.snap(&id).await?;
@@ -1093,7 +1004,6 @@ impl ProbeLoop {
         Some(r)
     }
 
-    /// `probeAll({ onlyEnabled })`.
     pub async fn probe_all(&self, only_enabled: bool) -> Value {
         {
             let mut st = self.state.lock();
@@ -1149,9 +1059,7 @@ impl ProbeLoop {
         let result = self.probe_and_apply(&s).await;
         let (status, enabled) = {
             let mut ctl = self.svc.ctl.lock().await;
-            // Node reads `p.status` / `p.enabled` of the row object it probed (still in hand even
-            // when replaced). A replaced object was not touched after the replacement (the verdict
-            // is dropped as superseded), so it equals the snapshot; otherwise it is the live row.
+            // Use live row if identity still matches; a replaced row was left untouched so snapshot equals it.
             let same = ctl.pool.row_identity(id) == Some(s.identity);
             let row = if same {
                 ctl.pool.pool.row(id).cloned()
@@ -1176,9 +1084,6 @@ impl ProbeLoop {
         out.insert(index, Value::Object(o));
     }
 
-    // ------------------------------------------------------------------ api.anthropic.com
-
-    /// `_anthropicEndpointKey(p)`.
     pub fn anthropic_endpoint_key(row: &JsObject) -> String {
         let host = str_or_empty(row.get("host"));
         let nh = normalize_socks_host(&host);
@@ -1199,7 +1104,6 @@ impl ProbeLoop {
         .join("|")
     }
 
-    /// `_anthropicResultOf(p)`.
     pub fn anthropic_result_of(&self, row: &JsObject) -> Option<Value> {
         let id = str_or_empty(row.get("id"));
         let hit = self.svc.anthropic.lock().get(&id).cloned()?;
@@ -1213,7 +1117,6 @@ impl ProbeLoop {
         Some(Value::Object(v))
     }
 
-    /// `_runAnthropicProbe(p)`.
     async fn run_anthropic(&self, s: &RowSnap) -> Value {
         if let Some(b) = s.blocked() {
             return st_result(false, "policy", Some(b));
@@ -1288,7 +1191,6 @@ impl ProbeLoop {
         answer
     }
 
-    /// `_nodeExitProxy(nodeId)`: the node's SOCKS front, or a short code (never the URL).
     fn node_exit_proxy(&self, node_id: &str) -> Result<Exit, Value> {
         let url = match self.deps.nodes.local_exit_url(node_id) {
             Ok(u) => u,
@@ -1307,7 +1209,6 @@ impl ProbeLoop {
         })
     }
 
-    /// `_probeAnthropicOnce(p)`.
     async fn anthropic_once(&self, s: &RowSnap) -> Value {
         let slot = {
             let mut a = self.anthropic_active.lock().await;
@@ -1329,7 +1230,6 @@ impl ProbeLoop {
         r
     }
 
-    /// `probeAnthropicById(proxyId)` → `{ ok, anthropic }` (the panel builds `proxy`).
     pub async fn probe_anthropic_by_id(&self, id: &str) -> Value {
         let Some(s) = self.snap(id).await else {
             return json!({ "ok": false, "error": "proxy_not_found" });
@@ -1338,7 +1238,6 @@ impl ProbeLoop {
         json!({ "ok": true, "anthropic": a })
     }
 
-    /// `probeAnthropicStale({ maxAgeMs })`.
     pub async fn probe_anthropic_stale(&self, max_age_ms: i64) -> Value {
         {
             let mut st = self.state.lock();
@@ -1388,18 +1287,13 @@ impl ProbeLoop {
         json!({ "ok": true, "probed": probed })
     }
 
-    /// `startScheduler` tick: health first, then informational Anthropic refresh, then spawn a
-    /// non-blocking background stale geo refresh (guarded against re-entrancy and bounded by a
-    /// per-sweep time budget) so slow geo APIs never stall `ProbeLoop::tick()`.
+    /// Run health then Anthropic probes, and spawn bounded non-blocking geo refresh so slow APIs never stall ticks.
     pub async fn tick(self: &Arc<Self>) {
         let _ = self.probe_all(true).await;
         let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
         self.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, GEO_AUTO_REFRESH_MAX_PER_TICK);
     }
 
-    /// Spawn a non-blocking background `refresh_stale_geo` task if no sweep is already running.
-    /// Returns `true` if a new background sweep was spawned, `false` if skipped due to re-entrancy
-    /// or `max_per_tick == 0`.
     pub fn spawn_refresh_stale_geo(self: &Arc<Self>, max_age_ms: i64, max_per_tick: usize) -> bool {
         if max_per_tick == 0 {
             return false;
@@ -1419,15 +1313,11 @@ impl ProbeLoop {
         true
     }
 
-    /// Low-frequency background geo refresh for enabled, healthy (`status == "ok"`) proxies whose
-    /// `geo_checked_at` is missing or older than `max_age_ms`. Bounded by `max_per_tick` and
-    /// [`GEO_AUTO_REFRESH_BUDGET_MS`].
     pub async fn refresh_stale_geo(&self, max_age_ms: i64, max_per_tick: usize) -> Value {
         self.refresh_stale_geo_with_budget(max_age_ms, max_per_tick, GEO_AUTO_REFRESH_BUDGET_MS)
             .await
     }
 
-    /// Like [`Self::refresh_stale_geo`] with an explicit total time budget (`budget_ms`).
     pub async fn refresh_stale_geo_with_budget(
         &self,
         max_age_ms: i64,
@@ -1487,12 +1377,10 @@ impl ProbeLoop {
             }
             (ids, cand)
         };
-        // Prune drift records for proxies that have been deleted from the pool.
         {
             let mut st = self.state.lock();
             st.ip_drifts.retain(|k, _| live_ids.contains(k));
         }
-        // Prioritize never-checked / oldest proxies first.
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         candidates.truncate(max_per_tick);
 
@@ -1536,15 +1424,11 @@ impl ProbeLoop {
         })
     }
 
-    // ------------------------------------------------------------------ geo
-
-    /// `followProxyTimezoneEnabled()`.
     pub async fn follow_proxy_timezone(&self) -> bool {
         let ctl = self.svc.ctl.lock().await;
         ctl.pool.config.get("follow_proxy_timezone") != Some(&JsValue::Bool(false))
     }
 
-    /// `detectGeo(proxyId, { force, save })` → Node's object without `proxy` (the panel adds it).
     pub async fn detect_geo(&self, id: &str, force: bool, save: bool) -> (Value, bool) {
         let Some(s) = self.snap(id).await else {
             return (json!({ "ok": false, "error": "proxy_not_found" }), false);
@@ -1566,8 +1450,7 @@ impl ProbeLoop {
         let v4_cached = !force
             && is_fresh("geo_checked_at")
             && s.row.get("geo_ip").is_some_and(JsValue::truthy);
-        // When IPv6 is disabled (`ipv6_enabled == false`), treat IPv6 geo as satisfied/cached
-        // so IPv4-only proxies never repeatedly probe IPv6 or bypass the v4 cache hit.
+        // Treat IPv6 geo as cached when IPv6 is disabled so IPv4-only proxies never bypass the v4 cache.
         let v6_cached = !s.ipv6 || (!force && is_fresh("geo_v6_checked_at"));
         if v4_cached && v6_cached {
             return (
@@ -1696,8 +1579,7 @@ impl ProbeLoop {
                     row_snapshot
                 }
                 _ => {
-                    // The row object was replaced mid-lookup: Node writes into the old object,
-                    // which nothing reads any more. The live row is left alone.
+                    // Row was replaced mid-lookup: discard updates rather than mutating the live row.
                     let mut p = s.row.clone();
                     if !v4_cached {
                         apply_geo(&mut p, &v4, "geo_", "geo_lookup_failed", &now);
@@ -1769,7 +1651,6 @@ impl ProbeLoop {
         (resp, true)
     }
 
-    /// `detectGeoAll({ onlyEnabled, force })`.
     pub async fn detect_geo_all(&self, only_enabled: bool, force: bool) -> Value {
         let ids: Vec<String> = {
             let ctl = self.svc.ctl.lock().await;
@@ -1807,7 +1688,6 @@ impl ProbeLoop {
         json!({ "ok": true, "total": results.len(), "results": results })
     }
 
-    /// `exitGeo(key, url, { detect })`: a node exit that is not a pool row.
     pub async fn exit_geo(&self, key: &str, url: &str, detect: bool, force: bool) -> Value {
         if let Some(hit) = self.state.lock().exit_geo.get(key).cloned() {
             if !force {
@@ -1839,7 +1719,6 @@ impl ProbeLoop {
         json!({ "ok": true, "cached": false, "geo": geo })
     }
 
-    /// `nodeLatencyOf(proxyId)` for the panel.
     pub fn node_latency_of(&self, id: &str) -> Value {
         let st = self.state.lock();
         match st.node_latency.get(id) {
@@ -1885,8 +1764,6 @@ fn js_string(v: &Value) -> String {
     }
 }
 
-/// `Date.parse(iso)` for `YYYY-MM-DDTHH:MM:SS(.sss)Z` (what `toISOString` writes); else `None`
-/// (`NaN`: `Number.isFinite` fails and the row counts as stale, like Node).
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 20
@@ -1921,7 +1798,6 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     if z != "Z" || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
-    // days from civil (Howard Hinnant)
     let y2 = if mo <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
     let yoe = y2 - era * 400;
@@ -1932,7 +1808,6 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + se * 1000 + ms)
 }
 
-/// `_applyGeoResult(p, result)` / `_applyGeoV6Result`.
 fn apply_geo(p: &mut JsObject, r: &Value, prefix: &str, fallback: &str, now: &str) {
     let k = |s: &str| format!("{prefix}{s}");
     p.set(k("checked_at"), now);
@@ -1970,7 +1845,6 @@ fn apply_geo(p: &mut JsObject, r: &Value, prefix: &str, fallback: &str, now: &st
     );
 }
 
-/// `proxyGeoOf(p)` / `proxyGeoV6Of(p)`.
 pub fn geo_view(p: &JsObject, prefix: &str) -> Value {
     let k = |s: &str| format!("{prefix}{s}");
     let t = |s: &str| p.get(&k(s)).is_some_and(JsValue::truthy);
@@ -1990,7 +1864,6 @@ pub fn geo_view(p: &JsObject, prefix: &str) -> Value {
     })
 }
 
-/// Await a future, turning a panic into `Err(())` (Node's `catch` around `_probeRow`).
 async fn futures_catch<F: std::future::Future<Output = Value>>(
     f: std::panic::AssertUnwindSafe<F>,
 ) -> Result<Value, ()> {
@@ -2153,7 +2026,6 @@ mod geo_drift_tests {
         let fresh_iso = iso_from_ms(now_ms.load(Ordering::SeqCst) - 60_000);
 
         let rows = vec![
-            // Stale, enabled, ok -> will drift from 198.18.0.10 -> 203.0.113.50 (which collides with px-active!).
             js_obj(json!({
                 "id": "px-drift",
                 "host": "10.0.0.1",
@@ -2164,7 +2036,6 @@ mod geo_drift_tests {
                 "geo_checked_at": stale_iso,
                 "bound_vm_ids": ["vm-1"]
             })),
-            // Fresh active bound proxy already on 203.0.113.50 (should NOT be refreshed, should trigger collision).
             js_obj(json!({
                 "id": "px-active",
                 "host": "10.0.0.2",
@@ -2175,7 +2046,6 @@ mod geo_drift_tests {
                 "geo_checked_at": fresh_iso,
                 "bound_vm_ids": ["vm-2"]
             })),
-            // Stale but unhealthy (status=fail) -> must be skipped.
             js_obj(json!({
                 "id": "px-fail",
                 "host": "10.0.0.3",
@@ -2185,7 +2055,6 @@ mod geo_drift_tests {
                 "geo_ip": "198.18.0.30",
                 "geo_checked_at": stale_iso
             })),
-            // Second stale healthy proxy -> deferred when max_per_tick = 1.
             js_obj(json!({
                 "id": "px-stale-2",
                 "host": "10.0.0.4",
@@ -2240,7 +2109,6 @@ mod geo_drift_tests {
             },
         );
 
-        // Fresh IPv4-only proxy hits cache on non-forced detect_geo without calling v4 or v6.
         let (cached_res, mutated) = lp.detect_geo("px-active", false, false).await;
         assert_eq!(cached_res["ok"], json!(true));
         assert_eq!(cached_res["cached"], json!(true));
@@ -2248,7 +2116,6 @@ mod geo_drift_tests {
         assert_eq!(geo.calls.load(Ordering::SeqCst), 0);
         assert_eq!(geo.v6_calls.load(Ordering::SeqCst), 0);
 
-        // Refresh with cap=1 processes only the first stale healthy proxy (`px-drift`).
         let sweep = lp.refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 1).await;
         assert_eq!(sweep["refreshed"], json!(1));
         assert_eq!(sweep["drifted"], json!(1));
@@ -2259,7 +2126,6 @@ mod geo_drift_tests {
             "ipv6_enabled=false must skip v6 geo probes"
         );
 
-        // Verify drift metadata persisted on row + state and both drift & collision warnings fired.
         {
             let ctl = svc.ctl.lock().await;
             let row = ctl.pool.pool.row("px-drift").unwrap();
@@ -2365,7 +2231,6 @@ mod geo_drift_tests {
             },
         );
 
-        // Budget of 4_000 ms: first proxy advances clock by 5_000 ms, so second proxy is skipped.
         let res = lp
             .refresh_stale_geo_with_budget(GEO_AUTO_REFRESH_MAX_AGE_MS, 10, 4_000)
             .await;
@@ -2374,7 +2239,6 @@ mod geo_drift_tests {
         assert_eq!(res["budget_exceeded"], json!(true));
         assert_eq!(geo.calls.load(Ordering::SeqCst), 1);
 
-        // Re-entrancy guard prevents spawning while a sweep is active.
         lp.state.lock().geo_sweeping = true;
         assert!(!lp.spawn_refresh_stale_geo(GEO_AUTO_REFRESH_MAX_AGE_MS, 5));
         lp.state.lock().geo_sweeping = false;

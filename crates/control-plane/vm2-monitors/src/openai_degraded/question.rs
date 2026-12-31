@@ -92,7 +92,6 @@ fn candy_answer(text: &str) -> bool {
     )
 }
 
-/// `audio` is the passing audio probe's detail, kept so the result still says what was heard.
 pub(super) fn grade(question: Option<&CustomQuestion>, reply: &Value, audio: &str) -> ProbeOutcome {
     let name = question.map_or("糖果题", |q| q.name.as_str());
     let detail = format!("音频通过 · {name}");

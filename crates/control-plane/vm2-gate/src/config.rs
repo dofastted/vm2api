@@ -1,7 +1,3 @@
-//! One settings snapshot of the gate: the normalized JEV config (`readJevConfig`), the distill
-//! rules (`cfg.distill`, normalized against the factory once instead of on every call), the
-//! refusal-guard policy and the hard rules compiled once (Node compiles them on every request).
-
 use std::sync::Arc;
 
 use vm2_jscompat::json::Value;
@@ -12,33 +8,21 @@ use vm2_review::jev::config::{JevConfig, read_jev_config};
 use vm2_review::jev::strike::{PolicyMode, resolve_policy_mode};
 use vm2_risk::policy::RefusalPolicy;
 
-/// What `hardRulesFor` + `matchHardPolicy` compile, for both answers of "distill rules apply"
-/// (`distillOn && !isOpenaiPlatformModel`); the rule order is the configured order either way.
 pub struct CompiledHard {
-    /// Rules + `patterns` when distill-category rules apply.
     pub with_distill: Vec<CompiledRule>,
-    /// Rules + `patterns` without the distill-category rules.
     pub without_distill: Vec<CompiledRule>,
-    /// `rules.length > 0 || patterns.length > 0` for each variant (`scanned`).
     pub scanned_with: bool,
     pub scanned_without: bool,
 }
 
-/// A settings snapshot. Build it when settings change and share it (`Arc`) across requests.
 pub struct GateConfig {
-    /// `readJevConfig(settings)`: the normalized object (Node passes it around as `jev`).
     pub jev_value: Value,
     pub jev: JevConfig,
-    /// `cfg.distill?.enabled !== false` on the raw object (`distillOn` reads the raw value).
     pub distill_on: bool,
-    /// `normalizeDistillRules(cfg.distill)` (factory-filled).
     pub distill: DistillRules,
     pub policy: RefusalPolicy,
-    /// `resolvePolicyMode(jev)` (`VM2_POLICY_MODE` read once by the caller).
     pub mode: PolicyMode,
     pub hard: CompiledHard,
-    /// A-cluster gate switches (patches 17 / 17b, distill scan scope), read once from the process
-    /// environment; all off unless the A cluster sets them (see [`crate::a_jev_helper`]).
     pub a: crate::a_jev_helper::APatches,
 }
 
@@ -68,9 +52,6 @@ fn hard_for(
 }
 
 impl GateConfig {
-    /// `stored_jev`: the `jev_intercept` setting (`None` = missing); `distill_raw`: `cfg.distill`;
-    /// `factory`: the shipped `config/distill-rules.json` (`DistillRules::factory`);
-    /// `env_policy_mode`: `VM2_POLICY_MODE` (read once at startup).
     pub fn new(
         builtins: &JevBuiltins,
         stored_jev: Option<&Value>,
@@ -90,7 +71,6 @@ impl GateConfig {
         )
     }
 
-    /// From an already normalized jev object (what `readJevConfig` returned).
     pub fn from_normalized(
         builtins: &JevBuiltins,
         jev_value: Value,

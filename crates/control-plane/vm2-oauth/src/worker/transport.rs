@@ -110,7 +110,6 @@ impl Client {
     }
 
     pub async fn token(&self, token: &str, deadline: Instant) -> Result<Response, TransportError> {
-        // Go encoding/json sorts map keys and escapes HTML-sensitive characters.
         let body =
             json!({"client_id":CLIENT_ID,"grant_type":"refresh_token","refresh_token":token})
                 .to_string()
@@ -337,7 +336,6 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             body,
         })
     };
-    // Drive hyper within the operation deadline so cancellation drops the socket as well.
     tokio::pin!(receive);
     tokio::select! {
         result = &mut receive => result,

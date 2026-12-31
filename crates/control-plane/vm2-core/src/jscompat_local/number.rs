@@ -1,8 +1,5 @@
-//! JS `Number` semantics: `Number.prototype.toString()`, `Number(string)`, `Math.round`.
-
 use super::string::is_js_space;
 
-/// `String(x)` for a JS number (ECMAScript Number::toString, radix 10).
 pub fn number_to_string(x: f64) -> String {
     if x.is_nan() {
         return "NaN".to_owned();
@@ -16,7 +13,6 @@ pub fn number_to_string(x: f64) -> String {
     if x < 0.0 {
         return format!("-{}", number_to_string(-x));
     }
-    // Rust's `{:e}` is the shortest round-trip representation, the same digits V8 picks.
     let sci = format!("{x:e}");
     let (mantissa, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
@@ -47,7 +43,6 @@ pub fn number_to_string(x: f64) -> String {
     }
 }
 
-/// `Number(str)` (ECMAScript StringToNumber).
 pub fn string_to_number(s: &str) -> f64 {
     let t = s.trim_matches(is_js_space);
     if t.is_empty() {
@@ -83,7 +78,6 @@ pub fn string_to_number(s: &str) -> f64 {
     t.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// StrUnsignedDecimalLiteral with optional sign: `[+-]? (digits [. digits?] | . digits) ([eE][+-]?digits)?`.
 fn is_str_decimal_literal(t: &str) -> bool {
     let b = t.as_bytes();
     let mut i = 0;
@@ -123,7 +117,6 @@ fn is_str_decimal_literal(t: &str) -> bool {
     i == b.len()
 }
 
-/// `Math.round(x)`: round half toward +Infinity.
 pub fn math_round(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
@@ -132,17 +125,14 @@ pub fn math_round(x: f64) -> f64 {
     if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
-/// `Number.isInteger(x)` for a value already known to be a number.
 pub fn is_integer(x: f64) -> bool {
     x.is_finite() && x.trunc() == x
 }
 
-/// `Number.isSafeInteger(x)`.
 pub fn is_safe_integer(x: f64) -> bool {
     is_integer(x) && x.abs() <= 9_007_199_254_740_991.0
 }
 
-/// `Math.max(a, b)` / `Math.min(a, b)` with JS NaN propagation.
 pub fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN

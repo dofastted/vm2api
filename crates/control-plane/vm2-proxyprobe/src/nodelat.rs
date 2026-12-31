@@ -1,6 +1,4 @@
-//! `measureNodeLatency` (cluster/node-latency-probe.mjs): the same HTTPS TTFB, measured by curl
-//! on the node through its SSH link (only the timing crosses the link; the proxy URL and target go
-//! in a curl config on stdin, never on the command line).
+//! Proxy URL and target go to curl via stdin (`-K -`), never on the command line.
 
 use std::time::Duration;
 
@@ -8,15 +6,12 @@ use serde_json::{Value, json};
 
 use crate::latency::{LATENCY_TARGET_DEFAULT, normalize_latency_target};
 
-/// The command `measureNodeLatency` runs on the node.
 pub const NODE_CURL: &str = "command -v curl >/dev/null 2>&1 || { echo NO_CURL; exit 127; }; exec curl -sS -K - -o /dev/null";
 
-/// `curlConfigValue(value)`.
 fn curl_value(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// `nodeCurlConfig({ proxyUrl, target, timeoutMs })`.
 pub fn node_curl_config(proxy_url: &str, target: &str, timeout_ms: u64) -> String {
     let seconds = timeout_ms.div_ceil(1000).max(1);
     [
@@ -41,12 +36,10 @@ fn curl_error(code: i64) -> &'static str {
     }
 }
 
-/// `Math.round(x)` (half up).
 fn js_round(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
 
-/// `/^\d+(?:\.\d+)?$/`.
 fn decimal(s: &str) -> Option<f64> {
     let (int, frac) = match s.split_once('.') {
         Some((i, f)) => (i, Some(f)),
@@ -59,7 +52,6 @@ fn decimal(s: &str) -> Option<f64> {
     s.parse().ok()
 }
 
-/// `parseNodeCurl({ code, stdout, stderr })`.
 pub fn parse_node_curl(code: Option<i64>, stdout: &str, stderr: &str) -> Value {
     let probe = if stdout.is_empty() { stderr } else { stdout };
     if code == Some(127) && probe.contains("NO_CURL") {
@@ -68,7 +60,6 @@ pub fn parse_node_curl(code: Option<i64>, stdout: &str, stderr: &str) -> Value {
     if code != Some(0) {
         return json!({ "ok": false, "error": code.map_or("network_error", curl_error) });
     }
-    // /^(\d{3}) (\d+(?:\.\d+)?)(?: (\d+(?:\.\d+)?))?\s*$/ on the trimmed output.
     let t = vm2_slot::jscompat_local::json::js_trim(stdout);
     let parts: Vec<&str> = t.split(' ').collect();
     let status_ok = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
@@ -100,8 +91,6 @@ pub fn parse_node_curl(code: Option<i64>, stdout: &str, stderr: &str) -> Value {
     }
 }
 
-/// The node side: run `command` with `input` on stdin → `(exit code, stdout, stderr)`;
-/// `Err(true)` = timed out (`ETIMEDOUT`), `Err(false)` = the channel could not be opened.
 #[async_trait::async_trait]
 pub trait NodeExec: Send + Sync {
     async fn exec_with_input(
@@ -113,8 +102,6 @@ pub trait NodeExec: Send + Sync {
     ) -> Result<(Option<i64>, String, String), bool>;
 }
 
-/// `measureNodeLatency({ client, proxy, target, timeoutMs })` with `proxy_url` =
-/// `socksProxyUrl(proxy, 'socks5h')`.
 pub async fn measure_node_latency(
     exec: &dyn NodeExec,
     node_id: &str,

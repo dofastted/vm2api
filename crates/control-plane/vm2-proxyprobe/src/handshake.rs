@@ -1,10 +1,3 @@
-//! The health handshakes of one proxy row — ports of `_socksProbe` (vm/proxy-pool.mjs:2219-2414)
-//! and `_httpProbe` (:2464-2516), plus the forwarder targets and DNS query (:114-136).
-//!
-//! Event model kept from Node: one phase step per received chunk (`socket.on('data')`), the
-//! socket's idle timer (`socket.setTimeout(timeout)`: restarted by every read and write), and the
-//! same error texts, which end up in `last_error` and the slot hold message.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +6,6 @@ use tokio::net::TcpStream;
 use crate::nodeio::{Clock, Dialer, NodeError, ReadOutcome, read_idle, write_all};
 use crate::tls::{TlsFailure, forwarder_handshake};
 
-/// `FORWARDER_CONNECT_TARGETS` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwarderTarget {
     pub host: [u8; 4],
@@ -27,7 +19,6 @@ pub enum TargetKind {
     Dns,
 }
 
-/// `[{ 1.1.1.1:443 tls one.one.one.one }, { 8.8.8.8:53 dns }]`.
 pub fn forwarder_targets() -> [ForwarderTarget; 2] {
     [
         ForwarderTarget {
@@ -45,10 +36,8 @@ pub fn forwarder_targets() -> [ForwarderTarget; 2] {
     ]
 }
 
-/// `HTTP_PROBE_TARGET` (`1.1.1.1:443`).
 pub const HTTP_PROBE_AUTHORITY: &str = "1.1.1.1:443";
 
-/// `forwarderDnsQuery()` with the given id: an `A example.com` query, RD set.
 pub fn forwarder_dns_query(id: u16) -> Vec<u8> {
     let mut q = Vec::with_capacity(29);
     q.extend_from_slice(&id.to_be_bytes());
@@ -65,16 +54,12 @@ pub fn forwarder_dns_query(id: u16) -> Vec<u8> {
     q
 }
 
-/// Outcome of one `_socksProbe` / `_httpProbe` before the caller's policy re-check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Handshake {
     pub ok: bool,
-    /// `Date.now() - started` on success.
     pub latency_ms: Option<i64>,
     pub error: Option<String>,
-    /// `retryable: true` (the next forwarder target is worth a try).
     pub retryable: bool,
-    /// `reply`: the SOCKS reply code of a refused CONNECT.
     pub reply: Option<u8>,
 }
 
@@ -103,7 +88,6 @@ impl Handshake {
     }
 }
 
-/// What a handshake needs to know about the row.
 #[derive(Clone, Debug, Default)]
 pub struct Creds {
     pub username: String,
@@ -123,10 +107,8 @@ enum Phase {
     Dns,
 }
 
-/// Random source of the DNS query id (`crypto.randomInt(0, 0x10000)`).
 pub type DnsId = Arc<dyn Fn() -> u16 + Send + Sync>;
 
-/// `_socksProbe(proxy, host, timeout, target)`.
 #[allow(clippy::too_many_arguments)] // Node's (proxy, host, timeout, target) + dialer, DNS id, clock
 pub async fn socks_probe(
     dialer: &dyn Dialer,
@@ -140,14 +122,12 @@ pub async fn socks_probe(
 ) -> Handshake {
     let idle = Duration::from_millis(timeout_ms);
     let started = now();
-    // Before 'connect' the idle timer runs from net.connect; `connected` stays false.
     let mut sock: TcpStream = match tokio::time::timeout(idle, dialer.connect(host, port)).await {
         Err(_) => return Handshake::fail("timeout"),
         Ok(Err(e)) => return Handshake::fail(e.message),
         Ok(Ok((s, _))) => s,
     };
     let mut greeted = false;
-    // notSocks(): connected && !greeted.
     let not_socks = |greeted: bool| (!greeted).then(|| NOT_SOCKS5.to_string());
     if let Err(e) = write_all(&mut sock, &[0x05, 0x02, 0x00, 0x02]).await {
         return Handshake::fail(not_socks(greeted).unwrap_or(e.message));
@@ -336,7 +316,6 @@ enum Step {
     Tls(&'static str),
 }
 
-/// `startConnect()`: no target = the greeting was the whole check.
 fn start_connect(
     target: Option<&ForwarderTarget>,
     phase: &mut Phase,
@@ -353,7 +332,6 @@ fn start_connect(
     Step::Write(out)
 }
 
-/// `_httpProbe(proxy, host, timeout)`: `CONNECT 1.1.1.1:443` with optional Basic auth.
 pub async fn http_probe(
     dialer: &dyn Dialer,
     host: &str,
@@ -414,7 +392,6 @@ pub async fn http_probe(
     }
 }
 
-/// The CONNECT request `_httpProbe` writes.
 pub fn http_connect_request(creds: &Creds) -> String {
     let mut lines = vec![
         format!("CONNECT {HTTP_PROBE_AUTHORITY} HTTP/1.1"),
@@ -429,7 +406,6 @@ pub fn http_connect_request(creds: &Creds) -> String {
     format!("{}\r\n\r\n", lines.join("\r\n"))
 }
 
-/// `Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')`.
 pub fn basic_token(user: &str, pass: &str) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
@@ -439,7 +415,6 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// `/^HTTP\/1\.[01] (\d{3})/` on the latin1 status line.
 pub fn status_code(line: &[u8]) -> Option<u16> {
     let rest = line
         .strip_prefix(b"HTTP/1.0 ")

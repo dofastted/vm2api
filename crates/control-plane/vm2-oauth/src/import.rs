@@ -1,13 +1,3 @@
-//! Credential import commit and the vm.json metadata mirror.
-//!
-//! Ports oauth/import-commit.mjs `importedCredentialFromOauth` (:96) and oauth-credentials.mjs
-//! `stripCredentialSecrets` (:371), `persistOauthToVm` (:1271), `restoreScheduleAfterLiveCredential` (:1260),
-//! the temp-park helpers `setVmTempPark`/`clearVmTempPark`/`clearClaudeAuthCooldown`/`isQuotaParkReason`
-//! (:1404-1530) and `mirrorWorkerCredentialsToVm` (:1248).
-//!
-//! vm.json never receives a token: only presence flags, expiry, identity and mode. The slot actor applies
-//! these transforms and writes the file. `ensureVmSlotMachineProfile` (identity package, S2) is a hook.
-
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
@@ -35,7 +25,6 @@ const SENSITIVE_CREDENTIAL_KEYS: [&str; 10] = [
     "apiKey",
 ];
 
-/// `stripCredentialSecrets` (in place).
 pub fn strip_credential_secrets(claude: &mut Value) {
     if let Value::Object(m) = claude {
         for k in SENSITIVE_CREDENTIAL_KEYS {
@@ -89,7 +78,6 @@ fn claude_mut(vm: &mut Value) -> &mut Map<String, Value> {
     entry.as_object_mut().expect("object")
 }
 
-/// `setVmTempPark(vm, { until, reason, now })`: both mirrors kept identical.
 pub fn set_vm_temp_park(vm: &mut Value, until: Option<&Value>, reason: Option<&str>, now_ms: i64) {
     let until_ms = parse_temp_park_until_ms(until);
     let why = reason.map(str::trim).unwrap_or("").to_string();
@@ -119,7 +107,6 @@ pub fn set_vm_temp_park(vm: &mut Value, until: Option<&Value>, reason: Option<&s
     }
 }
 
-/// `clearVmTempPark(vm, { clearGeneration })`.
 pub fn clear_vm_temp_park(vm: &mut Value, clear_generation: bool) {
     let Some(m) = vm.as_object_mut() else { return };
     if let Some(Value::Object(c)) = m.get_mut("claude") {
@@ -156,7 +143,6 @@ fn find_preserved_quota_park(vm: &Value, now_ms: i64) -> Option<(i64, Option<Str
     }
 }
 
-/// `clearClaudeAuthCooldown`: drop the auth park, keep a quota park.
 pub fn clear_claude_auth_cooldown(vm: &mut Value, now_ms: i64) {
     if let Some((until, reason)) = find_preserved_quota_park(vm, now_ms) {
         let until_v = if until != 0 {
@@ -214,7 +200,6 @@ pub fn restore_schedule_after_live_credential(
     }
 }
 
-/// `ensureVmSlotMachineProfile` + timezone/locale fill (identity package).
 pub type MachineProfileHook = Arc<dyn Fn(&mut Value) + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -230,7 +215,6 @@ static PREV_REVOKED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex")
 });
 
-/// `persistOauthToVm` on the parsed vm.json. Returns the lifecycle calls Node makes (auto-close cancelled).
 pub fn persist_oauth_to_vm(
     vm: &mut Value,
     cred: &Value,
@@ -393,7 +377,6 @@ pub fn persist_oauth_to_vm(
     restore_schedule_after_live_credential(vm, opts.operator_import, live_grant, now_ms);
     {
         let m = vm.as_object_mut().expect("object");
-        // operatorImport: clearAutoStop; otherwise clearPendingAutoStop.
         if opts.operator_import
             || (!truthy(m.get("unschedulable"))
                 && js::get(m.get("auto_stop"), "state") == Some(&json!("pending")))
@@ -454,7 +437,6 @@ pub fn persist_oauth_to_vm(
     calls
 }
 
-/// import-commit.mjs `importedCredentialFromOauth(oauth, existing)`: what an import hands the credential writer.
 pub fn imported_credential_from_oauth(oauth: &Value, existing: &Value, now_ms: i64) -> Value {
     let mode = credential_mode_from_oauth(oauth);
     let scheme = mode::resolve_auth_scheme(
@@ -525,7 +507,6 @@ pub fn imported_credential_from_oauth(oauth: &Value, existing: &Value, now_ms: i
     let mut out = Map::new();
     out.insert("type".into(), json!(mode));
     out.insert("mode".into(), json!(mode));
-    // `oauth.access_token || oauth.accessToken` — undefined drops the key from JSON.
     if let Some(v) = or(&[oauth.get("access_token"), oauth.get("accessToken")]) {
         out.insert("access_token".into(), v.clone());
     }
@@ -564,20 +545,14 @@ pub fn imported_credential_from_oauth(oauth: &Value, existing: &Value, now_ms: i
     Value::Object(out)
 }
 
-/// What `POST /vms/import` does with its body (admin/panel-routes.mjs:9926-10080, the Claude branches).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportPlan {
-    /// Console API key or pasted access token: the oauth object to commit (identity enrichment still runs for
-    /// a pasted access token, as in Node).
     Direct(Value),
-    /// Cookie import: run `session_key` through kin-oauth-auth, then apply [`finish_session_key_import`].
     SessionKey {
         session_key: String,
         inference: bool,
     },
-    /// sub2api / vm2api-vm-package export document (not ported yet: oauth/sub2api-account.mjs).
     Sub2apiExport,
-    /// 400 with this message.
     Reject(String),
 }
 
@@ -589,8 +564,6 @@ fn requested_inference(requested_type: &str, body: &Value) -> bool {
         || js::str_or_empty(body.get("scope")).to_lowercase() == "inference"
 }
 
-/// The pure half of the Claude import route: which credential kind the body carries and its oauth object.
-/// `is_export` is `isSub2apiAccountExport` over `[body.sub2api, body.account, body]`.
 pub fn plan_import(body: &Value, is_export: bool, now_ms: i64) -> ImportPlan {
     let session_key = js::str_or_empty(or(&[
         body.get("sessionKey"),
@@ -696,7 +669,6 @@ pub fn plan_import(body: &Value, is_export: bool, now_ms: i64) -> ImportPlan {
     ImportPlan::Direct(oauth)
 }
 
-/// After a cookie import's `session_key` exchange (`sessionKeyToOAuth` return + the route's inference relabel).
 pub fn finish_session_key_import(credential: &Value, inference: bool, body: &Value) -> Value {
     let mut out = crate::oauth_auth::session_key_result(credential, inference);
     if inference {
@@ -712,7 +684,6 @@ pub fn finish_session_key_import(credential: &Value, inference: bool, body: &Val
     out
 }
 
-/// oauth-identity.mjs `applyOauthIdentity(cred, identity)`.
 pub fn apply_oauth_identity(cred: &Value, id: &mode::OauthIdentity) -> Value {
     let mut next = cred.as_object().cloned().unwrap_or_default();
     if let Some(e) = &id.email {
@@ -739,14 +710,10 @@ pub fn apply_oauth_identity(cred: &Value, id: &mode::OauthIdentity) -> Value {
     Value::Object(next)
 }
 
-/// `oauthIdentityComplete`: email, account and org all known.
 pub fn oauth_identity_complete(id: &mode::OauthIdentity) -> bool {
     id.email.is_some() && id.account_uuid.is_some() && id.org_uuid.is_some()
 }
 
-/// The import route's condition for filling identity (panel-routes.mjs:10087): an OAuth access token, not a
-/// Console key, and either exchanged on the controller or (exchanged in the slot) still missing the email
-/// with a non-empty bound exit.
 pub fn should_enrich_identity(
     oauth: &Value,
     wants_api_key: bool,

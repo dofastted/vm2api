@@ -1,11 +1,5 @@
-//! Write results and cache invalidation. A repository write returns [`Committed<T>`]: the value as
-//! stored plus the [`Invalidation`] to publish once the source of truth is updated (local L1 drop +
-//! PG `NOTIFY vm2api_cache_invalidate`, same shape as Node `{ keys, prefixes }`). It is `#[must_use]`
-//! so a caller cannot commit and forget to invalidate.
-
 use std::sync::Arc;
 
-/// One invalidation event (Node `{ keys, prefixes }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct Invalidation {
@@ -47,12 +41,10 @@ impl Invalidation {
     }
 }
 
-/// Where invalidations go (vm2-store implements it with its L1 + NOTIFY hub).
 pub trait InvalidationSink: Send + Sync {
     fn publish(&self, inv: &Invalidation);
 }
 
-/// Sink for tests and for a vm2d without a store yet.
 #[derive(Debug, Default)]
 pub struct NoopInvalidation;
 
@@ -60,7 +52,6 @@ impl InvalidationSink for NoopInvalidation {
     fn publish(&self, _inv: &Invalidation) {}
 }
 
-/// A value whose write reached the source of truth, with what must be invalidated.
 #[derive(Debug, Clone, PartialEq)]
 #[must_use = "publish the invalidation (Committed::publish) after a successful write"]
 pub struct Committed<T> {
@@ -91,7 +82,6 @@ impl<T> Committed<T> {
         }
     }
 
-    /// Publish and hand back the value.
     pub fn publish(self, sink: &dyn InvalidationSink) -> T {
         if !self.invalidation.is_empty() {
             sink.publish(&self.invalidation);
