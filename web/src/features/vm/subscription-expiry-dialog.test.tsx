@@ -132,7 +132,6 @@ describe('SubscriptionExpiryDialog', () => {
       subscription_expires_source: 'manual',
     }
 
-    // Open -> initializes to vm1's expiry date.
     let tree = renderStep({ vm: vm1, open: true })
     let input = findElement(
       tree,
@@ -140,12 +139,10 @@ describe('SubscriptionExpiryDialog', () => {
     )
     expect(input?.props.value).toBe('2026-12-20')
 
-    // User edits the input locally before saving.
     ;(input?.props.onChange as (e: { target: { value: string } }) => void)({
       target: { value: '2027-06-01' },
     })
 
-    // 5s background poll returns a fresh object reference for the same slot id.
     tree = renderStep({
       vm: { ...vm1, utilization_5h: 0.42 },
       open: true,
@@ -156,7 +153,6 @@ describe('SubscriptionExpiryDialog', () => {
     )
     expect(input?.props.value).toBe('2027-06-01')
 
-    // Switching to another VM while open re-initializes to the new VM's date.
     tree = renderStep({
       vm: {
         id: 'cc-02',
@@ -171,7 +167,6 @@ describe('SubscriptionExpiryDialog', () => {
     )
     expect(input?.props.value).toBe('2027-01-15')
 
-    // Closing and re-opening vm1 resets back to vm1's persisted date.
     renderStep({ vm: vm1, open: false })
     tree = renderStep({ vm: vm1, open: true })
     input = findElement(

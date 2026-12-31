@@ -122,7 +122,6 @@ export function FieldError({
   )
 }
 
-/** 标签、控件、说明或错误。控件的 id 用 `id`，说明的 id 是 `${id}-note`。 */
 export function Field({
   id,
   label,
@@ -226,7 +225,6 @@ export function Picker({
   )
 }
 
-/** 选代理。当前绑的那个即使删了、停了也列出来，说清楚它现在的情况。 */
 export function ProxyPicker({
   current,
   proxies,
@@ -236,7 +234,6 @@ export function ProxyPicker({
 }: {
   current: KeyProxy
   proxies: ReturnType<typeof selectableProxies>
-  /** 行内只写名称，不写地址。 */
   short?: boolean
   onChange: (proxyId: string) => void
   id?: string
@@ -295,7 +292,6 @@ function RawText({ text }: { text: string }) {
   )
 }
 
-/** 引导里的失败说明：原因、下一步、原始返回。 */
 export function FailureNote({
   failure,
   host,
@@ -348,7 +344,6 @@ export function FailureNote({
   )
 }
 
-/** 各客户端的配置，一键复制。 */
 export function ClientConfigBox(props: {
   protocol: Protocol
   gateway: string

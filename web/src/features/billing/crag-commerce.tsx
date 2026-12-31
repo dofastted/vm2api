@@ -122,7 +122,6 @@ export function CragCommerce({
     price: number,
     method: PaymentMethod
   ) => void
-  /** 目录声明的排版，已由 normalizeLayout 解析，缺省即缺省排版。 */
   layout: ResolvedLayout
   detailOpen: boolean
   onToggle: (id: FoldId) => void

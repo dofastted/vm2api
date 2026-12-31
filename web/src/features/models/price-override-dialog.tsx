@@ -44,11 +44,9 @@ type Draft = FieldDraft & {
   modes: Partial<
     Record<ModeKey, (FieldDraft & { tiers?: Price['tiers'] }) | null>
   >
-  /** GPT Image token band; null when the model has none. */
   image: ImageDraft | null
 }
 
-/** Anthropic prices `fast`; OpenAI service tiers are flex / priority / ultrafast; Google uses base + long-context tiers. */
 const PLATFORM_MODES: Record<'anthropic' | 'openai' | 'google', ModeKey[]> = {
   anthropic: ['fast'],
   openai: ['flex', 'priority', 'ultrafast'],
@@ -90,7 +88,6 @@ function fromEntry(entry: PricingEntry): Draft {
   const src = entry.override ?? entry.effective
   const modes: Draft['modes'] = {}
   for (const key of MODE_KEYS) {
-    // Keep the scheduled builtin Ultrafast rates unless an override is explicitly enabled.
     const mode =
       key === 'ultrafast' ? entry.override?.modes?.[key] : src?.modes?.[key]
     modes[key] = mode ? { ...fromPrice(mode), tiers: mode.tiers } : null
@@ -145,7 +142,6 @@ function parseOpt(
   return n
 }
 
-/** PUT 体：cache_5m / cache_1h 可省略，交给服务端按平台补全。 */
 type OverridePrice = {
   input: number
   output: number
@@ -245,7 +241,6 @@ function assemblePrice(d: Draft): OverridePrice | ValidationFailure {
     const filled = [d.image.input, d.image.output, d.image.cache_read].some(
       (v) => v.trim() !== ''
     )
-    // All blank: the server keeps the builtin image band for this model.
     if (filled) {
       const input = parseReq(d.image.input, '图像输入')
       if (typeof input === 'object') {
@@ -283,7 +278,6 @@ function FieldGrid({
   const openai = platform === 'openai'
   const google = platform === 'google'
   function set(key: keyof FieldDraft, raw: string) {
-    // OpenAI has one cache-write rate; keep both stored fields equal.
     if (openai && key === 'cache_5m') {
       onChange({ ...value, cache_5m: raw, cache_1h: raw })
       return
@@ -621,7 +615,6 @@ export function PriceOverrideDialog({
                     : '档位价（fast）'}
                 </h4>
                 {MODE_KEYS
-                  // An existing price for the other platform's mode stays visible so it is not lost.
                   .filter(
                     (mode) =>
                       PLATFORM_MODES[platform].includes(mode) ||

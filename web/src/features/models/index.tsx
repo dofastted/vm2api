@@ -151,7 +151,6 @@ export function ModelsPage() {
   }, [catalogPlatform, pageTab, q.isLoading])
 
   const rows = useMemo(() => listModelEntries(draft), [draft])
-  // 账号都没有的模型默认收起；配置仍在，账号重新探测到就会回来。
   const owned = useMemo(() => {
     const ids = q.data?.available
     return ids ? rows.filter((m) => ids.includes(m.id)) : rows
@@ -209,8 +208,6 @@ export function ModelsPage() {
     return () => window.removeEventListener('beforeunload', onLeave)
   }, [dirty])
 
-  // beforeunload only covers tab close/reload — client-side route changes
-  // (sidebar nav, browser back) go through the router and never fire it.
   const leaveBlocker = useBlocker({
     shouldBlockFn: () => dirty,
     enableBeforeUnload: false,
@@ -487,7 +484,6 @@ export function ModelsPage() {
   const openaiPool = !apiTabActive && catalogPlatform === 'openai'
   const googlePool = !apiTabActive && catalogPlatform === 'google'
   const imageTools = q.data?.image_tools || []
-  // Mapping targets follow the saved policy: the server validates against it.
   const gptTargets = openaiPool ? mappingTargets(all) : []
   const imageIds = imageTools.flatMap((m) => [m.id, ...m.snapshots])
   const poolTitle = apiTabActive

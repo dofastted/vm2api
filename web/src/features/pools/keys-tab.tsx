@@ -59,7 +59,6 @@ function keyAllowedPoolIds(item: ApiKeyItem): string[] {
 
 const keyUrl = (id: string) => `/api/panel/api-keys/${encodeURIComponent(id)}`
 
-/** 旧密钥如果和新规则完全一致，先原样转过去（范围不变），之后都按新规则增减。 */
 async function convertIfLegacy(key: ApiKeyItem) {
   if (key.scope_summary?.kind !== 'legacy') return
   await api(keyUrl(key.id), {
@@ -133,7 +132,6 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
       (k) => k.key_mode !== 'image_only' && !boundIds.has(k.id)
     )
   }, [allKeys, boundKeys])
-  // 旧配置要先在密钥页改用新规则，否则绑定会悄悄改变它原来的范围。
   const bindable = unboundKeys.filter((k) => keyScopeOf(k))
   const legacyCount = unboundKeys.length - bindable.length
 
@@ -434,7 +432,6 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
   )
 }
 
-/** 操作前由后端算出这把密钥会多什么、少什么。 */
 function useScopeImpact(
   open: boolean,
   key: ApiKeyItem | undefined,
@@ -504,7 +501,6 @@ function ScopeImpact({
   )
 }
 
-/** 旧配置仍按旧规则解绑，后果照实写。 */
 function legacyUnbindText(key: ApiKeyItem, pool: SchedulerPool): string {
   const name = key.name || key.id
   if (key.scope_summary?.conversion?.reason === 'no_resources')

@@ -43,7 +43,6 @@ describe('方格树', () => {
       ['normal', ['a2', 'a3']],
       ['unavailable', ['a4']],
     ])
-    // 需关注置顶和列表一致。
     expect(treeIds(buildTree(VMS, PREFS, true)).slice(0, 3)).toEqual([
       'a4',
       'a2',
@@ -140,7 +139,6 @@ describe('方格树', () => {
     const stats = poolMembershipStats(tree)
     expect(stats).toMatchObject({ members: 4, unique: 3, shared: 1 })
     expect(stats.names.get('shared')).toEqual(['池 A', '池 B', '池 C'])
-    // 手机全景保留未命中的方格，但不计入统计。
     expect(poolMembershipStats(tree, new Set(['shared']))).toMatchObject({
       members: 3,
       unique: 1,
@@ -182,18 +180,15 @@ describe('方格树', () => {
       'a2',
       'a4',
     ])
-    // 换回别的排序时，拖出来的顺序先不用，但还留着。
     expect(
       treeIds(buildTree(VMS, { ...saved, manual: false }, false)).slice(0, 2)
     ).toEqual(['a2', 'a3'])
-    // 有槽暂时没加载出来时接着拖，它们存过的先后还在。
     const partial = applyTreeMove(
       buildTree(VMS.slice(0, 2), saved, false),
       saved,
       { kind: 'tile', from: 'a1', to: 'a2', side: 'before' }
     )
     expect(partial.order).toEqual(['a1', 'a2', 'a3', 'a4', 'c1'])
-    // 之后新建的槽排在后面。
     expect(
       treeIds(buildTree([slot('new'), ...VMS], saved, false)).slice(0, 3)
     ).toEqual(['a3', 'a2', 'new'])

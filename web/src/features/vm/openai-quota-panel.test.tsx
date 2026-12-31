@@ -358,7 +358,6 @@ describe('OpenAI 24h window rendering (#1744)', () => {
     expect(html).toContain('$10.00 / ≈$240.00')
     expect(html).toContain('余 $230.00（按上个窗口）')
 
-    // Even immediately after rollover when current pct is null (待刷新), previous-window fallback still shows.
     const rolloverHtml = renderToStaticMarkup(
       <OpenaiQuotaPanel
         vm={makeVm({

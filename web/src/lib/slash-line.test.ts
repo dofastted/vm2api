@@ -3,7 +3,6 @@ import { SLASH_IDLE, type SlashLine, slashInput } from './slash-line'
 
 const NAMES = ['/usage', '/wrap', '/reload', '/sync', '/help', '/clear']
 
-/** 逐键喂入，收集发给 shell 的字节与执行的指令。 */
 function feed(
   keys: string[],
   intercept = true,

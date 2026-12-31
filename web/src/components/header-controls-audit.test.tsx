@@ -587,7 +587,6 @@ describe('Chrome autofill suppression outside auth', () => {
   })
 
   it('forbids autoFocus JSX attributes inside ConfirmDialog children across all features (autoFocus lets Radix skip onOpenAutoFocus, breaking returnFocusRef)', () => {
-    // 正反例校验：仅识别 ConfirmDialog 后代 JSX 属性，不误报注释与文本文案
     expect(
       hasAutoFocusAttrInsideConfirmDialog(
         '<ConfirmDialog>{/* avoid autoFocus */}<span>autoFocus</span></ConfirmDialog>',
@@ -697,7 +696,6 @@ describe('web-ux foundation primitives', () => {
     vi.stubGlobal('HTMLElement', Object)
     vi.stubGlobal('document', doc)
 
-    // 1) Enter on external trigger opens idle dialog and captures trigger
     hookState.enabled = true
     hookState.values.length = 0
     hookState.refs.length = 0
@@ -728,7 +726,6 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onOpenChange?.(false)
     expect(onOpenChange).toHaveBeenCalledWith(false)
 
-    // 2) Tab to confirm button -> Space triggers isLoading while disabled button still holds activeElement
     onOpenChange.mockClear()
     hookState.cursor = 0
     hookState.refCursor = 0
@@ -763,7 +760,6 @@ describe('web-ux foundation primitives', () => {
       doc.activeElement = contentRefObj.current
     })
 
-    // 2a) contains(active) === true AND active.matches(':disabled') === true -> moves focus to dialog container
     doc.activeElement = disabledConfirmBtn
     contentRefObj.current = {
       contains: (node: unknown) =>
@@ -775,7 +771,6 @@ describe('web-ux foundation primitives', () => {
     expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
     expect(doc.activeElement).toBe(contentRefObj.current)
 
-    // 2b) contains(active) === true AND active is an enabled internal input -> preserves focus on input
     contentFocus.mockClear()
     doc.activeElement = enabledInternalInput
     contentRefObj.current = {
@@ -786,7 +781,6 @@ describe('web-ux foundation primitives', () => {
     expect(contentFocus).not.toHaveBeenCalled()
     expect(doc.activeElement).toBe(enabledInternalInput)
 
-    // 2c) !contains(active) (focus already dropped to body) -> moves focus back to dialog container
     contentFocus.mockClear()
     doc.activeElement = doc.body
     contentRefObj.current = {
@@ -803,7 +797,6 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onOpenChange?.(false)
     expect(onOpenChange).not.toHaveBeenCalled()
 
-    // 3) Closing restores focus to the still-connected external trigger captured on open
     const closeEvent = { preventDefault: vi.fn() }
     mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
     expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
@@ -828,7 +821,6 @@ describe('web-ux foundation primitives', () => {
     vi.stubGlobal('HTMLElement', Object)
     vi.stubGlobal('document', doc)
 
-    // 1) Without initialFocusRef: keeps default AlertDialog open focus behavior
     hookState.enabled = true
     hookState.values.length = 0
     hookState.refs.length = 0
@@ -848,7 +840,6 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onOpenAutoFocus?.(defaultOpenEvent)
     expect(defaultOpenEvent.preventDefault).not.toHaveBeenCalled()
 
-    // 2) With initialFocusRef & !isLoading: focuses initialFocusRef on open and restores trigger on close
     hookState.cursor = 0
     hookState.refCursor = 0
     hookState.effects.length = 0
@@ -873,7 +864,6 @@ describe('web-ux foundation primitives', () => {
     expect(customCloseEvent.preventDefault).toHaveBeenCalledTimes(1)
     expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
 
-    // 3) While isLoading=true: dialog container focus takes precedence over initialFocusRef
     initialInputFocus.mockClear()
     hookState.cursor = 0
     hookState.refCursor = 0

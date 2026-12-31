@@ -1,14 +1,6 @@
 import { CircleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 
-/**
- * 未保存更改的浮动操作条。设置页的保存不再挂在页头 ——
- * 草稿一旦偏离服务端快照，操作条从底部滑入；保存成功、
- * 放弃或草稿改回原值后随 dirty 消失直接卸载（退出不做动画）。
- *
- * blockedReason 非空时保存被拦（persona 模板校验失败），
- * 原因直接写在条上，不藏在点击后的 toast 里。
- */
 export function SaveBar({
   blockedReason,
   summary,

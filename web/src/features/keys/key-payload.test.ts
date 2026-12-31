@@ -354,7 +354,6 @@ describe('API key payload', () => {
       })
       for (const field of SCOPE_FIELDS) expect(body).not.toHaveProperty(field)
     }
-    // Converting is an explicit choice, and then the whole scope is sent.
     const initial = legacy(false)
     expect(
       keyPayload(
@@ -381,7 +380,6 @@ describe('API key payload', () => {
     expect(
       keyPayload({ ...draft, name: 'renamed' }, { isAdmin: false, initial })
     ).toEqual({ name: 'renamed' })
-    // For an admin, all resources also means Google.
     expect(keyDraftOf(initial).scope?.access_mode).toBe('scoped')
     for (const other of [
       own({ platforms: ['openai'] }),
@@ -409,7 +407,6 @@ describe('API key payload', () => {
         ' claude-sonnet-5, gpt-6-sol，CLAUDE-SONNET-5\nclaude-haiku-4-5  '
       )
     ).toEqual(['claude-sonnet-5', 'gpt-6-sol', 'claude-haiku-4-5'])
-    // Emptying the list on edit clears the limit.
     const initial: ApiKeyItem = { ...legacy(true), allowed_models: ['m'] }
     expect(
       keyPayload(
@@ -438,7 +435,6 @@ describe('API key payload', () => {
       category: 'oauth',
       group_type: 'all',
     })
-    // The image endpoint rejects unknown fields.
     for (const field of ['access_mode', 'platforms', 'device_id_trust'])
       expect(body).not.toHaveProperty(field)
     expect(() => keyPayload(draft, { isAdmin: false })).toThrow('管理员')
@@ -506,14 +502,12 @@ describe('key scope wording', () => {
       text: '多个分组池，平时只用默认池',
     })
     expect(keyScopeOf(legacy(false))).toBeNull()
-    // No snapshot: still legacy, with no invented numbers.
     expect(
       keyScopeView({
         id: 'k',
         scope_summary: summary({ kind: 'legacy', conversion: null }),
       })
     ).toMatchObject({ kind: 'legacy', text: '沿用旧规则' })
-    // A missing summary is unknown, never "all".
     expect(keyScopeView({ id: 'k' })).toEqual({ kind: 'unknown' })
   })
 
@@ -700,7 +694,6 @@ describe('key editor', () => {
         },
       },
     }
-    // A pool-bound key's scope belongs to the admin: read-only for its user.
     const readOnly = renderToStaticMarkup(
       createElement(
         QueryClientProvider,

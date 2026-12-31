@@ -29,10 +29,6 @@ import type { VmPlatform } from './vm-platform'
 export type VmSortKey =
   'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
 
-/**
- * 二态状态排序：可用（未受限优先，受限自动沉底）→ 不可用（按失效与关闭归底）。
- * 同子组内按调度优先级（高优先在前）排列。
- */
 function statusRank(vm: Vm): number {
   if (availabilityStateOf(vm) === 'unavailable') {
     return vmCredDead(vm) ? 3 : 2
@@ -46,12 +42,6 @@ function statusRank(vm: Vm): number {
   return restrictedPenalty + tierOffset
 }
 
-/**
- * 无效凭证组内的次序：最近坏掉的排最前。
- *
- * 这一组不按 vm-01/vm-02 的命名排 —— 名字顺序对「哪台刚出事」毫无信息量，
- * 运维盯着这组就是要先处理刚坏的那台。`vmFailedAt` 大的在前。
- */
 function deadCmp(a: Vm, b: Vm): number {
   const d = vmFailedAt(b) - vmFailedAt(a)
   if (d) return d
@@ -79,7 +69,6 @@ export function sortVms(
         return Number(vm.today_cost || 0)
       case 'total':
         return vmTotalCost(vm, accounts)
-      // null (no prompt tokens) sorts below a real 0% hit rate
       case 'cache':
         return vmCacheHitPct(vm, accounts) ?? -1
       case 'remain':
@@ -91,9 +80,6 @@ export function sortVms(
     }
   }
   return vms.slice().sort((a, b) => {
-    // 二态强顺序不变量：
-    // 1. 「可用」永远排在「不可用」之前（不可用中失效凭证按最近失效优先便于排障）。
-    // 2. 「可用」内未受限永远在前，受限槽位自动沉到可用底部（不受排序键干扰）。
     const uaAvail = availabilityStateOf(a) === 'unavailable'
     const ubAvail = availabilityStateOf(b) === 'unavailable'
     if (uaAvail !== ubAvail) return uaAvail ? 1 : -1
@@ -137,11 +123,6 @@ export function sortVms(
   })
 }
 
-/**
- * 按状态分区筛选 + 全文搜索。
- * 等级与凭证类型仍参与全文搜索（可以直接搜 "Max" / "OAuth"）。
- * `kind` 切 Claude / GPT 凭证面，默认全部。
- */
 export type VmKindFilter = 'all' | VmPlatform
 
 export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {

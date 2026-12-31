@@ -114,7 +114,6 @@ describe('logs live animations, reduced-motion cascade, and fullscreen poll inte
     const cssPath = path.resolve(here, '../../styles/index.css')
     const css = fs.readFileSync(cssPath, 'utf8')
 
-    // MatchMedia mock confirming reduced-motion media query format
     const matchMedia = vi.fn((query: string) => ({
       matches: query === '(prefers-reduced-motion: reduce)',
       media: query,
@@ -145,7 +144,6 @@ describe('logs live animations, reduced-motion cascade, and fullscreen poll inte
       baseFailFlashIdx
     )
 
-    // Extract all @media (prefers-reduced-motion: reduce) blocks that appear AFTER lastBaseRuleEnd
     const tailCss = css.slice(lastBaseRuleEnd)
     const reducedMediaIdx = tailCss.indexOf(
       '@media (prefers-reduced-motion: reduce)'
@@ -223,13 +221,11 @@ describe('logs live animations, reduced-motion cascade, and fullscreen poll inte
 
     expect(busListener).not.toBeNull()
 
-    // Drain any mount-time rAFs (e.g. remeasuring) before testing liveAnimationBus rAF recycling
     for (const [id, cb] of [...rafQueue.entries()]) {
       rafQueue.delete(id)
       cb(16)
     }
 
-    // Trigger enter animation and run rAF for liveAnimationBus
     busListener!({ enteredKeys: ['req:r1'], settledKeys: [] })
     const completedIds: number[] = []
     for (const [id, cb] of [...rafQueue.entries()]) {
@@ -240,15 +236,12 @@ describe('logs live animations, reduced-motion cascade, and fullscreen poll inte
     expect(completedIds).toHaveLength(1)
     expect(fakeRowEl.dataset.liveEnter).toBe('enter')
 
-    // Inner 160ms animation bubbling up MUST NOT clear data-live-enter
     fakeRowEl.dispatch('animationend', { animationName: 'logs-live-enter' })
     expect(fakeRowEl.dataset.liveEnter).toBe('enter')
 
-    // Outer 900ms flash animation finishing MUST clear data-live-enter
     fakeRowEl.dispatch('animationend', { animationName: 'logs-live-flash' })
     expect(fakeRowEl.dataset.liveEnter).toBeUndefined()
 
-    // Trigger another rAF and leave it pending, then unmount
     busListener!({
       enteredKeys: [],
       settledKeys: [{ key: 'req:r1', kind: 'settle' }],
@@ -258,7 +251,6 @@ describe('logs live animations, reduced-motion cascade, and fullscreen poll inte
 
     for (const cleanup of cleanups) cleanup()
 
-    // Only the still-pending rAF ID should be canceled; already-completed rAF IDs must have been recycled
     expect(canceledIds).toContain(pendingId)
     for (const doneId of completedIds) {
       expect(canceledIds).not.toContain(doneId)

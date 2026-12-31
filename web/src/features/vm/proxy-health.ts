@@ -7,10 +7,6 @@ export type ProxyHealth = {
   reasons: string[]
 }
 
-/**
- * 单槽 SOCKS5 健康分。延迟和连续失败是运营下一步要不要换绑的依据；
- * 有票无代理是 fail-closed，直接 0 分。
- */
 export function proxyHealthOf(vm: Vm, proxy: VmProxySnap): ProxyHealth {
   if (vm.has_token && !proxy.host && !vm.proxy_id) {
     return {
@@ -40,10 +36,6 @@ export function proxyHealthOf(vm: Vm, proxy: VmProxySnap): ProxyHealth {
   return proxyOwnHealthOf(proxy)
 }
 
-/**
- * 代理自身的健康分，不掺 VM 绑定关系。一条代理可能绑 0~N 台 VM，
- * 没有单一 vm 可传给 `proxyHealthOf`。
- */
 export function proxyOwnHealthOf(proxy: VmProxySnap): ProxyHealth {
   if (proxy.blocked_reason === 'ipv6_disabled') {
     return {

@@ -250,7 +250,6 @@ test('batch import gives each account its own seat, chosen row first, and marks 
     'px-1',
     'px-2',
   ])
-  // A row that is already full is skipped.
   expect(
     geminiBatchProxyIds(
       'px-1',
@@ -259,11 +258,9 @@ test('batch import gives each account its own seat, chosen row first, and marks 
       geminiSeats(1, [env('gemini-x', 'px-2')])
     )
   ).toEqual(['px-1', 'px-3'])
-  // A row kept for degraded accounts is used only when it was chosen.
   expect(geminiBatchProxyIds('px-1', rows, 2, empty, ['px-1', 'px-2'])).toEqual(
     ['px-1', 'px-3']
   )
-  // Unknown seats: every account on the chosen row, as before.
   expect(geminiBatchProxyIds('px-1', rows, 3, null)).toEqual([
     'px-1',
     'px-1',
@@ -279,7 +276,6 @@ function client(
     proxy_id: string
     auth_state?: string
   }[],
-  /** null = an older server that does not report the cap */
   bindLimit: number | null = 1
 ) {
   const c = new QueryClient()
@@ -334,7 +330,6 @@ test('the create form only offers rows with a free Gemini seat', () => {
   )
   expect(shared).toContain('value="px-shared"')
 
-  // An older server without the cap keeps every row and shows no seat note.
   const oldServer = renderCreateForm(
     client([row('px-full'), row('px-free')], [env('gemini-a', 'px-full')], null)
   )
@@ -383,7 +378,6 @@ test('the change-proxy picker only offers other rows with a free Gemini seat', (
     '<option value="px-free">Gemini 0/1 · 余 1 · px-free</option>'
   )
   expect(html).not.toContain('value="px-full"')
-  // The row it already uses is the bound one, not a candidate.
   expect(html).not.toContain('value="px-mine"')
 })
 
@@ -405,7 +399,6 @@ test('the change-proxy picker says so when every other row is taken', () => {
   )
   expect(html).not.toContain('value="px-full"')
   expect(html).toContain('每条代理的 Gemini 环境名额都已占用（每条 1 个）。')
-  // Without seats (older server) the other row is offered as before.
   const unknown = renderToStaticMarkup(
     <QueryClientProvider
       client={client([row('px-mine'), row('px-full')], environments, null)}

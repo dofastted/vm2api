@@ -64,7 +64,6 @@ export function routingQueryOptions() {
   })
 }
 
-/** 显示账号上限和调度状态的查询，按前缀刷新。 */
 export const ACCOUNT_KEYS = [
   ['panel', 'vms'],
   ['panel', 'vm'],
@@ -239,7 +238,6 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string

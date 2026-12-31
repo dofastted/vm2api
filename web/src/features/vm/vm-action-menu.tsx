@@ -42,7 +42,6 @@ import { useVmActions, type VmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
 import { useVmPerms, type VmPerms } from '@/features/vm/vm-perms'
 
-/** 无法刷新时给出原因，与详情页 refreshBlocked 文案一致。 */
 export function refreshBlockedReason(vm: Vm): string {
   if (canRefreshCredential(vm)) return ''
   return credTypeOf(vm) === 'apikey'
@@ -55,7 +54,6 @@ export type SlotMenuItem = {
   label: string
   icon: LucideIcon
   iconClass?: string
-  /** `trigger` 是关闭确认框后要还焦点的按钮。 */
   run: (trigger: HTMLElement | null) => void
   disabled?: boolean
   title?: string
@@ -107,10 +105,6 @@ function ownerItems(
   ]
 }
 
-/**
- * 一台槽的全部操作，按分隔线分组，破坏性操作在最后一组。
- * 行尾菜单和运维抽屉共用，每项什么时候能点只写在这里。
- */
 export function slotMenuGroups(
   vm: Vm,
   actions: VmActions,
@@ -337,7 +331,6 @@ export function slotMenuGroups(
     .filter((items) => items.length > 0)
 }
 
-/** 行尾扩展菜单；破坏性操作收在最后一条分隔线之后。 */
 export function VmActionMenu({
   vm,
   className,
@@ -348,7 +341,6 @@ export function VmActionMenu({
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
   const moreBtnRef = useRef<HTMLButtonElement>(null)
-  // 只读视图不出现任何操作入口。
   if (actions.readOnly === true) return null
   return (
     <DropdownMenu>

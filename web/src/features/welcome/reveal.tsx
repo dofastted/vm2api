@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 
-/** Plays a one-shot entrance once the block scrolls into view. */
 export function Reveal({
   children,
   className,

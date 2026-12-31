@@ -12,8 +12,7 @@ export function buildSafePelicanPreviewDoc(
   allowScripts: boolean,
   compactFit = false
 ): string {
-  // Always strip external <script src=...> tags. Inline scripts run only inside
-  // an opaque-origin sandbox="allow-scripts" (never allow-same-origin) + offline CSP.
+  // Inline scripts run only in opaque-origin sandbox="allow-scripts" (never allow-same-origin) + offline CSP.
   let html = rawHtml.replace(/<script\b[^>]*\bsrc\s*=[\s\S]*?<\/script>/gi, '')
   html = html.replace(/<script\b[^>]*\bsrc\s*=[^>]*\/?>/gi, '')
   if (!allowScripts) {
@@ -30,7 +29,6 @@ export function buildSafePelicanPreviewDoc(
     : /<html[\s>]/i.test(html)
       ? ''
       : wrapperStyle
-  // The policy must precede every byte of model output: a meta CSP does not
-  // cover scripts parsed before it.
+  // Meta CSP must precede every byte of model output.
   return `<!DOCTYPE html>${csp}${style}${html}`
 }

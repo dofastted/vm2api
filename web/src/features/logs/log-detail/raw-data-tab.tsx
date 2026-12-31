@@ -26,7 +26,6 @@ function pretty(value: unknown): string {
   }
 }
 
-/** Empty objects count as absent: debug records store `{}` for unset header maps. */
 function present(value: unknown): boolean {
   if (value == null || value === '') return false
   if (typeof value === 'object' && Object.keys(value as object).length === 0)
@@ -34,10 +33,6 @@ function present(value: unknown): boolean {
   return true
 }
 
-/**
- * 原始数据各块，顺序即请求的实际流向：入站 → 出站 → 返回客户端。
- * 后端写入时已脱敏（Authorization / Cookie / 凭证形态字符串）。
- */
 function sections(item: RequestLogItem): Section[] {
   const res = item.response ?? null
   const all: Section[] = [
@@ -142,10 +137,6 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-/**
- * 「原始数据」页签：debug 采样记录（`/api/panel/request-logs/:id`）。
- * 只有 debug 模式落库的请求才有头/体；普通请求给出开启方式。
- */
 export function RawDataTab({
   requestId,
   logMode,
@@ -249,7 +240,6 @@ export function RawDataTab({
           </Badge>
         ) : null}
         {item?.api_key_presented ? (
-          // 入站 Key 是攻击者可控的明文：只渲染掩码，不设 title、不提供复制。
           <Badge variant='outline' className='font-mono'>
             入站 Key {maskPresentedKey(item.api_key_presented)}
           </Badge>

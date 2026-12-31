@@ -192,7 +192,6 @@ describe('log draft action wording', () => {
       return { filtersTree: filtersTree!, quickTree: quickTree! }
     }
 
-    // 1. 初始展开：未选中「有重试」，搜索词为空。
     let { filtersTree, quickTree } = step()
     const retryBtn = findElement(
       quickTree,
@@ -204,7 +203,6 @@ describe('log draft action wording', () => {
     const searchInput = findElement(quickTree, (el) => el.type === Input)!
     expect(searchInput.props.value).toBe('')
 
-    // 2. 点击「有重试」并输入 "sample"，等待 400 ms 去抖写回 draft。
     ;(retryBtn.props.onClick as () => void)()
     ;({ filtersTree, quickTree } = step())
     ;(
@@ -216,7 +214,6 @@ describe('log draft action wording', () => {
     vi.advanceTimersByTime(400)
     ;({ filtersTree, quickTree } = step())
 
-    // 3. 模拟父组件保持挂载折叠再展开（urlFilters 仍为 {}）：草稿与搜索词保留。
     ;({ filtersTree, quickTree } = step())
     const retryAfter = findElement(
       quickTree,
@@ -230,7 +227,6 @@ describe('log draft action wording', () => {
     )
     expect(applied).toEqual([])
 
-    // 4. 点击「应用筛选」与「重置」仍正常同步。
     const applyBtn = findElement(
       filtersTree,
       (el) =>

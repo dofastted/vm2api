@@ -307,7 +307,6 @@ export function PoolPromptTab({
     return { anthropicMembers: anth, nonAnthropicMembers: other }
   }, [pool.members])
 
-  // OpenAI / Google 分组池强锁 passthrough，但仍允许配置池级模型策略
   if (locked) {
     return (
       <div className='space-y-4'>
@@ -373,7 +372,6 @@ export function PoolPromptTab({
         </Alert>
       ) : null}
 
-      {/* 6 选 1 策略卡片 */}
       <fieldset className='space-y-2.5'>
         <legend className='text-sm font-semibold'>
           选择 Anthropic 池级 System Prompt 策略（6 选 1）
@@ -448,7 +446,6 @@ export function PoolPromptTab({
         </div>
       </fieldset>
 
-      {/* 模式专属参数 */}
       {mode === 'zero_inject' ? (
         <div className='space-y-3'>
           <ZeroInjectNotice />
@@ -624,7 +621,6 @@ export function PoolPromptTab({
         </section>
       ) : null}
 
-      {/* 生效 Anthropic 成员预览 */}
       <section className='space-y-3 rounded-xl border bg-card p-4'>
         <div className='space-y-1'>
           <Label htmlFor='pool-prompt-mask-select'>

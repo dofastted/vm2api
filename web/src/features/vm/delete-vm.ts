@@ -11,11 +11,9 @@ import { cragHostStatusQueryOptions, vmsListQueryOptions } from './queries'
 export type VmDeleteResult = {
   deleted: string
   reclaim_pending?: boolean
-  /** 节点不可达时强制删除：节点上的容器没有清理。 */
   remote_teardown?: 'skipped'
 }
 
-/** 槽所在节点已不在列表里（missing）或连不上（offline）；本机槽、在线节点为 null。 */
 export type NodeGone = 'missing' | 'offline'
 
 export function nodeGoneOf(
@@ -29,7 +27,6 @@ export function nodeGoneOf(
   return nodeReachable(node) ? null : 'offline'
 }
 
-/** 只在删除对话框打开（传入目标槽）时读节点列表。 */
 export function useNodeGone(vm: Vm | null): NodeGone | null {
   const nodes = useQuery({
     ...clusterNodesQueryOptions(),
@@ -38,7 +35,6 @@ export function useNodeGone(vm: Vm | null): NodeGone | null {
   return nodeGoneOf(vm, nodes.data)
 }
 
-/** `force`：节点不可达，服务端复查后只删面板记录，不碰节点上的容器。 */
 export function vmDeletePath(id: string, force = false): string {
   return `/api/panel/vms/${encodeURIComponent(id)}${force ? '?force=1' : ''}`
 }

@@ -98,7 +98,6 @@ type LockedRenewalQuote = {
   renew_order_id?: string
 }
 
-/** renew：逐单原价续费；migrate：把另一台机器的额度和订单整体搬过来。 */
 export function CragCloudOrdersPanel({
   view = 'renew',
   product = 'crag-v2',

@@ -215,8 +215,6 @@ describe('model context window wording', () => {
           </QueryClientProvider>
         )
       }
-      // Run first render with seeded rows via effect-less override: start empty then trigger reset?
-      // Seed state[0] directly after mount:
       renderCard()
       uiMock.values[0] = [
         { alias: AUTO_REVIEW_DEFAULT, target: 'gpt-5', fixed: true },
@@ -287,7 +285,6 @@ describe('model context window wording', () => {
       ;(delTierBtn?.onClick as (() => void) | undefined)?.()
       const confirmTierHtml = renderOverride()
       expect(confirmTierHtml).toContain('删除第 1 档计价？')
-      // Confirming should keep row until user confirms
       expect(confirmTierHtml).toContain('删除第 1 档')
     } finally {
       uiMock.enabled = false

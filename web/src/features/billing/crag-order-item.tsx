@@ -40,7 +40,6 @@ function planTerms(order: ShopOrder) {
   return `${price} · ${quota}`
 }
 
-/** 失败原因、错误码、请求 ID 和下次自动重试时间。 */
 function ActivationProblem({
   order,
   isAdmin,
@@ -127,7 +126,6 @@ export type OrderActions = {
   onApply: (order: ShopOrder, checkOnly?: boolean) => void
 }
 
-/** 付款后显示在摘要下方的三步进度。失败时留在原处，可以直接重试。 */
 export function OrderLive({
   order,
   product,
@@ -145,7 +143,6 @@ export function OrderLive({
   device: boolean
   isAdmin: boolean
   disabled: boolean
-  /** 还缺槽位的数量；读不到时为 undefined。 */
   missing?: number
   feedback?: ApplicationFeedback
   actions: OrderActions
@@ -278,12 +275,10 @@ export function OrderItem({
   order: ShopOrder
   device: boolean
   isAdmin: boolean
-  /** 有别的订单操作正在进行。 */
   disabled: boolean
   loading: boolean
   stale: boolean
   feedback?: ApplicationFeedback
-  /** 已领取的兑换码。 */
   claimed?: string
   copied?: { ok: boolean }
   renewalApplied: boolean

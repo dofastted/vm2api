@@ -16,14 +16,12 @@ import {
   type ServerDocs,
 } from './settings-model'
 
-/** 保存时账号已经改用新上限；这里说同步还会影响什么，各家不同。 */
 const SYNC_NOTE: Record<VendorId, string> = {
   anthropic: '同步后内核配置也会更新，重载后生效',
   openai: '同步更新账号记录和已注册账号的内核上限',
   google: '同步后内核也会更新',
 }
 
-/** 同步后账号的实际情况；有一项没做成就要说出来。 */
 export function applySummary(
   vendor: VendorId,
   stats: CapacityStats
@@ -51,13 +49,11 @@ export function CapacityApply({
 }: {
   vendor: VendorId
   docs: ServerDocs
-  /** 保存容量时的回执，里面有会影响多少账号。 */
   preview: SavedPart | undefined
   onClose: () => void
 }) {
   const qc = useQueryClient()
   const count = preview?.receipt.capacity_stats?.updated
-  // 没有跟随默认值的账号，就没有什么要问的。
   const nothing = count === 0
   useEffect(() => {
     if (nothing) onClose()

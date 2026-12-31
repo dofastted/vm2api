@@ -5,7 +5,6 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
-/** Matches `VM_DISPLAY_NAME_MAX` in vm-registry. */
 export const VM_DISPLAY_NAME_MAX = 80
 
 type VmNameFieldProps = {
@@ -15,7 +14,6 @@ type VmNameFieldProps = {
   onSave: (name: string) => void
 }
 
-/** Panel display name for the slot. */
 export function VmNameField({ vm, canEdit, saving, onSave }: VmNameFieldProps) {
   const code = slotCodeOf(vm)
   const custom = slotCustomName(vm)

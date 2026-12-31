@@ -348,7 +348,6 @@ function CycleCard({ cycle }: { cycle: CycleCardView }) {
   )
 }
 
-/** `/vm/$id` 详情页主组件：单凭证 5H & 7D 周期统计对比。 */
 export function VmCycleComparisonCard({
   vm,
   billing,
@@ -517,7 +516,6 @@ export function VmCycleComparisonCard({
   )
 }
 
-/** `VmDrawer` 抽屉内紧凑版：展示单凭证上下周期对比摘要与预计剩余。 */
 export function VmCycleComparisonCompact({
   vm,
   billing,

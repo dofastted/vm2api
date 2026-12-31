@@ -20,11 +20,8 @@ export type PackageFacts = {
   email: string
   fingerprint: string
   hasFingerprint: boolean
-  /** 包里 `vm.target_computer_os`，否则 `vm.computer_os`（3-OS 已下线，仅识别 `linux`，其余归一为 null）。 */
   computerOs: ComputerOsOption | null
-  /** `vm.computer_spec.os`（仅识别 `linux`）。 */
   specOs: ComputerOsOption | null
-  /** 与后端 `imported_identity` 同口径：带指纹 / 机器档案 / 计算机文件时保留原身份，不新建计算机。 */
   keepsIdentity: boolean
   proxy: string
   credential: string

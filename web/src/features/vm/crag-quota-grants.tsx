@@ -1,19 +1,6 @@
 import { dateTime, numberLabel } from './crag-runtime-counts'
 import type { CragHostStatus } from './queries'
 
-/**
- * 每张兑换券买到的那一段额度。
- *
- * 概况区刻意只给两个数字（见 `crag-runtime-counts.tsx` 的说明：少展示一个数字
- * 就少一处能产生别名的地方），所以这张表是独立的次要明细，不往概况里加计数，
- * 列名也沿用既有叫法 ——「槽位」「到期」—— 不另起名字。
- *
- * **只在有多段额度时出现。** 一段的时候概况已经把它说完了，再列一遍只是噪音。
- *
- * 它存在的理由是消除一个具体误解：概况里的「到期」取的是**最早到期的那一段**，
- * 因为那一段失效后可用槽位就会变少、授权必须重签。它不是「订阅到此为止」——
- * 其余额度照旧有效。只看概况的用户会以为那天一到全部停摆。
- */
 export function CragQuotaGrants({ status }: { status?: CragHostStatus }) {
   const grants = status?.quota_grants
   if (!grants || grants.length < 2) return null
@@ -50,8 +37,6 @@ export function CragQuotaGrants({ status }: { status?: CragHostStatus }) {
                         {grant.code_id.slice(0, 8)}
                       </span>
                     ) : (
-                      // 无券号的那一段：H1 宿主机的首次兑换记为基线额度，
-                      // 授权侧就没有券标识可给（host_redeem 的 legacy 分支）。
                       <span className='text-muted-foreground'>初始额度</span>
                     )}
                   </td>

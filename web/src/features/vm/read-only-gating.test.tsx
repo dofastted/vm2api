@@ -32,7 +32,6 @@ afterEach(() => vi.mocked(api).mockClear())
 const SLOTS: Vm[] = [
   { id: 'vm-01', has_token: true, schedulable: true },
   { id: 'vm-02', has_token: true, schedulable: false },
-  // 这台可写时会出现「解除受限」。
   {
     id: 'vm-03',
     has_token: true,
@@ -68,7 +67,6 @@ function mutatingCalls() {
     .map(([url]) => String(url))
 }
 
-/** 新界面的三处：详细表（可选列全开）、简明列表、抽屉。 */
 function Table({ vms, scope = 'all' }: { vms: Vm[]; scope?: string }) {
   const columns = useTableColumns(scope)
   return (
@@ -105,7 +103,6 @@ const LAYOUTS = {
 } as const
 
 describe('VM page read-only gating follows panel capabilities', () => {
-  // 主干不认识的角色（含缺失）一律 fail closed：没有行菜单、调度开关和详情入口。
   for (const role of [undefined, '', 'guest']) {
     for (const [name, layout] of Object.entries(LAYOUTS)) {
       it(`role ${JSON.stringify(role)} · ${name}: no write entry points`, () => {

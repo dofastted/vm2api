@@ -32,7 +32,6 @@ const local: VmProxySnap = {
   enabled: true,
   status: 'ok',
   bind_limit: 20,
-  // 控制面的地理不能把本地代理归到某个国家：节点槽从各自机器出网。
   geo: { country: 'Germany', country_code: 'DE', city: 'Nuremberg' },
 }
 
@@ -85,7 +84,6 @@ describe('regionGroups', () => {
 
   it('counts only free seats on bindable proxies', () => {
     const jp = regionGroups(list, 2, () => true).find((g) => g.country === 'JP')
-    // tk1 空 2，tk2 已满，os1 dead 不算空位。
     expect(jp).toMatchObject({ total: 3, count: 3, free: 2 })
     expect(jp?.cities.map((c) => [c.city, c.count, c.free])).toEqual([
       ['Tokyo', 2, 2],

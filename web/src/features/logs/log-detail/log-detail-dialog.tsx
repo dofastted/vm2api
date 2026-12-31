@@ -45,10 +45,6 @@ const TAB_TRIGGER =
   'flex items-center gap-1.5 px-2 py-1.5 text-xs data-[state=active]:bg-background sm:text-sm'
 const TAB_ICON = 'h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4'
 
-/**
- * 降智指纹日志：打开详情时读该槽位当前的降智信号计数。非 Codex 槽位、读不到
- * 计数或读取失败时返回 null（卡片不显示这一行）。
- */
 function useCodexSignal(
   row: UsageLogRow | undefined
 ): CodexSignalSnapshot | null {
@@ -69,7 +65,6 @@ function useCodexSignal(
   }
 }
 
-/** 请求详情弹窗：概览 / 决策链 / 性能 / 原始数据（debug 请求体与响应体）。 */
 export function LogDetailDialog({
   state,
   onClose,
@@ -123,7 +118,6 @@ export function LogDetailDialog({
 
   return (
     <Dialog open={!!state} onOpenChange={(open) => !open && onClose()}>
-      {/* z-[90]: must sit above the fullscreen log view (z-[70]/z-[80]). */}
       <DialogPortal>
         <DialogOverlay className='z-[90]' />
         <DialogPrimitive.Content

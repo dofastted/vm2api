@@ -43,7 +43,6 @@ describe('openai-degraded slot view', () => {
     slot({ vm_id: 'vm-a-normal', status: 'normal' }),
     slot({ vm_id: 'vm-b-unknown' }),
     slot({ vm_id: 'vm-c-deg1', status: 'degraded', consecutive_degraded: 1 }),
-    // Passive normal keeps the restriction: grouped as restricted, not normal.
     slot({ vm_id: 'vm-d-res', status: 'normal', restricted: true }),
     slot({ vm_id: 'vm-e-deg2', status: 'degraded', consecutive_degraded: 2 }),
   ]
@@ -85,7 +84,6 @@ describe('openai-degraded slot view', () => {
 const AT = '2026-12-24T19:11:55.025Z'
 const EARLIER = '2026-12-24T08:26:52.815Z'
 
-/** A finished probe as the backend stores it. */
 function probed(
   result: PluginSlotState['last_probe_result'],
   detail: string,
@@ -252,7 +250,6 @@ describe('probe evidence in plain words', () => {
         })
       }
     }
-    // A known reason code does not vouch for a sentence it did not come with.
     expect(
       probeText(passive('normal', '新的被动说明', { reason: 'top_p_1_0' }))
     ).toMatchObject({ tone: 'none', text: '新的被动说明', sub: '业务流量' })

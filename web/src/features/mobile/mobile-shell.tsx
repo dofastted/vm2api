@@ -38,14 +38,12 @@ const ICONS: Record<MobileTab['to'], typeof Server> = {
   '/more': Ellipsis,
 }
 
-/** 五个主入口用虚拟机页的配色，其余页面保持各自原来的底色。 */
 const useOnTab = () => {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const tab = activeTab(pathname)
   return { tab, root: pathname.replace(/\/+$/, '').toLowerCase() === tab }
 }
 
-/** 手机顶栏：主入口写页名，其余页面写返回；页面自己的操作经 `HeaderActions` 放进来。 */
 export function MobileHeader({ actions }: { actions?: ReactNode }) {
   const { tab, root } = useOnTab()
   const setElement = useHeaderSlot((s) => s.setElement)
@@ -116,7 +114,6 @@ function TodoBadge({
   return <SlotsTodoBadge />
 }
 
-/** 手机底部导航。高度写进 `--mobile-nav-h`，贴底的浮层和页面留白都跟着它。 */
 export function MobileNav() {
   const me = useAuthStore((s) => s.me)
   const pathname = useRouterState({ select: (s) => s.location.pathname })

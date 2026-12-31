@@ -97,7 +97,6 @@ describe('prompt fields', () => {
       expect(html).toContain(subItems)
       expect(html).not.toContain(master)
     }
-    // Turning the timezone off would not stop it while a hidden key is on.
     const both = render('official_full', {
       ...runtimeOff,
       persona_timezone_presets: { official_full: true },

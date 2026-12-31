@@ -96,7 +96,6 @@ export function VmBatchDialog({
   selectedVms: readonly Vm[]
   allNormalVms: readonly Vm[]
   onOpenChange: (open: boolean) => void
-  /** 仅移除成功项，失败与未执行项保留选中以便重试。 */
   onFinished: (succeededIds: string[]) => void
 }) {
   const qc = useQueryClient()
@@ -114,7 +113,6 @@ export function VmBatchDialog({
   }>({ eligible: [], skipped: [] })
   const confirmInputId = useId()
 
-  // 每次打开新批量弹窗时重置本地交互状态并固定目标快照（避免轮询导致确认期间目标列表漂移）。
   useEffect(() => {
     if (!action) return
     setConfirmSnapshot(partitionBatchTargets(action, selectedVms))

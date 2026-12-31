@@ -27,7 +27,6 @@ export function fmtPerM(n: number | null | undefined): string {
   return fmtUsd(n, Math.abs(n) >= 1 ? 2 : 3)
 }
 
-/** Unified order: input / output / cache read per 1M. */
 export function fmtBaseRates(price: Price | null | undefined): string {
   if (!price) return '未定价'
   return [
@@ -37,7 +36,6 @@ export function fmtBaseRates(price: Price | null | undefined): string {
   ].join(' / ')
 }
 
-/** GPT Image token rates in unified order: input / output / cache read per 1M. */
 export function fmtImageRates(price: Price | null | undefined): string {
   const image = price?.image
   if (!image) return '—'
@@ -48,7 +46,6 @@ export function fmtImageRates(price: Price | null | undefined): string {
   ].join(' / ')
 }
 
-/** Format OAuth billing multiplier returned by backend; returns null when absent or 1. */
 export function fmtOauthMultiplier(
   multiplier: number | null | undefined
 ): string | null {
@@ -59,7 +56,6 @@ export function fmtOauthMultiplier(
   return `×${Number(multiplier.toFixed(2))}`
 }
 
-/** Unified cache-write display cell for pricing tables and detail panels. */
 export function fmtCacheWrite(
   price: Price | null | undefined,
   platform: 'anthropic' | 'openai' | 'google'
@@ -109,7 +105,6 @@ export function tiersSummary(price: Price | null | undefined): string {
     .join(' · ')
 }
 
-/** OpenAI service tiers with their own price (flex / priority / ultrafast); `fast` is the Anthropic mode. */
 export function openaiServiceModes(
   price: Price | null | undefined
 ): Array<'flex' | 'priority' | 'ultrafast'> {

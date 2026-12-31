@@ -527,7 +527,6 @@ it.each(['license_required', 'license_payload_key_mismatch'])(
       vm_id: 'vm-old',
       scope: 'host',
     }
-    // Older backends may still return the hint. The install decision belongs to the server.
     state.installLicenses = {
       'vm-old': { status: 'invalid', valid: false, vm_id: 'vm-old', code },
     }
@@ -544,8 +543,6 @@ it.each(['license_required', 'license_payload_key_mismatch'])(
 describe('explicit CRAG grant migration', () => {
   it('offers migration for the selected package and sends reissue only after explicit confirmation', async () => {
     const vm = { runtime_type: 'docker', resolved_dataplane: 'wrap' } as const
-    // A partial old install can make the installed license unconfigured while
-    // the candidate reports that its payload key differs from the old grant.
     state.licenses['vm-old'] = {
       status: 'unconfigured',
       valid: false,
@@ -752,7 +749,6 @@ describe('CRAG runtime on the kernel page', () => {
     expect(state.hostInterval).toBe(10_000)
     expect(html).toMatch(/使用中的槽位<\/span><span[^>]*>2<\/span>/)
     expect(html).not.toContain('可用运行名额')
-    // 超额现在拆成「徽章=状态」+「文字=后果」两段，不再是一句连续文案。
     expect(html).toContain('宿主订阅超额')
     expect(html).toContain('仅超额槽暂停调度')
     expect(html).toContain('兑换槽位')
@@ -809,8 +805,6 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
   })
 
   it('names the pinned version, not the payload date', () => {
-    // A payload tag reads payload-<date>-crag-<version>; showing 2026.11.21 as
-    // the version is what a naive match produces.
     const html = render(cragVm)
     expect(html).toContain('升级到锁定版本 3.1.12')
     expect(html).not.toContain('升级到锁定版本 2026.11.21')
@@ -838,7 +832,6 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
     render(cragVm, others)
     expect(state.confirm?.open).toBe(true)
-    // slot-b is already pinned, so it is never stopped.
     expect(String(state.confirm?.title)).toContain('2 个 CRAG 槽位')
     state.confirm?.handleConfirm?.()
     await vi.waitFor(() => expect(updateCragTargets).toHaveBeenCalledTimes(2))

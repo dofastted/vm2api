@@ -1,14 +1,3 @@
-/**
- * #4669 gate v2 — 44 cases. Copy to web/src/features/logs/item62-4669-gate-v2.test.tsx
- * From web/: ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v2.test.tsx
- * 实现必须接受这三个选项：maxBufferedRows、burstThreshold、snapshotTimeoutMs。
- * Uses the public hook with a real React root, QueryClient and useInfiniteQuery.
- * The host supplies the page's 5s polling interval and button actions. Only cache
- * rows and HTTP traffic are asserted. The first-page ordering check runs after
- * the hook's handshake. The host's native list loader returns unmodified JSON.
- * All time budgets are virtual. Reconnect checks allow the 1s ±20% jitter,
- * with a 20s budget for retries at the existing 15s backoff cap.
- */
 import { act, useLayoutEffect, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -125,7 +114,6 @@ function row(
 }
 
 function page(logs: UsageLogRow[], hasMore = false): Page {
-  // An empty post-filter page can still have a scan cursor.
   const last = logs[logs.length - 1] ?? history
   return {
     logs,
@@ -209,7 +197,6 @@ class Backend {
     return this.streams.length + this.lists.length
   }
 
-  // A late response models a fetch already fulfilled when the abort reaches the transport.
   hold(kind: 'first' | 'next' = 'first', late = false) {
     let finish!: (response: Response) => void
     const response = new Promise<Response>((resolve) => {
@@ -267,7 +254,6 @@ class Backend {
   }
 }
 
-// Vitest runs in Node. This null-rendering root needs an event target but no DOM renderer mocks.
 const serverEnvironment = environmentManager.isServer()
 const wasOnline = onlineManager.isOnline()
 let dispose: (() => void) | undefined
@@ -313,7 +299,6 @@ async function tick(ms = 0, action?: () => void) {
     action?.()
     await vi.advanceTimersByTimeAsync(ms)
   })
-  // Let React effects and TanStack's scheduled observer notifications both commit.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1)
   })
@@ -325,7 +310,6 @@ async function waitForRequest(ready: () => boolean, limit = 20_000) {
 }
 
 async function flood(api: Backend, start: number) {
-  // Independent transport chunks so a parser cannot reduce the entire replay to one id.
   await tick(0, () => {
     for (let i = 1; i <= 12_000; i++) {
       api.client.push(log(start + i - 1, row('hot', 20, i < 12_000, i)))
@@ -449,7 +433,6 @@ async function mount(options: Options = {}) {
     flush: (ms = 50) => tick(ms, () => live.flush()),
     clickCount: (count: number) =>
       tick(50, () => {
-        // Only a visible button with the requested label can be clicked.
         if (live.pendingCount === count) live.flush()
       }),
     single: () =>
@@ -1091,8 +1074,6 @@ describe('#4669 v2', () => {
     await h.disconnect()
     expect(api.cursors).toEqual([null, 'ul-a:1'])
 
-    // Ephemeral flights in each overflow wave disappear from the server before
-    // the next snapshot. A surviving committed row anchors each replacement.
     const survivor = row('survivor', 3)
     api.first = page([survivor, seed, base], true)
     const delayed = Array.from({ length: 3 }, () => api.hold('first', true))
@@ -1124,8 +1105,6 @@ describe('#4669 v2', () => {
     expect(api.nextCalls).toHaveLength(1)
     expect.soft(h.pages()).toEqual([['survivor', 'seed', 'base'], ['history']])
 
-    // No cache injection of backend truth. Returning to one page retains only
-    // the existing head; recovery must obtain the offline row from the server.
     api.first = page([offline, survivor, seed, base], true)
     const before = api.firstCalls.length
     await h.single()

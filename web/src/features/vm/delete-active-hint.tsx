@@ -67,7 +67,6 @@ export function DeleteActiveVmHint({
   )
 }
 
-/** 槽所在节点不在或连不上时才出现；勾上后删除不再去节点上清理容器。 */
 export function NodeGoneDeleteOption({
   gone,
   checked,

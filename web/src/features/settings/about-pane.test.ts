@@ -215,7 +215,6 @@ describe('release check display', () => {
     expect(html).toContain('docker logs vm2api-upgrade-vm2api')
   })
 
-  // An in-panel upgrade is running and every version poll since `lastSuccessMs` ago has failed with a 502.
   async function renderUpgradePollError(lastSuccessMs: number) {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, retryOnMount: false } },
@@ -278,7 +277,6 @@ describe('release check display', () => {
   it('stops calling polling errors a restart once the control plane has been unreachable for over five minutes', async () => {
     const html = await renderUpgradePollError(Date.now() - 6 * 60 * 1000)
     expect(html).toContain('正在更新到 v2.0.149')
-    // both the error alert (with its message) and the "GitHub 最新" badge come back
     expect(html).toContain('无法读取版本')
     expect(html.split('检查失败').length - 1).toBe(2)
     expect(html).not.toContain('控制面正在重启')
@@ -398,7 +396,6 @@ describe('Google host notice in the panel upgrade result', () => {
 
   it('stays quiet when current, not installed, still upgrading or never upgraded', () => {
     for (const html of [
-      // An older version number alone means nothing: the control plane decides.
       renderStatus(upgraded(), hostSnapshot('2.0.261', hostBundle(null))),
       renderStatus(upgraded(), unreachable(false)),
       renderStatus(upgraded('running'), hostSnapshot('2.0.261', outdated)),

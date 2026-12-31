@@ -307,7 +307,6 @@ describe('CragCommerce', () => {
       },
     }
 
-    // 1. New host (owned: false) -> combined custom checkout automatically includes access pass.
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path === '/api/panel/gemini/crag-shop/access-pass') {
         return {
@@ -383,7 +382,6 @@ describe('CragCommerce', () => {
       'wxpay'
     )
 
-    // 2. Host already owns the pass -> nothing to sell, no 新老用户 wording, slots only.
     state.values = []
     vi.mocked(api).mockReset()
     onOrder.mockReset()
@@ -438,9 +436,6 @@ describe('CragCommerce', () => {
       months: 1,
     })
 
-    // 3. When access-pass status check fails (e.g. 503 shop_device_unavailable), surface
-    // the actionable diagnostic with retry, do not misclassify as a new user, and do not
-    // fire a broken quote request.
     state.values = []
     vi.mocked(api).mockReset()
     onOrder.mockReset()
