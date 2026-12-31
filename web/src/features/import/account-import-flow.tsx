@@ -713,7 +713,7 @@ export function AccountImportFlow() {
                   },
                   {
                     value: 'openai',
-                    title: 'Codex / GPT',
+                    title: 'Codex',
                     detail: 'ChatGPT OAuth / auth.json',
                   },
                 ]}
@@ -979,6 +979,17 @@ export function AccountImportFlow() {
                             id='ai-oauth-callback'
                             value={callbackInput}
                             onChange={(e) => setCallbackInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                !e.nativeEvent.isComposing &&
+                                callbackInput.trim() &&
+                                !exchangeAuth.isPending
+                              ) {
+                                e.preventDefault()
+                                exchangeAuth.mutate()
+                              }
+                            }}
                             placeholder={
                               isCodex
                                 ? '粘贴 http://localhost:1455/auth/callback?code=... 或授权码'

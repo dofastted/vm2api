@@ -2113,7 +2113,7 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     // 两个页签都按需加载：先各渲染一次触发下载，之后的渲染才是同步的。
     client.setQueryData(['panel', 'me'], { role: 'admin' })
     client.setQueryData(['panel', 'dashboard'], { vms: [] })
-    for (const tab of ['gemini', undefined]) {
+    for (const tab of ['gemini', 'onboard', undefined]) {
       routerSearch.tab = tab
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
@@ -2156,22 +2156,23 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
-    // 3) Default onboard tab enables dashboard query and latches sticky forceMount
+    // 3) Admin default tab lands on account import without eagerly fetching dashboard
     geminiHarness.queries = []
     routerSearch.tab = undefined
-    const onboardHtml = renderToStaticMarkup(
+    const defaultHtml = renderToStaticMarkup(
       <QueryClientProvider client={client}>
         <ImportPage />
       </QueryClientProvider>
     )
-    expect(dashboardQueries().length).toBeGreaterThanOrEqual(1)
-    expect(dashboardQueries()[0]?.enabled).toBe(true)
-    expect(onboardHtml).toContain('上线一台')
+    expect(defaultHtml).toContain('账号导入')
+    expect(defaultHtml).toContain('按步骤建槽')
+    expect(defaultHtml).toContain('ChatGPT 批量 (SIWC)')
+    expect(dashboardQueries()[0]?.enabled).toBe(false)
 
-    // 4) Switching away from onboard -> gemini preserves mounted OnboardFlow (PR #3416)
+    // 4) Visiting onboard tab enables dashboard query and latches sticky forceMount (PR #3416)
     geminiHarness.hooks = { values: [], cursor: 0 }
     geminiHarness.queries = []
-    routerSearch.tab = undefined
+    routerSearch.tab = 'onboard'
     client.setQueryData(['panel', 'dashboard'], { vms: [] })
     const renderSticky = () => {
       geminiHarness.hooks!.cursor = 0
@@ -2182,9 +2183,11 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
       )
     }
     const firstOnboardHtml = renderSticky()
+    expect(dashboardQueries().length).toBeGreaterThanOrEqual(1)
+    expect(dashboardQueries()[0]?.enabled).toBe(true)
     expect(firstOnboardHtml).toContain('将要创建')
     // Simulate user switching tab from onboard -> gemini (selected state is hook slot 0, onboardVisited is hook slot 1)
-    geminiHarness.hooks.values[0] = { requested: undefined, tab: 'gemini' }
+    geminiHarness.hooks.values[0] = { requested: 'onboard', tab: 'gemini' }
     geminiHarness.queries = []
     const switchedToGeminiHtml = renderSticky()
     // OnboardFlow remains forceMounted inside the hidden inactive tab panel while Gemini tab renders

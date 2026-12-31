@@ -1,10 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { GeminiListNotice } from './gemini-list-notice'
 import { allowedAction } from './vm-brief-model'
 import { SlotActionButton } from './vm-brief-parts'
 import { VmDrawerHead } from './vm-drawer'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+}))
 
 const harness = vi.hoisted(() => ({
   openDetail: vi.fn(),
@@ -185,5 +191,65 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
     expect(reauthBtn).toBeDefined()
     reauthBtn?.onClick?.({ currentTarget: null })
     expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
+  })
+
+  it('explains Gemini maintenance notice accurately by state without overstating impact and keeps .ve-head wrappable', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(['panel', 'me'], { role: 'admin', user: 'admin' })
+    const renderNotice = (
+      props: Partial<React.ComponentProps<typeof GeminiListNotice>> = {}
+    ) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <GeminiListNotice
+            kind='all'
+            isAdmin
+            failed={false}
+            inventory={undefined}
+            needsMaintenance
+            {...props}
+          />
+        </QueryClientProvider>
+      )
+
+    const optionalHtml = renderNotice({
+      inventory: {
+        available: true,
+        payload_state: 'installed',
+        environments: [],
+      },
+    })
+    expect(optionalHtml).toContain('Google 宿主组件有待维护或更新项')
+    expect(optionalHtml).not.toContain('部分 Gemini 操作受限')
+    expect(optionalHtml).toContain('设置 › Google › 宿主')
+
+    const failedHtml = renderNotice({ failed: true })
+    expect(failedHtml).toContain('读取 Gemini 环境失败')
+    expect(failedHtml).toContain('设置 › Google › 宿主')
+
+    const missingAgyHtml = renderNotice({
+      inventory: {
+        available: true,
+        payload_state: 'invalid',
+        payload_issue: 'gemini_agy_missing',
+        environments: [],
+      },
+    })
+    expect(missingAgyHtml).toContain('缺少 Antigravity CLI（agy）')
+
+    const unavailableHtml = renderNotice({
+      inventory: {
+        available: false,
+        host_message: '宿主维护服务未启动。',
+        environments: [],
+      },
+    })
+    expect(unavailableHtml).toContain('宿主维护服务未启动')
+
+    const css = readFileSync(
+      new URL('./vm-editorial.css', import.meta.url),
+      'utf8'
+    )
+    expect(css).toMatch(/\.ve-head\s*\{[^}]*flex-wrap:\s*wrap/s)
   })
 })
