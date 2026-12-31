@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import {
   ArrowDown,
@@ -9,6 +9,13 @@ import {
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { useIsMobile } from '@/hooks/use-mobile'
+import {
+  DEFAULT_VIRTUAL_WINDOW_RECT,
+  LIST_VIRTUALIZE_THRESHOLD,
+  useElementScrollMargin,
+  useWindowVirtualizer,
+} from '@/hooks/use-virtualizer'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -98,6 +105,7 @@ export function ProxyList({
   gemini,
   geminiFilter,
   onGeminiFilter,
+  locateRequest,
 }: {
   /** 已排序全集，用于筛选计数。 */
   all: VmProxySnap[]
@@ -130,17 +138,56 @@ export function ProxyList({
   gemini?: GeminiSeats | null
   geminiFilter?: boolean
   onGeminiFilter?: (on: boolean) => void
+  locateRequest?: { id: string; seq: number } | null
 }) {
   const searchRef = useRef<HTMLInputElement>(null)
+  const isMobile = useIsMobile()
   const healthFilter = !SEAT_FILTERS.some((f) => f.key === filter)
   const narrowed = !!query || filter !== 'all' || !!regionText
-  const rowIds = rows.map((p) => p.id || '').filter(Boolean)
-  const selectedVisibleCount = selection
-    ? rowIds.filter((id) => selection.selectedIds.has(id)).length
-    : 0
+  const rowIds = useMemo(
+    () => rows.map((p) => p.id || '').filter(Boolean),
+    [rows]
+  )
+  const seatCounts = useMemo(() => {
+    let open = 0
+    let full = 0
+    for (const p of all) {
+      if (gemini && geminiFilter) {
+        if (proxyInGeminiFilter(p, 'open', gemini)) open += 1
+        if (proxyInGeminiFilter(p, 'full', gemini)) full += 1
+      } else {
+        if (proxyInFilter(p, 'open', poolLimit)) open += 1
+        if (proxyInFilter(p, 'full', poolLimit)) full += 1
+      }
+    }
+    return { all: all.length, open, full }
+  }, [all, gemini, geminiFilter, poolLimit])
+  const selectedVisibleCount = useMemo(
+    () =>
+      selection
+        ? rowIds.filter((id) => selection.selectedIds.has(id)).length
+        : 0,
+    [selection, rowIds]
+  )
   const allVisibleSelected =
     rowIds.length > 0 && selectedVisibleCount === rowIds.length
   const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected
+  const virtualized = rows.length > LIST_VIRTUALIZE_THRESHOLD
+
+  useEffect(() => {
+    if (!locateRequest || virtualized) return
+    const frame = requestAnimationFrame(() => {
+      const el = document.getElementById(`proxy-row-${locateRequest.id}`)
+      if (!el) return
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)')
+      el.scrollIntoView({
+        block: 'center',
+        behavior: reduce.matches ? 'auto' : 'smooth',
+      })
+      hover.set(locateRequest.id)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [locateRequest, virtualized, hover])
 
   // `/` 聚焦搜索，和日志页、命令面板的习惯一致；输入框里按 `/` 不拦截。
   useEffect(() => {
@@ -210,12 +257,10 @@ export function ProxyList({
           {SEAT_FILTERS.map((f) => {
             const n =
               f.key === 'all'
-                ? all.length
-                : all.filter((p) =>
-                    gemini && geminiFilter
-                      ? proxyInGeminiFilter(p, f.key, gemini)
-                      : proxyInFilter(p, f.key, poolLimit)
-                  ).length
+                ? seatCounts.all
+                : f.key === 'open'
+                  ? seatCounts.open
+                  : seatCounts.full
             const on = filter === f.key
             return (
               <button
@@ -372,28 +417,61 @@ export function ProxyList({
               )}
             </div>
           </div>
-          <ul role='rowgroup' className='divide-y divide-border/60'>
-            {rows.map((p, idx) => (
-              <ProxyRow
-                gemini={gemini}
-                key={p.id}
-                proxy={p}
-                vms={vms}
-                vmById={vmById}
-                ownerOf={ownerOf}
-                poolLimit={poolLimit}
-                hover={hover}
-                dragVm={dragVm}
-                pending={pending}
-                actions={actions}
-                deferRender={idx >= 20}
-                selected={
-                  selection ? selection.selectedIds.has(p.id || '') : undefined
-                }
-                onToggleSelect={selection?.onToggle}
-              />
-            ))}
-          </ul>
+          {virtualized ? (
+            <ProxyVirtualRows
+              rows={rows}
+              rowHeight={isMobile ? 124 : 44}
+              locateRequest={locateRequest}
+              hover={hover}
+              render={(p, index, measure) => (
+                <ProxyRow
+                  gemini={gemini}
+                  key={p.id}
+                  proxy={p}
+                  vms={vms}
+                  vmById={vmById}
+                  ownerOf={ownerOf}
+                  poolLimit={poolLimit}
+                  hover={hover}
+                  dragVm={dragVm}
+                  pending={pending}
+                  actions={actions}
+                  rowRef={measure}
+                  dataIndex={index}
+                  selected={
+                    selection
+                      ? selection.selectedIds.has(p.id || '')
+                      : undefined
+                  }
+                  onToggleSelect={selection?.onToggle}
+                />
+              )}
+            />
+          ) : (
+            <ul role='rowgroup' className='divide-y divide-border/60'>
+              {rows.map((p) => (
+                <ProxyRow
+                  gemini={gemini}
+                  key={p.id}
+                  proxy={p}
+                  vms={vms}
+                  vmById={vmById}
+                  ownerOf={ownerOf}
+                  poolLimit={poolLimit}
+                  hover={hover}
+                  dragVm={dragVm}
+                  pending={pending}
+                  actions={actions}
+                  selected={
+                    selection
+                      ? selection.selectedIds.has(p.id || '')
+                      : undefined
+                  }
+                  onToggleSelect={selection?.onToggle}
+                />
+              ))}
+            </ul>
+          )}
         </div>
       ) : (
         <div className='flex flex-col items-center gap-3 px-6 py-16 text-center'>
@@ -425,6 +503,94 @@ export function ProxyList({
         。账密不在列表里回显，「复制」按需取回并直接写入剪贴板。
       </p>
     </section>
+  )
+}
+
+function ProxyVirtualRows({
+  rows,
+  rowHeight,
+  locateRequest,
+  hover,
+  render,
+}: {
+  rows: VmProxySnap[]
+  rowHeight: number
+  locateRequest?: { id: string; seq: number } | null
+  hover: ProxyHover
+  render: (
+    proxy: VmProxySnap,
+    index: number,
+    measure: (el: HTMLLIElement | null) => void
+  ) => ReactNode
+}) {
+  const listRef = useRef<HTMLUListElement>(null)
+  const scrollMargin = useElementScrollMargin(listRef, true)
+  const virtualizer = useWindowVirtualizer<HTMLLIElement>({
+    count: rows.length,
+    estimateSize: () => rowHeight,
+    getItemKey: (index) => rows[index]?.id || index,
+    overscan: 8,
+    scrollMargin,
+    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
+  })
+  const virtualizerRef = useRef(virtualizer)
+  virtualizerRef.current = virtualizer
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
+
+  useEffect(() => {
+    if (!locateRequest) return
+    const index = rowsRef.current.findIndex((p) => p.id === locateRequest.id)
+    if (index < 0) return
+    const frame = requestAnimationFrame(() => {
+      const reduce =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      virtualizerRef.current.scrollToIndex(index, {
+        align: 'center',
+        behavior: reduce ? 'auto' : 'smooth',
+      })
+      hover.set(locateRequest.id)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [locateRequest, hover])
+
+  const items = virtualizer.getVirtualItems()
+  const total = virtualizer.getTotalSize()
+  const first = items[0]
+  const last = items[items.length - 1]
+  const before = first ? Math.max(0, first.start - scrollMargin) : 0
+  const after = last ? Math.max(0, total - (last.end - scrollMargin)) : total
+
+  return (
+    <ul ref={listRef} role='rowgroup' className='divide-y divide-border/60'>
+      {before > 0 ? (
+        <li
+          aria-hidden='true'
+          role='presentation'
+          className='!border-0'
+          style={{ height: before }}
+        />
+      ) : null}
+      {items.map((item) => {
+        const proxy = rows[item.index]
+        return proxy
+          ? render(
+              proxy,
+              item.index,
+              virtualizer.measureElement as (el: HTMLLIElement | null) => void
+            )
+          : null
+      })}
+      {after > 0 ? (
+        <li
+          aria-hidden='true'
+          role='presentation'
+          className='!border-0'
+          style={{ height: after }}
+        />
+      ) : null}
+    </ul>
   )
 }
 

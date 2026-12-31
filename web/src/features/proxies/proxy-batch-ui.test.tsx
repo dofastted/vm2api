@@ -941,4 +941,73 @@ describe('Round-2 proxy UX and a11y fixes', () => {
     expect(editHtml).toContain('编辑代理')
     expect(editHtml).toContain('保存修改')
   })
+
+  it('virtualizes large proxy lists instead of mounting all 1000 rows into DOM', () => {
+    const many: VmProxySnap[] = Array.from({ length: 1000 }, (_, i) => ({
+      id: `px-scale-${String(i).padStart(4, '0')}`,
+      label: `US-${i}`,
+      host: `198.51.${Math.floor(i / 250)}.${(i % 250) + 1}`,
+      port: 1080,
+      status: 'ok',
+      enabled: true,
+      bound_vm_ids: [],
+    }))
+    const html = wrap(
+      <ProxyList
+        all={many}
+        rows={many}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+      />
+    )
+    const mountedRows = html.match(/id="proxy-row-px-scale-/g)?.length ?? 0
+    expect(mountedRows).toBeGreaterThan(0)
+    expect(mountedRows).toBeLessThan(80)
+    expect(html).toContain('1000 条')
+
+    const small = many.slice(0, 12)
+    const smallHtml = wrap(
+      <ProxyList
+        all={small}
+        rows={small}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+      />
+    )
+    expect(smallHtml.match(/id="proxy-row-px-scale-/g)?.length).toBe(12)
+  })
 })
