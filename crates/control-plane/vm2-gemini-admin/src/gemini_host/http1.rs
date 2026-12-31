@@ -1,16 +1,3 @@
-//! Minimal HTTP/1.1 client over a Unix socket, written for byte-exact requests.
-//!
-//! Node's `http.request` writes header names with the caller's casing, in insertion order,
-//! then appends `Host`/`Connection` when the caller did not set them. hyper lowercases and
-//! reorders, so the Gemini clients build request heads here instead. Responses are parsed
-//! with `httparse`; bodies honour chunked / Content-Length / read-until-close framing like
-//! llhttp does for responses.
-//!
-//! The write and the read of a request run concurrently: when the peer answers early and
-//! closes (a size rejection before it read the body), the answer is still read and wins over
-//! the broken write. Node races the two and often reports only the write error (`EPIPE`),
-//! which is how gemini #3820 surfaced as a retryable 503; see DIFFERENCES.md.
-
 use bytes::{Buf, Bytes, BytesMut};
 use std::io;
 use std::path::Path;
@@ -18,13 +5,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-/// Node's default `maxHeaderSize`.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const WRITE_SLICE: usize = 256 * 1024;
 
-/// Encodes a request head: `POST <path> HTTP/1.1`, the headers in order, a blank line.
-/// Header values are latin1 strings (what Node holds for inbound header values); characters
-/// above U+00FF are not representable and the caller must drop them before.
 pub fn encode_head(method: &str, path: &str, headers: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(128 + headers.len() * 48);
     out.extend_from_slice(method.as_bytes());
@@ -41,7 +24,6 @@ pub fn encode_head(method: &str, path: &str, headers: &[(String, String)]) -> Ve
     out
 }
 
-/// libuv-style errno name of an I/O error (`err.code` in Node).
 pub fn errno_name(err: &io::Error) -> &'static str {
     if let Some(code) = err.raw_os_error() {
         return match code {
@@ -83,7 +65,6 @@ pub fn errno_name(err: &io::Error) -> &'static str {
     }
 }
 
-/// Connects to a Unix socket; the error is the libuv errno name.
 pub async fn connect(path: &Path) -> Result<UnixStream, &'static str> {
     UnixStream::connect(path).await.map_err(|e| errno_name(&e))
 }
@@ -91,18 +72,14 @@ pub async fn connect(path: &Path) -> Result<UnixStream, &'static str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteFailure {
     pub code: &'static str,
-    /// Bytes of the request (head + body) accepted by the socket before the failure.
     pub written: usize,
     pub total: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExchangeError {
-    /// The request could not be written in full and no response head followed.
     Write(WriteFailure),
-    /// The connection failed or closed before a complete response head (`socket hang up`).
     Read { code: &'static str },
-    /// The response head did not parse (llhttp error name).
     Parse { code: &'static str },
 }
 
@@ -118,12 +95,10 @@ impl ExchangeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResponseHead {
     pub status: u16,
-    /// Header names as sent, values as latin1 strings (Node's view).
     pub headers: Vec<(String, String)>,
 }
 
 impl ResponseHead {
-    /// First value of a header, case-insensitive (Node keeps the first `content-type`).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -131,7 +106,6 @@ impl ResponseHead {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase()`.
     pub fn media_type(&self) -> String {
         let raw = self.header("content-type").unwrap_or("");
         vm2_catalog::gemini_policy::js::trim(raw.split(';').next().unwrap_or("")).to_lowercase()
@@ -156,16 +130,12 @@ enum ChunkState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyError {
-    /// The peer closed before the declared end (`'aborted'`, code `ECONNRESET`).
     Aborted,
-    /// Socket error while reading.
     Io(&'static str),
-    /// Bad chunked framing (llhttp error name).
     Malformed(&'static str),
 }
 
-/// A response body being read off the socket. Holds the whole stream so the write side
-/// stays open (Node never half-closes a request; a FIN could read as a disconnect).
+/// Holds the full stream so the write side stays open (half-closing FIN can read as a disconnect).
 #[derive(Debug)]
 pub struct Body {
     stream: UnixStream,
@@ -175,7 +145,6 @@ pub struct Body {
 }
 
 impl Body {
-    /// Next piece of the body; `Ok(None)` at the end.
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, BodyError> {
         loop {
             if self.done {
@@ -297,20 +266,14 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
-/// A response whose head has been read.
 #[derive(Debug)]
 pub struct Response {
     pub head: ResponseHead,
     pub body: Body,
-    /// Set when the response arrived although the request was not written in full.
     pub write_failure: Option<WriteFailure>,
 }
 
-/// Writes `head` + `body` and reads the response head, concurrently.
-///
-/// When the write breaks, the read keeps going for up to `early_grace` so a response the peer
-/// sent before closing still wins; without one the write failure is returned. Timeouts and
-/// cancellation are the caller's (drop the future to abort; the socket closes with it).
+/// Writes request and reads response head concurrently so an early rejection wins over a broken write.
 pub async fn exchange(
     mut stream: UnixStream,
     head: &[u8],
@@ -389,7 +352,6 @@ pub async fn exchange(
         None => None,
     };
     if written >= total {
-        // Flush is a no-op for UnixStream but keeps the intent explicit.
         let _ = stream.flush().await;
     }
     Ok(Response {
@@ -407,8 +369,6 @@ pub async fn exchange(
     })
 }
 
-/// The connection ended before a response head. If the request was not fully written, the
-/// peer cut the upload short (whichever side noticed first: our write or our read).
 fn closed_early(
     write_failure: Option<WriteFailure>,
     code: &'static str,

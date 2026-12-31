@@ -1,12 +1,3 @@
-//! The cluster page's container panel on a node (`docker-remote.mjs:316-541`, C1x):
-//! `buildCreateSpec` / `createAndStartContainer`, `containerAction`, `removeContainer`,
-//! `containerLogs` (+ `demuxDockerLog`) and `dockerInfo`, over the node's Engine client
-//! (`manager.docker(id)`). Request paths, bodies, timeouts, accepted statuses and error codes
-//! are Node's (golden `node_containers.json`, recorded against the fake daemon).
-//!
-//! Nothing here deletes or renames anything on its own: removal is the operator's explicit
-//! `DELETE …/docker/containers/:cid`; "absent" never triggers a write.
-
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -21,15 +12,12 @@ use crate::manager::js_string;
 use crate::node_images::{NodeEngine, pull_image};
 use crate::ssh::text::js_trim;
 
-/// `dockerRequest`'s default `timeoutMs`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn engine_err(e: EngineError) -> ClusterError {
     ClusterError::new(e.status, e.code, e.message)
 }
 
-/// A V8 `TypeError` escaping `createAndStartContainer`: the route's `fail` answers it 500
-/// `cluster_error` with the error's message.
 fn type_error(message: String) -> ClusterError {
     ClusterError::new(500, "cluster_error", message)
 }
@@ -44,8 +32,6 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `for (const raw of v || [])`: an array yields its items, a string its code points; a
-/// truthy value that is neither throws V8's `TypeError`.
 fn js_iter(v: Option<&Value>) -> ClusterResult<Vec<Value>> {
     if !truthy(v) {
         return Ok(Vec::new());
@@ -60,7 +46,6 @@ fn js_iter(v: Option<&Value>) -> ClusterResult<Vec<Value>> {
     }
 }
 
-/// `normalizeImageRef(image)`: `nginx` → `nginx:latest`; tags, digests and registry ports kept.
 pub fn normalize_image_ref(image: &str) -> String {
     let r = js_trim(image);
     if r.contains('@') {
@@ -74,7 +59,6 @@ pub fn normalize_image_ref(image: &str) -> String {
     }
 }
 
-/// `IMAGE_RE`: `/^[a-z0-9][a-z0-9._\-/:@]{0,254}$/i`.
 fn valid_image(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -85,7 +69,6 @@ fn valid_image(s: &str) -> bool {
         })
 }
 
-/// `ENV_KEY_RE`: `/^[A-Za-z_][A-Za-z0-9_]*$/`.
 fn valid_env_key(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -97,8 +80,6 @@ fn digits(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_digit())
 }
 
-/// `/^(?:(\d{1,3}(?:\.\d{1,3}){3}):)?(\d{1,5}):(\d{1,5})(?:\/(tcp|udp))?$/` →
-/// `(host ip, host port, container port, protocol)`.
 fn parse_port(s: &str) -> Option<(String, u32, u32, &'static str)> {
     let (head, proto) = match s.split_once('/') {
         Some((h, "tcp")) => (h, "tcp"),
@@ -129,7 +110,6 @@ fn parse_port(s: &str) -> Option<(String, u32, u32, &'static str)> {
     ))
 }
 
-/// `buildCreateSpec(input)`: the validated create request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSpec {
     pub name: Option<String>,
@@ -137,7 +117,6 @@ pub struct CreateSpec {
     pub body: Value,
 }
 
-/// `buildCreateSpec(input)`.
 pub fn build_create_spec(input: &Value) -> ClusterResult<CreateSpec> {
     if input.is_null() {
         return Err(type_error(
@@ -202,7 +181,6 @@ pub fn build_create_spec(input: &Value) -> ClusterResult<CreateSpec> {
     let mut env = Vec::new();
     for raw in js_iter(field("env"))? {
         let line = js_string(&raw);
-        // `line.indexOf('=')` in UTF-16 units; `eq < 1` = missing or leading.
         let ok = line
             .find('=')
             .filter(|eq| *eq >= 1)
@@ -249,7 +227,6 @@ pub fn build_create_spec(input: &Value) -> ClusterResult<CreateSpec> {
     })
 }
 
-/// `containerPath(id)` (400 `invalid_container` before any request).
 fn container_path(id: &str) -> ClusterResult<String> {
     if !valid_container_ref(id) {
         return Err(ClusterError::new(
@@ -261,15 +238,11 @@ fn container_path(id: &str) -> ClusterResult<String> {
     Ok(format!("/containers/{}", encode_uri_component(id)))
 }
 
-/// `JSON.parse(res.body)` of an answer Node trusts to be JSON (a parse failure is V8's
-/// `SyntaxError`, answered 500 `cluster_error`).
 fn parse_body(res: &RawResponse) -> ClusterResult<JsValue> {
     res.json()
         .ok_or_else(|| type_error("Docker API 返回的不是 JSON".into()))
 }
 
-/// `createAndStartContainer(connect, input)` → `{ id, name, image }`: create (`?name=` only
-/// when named), a 404 (image absent) pulls once and creates again, then `start`.
 pub async fn create_and_start_container(
     docker: &NodeEngine,
     input: &Value,
@@ -299,7 +272,6 @@ pub async fn create_and_start_container(
         ));
     }
     let doc = parse_body(&res)?;
-    // `containerPath(id)` = `String(id || '')`: a missing ID is refused before any request.
     let id = doc
         .get("Id")
         .filter(|v| v.truthy())
@@ -309,7 +281,6 @@ pub async fn create_and_start_container(
     Ok(json!({ "id": id, "name": spec.name, "image": spec.image }))
 }
 
-/// `containerAction(connect, id, action)` (`start` / `stop` / `restart`; 304 = already so).
 pub async fn container_action<C: DockerConnector>(
     docker: &Engine<C>,
     id: &str,
@@ -321,8 +292,6 @@ pub async fn container_action<C: DockerConnector>(
         .map_err(engine_err)
 }
 
-/// `removeContainer(connect, id)`: `DELETE ?force=1&v=1` (the container's anonymous volumes go
-/// with it, as in Node).
 pub async fn remove_container<C: DockerConnector>(
     docker: &Engine<C>,
     id: &str,
@@ -333,7 +302,6 @@ pub async fn remove_container<C: DockerConnector>(
         .map_err(engine_err)
 }
 
-/// `demuxDockerLog(buf)`: `[stream,0,0,0,size BE]` frames; a malformed or cut frame ends it.
 pub fn demux_docker_log(buf: &[u8]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut off = 0usize;
@@ -354,15 +322,12 @@ pub fn demux_docker_log(buf: &[u8]) -> Vec<Value> {
     out
 }
 
-/// `containerLogs(connect, id, { tail, tty })` → `{ tty, lines }`. `tty: None` asks the
-/// container's inspect document (`Config.Tty`).
 pub async fn container_logs<C: DockerConnector>(
     docker: &Engine<C>,
     id: &str,
     tail: i64,
     tty: Option<bool>,
 ) -> ClusterResult<Value> {
-    // `Math.min(5000, Math.max(1, Number.parseInt(tail, 10) || 200))`: 0 is falsy → 200.
     let n = if tail == 0 { 200 } else { tail.clamp(1, 5000) };
     let path = container_path(id)?;
     let is_tty = match tty {
@@ -417,8 +382,6 @@ pub async fn container_logs<C: DockerConnector>(
     Ok(json!({ "tty": is_tty, "lines": lines }))
 }
 
-/// `dockerJson(connect, { path, timeoutMs })` with Node's error mapping (`null` for an empty
-/// body).
 pub async fn docker_json<C: DockerConnector>(
     docker: &Engine<C>,
     path: &str,
@@ -450,7 +413,6 @@ fn js(v: Option<&JsValue>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `dockerInfo(connect)`: `/version` + `/info` (together) reduced to the panel fields.
 pub async fn docker_info<C: DockerConnector>(docker: &Engine<C>) -> ClusterResult<Value> {
     let (v, info) = tokio::join!(
         docker_json(docker, "/version", Duration::from_secs(10)),

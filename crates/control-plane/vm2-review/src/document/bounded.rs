@@ -1,22 +1,15 @@
-//! policy-document.mjs:262-426: `clip`, `jsonStringLength`, `clipLengths` and
-//! `boundedPolicyDocument`, the document cut to the judge's window. The document length is
-//! tracked incrementally like the 2.0.148.2 Node version (byte-identical to the older
-//! re-serializing version).
-
 use vm2_jscompat::json::{self, Object, Value, json_string_len, unit_cost};
 use vm2_jscompat::string::{JsString, concat, is_blank, slice_head, slice_tail, w};
 
 use super::read::read_policy_document;
 use crate::node_consts::policy_document::CLIP_MARKER;
 
-/// Newest tool results kept until the caller's and the human's text have been trimmed.
 const TOOL_EVIDENCE_FLOOR: usize = 2;
 
 fn marker() -> JsString {
     w(CLIP_MARKER)
 }
 
-/// policy-document.mjs:262 `clip(text, length)`: head + marker + tail in UTF-16 units.
 pub fn clip(text: &[u16], length: i64) -> JsString {
     if length <= 0 {
         return Vec::new();
@@ -38,7 +31,6 @@ pub fn clip(text: &[u16], length: i64) -> JsString {
     ])
 }
 
-/// `JSON.stringify(clip(text, length)).length` for any `length`, from one pass (policy-document.mjs:303).
 struct ClipLengths<'a> {
     text: &'a [u16],
     pre: Vec<usize>,
@@ -103,7 +95,6 @@ struct Bounder {
     max: usize,
 }
 
-/// Where a text field lives in the document.
 #[derive(Clone, Copy)]
 enum Slot<'k> {
     Field(&'k str),
@@ -141,7 +132,6 @@ impl Bounder {
         }
     }
 
-    /// Set a `true` flag, tracking the size like Node (policy-document.mjs:351).
     fn flag(&mut self, key: &str) {
         let key_len = key.encode_utf16().count();
         match self.doc.get(key) {
@@ -154,7 +144,6 @@ impl Bounder {
         self.doc.set(key, Value::Bool(true));
     }
 
-    /// policy-document.mjs:369 `fitField`.
     fn fit_field(&mut self, slot: Slot) -> bool {
         let text = self.read(slot);
         let base = self.size - json_string_len(&text);
@@ -186,7 +175,6 @@ impl Bounder {
             .map_or(0, Vec::len)
     }
 
-    /// policy-document.mjs:390 `shrinkList`.
     fn shrink_list(&mut self, key: &str, min_keep: usize, floor: usize) {
         while !self.fits() && self.list_len(key) > floor {
             let first = self.read(Slot::Item(key, 0));
@@ -202,7 +190,6 @@ impl Bounder {
         }
     }
 
-    /// policy-document.mjs:401 `shrinkTools`.
     fn shrink_tools(&mut self, floor: usize) {
         let has = matches!(self.doc.get("tool_evidence"), Some(Value::Array(items)) if items.len() > floor);
         if self.fits() || !has {
@@ -218,15 +205,12 @@ impl Bounder {
     }
 }
 
-/// `String(value || '').slice(-maxChars)` for a non-document input.
 fn tail_of(value: &[u16], max_chars: usize) -> JsString {
     slice_tail(value, max_chars).to_vec()
 }
 
-/// policy-document.mjs:340 `boundedPolicyDocument(value, maxChars)`.
 pub fn bounded_policy_document(value: &[u16], max_chars: usize) -> JsString {
     let Some(mut doc) = read_policy_document(value) else {
-        // JS `slice(-0)` is the whole string.
         return tail_of(value, max_chars);
     };
     let current_blank = is_blank(
@@ -278,7 +262,6 @@ pub fn bounded_policy_document(value: &[u16], max_chars: usize) -> JsString {
     }
 }
 
-/// jev-intercept.mjs:1323 `sliceJevState` (upstream window for a non-document state).
 pub fn slice_jev_state(text: &[u16], max_chars: f64) -> JsString {
     const OMIT: &str = "\n...[omitted]...\n";
     if !max_chars.is_finite() || max_chars <= 0.0 || (text.len() as f64) <= max_chars {

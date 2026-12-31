@@ -1,5 +1,3 @@
-//! Auto-placement settings and the memory each slot reserves for capacity planning.
-
 use serde_json::{Map, Value, json};
 use vm2_slot::capacity::{
     memory_mib, resources_for_slots, slot_capacity_config, slot_creation_limits, slot_memory,
@@ -13,7 +11,6 @@ use crate::js::to_js;
 
 pub const MAX_COMMIT_RATIO_LIMIT: f64 = 3.0;
 
-/// `normalizeAutoPlacement(raw)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoPlacement {
     pub enabled: bool,
@@ -91,7 +88,6 @@ pub fn normalize_auto_placement(raw: Option<&Value>) -> AutoPlacement {
     }
 }
 
-/// `bookedMiB(vm, routing, policy)`.
 pub fn booked_mib(vm: &Value, routing: &Value, policy: &AutoPlacement, env: &SlotEnv) -> f64 {
     let jv = to_js(vm);
     let jr = to_js(routing);
@@ -121,7 +117,6 @@ pub fn booked_mib(vm: &Value, routing: &Value, policy: &AutoPlacement, env: &Slo
     ))
 }
 
-/// `parseMemoryBytes(value)` (`placement.mjs:125`).
 pub fn parse_memory_bytes(value: &str) -> f64 {
     let t = crate::ssh::text::js_trim(value);
     let lower = t.to_lowercase();

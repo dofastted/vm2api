@@ -1,7 +1,4 @@
-//! `evidence_files`: metadata of full-body evidence files (bodies are gzip files on disk). Port of
-//! the async paths of `src/lib/db/repos/evidence-files-repo.mjs`. Pinned rows (`pinned_until` in
-//! the future) are excluded from every retention query, so cleanup never removes evidence held for
-//! an account event.
+//! Pinned rows (`pinned_until > now`) are excluded from all retention queries.
 
 use super::{Committed, committed_if, row_json, text_param};
 use crate::Store;
@@ -35,7 +32,6 @@ const COLUMNS: &[&str] = &[
     "unpinned_by",
 ];
 
-/// `decodeRow(row)`.
 fn decode(row: &tokio_postgres::Row) -> Map<String, Value> {
     let mut m = row_json(row);
     let hold = m.get("hold").map(to_number).unwrap_or(0.0) == 1.0;
@@ -47,7 +43,6 @@ fn decode(row: &tokio_postgres::Row) -> Map<String, Value> {
     m
 }
 
-/// `listAsync` filter.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct EvidenceFilter {
     #[serde(rename = "accountId", default)]
@@ -86,7 +81,6 @@ impl EvidenceFilesRepo {
         Ok(committed_if(n, n > 0, TABLES))
     }
 
-    /// `insertAsync(row)` (`ON CONFLICT(evidence_id) DO NOTHING`).
     pub async fn insert(&self, row: &Map<String, Value>) -> Result<Committed<()>> {
         let mut text: Vec<Option<String>> = Vec::new();
         let mut status: Option<i32> = None;
@@ -113,7 +107,6 @@ impl EvidenceFilesRepo {
             }
         }
         let hold = row.get("hold").is_some_and(truthy) as i32;
-        // COLUMNS order with status / bytes / raw_bytes / hold at their positions.
         let c = self.store.db().write().await?;
         c.execute(
             &format!(
@@ -154,7 +147,6 @@ impl EvidenceFilesRepo {
         .await
     }
 
-    /// `pinForAccountEventAsync({ accountId, vmId, sinceIso, untilIso, reason, nowIso })`.
     pub async fn pin_for_account_event(
         &self,
         account_id: Option<&str>,
@@ -213,7 +205,6 @@ impl EvidenceFilesRepo {
         .await
     }
 
-    /// `unpinAsync({ evidenceId | accountId | vmId, by, nowIso })`.
     pub async fn unpin(
         &self,
         evidence_id: Option<&str>,
@@ -241,7 +232,6 @@ impl EvidenceFilesRepo {
         .await
     }
 
-    /// `listAsync({ accountId, vmId, kind, pinned, limit, nowIso })`: newest first, 1–500 (default 50).
     pub async fn list(&self, f: &EvidenceFilter) -> Result<Vec<Map<String, Value>>> {
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
         let mut wh = Vec::new();
@@ -290,7 +280,6 @@ impl EvidenceFilesRepo {
         self.rows(&sql, &refs).await
     }
 
-    /// `listExpiredAsync({ refusalCutoffIso, snapshotCutoffIso, nowIso, limit })`.
     pub async fn list_expired(
         &self,
         refusal_cutoff_iso: &str,

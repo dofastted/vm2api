@@ -1,13 +1,3 @@
-//! CRAG shop (`admin/crag-shop.mjs` `createCragShopHandler` / `createGeminiCragShopHandler`):
-//! catalog with ETag + settings snapshot, quotes, orders (reserve → submit → paid → fulfilled →
-//! claimed / applied / activated), the anonymous device checkout, receipt-key references to the
-//! supplier, and the three leader-only polling tasks ([`jobs`]).
-//!
-//! Concurrency (plan S8): every transition is a compare-and-set statement on the order row
-//! ([`repo`]), and transitions on the same order are additionally serialized in-process (one
-//! async lock per order id / per `(owner, request_id)`), so N concurrent requests on one order
-//! apply it exactly once — Node only got this from its single thread between awaits.
-
 pub mod jobs;
 pub mod receipt;
 pub mod repo;
@@ -36,7 +26,6 @@ const PAGE_SIZE: i64 = 100;
 pub const ACTIVATION_WINDOW: i64 = 24 * 60 * 60;
 pub const ACTIVATION_LEASE: i64 = 120;
 pub const PAYMENT_WINDOW: i64 = 30 * 60;
-/// Orders one credit-sync tick handles per shop.
 const CREDIT_BATCH: usize = 5;
 pub const CATALOG_FRESH_MS: i64 = 60_000;
 const CATALOG_REVALIDATE_COOLDOWN_MS: i64 = 3_000;
@@ -44,20 +33,13 @@ pub const ACCESS_PASS_FRESH_MS: i64 = 30_000;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// What the shop asks of the host subscription (crag-subscription.mjs / gemini subscription).
 pub trait ShopSubscription: Send + Sync {
-    /// `purchaseDeviceId()`.
     fn purchase_device_id(&self) -> CragResult<String>;
-    /// `status({ sync })`.
     fn status(&self) -> BoxFut<'_, CragResult<Value>>;
-    /// Fetch the host's current rights from the Authority and store them here. `Ok` only when
-    /// the Authority answered and this host holds unexpired rights with nothing left pending.
     fn sync_credit(&self) -> BoxFut<'_, CragResult<()>>;
     fn renewal_proof(&self) -> BoxFut<'_, CragResult<String>>;
     fn pin_order_target<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, CragResult<String>>;
-    /// `None` = the subscription has no `listOrderTargets`.
     fn list_order_targets(&self) -> Option<BoxFut<'_, CragResult<Vec<String>>>>;
-    /// The running slots the purchase page shows; `None` = the subscription has no slots here.
     fn slots_summary(&self) -> Option<BoxFut<'_, CragResult<Value>>> {
         None
     }
@@ -75,7 +57,6 @@ pub trait ShopSubscription: Send + Sync {
 pub type AsyncCheck = Arc<dyn Fn() -> BoxFut<'static, CragResult<()>> + Send + Sync>;
 pub type AsyncClaim = Arc<dyn Fn() -> BoxFut<'static, CragResult<String>> + Send + Sync>;
 
-/// `subscription.activateOrder({ orderId, target, authorize, claim, redeemed, onRedeemed })`.
 #[derive(Clone)]
 pub struct ActivateOrder {
     pub order_id: Option<String>,
@@ -87,8 +68,6 @@ pub struct ActivateOrder {
     pub on_redeemed: Option<AsyncCheck>,
 }
 
-/// The panel identity seams (`isCurrentAdmin`, `isActivationAdmin`, `allowDeviceRequest`,
-/// `panelCookieSecure`).
 pub trait ShopAuth: Send + Sync {
     fn is_current_admin(&self, req: &ShopRequest) -> bool;
     fn is_activation_admin(&self, owner: Option<&str>) -> bool;
@@ -98,23 +77,19 @@ pub trait ShopAuth: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct ShopConfig {
-    /// `VM2API_CRAG_SHOP_RECEIPT_DIR || dataDir`.
     pub receipt_dir: PathBuf,
     pub public_base_url: Option<String>,
     pub activation_enabled: bool,
     pub device_enabled: bool,
-    /// `''` (CRAG) or `craggemini:`.
     pub owner_prefix: String,
     pub catalog_cache_key: String,
     pub catalog_cache_ttl_ms: i64,
     pub access_pass_cache_ttl_ms: i64,
     pub gemini_paths: bool,
-    /// `VM2API_CRAG_SHOP_PILOT_TOKEN_FILE` set (warm the pilot catalog too).
     pub pilot_enabled: bool,
 }
 
 impl ShopConfig {
-    /// `createCragShopHandler` defaults.
     pub fn crag(
         data_dir: PathBuf,
         public_base_url: Option<String>,
@@ -135,7 +110,6 @@ impl ShopConfig {
             pilot_enabled: std::env::var_os("VM2API_CRAG_SHOP_PILOT_TOKEN_FILE").is_some(),
         }
     }
-    /// `createGeminiCragShopHandler`.
     pub fn gemini(data_dir: PathBuf, public_base_url: Option<String>) -> Self {
         Self {
             activation_enabled: false,
@@ -148,11 +122,9 @@ impl ShopConfig {
     }
 }
 
-/// A JSON response (`json(res, status, body)`), or a bare 304.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShopResponse {
     pub status: u16,
-    /// `Cache-Control`, `ETag`, `X-Snapshot-Cache`, `Set-Cookie` (CORS headers are the panel's).
     pub headers: Vec<(String, String)>,
     pub body: Option<Value>,
 }
@@ -174,7 +146,6 @@ struct Caches {
     access_pass_gen: u64,
 }
 
-/// `createCragShopHandler(options)`.
 pub struct ShopService {
     cfg: ShopConfig,
     env: HostEnv,
@@ -204,7 +175,6 @@ fn shop_err(e: &CragError) -> ShopError {
     s
 }
 
-/// Node's outer catch: anything that is not a `ShopError` becomes 503 `shop_unavailable`.
 fn opaque() -> ShopError {
     ShopError::new(
         503,
@@ -219,7 +189,6 @@ fn to_crag(e: ShopError) -> CragError {
     c
 }
 
-/// Shop failures raised inside subscription callbacks travel as `CragError` with this marker.
 fn is_shop_code(code: &str) -> bool {
     code.starts_with("shop_")
 }
@@ -236,7 +205,6 @@ fn ok_body(data: Value) -> ShopResponse {
     }
 }
 
-/// The supplier credited the host directly instead of issuing a voucher.
 fn is_direct_credit(order: &Map<String, Value>) -> bool {
     order.get("direct_credit") == Some(&Value::Bool(true))
 }
@@ -290,7 +258,6 @@ impl ShopService {
         self.caches.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One async lock per key; transitions on the same order run one at a time.
     async fn order_lock(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
         let m = {
             let mut g = self.order_locks.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,8 +283,6 @@ impl ShopService {
         .await
         .map_err(|_| unavailable_storage())
     }
-
-    // ------------------------------------------------------------------ catalog
 
     fn scope_name(allow_pilot: bool) -> &'static str {
         if allow_pilot { "pilot" } else { "public" }
@@ -473,7 +438,6 @@ impl ShopService {
         }
     }
 
-    /// `resolveCatalog` → (entry, stale, cache status).
     async fn resolve_catalog(
         self: &Arc<Self>,
         allow_pilot: bool,
@@ -550,7 +514,6 @@ impl ShopService {
         Ok(r)
     }
 
-    /// `warmPlans()` (5-minute job).
     pub async fn warm_plans(self: &Arc<Self>) {
         let mut scopes = vec!["public"];
         if self.cfg.pilot_enabled {
@@ -560,8 +523,6 @@ impl ShopService {
             let _ = self.revalidate_catalog(s, false).await;
         }
     }
-
-    // ------------------------------------------------------------------ access pass
 
     fn invalidate_access_pass(&self, host_id: Option<&str>) {
         let mut c = self.caches();
@@ -611,8 +572,6 @@ impl ShopService {
         }
         Ok(v)
     }
-
-    // ------------------------------------------------------------------ identity helpers
 
     fn device_identity(&self) -> ShopResult<String> {
         match self.sub.purchase_device_id() {
@@ -705,9 +664,6 @@ impl ShopService {
         }
     }
 
-    // ------------------------------------------------------------------ order helpers
-
-    /// `reflectOrder(db, owner, order)`.
     async fn reflect(&self, owner: &str, order: &Map<String, Value>) -> ShopResult<OrderRow> {
         let order_id = order.get("order_id").and_then(Value::as_str).unwrap_or("");
         let amount = order.get("amount_minor").and_then(js::safe_int);
@@ -776,10 +732,6 @@ impl ShopService {
         Ok(row)
     }
 
-    /// `syncDirectCredit(db, owner, row, order)`: the supplier credited the host directly, so the
-    /// order is active once this host holds the credited rights. A failed sync keeps the order not
-    /// active with its reason and the time of the next attempt; until then only `force` (a manual
-    /// retry) tries again.
     async fn sync_direct_credit(
         &self,
         row: OrderRow,
@@ -805,8 +757,7 @@ impl ShopService {
                 .and_then(Value::as_str)
                 .filter(|h| !h.is_empty()),
         );
-        // Detached: dropping a half-done rights change (client gone, job timeout) would leave the
-        // subscription marked busy.
+        // Detach so client disconnect or timeout cannot drop a half-done rights change and leave subscription busy.
         let sub = Arc::clone(&self.sub);
         let synced = tokio::spawn(async move { sub.sync_credit().await })
             .await
@@ -943,7 +894,6 @@ impl ShopService {
         Ok(v.remove(0))
     }
 
-    /// `recoverDeviceOrder(db, orderId, hostId, owner)`.
     async fn recover_device_order(
         &self,
         order_id: &str,
@@ -978,7 +928,6 @@ impl ShopService {
             .ok_or_else(missing_order)
     }
 
-    /// `reserve(db, owner, input, pinTarget, deviceHost)`.
     async fn reserve(
         &self,
         owner: &str,
@@ -1035,10 +984,6 @@ impl ShopService {
         Ok((row, existing))
     }
 
-    // ------------------------------------------------------------------ the handler
-
-    /// `handleCragShop(req, res, url, route)`; `route` from [`crag_shop_route`] /
-    /// [`gemini_crag_shop_route`].
     pub async fn handle(self: &Arc<Self>, req: &ShopRequest, route: Option<&str>) -> ShopResponse {
         let mut resp = match self.handle_inner(req, route).await {
             Ok(r) => r,
@@ -1538,7 +1483,6 @@ impl ShopService {
                 serde_json::json!({ "order_id": row.order_id, "redemption_code": code })
             }));
         }
-        // status
         let order = match self.supplier.status(&row.row_ref(), &receipt).await {
             Ok(o) => o,
             Err(e) if e.code == "shop_order_not_found" && row.status == "reserved" => {
@@ -1803,10 +1747,6 @@ impl ShopService {
         Ok(ok_body(self.project(&r)))
     }
 
-    // ------------------------------------------------------------------ polling (jobs)
-
-    /// `pollOrderExpiry()`: close one unpaid checkout older than the payment window per tick,
-    /// after the supplier confirms it is still unpaid.
     pub async fn poll_order_expiry(&self) -> ShopResult<()> {
         let Ok(_g) = self.expiring.try_lock() else {
             return Ok(());
@@ -1841,8 +1781,6 @@ impl ShopService {
         Ok(())
     }
 
-    /// `retry-activation` of an unpinned order: a fresh retry window and an immediate check. The
-    /// answer is the order as it stands, synced or not.
     async fn retry_credit(&self, row: OrderRow) -> ShopResult<ShopResponse> {
         if row.activation_phase == "active" {
             return Ok(ok_body(self.project(&row)));
@@ -1875,8 +1813,6 @@ impl ShopService {
         Ok(ok_body(self.project(&synced)))
     }
 
-    /// Follow unpinned orders without anyone looking at the page: payment, then the credit's sync
-    /// onto this host, with retries. Pinned orders are [`Self::poll_activation`]'s.
     pub async fn poll_credit(&self) -> ShopResult<()> {
         let Ok(_g) = self.crediting.try_lock() else {
             return Ok(());
@@ -1936,7 +1872,6 @@ impl ShopService {
             if is_direct_credit(o) {
                 self.sync_direct_credit(row, o, true).await?;
             } else {
-                // A voucher order: the buyer claims the code, nothing left to follow.
                 self.repo.finish_lease(&row.order_id, lease, None).await?;
             }
             return Ok(());
@@ -1958,8 +1893,6 @@ impl ShopService {
         Ok(())
     }
 
-    /// `pollActivation()`: lease one due pinned order (CAS on `activation_next_at`), advance it
-    /// to fulfilled, claim + redeem through the subscription, then activate on the pinned slot.
     pub async fn poll_activation(self: &Arc<Self>) -> ShopResult<()> {
         if !self.cfg.activation_enabled {
             return Ok(());
@@ -2034,7 +1967,6 @@ impl ShopService {
         }
     }
 
-    /// `dbForLease()`: the lease is still ours and unexpired.
     async fn check_lease(&self, row: &OrderRow, lease: i64) -> CragResult<()> {
         let current = self
             .repo
@@ -2156,7 +2088,6 @@ fn is_cached_catalog(v: &Value) -> bool {
         && v.get("payment_methods").is_some_and(Value::is_array)
 }
 
-/// The device checkout cookie (`/(?:^|;\s*)kin_crag_device_checkout=([A-Za-z0-9_-]{43})(?:;|$)/`).
 pub fn device_cookie(header: Option<&str>) -> Option<String> {
     let h = header?;
     let needle = format!("{DEVICE_COOKIE}=");
@@ -2184,7 +2115,6 @@ pub fn device_cookie(header: Option<&str>) -> Option<String> {
     None
 }
 
-/// `new Date(ms).toISOString()`.
 pub fn iso_millis(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let rem = ms.rem_euclid(86_400_000);
@@ -2211,7 +2141,6 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// The CRAG shop over the real host subscription (server.mjs:2118 `subscription: cragSubscription`).
 impl ShopSubscription for crate::subscription::HostSubscription {
     fn purchase_device_id(&self) -> CragResult<String> {
         self.identity()

@@ -1,11 +1,3 @@
-//! Pure container specs of node slots (`cluster/remote-slot.mjs`): the slot container body
-//! (`slotContainerBody` Docker / `kvmSlotContainerBody`), the per-slot SOCKS exit helper
-//! (`remoteEgressContainer`, `slotEgressNames`), the iptables script, the network IPAM, the
-//! "is the existing container still right" checks, and `applyRuntime`.
-//!
-//! Everything here is a function of its inputs; the boot path ([`crate::node_boot`]) feeds it.
-//! Golden: `node_spec.json` (Node's own functions on synthetic slots).
-
 use serde_json::{Map, Value, json};
 use sha1::Digest as _;
 use sha2::Sha256;
@@ -60,19 +52,14 @@ fn s(vm: &JsValue, k: &str) -> String {
     vm.get(k).map(JsValue::to_js_string).unwrap_or_default()
 }
 
-// ---- small predicates ---------------------------------------------------------------------------
-
-/// `vmNodeId(vm)` present and Linux (macOS nodes are not supported, S10-05).
 fn has_node(vm: &JsValue) -> bool {
     vm.get("node_id").is_some_and(JsValue::truthy)
 }
 
-/// `clusterDockerClaude(vm)`.
 pub fn cluster_docker_claude(vm: &JsValue) -> bool {
     !is_codex_vm(vm) && !is_kvm_runtime(vm) && has_node(vm)
 }
 
-/// `isV4CustomOsRemoteSlot(vm, { runtimeMode, capabilities, headlessBridge })`.
 pub fn is_v4_custom_os_remote_slot(
     vm: &JsValue,
     mode: &ModeOpts,
@@ -104,7 +91,6 @@ fn crag_v2(vm: &JsValue, routing: &JsValue) -> bool {
         && resolve_crag_kernel_version(vm, routing) == Some("v2")
 }
 
-/// `kernelCpuCommand(argv)`.
 pub fn kernel_cpu_command(argv: &[String]) -> Vec<String> {
     let mut out = vec![
         "/bin/sh".to_string(),
@@ -116,7 +102,6 @@ pub fn kernel_cpu_command(argv: &[String]) -> Vec<String> {
     out
 }
 
-/// `kernelCpuCommandMatches(argv, executable)`.
 pub fn kernel_cpu_command_matches(argv: &[Value], executable: &str) -> bool {
     argv.first().and_then(Value::as_str) == Some("/bin/sh")
         && argv.get(1).and_then(Value::as_str) == Some("-c")
@@ -128,7 +113,6 @@ pub fn kernel_cpu_command_matches(argv: &[Value], executable: &str) -> bool {
         && argv.get(4).and_then(Value::as_str) == Some(executable)
 }
 
-/// `clusterCragContainerReady(info, { v4CustomOs })`.
 pub fn cluster_crag_container_ready(info: &Value, v4_custom_os: bool) -> bool {
     let cmd = info.pointer("/Config/Cmd").and_then(Value::as_array);
     if cmd.and_then(|c| c.first()).and_then(Value::as_str) != Some(REMOTE_CRAG_ENTRY) {
@@ -159,7 +143,6 @@ fn js_text(v: &Value) -> String {
     }
 }
 
-/// `clusterDockerCommandReady(vm, info, routing, options)`.
 pub fn cluster_docker_command_ready(
     vm: &JsValue,
     info: &Value,
@@ -188,7 +171,6 @@ fn label<'a>(info: &'a Value, k: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
 }
 
-/// `runtimeLabelOf(info)`.
 pub fn runtime_label_of(info: &Value) -> String {
     label(info, "kin.vm.runtime")
         .filter(|s| !s.is_empty())
@@ -196,7 +178,6 @@ pub fn runtime_label_of(info: &Value) -> String {
         .to_string()
 }
 
-/// `codexRoleMatches(info, vm)`.
 pub fn codex_role_matches(info: &Value, vm: &JsValue) -> bool {
     if is_kvm_runtime(vm) || runtime_label_of(info) == "kvm" {
         return true;
@@ -209,7 +190,6 @@ pub fn codex_role_matches(info: &Value, vm: &JsValue) -> bool {
     }
 }
 
-/// `remoteSlotRestartPolicy(vm, routing)`.
 pub fn remote_slot_restart_policy(vm: &JsValue, routing: &JsValue) -> &'static str {
     if resolve_kernel_dataplane(vm, routing) == Some("crag") {
         "no"
@@ -218,15 +198,12 @@ pub fn remote_slot_restart_policy(vm: &JsValue, routing: &JsValue) -> &'static s
     }
 }
 
-// ---- computer binds (slot-computer-files.mjs) ----------------------------------------------------
-
 const COMPUTER_MOUNTS: [(&str, &str); 3] = [
     ("/etc/kin-computer", "etc/kin-computer"),
     ("/etc/kin-dmi", "dmi/id"),
     ("/etc/kin-hardware", "hardware"),
 ];
 
-/// `clusterComputerBinds(remoteDir)`.
 pub fn cluster_computer_binds(remote_dir: &str) -> Vec<String> {
     COMPUTER_MOUNTS
         .iter()
@@ -234,16 +211,14 @@ pub fn cluster_computer_binds(remote_dir: &str) -> Vec<String> {
         .collect()
 }
 
-/// `clusterManagedSettingsBind(remoteDir)`.
 pub fn cluster_managed_settings_bind(remote_dir: &str) -> String {
-    // Spelled with concat!: editors on the dev Mac rewrite this Linux path (CONVENTIONS).
+    // Use concat! so dev-machine editors do not rewrite this Linux path.
     format!(
         "{remote_dir}/computer/{MANAGED_SETTINGS_D_REL}:{}:ro",
         concat!("/etc", "/claude-code", "/managed-settings.d")
     )
 }
 
-/// `clusterRuntimeEtcBinds(remoteDir)`.
 pub fn cluster_runtime_etc_binds(remote_dir: &str) -> Vec<String> {
     vec![
         format!("{remote_dir}/computer/runtime-etc/passwd:/etc/passwd:ro"),
@@ -251,7 +226,6 @@ pub fn cluster_runtime_etc_binds(remote_dir: &str) -> Vec<String> {
     ]
 }
 
-/// `clusterRegularEtcBinds(remoteDir, names)`.
 pub fn cluster_regular_etc_binds(remote_dir: &str, names: &[String]) -> Vec<String> {
     names
         .iter()
@@ -260,7 +234,6 @@ pub fn cluster_regular_etc_binds(remote_dir: &str, names: &[String]) -> Vec<Stri
         .collect()
 }
 
-/// `hasClusterComputerBinds(container, remoteDir)`.
 pub fn has_cluster_computer_binds(info: &Value, remote_dir: &str) -> bool {
     let binds: Vec<String> = info
         .pointer("/HostConfig/Binds")
@@ -279,7 +252,6 @@ pub fn has_cluster_computer_binds(info: &Value, remote_dir: &str) -> bool {
     })
 }
 
-/// `hasClusterSubscriptionBinds(container, remoteDir)` on an inspect document.
 pub fn has_cluster_subscription_binds_info(info: &Value, remote_dir: &str) -> bool {
     let binds: Vec<String> = info
         .pointer("/HostConfig/Binds")
@@ -289,9 +261,6 @@ pub fn has_cluster_subscription_binds_info(info: &Value, remote_dir: &str) -> bo
     crate::crag_publish::has_cluster_subscription_binds(&binds, remote_dir)
 }
 
-// ---- container bodies ---------------------------------------------------------------------------
-
-/// `resolveRemoteSharedStoreDir({ sharedStoreDir, remoteRoot, env })`.
 pub fn resolve_remote_shared_store_dir(
     shared_store_dir: &str,
     remote_root: &str,
@@ -313,7 +282,6 @@ pub fn resolve_remote_shared_store_dir(
     }
 }
 
-/// `slotContainerBody(vm, opts)` options.
 #[derive(Clone, Debug, Default)]
 pub struct BodyOpts {
     pub image: String,
@@ -326,58 +294,33 @@ pub struct BodyOpts {
     pub subscription: bool,
     pub computer: bool,
     pub managed_settings: bool,
-    /// `runtimeEtc`: `Some(true)` / `Some(false)` / `None` (derive).
     pub runtime_etc: Option<bool>,
     pub regular_etc_names: Vec<String>,
     pub shared_store_dir: String,
     pub os_assets_dir: String,
-    /// `KIN_REMOTE_SHARED_STORE_DIR`, `KIN_REMOTE_CRAG_DEBIAN13_OS_DIR`, `KIN_KVM_STORE_MODE`,
-    /// `KIN_KVM_STORE_BLK_IMAGE` (process env of the control plane).
     pub env_remote_store: String,
     pub env_remote_os_dir: String,
     pub env_store_mode: String,
     pub env_store_blk: String,
-    /// A cluster patch 4: the persona MAC of a slot with a computer identity
-    /// (`localComputerMac`, `vms/<id>/kvm/fingerprint/system/hardware/mac`); empty = none.
     pub mac: String,
-    /// A cluster patch 4: the computer hostname (`localComputerHostname`,
-    /// `.../system/etc/hostname`); empty = none.
     pub computer_hostname: String,
 }
-
-// ---- A cluster patch 4 (1.5.140 cluster-docker-mac + hostname; the downstream fork 8ea2ba1) ---------------
-//
-// A node Docker slot with a computer identity gets the same persona MAC and hostname as a local
-// Docker slot (`computerDockerArgs`: `--mac-address` + the bound etc/hostname). Without it, moving a
-// slot onto a node changes its MAC (every recreate rolls a new random one) and renames the machine
-// to the telemetry persona's hostname. Both only change the body of a container being (re)created.
-//
-// Switches (vm2d default OFF so the main deployment production is unchanged; A sets them to 1):
-//   VM2API_CLUSTER_DOCKER_PERSONA_MAC         persona MAC on the node Docker slot's network endpoint
-//   VM2API_CLUSTER_DOCKER_COMPUTER_HOSTNAME   computer hostname instead of `vm.fingerprint.hostname`
-// On values: 1 / true / on / yes (case-insensitive, trimmed); anything else = off.
 
 fn a_switch_on(env: &SlotEnv, key: &str) -> bool {
     let v = env.trimmed(key).to_ascii_lowercase();
     matches!(v.as_str(), "1" | "true" | "on" | "yes")
 }
 
-/// `clusterDockerPersonaMacEnabled()` (vm2d default off).
 pub fn cluster_docker_persona_mac_enabled(env: &SlotEnv) -> bool {
     a_switch_on(env, "VM2API_CLUSTER_DOCKER_PERSONA_MAC")
 }
 
-/// `clusterDockerComputerHostnameEnabled()` (vm2d default off).
 pub fn cluster_docker_computer_hostname_enabled(env: &SlotEnv) -> bool {
     a_switch_on(env, "VM2API_CLUSTER_DOCKER_COMPUTER_HOSTNAME")
 }
 
-/// slot-computer-files.mjs `MAX_FILE_BYTES` (`regularFile`: `st.size <= 64 * 1024`).
 const COMPUTER_FILE_MAX_BYTES: u64 = 64 * 1024;
 
-/// `regularFile(file)` (lstat: a regular file, not a link, at most 64 KiB) then
-/// `fs.readFileSync(file, 'utf8').trim()`: invalid UTF-8 becomes U+FFFD and the trim is JS's
-/// (`String.prototype.trim`: strips U+FEFF, keeps U+0085), not Rust's `str::trim`.
 fn read_regular_small(p: &std::path::Path) -> Option<String> {
     let m = std::fs::symlink_metadata(p).ok()?;
     if !m.is_file() || m.len() > COMPUTER_FILE_MAX_BYTES {
@@ -387,15 +330,12 @@ fn read_regular_small(p: &std::path::Path) -> Option<String> {
     Some(vm2_slot::jscompat_local::json::js_trim(&String::from_utf8_lossy(&bytes)).to_string())
 }
 
-/// `localComputerMac(projectRoot, vm)`: `<fingerprint>/system/hardware/mac`, a regular file (not a
-/// link), `xx:xx:xx:xx:xx:xx`, lower-cased; `""` when missing or invalid.
 pub fn local_computer_mac(fingerprint_dir: &std::path::Path) -> String {
     let Some(raw) =
         read_regular_small(&fingerprint_dir.join("system").join("hardware").join("mac"))
     else {
         return String::new();
     };
-    // JS `toLowerCase()` only matters for A-F here: no other character lowercases into [0-9a-f:].
     let mac = raw.to_ascii_lowercase();
     let ok = mac.len() == 17
         && mac.split(':').count() == 6
@@ -405,8 +345,6 @@ pub fn local_computer_mac(fingerprint_dir: &std::path::Path) -> String {
     if ok { mac } else { String::new() }
 }
 
-/// `localComputerHostname(projectRoot, vm)`: `<fingerprint>/system/etc/hostname`, a regular file,
-/// an RFC 1123 label (`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`); `""` when missing or invalid.
 pub fn local_computer_hostname(fingerprint_dir: &std::path::Path) -> String {
     let Some(raw) =
         read_regular_small(&fingerprint_dir.join("system").join("etc").join("hostname"))
@@ -432,7 +370,7 @@ fn shared_endpoint_config(body: &mut Map<String, Value>, network: &str, ip: &str
     if !ip.is_empty() {
         endpoint.insert("IPAMConfig".into(), json!({"IPv4Address": ip}));
     }
-    // A cluster patch 4: Engine API >= 1.44 takes the address per endpoint (Config.MacAddress is ignored).
+    // Docker Engine API >= 1.44 requires MacAddress per endpoint (Config.MacAddress is ignored).
     if !mac.is_empty() {
         endpoint.insert("MacAddress".into(), json!(mac));
     }
@@ -442,7 +380,6 @@ fn shared_endpoint_config(body: &mut Map<String, Value>, network: &str, ip: &str
     );
 }
 
-/// `slotContainerBody(vm, opts)` (KVM → `kvmSlotContainerBody`).
 pub fn slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
     if is_kvm_runtime(vm) {
         return kvm_slot_container_body(vm, o, env);
@@ -616,7 +553,6 @@ pub fn slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
     host.insert("Dns".into(), json!(["8.8.8.8"]));
     host.insert("DnsOptions".into(), json!(["use-vc"]));
     let hostname = {
-        // A cluster patch 4: a slot with a computer identity runs under the computer's hostname.
         let computer_host = if o.computer && cluster_docker_computer_hostname_enabled(env) {
             o.computer_hostname.trim().to_string()
         } else {
@@ -638,7 +574,6 @@ pub fn slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
     body.insert("Cmd".into(), json!(cmd));
     body.insert("Labels".into(), Value::Object(labels));
     body.insert("HostConfig".into(), Value::Object(host));
-    // A cluster patch 4: same persona NIC address as the local Docker slot.
     let mac = if o.computer && cluster_docker_persona_mac_enabled(env) {
         o.mac.as_str()
     } else {
@@ -648,7 +583,6 @@ pub fn slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
     Value::Object(body)
 }
 
-/// `JSON.stringify(JSON.parse(crag-v2-seccomp.json))`.
 pub fn crag_seccomp_compact() -> String {
     serde_json::to_string(&to_serde(SeccompProfile::CragV2.json())).unwrap_or_default()
 }
@@ -710,7 +644,7 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
             "KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock".into(),
             "KIN_KVM_KERNEL_SOCK=/slot/run/kernel.sock".into(),
         ]);
-        // vsockCid is never passed by startRemoteSlot (Node), so no CID / vhost-vsock device.
+        // vsockCid is never set for remote slots, so omit CID and vhost-vsock device.
         if !store_blk.is_empty() {
             extra_env.push(format!("KIN_KVM_STORE_BLK_IMAGE={store_blk}"));
         }
@@ -853,14 +787,10 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
         }),
     );
     body.insert("HostConfig".into(), host);
-    // KVM bodies unchanged by A cluster patch 4 (the guest's NIC comes from the machine fields).
     shared_endpoint_config(&mut body, &o.network, &o.ip, "");
     Value::Object(body)
 }
 
-// ---- per-slot SOCKS exit ------------------------------------------------------------------------
-
-/// `slotEgressNames(vmId)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotEgressNames {
     pub slot: String,
@@ -884,7 +814,6 @@ pub fn slot_egress_names(vm_id: &str) -> SlotEgressNames {
     }
 }
 
-/// `remoteEgressContainer({ vmId, proxyId, dir, imageRef, body, host, binaryDigest })`.
 #[allow(clippy::too_many_arguments)]
 pub fn remote_egress_container(
     vm_id: &str,
@@ -942,12 +871,10 @@ fn js_or_empty(v: &Value) -> String {
     }
 }
 
-/// `canReloadRemoteEgress(existing)`.
 pub fn can_reload_remote_egress(existing: Option<&Value>) -> bool {
     existing.and_then(|e| label(e, "kin.egress.reload")) == Some("hup")
 }
 
-/// `canReuseRemoteEgress(existing, digest)`.
 pub fn can_reuse_remote_egress(existing: Option<&Value>, digest: &str) -> bool {
     let Some(e) = existing else { return false };
     e.pointer("/State/Running") == Some(&Value::Bool(true))
@@ -955,7 +882,6 @@ pub fn can_reuse_remote_egress(existing: Option<&Value>, digest: &str) -> bool {
         && label(e, "kin.egress.cfg") == Some(digest)
 }
 
-/// `remoteIptablesScript(plan, { sudo })`.
 pub fn remote_iptables_script(add: &[Vec<String>], sudo: bool) -> String {
     let ipt = if sudo { "sudo -n iptables" } else { "iptables" };
     let line = |args: &[String]| {
@@ -985,14 +911,12 @@ pub fn remote_iptables_script(add: &[Vec<String>], sudo: bool) -> String {
     out.join("\n")
 }
 
-/// The passive listen probe of `ensureRemoteEgress` (`ss -H -ltn …`).
 pub fn egress_listen_probe(gateway: &str, tcp: u32) -> String {
     format!(
         "for i in $(seq 1 40); do ss -H -ltn 'sport = :{tcp}' | awk '{{print $4}}' | grep -qxF -e '{gateway}:{tcp}' -e '0.0.0.0:{tcp}' -e '*:{tcp}' && exit 0; sleep 0.2; done; exit 1"
     )
 }
 
-/// `remoteAllocatedPorts` script (every slot's recorded pair + listening ports).
 pub fn allocated_ports_script(root: &str) -> String {
     let r = shell_quote(&format!("{root}/vms"));
     [
@@ -1002,7 +926,6 @@ pub fn allocated_ports_script(root: &str) -> String {
     .join("\n")
 }
 
-/// `remoteEgressIpam({ name, networks, routes, prefix })` → IPAM body (or the allocator error code).
 pub fn remote_egress_ipam(
     name: &str,
     networks: &[Value],
@@ -1045,7 +968,6 @@ pub fn remote_egress_ipam(
     Ok(json!({"Driver": "default", "Config": [Value::Object(cfg)]}))
 }
 
-/// `ipv4ConfigOf(info)` → `(subnet, gateway)`.
 pub fn ipv4_config_of(info: &Value) -> Option<(String, String)> {
     for cfg in info
         .pointer("/IPAM/Config")
@@ -1068,7 +990,6 @@ pub fn ipv4_config_of(info: &Value) -> Option<(String, String)> {
     None
 }
 
-/// `networkCreate` body of `ensureRemoteNetwork`.
 pub fn network_create_body(
     name: &str,
     bridge: &str,
@@ -1095,9 +1016,6 @@ pub fn network_create_body(
     Value::Object(body)
 }
 
-// ---- runtime record -----------------------------------------------------------------------------
-
-/// `applyRuntime(vm, {...})` inputs.
 pub struct RuntimeFacts<'a> {
     pub node_id: &'a str,
     pub name: &'a str,
@@ -1114,7 +1032,6 @@ pub struct RuntimeFacts<'a> {
     pub shared_ip: Option<&'a str>,
 }
 
-/// `applyRuntime(vm, facts)`: rebuild `vm.runtime` (keys in Node's order).
 pub fn apply_runtime(vm: &mut JsValue, f: &RuntimeFacts<'_>) {
     let prev = vm
         .get("runtime")
@@ -1218,7 +1135,6 @@ pub fn apply_runtime(vm: &mut JsValue, f: &RuntimeFacts<'_>) {
     }
 }
 
-/// `kvmBindChownArgv(name, vm)` (runtime uid : `KIN_VM_GID`).
 pub fn kvm_bind_chown_argv(name: &str, vm: &JsValue, env: &SlotEnv) -> Vec<String> {
     let o = vm2_slot::owner::slot_runtime_owner(vm, env);
     let gid = match env.get("KIN_VM_GID") {
@@ -1237,7 +1153,6 @@ pub fn kvm_bind_chown_argv(name: &str, vm: &JsValue, env: &SlotEnv) -> Vec<Strin
     ]
 }
 
-/// `migrationBackupName(name, stamp)` (Docker's 63-char name limit).
 pub fn migration_backup_name(name: &str, stamp_ms: i64) -> String {
     let suffix = format!("-legacy-{stamp_ms}");
     let keep = 63usize.saturating_sub(suffix.len()).max(1);
@@ -1245,7 +1160,6 @@ pub fn migration_backup_name(name: &str, stamp_ms: i64) -> String {
     format!("{head}{suffix}")
 }
 
-/// `userDefinedNetworkNames(info)`.
 pub fn user_defined_network_names(info: &Value) -> Vec<String> {
     let user_defined = |n: &str| {
         !n.is_empty()
@@ -1273,7 +1187,6 @@ pub fn user_defined_network_names(info: &Value) -> Vec<String> {
     out
 }
 
-/// `networkEndpointSnapshot(info)`.
 pub fn network_endpoint_snapshot(info: &Value) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     for net in user_defined_network_names(info) {
@@ -1305,7 +1218,6 @@ pub fn network_endpoint_snapshot(info: &Value) -> Vec<(String, Value)> {
     out
 }
 
-/// `kvmEnvMapIncomplete(dockerEnvMap(env), env)` on an inspect document.
 pub fn kvm_env_incomplete(info: &Value) -> bool {
     let Some(rows) = info.pointer("/Config/Env").and_then(Value::as_array) else {
         return false;
@@ -1357,7 +1269,6 @@ mod env_alignment_tests {
             .collect();
         assert!(envs.iter().any(|e| e == "USER=kincli"), "got {envs:?}");
         assert!(envs.iter().any(|e| e == "LOGNAME=kincli"), "got {envs:?}");
-        // ubuntu-24.04 only compiles C.UTF-8: the default en_US.UTF-8 would make bash warn.
         assert!(envs.iter().any(|e| e == "LANG=C.UTF-8"), "got {envs:?}");
         assert!(envs.iter().any(|e| e == "LC_ALL=C.UTF-8"), "got {envs:?}");
         assert!(

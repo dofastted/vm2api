@@ -1,7 +1,3 @@
-//! Keeps the embedded migration list (`src/embedded_migrations.rs`) and the single SQL source
-//! (`migrations/`, `/^\d+.*\.sql$/` like `listPgMigrationFiles`) identical: a file
-//! added there but not registered here (or registered with another path) fails the build.
-
 use std::collections::BTreeSet;
 use std::path::Path;
 

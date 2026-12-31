@@ -1,5 +1,3 @@
-//! serde_json ↔ vm2-slot's `JsValue` (records and routing are JS-shaped in vm2-slot).
-
 use serde_json::Value;
 use vm2_slot::jscompat_local::json::{self as jsjson, JsValue};
 

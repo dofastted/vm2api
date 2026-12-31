@@ -1,7 +1,3 @@
-//! Projections of host data the panel shows (routes.mjs:689-1200): `text`, `items`,
-//! `accountView`, `cragLicenseView`, `geminiUsageView`, the billing-row
-//! merge, `runView`, `probeView`, `geminiEmailOf`.
-
 use crate::error::PanelError;
 use crate::jsv::{
     self, date_parse, finite, num_or0, number, object, safe_int, slice16, trim, truthy,
@@ -18,7 +14,6 @@ fn re(p: &str) -> Regex {
     Regex::new(p).expect("static regex")
 }
 
-/// Case-insensitive ASCII literal as explicit classes (JS `/i` without `u` folds ASCII only).
 fn ci(word: &str) -> String {
     word.chars()
         .map(|c| {
@@ -56,14 +51,12 @@ static MODEL: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,99}
 static CODE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,63}$"));
 static PLAN_ID: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9._-]{0,63}$"));
 static USAGE_SOURCE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9_-]{0,47}$"));
-/// `redactProxyAuth(value)`.
 pub fn redact_proxy_auth(s: &str) -> String {
     PROXY_AUTH
         .replace_all(s, "[redacted proxy URL]")
         .into_owned()
 }
 
-/// `text(value, size = 128)`.
 pub fn text(v: Option<&Value>, size: usize) -> Option<String> {
     match v {
         Some(Value::String(s)) if !s.is_empty() => Some(slice16(
@@ -78,7 +71,6 @@ pub fn text_v(v: Option<&Value>, size: usize) -> Value {
     text(v, size).map_or(Value::Null, Value::from)
 }
 
-/// `items(value, size, project)`: `slice(0, size).map(project).filter(Boolean)`.
 pub fn items<F>(v: Option<&Value>, size: usize, mut project: F) -> Vec<Value>
 where
     F: FnMut(&Value) -> Option<Value>,
@@ -94,13 +86,11 @@ where
     }
 }
 
-/// `modelName(model)`.
 pub fn model_name(v: Option<&Value>) -> Option<String> {
     let s = v?.as_str()?;
     MODEL.is_match(s).then(|| s.to_owned())
 }
 
-/// `sanitizeUpstreamDetail(value, maxLen = 300)`.
 pub fn sanitize_upstream_detail(v: Option<&Value>, max: usize) -> Option<String> {
     let s = v?.as_str()?;
     let r = redact_proxy_auth(s);
@@ -115,7 +105,6 @@ fn is_fraction(v: Option<&Value>) -> bool {
     finite(v).is_some_and(|x| (0.0..=1.0).contains(&x))
 }
 
-/// `normalizeResetAt(value)`.
 fn normalize_reset_at(v: Option<&Value>) -> Value {
     let Some(cleaned) = text(v, 128) else {
         return Value::Null;
@@ -144,7 +133,6 @@ pub const ACCOUNT_STATES: &[&str] = &["ok", "partial", "error", "reauth_required
 const PROVIDERS: &[&str] = &["google", "anthropic", "openai"];
 const QUOTA_GROUPS: &[&str] = &["gemini", "gemini-argon-wtu", "3p"];
 
-/// `appeal_url || validation_url` with JS `||`.
 fn or_value<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     match a {
         Some(x) if truthy(x) => Some(x),
@@ -175,7 +163,6 @@ fn quota_window(w: &Value, period_key_fallback: bool) -> Option<Value> {
     Some(Value::Object(m))
 }
 
-/// `accountView(account)`.
 pub fn account_view(account: Option<&Value>) -> Option<Value> {
     let a = account?;
     let state = str_in(a.get("state"), ACCOUNT_STATES)?;
@@ -372,12 +359,10 @@ fn quota_groups(raw: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// `Object.hasOwn(RUN_ERRORS, code)`.
 pub fn is_run_error(code: &str) -> bool {
     crate::view::run_error(code).is_some()
 }
 
-/// `RUN_ERRORS[code]` = (status, message).
 pub fn run_error(code: &str) -> Option<(u16, &'static str)> {
     RUN_ERRORS
         .iter()
@@ -385,7 +370,6 @@ pub fn run_error(code: &str) -> Option<(u16, &'static str)> {
         .map(|(_, s, m)| (*s, *m))
 }
 
-/// `cragLicenseView(value)`.
 pub fn crag_license_view(v: Option<&Value>) -> Value {
     let Some(o) = object(v) else {
         return Value::Null;
@@ -438,7 +422,6 @@ fn nz(v: Option<&Value>) -> Option<&Value> {
     v.filter(|x| !x.is_null())
 }
 
-/// `Number(a ?? b ?? 0)`.
 fn num_chain(a: Option<&Value>, b: Option<&Value>) -> f64 {
     match nz(a).or(nz(b)) {
         Some(x) => jsv::to_number(Some(x)),
@@ -446,7 +429,6 @@ fn num_chain(a: Option<&Value>, b: Option<&Value>) -> f64 {
     }
 }
 
-/// `geminiUsageView(cost)`.
 pub fn gemini_usage_view(cost: Option<&Value>) -> Value {
     let Some(c) = cost.filter(|c| truthy(c)) else {
         return Value::Null;
@@ -532,7 +514,6 @@ const PERIOD_KEYS: [&str; 14] = [
     "unpriced",
 ];
 
-/// `mergeGeminiPeriod(a, b)`.
 fn merge_period(a: Option<&Value>, b: Option<&Value>) -> Value {
     let a = a.filter(|v| truthy(v));
     let b = b.filter(|v| truthy(v));
@@ -550,7 +531,6 @@ fn merge_period(a: Option<&Value>, b: Option<&Value>) -> Value {
     }
 }
 
-/// `{ ...v }`.
 fn shallow_copy(v: &Value) -> Value {
     let mut m = Map::new();
     crate::panel::spread_into(&mut m, v);
@@ -561,7 +541,6 @@ fn pair_num(p: Option<&Value>, i: usize) -> f64 {
     num_or0(p.and_then(|p| p.get(i)))
 }
 
-/// `mergeHealth24h(a, b)`.
 fn merge_health(a: Option<&Value>, b: Option<&Value>) -> Value {
     let pairs = |list: &Vec<Value>| -> Value {
         Value::Array(
@@ -595,7 +574,6 @@ fn merge_health(a: Option<&Value>, b: Option<&Value>) -> Value {
     }
 }
 
-/// `mergeGeminiBillingRows(prev, next, envId)`.
 pub fn merge_billing_rows(prev: Option<&Value>, next: &Value, env_id: &str) -> Value {
     let Some(prev) = prev.filter(|p| truthy(p)) else {
         return next.clone();
@@ -670,18 +648,14 @@ pub fn merge_billing_rows(prev: Option<&Value>, next: &Value, env_id: &str) -> V
     Value::Object(m)
 }
 
-/// Ordered `Map` stand-in (`new Map()` in Node): key, row.
 pub type Rows = Vec<(String, Value)>;
 
-/// `indexGeminiBillingAccountsAsync` over an already-fetched `billingStats` result:
-/// (per-environment rows, lifetime rows by account id).
 pub fn index_billing(billing: Option<&Value>, env_ids: &[String]) -> (Rows, Rows) {
     let mut by_env: Rows = Vec::new();
     let mut lifetime: Rows = Vec::new();
     let Some(b) = billing else {
         return (by_env, lifetime);
     };
-    // Position of each key in the ordered rows: one lookup per billing row instead of a scan.
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     if let Some(list) = b.get("lifetime_accounts").and_then(Value::as_array) {
         for row in list {
@@ -739,7 +713,6 @@ pub fn index_billing(billing: Option<&Value>, env_ids: &[String]) -> (Rows, Rows
     (by_env, lifetime)
 }
 
-/// `geminiEmailOf(env)`.
 pub fn gemini_email_of(env: &Value) -> Option<String> {
     let candidates = [
         env.get("email"),
@@ -757,7 +730,6 @@ pub fn gemini_email_of(env: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `probeView(result)`.
 pub fn probe_view(result: &Value) -> Result<Value, PanelError> {
     let Some(ok) = result.get("ok").and_then(Value::as_bool) else {
         return Err(PanelError::protocol());
@@ -777,7 +749,6 @@ pub fn probe_view(result: &Value) -> Result<Value, PanelError> {
     Ok(Value::Object(m))
 }
 
-/// `runView(result)`.
 pub fn run_view(result: &Value) -> Result<Value, PanelError> {
     let state = str_in(result.get("state"), &["running", "completed", "failed"]);
     let (Some(state), Some(text)) = (state, result.get("text").and_then(Value::as_str)) else {

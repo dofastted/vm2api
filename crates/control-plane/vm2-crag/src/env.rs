@@ -1,33 +1,23 @@
-//! Host facts the Node code reads from the process (`process.platform`, `process.getuid()`,
-//! `fs.statfsSync().type`, `crypto.randomBytes`, `Date.now()`), behind one injectable struct so
-//! the golden tests can run the Linux code paths on a developer machine exactly as the Node
-//! generators do (tests/golden/gen/harness.mjs).
-
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-/// `crypto.randomBytes`.
 pub trait Rng: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
 
-/// OS randomness.
 #[derive(Debug, Default)]
 pub struct OsRng;
 
 impl Rng for OsRng {
     fn fill(&self, buf: &mut [u8]) {
         if getrandom::getrandom(buf).is_err() {
-            // getrandom never fails on the supported hosts; never hand out predictable bytes.
             panic!("getrandom failed");
         }
     }
 }
 
-/// The deterministic generator of the golden harness: each call takes
-/// `sha256(seed ‖ decimal(counter++))` blocks and drops the tail of the last block.
 #[derive(Debug)]
 pub struct Drbg {
     seed: Vec<u8>,
@@ -58,7 +48,6 @@ impl Rng for Drbg {
     }
 }
 
-/// `Date.now()`.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> i64;
 }
@@ -75,7 +64,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// A settable clock for tests and replays.
 #[derive(Debug)]
 pub struct ManualClock(pub AtomicI64);
 
@@ -97,14 +85,11 @@ impl Clock for ManualClock {
     }
 }
 
-/// statfs magic of a path (`fs.statfsSync(p).type >>> 0`).
 pub type FsMagic = Arc<dyn Fn(&Path) -> Option<u32> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct HostEnv {
-    /// `process.platform === 'linux'`.
     pub linux: bool,
-    /// `process.getuid()`.
     pub uid: u32,
     pub fs_magic: FsMagic,
     pub rng: Arc<dyn Rng>,
@@ -120,8 +105,6 @@ impl std::fmt::Debug for HostEnv {
     }
 }
 
-/// Real statfs magic (Linux `f_type`; other systems report their own numbers, which never match
-/// the Linux sets the callers check — the same outcome as Node's platform gates).
 pub fn statfs_magic(p: &Path) -> Option<u32> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
@@ -147,7 +130,6 @@ impl HostEnv {
         }
     }
 
-    /// The golden-harness environment: Linux, ext4 everywhere, seeded randomness.
     pub fn harness(seed: &str, clock: Arc<dyn Clock>) -> Self {
         Self {
             linux: true,
@@ -165,7 +147,6 @@ impl HostEnv {
         b
     }
 
-    /// `crypto.randomUUID()`.
     pub fn random_uuid(&self) -> String {
         let mut b = self.random_bytes(16);
         b[6] = (b[6] & 0x0f) | 0x40;
@@ -185,7 +166,6 @@ impl HostEnv {
         self.clock.now_ms()
     }
 
-    /// `Math.floor(Date.now() / 1000)`.
     pub fn now_s(&self) -> i64 {
         self.clock.now_ms().div_euclid(1000)
     }

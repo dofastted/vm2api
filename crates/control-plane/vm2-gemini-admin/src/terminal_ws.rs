@@ -1,7 +1,3 @@
-//! The Gemini terminal on the panel's WebSocket plumbing (vm2-panel `WsAttach`): the panel mints
-//! and burns the one-time ticket (`TicketStore`, kind `GeminiTerminal`), this adapter claims the
-//! session slot (429 when full) and runs [`TerminalBridge::run_session`] over the axum socket.
-
 use crate::collab::TerminalTickets;
 use crate::error::PanelError;
 use crate::terminal::{InFrame, TerminalBridge, TerminalSocket};
@@ -14,7 +10,6 @@ use std::sync::Arc;
 use vm2_panel::handlers::ws::WsAttach;
 use vm2_panel::ws::{TicketEntry, TicketError, TicketStore, WsKind};
 
-/// `POST /environments/:id/terminal-ticket` minting into the panel's ticket store.
 pub struct PanelTerminalTickets {
     pub bridge: Arc<TerminalBridge>,
     pub tickets: Arc<dyn Fn() -> Option<Arc<TicketStore>> + Send + Sync>,
@@ -54,7 +49,6 @@ impl TerminalTickets for TerminalBridge {
     }
 }
 
-/// `WsAttach` for `/api/panel/gemini/environments/:id/terminal/ws`.
 pub struct GeminiTerminalWs {
     pub bridge: Arc<TerminalBridge>,
 }
@@ -141,7 +135,6 @@ impl TerminalSocket for AxumSocket {
     }
 
     async fn terminate(&mut self) {
-        // Dropping the socket (when the session returns) ends the TCP connection; no close frame.
         self.open = false;
     }
 }

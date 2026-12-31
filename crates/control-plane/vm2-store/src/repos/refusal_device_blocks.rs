@@ -1,12 +1,4 @@
-//! `refusal_device_blocks` + `risk_device_aliases`: timed device / session bans (fork: never
-//! permanent). Port of `src/lib/db/repos/refusal-device-blocks-repo.mjs`.
-//!
-//! Node's `recordViolation` / `block` read the row(s), decide in JS and write back, relying on
-//! the single main thread (`BEGIN IMMEDIATE` only on SQLite). Here every such sequence runs in
-//! one transaction that first takes the transaction-level advisory lock
-//! `(hashtext('vm2store:refusal_device_blocks'), 0)`: ban writes are rare and touch several rows
-//! (session subject, device subjects, aliases), so one serialisation point is the simplest
-//! lost-update-free equivalent of Node's single writer.
+//! Multi-row ban writes serialize via a table-level `pg_advisory_xact_lock`.
 
 use crate::Store;
 use crate::error::Result;
@@ -17,14 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Row;
 
-/// `DEFAULT_BAN_STEPS` (`src/lib/core/refusal-guard.mjs:34`).
 pub const DEFAULT_BAN_STEPS: &[i64] = &[10, 30, 60];
-/// `MAX_TIMED_BAN_MINUTES` (`refusal-guard.mjs:1085`).
 pub const MAX_TIMED_BAN_MINUTES: i64 = 60;
 const LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtext('vm2store:refusal_device_blocks'), 0)";
 
-/// `timedBanSteps(steps)`: non-positive / non-integer steps become the longest earlier step.
 pub fn timed_ban_steps(steps: &[f64]) -> Vec<i64> {
     let list: Vec<f64> = if steps.is_empty() {
         DEFAULT_BAN_STEPS.iter().map(|&n| n as f64).collect()
@@ -46,14 +35,12 @@ pub fn timed_ban_steps(steps: &[f64]) -> Vec<i64> {
         .collect()
 }
 
-/// `banMinutesFor(steps, violations)` (1-based, always > 0).
 pub fn ban_minutes_for(steps: &[f64], violations: i64) -> i64 {
     let timed = timed_ban_steps(steps);
     let idx = violations.max(1).min(timed.len() as i64) - 1;
     timed[idx as usize]
 }
 
-/// Raw row.
 #[derive(Clone, Debug, PartialEq)]
 struct DeviceRow {
     device_id: String,
@@ -88,7 +75,6 @@ impl DeviceRow {
         }
     }
 
-    /// `banActive(row, now)`: permanent bans (`expires_at IS NULL`) stay active; timed bans expire at `expires_at`.
     fn active(&self, now_ms: i64) -> bool {
         match self.expires_at.as_deref().filter(|e| !e.is_empty()) {
             None => true,
@@ -119,7 +105,6 @@ impl DeviceRow {
     }
 }
 
-/// `rowToRec` shape (+ `created` from `block`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceBanRecord {
     pub device_id: String,
@@ -138,7 +123,6 @@ pub struct DeviceBanRecord {
     pub created: Option<bool>,
 }
 
-/// Caller identity used to derive subject keys.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BanIdentity {
     pub principal: Option<String>,
@@ -151,7 +135,6 @@ fn nz(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| !s.is_empty())
 }
 
-/// `subjectKey(identity, kind, value)`: `risk:` + sha256(JSON.stringify([principal, kind, value])).
 pub fn subject_key(identity: &BanIdentity, kind: &str, value: Option<&str>) -> String {
     let Some(value) = value.filter(|v| !v.is_empty()) else {
         return String::new();
@@ -165,7 +148,6 @@ fn session_key(identity: &BanIdentity) -> String {
     subject_key(identity, "session", nz(&identity.session_id))
 }
 
-/// One device subject (`deviceSubjects`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSubject {
     pub alias: String,
@@ -173,23 +155,19 @@ pub struct DeviceSubject {
     pub value: String,
 }
 
-/// Arguments of `recordViolation`.
 #[derive(Clone, Debug, Default)]
 pub struct ViolationInput {
     pub request_id: Option<String>,
     pub fingerprint: Option<String>,
-    /// Defaults to `refusal_guard`.
     pub reason: Option<String>,
     pub steps: Vec<f64>,
 }
 
-/// Arguments of `block`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TimedBlockInput {
     pub device_id: String,
     pub request_id: Option<String>,
     pub fingerprint: Option<String>,
-    /// Defaults to `refusal_guard`.
     pub reason: Option<String>,
     #[serde(default)]
     pub steps: Vec<f64>,
@@ -315,14 +293,12 @@ impl RefusalDeviceBlocksRepo {
             .on_tables_mutated(&["refusal_device_blocks"]);
     }
 
-    /// The ban on this subject while it still runs; an ended ban is `None`.
     pub async fn get(&self, device_id: &str) -> Result<Option<DeviceBanRecord>> {
         let id = js_trim(device_id);
         let c = self.store.db().hot().await?;
         get_active(&c, id, self.store.now_ms()).await
     }
 
-    /// Raw stored ban record regardless of expiration (used by admin unban/cleanup paths).
     pub async fn get_raw(&self, device_id: &str) -> Result<Option<DeviceBanRecord>> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -332,7 +308,6 @@ impl RefusalDeviceBlocksRepo {
         Ok(get_row(&c, id).await?.map(|r| r.to_rec()))
     }
 
-    /// `findBan(identity, now, accepts)`.
     pub async fn find_ban(
         &self,
         identity: &BanIdentity,
@@ -347,7 +322,6 @@ impl RefusalDeviceBlocksRepo {
         device_subjects(&c, identity).await
     }
 
-    /// `recordViolation(identity, …)`: one serialised transaction (see module docs).
     pub async fn record_violation(
         &self,
         identity: &BanIdentity,
@@ -486,8 +460,6 @@ impl RefusalDeviceBlocksRepo {
         Ok(result)
     }
 
-    /// `block(...)`: a running ban is reported as is (`created: false`); a new or ended one starts
-    /// the next step of `steps`.
     pub async fn block(&self, input: &TimedBlockInput) -> Result<Option<DeviceBanRecord>> {
         let id = js_trim(&input.device_id).to_string();
         if id.is_empty() {
@@ -560,14 +532,11 @@ impl RefusalDeviceBlocksRepo {
         Ok(rec)
     }
 
-    /// `hit(deviceId)`: atomic counter bump, then the active ban.
     pub async fn hit(&self, device_id: &str) -> Result<Option<DeviceBanRecord>> {
         let now = self.store.now_iso();
         self.hit_at(device_id, now).await
     }
 
-    /// [`Self::hit`] with the hit time taken by the caller: a write queued behind other
-    /// writes still records when the hit happened (Node stamps it synchronously).
     pub async fn hit_at(&self, device_id: &str, now: String) -> Result<Option<DeviceBanRecord>> {
         let id = js_trim(device_id);
         if id.is_empty() {
@@ -584,7 +553,6 @@ impl RefusalDeviceBlocksRepo {
         self.get(id).await
     }
 
-    /// Bans still running, latest first.
     pub async fn list(&self, limit: Option<i64>) -> Result<Vec<DeviceBanRecord>> {
         let n = clamp_limit(limit, 200, 500);
         let now = self.store.now_ms();
@@ -603,7 +571,6 @@ impl RefusalDeviceBlocksRepo {
             .collect())
     }
 
-    /// All stored bans (active, permanent, and expired), latest first, for the admin panel.
     pub async fn list_all(&self, limit: Option<i64>) -> Result<Vec<DeviceBanRecord>> {
         let n = clamp_limit(limit, 200, 500);
         let c = self.store.db().heavy().await?;

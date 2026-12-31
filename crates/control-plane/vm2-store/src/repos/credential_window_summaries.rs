@@ -1,11 +1,3 @@
-//! `credential_window_summaries`: persisted statistical-result-only 5H / 7D quota cycle
-//! summaries, strictly scoped per `(slot_id, credential_key, window_kind)`.
-//!
-//! Stores ONLY aggregate counts, tokens, settled USD cost, observed `used_ratio`, and estimated
-//! cycle capacity — never raw request logs, prompts, or secrets. Survives `usage_logs` retention
-//! pruning so single-credential previous-vs-current 5H & 7D comparisons and capacity projections
-//! stay accurate regardless of raw log retention.
-
 use super::Committed;
 use crate::Store;
 use crate::error::Result;
@@ -18,11 +10,9 @@ pub const WINDOW_KIND_7D: &str = "7d";
 pub const WINDOW_STATUS_OPEN: &str = "open";
 pub const WINDOW_STATUS_CLOSED: &str = "closed";
 
-/// Half-window tolerance used to coalesce upstream `reset_at` jitter within the same cycle.
 pub const HALF_WINDOW_5H_MS: i64 = 5 * 3_600_000 / 2;
 pub const HALF_WINDOW_7D_MS: i64 = 7 * 86_400_000 / 2;
 
-/// Maximum persisted cycles kept per `(slot_id, credential_key, window_kind)`.
 const MAX_KEPT_CYCLES_PER_KIND: i64 = 12;
 
 const SELECT_COLS: &str = "slot_id, credential_key, window_kind, window_start, window_end, \
@@ -31,7 +21,6 @@ const SELECT_COLS: &str = "slot_id, credential_key, window_kind, window_start, w
      total_tokens, input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost, \
      unpriced, estimated_total_usd, coverage_complete, closed_at, updated_at";
 
-/// Statistical summary of a single 5H or 7D quota cycle for one credential on one slot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowSummaryRecord {
     pub slot_id: String,
@@ -98,8 +87,6 @@ impl WindowSummaryRecord {
         }
     }
 
-    /// Recomputes `estimated_total_usd` when `coverage_complete`, `used_ratio >= 0.05`,
-    /// `unpriced == 0`, and `total_cost > 0`.
     pub fn compute_estimated_total_usd(&self) -> Option<f64> {
         if !self.coverage_complete
             || !self.used_ratio.is_finite()
@@ -115,8 +102,7 @@ impl WindowSummaryRecord {
         raw.is_finite().then(|| (raw * 1e6).round() / 1e6)
     }
 
-    /// Monotonically merges `incoming` onto `existing` for the SAME quota cycle so raw log
-    /// pruning can never reduce already-recorded counters or clear `coverage_complete`.
+    /// Monotonic merge so raw log pruning never lowers counters or clears `coverage_complete`.
     pub fn merge_same_cycle(existing: &Self, incoming: &Self) -> Self {
         let requests = existing.requests.max(incoming.requests);
         let success_requests = existing.success_requests.max(incoming.success_requests);
@@ -212,8 +198,6 @@ impl WindowSummaryRecord {
     }
 }
 
-/// Returns `true` when two ISO timestamps describe the same 5H or 7D cycle (tolerating upstream
-/// `reset_at` jitter strictly less than half the cycle duration).
 pub fn same_cycle_end(window_kind: &str, end_a: &str, end_b: &str) -> bool {
     let (Some(a), Some(b)) = (parse_date_ms(end_a), parse_date_ms(end_b)) else {
         return end_a == end_b;
@@ -248,9 +232,6 @@ impl CredentialWindowSummariesRepo {
         Self { store }
     }
 
-    /// Lists all persisted cycle summaries for a single `(slot_id, credential_key)`, newest first,
-    /// optionally bounded by tenant ownership (`owner_user_id`) and/or a tenant-change cutoff
-    /// (`owner_since_iso`, requiring `window_start >= owner_since_iso`).
     pub async fn list_for_credential(
         &self,
         slot_id: &str,
@@ -288,9 +269,7 @@ impl CredentialWindowSummariesRepo {
         Ok(rows.iter().map(WindowSummaryRecord::decode).collect())
     }
 
-    /// Monotonically upserts one cycle summary, coalescing upstream `reset_at` jitter onto an
-    /// existing row of the same cycle so duplicate rows never accumulate, and trims history beyond
-    /// [`MAX_KEPT_CYCLES_PER_KIND`].
+    /// Coalesces upstream `reset_at` jitter into the same cycle and trims beyond `MAX_KEPT_CYCLES_PER_KIND`.
     pub async fn upsert(
         &self,
         raw: &WindowSummaryRecord,
@@ -461,7 +440,6 @@ impl CredentialWindowSummariesRepo {
         )
         .await?;
 
-        // Keep only the newest MAX_KEPT_CYCLES_PER_KIND rows per (slot, credential, window_kind).
         tx.execute(
             "DELETE FROM credential_window_summaries
              WHERE slot_id = $1 AND credential_key = $2 AND window_kind = $3
@@ -552,7 +530,6 @@ mod tests {
         prev.used_ratio = 0.6;
         prev.coverage_complete = true;
 
-        // Simulate raw logs pruned so live query sees smaller numbers and coverage_complete=false
         let mut incoming = sample("7d", "2026-12-13T00:00:12.000Z", "2026-12-20T00:00:12.000Z");
         incoming.total_cost = 30.0;
         incoming.requests = 80;
@@ -596,14 +573,12 @@ mod tests {
         prev.estimated_total_usd = prev.compute_estimated_total_usd();
         assert_eq!(prev.estimated_total_usd, Some(20.0));
 
-        // Delayed log flush raises cost to 15.0 at same ratio -> estimate updates to 30.0.
         let mut grown = prev.clone();
         grown.total_cost = 15.0;
         grown.estimated_total_usd = None;
         let merged_grown = WindowSummaryRecord::merge_same_cycle(&prev, &grown);
         assert_eq!(merged_grown.estimated_total_usd, Some(30.0));
 
-        // Unpriced request arrives -> estimate MUST be invalidated to None.
         let mut unpriced = grown.clone();
         unpriced.unpriced = 1;
         let merged_unpriced = WindowSummaryRecord::merge_same_cycle(&merged_grown, &unpriced);
@@ -661,7 +636,6 @@ mod tests {
         );
         let repo = store.credential_window_summaries();
 
-        // 1. Insert open 5h cycle, then upsert jittered end + lower pruned live counters + closed status.
         let mut open = sample("5h", "2026-12-20T10:00:00.000Z", "2026-12-20T15:00:00.000Z");
         open.total_cost = 18.0;
         open.requests = 45;
@@ -687,20 +661,17 @@ mod tests {
         assert_eq!(merged.status, WINDOW_STATUS_CLOSED);
         assert_eq!(merged.estimated_total_usd, Some(24.0));
 
-        // Ensure coalescing did NOT create a duplicate row.
         let rows = repo
             .list_for_credential("vm-01", "anthropic:acct-1", None, Some("u-1"))
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
 
-        // Unpriced arrival invalidates estimated_total_usd in PostgreSQL too.
         let mut unp = pruned_closed.clone();
         unp.unpriced = 2;
         let cleared = repo.upsert(&unp).await.expect("upsert unpriced");
         assert_eq!(cleared.value().estimated_total_usd, None);
 
-        // Credential & tenant isolation: other credential or other tenant cannot see these rows.
         assert!(
             repo.list_for_credential("vm-01", "anthropic:acct-2", None, Some("u-1"))
                 .await
@@ -714,7 +685,6 @@ mod tests {
                 .is_empty()
         );
 
-        // 2. Insert 15 distinct 7d cycles and confirm retention cap keeps newest 12.
         for i in 0..15i64 {
             let start_ms = 1_700_000_000_000i64 + i * 7 * 86_400_000;
             let end_ms = start_ms + 7 * 86_400_000;
