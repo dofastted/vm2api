@@ -113,16 +113,12 @@ impl SchedulerEngine {
         admission::is_node_state_permanently_or_auth_unavailable(&st, node_cfg, now_ms)
     }
 
-    /// Whether the account behind `node_key` is invalid (deleted is handled by config eviction),
-    /// i.e. whether L2 device stickiness may be dropped together with L1.
     fn node_account_invalid(&self, node_key: &NodeKey) -> bool {
         self.nodes
             .get(node_key)
             .is_some_and(|rt| admission::is_node_state_account_invalid(&rt.inner.lock()))
     }
 
-    /// Unbind sticks on a node that just became hard-unavailable: L1 always, L2 only when the
-    /// account is invalid (§12-3).
     pub(super) fn unbind_sticks_for_unavailable_node(
         &self,
         pool_filter: Option<&PoolId>,
@@ -154,7 +150,6 @@ impl SchedulerEngine {
         self.route_hints.retain(|key, hint| {
             hint.node_key != *node_key || pool_filter.is_some_and(|p| *p != key.pool_id)
         });
-        // 1. Clear stand-in references to `node_key` without disturbing healthy home pins.
         self.clear_unbound_links(&StickyQuery {
             pool_id: pool_filter.cloned(),
             node_key: Some(node_key.clone()),
@@ -187,9 +182,7 @@ impl SchedulerEngine {
             }
         }
 
-        // 2. Evict all session sticks pinned to `node_key` (preserving `session_latest_stick`
-        //    so the next turn still carries `prior_node_key` / monotonic `sticky_generation`
-        //    and records why the conversation left this node in `affinity.notes`).
+        // Preserve `session_latest_stick` on eviction so the next turn retains `prior_node_key` and monotonic generation.
         let session_keys: Vec<ScopedSessionKey> = self
             .session_sticks
             .iter()
@@ -219,8 +212,6 @@ impl SchedulerEngine {
             self.prune_reset_watermarks(now);
         }
 
-        // 3. Evict all L2 machine sticks homed on `node_key` — only when the node is removed or
-        //    its account is invalid; every other unbind leaves L2 to its own `expires_at_ms`.
         if scope == UnbindScope::SessionOnly {
             return;
         }
@@ -249,9 +240,7 @@ impl SchedulerEngine {
         }
     }
 
-    /// Only the pin removed under the session shard can be revoked. A fault on
-    /// a different VM (or a concurrent repin) still requires switch sanitation
-    /// on the switching attempt, without fencing a surviving pin.
+    /// Revoke only the pin removed under the session shard; never fence a surviving concurrent repin.
     pub(super) fn release_l1_for_switch(
         &self,
         s_key: &ScopedSessionKey,
@@ -277,8 +266,7 @@ impl SchedulerEngine {
         self.remove_session_binding(session_key, false, |v| v.pinned_node == *node_key);
     }
 
-    // The session shard is the publication lock. Keep it through all node and
-    // delta updates, so neither a late upsert nor a late delete can win.
+    // Hold the session shard lock through node and delta updates so late upserts/deletes cannot race.
     pub(super) fn remove_session_binding(
         &self,
         key: &ScopedSessionKey,
@@ -289,7 +277,6 @@ impl SchedulerEngine {
             if !matches(stick) {
                 return false;
             }
-            // A different, derived session may now own this ID as its alias.
             self.clear_link(key, |link| {
                 link.unbound.is_none() && link.path.session_id == key.session_id
             });
@@ -326,7 +313,6 @@ impl SchedulerEngine {
         })
     }
 
-    /// L2 device stickiness survives a slot switch (§12-3).
     pub(super) fn unbind_lease_sticks_on_fault(&self, lease: &ActiveLease, now: u64) {
         self.release_l1_for_switch(
             &lease.session_key,
@@ -336,7 +322,6 @@ impl SchedulerEngine {
         );
     }
 
-    /// O(1) prior session stick lookup (zero `session_sticks` full-table scan!).
     pub(super) fn resolve_prior_session_stick(
         &self,
         s_key: &ScopedSessionKey,
@@ -396,7 +381,6 @@ impl SchedulerEngine {
         None
     }
 
-    /// O(1) parent session node lookup (zero `session_sticks` full-table scan!).
     pub(super) fn resolve_parent_node_key(
         &self,
         parent_session_key: Option<&ScopedSessionKey>,
@@ -457,7 +441,6 @@ impl SchedulerEngine {
             .map_or(0, |wm| wm.reset_generation)
     }
 
-    /// A broad reset fences leases even when the target had no committed pins.
     pub(super) fn max_reset_watermark(
         &self,
         s_key: &ScopedSessionKey,
@@ -555,7 +538,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// `GET /internal/v1/sticky`
     pub fn query_sticky(&self, q: &StickyQuery) -> StickyListResponse {
         let now = self.now_ms();
         let mut out: Vec<StickyBindingDto> = Vec::new();
@@ -659,10 +641,8 @@ impl SchedulerEngine {
             && q.matches_binding(&row.identity_id, row.node_type, &row.node_id, &row.node_key)
     }
 
-    /// `DELETE /internal/v1/sticky`
     pub fn delete_sticky(&self, q: &StickyQuery) -> StickyDeleteResponse {
-        // A supplied blank identifier must never turn into a wildcard. Nonblank
-        // identifiers are opaque, including case and any surrounding whitespace.
+        // A supplied blank identifier must never turn into a wildcard; nonblank IDs are opaque.
         if [
             q.pool_id.as_deref(),
             q.identity_id.as_deref(),
@@ -685,7 +665,6 @@ impl SchedulerEngine {
         let now = self.now_ms();
         let mut deleted = 0usize;
         let record_reset = q.should_record_reset();
-        // Partial node and identity filters can only fence the exact pins removed.
         let exact_only = q.identity_id.is_some() || q.node_type.is_some() || q.node_id.is_some();
         let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
         let mut max_removed_gen: u64 = 0;
@@ -780,8 +759,7 @@ impl SchedulerEngine {
                         &mut bumped,
                     );
                 } else if q.session_id.is_none() && q.model_family.is_none() {
-                    // A broad reset also fences in-flight leases on an empty target.
-                    // Intersections are covered only by the exact pins removed above.
+                    // Broad resets also fence in-flight leases on empty targets; intersections fence only removed pins.
                     let scope = match (&q.pool_id, &q.node_key, &q.machine_id) {
                         (None, None, None) => Some(CompactString::const_new("all")),
                         (Some(p), None, None) => Some(format!("pool:{p}").into()),

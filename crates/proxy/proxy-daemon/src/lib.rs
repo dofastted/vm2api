@@ -13,9 +13,6 @@ use proxy_core::{
 use std::sync::Arc;
 use tracing::{info, warn};
 
-/// Initialize `ProxyEngine` from `--config` (applying CLI flag overrides), falling back
-/// to `--snapshot-path` (`last_known_good`, `offline_renew_only`) when `--config` is absent
-/// or fails to read while a valid snapshot exists.
 pub fn init_engine(args: &DaemonArgs) -> Result<Arc<ProxyEngine>, String> {
     let opts = EngineOptions {
         snapshot_path: args.snapshot_path.clone(),

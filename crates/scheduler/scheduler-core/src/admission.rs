@@ -1,9 +1,4 @@
-//! Stage 0: Single SSOT two-state classification (`classify_node`), Fail-Closed admission filter,
-//! native Anthropic / OpenAI Codex / Google Gemini business gates, and all-cooled `probeOne`.
-//!
-//! Both Stage 0 dispatch admission and `/internal/v1/live` strictly reuse `classify_node`
-//! so the console's 2-state view (`available [restricted sunk]` vs `unavailable`) never drifts
-//! from actual scheduling behavior.
+//! Both Stage 0 dispatch and `/internal/v1/live` share `classify_node` as SSOT.
 
 use crate::account_cap::AccountConcurrency;
 use crate::daily_gate::{
@@ -36,19 +31,10 @@ pub struct NodeClassification {
     pub restricted: bool,
     pub restrict_reasons: SmallVec<[RestrictReason; 4]>,
     pub unavailable_reasons: SmallVec<[UnavailableReason; 4]>,
-    /// Global sink band inside `Available`:
-    /// - `0`: unrestricted
-    /// - `1`: soft-restricted fallback (configured quota draining band, legacy >=85% warning without policy, or soft 429 sink without active cooldown)
-    /// - `2`: hard-restricted (seats full, active 429/529 cooldown, quota gate, new_sessions_blocked, active_hours_rest)
     pub restricted_band: u8,
-    /// Earliest expiry/reset timestamp (ms) across active restrictions/cooldowns.
     pub restriction_until_ms: Option<u64>,
-    /// True when this node may be dispatched right now (for this request or in general).
     pub dispatchable_now: bool,
-    /// Only the plan window blocks this slot, and its last positive credit reading expired.
     pub stale_codex_credits: bool,
-    /// True when blocked ONLY by seat saturation (concurrency/sessions/primary/RPM/kernel_busy)
-    /// and therefore eligible to wait in `PoolAdmissionQueue`.
     pub waitable_seats: bool,
     pub exclude_reason: Option<ExcludeReason>,
     pub exclude_detail: Option<String>,
@@ -56,11 +42,7 @@ pub struct NodeClassification {
     pub probe_eligible_until_ms: Option<u64>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
-    /// Half-open transient ban (Q1 = B): this node may take exactly one probe request now,
-    /// ranked first inside its own `(band, role, weight_tier)` group.
     pub ban_probe: bool,
-    /// Structured transient-ban state whenever the node has a live ban (R9 explain; reported on
-    /// the node's `ExcludedEntry` whichever classification check excluded it).
     pub transient_ban: Option<TransientBanExplain>,
 }
 
@@ -93,7 +75,6 @@ impl NodeClassification {
     }
 }
 
-/// Minimum interval between consecutive `probeOne` attempts when all pool nodes are cooling.
 pub const PROBE_ONE_MIN_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Debug)]
@@ -107,25 +88,18 @@ pub struct AdmittedCandidate<'a> {
     pub member_role: MemberRole,
     pub member_order: i32,
     pub is_probe_one: bool,
-    /// Half-open transient-ban probe candidate (see `NodeClassification::ban_probe`).
     pub is_ban_probe: bool,
     pub node_cfg: &'a BackendNodeConfig,
     pub node_rt: Option<Arc<NodeRuntimeState>>,
     pub metrics: NodeMetricsSnapshot,
-    /// Global restricted sink band (`0` unrestricted, `1` soft-restricted, `2` hard-restricted).
     pub restricted_band: u8,
     pub restricted: bool,
     pub restrict_reasons: SmallVec<[RestrictReason; 4]>,
     pub restriction_until_ms: Option<u64>,
     pub waitable_seats: bool,
-    /// Stage 0 verdict: this conversation (or its parent) is pinned to the node,
-    /// so `host_memory_pressure` does not close it.
     pub continuing: bool,
-    /// `continuing`, or the node is in `req.continuing_node_keys`, so
-    /// `new_sessions_blocked` / `exhaustion_guard_new_session` do not close it.
     pub continuing_known_session: bool,
-    /// Strictly this session's own stick (or server-verified `req.continuing_node_keys`) —
-    /// NEVER grants `daily_session_gate` exemption via caller-supplied `parent_session_id`.
+    /// Own stick or server-verified `continuing_node_keys` only; NEVER grants `daily_session_gate` exemption via caller `parent_session_id`.
     pub continuing_own_session: bool,
 }
 
@@ -164,10 +138,6 @@ pub(crate) fn is_fable_model_name(model: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"fable"))
 }
 
-/// Ordered list of `model_cooldowns` keys that govern a request:
-/// 1. Exact `model`
-/// 2. `"group:<quota_group>"` when `quota_group` is supplied
-/// 3. `"group:gemini"` additionally when `quota_group == "gemini-argon-wtu"` (shared Gemini bucket)
 pub(crate) fn applicable_cooldown_scopes(
     model: &CompactString,
     quota_group: Option<&str>,
@@ -200,9 +170,6 @@ pub(crate) fn applicable_cooldown_scopes(
     scopes
 }
 
-/// Ordered deduplicated Gemini group keys for a request:
-/// `model_group` first (per-model/effort quota key), then `quota_group` (coarse family key),
-/// plus `"gemini"` whenever either is `"gemini-argon-wtu"` (shared Gemini bucket).
 pub(crate) fn applicable_gemini_group_keys<'a>(
     model_group: Option<&'a str>,
     quota_group: Option<&'a str>,
@@ -278,8 +245,6 @@ pub(crate) fn active_model_cooldown(
     best
 }
 
-/// Evaluate active working hours window (`HH:MM` start/end, optional days 0=Sun..6=Sat, optional offset/tz).
-/// Returns `(is_active, next_open_ms_if_inactive)`.
 pub fn evaluate_active_hours_window(win: &ActiveHoursWindow, now_ms: u64) -> (bool, Option<u64>) {
     let Some(start_min) = parse_hhmm(&win.start) else {
         return (true, None);
@@ -300,7 +265,6 @@ pub fn evaluate_active_hours_window(win: &ActiveHoursWindow, now_ms: u64) -> (bo
     let total_minutes = shifted_ms.div_euclid(60_000);
     let minute_of_day = total_minutes.rem_euclid(1_440) as u32;
     let days_since_epoch = total_minutes.div_euclid(1_440);
-    // 1970-01-01 was Thursday (4, where 0=Sunday..6=Saturday).
     let weekday = (days_since_epoch + 4).rem_euclid(7) as u8;
 
     let overnight = start_min > end_min;
@@ -324,7 +288,6 @@ pub fn evaluate_active_hours_window(win: &ActiveHoursWindow, now_ms: u64) -> (bo
         return (true, None);
     }
 
-    // Compute next window start timestamp (search up to 8 days ahead).
     let current_day_start_shifted = days_since_epoch * 86_400_000;
     for day_offset in 0i64..=8 {
         let wd = ((weekday as i64 + day_offset).rem_euclid(7)) as u8;
@@ -366,7 +329,7 @@ fn normalize_fraction(v: f64) -> f64 {
     f.clamp(0.0, 1.0)
 }
 
-/// Image grants use registry equivalence only. In particular, a version prefix is not a grant.
+/// Image grants use registry equivalence only; a version prefix is not a grant.
 pub fn image_rules_match(rules: &[CompactString], ids: &[String]) -> bool {
     !ids.is_empty()
         && (rules.is_empty()
@@ -543,17 +506,8 @@ pub(crate) fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("offline")
 }
 
-/// Returns `true` when the account behind a node is invalid, the only runtime state that may
-/// drop L2 device stickiness (design §12-3: "device 粘性只有账号无效失效，其余等到期"):
-/// - `permanent_unschedulable` (permanent ban, incl. enforce `CredentialState::Banned`);
-/// - `schedulable = false` set by an operator (`manual_off`, `schedulable_false`,
-///   `manual_disabled`, see `is_crag_side_unschedulable_reason`);
-/// - `schedulable = false` whose reason the shared panel classifier maps to `AuthDead` or
-///   `PermanentBan` (auth_dead, verification_required, reauth_required, oauth_revoked,
-///   location/client unsupported, ineligible, ...).
-///
-/// Timed states never count: `auth_error` / `ban_suspected` cooldowns, temp parks, the
-/// transient ban, `proxy_ready = false`, CRAG license, `Offline` / `BanSuspected` reasons.
+/// Only invalid-account states may drop L2 device stickiness (permanent ban, operator disable, AuthDead/PermanentBan).
+/// Timed cooldowns, temp parks, transient bans, and proxy/license issues never drop L2.
 pub(crate) fn is_node_state_account_invalid(st: &NodeMutable) -> bool {
     if st.permanent_unschedulable {
         return true;
@@ -575,10 +529,6 @@ pub(crate) fn is_node_state_account_invalid(st: &NodeMutable) -> bool {
     )
 }
 
-/// Returns `true` when runtime node state is permanently/auth hard-unavailable for scheduling
-/// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
-/// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park), excluding R1 transient
-/// bans which are recoverable after their cooldown window / half-open probe.
 pub(crate) fn is_node_state_permanently_or_auth_unavailable(
     st: &NodeMutable,
     node_cfg: Option<&BackendNodeConfig>,
@@ -600,11 +550,6 @@ pub(crate) fn is_node_state_permanently_or_auth_unavailable(
         .is_some_and(|(_, park_reason)| is_hard_non_quota_park_reason(park_reason))
 }
 
-/// Returns `true` when runtime node state is hard-unavailable for scheduling
-/// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
-/// any R1 transient-ban state (window, held or half-open: a ban is a slot switch, so its L1
-/// session pins are released), `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
-/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
 pub(crate) fn is_node_state_hard_unavailable(
     st: &NodeMutable,
     node_cfg: Option<&BackendNodeConfig>,
@@ -613,8 +558,6 @@ pub(crate) fn is_node_state_hard_unavailable(
     is_node_state_permanently_or_auth_unavailable(st, node_cfg, now_ms) || st.has_transient_ban()
 }
 
-/// The live `temp_unschedulable` park `(until_ms, reason)` (live telemetry when authoritative,
-/// else live state falling back to static config), or `None` when no park is running.
 pub(crate) fn temp_park_until_live<'a>(
     st: &'a NodeMutable,
     node_cfg: Option<&'a BackendNodeConfig>,
@@ -701,8 +644,6 @@ fn resolve_anthropic_limits<'a>(
     }
 }
 
-/// Whether a node's effective quota utilization is at or past its configured near-limit line
-/// for escalating a short 429 response into a node-level cooldown.
 pub(crate) fn is_quota_near_limit_for_cooldown(
     snap: &IndexedSnapshot,
     node: &BackendNodeConfig,
@@ -787,8 +728,6 @@ fn evaluate_daily_gate(
                     .unwrap_or(node_used)
                     >= limits.daily
         };
-        // Daily exhaustion lasts until the day rolls over; an hourly-only block lifts when
-        // the oldest session in the rolling hour ages out.
         let blocked_until = |daily_full: bool| {
             if daily_full {
                 next_day_reset_ms(now_ms, tz)
@@ -814,8 +753,7 @@ fn evaluate_daily_gate(
             Some(req) => {
                 let is_summary_fork = req.is_ephemeral_probe
                     && req.session_id_source.as_deref() == Some("summary_fork");
-                // A Codex child thread whose root is online here is charged to that root, the
-                // same root `reserve` verifies, even when the root itself holds no daily entry.
+                // A Codex child thread whose root is online here is charged to that root even without a root daily entry.
                 let root_online = st
                     .zip(DailySessionLedger::codex_child_root(req))
                     .is_some_and(|(st, root)| {
@@ -874,7 +812,6 @@ fn evaluate_daily_gate(
     }
 }
 
-/// Evaluate Anthropic native quota, exhaustion guard, Fable, weekly split, large-cold, and daily session gate.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_anthropic_gates(
     policy: &AnthropicQuotaPolicy,
@@ -902,7 +839,6 @@ fn evaluate_anthropic_gates(
     let overshoot = policy.quota.gate_overshoot.clamp(0.0, 0.10);
     let eps = 1e-9;
 
-    // 1. Hard 5h / 7d quota gate + exhaustion_guard_stop
     let mut hard_quota_gated = false;
     let mut in_draining_band = false;
     let mut past_limit_new_sess_blocked = false;
@@ -991,7 +927,6 @@ fn evaluate_anthropic_gates(
         }
     }
 
-    // 2. Daily session creation gate (node-level restriction for `/live` + request-level check for Stage 0)
     let daily_limit = SessionGateLimits {
         daily: DailySessionLedger::resolve_limit(
             Some(policy),
@@ -1014,7 +949,6 @@ fn evaluate_anthropic_gates(
         out,
     );
 
-    // 3. Request-level Anthropic model & prompt risk gates (only when a concrete request is evaluated)
     if let Some(req) = req_opt {
         let is_fable = req.is_fable_model || req.model.to_ascii_lowercase().contains("fable");
         if is_fable
@@ -1029,10 +963,6 @@ fn evaluate_anthropic_gates(
             return;
         }
 
-        // Independent Fable 7d_oi gate (#4073): the Fable window at its limit stops
-        // dispatching Fable requests only — other models keep their own 5h/7d gates.
-        // Respects real upstream `7d_oi` reset timestamps and bounded fallback expiries for
-        // reset-less rejections (#4590).
         if policy.quota.fable_7d_gate && is_fable {
             let u_fable = st
                 .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
@@ -1098,8 +1028,7 @@ fn evaluate_anthropic_gates(
                 || req
                     .estimated_uncached_tokens
                     .is_some_and(|t| threshold > 0 && t >= threshold);
-            // Keep the full estimate for fallback pools, stand-ins and replaced accounts.
-            // Recheck expiry here because admission may run again after a queue wait.
+            // Recheck expiry here because admission may re-run after a queue wait.
             let verified_warm = continuing_own_session
                 && pool.id == req.origin_pool_id
                 && req.verified_quota_read.as_ref().is_some_and(|read| {
@@ -1122,7 +1051,6 @@ fn evaluate_anthropic_gates(
     }
 }
 
-/// Evaluate Google Gemini native `model_group_quotas` & `model_group_cooldowns`.
 fn evaluate_gemini_group_gates(
     st: &NodeMutable,
     req_opt: Option<&AcquireRequest>,
@@ -1154,9 +1082,7 @@ fn evaluate_gemini_group_gates(
     }
     match req_opt {
         None => {
-            // Node-level `/live`: restricted ONLY when model_group_quotas is non-empty AND
-            // EVERY tracked model group is currently exhausted/paused (so partial group depletion
-            // never mislabels a node that still serves healthy groups or 3P traffic).
+            // In `/live`, restrict only when every tracked Gemini group is blocked so partial depletion doesn't hide healthy groups.
             if !st.model_group_quotas.is_empty() {
                 let mut all_blocked = true;
                 let mut earliest_reset: Option<u64> = None;
@@ -1219,7 +1145,7 @@ fn evaluate_gemini_group_gates(
                         }
                         out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
                         out.exclude_detail = Some(format!("model_group_quota_exhausted:{gk}"));
-                        // Gemini quota exhaustion strictly forbids probeOne!
+                        // Gemini quota exhaustion strictly forbids probeOne.
                         return;
                     }
                 }
@@ -1255,9 +1181,6 @@ fn evaluate_gemini_group_gates(
     }
 }
 
-/// R9: structured transient-ban state at `now_ms` (`None` when the node is not banned). Built
-/// from the node state alone, so a node excluded by `classify_node` reports it whichever check
-/// excluded it first (a `user_action` hold is usually excluded by the credential lock itself).
 pub fn transient_ban_explain(st: &NodeMutable, now_ms: u64) -> Option<TransientBanExplain> {
     let (recovery, until_ms, reason) = match st.transient_ban_phase(now_ms) {
         TransientBanPhase::Clear => return None,
@@ -1294,11 +1217,6 @@ pub fn transient_ban_explain(st: &NodeMutable, now_ms: u64) -> Option<TransientB
     })
 }
 
-/// Fill the shared-account concurrency view on `metrics` for Codex nodes when
-/// `codex.quota.account_max_concurrency` is configured. Unset (`0`), a non-Codex node, or a
-/// per-slot fallback key leaves both fields at `0`, so every saturation check behaves exactly
-/// as before. An account at its cap makes `has_free_slot()` false with `ConcurrencyFull`,
-/// which is the same reason/band/queueing a node at its own concurrency cap gets.
 fn apply_account_concurrency(
     snap: &IndexedSnapshot,
     node: &BackendNodeConfig,
@@ -1319,7 +1237,6 @@ fn apply_account_concurrency(
     metrics.account_max_concurrency = cap;
 }
 
-/// Core classification helper given already-locked cold `NodeMutable` (or `None` when node has no runtime state yet).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_node_with_state(
     snap: &IndexedSnapshot,
@@ -1382,7 +1299,6 @@ pub fn classify_node_with_state(
     metrics.kernel_slots_full &= !continuing_own_session;
     apply_account_concurrency(snap, node, accounts, &mut metrics);
 
-    // --- 1. Hard Unavailable checks ---
     if !member.enabled {
         cls.push_unavailable(UnavailableReason::Disabled);
         cls.exclude_reason = Some(ExcludeReason::MemberDisabled);
@@ -1466,8 +1382,7 @@ pub fn classify_node_with_state(
         return (cls, metrics);
     }
 
-    // Before every cooldown: until the account's next day no recovery lets this node take the
-    // images, so it carries no recovery time to queue for and is never a probe candidate.
+    // Check daily image limit before cooldowns: daily exhaustion has no short recovery wait and is never probe-eligible.
     if let Some(req) = req_opt
         && req.requested_image_count > 0
         && !req.is_admin_diagnostic
@@ -1494,9 +1409,7 @@ pub fn classify_node_with_state(
         }
     }
 
-    // R1/R2 transient ban (Timeout / Server5xx, 30s): Unavailable inside the window and while the
-    // expiry is held; half-open (credential-health `Recovery::Probe`) admits exactly one probe.
-    // Never probeOne-eligible: the window is fixed and the half-open probe is its own channel.
+    // Transient bans are never probeOne-eligible; half-open probe is its own channel.
     if let Some(st) = st_opt {
         match st.transient_ban_phase(now_ms) {
             TransientBanPhase::Clear => {}
@@ -1514,9 +1427,6 @@ pub fn classify_node_with_state(
                         cls.note_until(effective_until, now_ms);
                         let left_ms = until.saturating_sub(now_ms);
                         match st.transient_ban_wait {
-                            // The ban window already elapsed and the expiry was extended to wait
-                            // on an external condition: `left_ms` is that wait, not a remaining
-                            // ban window, so the detail must name what the node is waiting for.
                             Some(wait) => format!(
                                 "transient_ban(cause={cause},waiting={wait},left_ms={left_ms})"
                             ),
@@ -1547,19 +1457,12 @@ pub fn classify_node_with_state(
                 cls.push_unavailable(UnavailableReason::HardFaultCooldown);
                 cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
                 cls.exclude_detail = Some(detail);
-                // Keep the panel-facing legacy reason stable; the detail carries `transient_ban`.
                 cls.live_reason = Some("cooldown");
                 return (cls, metrics);
             }
         }
     }
 
-    // Check active node-level cooldown:
-    // - hard fault (5xx / transport / timeout / auth_error) -> Unavailable (HardFaultCooldown / AuthDead),
-    //   preserving all-cooled probeOne.
-    // - quota_exhausted -> Available + Restricted(QuotaGateReached) (Gemini forbids probeOne).
-    // - rate_limit_429 -> Available + Restricted(RateLimited429); overloaded_529 ->
-    //   Available + Restricted(UpstreamOverloaded). probeOne allowed for both.
     if let Some(st) = st_opt {
         if st.node_cooldown_until_ms > now_ms {
             let reason_str = st.node_cooldown_reason.as_deref().unwrap_or("");
@@ -1620,9 +1523,6 @@ pub fn classify_node_with_state(
         }
     }
 
-    // --- 2. Available node: evaluate Restrictions (stay in `Available`, sink to bottom) ---
-
-    // 2a. Active hours rest (`active_hours_ok == false` or outside `active_hours_window`)
     let active_hours_flag_ok = st_opt.map(|s| s.active_hours_ok).unwrap_or(true);
     let effective_window: Option<&ActiveHoursWindow> = match st_opt {
         Some(s) if s.active_hours_window_live_authoritative => s.active_hours_window_live.as_ref(),
@@ -1644,7 +1544,6 @@ pub fn classify_node_with_state(
         }
     }
 
-    // 2a2. OpenAI Codex degraded-model restriction (`openai-degraded` plugin).
     if st_opt.is_some_and(|st| openai_degraded_blocks(node, st, req_opt)) {
         cls.push_restrict(RestrictReason::OpenaiDegraded);
         cls.restricted_band = cls.restricted_band.max(2);
@@ -1656,7 +1555,6 @@ pub fn classify_node_with_state(
         }
     }
 
-    // 2b. Temp unschedulable park window (quota park stays Available + Restricted(QuotaGateReached))
     let (park_until, park_reason) = match st_opt {
         Some(st) if st.temp_park_live_authoritative => (
             st.temp_unschedulable_until_ms,
@@ -1701,7 +1599,6 @@ pub fn classify_node_with_state(
         }
     }
 
-    // 2c. Provider-native Quota Gates
     match node.node_type {
         NodeType::ClaudeVm => {
             if let Some(policy) = snap.raw.anthropic_quota.as_ref() {
@@ -1746,7 +1643,7 @@ pub fn classify_node_with_state(
                     cls.push_restrict(RestrictReason::QuotaGateReached);
                 }
                 cls.restricted_band = cls.restricted_band.max(2);
-                // Defer this one rejection until the independent gates below have run.
+                // Defer this rejection until the independent gates below have run.
                 cls.dispatchable_now = cls.stale_codex_credits;
                 let hit5 = block5 && metrics.quota_util_5h_pct >= lim5;
                 let spent = codex_week_spent(node, metrics.quota_util_7d_pct);
@@ -1837,7 +1734,6 @@ pub fn classify_node_with_state(
         );
     }
 
-    // 2d. Telemetry `host_memory_pressure` & `new_sessions_blocked` (with continuing exemptions!)
     if let Some(st) = st_opt {
         if st.host_memory_pressure {
             cls.push_restrict(RestrictReason::NewSessionsBlocked);
@@ -1862,8 +1758,6 @@ pub fn classify_node_with_state(
             }
         }
 
-        // 2e. Model & quota-group cooldowns (for concrete `req.model` + `quota_group`/`model_group`
-        // in Stage 0, or any active model cooldown in `/live`)
         match req_opt {
             Some(req) => {
                 if let Some(active) = active_model_cooldown(
@@ -1921,8 +1815,6 @@ pub fn classify_node_with_state(
                     }
                 }
                 if let Some(until) = earliest_mc {
-                    // 529-overload cooldowns read as upstream overload, not as a per-account
-                    // 429; the panel badge must not say "429 限流" for provider overload.
                     cls.push_restrict(if any_overloaded {
                         RestrictReason::UpstreamOverloaded
                     } else {
@@ -1936,7 +1828,6 @@ pub fn classify_node_with_state(
         }
     }
 
-    // 2f. Per-node model allowlist (request-level filter; never marks node restricted in `/live`)
     if let Some(req) = req_opt {
         if !skip_model_allowlist_for_wildcard_probe(req) {
             let allowlist: &[CompactString] = match st_opt {
@@ -1970,10 +1861,6 @@ pub fn classify_node_with_state(
         cls.dispatchable_now = false;
     }
 
-    // 2g. Soft restrictions (`restricted_band = 1`, dispatchable fallback ONLY after ALL unrestricted across ALL tiers):
-    // - Soft 429 sink (`sink_seq > 0 && sink_is_rate_limit` without active cooldown; pre-commit timeout sink stays intra-tier)
-    // - Legacy >=85% high-quota warning ONLY when no explicit provider quota policy governs the node
-    //   (nodes with `anthropic_quota` / `codex_quota` / Gemini group policies are evaluated strictly from Web config above)
     let sink_is_rate_limit = st_opt.is_some_and(|st| st.sink_is_rate_limit);
     if metrics.sink_seq > 0 && sink_is_rate_limit {
         cls.push_restrict(RestrictReason::RateLimited429);
@@ -1984,12 +1871,6 @@ pub fn classify_node_with_state(
         cls.restricted_band = cls.restricted_band.max(1);
     }
 
-    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation.
-    // Report each saturated condition with its own reason code instead of collapsing
-    // them into one `seats_full` (a node with 1/20 seats and full concurrency is NOT
-    // "seats full"). `seats_full` now means exactly the primary-session book is full
-    // (`active_primary_sessions >= max_primary_sessions`, cap > 0) — 会话占位 in
-    // panel wording; the physical sticky seat book keeps its own bookkeeping.
     if !metrics.has_free_slot() {
         let mut saturation = SmallVec::new();
         metrics.saturation_reasons(&mut saturation);
@@ -2002,13 +1883,10 @@ pub fn classify_node_with_state(
         }
         cls.restricted_band = cls.restricted_band.max(2);
         if cls.dispatchable_now {
-            // Only capacity-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
-            // stays admitted for PoolAdmissionQueue waiting!
             cls.waitable_seats = true;
         }
     }
 
-    // A model cooldown may have set probe eligibility after quota classification.
     if cls.probe_eligible_until_ms.is_some()
         && (cls
             .restrict_reasons
@@ -2024,8 +1902,7 @@ pub fn classify_node_with_state(
     {
         cls.probe_eligible_until_ms = None;
     }
-    // Live status (including seat frames) needs the weekly reset, not the first short
-    // cooldown to expire. Request retries keep their normal earliest wakeup.
+    // `/live` needs the weekly reset rather than the earliest short cooldown; request retries keep earliest wakeup.
     if req_opt.is_none()
         && cls
             .restrict_reasons
@@ -2036,8 +1913,6 @@ pub fn classify_node_with_state(
     (cls, metrics)
 }
 
-/// The gateway routes image-model bridges through `openai.images` too. Image inputs and
-/// tool declarations on ordinary conversations keep their original protocol.
 pub(crate) fn openai_degraded_blocks(
     node: &BackendNodeConfig,
     st: &NodeMutable,
@@ -2048,7 +1923,6 @@ pub(crate) fn openai_degraded_blocks(
         && !req.is_some_and(|r| r.is_admin_diagnostic || r.protocol == "openai.images")
 }
 
-/// Unified SSOT classifier using lock-free `AtomicNodeFast` fast path when cold inspection is unnecessary.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_node(
     snap: &IndexedSnapshot,
@@ -2065,7 +1939,6 @@ pub fn classify_node(
     accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
-    // Lock-free Stage 0 hot path: skip `NodeMutable` mutex completely when no cold flags/policies apply!
     if let (Some(rt), Some(req)) = (rt_opt, req_opt) {
         let needs_anthropic =
             node.node_type == NodeType::ClaudeVm && snap.raw.anthropic_quota.is_some();
@@ -2135,8 +2008,6 @@ pub fn classify_node(
                         cls.restricted_band = cls.restricted_band.max(1);
                     }
                     if !metrics.has_free_slot() {
-                        // Same per-condition breakdown as the cold path (2h): one reason
-                        // per saturated conjunct, not a collapsed `seats_full`.
                         let mut saturation = SmallVec::new();
                         metrics.saturation_reasons(&mut saturation);
                         for reason in saturation {
@@ -2188,8 +2059,6 @@ pub fn classify_node(
     }
 }
 
-/// Filter pool members against all hard safety, authorization, tenant, model, health,
-/// native provider quota, active-hours, and cooldown gates.
 pub fn filter_members<'a>(
     snap: &'a IndexedSnapshot,
     pool: &PoolConfig,
@@ -2200,7 +2069,6 @@ pub fn filter_members<'a>(
     filter_members_for(snap, pool, req, nodes, now_ms, None, None)
 }
 
-/// `filter_members` for a request whose conversation is already pinned to `continuing_node`.
 pub fn filter_members_for<'a>(
     snap: &'a IndexedSnapshot,
     pool: &PoolConfig,
@@ -2225,8 +2093,6 @@ pub fn filter_members_for<'a>(
     (admitted, excluded)
 }
 
-/// Detailed Stage 0 filter returning `(admitted, excluded, earliest_restricted_until_ms)`.
-/// Uses the snapshot's pre-resolved `NodeRuntimeState` handles to avoid DashMap lookups on hot path.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_members_detailed<'a>(
     snap: &'a IndexedSnapshot,
@@ -2279,8 +2145,7 @@ pub(crate) fn resolve_live_effective_weight_tier(
         .clamp(1, 10)
 }
 
-/// The issuing slot takes precedence over a text session or parent binding.
-/// Apply the same constraint to pool admission and queued reservations.
+/// Issuing slot takes precedence over text session or parent binding; enforce uniformly in admission and handoff.
 pub(crate) fn bound_continuation_home<'a>(
     req: &'a AcquireRequest,
     continuing_node: Option<&'a NodeKey>,
@@ -2305,8 +2170,6 @@ pub(crate) fn audio_exclusion(pool: &PoolConfig, node: &BackendNodeConfig) -> Ex
     }
 }
 
-/// Stage 0 filter that suppresses premature `probeOne` for cooldowns expiring within
-/// `suppress_short_probe_window_ms` so requests enter `RecoveryWaitable` queuing cleanly.
 #[allow(clippy::too_many_arguments)]
 pub fn filter_members_detailed_with_recovery_window<'a>(
     snap: &'a IndexedSnapshot,
@@ -2432,7 +2295,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // Legacy per-node allowlist intersection
         if !key_allows_node(pool, node, req) {
             if collect_explain {
                 excluded.push(ExcludedEntry {
@@ -2446,8 +2308,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // Prevent built-in virtual pools (__virtual_*) from poaching nodes reserved by an
-        // enabled custom pool with `exclusive_members = true`.
         if let Some(owner_pool) =
             snap.excluded_from_virtual_by_exclusive_pool(&pool.id, &node.node_key, req)
         {
@@ -2463,7 +2323,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // Tenant isolation
         if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
             if tenant_owner_mismatch(
                 Some(req_owner),
@@ -2499,7 +2358,6 @@ pub(crate) fn filter_members_for_selection<'a>(
         let check_legacy_models =
             image_ids.is_none() && !skip_model_allowlist_for_wildcard_probe(req);
 
-        // Model allowlist on API key
         if check_legacy_models
             && !req.api_key_scope.allowed_models.is_empty()
             && !model_matches(&req.api_key_scope.allowed_models, &req.model)
@@ -2516,7 +2374,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // Model allowlist / tier policy on Pool
         if check_legacy_models
             && !pool.allowed_models.is_empty()
             && !model_matches_pool_allowlist(&pool.allowed_models, &req.model)
@@ -2549,7 +2406,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // Protocol compatibility on ApiEndpoint nodes (fail-closed on mismatch)
         if let Err(detail) = api_endpoint_matches_request(node, req) {
             if collect_explain {
                 excluded.push(ExcludedEntry {
@@ -2563,7 +2419,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // Model support on node
         if check_legacy_models
             && !node.supported_models.is_empty()
             && !model_matches(&node.supported_models, &req.model)
@@ -2580,7 +2435,6 @@ pub(crate) fn filter_members_for_selection<'a>(
             continue;
         }
 
-        // A resource route can retain only a subset of the compiled pool's members.
         let node_rt = snap
             .get_node_rt(&node.node_key)
             .cloned()
@@ -2711,9 +2565,6 @@ pub(crate) fn filter_members_for_selection<'a>(
         admitted.push(build_cand(false));
     }
 
-    // All-cooled `probeOne`: release at most ONE cooled node (the soonest-expiring candidate
-    // that does not already have a probe in flight and honors the 1000ms minimum probe interval)
-    // when no healthy candidate remains (Gemini `quota_exhausted` never enters `cooled`).
     if admitted.is_empty() && !cooled.is_empty() {
         cooled.sort_by_key(|c| {
             (
@@ -2772,7 +2623,7 @@ pub(crate) fn filter_members_for_selection<'a>(
 fn key_allows_node(pool: &PoolConfig, node: &BackendNodeConfig, req: &AcquireRequest) -> bool {
     let scope = &req.api_key_scope;
     if !scope.resource_routes.is_empty() && req.jev_downgrade_pool_id.as_ref() == Some(&pool.id) {
-        // The engine has verified the downgrade target. Trust extends to accounts only.
+        // Trust for verified downgrade target extends to accounts only, not ApiEndpoint bypass.
         return node.node_type != NodeType::ApiEndpoint
             || scope
                 .resource_routes
@@ -2782,7 +2633,6 @@ fn key_allows_node(pool: &PoolConfig, node: &BackendNodeConfig, req: &AcquireReq
     scope.allowed_node_keys.is_empty() || scope.allowed_node_keys.contains(&node.node_key)
 }
 
-/// Request-level static compatibility check (for `PoolAdmissionQueue` handoff filtering before taking node lock).
 pub fn request_matches_static_node(
     pool: &PoolConfig,
     member: &PoolMemberConfig,
@@ -3035,7 +2885,6 @@ fn parse_claude_model_identity(raw: &str) -> Option<(String, u32, u32)> {
     None
 }
 
-/// Classify Anthropic model identifiers into `"new"` (`>= 5-5`) or `"legacy"` (`< 5-5`).
 pub fn classify_anthropic_model_tier(model: &str) -> Option<&'static str> {
     let (_, major, minor) = parse_claude_model_identity(model)?;
     if major > 5 || (major == 5 && minor >= 5) {
@@ -3070,9 +2919,7 @@ pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
     })
 }
 
-/// Prefix-safe per-node `model_allowlist` matcher matching `slot-model-gate.mjs` rules
-/// (never widens across differing Claude `(family, major, minor)` versions such as
-/// `claude-sonnet-5` vs `5-5` or `claude-fable-5` vs `5-1`/`5-2`).
+/// Prefix-safe allowlist matcher: never widens across differing Claude `(family, major, minor)` versions.
 pub fn model_matches_allowlist(allowed: &[CompactString], model: &str) -> bool {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -3103,8 +2950,6 @@ pub fn model_matches_allowlist(allowed: &[CompactString], model: &str) -> bool {
     false
 }
 
-/// Pool-level `allowed_models` matcher supporting `@anthropic:new`, `@anthropic:legacy`, `*`,
-/// and prefix-safe explicit model IDs (empty allowlist = unrestricted).
 pub fn model_matches_pool_allowlist(allowed: &[CompactString], model: &str) -> bool {
     let has_entries = allowed.iter().any(|s| !s.trim().is_empty());
     if !has_entries {
@@ -3181,9 +3026,6 @@ fn effective_codex_limits(
     (lim5, lim7, block5, block7)
 }
 
-/// Mirrors `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`):
-/// a fresh reading (within `CODEX_CREDITS_TTL_MS`) with `has_credits || unlimited`
-/// waives the 5h/7d quota window gates while keeping explicit 429 cooldowns authoritative.
 pub(crate) fn codex_has_spendable_credits(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
@@ -3250,7 +3092,6 @@ fn quota_soft_exhausted_at(
     quota_soft_exhausted_with_state(node, None, metrics, policy, now_ms)
 }
 
-/// Per-slot thresholds control early cutoffs. A spent plan still needs spendable credits.
 pub(crate) fn codex_week_spent(node: &BackendNodeConfig, used_pct: f32) -> bool {
     node.node_type == NodeType::CodexVm && used_pct >= 100.0
 }
@@ -3286,10 +3127,7 @@ fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) 
 }
 
 pub(crate) enum LiveMemberState<'a> {
-    /// Available node (either unrestricted or restricted-sunk): gets a valid 0-based `rank: Some(idx)`.
     Available(AdmittedCandidate<'a>),
-    /// Unavailable node (`disabled`, `permanent_ban`, `auth_dead`, `offline`, `proxy_not_ready`,
-    /// `license_invalid`, `hard_fault_cooldown`): `rank: None`, `restricted: false`.
     Unavailable {
         node_key: NodeKey,
         node_id: CompactString,
@@ -3302,7 +3140,6 @@ pub(crate) enum LiveMemberState<'a> {
     },
 }
 
-/// Read-only, single-SSOT evaluation of a pool member's live 2-state status for `/internal/v1/live`.
 pub(crate) fn evaluate_pool_member_live<'a>(
     snap: &'a IndexedSnapshot,
     pool: &PoolConfig,
@@ -3487,8 +3324,6 @@ mod fable_7d_gate_tests {
         state
     }
 
-    /// #4073: with `fable_7d_gate` on, a full Fable window stops Fable dispatches only;
-    /// Opus on the same node keeps serving at its own 5h/7d levels.
     #[test]
     fn fable_window_full_gates_fable_only() {
         let mut policy = AnthropicQuotaPolicy::default();
@@ -3555,7 +3390,6 @@ mod fable_7d_gate_tests {
         );
     }
 
-    /// Default off: the same full Fable window gates nothing by itself.
     #[test]
     fn fable_7d_gate_default_off_keeps_fable_dispatchable() {
         let snap = snap_with(AnthropicQuotaPolicy::default());
@@ -3758,10 +3592,6 @@ mod overload_reason_split_tests {
         );
     }
 
-    /// An `overloaded_529` node cooldown must badge as `UpstreamOverloaded`, never as the
-    /// per-account `RateLimited429`, while `rate_limit_429` keeps its legacy badge. The
-    /// panel reads these strings verbatim; conflating provider overload with account
-    /// rate-limiting misdirects ops triage.
     #[test]
     fn node_cooldown_529_badges_upstream_overloaded_not_429() {
         let node = codex_node("ol-1");
@@ -3948,7 +3778,6 @@ mod api_endpoint_protocol_tests {
         });
         let nodes = DashMap::new();
 
-        // 1. Native Anthropic request -> admits ant_ep, rejects gem_ep & unknown_ep (fail-closed)
         let req_claude = acq_req("claude-sonnet-4-6", ModelFamily::Claude, "anthropic");
         let (adm, excl) = filter_members(&snap, &snap.raw.pools[0], &req_claude, &nodes, 1_000);
         assert_eq!(adm.len(), 1);
@@ -3973,14 +3802,11 @@ mod api_endpoint_protocol_tests {
             &req_claude
         ));
 
-        // 2. Cross-protocol Anthropic -> Gemini (inbound_proto="anthropic", model_family=Gemini)
-        //    must admit gem_ep (empty supported_models = wildcard for protocol) and reject ant_ep!
         let req_cross_gem = acq_req("gemini-2.5-pro", ModelFamily::Gemini, "anthropic");
         let (adm2, _) = filter_members(&snap, &snap.raw.pools[0], &req_cross_gem, &nodes, 1_000);
         assert_eq!(adm2.len(), 1);
         assert_eq!(adm2[0].node_key, "api_endpoint:goog-1");
 
-        // 3. Same protocol ("anthropic") with unsupported model -> rejected by supported_models
         let req_other_claude = acq_req("claude-opus-4-6", ModelFamily::Claude, "anthropic");
         let (adm3, excl3) =
             filter_members(&snap, &snap.raw.pools[0], &req_other_claude, &nodes, 1_000);
@@ -3989,8 +3815,6 @@ mod api_endpoint_protocol_tests {
             |e| e.node == "api_endpoint:anth-1" && e.reason == ExcludeReason::ModelUnsupported
         ));
 
-        // 4. Custom model (`ModelFamily::Other`) arriving on dotted `anthropic.messages`
-        //    must still enforce inbound protocol compatibility and reject `goog-1`.
         let ant_wild = api_node("anth-wild", Provider::Anthropic, Some("anthropic"), vec![]);
         let snap_custom = IndexedSnapshot::from_config(ConfigSnapshot {
             config_version: 2,
@@ -4039,10 +3863,6 @@ mod api_endpoint_protocol_tests {
             e.node == "api_endpoint:goog-1" && e.reason == ExcludeReason::CapabilityMismatch
         }));
 
-        // 5. Wildcard ephemeral explain probe (`is_ephemeral_probe: true, no_queue: true, model: ""`,
-        //    e.g. GET /v1/usage) must admit matching-protocol nodes even when supported_models,
-        //    allowed_models, and per-node model_allowlist are non-empty, while stateless
-        //    `is_ephemeral_probe: true, no_queue: false, model: ""` stays fail-closed.
         let mut ant_allowlist = api_node(
             "anth-allow",
             Provider::Anthropic,
@@ -4189,7 +4009,6 @@ mod api_endpoint_protocol_tests {
 
         let req = acq_req("gpt-5.4", ModelFamily::Openai, "openai_responses");
 
-        // 1. Without credits, 100% 5h/7d excludes the slot.
         let (adm0, excl0) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now);
         assert!(adm0.is_empty());
         assert!(
@@ -4198,7 +4017,6 @@ mod api_endpoint_protocol_tests {
                 .any(|e| e.node == node.node_key && e.reason == ExcludeReason::QuotaExhausted)
         );
 
-        // 2. With fresh live spendable credits, 5h/7d soft quota gate is waived.
         state.apply_telemetry_scoped_synced(
             &scheduler_proto::NodeTelemetryUpdate {
                 node_key: node.node_key.clone(),
@@ -4226,7 +4044,6 @@ mod api_endpoint_protocol_tests {
             ));
         }
 
-        // 3. Once the 10-minute credits TTL expires, the 5h/7d gate resumes blocking.
         let (adm2, excl2) =
             filter_members(&snap, &snap.raw.pools[0], &req, &nodes, credits_exp + 1);
         assert!(adm2.is_empty());
@@ -4236,8 +4053,6 @@ mod api_endpoint_protocol_tests {
                 .any(|e| e.node == node.node_key && e.reason == ExcludeReason::QuotaExhausted)
         );
 
-        // 4. Explicit 429 cooldown is still enforced even while credits are fresh
-        //    (node enters `ExcludeReason::NodeCooldown`; only all-cooled `probeOne` may probe it).
         {
             let mut st_mut = state.inner.lock();
             st_mut.node_cooldown_until_ms = now + 120_000;
@@ -4253,7 +4068,6 @@ mod api_endpoint_protocol_tests {
                 .any(|e| e.node == node.node_key && e.reason == ExcludeReason::NodeCooldown)
         );
 
-        // 5. Static config credits also waive 5h/7d before any live telemetry arrives.
         node.has_spendable_credits = Some(true);
         node.codex_credits_expires_at_ms = Some(credits_exp);
         let snap_static = make_snap(node.clone());
@@ -4343,7 +4157,6 @@ mod api_endpoint_protocol_tests {
         });
         nodes.insert(node.node_key.clone(), Arc::clone(&rt));
 
-        // 1. `/live` snapshot (`req_opt = None`) keeps node Available + Restricted(`OpenaiDegraded`).
         let (live_cls, _) = classify_node(
             &snap,
             &snap.raw.pools[0],
@@ -4370,7 +4183,6 @@ mod api_endpoint_protocol_tests {
         );
         assert!(!live_cls.dispatchable_now);
 
-        // 2. Regular standard API key traffic is excluded.
         let mut regular_req = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
         regular_req.origin_pool_id = pool.id.clone();
         regular_req.api_key_scope.default_pool_id = Some(pool.id.clone());
@@ -4387,7 +4199,6 @@ mod api_endpoint_protocol_tests {
                 && e.detail == "openai_degraded"
         }));
 
-        // 2b. Images are eligible without a node pin. Resource scope still limits access.
         let mut regular_img_req = regular_req.clone();
         regular_img_req.protocol = CompactString::const_new("openai.images");
         regular_img_req.model = CompactString::const_new("gpt-image-1.5");
@@ -4407,13 +4218,11 @@ mod api_endpoint_protocol_tests {
         let (outside, _) = filter_members(&snap, &pool, &regular_img_req, &nodes, now);
         assert!(outside.is_empty());
 
-        // 3. Admin diagnostic / test-chat request is exempt.
         let mut diag_req = regular_req.clone();
         diag_req.is_admin_diagnostic = true;
         let (adm_diag, _) = filter_members(&snap, &snap.raw.pools[0], &diag_req, &nodes, now);
         assert_eq!(adm_diag.len(), 1, "admin diagnostic must remain unaffected");
 
-        // 4. Dedicated image-gen API key (`KeyMode::ImageOnly` -> `image_model_ids: Some(...)`) is exempt.
         let mut image_only_req = regular_req.clone();
         image_only_req.protocol = CompactString::const_new("openai.images");
         image_only_req.model = CompactString::const_new("gpt-image-1.5");
@@ -4436,7 +4245,6 @@ mod api_endpoint_protocol_tests {
         let (non_image, _) = filter_members(&snap, &pool, &image_only_req, &nodes, now);
         assert!(non_image.is_empty());
 
-        // Clearing unrelated cooldowns must not recover the plugin's persisted restriction.
         let delta_ring = crate::delta::DirtyDeltaRing::new();
         let events = crate::events::EventRingBuffer::new("ep-1");
         let unrest =
@@ -4460,8 +4268,6 @@ mod api_endpoint_protocol_tests {
         );
     }
 
-    /// An `all_resources` image key routes through the built-in virtual pools. A degraded,
-    /// weight-1 Codex account there must stay eligible for the image key and nobody else.
     #[test]
     fn image_key_admits_degraded_weight_one_member_of_builtin_virtual_pool() {
         let now = 1_770_000_000_000u64;
@@ -4650,7 +4456,6 @@ mod api_endpoint_protocol_tests {
             });
         };
 
-        // Pin session to `deg-1` first, then mark `deg-1` degraded-restricted.
         let mut reg = acq_req("gpt-6.3-astra", ModelFamily::Openai, "openai.responses");
         reg.origin_pool_id = pool.id.clone();
         reg.api_key_scope.default_pool_id = Some(pool.id.clone());
@@ -4666,8 +4471,6 @@ mod api_endpoint_protocol_tests {
         assert_eq!(first_lease.selected_node.effective_weight_tier, 1);
         release_ok(first_lease.lease_id);
 
-        // Unrestricted degradation changes ranking only. A reset refresh and a config
-        // reload must retain the verdict, while recovery uses the latest live reset.
         let now = engine.now_ms();
         let hour = 3_600_000;
         let push = |degraded, reset: Option<u64>| {
@@ -4746,14 +4549,12 @@ mod api_endpoint_protocol_tests {
             }],
         });
 
-        // 1. Regular API key with same sticky session must bypass degraded `deg-1` and hit `ok-2`.
         let mut next_reg = reg.clone();
         next_reg.request_id = CompactString::const_new("req-reg-after-deg");
         let resp = engine.acquire(next_reg).await.expect("spill to ok-2");
         assert_eq!(resp.selected_node.node_key, ok_node.node_key);
         release_ok(resp.lease_id);
 
-        // 2. Admin diagnostic pin to `deg-1` still succeeds (test-chat / audio-probe unaffected).
         let mut diag_pin = reg.clone();
         diag_pin.request_id = CompactString::const_new("req-diag-pin");
         diag_pin.is_admin_diagnostic = true;
@@ -4763,7 +4564,6 @@ mod api_endpoint_protocol_tests {
         assert_eq!(resp_diag.selected_node.effective_weight_tier, 1);
         release_ok(resp_diag.lease_id);
 
-        // 3. Dedicated image-gen API key explicitly bound to `deg-1` still acquires `deg-1`.
         let mut img_req = acq_req("gpt-image-1.5", ModelFamily::Openai, "openai.images");
         img_req.request_id = CompactString::const_new("req-img-deg");
         img_req.origin_pool_id = pool.id.clone();
@@ -4779,7 +4579,6 @@ mod api_endpoint_protocol_tests {
         assert_eq!(resp_img.selected_node.node_key, deg_node.node_key);
         release_ok(resp_img.lease_id);
 
-        // 4. Live snapshot exposes `Available` + `restricted: true` + `OpenaiDegraded`.
         let live = engine.live_snapshot();
         let live_deg = live
             .nodes
@@ -4797,7 +4596,6 @@ mod api_endpoint_protocol_tests {
                 .contains(&RestrictReason::OpenaiDegraded)
         );
 
-        // 5. A credential/cooldown reset followed by partial telemetry cannot release the slot.
         engine.unrest(UnrestRequest {
             node_key: deg_node.node_key.clone(),
             model_scope: None,
@@ -4925,7 +4723,6 @@ mod api_endpoint_protocol_tests {
         );
         let now = 1_700_000_000_000u64;
 
-        // 1. Unbound legacy/buyer request on `__virtual_claude__` must NOT poach `pool_exclusive_1`.
         let virtual_pool = snap.get_pool("__virtual_claude__").unwrap();
         let mut legacy_req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
         legacy_req.origin_pool_id = virtual_pool.id.clone();
@@ -4938,7 +4735,6 @@ mod api_endpoint_protocol_tests {
                 && e.detail.contains("pool_exclusive_1")
         }));
 
-        // 2. Bound request directly on `pool_exclusive_1` admits `cf-zero`.
         let zero_pool = snap.get_pool("pool_exclusive_1").unwrap();
         let mut zero_req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
         zero_req.origin_pool_id = zero_pool.id.clone();
@@ -4952,7 +4748,6 @@ mod api_endpoint_protocol_tests {
         assert_eq!(admitted_zero.len(), 1);
         assert_eq!(admitted_zero[0].node_key, zero_inj_node.node_key);
 
-        // 3. Admin diagnostic probe on `__virtual_claude__` still reaches `cf-zero`.
         let mut diag_req = legacy_req.clone();
         diag_req.is_admin_diagnostic = true;
         diag_req.pin_node_key = Some(zero_inj_node.node_key.clone());
@@ -5060,9 +4855,6 @@ mod api_endpoint_protocol_tests {
         let virtual_pool = snap.get_pool("__virtual_claude__").unwrap();
         let exclusive_pool = snap.get_pool("pool_exclusive_1").unwrap();
 
-        // 1. `__master__` and admin `legacy_scope` keys carry `strict_tenant_only: true` in
-        // production (`resolve_scheduler_owner_scope(false)` -> `("__platform__", true)`).
-        // Neither may poach `pool_exclusive_1` through `__virtual_claude__`.
         for key_id in ["__master__", "ak_admin_legacy"] {
             let mut req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
             req.origin_pool_id = virtual_pool.id.clone();
@@ -5090,8 +4882,6 @@ mod api_endpoint_protocol_tests {
             );
         }
 
-        // 2. Regular tenant `legacy_scope` key (`strict_tenant_only: true`) must not poach
-        // even its own tenant-owned node reserved by `pool_exclusive_1` via `__virtual_claude__`.
         let mut tenant_req = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
         tenant_req.origin_pool_id = virtual_pool.id.clone();
         tenant_req.api_key_scope = scheduler_proto::ApiKeyScope {
@@ -5111,7 +4901,6 @@ mod api_endpoint_protocol_tests {
                 && e.detail.contains("pool_exclusive_1")
         }));
 
-        // 3. Explicit binding to `pool_exclusive_1` (with `strict_tenant_only: true`) still admits.
         let mut bound_plat = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
         bound_plat.origin_pool_id = exclusive_pool.id.clone();
         bound_plat.api_key_scope = scheduler_proto::ApiKeyScope {
@@ -5138,7 +4927,6 @@ mod api_endpoint_protocol_tests {
         assert_eq!(admitted_bound_tenant.len(), 1);
         assert_eq!(admitted_bound_tenant[0].node_key, tenant_excl.node_key);
 
-        // 4. `is_admin_diagnostic: true` alone (without `pin_node_key`) reaches `cf-plat-zero`.
         let mut diag_only = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
         diag_only.origin_pool_id = virtual_pool.id.clone();
         diag_only.is_admin_diagnostic = true;
@@ -5149,7 +4937,6 @@ mod api_endpoint_protocol_tests {
                 .any(|a| a.node_key == plat_excl.node_key)
         );
 
-        // 5. Explicit `pin_node_key` alone admits only the pinned exclusive node, not others.
         let mut pin_only = acq_req("claude-opus-5-5", ModelFamily::Claude, "anthropic.messages");
         pin_only.origin_pool_id = virtual_pool.id.clone();
         pin_only.api_key_scope = scheduler_proto::ApiKeyScope {

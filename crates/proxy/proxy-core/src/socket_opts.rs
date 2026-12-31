@@ -5,8 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream};
 
-/// Match Go `worker/internal/proxy/keepalive.go`: 15s idle, 15s interval, 3 probes.
-/// Prevents ~15m residential NAT idle timeout from silently killing long streams.
+/// 15s idle/interval, 3 probes to prevent ~15m residential NAT idle drops.
 pub fn apply_tcp_keepalive(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock = SockRef::from(stream);
@@ -31,8 +30,6 @@ pub fn apply_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
-/// Enable `IP_BIND_ADDRESS_NO_PORT` on Linux when binding an explicit source IP,
-/// allowing the kernel to reuse ephemeral ports across distinct 4-tuples.
 #[cfg(target_os = "linux")]
 fn enable_bind_address_no_port(sock: &Socket) {
     use std::os::fd::AsRawFd;
@@ -50,8 +47,6 @@ fn enable_bind_address_no_port(sock: &Socket) {
     }
 }
 
-/// Dial an upstream TCP endpoint with optional `bind_ip` (setting
-/// `IP_BIND_ADDRESS_NO_PORT` on Linux) and dial timeout.
 pub async fn connect_tcp_addr(
     target: SocketAddr,
     bind_ip: Option<IpAddr>,
@@ -105,10 +100,6 @@ pub async fn connect_tcp_addr(
     Ok(stream)
 }
 
-/// Resolve the original pre-REDIRECT destination of a transparent TCP socket.
-/// Supports both IPv4 (`SO_ORIGINAL_DST`, `SOL_IP=0, opt=80`) and IPv6
-/// (`IP6T_SO_ORIGINAL_DST`, `SOL_IPV6=41, opt=80`), rejecting unspecified and
-/// self-destined loopback connections.
 #[cfg(target_os = "linux")]
 pub fn original_dst(stream: &TcpStream) -> Result<SocketAddr, ProxyError> {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -185,7 +176,6 @@ pub fn original_dst(_stream: &TcpStream) -> Result<SocketAddr, ProxyError> {
     ))
 }
 
-/// Shared fail-closed validation for extracted original destination.
 pub fn validate_original_dst(dst: SocketAddr, local: SocketAddr) -> Result<SocketAddr, ProxyError> {
     let dst_ip = unmap_ip(dst.ip());
     if dst_ip.is_unspecified() || dst.port() == 0 {

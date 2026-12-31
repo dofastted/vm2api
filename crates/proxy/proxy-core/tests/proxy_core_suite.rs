@@ -20,8 +20,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-// ---------- Test helpers (loopback mocks) ----------
-
 async fn spawn_echo_server() -> SocketAddr {
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();
@@ -266,7 +264,6 @@ fn build_dns_cname_a_reply(id: u16, qname: &str, cname: &str, ip: Ipv4Addr, ttl:
     encode_dns_name(qname, &mut out).unwrap();
     out.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
-    // CNAME answer
     encode_dns_name(qname, &mut out).unwrap();
     out.extend_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
@@ -275,7 +272,6 @@ fn build_dns_cname_a_reply(id: u16, qname: &str, cname: &str, ip: Ipv4Addr, ttl:
     encode_dns_name(cname, &mut cname_wire).unwrap();
     out.extend_from_slice(&(cname_wire.len() as u16).to_be_bytes());
     out.extend_from_slice(&cname_wire);
-    // A answer
     encode_dns_name(cname, &mut out).unwrap();
     out.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
@@ -351,8 +347,6 @@ async fn spawn_mock_dns_tcp(
     addr
 }
 
-/// A loopback port that refuses connections while the returned socket lives: bound, never
-/// listening. A port that was only released can be handed to another test's mock.
 fn refusing_port() -> (socket2::Socket, SocketAddr) {
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     sock.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
@@ -361,11 +355,8 @@ fn refusing_port() -> (socket2::Socket, SocketAddr) {
     (sock, addr)
 }
 
-// ---------- 1. Config compatibility & ExitState deduplication ----------
-
 #[test]
 fn config_compat_unknown_fields_and_aliases() {
-    // Go egress.json format + unknown future rolling-upgrade field.
     let go_json = r#"{
         "proxy_id": "px-go-1",
         "proxy_url": "socks5h://u:s3cr3t@10.1.2.3:1080",
@@ -387,7 +378,6 @@ fn config_compat_unknown_fields_and_aliases() {
     assert_eq!(cfg.dns_empty_types, vec![64, 65]);
     assert!(cfg.domain_forward);
 
-    // Alias fields (`listen`, `dns_listen`, `dns_upstreams`) + multi-entity route metadata.
     let ext_json = r#"{
         "listen": "127.0.0.1:16001",
         "dns_listen": "127.0.0.1:16053",
@@ -411,7 +401,6 @@ fn config_compat_unknown_fields_and_aliases() {
     assert_eq!(cfg2.routes[0].pin_mode, PinMode::StickyOnNew);
     assert!(cfg2.routes[0].tls_probe_required);
 
-    // HTTP default port 80, rejects https:// and passwords redacted.
     let p = ParsedProxyUrl::parse("http://us%3Aer:s3cr3t@PROXY.EXAMPLE").unwrap();
     assert_eq!(p.address, "proxy.example:80");
     assert_eq!(p.username, "us:er");
@@ -457,7 +446,6 @@ fn exit_state_deduplicates_shared_proxy_url_and_rejects_conflicting_proxy_id() {
     assert!(Arc::ptr_eq(&e1, &e2));
     assert!(!e1.redacted_url.contains("pw"));
 
-    // Conflicting proxy_url under same proxy_id fails closed.
     let bad = Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         routes: vec![
@@ -478,8 +466,6 @@ fn exit_state_deduplicates_shared_proxy_url_and_rejects_conflicting_proxy_id() {
     };
     assert!(ProxyEngine::new(bad).is_err());
 }
-
-// ---------- 2. Upstream SOCKS5 & buffered HTTP CONNECT + retry redlines ----------
 
 #[tokio::test]
 async fn socks5_auth_and_domain_forwarding_plus_zero_retry_on_auth_fail() {
@@ -511,7 +497,6 @@ async fn socks5_auth_and_domain_forwarding_plus_zero_retry_on_auth_fail() {
     assert_eq!(&got, b"hello-socks5");
     assert_eq!(seen.lock().as_slice(), &["api.anthropic.com:443"]);
 
-    // Wrong password -> AuthFailed with strictly 0 retries (exactly 1 hit).
     hits.store(0, Ordering::Relaxed);
     let bad_dialer = ProxyDialer::new(
         &format!("socks5h://alice:WRONG@{socks}"),
@@ -531,7 +516,6 @@ async fn socks5_auth_and_domain_forwarding_plus_zero_retry_on_auth_fail() {
         "SOCKS5 auth fail must do 0 retries"
     );
 
-    // No credentials when proxy demands 0x02 -> proxy returns 0xff -> AuthFailed, 0 retries.
     hits.store(0, Ordering::Relaxed);
     let noauth = ProxyDialer::new(
         &format!("socks5h://{socks}"),
@@ -557,12 +541,10 @@ async fn dialer_single_violation_target_safety_checks() {
         false,
     )
     .unwrap();
-    // Self-destined (same host:port as proxy)
     assert!(matches!(
         dialer.dial("198.51.100.1:1080", None, None).await,
         Err(ProxyError::SelfDestined { .. })
     ));
-    // Unspecified IPv4 & IPv6
     assert!(matches!(
         dialer.dial("0.0.0.0:443", None, None).await,
         Err(ProxyError::InvalidTarget(_))
@@ -571,7 +553,6 @@ async fn dialer_single_violation_target_safety_checks() {
         dialer.dial("[::]:443", None, None).await,
         Err(ProxyError::InvalidTarget(_))
     ));
-    // Loopback rejected when allow_loopback_targets=false
     assert!(matches!(
         dialer.dial("127.0.0.1:443", None, None).await,
         Err(ProxyError::InvalidTarget(_))
@@ -584,7 +565,6 @@ async fn dialer_single_violation_target_safety_checks() {
         dialer.dial("localhost:443", None, None).await,
         Err(ProxyError::InvalidTarget(_))
     ));
-    // CRLF header injection rejected
     assert!(matches!(
         dialer
             .dial("example.com:443\r\nX-Injected: 1", None, None)
@@ -633,7 +613,6 @@ async fn http_connect_buffered_preserves_early_bytes_rejects_over_16k_and_407_ze
     tunnel.read_exact(&mut pong).await.unwrap();
     assert_eq!(&pong, b"ping");
 
-    // > 16 KiB HTTP CONNECT head must be rejected.
     let mut huge = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
     huge.extend(std::iter::repeat_n(b'A', MAX_CONNECT_HEAD_BYTES + 64));
     huge.extend_from_slice(b"\r\n\r\n");
@@ -657,7 +636,6 @@ async fn http_connect_buffered_preserves_early_bytes_rejects_over_16k_and_407_ze
         "post-write error must do 0 retries"
     );
 
-    // 407 Proxy Authentication Required -> strictly 0 retries.
     let auth_hits = Arc::new(AtomicUsize::new(0));
     let auth_proxy = spawn_mock_http_connect(
         b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec(),
@@ -687,7 +665,6 @@ async fn http_connect_buffered_preserves_early_bytes_rejects_over_16k_and_407_ze
     assert_eq!(metrics.dial_retries.load(Ordering::Relaxed), 0);
     assert_eq!(metrics.dial_auth_failed.load(Ordering::Relaxed), 1);
 
-    // Non-HTTP first byte rejected immediately.
     let bin_proxy = spawn_mock_http_connect(
         b"\x05\x00".to_vec(),
         Arc::new(AtomicUsize::new(0)),
@@ -711,7 +688,6 @@ async fn http_connect_buffered_preserves_early_bytes_rejects_over_16k_and_407_ze
 
 #[tokio::test]
 async fn pre_connect_zero_byte_transport_error_retries_at_most_once() {
-    // ECONNREFUSED before any bytes are sent.
     let (_held, closed_port) = refusing_port();
 
     let dialer = ProxyDialer::new(
@@ -731,8 +707,6 @@ async fn pre_connect_zero_byte_transport_error_retries_at_most_once() {
     assert_eq!(metrics.dial_retries.load(Ordering::Relaxed), 1);
 }
 
-// ---------- 3. CRAG KIN-BLOCK\n OAuth interception & fail-closed routing ----------
-
 #[tokio::test]
 async fn oauth_kin_block_drops_443_without_dialing_and_replays_normal_tls() {
     assert_ne!(
@@ -751,7 +725,6 @@ async fn oauth_kin_block_drops_443_without_dialing_and_replays_normal_tls() {
     })
     .unwrap();
 
-    // Case 1 (single-violation fail-closed): TCP/443 with `KIN-BLOCK\n` MUST NOT dial upstream.
     let (mut client, server) = tcp_pair().await;
     let eng1 = Arc::clone(&engine);
     let task = tokio::spawn(async move {
@@ -772,7 +745,6 @@ async fn oauth_kin_block_drops_443_without_dialing_and_replays_normal_tls() {
         "KIN-BLOCK must never dial upstream"
     );
 
-    // Case 2: Ordinary TLS ClientHello on TCP/443 is replayed intact.
     let (mut client2, server2) = tcp_pair().await;
     let eng2 = Arc::clone(&engine);
     let task2 = tokio::spawn(async move {
@@ -793,7 +765,6 @@ async fn oauth_kin_block_drops_443_without_dialing_and_replays_normal_tls() {
     let _ = task2.await.unwrap();
     assert_eq!(hits.load(Ordering::Relaxed), 1);
 
-    // Case 3: Non-443 port ignores KIN-BLOCK\n and forwards verbatim.
     let (mut client3, server3) = tcp_pair().await;
     let eng3 = Arc::clone(&engine);
     let task3 = tokio::spawn(async move {
@@ -820,8 +791,6 @@ async fn fail_closed_no_default_exit_unknown_vm_ip_rejected() {
     let hits = Arc::new(AtomicUsize::new(0));
     let socks = spawn_mock_socks5(None, Arc::clone(&hits), None, Some(echo)).await;
 
-    // Even when `proxy_url` is populated alongside `routes`, multi-route mode MUST
-    // have NO default exit and refuse any unknown source `vm_ip`.
     let engine = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         proxy_url: format!("socks5h://{socks}"),
@@ -852,7 +821,6 @@ async fn fail_closed_no_default_exit_unknown_vm_ip_rejected() {
         "unknown source must never dial upstream"
     );
 
-    // IPv4-mapped IPv6 peer (`::ffff:10.10.0.1`) matches plain `10.10.0.1`.
     let (mut c_ok, s_ok) = tcp_pair().await;
     let mapped = IpAddr::V6(Ipv4Addr::new(10, 10, 0, 1).to_ipv6_mapped());
     let eng_c = Arc::clone(&engine);
@@ -868,7 +836,6 @@ async fn fail_closed_no_default_exit_unknown_vm_ip_rejected() {
     let _ = t.await.unwrap();
     assert_eq!(hits.load(Ordering::Relaxed), 1);
 
-    // DNS query from unknown VM IP also fails closed.
     let q = build_dns_query(0x1111, &[("example.com.", DNS_TYPE_A)], false, false);
     let dns_err = engine
         .resolve_dns(&q, Some(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 99))))
@@ -895,8 +862,6 @@ fn validate_original_dst_rejects_self_destined_and_unspecified() {
         "203.0.113.5:443".parse::<SocketAddr>().unwrap()
     );
 }
-
-// ---------- 4. Incremental reload preserving DNS cache + pooled relay idle footprint ----------
 
 #[tokio::test]
 async fn incremental_reload_preserves_exit_dns_cache_and_established_conns() {
@@ -928,7 +893,6 @@ async fn incremental_reload_preserves_exit_dns_cache_and_established_conns() {
     })
     .unwrap();
 
-    // Populate DNS cache on exit-a.
     let q = build_dns_query(0x4242, &[("api.example.com.", DNS_TYPE_A)], false, false);
     let _ = engine
         .resolve_dns(&q, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))))
@@ -936,7 +900,6 @@ async fn incremental_reload_preserves_exit_dns_cache_and_established_conns() {
         .unwrap();
     assert_eq!(dns_hits.load(Ordering::Relaxed), 1);
 
-    // Keep an active TCP connection through exit-a across reload.
     let (mut old_c, old_s) = tcp_pair().await;
     let eng_c = Arc::clone(&engine);
     let old_task = tokio::spawn(async move {
@@ -953,11 +916,9 @@ async fn incremental_reload_preserves_exit_dns_cache_and_established_conns() {
     old_c.read_exact(&mut b).await.unwrap();
     assert_eq!(&b, b"via-a");
 
-    // Idle connection holds ZERO checked-out buffers from BufferPool!
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(engine.buffer_pool.stats().in_use, 0);
 
-    // Reload: keep exit-a, add route for 10.0.0.2 -> exit-b.
     let receipt = engine
         .apply_full_config(Config {
             listen_tcp: "127.0.0.1:0".to_owned(),
@@ -983,7 +944,6 @@ async fn incremental_reload_preserves_exit_dns_cache_and_established_conns() {
     assert_eq!(receipt.preserved_exits, 1);
     assert_eq!(receipt.exits, 2);
 
-    // DNS cache on exit-a MUST still hit (no upstream query!).
     let q2 = build_dns_query(0x9999, &[("api.example.com.", DNS_TYPE_A)], false, false);
     let r2 = engine
         .resolve_dns(&q2, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))))
@@ -996,14 +956,12 @@ async fn incremental_reload_preserves_exit_dns_cache_and_established_conns() {
         "preserved exit must keep DNS cache across reload"
     );
 
-    // Established connection still works after reload.
     old_c.write_all(b"still").await.unwrap();
     old_c.read_exact(&mut b).await.unwrap();
     assert_eq!(&b, b"still");
     drop(old_c);
     let _ = old_task.await.unwrap();
 
-    // Bad config reload & listen change rejected without mutating live ArcSwap.
     let before_rev = engine.snapshot().route_rev;
     assert!(
         engine
@@ -1050,7 +1008,6 @@ async fn relay_idle_close_vs_no_total_duration_and_buffer_pool_reuse() {
     })
     .unwrap();
 
-    // Active connection sending bytes every 50ms lives PAST 120ms (no total stream deadline!).
     let (mut c, s) = tcp_pair().await;
     let eng_c = Arc::clone(&engine);
     let t = tokio::spawn(async move {
@@ -1069,12 +1026,9 @@ async fn relay_idle_close_vs_no_total_duration_and_buffer_pool_reuse() {
         c.read_exact(&mut r).await.unwrap();
         assert_eq!(&r, b"x");
     }
-    // Now stay silent past 120ms -> closed with `idle_close`.
     let err = t.await.unwrap().unwrap_err();
     assert_eq!(err.class(), "idle_close");
 }
-
-// ---------- 5. DNS cold-miss singleflight, empty types, LRU, per-exit domain_forward ----------
 
 #[tokio::test]
 async fn dns_cold_miss_singleflight_and_empty_types_override() {
@@ -1098,7 +1052,6 @@ async fn dns_cold_miss_singleflight_and_empty_types_override() {
     })
     .unwrap();
 
-    // dns_empty_types: SVCB(64) / HTTPS(65) return NOERROR empty reply without hitting upstream.
     let q_https = build_dns_query(0x1234, &[("example.com.", 65)], true, true);
     let r_https = engine.resolve_dns(&q_https, None).await.unwrap();
     let p_https = parse_dns_message(&r_https).unwrap();
@@ -1108,7 +1061,6 @@ async fn dns_cold_miss_singleflight_and_empty_types_override() {
     assert_eq!(p_https.header.rcode, DNS_RCODE_NOERROR);
     assert!(p_https.answers.is_empty() && p_https.additionals.is_empty());
 
-    // Mixed question [A(1), HTTPS(65)] -> FORMERR, still zero upstream hit!
     let q_mix = build_dns_query(
         0x1235,
         &[("example.com.", DNS_TYPE_A), ("example.com.", 65)],
@@ -1122,7 +1074,6 @@ async fn dns_cold_miss_singleflight_and_empty_types_override() {
     );
     assert_eq!(dns_hits.load(Ordering::Relaxed), 0);
 
-    // Cold-miss singleflight: 10 concurrent identical cold queries -> EXACTLY 1 upstream call!
     let mut handles = Vec::new();
     for i in 0..10u16 {
         let eng = Arc::clone(&engine);
@@ -1172,14 +1123,11 @@ fn dns_lru_evicts_oldest_without_clearing_and_clamps_ttl() {
 
     insert("a.example.", 1, 9999, 1_000);
     insert("b.example.", 2, 120, 1_000);
-    // Touch a.example so b.example is LRU.
     let (ra, stale) = get("a.example.", 10, 1_000).unwrap();
     assert!(!stale);
-    // TTL clamped to maxFresh (10m = 600s).
     let pa = parse_dns_message(&ra).unwrap();
     assert_eq!(pa.answers[0].ttl, 600);
 
-    // Inserting c.example must evict ONLY b.example (NOT clear() the whole cache!).
     insert("c.example.", 3, 120, 1_000);
     assert_eq!(cache.len(), 2);
     assert!(
@@ -1192,12 +1140,10 @@ fn dns_lru_evicts_oldest_without_clearing_and_clamps_ttl() {
     );
     assert!(get("c.example.", 13, 1_000).is_some());
 
-    // Stale-while-revalidate past 600s returns stale=true with TTL=30.
     let (rs, is_stale) = get("a.example.", 14, 1_000 + 601_000).unwrap();
     assert!(is_stale);
     assert_eq!(parse_dns_message(&rs).unwrap().answers[0].ttl, 30);
 
-    // Negative SOA entry clamped to 60s and never served stale.
     let qn = build_dns_query(20, &[("nope.example.", DNS_TYPE_A)], false, false);
     let (pn, kn) = proxy_core::dns::extract_query_key(&qn).unwrap();
     let rn = build_dns_nxdomain_soa(20, "nope.example.", 300, 180);
@@ -1265,7 +1211,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     )
     .await;
 
-    // domain_forward + shared routes is now allowed because DomainTable is per-exit!
     let engine = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         domain_forward: true,
@@ -1292,18 +1237,15 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     let exit_a = engine.snapshot().exits.get("exit-a").unwrap().clone();
     let exit_b = engine.snapshot().exits.get("exit-b").unwrap().clone();
 
-    // Exit A observes CNAME -> shared_cdn_ip for alpha.example.com.
     exit_a.domain_table.observe(
         &build_dns_cname_a_reply(1, "alpha.example.com.", "edge.cdn.net.", shared_cdn_ip, 300),
         now,
     );
-    // Exit B observes DIFFERENT name beta.example.com -> same shared_cdn_ip!
     exit_b.domain_table.observe(
         &build_dns_a_reply(2, "beta.example.com.", shared_cdn_ip, 300),
         now,
     );
 
-    // 1. Unique IP fast-path: both forward cleanly with their own exit's hostname (no cross-exit pollution).
     let (mut ca, sa) = tcp_pair().await;
     let eng1 = Arc::clone(&engine);
     let ta = tokio::spawn(async move {
@@ -1336,12 +1278,10 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     let _ = tb.await.unwrap();
     assert_eq!(seen_b.lock().as_slice(), &["beta.example.com:80"]);
 
-    // 2. Add a SECOND hostname for the same IP inside Exit A -> ambiguous shared IP!
     exit_a.domain_table.observe(
         &build_dns_a_reply(3, "gamma.example.com.", shared_cdn_ip, 300),
         now,
     );
-    // Direct DomainTable::rewrite still refuses to guess without client bytes.
     assert_eq!(
         exit_a
             .domain_table
@@ -1351,8 +1291,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
         "ambiguous_domain"
     );
 
-    // 2a. TLS ClientHello with observed SNI `gamma.example.com` on port 443:
-    //     recovers exact hostname AND replays the full ClientHello bytes without RST.
     seen_a.lock().clear();
     let hello = build_test_tls_client_hello(Some("gamma.example.com"));
     let (mut c_tls, s_tls) = tcp_pair().await;
@@ -1377,7 +1315,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     t_tls.await.unwrap().unwrap();
     assert_eq!(seen_a.lock().as_slice(), &["gamma.example.com:443"]);
 
-    // 2b. Plaintext HTTP/1.1 Host header on port 80 recovers `alpha.example.com`.
     seen_a.lock().clear();
     let http_req = b"GET /ok HTTP/1.1\r\nHost: alpha.example.com:80\r\n\r\n";
     let (mut c_http, s_http) = tcp_pair().await;
@@ -1399,7 +1336,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     t_http.await.unwrap().unwrap();
     assert_eq!(seen_a.lock().as_slice(), &["alpha.example.com:80"]);
 
-    // 2c. TLS ClientHello WITHOUT SNI falls back cleanly to literal IP (no RST).
     seen_a.lock().clear();
     let no_sni_hello = build_test_tls_client_hello(None);
     let (mut c_nosni, s_nosni) = tcp_pair().await;
@@ -1421,7 +1357,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     t_nosni.await.unwrap().unwrap();
     assert_eq!(seen_a.lock().as_slice(), &["203.0.113.50:443"]);
 
-    // 2d. Non-TLS/non-HTTP payload falls back cleanly to literal IP (no RST).
     seen_a.lock().clear();
     let raw_payload = b"raw-tcp-banner";
     let (mut c_raw, s_raw) = tcp_pair().await;
@@ -1443,7 +1378,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     t_raw.await.unwrap().unwrap();
     assert_eq!(seen_a.lock().as_slice(), &["203.0.113.50:443"]);
 
-    // 2e. Spoofed / unobserved / loopback SNI MUST NOT be forwarded as hostname; falls back to literal IP.
     for bad_sni in ["localhost", "evil.internal"] {
         seen_a.lock().clear();
         let spoof_hello = build_test_tls_client_hello(Some(bad_sni));
@@ -1471,7 +1405,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
         );
     }
 
-    // 2f. CRAG OAuth KIN-BLOCK\n banner on TCP/443 is STILL blocked fail-closed without dialing!
     let hits_before_block = hits_a.load(Ordering::Relaxed);
     let (mut c_blk, s_blk) = tcp_pair().await;
     c_blk.write_all(OAUTH_BLOCK_BANNER).await.unwrap();
@@ -1491,7 +1424,6 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls
     assert_eq!(snap.tcp_ambiguous_domain_sni_recovered, 2);
     assert_eq!(snap.tcp_ambiguous_domain_literal_fallback, 4);
 
-    // Bounded LRU check on DomainTable directly.
     let dt = DomainTable::new(2);
     dt.observe(
         &build_dns_a_reply(1, "d1.test.", Ipv4Addr::new(198, 51, 100, 1), 60),
@@ -1518,7 +1450,6 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
         Arc::clone(&hits_good),
     )
     .await;
-    // Closed port as primary DNS upstream -> forces fallback to good_dns and sticks!
     let (_held, dead_dns) = refusing_port();
 
     let socks = spawn_mock_socks5(None, Arc::new(AtomicUsize::new(0)), None, None).await;
@@ -1536,7 +1467,6 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
     let udp_addr = dp.addrs.dns_udp.unwrap();
     let tcp_addr = dp.addrs.dns_tcp.unwrap();
 
-    // UDP query falls back to good_dns and flips preferred upstream index to 1.
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let q1 = build_dns_query(0x7001, &[("one.example.", DNS_TYPE_A)], false, false);
     sock.send_to(&q1, udp_addr).await.unwrap();
@@ -1552,7 +1482,6 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
     let def_exit = engine.snapshot().default_exit.clone().unwrap();
     assert_eq!(def_exit.preferred_upstream.load(Ordering::Relaxed), 1);
 
-    // TCP DNS: two sequential queries on the SAME TCP connection.
     let mut tc = TcpStream::connect(tcp_addr).await.unwrap();
     for qid in [0x7002u16, 0x7003u16] {
         let q = build_dns_query(qid, &[("two.example.", DNS_TYPE_A)], false, false);
@@ -1568,7 +1497,6 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
     }
     drop(tc);
 
-    // All upstreams down -> UDP returns SERVFAIL cleanly.
     engine
         .apply_full_config(Config {
             listen_tcp: "127.0.0.1:0".to_owned(),
@@ -1594,8 +1522,6 @@ async fn dns_udp_and_pipelined_tcp_listeners_fallback_and_servfail() {
     assert_eq!(dp.shutdown_and_drain(Duration::from_secs(2)).await, 0);
 }
 
-// ---------- 6. 6-state FSM, MANUALLY_DISABLED, boot_grace, FleetCircuitBreaker, prober ----------
-
 #[test]
 fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
     let cfg = FsmConfig {
@@ -1605,7 +1531,6 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
         quarantine_threshold: 4,
         cooldown_base_ms: 10_000,
         cooldown_max_ms: 60_000,
-        // Sticky quarantine for this walk-through; the timed recheck has its own test below.
         quarantine_recheck_ms: 0,
         fleet_window_ms: 60_000,
         fleet_threshold_pct: 25,
@@ -1614,21 +1539,17 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
     let fsm = ExitFsm::new(1_000, cfg.clone(), false, false);
     assert_eq!(fsm.snapshot().health, ExitHealthState::Unknown);
 
-    // During boot_grace, Timeout does NOT escalate state.
     fsm.record_failure(10_000, FailureKind::Timeout, "dial timed out", false);
     fsm.record_failure(20_000, FailureKind::Timeout, "dial timed out", false);
     assert_eq!(fsm.snapshot().health, ExitHealthState::Unknown);
     assert!(fsm.check_admissible(20_000).is_ok());
 
-    // Transport error is NOT exempt during boot_grace!
     fsm.record_failure(25_000, FailureKind::Transport, "conn refused", false);
     assert_eq!(fsm.snapshot().health, ExitHealthState::Degraded);
 
-    // Success -> HEALTHY.
     fsm.record_success(30_000, false);
     assert_eq!(fsm.snapshot().health, ExitHealthState::Healthy);
 
-    // Past boot_grace, Timeout escalates: DEGRADED -> COOLDOWN -> HALF_OPEN -> COOLDOWN -> QUARANTINED.
     fsm.record_failure(70_000, FailureKind::Timeout, "t1", false);
     assert_eq!(fsm.snapshot().health, ExitHealthState::Degraded);
     fsm.record_failure(71_000, FailureKind::Timeout, "t2", false);
@@ -1637,10 +1558,8 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
         ExitHealthState::Cooldown { .. }
     ));
     assert_eq!(fsm.check_admissible(75_000), Err("cooldown"));
-    // Cooldown expires -> HALF_OPEN.
     assert!(fsm.check_admissible(82_000).is_ok());
     assert_eq!(fsm.snapshot().health, ExitHealthState::HalfOpen);
-    // Failure in HALF_OPEN -> back to COOLDOWN, then QUARANTINED at threshold 4.
     fsm.record_failure(82_500, FailureKind::Timeout, "t3", false);
     assert!(matches!(
         fsm.snapshot().health,
@@ -1655,7 +1574,6 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
     ));
     assert_eq!(fsm.check_admissible(999_999), Err("quarantined"));
 
-    // Immediate quarantine on AuthFailed (407) & TlsVerifyFailed (MITM) even during boot_grace.
     let f407 = ExitFsm::new(0, cfg.clone(), false, false);
     f407.record_failure(1_000, FailureKind::AuthFailed, "407", false);
     assert_eq!(
@@ -1673,7 +1591,6 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
         }
     );
 
-    // MANUALLY_DISABLED clears last_error = None and NEVER auto-resurrects!
     ftls.manual_disable(2_000);
     let snap = ftls.snapshot();
     assert_eq!(snap.health, ExitHealthState::ManuallyDisabled);
@@ -1687,11 +1604,9 @@ fn fsm_six_states_boot_grace_and_manually_disabled_never_resurrects() {
     );
     assert_eq!(ftls.check_admissible(5_000), Err("manually_disabled"));
 
-    // Only explicit manual_enable leaves MANUALLY_DISABLED.
     ftls.manual_enable(6_000);
     assert_eq!(ftls.snapshot().health, ExitHealthState::Unknown);
 
-    // Orthogonal policy_blocked rejects even while HEALTHY.
     ftls.record_success(7_000, false);
     ftls.set_policy_blocked(true);
     assert_eq!(ftls.check_admissible(8_000), Err("policy_blocked"));
@@ -1706,7 +1621,6 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
         quarantine_recheck_ms: 60_000,
         ..Default::default()
     };
-    // Upstream outage: the exit trips into QUARANTINED.
     let fsm = ExitFsm::new(0, cfg.clone(), false, false);
     fsm.record_failure(1_000, FailureKind::Transport, "conn refused", false);
     fsm.record_failure(2_000, FailureKind::Transport, "conn refused", false);
@@ -1717,14 +1631,12 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
         }
     );
 
-    // Before the wait: traffic and the active prober are both turned away.
     assert_eq!(fsm.check_admissible(61_999), Err("quarantined"));
     assert_eq!(
         fsm.try_claim_active_probe(61_999, 0),
         ProbeEligibility::Skip("quarantined")
     );
 
-    // After the wait: exactly one trial goes through as HALF_OPEN.
     assert_eq!(
         fsm.check_admissible(62_000),
         Ok(AdmissionPermit {
@@ -1734,7 +1646,6 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
     assert_eq!(fsm.snapshot().health, ExitHealthState::HalfOpen);
     assert_eq!(fsm.check_admissible(62_001), Err("half_open_busy"));
 
-    // Upstream still down: the trial fails, the exit is quarantined again and the wait restarts.
     fsm.record_failure(62_500, FailureKind::Timeout, "still down", false);
     assert_eq!(
         fsm.snapshot().health,
@@ -1744,7 +1655,6 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
     );
     assert_eq!(fsm.check_admissible(122_499), Err("quarantined"));
 
-    // Upstream back: the next trial (here the active prober) passes and the exit is HEALTHY.
     assert_eq!(
         fsm.try_claim_active_probe(122_500, 0),
         ProbeEligibility::Proceed {
@@ -1761,7 +1671,6 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
         })
     );
 
-    // 407 and TLS-verify (suspected MITM) quarantines still need an operator.
     for kind in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
         let f = ExitFsm::new(0, cfg.clone(), false, false);
         f.record_failure(1_000, kind, "operator needed", false);
@@ -1772,7 +1681,6 @@ fn fsm_network_quarantine_gets_timed_half_open_trial_auth_and_tls_stay_sticky() 
         );
     }
 
-    // quarantine_recheck_ms = 0 keeps the old sticky behaviour.
     let sticky = ExitFsm::new(
         0,
         FsmConfig {
@@ -1795,7 +1703,6 @@ fn late_network_failure_cannot_make_auth_or_tls_quarantine_retryable() {
     };
     for reason in [FailureKind::AuthFailed, FailureKind::TlsVerifyFailed] {
         let fsm = ExitFsm::new(0, cfg.clone(), false, false);
-        // Both requests passed admission before the first one quarantined the exit.
         fsm.check_admissible(1).unwrap();
         fsm.check_admissible(2).unwrap();
         fsm.record_failure(3, reason, "operator needed", false);
@@ -1843,7 +1750,6 @@ fn fleet_circuit_breaker_freezes_automatic_quarantine() {
     )
     .unwrap();
 
-    // 1 of 4 exits failing == 25% -> trips HOST_EGRESS_SUSPECT and suppresses QUARANTINED!
     let ex1 = engine.snapshot().exits.get("ex-1").unwrap().clone();
     engine.record_exit_failure(&ex1, FailureKind::AuthFailed, "407 during host flap");
     assert!(engine.health().fleet.host_egress_suspect);
@@ -1860,12 +1766,10 @@ fn fleet_circuit_breaker_freezes_automatic_quarantine() {
         1
     );
 
-    // Advance past 60s window -> fleet circuit breaker clears cleanly.
     clock.advance(Duration::from_secs(61));
     let status = engine.fleet.status(clock.now_ms(), 4);
     assert!(!status.host_egress_suspect);
 
-    // Direct FleetCircuitBreaker below threshold test (1 of 5 = 20% < 25%).
     let fcb = FleetCircuitBreaker::new(&FsmConfig {
         fleet_window_ms: 60_000,
         fleet_threshold_pct: 25,
@@ -1929,7 +1833,6 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
     )
     .unwrap();
 
-    // Mark l4-exit passively fresh at t=100_000 -> active probe must be skipped!
     let l4 = engine.snapshot().exits.get("l4-exit").unwrap().clone();
     engine.record_exit_success(&l4, false);
     let s1 = run_probe_pass(&engine, ProbeRequest::default()).await;
@@ -1945,7 +1848,6 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
         1
     );
 
-    // disabled-exit is skipped and remains MANUALLY_DISABLED even with force=true!
     let dis_res = s1
         .results
         .iter()
@@ -1954,7 +1856,6 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
     assert!(dis_res.skipped);
     assert_eq!(dis_res.health_after, "MANUALLY_DISABLED");
 
-    // tls-lazy-exit connects to plaintext echo server -> L4 passes, mandatory TLS handshake FAILS!
     let tls_res = s1
         .results
         .iter()
@@ -1966,7 +1867,6 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
         "mandatory TLS probe must fail against non-TLS lazy forwarder"
     );
 
-    // Advance past probe_interval -> l4-exit is actively probed and succeeds.
     clock.advance(Duration::from_secs(61));
     let s2 = run_probe_pass(
         &engine,
@@ -2000,10 +1900,6 @@ async fn passive_first_and_tls_tiered_prober_respects_manually_disabled() {
 
 #[tokio::test]
 async fn quarantined_exit_resolves_dns_again_after_upstream_recovers_without_probes() {
-    // Shared helper shape (more than one exit; a sole exit is covered by the `sole_exit_*`
-    // tests): no control port, active probing off. One exit's upstream went down long
-    // enough to quarantine it and is now back. Before the timed trial existed, every DNS
-    // query and connection kept failing with `exit_unavailable … quarantined` until restart.
     let dns_hits = Arc::new(AtomicUsize::new(0));
     let dns_srv = spawn_mock_dns_tcp(
         Ipv4Addr::new(198, 51, 100, 45),
@@ -2073,7 +1969,6 @@ async fn quarantined_exit_resolves_dns_again_after_upstream_recovers_without_pro
     assert_eq!(dns_hits.load(Ordering::Relaxed), 1);
     assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
 
-    // EDNS padding bypasses the cache and cold-miss singleflight path.
     engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
     engine.record_exit_failure(&exit, FailureKind::Transport, "upstream down");
     clock.advance(Duration::from_secs(61));
@@ -2084,8 +1979,6 @@ async fn quarantined_exit_resolves_dns_again_after_upstream_recovers_without_pro
     assert_eq!(dns_hits.load(Ordering::Relaxed), 2);
     assert_eq!(exit.fsm.snapshot().health, ExitHealthState::Healthy);
 }
-
-// ---------- 7. Atomic 0600 snapshot recovery + offline_renew_only ----------
 
 #[test]
 fn snapshot_0600_restore_and_offline_renew_only() {
@@ -2128,7 +2021,6 @@ fn snapshot_0600_restore_and_offline_renew_only() {
     assert_eq!(raw.config_epoch, 5);
     assert_eq!(raw.lease_epoch, 10);
 
-    // Restore from snapshot -> restored_from_snapshot == true.
     let restored = ProxyEngine::from_snapshot_file(&snap_path, EngineOptions::default()).unwrap();
     assert!(restored.snapshot().restored_from_snapshot);
     assert!(
@@ -2138,7 +2030,6 @@ fn snapshot_0600_restore_and_offline_renew_only() {
             .is_ok()
     );
 
-    // Without authoritative_sync, inserting a brand-new route is REFUSED (`OfflineRenewOnly`).
     let new_route_err = restored
         .apply_delta(RouteDeltaRequest {
             config_epoch: 5,
@@ -2154,7 +2045,6 @@ fn snapshot_0600_restore_and_offline_renew_only() {
         .unwrap_err();
     assert!(matches!(new_route_err, ProxyError::OfflineRenewOnly(_)));
 
-    // Renewing an EXISTING route while offline succeeds.
     restored
         .apply_delta(RouteDeltaRequest {
             config_epoch: 5,
@@ -2171,7 +2061,6 @@ fn snapshot_0600_restore_and_offline_renew_only() {
         })
         .unwrap();
 
-    // Authoritative sync lifts offline_renew_only and permits adding/removing routes.
     let r = restored
         .apply_delta(RouteDeltaRequest {
             config_epoch: 6,
@@ -2195,8 +2084,6 @@ fn snapshot_0600_restore_and_offline_renew_only() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-// ---------- 8. Explicit SOCKS5 + HTTP/1.1 CONNECT listeners ----------
 
 #[tokio::test]
 async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() {
@@ -2246,7 +2133,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     let ex_socks = dp.addrs.explicit_socks.unwrap();
     let ex_http = dp.addrs.explicit_http.unwrap();
 
-    // Explicit SOCKS5 routes acct-alpha -> up_a ONLY with matching per-route password.
     let ds = ProxyDialer::new(
         &format!("socks5h://acct-alpha:alpha-only-pw@{ex_socks}"),
         Duration::from_secs(2),
@@ -2262,7 +2148,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     drop(ts);
     assert_eq!(hits_a.load(Ordering::Relaxed), 1);
 
-    // Wrong password (even shared password when per-route password is set) rejected fail-closed.
     let ds_wrong = ProxyDialer::new(
         &format!("socks5h://acct-alpha:wrong-pw@{ex_socks}"),
         Duration::from_secs(2),
@@ -2278,7 +2163,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
             .is_auth_failure()
     );
 
-    // Bare `proxy_id` ("px-a") MUST NOT bypass `by_key` / `policy_blocked` / `entity_sem`!
     let ds_bypass = ProxyDialer::new(
         &format!("socks5h://px-a:shared-pw-999@{ex_socks}"),
         Duration::from_secs(2),
@@ -2294,7 +2178,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     );
     assert!(engine.snapshot().route_for_key(Some("px-a")).is_err());
 
-    // Explicit SOCKS5 without auth in multi-route mode fails closed.
     let ds_anon = ProxyDialer::new(
         &format!("socks5h://{ex_socks}"),
         Duration::from_secs(2),
@@ -2304,7 +2187,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     .unwrap();
     assert!(ds_anon.dial("api.openai.com:80", None, None).await.is_err());
 
-    // Explicit HTTP CONNECT routes acct-beta -> up_b using shared password.
     let dh = ProxyDialer::new(
         &format!("http://acct-beta:shared-pw-999@{ex_http}"),
         Duration::from_secs(2),
@@ -2320,7 +2202,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     drop(th);
     assert_eq!(hits_b.load(Ordering::Relaxed), 1);
 
-    // Wrong password on explicit HTTP CONNECT returns 407 (AuthFailed).
     let dh_wrong = ProxyDialer::new(
         &format!("http://acct-beta:WRONG@{ex_http}"),
         Duration::from_secs(2),
@@ -2336,7 +2217,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
             .is_auth_failure()
     );
 
-    // Explicit HTTP CONNECT without auth returns 407 (AuthFailed).
     let dh_anon = ProxyDialer::new(
         &format!("http://{ex_http}"),
         Duration::from_secs(2),
@@ -2352,7 +2232,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
             .is_auth_failure()
     );
 
-    // Explicit HTTP CONNECT with unknown route_key returns 403.
     let dh_unk = ProxyDialer::new(
         &format!("http://no-such:shared-pw-999@{ex_http}"),
         Duration::from_secs(2),
@@ -2362,7 +2241,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     .unwrap();
     assert!(dh_unk.dial("api.openai.com:80", None, None).await.is_err());
 
-    // Policy-blocked route rejected even with valid password.
     let dh_blk = ProxyDialer::new(
         &format!("http://acct-blocked:shared-pw-999@{ex_http}"),
         Duration::from_secs(2),
@@ -2372,7 +2250,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     .unwrap();
     assert!(dh_blk.dial("api.openai.com:80", None, None).await.is_err());
 
-    // Multi-route engine with NO explicit password configured MUST fail closed.
     let eng_nopw = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         routes: vec![Route {
@@ -2393,7 +2270,6 @@ async fn explicit_socks5_and_http_connect_route_by_entity_key_and_fail_closed() 
     assert_eq!(dp.shutdown_and_drain(Duration::from_secs(2)).await, 0);
 }
 
-// Disposable loopback-only test CA (CA:TRUE) + leaf certificate (CA:FALSE, SAN=localhost,127.0.0.1).
 const TEST_CA_DER: &[u8] = &[
     0x30, 0x82, 0x01, 0x9d, 0x30, 0x82, 0x01, 0x43, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x25,
     0x36, 0xa5, 0x5e, 0xa3, 0x85, 0x69, 0xbe, 0xa0, 0xc0, 0xa9, 0xac, 0x01, 0xc1, 0x7b, 0xb5, 0x8d,
@@ -2551,7 +2427,6 @@ async fn doh_https_via_proxy_refuses_plaintext_redirect_and_tls_mitm_never_downg
     let socks = spawn_mock_socks5(None, Arc::clone(&socks_hits), None, None).await;
     let q = build_dns_query(0x6101, &[("doh.example.com.", DNS_TYPE_A)], false, false);
 
-    // 1. Plaintext `http://` initial DoH upstream MUST be refused fail-closed.
     let eng_plain = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         proxy_url: format!("socks5h://{socks}"),
@@ -2567,7 +2442,6 @@ async fn doh_https_via_proxy_refuses_plaintext_redirect_and_tls_mitm_never_downg
     );
     assert_eq!(socks_hits.load(Ordering::Relaxed), 0);
 
-    // 2. Trusted `https://` DoH over proxy tunnel succeeds.
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls_pki_types::CertificateDer::from(TEST_CA_DER.to_vec()))
@@ -2592,7 +2466,6 @@ async fn doh_https_via_proxy_refuses_plaintext_redirect_and_tls_mitm_never_downg
     assert_eq!(p.answers.len(), 1);
     assert_eq!(socks_hits.load(Ordering::Relaxed), 1);
 
-    // 3. HTTPS -> HTTP redirect downgrade MUST be refused fail-closed.
     let eng_redir = ProxyEngine::with_options(
         Config {
             listen_tcp: "127.0.0.1:0".to_owned(),
@@ -2613,8 +2486,6 @@ async fn doh_https_via_proxy_refuses_plaintext_redirect_and_tls_mitm_never_downg
         "expected non-HTTPS redirect refusal, got {redir_err}"
     );
 
-    // 4. [MAJOR #4] Untrusted cert (`TlsVerifyFailed` / MITM) MUST abort immediately without
-    //    falling back to plaintext DNS-over-TCP, AND quarantine exit even under `fleet_suspect`!
     let tcp_fallback_hits = Arc::new(AtomicUsize::new(0));
     let good_tcp_dns = spawn_mock_dns_tcp(
         Ipv4Addr::new(203, 0, 113, 123),
@@ -2676,7 +2547,6 @@ async fn socks5_ipv6_atyp_and_concurrency_backpressure_and_global_dns_cap() {
     )
     .await;
 
-    // SOCKS5 ATYP 0x04 IPv6 framing.
     let dialer = ProxyDialer::new(
         &format!("socks5h://{socks}"),
         Duration::from_secs(2),
@@ -2692,7 +2562,6 @@ async fn socks5_ipv6_atyp_and_concurrency_backpressure_and_global_dns_cap() {
     drop(t);
     assert_eq!(seen.lock().as_slice(), &["[2001:db8::1]:443"]);
 
-    // Per-exit concurrency backpressure (max_conns_per_exit = 1).
     let engine = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         proxy_url: format!("socks5h://{socks}"),
@@ -2728,7 +2597,6 @@ async fn socks5_ipv6_atyp_and_concurrency_backpressure_and_global_dns_cap() {
     drop(c1);
     let _ = h1.await.unwrap();
 
-    // Node-global DNS cache cap across two separate exits.
     let global = Arc::new(AtomicUsize::new(0));
     let cache1 = DnsCache::new(10, Arc::clone(&global), 2);
     let cache2 = DnsCache::new(10, Arc::clone(&global), 2);
@@ -2751,14 +2619,11 @@ async fn socks5_ipv6_atyp_and_concurrency_backpressure_and_global_dns_cap() {
     );
 }
 
-// ---------- 9. Red-team audit regressions (#25 Major #1–#7 & Minor) ----------
-
 #[test]
 fn active_exit_count_o1_and_transactional_reload_rollback_on_error() {
     let dir = std::env::temp_dir().join(format!("kin-proxy-tx-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // Point snapshot_path at an existing directory so rename() fails deterministically.
     let unwritable_snap = dir.join("is_a_dir");
     std::fs::create_dir_all(&unwritable_snap).unwrap();
 
@@ -2789,7 +2654,6 @@ fn active_exit_count_o1_and_transactional_reload_rollback_on_error() {
     )
     .unwrap();
 
-    // M1: O(1) active_exit_count tracks disable/enable/policy_blocked idempotently.
     assert_eq!(engine.snapshot().active_exit_count(), 2);
     engine.disable_exit("px-1").unwrap();
     assert_eq!(engine.snapshot().active_exit_count(), 1);
@@ -2802,7 +2666,6 @@ fn active_exit_count_o1_and_transactional_reload_rollback_on_error() {
     engine.set_exit_policy_blocked("px-2", false).unwrap();
     assert_eq!(engine.snapshot().active_exit_count(), 2);
 
-    // M2a: Failed reload due to duplicate vm_ip on routes[1] MUST NOT mutate live px-1!
     let px1 = engine.snapshot().exits.get("px-1").unwrap().clone();
     assert!(!px1.fsm.is_manually_disabled());
     assert!(!px1.tls_probe_required.load(Ordering::Relaxed));
@@ -2838,7 +2701,6 @@ fn active_exit_count_o1_and_transactional_reload_rollback_on_error() {
     assert_eq!(px1.upstreams.load().as_slice(), &["1.1.1.1:53"]);
     assert_eq!(engine.snapshot().active_exit_count(), 2);
 
-    // M2b: Failed reload due to snapshot persist error MUST NOT mutate live px-1 either!
     let valid_cfg_bad_disk = Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         dns_upstream: "8.8.4.4:53".to_owned(),
@@ -2862,7 +2724,6 @@ fn active_exit_count_o1_and_transactional_reload_rollback_on_error() {
 
 #[test]
 fn half_open_single_flight_and_delta_lease_epoch_zero_fencing() {
-    // M6: HALF_OPEN allows strictly ONE concurrent trial; others get `half_open_busy`.
     let cfg = FsmConfig {
         boot_grace_ms: 0,
         degraded_threshold: 1,
@@ -2888,7 +2749,6 @@ fn half_open_single_flight_and_delta_lease_epoch_zero_fencing() {
         Err("half_open_busy"),
         "concurrent stampede must be blocked while HALF_OPEN probe is in flight"
     );
-    // Releasing early ticket permits next trial cleanly (no permanent wedge).
     fsm.release_half_open_ticket();
     let p2 = fsm
         .check_admissible(12_002)
@@ -2898,7 +2758,6 @@ fn half_open_single_flight_and_delta_lease_epoch_zero_fencing() {
     assert_eq!(fsm.snapshot().health, ExitHealthState::Healthy);
     assert!(!fsm.snapshot().half_open_probe_in_flight);
 
-    // M7: delta with omitted `lease_epoch == 0` MUST be rejected when fenced (> 0).
     let engine = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         config_epoch: 1,
@@ -2912,7 +2771,6 @@ fn half_open_single_flight_and_delta_lease_epoch_zero_fencing() {
         ..Default::default()
     })
     .unwrap();
-    // Upsert with lease_epoch = 0 -> StaleEpoch!
     let err_up = engine
         .apply_delta(RouteDeltaRequest {
             config_epoch: 1,
@@ -2931,7 +2789,6 @@ fn half_open_single_flight_and_delta_lease_epoch_zero_fencing() {
         matches!(err_up, ProxyError::StaleEpoch(_)),
         "got {err_up:?}"
     );
-    // Remove with lease_epoch = 0 -> StaleEpoch!
     let err_rm = engine
         .apply_delta(RouteDeltaRequest {
             config_epoch: 1,
@@ -2950,7 +2807,6 @@ fn half_open_single_flight_and_delta_lease_epoch_zero_fencing() {
         "got {err_rm:?}"
     );
 
-    // Also when top-level lease_epoch is 0 but the individual route has lease_epoch = 7.
     let eng_route_fence = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         lease_epoch: 0,
@@ -3006,8 +2862,6 @@ async fn explicit_http_connect_fragmented_kin_block_blocked_both_pipelined_and_p
     let http_addr = dp.addrs.explicit_http.unwrap();
     let auth_hdr = BASE64_STD.encode(b"c1:pw123");
 
-    // Case A: Pipelined fragmented prefix `"KIN-"` in same packet as CONNECT, then `"BLOCK\n"`.
-    // Must be caught BEFORE dialing upstream (`hits == 0`)!
     let mut c1 = TcpStream::connect(http_addr).await.unwrap();
     let req1 = format!(
         "CONNECT 203.0.113.10:443 HTTP/1.1\r\nHost: 203.0.113.10:443\r\nProxy-Authorization: Basic {auth_hdr}\r\n\r\nKIN-"
@@ -3028,8 +2882,6 @@ async fn explicit_http_connect_fragmented_kin_block_blocked_both_pipelined_and_p
         "pipelined fragmented KIN-BLOCK must never dial upstream"
     );
 
-    // Case B: Non-pipelined fragmented `"KIN-"` then `"BLOCK\n"` after `200 Connection Established`.
-    // Must close immediately without echoing/forwarding any byte upstream!
     let mut c2 = TcpStream::connect(http_addr).await.unwrap();
     let req2 = format!(
         "CONNECT 203.0.113.10:443 HTTP/1.1\r\nHost: 203.0.113.10:443\r\nProxy-Authorization: Basic {auth_hdr}\r\n\r\n"
@@ -3054,7 +2906,6 @@ async fn explicit_http_connect_fragmented_kin_block_blocked_both_pipelined_and_p
 
 #[tokio::test]
 async fn minor_guards_debug_redaction_bind_family_udp_tc_and_socks_auth_ver() {
-    // 1. Custom Debug redaction hides passwords across ParsedProxyUrl, Route, Config.
     let parsed = ParsedProxyUrl::parse("socks5h://u:TOPSECRET99@198.51.100.1:1080").unwrap();
     assert!(!format!("{parsed:?}").contains("TOPSECRET99"));
     let cfg = Config {
@@ -3078,7 +2929,6 @@ async fn minor_guards_debug_redaction_bind_family_udp_tc_and_socks_auth_ver() {
         assert!(!dbg.contains(secret), "Debug leaked secret {secret}: {dbg}");
     }
 
-    // 2. bind_source_ip address-family mismatch fails closed (never falls back to default IP).
     let d_mismatch = ProxyDialer::new(
         "socks5h://[::1]:1080",
         Duration::from_secs(1),
@@ -3092,7 +2942,6 @@ async fn minor_guards_debug_redaction_bind_family_udp_tc_and_socks_auth_ver() {
         .unwrap_err();
     assert!(merr.to_string().contains("address family"), "got {merr}");
 
-    // 3. UDP DNS truncation sets TC=1 when reply exceeds 512B / EDNS OPT rclass.
     let q_plain = build_dns_query(0x4444, &[("big.example.com.", DNS_TYPE_A)], false, false);
     assert_eq!(proxy_core::udp_max_payload_size(&q_plain), 512);
     let q_edns = build_dns_query(0x4445, &[("big.example.com.", DNS_TYPE_A)], false, true);
@@ -3106,7 +2955,6 @@ async fn minor_guards_debug_redaction_bind_family_udp_tc_and_socks_auth_ver() {
     assert!(tp.header.tc, "TC bit must be set on truncated UDP reply");
     assert_eq!(tp.header.ancount, 0);
 
-    // 4. SOCKS5 RFC 1929 auth rejects invalid reply version (!= 0x01).
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bad_ver_addr = ln.local_addr().unwrap();
     tokio::spawn(async move {
@@ -3132,13 +2980,11 @@ async fn minor_guards_debug_redaction_bind_family_udp_tc_and_socks_auth_ver() {
         .unwrap_err();
     assert!(verr.to_string().contains("RFC 1929"), "got {verr}");
 
-    // 5. Monotonic SystemClock never goes backwards.
     let sc = proxy_core::SystemClock;
     let t1 = sc.now_ms();
     let t2 = sc.now_ms();
     assert!(t2 >= t1);
 
-    // 6. DomainTable lazy single-IP prune expires queried slot without touching others.
     let dt = DomainTable::new(8);
     dt.observe(
         &build_dns_a_reply(1, "old.test.", Ipv4Addr::new(198, 51, 100, 10), 5),
@@ -3229,12 +3075,8 @@ async fn probe_pass_cancel_releases_half_open_ticket_for_queued_and_unpolled_tas
         ExitHealthState::Cooldown { .. }
     ));
 
-    // Advance past cooldown so both exits transition to HALF_OPEN on probe claim.
     clock.set_ms(5_000);
 
-    // Single poll with concurrency=1:
-    // - e1 acquires HALF_OPEN ticket + the sole semaphore permit and is queued in JoinSet (unpolled).
-    // - e2 acquires HALF_OPEN ticket and parks at `sem.acquire_owned().await`.
     let mut fut = Box::pin(run_probe_pass(
         &engine,
         ProbeRequest {
@@ -3247,10 +3089,8 @@ async fn probe_pass_cancel_releases_half_open_ticket_for_queued_and_unpolled_tas
     assert_eq!(e1.fsm.check_admissible(5_000), Err("half_open_busy"));
     assert_eq!(e2.fsm.check_admissible(5_000), Err("half_open_busy"));
 
-    // Drop the probe pass future BEFORE `e2` obtains the semaphore AND BEFORE `e1` is first polled.
     drop(fut);
 
-    // e2's OwnedHalfOpenGuard MUST drop synchronously upon future cancellation.
     assert!(
         !e2.fsm.snapshot().half_open_probe_in_flight,
         "queued exit must release HALF_OPEN ticket synchronously when run_probe_pass is dropped"
@@ -3262,7 +3102,6 @@ async fn probe_pass_cancel_releases_half_open_ticket_for_queued_and_unpolled_tas
     assert!(p2.acquired_half_open);
     e2.fsm.release_half_open_ticket();
 
-    // Yield so Tokio drops the aborted, never-polled JoinSet task for e1.
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
@@ -3282,7 +3121,6 @@ async fn probe_pass_cancel_releases_half_open_ticket_for_queued_and_unpolled_tas
 
 #[tokio::test]
 async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
-    // 1. Panel `DEFAULT_CONFIG` default alignment (Rule 17 SSOT).
     let probe_def = ProbeConfig::default();
     assert!(!probe_def.enabled, "probe.enabled must default to false");
     assert_eq!(probe_def.interval_ms, 600_000);
@@ -3291,7 +3129,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
     assert_eq!(fsm_def.cooldown_threshold, 2);
     assert_eq!(fsm_def.boot_grace_ms, 600_000);
 
-    // 2. Deserialization of Node-translated panel config JSON (including single-exit fail-closed fields).
     let raw_single = r#"{
         "proxy_id": "px-panel-1",
         "proxy_url": "socks5h://127.0.0.1:1080",
@@ -3325,7 +3162,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
             .route_policy_blocked
     );
 
-    // 3. Shared `exit_id` isolation for BOTH `dns_empty_types` and `domain_forward`.
     let echo = spawn_echo_server().await;
     let dns_hits = Arc::new(AtomicUsize::new(0));
     let dns_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3350,7 +3186,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
                 let reply = if qt == DNS_TYPE_A {
                     build_dns_a_reply(parsed.header.id, qn, Ipv4Addr::new(203, 0, 113, 55), 120)
                 } else {
-                    // Build a minimal NOERROR reply with 1 synthetic RR of the queried type (64/65).
                     let mut out = Vec::new();
                     out.extend_from_slice(&parsed.header.id.to_be_bytes());
                     out.extend_from_slice(&0x8180u16.to_be_bytes());
@@ -3394,14 +3229,12 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
     )
     .await;
 
-    // Routes A, B, C share the exact same `exit_id` ("px-shared-dns").
     let ip_a = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1));
     let ip_b = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2));
     let ip_c = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 3));
     let dns_engine = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         dns_upstream: dns_addr.to_string(),
-        // Top-level blocks HTTPS (65) only; routes override independently.
         dns_empty_types: vec![65],
         domain_forward: false,
         allow_loopback_targets: true,
@@ -3426,7 +3259,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
                 vm_ip: ip_c.to_string(),
                 proxy_id: Some("px-shared-dns".to_owned()),
                 proxy_url: format!("socks5h://{socks_dns}"),
-                // None => inherits top-level domain_forward=false, dns_empty_types=[65].
                 ..Default::default()
             },
         ],
@@ -3439,7 +3271,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
         "all 3 routes share 1 ExitState"
     );
 
-    // B populates cache for HTTPS (65) on `shared.example.`; A must STILL get empty reply (evaluated BEFORE cache).
     let q_https = build_dns_query(0x5101, &[("shared.example.", 65)], false, false);
     let rb =
         parse_dns_message(&dns_engine.resolve_dns(&q_https, Some(ip_b)).await.unwrap()).unwrap();
@@ -3454,7 +3285,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
         "route A must empty HTTPS (65) even after route B warmed shared cache"
     );
 
-    // C inherits top-level [65]: HTTPS (65) empty, SVCB (64) allowed; A blocks SVCB (64).
     let rc_https =
         parse_dns_message(&dns_engine.resolve_dns(&q_https, Some(ip_c)).await.unwrap()).unwrap();
     assert_eq!(
@@ -3469,7 +3299,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
         parse_dns_message(&dns_engine.resolve_dns(&q_svcb, Some(ip_a)).await.unwrap()).unwrap();
     assert_eq!(ra_svcb.header.ancount, 0, "route A blocks SVCB (64)");
 
-    // Reverse order: A queries cold HTTPS (65) first (empty, never cached); B still gets upstream answer.
     let q_cold = build_dns_query(0x5103, &[("cold.example.", 65)], false, false);
     assert_eq!(
         parse_dns_message(&dns_engine.resolve_dns(&q_cold, Some(ip_a)).await.unwrap())
@@ -3486,8 +3315,6 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
         1
     );
 
-    // Domain-forward DNS observe isolation on shared exit:
-    // B (`domain_forward: false`) queries `other.test.` -> 203.0.113.55; must NOT populate shared domain_table.
     let q_other = build_dns_query(0x5104, &[("other.test.", DNS_TYPE_A)], false, false);
     let _ = dns_engine.resolve_dns(&q_other, Some(ip_b)).await.unwrap();
     let shared_exit = dns_engine
@@ -3501,12 +3328,10 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
         0,
         "route with domain_forward=false must not populate shared exit domain_table"
     );
-    // A (`domain_forward: true`) queries `api.test.` -> 203.0.113.55; observes cleanly without ambiguity.
     let q_api = build_dns_query(0x5105, &[("api.test.", DNS_TYPE_A)], false, false);
     let _ = dns_engine.resolve_dns(&q_api, Some(ip_a)).await.unwrap();
     assert_eq!(shared_exit.domain_table.len(), 1);
 
-    // TCP rewrite isolation on shared exit: A rewrites 203.0.113.55:80 -> api.test:80; B keeps literal IP.
     let tcp_engine = ProxyEngine::new(Config {
         listen_tcp: "127.0.0.1:0".to_owned(),
         domain_forward: false,
@@ -3648,8 +3473,6 @@ async fn default_dns_upstreams_include_domain_doh_and_fallback_when_socks5_refus
         }
     });
 
-    // Mock SOCKS5 proxy that rejects all raw IP-literal CONNECTs (ATYP 0x01/0x04 -> reply 0x05)
-    // and only forwards ATYP 0x03 domain CONNECTs to the DoH listener.
     let socks_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let socks_addr = socks_ln.local_addr().unwrap();
     let ip_refusals = Arc::new(AtomicUsize::new(0));
@@ -3765,14 +3588,9 @@ async fn default_dns_upstreams_include_domain_doh_and_fallback_when_socks5_refus
     );
 }
 
-// ---------- Sole exit: recover quickly after the upstream proxy comes back ----------
-
 const PROXY_UP: u8 = 0;
-/// Accept and close before answering (upstream down / relay mode `early eof`).
 const PROXY_DOWN: u8 = 1;
-/// HTTP 407, or SOCKS5 "no acceptable auth method".
 const PROXY_DENY: u8 = 2;
-/// Hold the handshake until `release` gets a permit, then close (blackhole).
 const PROXY_HANG: u8 = 3;
 
 struct SwitchProxy {
@@ -3796,7 +3614,6 @@ impl SwitchProxy {
     }
 }
 
-/// One proxy answering both SOCKS5 and HTTP CONNECT; a successful tunnel echoes.
 async fn spawn_switch_proxy() -> SwitchProxy {
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = SwitchProxy {
@@ -3874,7 +3691,6 @@ fn sole_engine(proxy_url: String, clock: &Arc<ManualClock>, fsm: FsmConfig) -> A
     .unwrap()
 }
 
-/// One transparent client connection; `Ok` only if bytes made it through the tunnel and back.
 async fn connect_from(engine: &Arc<ProxyEngine>, src: [u8; 4]) -> Result<(), ProxyError> {
     let (mut client, server) = tcp_pair().await;
     let engine = Arc::clone(engine);
@@ -3918,7 +3734,6 @@ async fn sole_exit_is_usable_one_second_after_outage_407_or_socks_auth_failure_e
         connect(&engine).await.unwrap();
 
         proxy.set(broken);
-        // Twenty minutes of steady traffic, enough to reach every old penalty tier.
         for _ in 0..120 {
             assert!(connect(&engine).await.is_err());
             clock.advance(Duration::from_secs(10));
@@ -3949,7 +3764,6 @@ async fn sole_exit_retries_about_once_a_second_while_down() {
     assert!(connect(&engine).await.is_err());
 
     let before = proxy.hits();
-    // 100 requests over 10 seconds of clock time.
     for _ in 0..100 {
         assert!(connect(&engine).await.is_err());
         clock.advance(Duration::from_millis(100));
@@ -3983,7 +3797,6 @@ async fn sole_exit_counts_a_concurrent_burst_once_and_ignores_late_failures() {
     assert_eq!(snap.consecutive_failures, 1, "one outage round: {snap:?}");
     assert_eq!(snap.health, ExitHealthState::Degraded);
 
-    // A request admitted before the upstream recovered fails after another one succeeded.
     let late = {
         let engine = Arc::clone(&engine);
         tokio::spawn(async move { connect(&engine).await })
@@ -4054,7 +3867,6 @@ async fn sole_exit_keeps_tls_disable_policy_and_panel_thresholds() {
     }
     assert_eq!(proxy.hits(), 0);
 
-    // Panel `max_failures` = 3 and `boot_grace_min` = 10 keep their meaning.
     let panel = sole_engine(
         url,
         &clock,
@@ -4069,7 +3881,6 @@ async fn sole_exit_keeps_tls_disable_policy_and_panel_thresholds() {
         panel.record_exit_failure(&exit, FailureKind::Timeout, "within boot grace");
     }
     assert_eq!(exit.fsm.snapshot().consecutive_failures, 0);
-    // Those timeouts pace attempts until something gets through.
     panel.record_exit_success(&exit, false);
     panel.record_exit_failure(&exit, FailureKind::Transport, "1");
     panel.record_exit_failure(&exit, FailureKind::Transport, "2");
@@ -4106,18 +3917,15 @@ async fn sole_exit_rules_follow_the_exit_count_across_reloads() {
     )
     .unwrap();
 
-    // Two exits: a 407 stays quarantined until an operator acts.
     a.set(PROXY_DENY);
     assert!(connect(&engine).await.is_err());
     a.set(PROXY_UP);
     clock.advance(Duration::from_secs(3_600));
     assert!(connect(&engine).await.is_err());
 
-    // Down to one exit: the same quarantined exit is retried and recovers.
     engine.apply_full_config(cfg(one)).unwrap();
     connect(&engine).await.unwrap();
 
-    // Sole exit in an auth cooldown, then back to two exits: the old rules apply again.
     a.set(PROXY_DENY);
     assert!(connect(&engine).await.is_err());
     assert!(connect(&engine).await.is_err());
@@ -4131,7 +3939,6 @@ async fn sole_exit_rules_follow_the_exit_count_across_reloads() {
 
 #[tokio::test]
 async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slot() {
-    // Transport failures on the DNS path are not counted, but a failed retry still spends the slot.
     let proxy = spawn_switch_proxy().await;
     let clock = Arc::new(ManualClock::new(100_000));
     let engine = sole_engine(
@@ -4151,7 +3958,6 @@ async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slo
     }
     assert_eq!(proxy.hits(), after_first);
 
-    // A cached answer does not reach the upstream, so it must not spend the retry slot.
     let dns_srv = spawn_mock_dns_tcp(
         Ipv4Addr::new(198, 51, 100, 46),
         120,
@@ -4180,15 +3986,12 @@ async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slo
     engine.record_exit_failure(&exit, FailureKind::Transport, "2");
     clock.advance(Duration::from_secs(1));
     engine.resolve_dns(&q, None).await.unwrap();
-    // Engine metrics, not the mock's hit count: a port another test just closed can be handed
-    // to this mock, and that test's queries then land here.
     assert_eq!(
         engine.metrics.dns_cache_hits.load(Ordering::Relaxed),
         1,
         "served from cache"
     );
 
-    // The retry slot is still free; a successful uncached query restores the exit.
     let mut padded = build_dns_query(0x1112, &[("example.org.", DNS_TYPE_A)], false, true);
     padded.truncate(padded.len() - 2);
     padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]);
@@ -4198,7 +4001,6 @@ async fn sole_exit_dns_traffic_is_rate_limited_and_cache_hits_keep_the_retry_slo
 
 #[tokio::test]
 async fn sole_exit_is_restored_by_a_successful_stale_dns_refresh() {
-    // A stale cache hit takes the retry slot, so its background refresh must report back.
     let dns_srv = spawn_mock_dns_tcp(
         Ipv4Addr::new(198, 51, 100, 47),
         1,
@@ -4237,7 +4039,6 @@ async fn sole_exit_is_restored_by_a_successful_stale_dns_refresh() {
     })
     .await
     .expect("successful refresh must restore the sole exit");
-    // Engine metrics for the same reason as in the cache-hit test above.
     assert_eq!(
         engine.metrics.dns_cache_stale_hits.load(Ordering::Relaxed),
         1
@@ -4248,7 +4049,6 @@ async fn sole_exit_is_restored_by_a_successful_stale_dns_refresh() {
 async fn sole_exit_paces_attempts_after_repeated_boot_grace_timeouts_without_penalising() {
     let proxy = spawn_switch_proxy().await;
     let clock = Arc::new(ManualClock::new(100_000));
-    // Default boot grace is 10 minutes and `max_failures` 2.
     let engine = ProxyEngine::with_options(
         Config {
             listen_tcp: "127.0.0.1:0".to_owned(),
@@ -4270,7 +4070,6 @@ async fn sole_exit_paces_attempts_after_repeated_boot_grace_timeouts_without_pen
             .count()
     };
 
-    // One concurrent batch of dial timeouts is one round: not paced yet.
     proxy.set(PROXY_HANG);
     let batch: Vec<_> = (0..4)
         .map(|_| {
@@ -4285,13 +4084,11 @@ async fn sole_exit_paces_attempts_after_repeated_boot_grace_timeouts_without_pen
     assert_eq!(proxy.hits(), 4);
     assert_eq!(admitted(3), 3);
 
-    // A success in between resets the count.
     proxy.set(PROXY_UP);
     connect(&engine).await.unwrap();
     engine.record_exit_failure(&exit, FailureKind::Timeout, "slow target");
     assert_eq!(admitted(3), 3);
 
-    // Second consecutive round: paced to one attempt, state and counters untouched.
     let before = exit.fsm.snapshot().health;
     engine.record_exit_failure(&exit, FailureKind::Timeout, "upstream silent");
     let snap = exit.fsm.snapshot();
@@ -4336,7 +4133,6 @@ async fn boot_grace_pacing_survives_the_end_of_grace_and_is_off_with_two_exits()
     engine.record_exit_failure(&exit, FailureKind::Timeout, "1");
     engine.record_exit_failure(&exit, FailureKind::Timeout, "2");
 
-    // Grace ends while paced: still one attempt per second, no extra penalty, nothing carried.
     clock.advance(Duration::from_secs(1));
     assert!(exit.fsm.check_admissible(clock.now_ms()).is_ok());
     assert!(exit.fsm.check_admissible(clock.now_ms()).is_err());
@@ -4401,7 +4197,6 @@ async fn sole_exit_uncached_dns_success_resets_the_boot_grace_timeout_count() {
     let exit = only_exit(&engine);
     engine.record_exit_failure(&exit, FailureKind::Timeout, "slow target");
 
-    // EDNS padding bypasses the cache and singleflight path.
     let mut padded = build_dns_query(0x1114, &[("example.com.", DNS_TYPE_A)], false, true);
     padded.truncate(padded.len() - 2);
     padded.extend_from_slice(&[0, 5, 0, 12, 0, 1, 0]);

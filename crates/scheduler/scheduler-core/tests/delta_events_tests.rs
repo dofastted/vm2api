@@ -47,12 +47,10 @@ fn dirty_delta_ring_retains_unacked_batch_on_db_write_failure() {
     assert!(d1.batch_id.is_some());
     assert_eq!(d1.sticky_upserts.len(), 1);
 
-    // Simulate DB write failure: next drain does NOT send ack_batch_id!
     let d2 = ring.drain(100, None, false);
     assert_eq!(d2.sticky_upserts.len(), 1);
     assert_eq!(d2.sticky_upserts[0].identity_id, "m1");
 
-    // Now ACK d2 -> pending becomes 0!
     let d3 = ring.drain(100, d2.batch_id, true);
     assert_eq!(d3.remaining, 0);
     assert_eq!(ring.pending_count(), 0);
@@ -67,10 +65,8 @@ fn dirty_delta_ring_ack_preserves_newer_mutation_made_during_inflight_drain() {
     let d1 = ring.drain(100, None, false);
     assert_eq!(d1.sticky_upserts.len(), 2);
 
-    // While Node is persisting d1, m1 is updated again to vm2!
     ring.record_sticky_upsert(sample_sticky("m1", "vm2", 2));
 
-    // ACK d1: m2 is removed, but m1 MUST remain with its newer vm2 value!
     let d2 = ring.drain(100, d1.batch_id, false);
     assert_eq!(d2.sticky_upserts.len(), 1);
     assert_eq!(d2.sticky_upserts[0].identity_id, "m1");
@@ -235,12 +231,10 @@ fn event_ring_returns_409_snapshot_required_when_evicted() {
         ring.emit(SchedulerEventKind::LeaseAcquired, None, None, None, None);
     }
 
-    // seq 5 has been evicted (oldest is 21) -> must return 409 SnapshotRequired!
     let err = ring.subscribe(Some("ep1:5")).err().unwrap();
     assert_eq!(err.code(), ErrorCode::SnapshotRequired);
     assert_eq!(err.http_status_code(), 409);
 
-    // seq 20 is right before oldest=21, so zero events missed -> valid!
     let (replay, _) = ring.subscribe(Some("ep1:20")).unwrap();
     assert_eq!(replay.len(), EVENT_RING_CAPACITY);
 }
@@ -400,7 +394,6 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
         ..Default::default()
     });
 
-    // Clear commit deltas before testing delete_sticky watermark drain/ACK roundtrip.
     let pre = eng.drain_persistence(DrainRequest::default()).unwrap();
     eng.drain_persistence(DrainRequest {
         max_items: 0,

@@ -8,7 +8,6 @@ use tokio::sync::broadcast;
 pub const DEFAULT_EVENT_RING_CAPACITY: usize = 4_096;
 const BROADCAST_CAPACITY: usize = 1_024;
 
-/// Low-cardinality O(1) atomic metrics snapshot (no Prometheus/OTel dependency).
 #[derive(Debug, Default)]
 pub struct ProxyMetrics {
     pub tcp_accepted: AtomicU64,
@@ -191,7 +190,6 @@ struct RingInner {
     buf: VecDeque<ProxyEvent>,
 }
 
-/// Result of subscribing to `EventRingBuffer` with an optional `epoch:seq` cursor.
 pub struct EventSubscription {
     pub replay: Vec<ProxyEvent>,
     pub rx: broadcast::Receiver<ProxyEvent>,
@@ -200,7 +198,6 @@ pub struct EventSubscription {
     pub latest_seq: u64,
 }
 
-/// Bounded ring buffer of daemon events addressed by `epoch:seq` cursors.
 pub struct EventRingBuffer {
     inner: Mutex<RingInner>,
     tx: broadcast::Sender<ProxyEvent>,
@@ -263,9 +260,6 @@ impl EventRingBuffer {
         ev
     }
 
-    /// Replay events strictly after `after` (`"<epoch>:<seq>"`) and return a live broadcast receiver.
-    /// Returns `ProxyError::SnapshotRequired` (mapped to HTTP 409) when the cursor is malformed,
-    /// from another epoch, older than the retained ring window, or ahead of `latest_seq`.
     pub fn subscribe(&self, after: Option<&str>) -> Result<EventSubscription, ProxyError> {
         let inner = self.inner.lock();
         let epoch = inner.epoch;

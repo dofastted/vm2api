@@ -1,5 +1,3 @@
-//! Per-platform 1h sliding-window fleet breaker preventing mass mis-quarantine / false bans.
-
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -67,9 +65,7 @@ impl FleetBreaker {
         Self::default()
     }
 
-    /// Record a new quarantine/terminal incident (`AccountBanned` / `CredentialRevoked` / `BanSuspected`).
-    /// Does NOT count hydrated history; only live incidents should call this.
-    /// Returns `true` if the platform breaker is tripped after recording.
+    /// Live incidents only — never call for hydrated history.
     pub fn record_incident(
         &mut self,
         platform: Platform,

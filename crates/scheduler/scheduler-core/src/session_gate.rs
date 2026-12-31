@@ -1,14 +1,5 @@
-//! Value-stored, ABA-free, strict FIFO single-session serialization gate.
-//!
-//! Invariants:
-//! 1. Stored **by value** inside `DashMap<ScopedSessionKey, SessionGateState>` (no inner
-//!    `Arc<Mutex<_>>`), eliminating Detached-`Arc` ABA races by construction.
-//! 2. Maximum true concurrency for any `(start_pool_id, model_family, session_id)` is strictly 1.
-//! 3. Acquire, enqueue, direct FIFO handoff, and empty-entry `occ.remove()` execute atomically
-//!    under a single `DashMap::entry(key)` shard lock with zero `.await` while locked.
-//! 4. `SessionWaitGuard::drop` closes `rx` FIRST before entering `OccupiedEntry`, then removes
-//!    the waiter or relays any in-flight handed-off token to the next FIFO waiter.
-//! 5. Never nested with `NodeMutable` or `SwrrRound` locks.
+//! Stored by value in `DashMap` (no inner `Arc<Mutex<_>>`) to prevent detached-Arc ABA races.
+//! All state changes run under one shard lock with zero `.await`; never nested with `NodeMutable` or `SwrrRound`.
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::{Entry, OccupiedEntry};
@@ -28,7 +19,6 @@ struct GateWaiter {
     tx: oneshot::Sender<GateToken>,
 }
 
-/// Stored by value in `DashMap<ScopedSessionKey, SessionGateState>`.
 pub struct SessionGateState {
     holder: Option<GateToken>,
     waiters: VecDeque<GateWaiter>,
@@ -74,7 +64,6 @@ impl SessionGateTable {
         self.next_waiter_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Read-only peek for `/explain` dry-run; never blocks or mutates state.
     pub fn peek(&self, key: &ScopedSessionKey) -> (bool, usize) {
         match self.gates.get(key) {
             Some(entry) => (entry.holder.is_some(), entry.waiters.len()),
@@ -91,12 +80,10 @@ impl SessionGateTable {
         state.holder.filter(|_| state.waiters.is_empty())
     }
 
-    /// Record a rejected gate wait due to zero remaining caller budget.
     pub fn record_timeout(&self) {
         self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Non-blocking single-session gate probe under the shard lock (never queues a waiter).
     pub fn try_acquire(self: &Arc<Self>, key: &ScopedSessionKey) -> Option<GateHoldGuard> {
         match self.gates.entry(key.clone()) {
             Entry::Vacant(vacant) => {
@@ -120,7 +107,6 @@ impl SessionGateTable {
         }
     }
 
-    /// Acquire exclusive single-session gate in strict FIFO order.
     pub async fn acquire(
         self: &Arc<Self>,
         key: &ScopedSessionKey,
@@ -153,7 +139,6 @@ impl SessionGateTable {
         timeout_ms: u64,
     ) -> Result<GateHoldGuard, ScheduleError> {
         let wait_rx = {
-            // Single shard lock critical section: zero `.await`, zero nested locks.
             match self.gates.entry(key.clone()) {
                 Entry::Vacant(vacant) => {
                     let tok = self.alloc_token();
@@ -226,23 +211,18 @@ impl SessionGateTable {
                 Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok))
             }
             Ok(Err(_)) | Err(_) => {
-                // `wait_guard` drops here: closes `rx` first, then either removes itself from
-                // `waiters` or relays an already-handed-off token inside the same shard lock.
                 self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
                 Err(ScheduleError::SessionQueueTimeout)
             }
         }
     }
 
-    /// Release gate held by `expected_tok`, handing off directly to FIFO head or removing entry.
     pub fn release(&self, key: &ScopedSessionKey, expected_tok: GateToken) {
         if let Entry::Occupied(occ) = self.gates.entry(key.clone()) {
             handoff_or_remove_occupied(occ, expected_tok, &self.next_token);
         }
     }
 
-    /// Re-arm a `GateHoldGuard` from an immutable `(gate_key, gate_token)` extracted from
-    /// an `ActiveLease` during `/schedule/switch` (never releases the gate!).
     pub fn rearm_guard(
         self: &Arc<Self>,
         gate_key: ScopedSessionKey,
@@ -252,8 +232,6 @@ impl SessionGateTable {
     }
 }
 
-/// Atomically hand off the gate to the next live FIFO waiter, or remove the empty entry
-/// under the exact same `OccupiedEntry` shard lock (zero ABA, zero leaks).
 fn handoff_or_remove_occupied(
     mut occ: OccupiedEntry<'_, ScopedSessionKey, SessionGateState>,
     expected_tok: GateToken,
@@ -270,15 +248,12 @@ fn handoff_or_remove_occupied(
             state.holder = Some(next_tok);
             return;
         }
-        // Waiter already cancelled and closed `rx`; skip to next FIFO waiter.
     }
 
     state.holder = None;
     occ.remove();
 }
 
-/// RAII guard for an active gate holder prior to committing into `ActiveLease`.
-/// Automatically releases the gate if planning fails, errors, or the request future is aborted.
 pub struct GateHoldGuard {
     table: Arc<SessionGateTable>,
     gate_key: ScopedSessionKey,
@@ -304,7 +279,6 @@ impl GateHoldGuard {
         self.token
     }
 
-    /// Disarm RAII drop and transfer immutable ownership into `ActiveLease`.
     pub fn disarm_into_parts(mut self) -> (ScopedSessionKey, GateToken) {
         self.armed = false;
         (self.gate_key.clone(), self.token)
@@ -320,8 +294,6 @@ impl Drop for GateHoldGuard {
     }
 }
 
-/// RAII cancellation guard for a queued FIFO waiter.
-/// Guarantees zero deadlocks and zero lost wakeups on timeout or HTTP client abort.
 struct SessionWaitGuard {
     table: Arc<SessionGateTable>,
     gate_key: ScopedSessionKey,
@@ -335,11 +307,9 @@ impl Drop for SessionWaitGuard {
         if self.completed {
             return;
         }
-        // 1. Close `rx` BEFORE taking the shard lock so any concurrent releaser sees send failure
-        //    and skips us, while preserving any token ALREADY sent before `close()`.
+        // Close `rx` before taking the shard lock so concurrent releasers skip us without losing an already-sent token.
         self.rx.close();
 
-        // 2. Enter the exact same DashMap shard lock.
         if let Entry::Occupied(mut occ) = self.table.gates.entry(self.gate_key.clone()) {
             let state = occ.get_mut();
             if let Some(pos) = state
@@ -352,9 +322,7 @@ impl Drop for SessionWaitGuard {
                     occ.remove();
                 }
             } else if let Ok(tok) = self.rx.try_recv() {
-                // Race fallback: previous holder already popped us and handed off `tok` before
-                // `rx.close()`. Relay `tok` directly to the next FIFO waiter (or remove if empty)
-                // within this exact same `OccupiedEntry` shard lock!
+                // Relay any token sent before `rx.close()` inside the same `OccupiedEntry` shard lock.
                 handoff_or_remove_occupied(occ, tok, &self.table.next_token);
             }
         }
@@ -372,7 +340,6 @@ mod tests {
         let key = ScopedSessionKey::new("pool_prune", ModelFamily::Claude, "sess-prune");
         let g1 = table.acquire(&key, false, 1, 2_000).await.unwrap();
 
-        // Simulate a cancelled waiter whose `rx` was already closed before its Drop took the shard lock.
         let (stale_tx, mut stale_rx) = oneshot::channel();
         stale_rx.close();
         if let Some(mut state) = table.gates.get_mut(&key) {
@@ -383,7 +350,6 @@ mod tests {
             });
         }
 
-        // With queue_max = 1, a live waiter MUST prune the closed waiter and enqueue cleanly (no SessionQueueFull).
         let t2 = Arc::clone(&table);
         let k2 = key.clone();
         let h2 = tokio::spawn(async move { t2.acquire(&k2, false, 1, 2_000).await });

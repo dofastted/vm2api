@@ -1,5 +1,3 @@
-//! Codex soft quota gates + temp_unschedulable parking in admission (Refs #1874).
-
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_core::admission::filter_members;
@@ -650,7 +648,6 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
     let live = eng.live_snapshot();
     assert_eq!(live.main_pools.len(), 3);
 
-    // Anthropic: 1 available (sub_weight=500) + 4 unavailable (disabled/auth_dead/proxy_not_ready/license_invalid)
     let ant = live.main_pools.get(&MainPoolKind::Anthropic).unwrap();
     assert_eq!(ant.available_count, 1);
     assert_eq!(ant.unavailable_count, 4);
@@ -675,7 +672,6 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         vec![UnavailableReason::LicenseInvalid]
     );
 
-    // The 5h gate still sinks the higher weekly tier below its unrestricted peer.
     let oai = live.main_pools.get(&MainPoolKind::Openai).unwrap();
     assert_eq!(oai.strategy, IntraTierStrategy::Fill);
     assert_eq!(oai.available_count, 2);
@@ -696,7 +692,6 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
             .contains(&RestrictReason::QuotaGateReached)
     );
 
-    // When oai_t8 is excluded, Codex quota-gated oai_t9 returns dynamic retry_after_sec == 60!
     let mut r_oai = make_req("gpt-5.4", ModelFamily::Openai);
     r_oai.origin_pool_id = CompactString::const_new("__virtual_codex__");
     r_oai.controller_epoch = CompactString::const_new("ep_3p");
@@ -716,7 +711,6 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         other => panic!("expected PoolExhausted with 60s retry_after_sec, got {other:?}"),
     }
 
-    // Recovery after quota window reset telemetry -> oai_t9 jumps back to rank 0 ahead of oai_t8!
     clock.advance_ms(61_000);
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
@@ -743,7 +737,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
     use scheduler_proto::*;
     use std::collections::BTreeMap;
 
-    // 2026-06-01T23:55:00Z (5 minutes before UTC midnight rollover!)
     let t0_ms: u64 = 1_780_358_100_000;
     let clock = Arc::new(ManualClock::new(t0_ms));
     let eng = Arc::new(SchedulerEngine::with_clock(
@@ -871,8 +864,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         r
     };
 
-    // 1. Atomic concurrent daily_session_gate on Tier-9 Pro (limit = 2):
-    //    10 concurrent tasks race against pro1 (max1 excluded) -> EXACTLY 2 admitted, 8 rejected!
     let barrier = Arc::new(tokio::sync::Barrier::new(10));
     let mut handles = Vec::new();
     for i in 0..10usize {
@@ -926,7 +917,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         });
     }
 
-    // Advance ManualClock by 10 minutes -> 2026-06-02T00:05:00Z (UTC midnight rollover!) -> pro1 admits again!
     clock.advance_ms(10 * 60_000);
     let mut after_mid = ant_req("daily_after_mid", "claude-sonnet-4-6", "ds_next_day");
     after_mid.exclude_nodes = vec![CompactString::const_new("claude_vm:max1")];
@@ -948,7 +938,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         ..Default::default()
     });
 
-    // 2. Fable Max gate + model_allowlist prefix safety (claude-fable-5 allows dated suffix, rejects claude-fable-5-1!)
     let mut r_fable = ant_req("fab1", "claude-fable-5-20260101", "s_fab1");
     r_fable.is_fable_model = true;
     let acq_f = eng.acquire(r_fable).await.unwrap();
@@ -986,7 +975,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         "claude-opus-5 allowlist must NOT widen to claude-opus-5-5"
     );
 
-    // 3. Weekly split isolation: Fable 100% utilized on max1 blocks Fable while regular Sonnet stays admitted!
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1022,7 +1010,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         ..Default::default()
     });
 
-    // 4. exhaustion_guard (0.85 new_session + continuing exempt) + large_cold + quota_override (0.90 hard stop)
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1070,7 +1057,6 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         "large_cold must reject in critical band"
     );
 
-    // quota_override limit_5h = 0.90 blocks even continuing sessions at 91%!
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1199,7 +1185,6 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         r
     };
 
-    // 1. Exhausted gemini-pro skips Tier-9 g1 -> Tier-8 g2
     let r_pro = eng
         .acquire(gem_req(
             "pro1",
@@ -1227,7 +1212,6 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         ..Default::default()
     });
 
-    // 2. Sibling gemini-flash AND 3P bypass_model_group_quota stay on Tier-9 g1!
     let r_flash = eng
         .acquire(gem_req(
             "fl1",
@@ -1282,7 +1266,6 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         ..Default::default()
     });
 
-    // 3. When only exhausted g1 remains -> PoolExhausted with dynamic retry_after_sec == 30 (NO probeOne!)
     match eng
         .acquire(gem_req(
             "pro_none",
@@ -1300,7 +1283,6 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         other => panic!("expected PoolExhausted(30s) without probeOne, got {other:?}"),
     }
 
-    // 4. Advance ManualClock past reset_at_ms (30s) -> g1 auto-recovers for gemini-pro!
     clock.advance_ms(31_000);
     let r_rec = eng
         .acquire(gem_req(
@@ -1314,7 +1296,6 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         .unwrap();
     assert_eq!(r_rec.selected_node.node_key, "gemini_env:g1");
 
-    // 5. Release QuotaExhausted on gemini-pro isolates ONLY model_group=gemini-pro in model_group_cooldowns!
     eng.release(ReleaseRequest {
         lease_id: r_rec.lease_id,
         outcome: ReleaseOutcome::Error,
@@ -1330,7 +1311,6 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         exit_id: None,
         ..Default::default()
     });
-    // gemini-pro on g1 must NOT probeOne (returns PoolExhausted with 90s), while gemini-flash STILL runs on g1!
     match eng
         .acquire(gem_req(
             "pro_cd",
@@ -1505,7 +1485,6 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         });
     };
 
-    // 1. Seed two committed seated sessions `s_seated_1` and `s_seated_2` on `drain_a` while open (50%).
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![
@@ -1539,10 +1518,6 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         release_ok(&eng, seated.lease_id);
     }
 
-    // 2. Pre-gate draining band `[limit - critical_band, limit)` (`76%` in `[75%, 80%)`):
-    //    - `/live` marks `drain_a` restricted (`QuotaGateReached`) WITHOUT reducing concurrency
-    //    - New unbound sessions prefer `open_b`, but fall back to `drain_a` when `open_b` is unavailable
-    //    - Per #3138, concurrent requests on `drain_a` are NOT capped to single-flight
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1581,7 +1556,6 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         release_ok(&eng, resp.lease_id);
     }
 
-    // Fallback + concurrent admission when open_b is excluded (no single-flight cap per #3138).
     let c1 = eng
         .acquire(mk_req("drain_fb_1", "s_fb_1", vec!["claude_vm:open_b"]))
         .await
@@ -1595,9 +1569,6 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
     release_ok(&eng, c1.lease_id);
     release_ok(&eng, c2.lease_id);
 
-    // 3. Overshoot band `[limit, limit + gate_overshoot)` (`82%` in `[80%, 85%)`):
-    //    - New sessions MUST NOT open on `drain_a` (`ExcludeReason::NewSessionBlocked`)
-    //    - Seated sessions `s_seated_1` & `s_seated_2` keep running concurrently on `drain_a`
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1639,7 +1610,6 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
     release_ok(&eng, seated_o1.lease_id);
     release_ok(&eng, seated_o2.lease_id);
 
-    // 4. Crossing `limit + gate_overshoot` (`85%`): even seated session yields `drain_a` and spills to `open_b`.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1779,7 +1749,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
                 node_key: CompactString::const_new("claude_vm:p_t10"),
                 quota_util_5h_pct: Some(86.0),
                 quota_util_7d_pct: Some(0.0),
-                // Mimics Node buildTelemetryBatch pushing explicit `null` -> sets live_authoritative.
                 quota_override: Some(None),
                 ..Default::default()
             },
@@ -1833,7 +1802,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         r
     };
 
-    // 1. With Web limit=100% & critical_band=5% (drain line 95%), 86% 5h and 91% 7d MUST NOT sink.
     let live = eng.live_snapshot();
     let ant = live.main_pools.get(&MainPoolKind::Anthropic).unwrap();
     assert_eq!(ant.unrestricted_count, 3);
@@ -1872,7 +1840,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         ..Default::default()
     });
 
-    // 2. Codex at 91% 7d with codex_quota=100% stays unrestricted (including lock-free fast path).
     let oai = live.main_pools.get(&MainPoolKind::Openai).unwrap();
     assert_eq!(oai.unrestricted_count, 2);
     assert_eq!(oai.restricted_count, 0);
@@ -1906,8 +1873,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         ..Default::default()
     });
 
-    // 3. Crossing configured draining band (95% >= 100%-5%) soft-sinks p_t10 with sub_bucket=1,
-    //    while m_t6 at 91% stays unrestricted and wins over p_t3.
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -1935,7 +1900,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         .unwrap();
     assert_eq!(ord_t10.sub_bucket, 1);
 
-    // 4. Short 429 on m_t6 at 91% (< 95% drain line) must NOT escalate to node cooldown via hardcoded 90%.
     eng.release(ReleaseRequest {
         lease_id: r2.lease_id,
         outcome: ReleaseOutcome::Error,
@@ -1966,7 +1930,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         "91% < configured 95% drain line must only soft-sink, not escalate to model cooldown"
     );
 
-    // Short 429 on m_t6 at 95% (inside configured drain line) DOES escalate to node cooldown.
     let mut r_pin_m = mk_pool_req(
         "cm_pin",
         "__virtual_claude__",
@@ -2008,8 +1971,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         "95% >= configured 95% drain line must escalate short 429 to cooldown"
     );
 
-    // 5. sync_config alone (WITHOUT new telemetry) must clear stale quota_override_live_authoritative
-    //    so per-slot `block_on_5h: false` takes effect immediately for both admission & 429 cooldown.
     let sync_res = eng.sync_config(ConfigSyncRequest {
         config_version: 2,
         config_snapshot: build_snapshot(
@@ -2064,7 +2025,6 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         "block_on_5h=false override must prevent 429 model cooldown escalation from 5h util"
     );
 
-    // 6. Lowered Web limit (<85%): limit_7d=0.70, critical_band=0.05 -> 68% reports sub_bucket=1.
     let mut low_policy = policy;
     low_policy.tiers.pro.limit_7d = 0.70;
     eng.sync_config(ConfigSyncRequest {
@@ -2217,7 +2177,6 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         ..Default::default()
     };
 
-    // Acquire 3 concurrent requests (> tier max_concurrency=1 and > tier max_rpm=1).
     let l1 = eng.acquire(mk_req("r1", "s1")).await.expect("seat 1");
     let l2 = eng
         .acquire(mk_req("r2", "s2"))
@@ -2247,7 +2206,6 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         });
     }
 
-    // Explicit finite per-slot max_rpm=5 (> tier max_rpm=1) must also be honored.
     vm.capacity.max_rpm = Some(5);
     eng.sync_config(ConfigSyncRequest {
         config_version: 2,
@@ -2359,12 +2317,10 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
         ..Default::default()
     };
 
-    // 65% >= override limit_5h (60%) must exclude node even though global limit_5h is 90%.
     let (admitted, excluded) = filter_members(&snap, &pool, &req, &nodes, 1_000_000);
     assert!(admitted.is_empty());
     assert_eq!(excluded.len(), 1);
 
-    // Live telemetry override setting block_on_5h=false must re-admit the node while 7d < 95%.
     rt.apply_telemetry_synced(&NodeTelemetryUpdate {
         node_key: NodeKey::from("codex_vm:c_ov"),
         quota_override: Some(Some(scheduler_proto::NodeQuotaOverride {
@@ -2507,7 +2463,6 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         ..Default::default()
     };
 
-    // 87% 7d >= 85% exhaustion_guard_new_session: new sessions blocked, continuing session allowed
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -2532,7 +2487,6 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         ..Default::default()
     });
 
-    // 96% 5h >= 95% exhaustion_guard_stop: even continuing sessions are stopped
     eng.update_telemetry(TelemetryBatchRequest {
         source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
@@ -3006,14 +2960,11 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
         .await
         .unwrap();
     finish(&same, resume.lease_id, true);
-    // #4716: a Codex child thread is charged to its root, so a full account still
-    // admits it while the root continues there, and it never adds a daily row.
     let mut child = request("alpha", "shared-child", "subagent");
     child.parent_session_id = Some("shared".into());
     let child = same.acquire(child).await.unwrap();
     finish(&same, child.lease_id, true);
     assert!(drain(&same).is_empty());
-    // A child whose declared root the server cannot verify is an ordinary new session.
     let orphan = || {
         let mut req = request("alpha", "orphan-child", "subagent");
         req.parent_session_id = Some("unknown-root".into());
@@ -3025,7 +2976,6 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
     finish(&spare, counted.lease_id, true);
     let orphan_rows = drain(&spare);
     assert_eq!(orphan_rows.len(), 1);
-    // After a cold restore that child continues on its own entry on the full account.
     let restored = boot("two", "openai:c", day + 2000, orphan_rows, 1);
     let resumed = restored.acquire(orphan()).await.unwrap();
     finish(&restored, resumed.lease_id, true);
@@ -3147,7 +3097,6 @@ async fn only_codex_subagents_share_an_online_parents_daily_entry() {
             req.no_queue = true;
             req
         };
-        // Keep P online while Q enters with one daily slot still free.
         let root = engine.acquire(request("P", "explicit")).await.unwrap();
         engine.commit(CommitRequest {
             lease_id: root.lease_id,
@@ -3244,7 +3193,6 @@ async fn codex_child_of_an_online_root_without_daily_entry_is_admitted_on_a_full
         req.no_queue = true;
         req
     };
-    // The root started while the limit was off, so it has no daily entry; it stays online.
     let root = engine.acquire(request("root", None)).await.unwrap();
     engine.commit(CommitRequest {
         lease_id: root.lease_id,

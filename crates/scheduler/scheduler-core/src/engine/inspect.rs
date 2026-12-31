@@ -4,22 +4,16 @@ use crate::node_state::TransientBanHold;
 use compact_str::CompactString;
 
 impl SchedulerEngine {
-    /// A failed promotion read needs one full seed on the next healthy tick,
-    /// even if the slot configuration and the telemetry diff are unchanged.
     pub fn set_codex_seed_pending(&self, key: &str, pending: bool) -> bool {
         self.nodes
             .get(key)
             .is_some_and(|rt| std::mem::replace(&mut rt.inner.lock().codex_seed_pending, pending))
     }
 
-    /// Whether `node_key` is present in the current config snapshot. Telemetry for an
-    /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
-    /// before pushing a fact onto a node the account no longer backs.
     pub fn node_configured(&self, node_key: &str) -> bool {
         self.config.load().get_node(node_key).is_some()
     }
 
-    /// Actual 5h / 7d observations for the current credential, in window order.
     pub fn node_quota_samples(
         &self,
         node_key: &str,
@@ -70,9 +64,6 @@ impl SchedulerEngine {
         })
     }
 
-    /// The node's passive Codex frame counter and per-field reading origins. Read right after a
-    /// frame was applied (under the caller's per-slot ordering lock), they name the fields that
-    /// frame installed: those whose origin is `Local` above the counter read before it.
     pub fn codex_quota_origins(
         &self,
         node_key: &str,
@@ -83,11 +74,7 @@ impl SchedulerEngine {
         })
     }
 
-    /// The write-behind committed, at row revision `rev`, the `applied` fields of an event whose
-    /// fields came from the node's passive frames `gens` (`0` = not from a frame of this node).
-    /// A field the node still holds from exactly that frame is now the committed row value: a
-    /// seed of the same or a newer revision may replace it on a tie (#4680 review P1-2). A later
-    /// frame keeps its own protection.
+    /// Mark fields still matching frame `gens` as committed at `rev` so same/newer seeds win ties; later frames stay protected.
     pub fn ack_codex_passive(
         &self,
         node_key: &str,
@@ -115,7 +102,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// Helper for tests & observability to inspect current in-flight count on a node.
     pub fn node_inflight(&self, node_key: &str) -> u32 {
         self.nodes
             .get(node_key)
@@ -123,7 +109,6 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
-    /// Lock-free / cold-aware lookup of a node's live `quota_reset_7d_at_ms` (when `> 0`).
     pub fn node_live_quota_reset_7d_at_ms(&self, node_key: &str) -> Option<u64> {
         self.nodes
             .get(node_key)
@@ -136,7 +121,6 @@ impl SchedulerEngine {
             .is_some_and(|rt| rt.inner.lock().codex_degraded())
     }
 
-    /// Read-only `(used, pending)` daily new-session counts for panel observability.
     pub fn daily_session_counts(
         &self,
         account_key: &str,
@@ -153,13 +137,11 @@ impl SchedulerEngine {
             .usage_counts(account_key, node_used, reset_tz, now_ms)
     }
 
-    /// Read-only `(used, pending)` daily image generation counts for observability and tests.
     pub fn daily_image_counts(&self, account_key: &str, reset_tz: &str, now_ms: u64) -> (u32, u32) {
         self.daily_image_ledger
             .usage_counts(account_key, reset_tz, now_ms)
     }
 
-    /// `(rolling-hour new sessions incl. pending, ms when the oldest one ages out)`.
     pub fn hourly_session_counts(&self, account_key: &str, now_ms: u64) -> (u32, u64) {
         (
             self.daily_ledger.hourly_used(account_key, now_ms),
@@ -168,7 +150,6 @@ impl SchedulerEngine {
         )
     }
 
-    /// Helper for tests & observability to inspect current active sessions on a node.
     pub fn node_active_sessions(&self, node_key: &str) -> usize {
         self.nodes
             .get(node_key)
@@ -176,7 +157,6 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
-    /// Helper for tests & observability to inspect how many active sessions on a node carry a machine id.
     pub fn node_active_session_machines(&self, node_key: &str) -> usize {
         self.nodes
             .get(node_key)
@@ -184,7 +164,6 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
-    /// Effective cooldown for the released attempt, including shared quota buckets.
     pub fn attempt_cooldown_until(
         &self,
         node_key: &str,
@@ -242,7 +221,6 @@ impl SchedulerEngine {
         (until > now).then_some(until)
     }
 
-    /// Helper for tests to inspect whether a node is currently in cooldown or sunk.
     pub fn node_health_snapshot(&self, node_key: &str) -> (u64, u64, bool, u32) {
         self.nodes
             .get(node_key)
@@ -258,8 +236,6 @@ impl SchedulerEngine {
             .unwrap_or((0, 0, false, 0))
     }
 
-    /// Helper for tests: consecutive anti-avalanche soft sinks of a node (429/529 downgraded to
-    /// sink-only because the node was the last dispatchable one in its pool).
     pub fn anti_avalanche_soft_sinks(&self, node_key: &str) -> u32 {
         self.nodes
             .get(node_key)
@@ -267,7 +243,6 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
-    /// Helper for tests: `until_ms` of a node/model cooldown entry (`0` = no entry).
     pub fn model_cooldown_until_ms(&self, node_key: &str, model: &str) -> u64 {
         self.nodes
             .get(node_key)
@@ -278,7 +253,6 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
-    /// Helper for tests: `(transient_ban_until_ms, cause, hold)` of a node (R1/R2).
     pub fn transient_ban_snapshot(
         &self,
         node_key: &str,
@@ -300,7 +274,6 @@ impl SchedulerEngine {
             .unwrap_or((0, None, None))
     }
 
-    /// Helper for tests to check poison tracker entry count.
     pub fn poison_tracker_len(&self) -> usize {
         self.poison_tracker.len()
     }

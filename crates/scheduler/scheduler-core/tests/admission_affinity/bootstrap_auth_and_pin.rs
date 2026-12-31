@@ -175,7 +175,6 @@ pub(crate) async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorize
         ..Default::default()
     });
 
-    // Missing pool
     assert_eq!(
         eng.acquire(base_req(
             "r1",
@@ -192,7 +191,6 @@ pub(crate) async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorize
         ErrorCode::PoolUnavailable
     );
 
-    // Disabled pool
     assert_eq!(
         eng.acquire(base_req(
             "r2",
@@ -209,7 +207,6 @@ pub(crate) async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorize
         ErrorCode::PoolUnavailable
     );
 
-    // Empty pool
     assert_eq!(
         eng.acquire(base_req(
             "r3",
@@ -226,7 +223,6 @@ pub(crate) async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorize
         ErrorCode::PoolUnavailable
     );
 
-    // Unauthorized strict pool
     let mut unauth = base_req("r4", "pool_ok", "m", ModelFamily::Claude, "s1", None);
     unauth.api_key_scope.default_pool_id = None;
     unauth.api_key_scope.allowed_pool_ids = vec![CompactString::const_new("other_pool")];
@@ -308,7 +304,6 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
         ..Default::default()
     });
 
-    // Strict key only authorized for `pool_main`, NOT `pool_jev_down`!
     let mut req = base_req(
         "r_jev",
         "pool_main",
@@ -333,7 +328,6 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
     });
     release_ok(&eng, &resp.lease_id);
 
-    // Verify zero machine stick written in EITHER pool_main OR pool_jev_down!
     let m_sticks = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Machine),
         machine_id: Some(CompactString::const_new("mach_1")),
@@ -373,7 +367,6 @@ pub(crate) async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_p
         ErrorCode::PoolExhausted
     );
 
-    // Verify untrusted downgrade pool is strictly rejected with 403 PoolForbidden!
     let mut bad = base_req(
         "r_bad_jev",
         "pool_main",
@@ -501,8 +494,6 @@ async fn resource_session_returns_to_later_account_but_not_channel() {
         config_snapshot: snap,
         ..Default::default()
     });
-    // Both pools keep a live binding after the switch back to A. Exercise actual
-    // capacity pressure so the losing pool remains eligible on the following turn.
     req.no_queue = true;
     for (turn, busy, expected, prior, generation) in [
         (1, None, "a", None, 1),
@@ -735,7 +726,6 @@ pub(crate) async fn pin_node_key_requires_admin_diagnostic_and_routes_directly()
         ..Default::default()
     });
 
-    // Normal key rejected
     let mut non_admin = base_req("r1", "pool_1", "m", ModelFamily::Claude, "s1", None);
     non_admin.pin_node_key = Some(CompactString::const_new("claude_vm:vm_lo"));
     assert_eq!(
@@ -743,7 +733,6 @@ pub(crate) async fn pin_node_key_requires_admin_diagnostic_and_routes_directly()
         ErrorCode::Forbidden
     );
 
-    // Admin diagnostic succeeds directly on vm_lo
     let mut admin = base_req("r2", "pool_1", "m", ModelFamily::Claude, "s2", None);
     admin.is_admin_diagnostic = true;
     admin.pin_node_key = Some(CompactString::const_new("claude_vm:vm_lo"));
@@ -754,7 +743,6 @@ pub(crate) async fn pin_node_key_requires_admin_diagnostic_and_routes_directly()
         Some(AffinityWhy::PinnedDiagnostic)
     );
 
-    // Second admin diagnostic on full vm_lo returns NodeBusy (503)
     let mut admin2 = base_req("r3", "pool_1", "m", ModelFamily::Claude, "s3", None);
     admin2.is_admin_diagnostic = true;
     admin2.pin_node_key = Some(CompactString::const_new("claude_vm:vm_lo"));
@@ -812,7 +800,6 @@ pub(crate) async fn admin_diagnostic_pin_switch_never_fails_over_to_other_node()
         credential_health_states: vec![],
     });
 
-    // Acquire pinned diagnostic lease on vm_bad while vm_good is healthy in the same pool.
     let mut admin = base_req("r_pin_1", "pool_1", "m", ModelFamily::Claude, "s_pin", None);
     admin.is_admin_diagnostic = true;
     admin.pin_node_key = Some(CompactString::const_new("claude_vm:vm_bad"));
@@ -823,8 +810,6 @@ pub(crate) async fn admin_diagnostic_pin_switch_never_fails_over_to_other_node()
         Some(AffinityWhy::PinnedDiagnostic)
     );
 
-    // Switching after failure on a pinned diagnostic request MUST fail closed rather than
-    // silently routing attempt 2 to healthy vm_good.
     let mut next_attempt = admin;
     next_attempt.attempt_no = 2;
     let err = eng
@@ -853,7 +838,6 @@ pub(crate) async fn admin_diagnostic_pin_switch_never_fails_over_to_other_node()
         explain.excluded
     );
 
-    // Non-admin switch with pin_node_key must also be rejected as Forbidden.
     let normal = base_req("r_norm", "pool_1", "m", ModelFamily::Claude, "s_norm", None);
     let acq2 = eng.acquire(normal.clone()).await.unwrap();
     assert_eq!(acq2.selected_node.node_key, "claude_vm:vm_good");
@@ -948,7 +932,6 @@ pub(crate) async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_
         ..Default::default()
     });
 
-    // Normal traffic must still exclude unschedulable nodes.
     let normal_claude = base_req("nc1", "pool_claude", "m", ModelFamily::Claude, "s1", None);
     assert_eq!(
         eng.acquire(normal_claude).await.err().unwrap().code(),
@@ -967,7 +950,6 @@ pub(crate) async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_
         ErrorCode::PoolExhausted
     );
 
-    // Admin diagnostic pin succeeds on unschedulable Claude and Gemini slots.
     let mut pin_claude = base_req("pc1", "pool_claude", "m", ModelFamily::Claude, "s3", None);
     pin_claude.is_admin_diagnostic = true;
     pin_claude.pin_node_key = Some(CompactString::const_new("claude_vm:vm_off"));
@@ -987,7 +969,6 @@ pub(crate) async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_
     pin_gem.pin_node_key = Some(CompactString::const_new("gemini_env:gem_off"));
     let rg = eng.acquire(pin_gem).await.unwrap();
     assert_eq!(rg.selected_node.node_key, "gemini_env:gem_off");
-    // Put gem_off into cooldown via a 429 release; admin diagnostic pin on Gemini must still probe it.
     eng.release(ReleaseRequest {
         lease_id: rg.lease_id,
         outcome: ReleaseOutcome::Error,

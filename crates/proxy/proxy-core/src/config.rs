@@ -9,7 +9,6 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use url::Url;
 
-/// Constant-time secret/password/token equality check (SSOT across `proxy-core` and `proxy-daemon`).
 pub fn constant_time_eq(expected: &str, actual: &str) -> bool {
     let a = expected.as_bytes();
     let b = actual.as_bytes();
@@ -20,7 +19,6 @@ pub fn constant_time_eq(expected: &str, actual: &str) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-/// Best-effort URL credential redaction for `Debug` formatting.
 pub fn redact_proxy_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -35,9 +33,7 @@ pub fn redact_proxy_url(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Default DoH + DNS-over-TCP upstream chain (exact parity with Go `kin-egress`).
-/// Tail hostname DoH upstreams keep resolution alive through SOCKS5 proxies that
-/// reject raw IP-literal CONNECTs (e.g. reply `0x05`) and only accept domain names.
+/// Tail hostname DoH entries keep DNS alive through SOCKS5 proxies that reject raw IP CONNECTs.
 pub const DEFAULT_DNS_UPSTREAMS: &[&str] = &[
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
@@ -48,8 +44,7 @@ pub const DEFAULT_DNS_UPSTREAMS: &[&str] = &[
 ];
 
 pub const DEFAULT_DIAL_TIMEOUT_MS: u64 = 15_000;
-/// 7 minutes idle close — below typical ~15m residential NAT idle expiry.
-/// Intentionally NO total stream duration limit.
+/// Below typical ~15m residential NAT idle timeout; intentionally no total stream duration cap.
 pub const DEFAULT_IDLE_CLOSE_MS: u64 = 7 * 60 * 1000;
 pub const DEFAULT_DNS_ATTEMPT_TIMEOUT_MS: u64 = 4_000;
 pub const DEFAULT_DNS_MAX_INFLIGHT: usize = 2_048;
@@ -133,40 +128,23 @@ pub enum PinMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FsmConfig {
-    /// Grace period after process/exit boot during which timeout-only failures
-    /// do not escalate an exit into COOLDOWN or QUARANTINED.
     pub boot_grace_ms: u64,
     pub degraded_threshold: u32,
     pub cooldown_threshold: u32,
     pub quarantine_threshold: u32,
     pub cooldown_base_ms: u64,
     pub cooldown_max_ms: u64,
-    /// How long an exit stays `QUARANTINED` after a network-class failure (timeout,
-    /// transport, protocol, upstream rejection) before one trial connection, DNS query
-    /// or active probe is let through as `HALF_OPEN`. A failed trial re-quarantines
-    /// and restarts the wait; a passing one returns the exit to `HEALTHY`.
-    /// Auth (407) and TLS-verify quarantines never recover on their own.
-    /// `0` keeps quarantine sticky until a manual probe or manual enable.
-    ///
-    /// When the process has only one exit, `quarantine_*` and `cooldown_base_ms` /
-    /// `cooldown_max_ms` do not apply (TLS verify still quarantines): from
-    /// `cooldown_threshold` on, one attempt per second is let through, 407 included.
-    /// Timeouts inside `boot_grace_ms` still leave the state and failure count alone, but the
-    /// same number of consecutive rounds of them paces attempts the same way.
+    /// Delay before a network-class quarantine tries one `HALF_OPEN` probe (0 = sticky); auth/TLS never auto-recover.
+    /// Single-exit mode bypasses quarantine/backoff (except TLS verify) and paces retries to 1/s.
     pub quarantine_recheck_ms: u64,
-    /// Sliding window (ms) for Fleet Circuit Breaker.
     pub fleet_window_ms: u64,
-    /// Percentage [1..=100] of active exits failing inside `fleet_window_ms`
-    /// that trips `HOST_EGRESS_SUSPECT` and freezes automatic QUARANTINED transitions.
     pub fleet_threshold_pct: u32,
-    /// Minimum active exits required before `FleetCircuitBreaker` can trip.
     pub fleet_min_active: usize,
 }
 
 impl Default for FsmConfig {
     fn default() -> Self {
         Self {
-            // Aligned with panel `DEFAULT_CONFIG` (`boot_grace_min=10`, `max_failures=2`).
             boot_grace_ms: 10 * 60 * 1000,
             degraded_threshold: 1,
             cooldown_threshold: 2,
@@ -198,7 +176,6 @@ impl Default for ProbeConfig {
         Self {
             // Disabled by default to avoid double-probe storms alongside control-plane probing.
             enabled: false,
-            // Aligned with panel `DEFAULT_CONFIG` (`probe_interval_min=10`, `probe_timeout_ms=8000`).
             interval_ms: 600_000,
             timeout_ms: 8_000,
             concurrency: 32,
@@ -209,8 +186,6 @@ impl Default for ProbeConfig {
     }
 }
 
-/// One route entry in `egress.json` (drop-in compatible with Go `egress.Route`
-/// plus optional multi-entity / multi-tenant metadata).
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Route {
@@ -228,18 +203,13 @@ pub struct Route {
     pub pin_mode: PinMode,
     pub policy_blocked: bool,
     pub manually_disabled: bool,
-    /// Optional per-route override for `Config::domain_forward`.
-    /// When `None`, falls back to top-level `Config::domain_forward`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_forward: Option<bool>,
-    /// Optional per-route override for `Config::dns_empty_types` (evaluated BEFORE DNS cache lookup).
-    /// `Some(vec![])` explicitly disables top-level `Config::dns_empty_types` for this route.
+    /// Evaluated before DNS cache; `Some(vec![])` explicitly disables top-level `dns_empty_types`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_empty_types: Option<Vec<u16>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_key: Option<String>,
-    /// Optional per-route password for explicit SOCKS5 / HTTP CONNECT listeners;
-    /// falls back to `Config::explicit_auth_password` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit_password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,8 +243,7 @@ impl fmt::Debug for Route {
     }
 }
 
-/// Full proxy configuration (100% compatible with Go `egress.Config`).
-/// Intentionally omits `deny_unknown_fields` for safe rolling upgrades.
+/// Intentionally omits `deny_unknown_fields` for rolling upgrades.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -284,23 +253,15 @@ pub struct Config {
     pub listen_tcp: String,
     #[serde(alias = "dns_listen")]
     pub listen_dns: String,
-    /// Optional explicit SOCKS5 proxy listen address (e.g. `127.0.0.1:1080`).
     pub listen_socks: String,
-    /// Optional explicit HTTP/1.1 CONNECT proxy listen address (e.g. `127.0.0.1:8118`).
     pub listen_http: String,
-    /// Shared authentication password required by explicit SOCKS5 / HTTP CONNECT listeners
-    /// (constant-time `subtle` check). Multi-route explicit listeners fail closed unless a
-    /// non-empty `Route::explicit_password` or `explicit_auth_password` is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit_auth_password: Option<String>,
-    /// Go-compatible comma-separated DNS upstreams (`https://...` or `host:port`).
     pub dns_upstream: String,
-    /// Optional array form of DNS upstreams; takes precedence when non-empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_upstreams: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_empty_types: Vec<u16>,
-    /// Per-exit observed DNS IP→hostname rewrite for transparent TCP connections.
     pub domain_forward: bool,
     pub dns_cache_disabled: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -344,18 +305,10 @@ pub struct Config {
     pub buffer_pool_max: usize,
     #[serde(default = "default_oauth_block_sniff_ms")]
     pub oauth_block_sniff_ms: u64,
-    /// When `false` (default), targets resolving to loopback (`127.0.0.0/8`, `::1`)
-    /// are rejected fail-closed to prevent SSRF via local upstream proxies.
     pub allow_loopback_targets: bool,
-    /// When `true` (default), after restoring from local `last_known_good` snapshot
-    /// without an authoritative control-plane sync, existing routes continue serving
-    /// while brand-new bindings are rejected to prevent split-brain IP collision.
     #[serde(default = "default_true")]
     pub offline_renew_only: bool,
-    /// Allow starting with neither `proxy_url` nor `routes` (fail-closed until
-    /// control-plane pushes routes via reload/delta).
     pub allow_empty_routes: bool,
-    /// Optional size-bounded rotating log file path (falls back to stderr when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -509,7 +462,6 @@ impl ProxyScheme {
     }
 }
 
-/// Validated, normalized upstream proxy URL with percent-decoded credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParsedProxyUrl {
     pub scheme: ProxyScheme,
@@ -518,10 +470,7 @@ pub struct ParsedProxyUrl {
     pub address: String,
     pub username: String,
     pub password: String,
-    /// Stable dedup key hashed from `(scheme, host, port, username, password)`
-    /// (contains no raw password).
     pub canonical_hash: CompactString,
-    /// Safe display URL with password masked for logs, stats, and events.
     pub redacted_url: CompactString,
 }
 
@@ -546,8 +495,6 @@ impl fmt::Debug for ParsedProxyUrl {
 }
 
 impl ParsedProxyUrl {
-    /// Accepts `socks5://`, `socks5h://`, and `http://` (default port 80).
-    /// Matches Go `worker/internal/proxy/socks5.go:New` semantics.
     pub fn parse(raw: &str) -> Result<Self, ProxyError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -608,8 +555,6 @@ impl ParsedProxyUrl {
         }
         let address = format_host_port(&host, port);
 
-        // Normalize socks5 and socks5h identically for ExitState dedup only when
-        // scheme matches; keep exact scheme byte in canonical hash so behavior is exact.
         let mut hasher = Sha256::new();
         hasher.update(scheme.as_str().as_bytes());
         hasher.update(b"\0");
@@ -647,7 +592,6 @@ impl ParsedProxyUrl {
     }
 }
 
-/// Format `host:port`, bracketing IPv6 literals.
 pub fn format_host_port(host: &str, port: u16) -> String {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.contains(':') {
@@ -657,7 +601,6 @@ pub fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-/// Split `host:port` (supporting `[ipv6]:port`).
 pub fn split_host_port(target: &str) -> Result<(String, u16), ProxyError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -698,7 +641,6 @@ pub fn split_host_port(target: &str) -> Result<(String, u16), ProxyError> {
     Ok((host.to_owned(), port))
 }
 
-/// Unmap IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d` -> `a.b.c.d`).
 pub fn unmap_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),

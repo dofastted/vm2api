@@ -61,7 +61,6 @@ fn init_logging(args: &DaemonArgs) {
 
 #[tokio::main]
 async fn main() {
-    // A separate mode with its own `-config`: dispatch before the proxy's parser and logging.
     #[cfg(unix)]
     if std::env::args_os().nth(1).is_some_and(|a| a == "slot-gate") {
         let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -97,8 +96,7 @@ async fn main() {
     let drain_timeout = Duration::from_millis(args.drain_timeout_ms);
     let sighup_args = Arc::new(args.clone());
 
-    // Register SIGHUP synchronously BEFORE `start_daemon` (TLS root init / socket bind)
-    // so a reload signal arriving immediately after spawn never kills the process via SIG_DFL.
+    // Register SIGHUP before `start_daemon` so an early reload signal never triggers SIG_DFL.
     #[cfg(unix)]
     let sighup_sig = if sighup_args.config_path.is_some() {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok()

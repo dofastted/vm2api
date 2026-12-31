@@ -31,7 +31,6 @@ pub struct BoundAddrs {
     pub explicit_http: Option<SocketAddr>,
 }
 
-/// Running data-plane listeners with graceful shutdown and RAII connection drain.
 pub struct RunningDataPlane {
     pub addrs: BoundAddrs,
     shutdown_tx: watch::Sender<bool>,
@@ -44,9 +43,6 @@ impl RunningDataPlane {
         self.shutdown_tx.subscribe()
     }
 
-    /// Stop accepting new connections and wait up to `drain_timeout` for inflight
-    /// connections (tracked via RAII `InflightGuard`) to finish cleanly.
-    /// Returns remaining active count (`0` means fully drained).
     pub async fn shutdown_and_drain(self, drain_timeout: Duration) -> usize {
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks {
@@ -56,8 +52,6 @@ impl RunningDataPlane {
     }
 }
 
-/// Bind all configured data-plane listeners (`listen_tcp`, `listen_dns` UDP+TCP,
-/// optional `listen_socks`, optional `listen_http`) and start accept loops.
 pub async fn start_data_plane(engine: Arc<ProxyEngine>) -> Result<RunningDataPlane, ProxyError> {
     let snap = engine.snapshot_arc();
     let cfg = &snap.cfg;
@@ -114,7 +108,6 @@ pub async fn start_data_plane(engine: Arc<ProxyEngine>) -> Result<RunningDataPla
         addrs.dns_udp = Some(udp.local_addr()?);
         addrs.dns_tcp = Some(dns_tcp_ln.local_addr()?);
 
-        // UDP DNS loop
         {
             let eng = Arc::clone(&engine);
             let sock = Arc::clone(&udp);
@@ -173,7 +166,6 @@ pub async fn start_data_plane(engine: Arc<ProxyEngine>) -> Result<RunningDataPla
             }));
         }
 
-        // TCP DNS loop (supports pipelined/reused queries per connection, exact Go parity)
         {
             let eng = Arc::clone(&engine);
             let mut rx = shutdown_rx.clone();
@@ -359,8 +351,6 @@ async fn handle_transparent_tcp(engine: Arc<ProxyEngine>, stream: TcpStream, pee
     }
 }
 
-/// Forward a TCP client stream targeting `dest` on behalf of `src_ip`.
-/// Exposed for both transparent accept loop and loopback integration tests without iptables.
 pub async fn forward_tcp_direct(
     engine: &Arc<ProxyEngine>,
     stream: TcpStream,
@@ -371,7 +361,6 @@ pub async fn forward_tcp_direct(
     let snap = engine.snapshot_arc();
     let src = unmap_ip(src_ip);
 
-    // 1. Sniff CRAG `KIN-BLOCK\n` on TCP/443 BEFORE resolving/dialing upstream.
     let mut client = stream;
     let prefix =
         match sniff_oauth_block(&mut client, dest, snap.cfg.oauth_block_sniff_timeout()).await {
@@ -386,7 +375,6 @@ pub async fn forward_tcp_direct(
             Err(e) => return Err(e),
         };
 
-    // 2. Fail-closed route lookup by unmapped source IP.
     let resolved = match snap.route_for_ip(src) {
         Ok(r) => r,
         Err(e) => {
@@ -419,9 +407,7 @@ pub async fn forward_resolved_target(
     engine.metrics.tcp_accepted.fetch_add(1, Ordering::Relaxed);
 
     let mut oauth_sniffed = already_sniffed_oauth;
-    // For explicit proxies where a client pipelines early bytes immediately after
-    // `CONNECT ...\r\n\r\n` (full `KIN-BLOCK\n` OR a fragmented proper prefix like `"KIN-"`),
-    // finish sniffing BEFORE dialing upstream so marked connections never dial out.
+    // Finish sniffing pipelined bytes on port 443 before dialing upstream so marked sockets never dial out.
     if !oauth_sniffed && is_oauth_block_dest(dest) && !client.read_prefix().is_empty() {
         let p = client.read_prefix();
         if p.starts_with(OAUTH_BLOCK_BANNER) {
@@ -456,14 +442,12 @@ pub async fn forward_resolved_target(
                 Err(err) => return Err(err),
             }
         } else {
-            // Non-matching first bytes already buffered; cannot be `KIN-BLOCK\n`.
             oauth_sniffed = true;
         }
     }
 
     let now_ms = engine.clock.now_ms();
 
-    // Fail-closed exit admission: policy_blocked / manually_disabled / quarantined / cooldown / half_open_busy.
     if resolved.route_policy_blocked {
         engine
             .metrics
@@ -498,11 +482,6 @@ pub async fn forward_resolved_target(
     };
     let mut half_open_guard = HalfOpenGuard::new(&resolved.exit, admission.acquired_half_open);
 
-    // Per-route (falling back to top-level) `domain_forward` rewrite:
-    // - Unique DNS mapping rewrites directly on the fast path.
-    // - Ambiguous shared IP peeks initial client TLS SNI / HTTP Host (without consuming bytes)
-    //   and forwards the matched observed hostname, falling back cleanly to the literal IP
-    //   instead of failing closed with TCP RST.
     let dial_dest = if resolved.domain_forward {
         match resolved.exit.domain_table.resolve(dest, now_ms) {
             DomainRewrite::Literal(d) => d,
@@ -590,7 +569,6 @@ pub async fn forward_resolved_target(
         dest.to_owned()
     };
 
-    // Global / per-exit / per-entity concurrency semaphore backpressure.
     let _permits = match engine.try_acquire_conn_permits(&resolved) {
         Ok(p) => p,
         Err(err) => {
@@ -601,7 +579,6 @@ pub async fn forward_resolved_target(
         }
     };
 
-    // Upstream dial (0-byte pre-connect max 1 retry; 407/SOCKS auth/post-write 0 retry).
     let upstream = match resolved
         .exit
         .dialer
@@ -642,10 +619,7 @@ pub async fn forward_resolved_target(
             engine.metrics.tcp_failed.fetch_add(1, Ordering::Relaxed);
             return Err(err);
         }
-        // Per RFC 9110 / RFC 1928, standard non-pipelined explicit proxy clients do not
-        // transmit inner tunnel bytes until after receiving `200` / SOCKS5 success ack.
-        // Sniff directly over `TunnelStream` so both empty and fragmented prefixes are checked
-        // before any inner bytes are relayed upstream.
+        // Non-pipelined explicit clients send inner bytes only after CONNECT ack; sniff before relaying.
         if !oauth_sniffed && is_oauth_block_dest(&dial_dest) {
             match sniff_oauth_block(
                 &mut client,
