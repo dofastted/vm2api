@@ -956,6 +956,231 @@ async fn cancelled_panel_proxy_and_refusal_lift_queries_never_recycle_busy_conne
 }
 
 #[tokio::test]
+async fn lift_ban_row_keeps_journal_on_update_and_commit_faults_and_retries_cleanly() {
+    let Some(pg) = fixture().await else { return };
+    {
+        let c = pg.pool.get().await.unwrap();
+        c.batch_execute(
+            "CREATE TABLE IF NOT EXISTS refusal_device_blocks (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                fingerprint TEXT,
+                reason TEXT,
+                subject_kind TEXT NOT NULL DEFAULT 'device',
+                identity_value TEXT,
+                session_id TEXT,
+                violations INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS risk_device_aliases (
+                alias_key TEXT PRIMARY KEY,
+                device_key TEXT NOT NULL REFERENCES refusal_device_blocks (device_id) ON DELETE CASCADE
+            );",
+        )
+        .await
+        .unwrap();
+    }
+
+    let (url, fault) = relay(&pg).await;
+    let pool = crate::db::build_pg_pool(&url, 2).unwrap();
+    let db = StoreDatabase::Postgres(pool.clone());
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let risk = crate::RiskSnapshotStore::new(
+        db,
+        cache,
+        crate::RiskStoreConfig {
+            refresh_interval: Duration::ZERO,
+            ..crate::RiskStoreConfig::default()
+        },
+    );
+
+    let record = |dev: &'static str, req: &'static str, ts: u64| {
+        let risk = Arc::clone(&risk);
+        async move {
+            crate::traits::RiskDataStore::record_violation(
+                risk.as_ref(),
+                crate::ViolationEvent {
+                    principal: crate::RiskPrincipal {
+                        device_id: Some(compact_str::CompactString::const_new(dev)),
+                        ..Default::default()
+                    },
+                    request_id: compact_str::CompactString::const_new(req),
+                    kind: compact_str::CompactString::const_new("refusal_guard"),
+                    detail: None,
+                    rule_id: None,
+                    occurred_at_ms: ts,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let read_row = |key: String| {
+        let pg_pool = pg.pool.clone();
+        async move {
+            let c = pg_pool.get().await.unwrap();
+            c.query_opt(
+                "SELECT source_request_id, violations FROM refusal_device_blocks WHERE device_id = $1",
+                &[&key],
+            )
+            .await
+            .unwrap()
+            .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, i32>(1)))
+        }
+    };
+
+    let key_for = |req: &'static str| {
+        let pg_pool = pg.pool.clone();
+        async move {
+            let c = pg_pool.get().await.unwrap();
+            c.query_one(
+                "SELECT device_id FROM refusal_device_blocks WHERE source_request_id = $1",
+                &[&req],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0)
+        }
+    };
+
+    record("dev-upd-fault", "req-upd-1", 1_700_000_000_000).await;
+    let upd_key = key_for("req-upd-1").await;
+    assert_eq!(
+        read_row(upd_key.clone()).await,
+        Some((Some("req-upd-1".to_owned()), 1))
+    );
+    let next = fault.stuck.load(Ordering::SeqCst) + 1;
+    fault.stick("DELETE FROM refusal_device_blocks");
+    tokio::select! {
+        _ = fault.until_stuck(next) => {}
+        _ = crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-upd-1", None) => {
+            panic!("DELETE lift ended before cancellation");
+        }
+    }
+    pool_answers(&pool).await;
+    assert_eq!(
+        read_row(upd_key.clone()).await,
+        Some((Some("req-upd-1".to_owned()), 1))
+    );
+    let retried =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-upd-1", None)
+            .await
+            .unwrap();
+    assert!(retried, "retry after DELETE cancellation must lift the ban");
+    assert_eq!(read_row(upd_key).await, None);
+
+    record("dev-cmt-fault", "req-cmt-1", 1_700_000_010_000).await;
+    record("dev-cmt-fault", "req-cmt-2", 1_700_000_020_000).await;
+    let cmt_key = key_for("req-cmt-2").await;
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-2".to_owned()), 2))
+    );
+
+    let next = fault.stuck.load(Ordering::SeqCst) + 1;
+    fault.stick("SET violations = $2");
+    tokio::select! {
+        _ = fault.until_stuck(next) => {}
+        _ = crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-1", None) => {
+            panic!("UPDATE lift ended before cancellation");
+        }
+    }
+    pool_answers(&pool).await;
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-2".to_owned()), 2))
+    );
+
+    fault.arm("UPDATE 1", Cut::Unsent);
+    let commit_err =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-1", None)
+            .await;
+    assert!(
+        commit_err.is_err(),
+        "expected COMMIT failure: {commit_err:?}"
+    );
+    assert_eq!(fault.fired(), 1);
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-2".to_owned()), 2))
+    );
+
+    let lifted_2 =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-2", None)
+            .await
+            .unwrap();
+    assert!(lifted_2, "lifting req-cmt-2 must succeed cleanly");
+    assert_eq!(
+        read_row(cmt_key.clone()).await,
+        Some((Some("req-cmt-1".to_owned()), 1))
+    );
+
+    let lifted_1 =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-cmt-1", None)
+            .await
+            .unwrap();
+    assert!(lifted_1, "retrying req-cmt-1 must still lift the ban");
+    assert_eq!(read_row(cmt_key).await, None);
+
+    record("dev-rebase-retry", "req-rb-1", 1_700_000_025_000).await;
+    record("dev-rebase-retry", "req-rb-2", 1_700_000_026_000).await;
+    let rb_key = key_for("req-rb-2").await;
+    fault.arm("UPDATE 1", Cut::Unsent);
+    assert!(
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-rb-1", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read_row(rb_key.clone()).await,
+        Some((Some("req-rb-2".to_owned()), 2))
+    );
+    assert!(
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-rb-1", None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        read_row(rb_key.clone()).await,
+        Some((Some("req-rb-2".to_owned()), 1))
+    );
+    assert!(
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-rb-2", None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(read_row(rb_key).await, None);
+
+    record("dev-unack-fault", "req-unack-1", 1_700_000_030_000).await;
+    let unack_key = key_for("req-unack-1").await;
+    fault.arm("DELETE 1", Cut::Unacknowledged);
+    let unack_err =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-unack-1", None)
+            .await;
+    assert!(
+        unack_err.is_err(),
+        "expected unacknowledged COMMIT error: {unack_err:?}"
+    );
+    assert_eq!(read_row(unack_key).await, None);
+    let retry_unack =
+        crate::traits::RiskDataStore::lift_refusal_penalties(risk.as_ref(), "req-unack-1", None)
+            .await
+            .unwrap();
+    assert!(
+        !retry_unack,
+        "retry after committed DELETE must be a clean no-op"
+    );
+    pool_answers(&pool).await;
+
+    risk.close();
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn stuck_key_lookup_is_an_error_and_its_followers_read_again() {
     let Some(pg) = fixture().await else { return };
     set_quota(&pg, 1).await;

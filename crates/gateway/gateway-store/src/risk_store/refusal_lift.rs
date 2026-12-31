@@ -29,6 +29,7 @@ impl BanState {
     }
 }
 
+#[derive(Clone)]
 struct BanWrite {
     key: String,
     seq: u64,
@@ -90,10 +91,14 @@ impl BanJournal {
         }
     }
 
-    fn take(&mut self, request_id: &str, key: &str) -> Option<(BanWrite, bool)> {
-        let rows = &mut self.request(request_id).rows;
-        let at = rows.iter().position(|w| w.key == key)?;
-        let write = rows.swap_remove(at);
+    fn peek(&self, request_id: &str, key: &str) -> Option<(BanWrite, bool)> {
+        let write = self
+            .requests
+            .get(request_id)?
+            .rows
+            .iter()
+            .find(|w| w.key == key)?
+            .clone();
         let written_since = self
             .requests
             .values()
@@ -102,11 +107,17 @@ impl BanJournal {
         Some((write, written_since))
     }
 
-    fn rebase(&mut self, lifted: &BanWrite) {
+    fn remove(&mut self, request_id: &str, key: &str) -> Option<BanWrite> {
+        let rows = &mut self.requests.get_mut(request_id)?.rows;
+        let at = rows.iter().position(|w| w.key == key)?;
+        Some(rows.swap_remove(at))
+    }
+
+    fn rebase(&mut self, lifted: &BanWrite, up_to: u64) {
         let drop_count =
             |state: &mut BanState| state.violations = (state.violations - lifted.counted).max(1);
         for write in self.requests.values_mut().flat_map(|r| &mut r.rows) {
-            if write.key != lifted.key || write.seq < lifted.seq {
+            if write.key != lifted.key || write.seq <= lifted.seq || write.seq > up_to {
                 continue;
             }
             if write.before.as_ref() == Some(&lifted.after) {
@@ -260,6 +271,15 @@ impl RiskSnapshotStore {
     }
 
     async fn lift_ban_row(&self, request_id: &str, key: &str) -> Result<bool, StoreError> {
+        enum LiftOutcome {
+            Missing,
+            Stale,
+            Committed {
+                write: BanWrite,
+                still_ours: bool,
+                rebase_up_to: u64,
+            },
+        }
         let StoreDatabase::Postgres(pool) = &self.db;
         let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
         let client = tokio::time::timeout_at(deadline, pool.get())
@@ -267,18 +287,18 @@ impl RiskSnapshotStore {
             .map_err(|_| StoreError::Timeout("refusal lift PG checkout timed out".into()))?
             .map_err(database_error)?;
         let mut client = crate::db::InUse::new(client);
-        let lifted = tokio::time::timeout_at(deadline, async {
+        let outcome = tokio::time::timeout_at(deadline, async {
             let tx = client.transaction().await.map_err(database_error)?;
             let current = lock_ban_row(&tx, key).await?.current;
-            let Some((write, written_since)) = self.ban_journal.lock().take(request_id, key) else {
+            let Some((write, written_since)) = self.ban_journal.lock().peek(request_id, key) else {
                 tx.rollback().await.map_err(database_error)?;
-                return Ok(false);
+                return Ok(LiftOutcome::Missing);
             };
             let Some(current) = current.filter(|c| {
                 c.first_seen_at == write.after.first_seen_at && write.before.as_ref() != Some(c)
             }) else {
                 tx.rollback().await.map_err(database_error)?;
-                return Ok(false);
+                return Ok(LiftOutcome::Stale);
             };
             let still_ours = !written_since
                 && !write.shared
@@ -320,15 +340,37 @@ impl RiskSnapshotStore {
                 )
                 .await
                 .map_err(database_error)?;
-                self.ban_journal.lock().rebase(&write);
             }
+            let rebase_up_to = self.ban_journal.lock().seq;
             tx.commit().await.map_err(database_error)?;
-            Ok::<bool, StoreError>(true)
+            Ok::<LiftOutcome, StoreError>(LiftOutcome::Committed {
+                write,
+                still_ours,
+                rebase_up_to,
+            })
         })
         .await
         .map_err(|_| StoreError::Timeout("refusal lift PG transaction timed out".into()))??;
         drop(client.release());
-        Ok(lifted)
+        match outcome {
+            LiftOutcome::Missing => Ok(false),
+            LiftOutcome::Stale => {
+                self.ban_journal.lock().remove(request_id, key);
+                Ok(false)
+            }
+            LiftOutcome::Committed {
+                write,
+                still_ours,
+                rebase_up_to,
+            } => {
+                let mut journal = self.ban_journal.lock();
+                journal.remove(request_id, key);
+                if !still_ours {
+                    journal.rebase(&write, rebase_up_to);
+                }
+                Ok(true)
+            }
+        }
     }
 
     async fn lift_cooldown(&self, receipt: &UpstreamMarkerReceipt) -> Result<bool, StoreError> {
