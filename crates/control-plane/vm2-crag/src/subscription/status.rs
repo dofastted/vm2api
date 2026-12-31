@@ -465,3 +465,22 @@ pub(crate) async fn count_enabled(
     }
     Ok(enabled)
 }
+
+#[tokio::test(start_paused = true)]
+async fn enabled_probes_bound_large_fleet_latency() {
+    let start = tokio::time::Instant::now();
+    let probes: Vec<super::BoxFut<'_, CragResult<bool>>> = (0..400)
+        .map(|i| -> super::BoxFut<'_, CragResult<bool>> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Ok(i % 2 == 0)
+            })
+        })
+        .collect();
+    assert_eq!(count_enabled(probes).await.unwrap(), 200);
+    assert!(
+        start.elapsed().as_millis() < 4000,
+        "elapsed={:?}",
+        start.elapsed()
+    );
+}
