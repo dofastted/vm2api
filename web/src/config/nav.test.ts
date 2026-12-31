@@ -12,7 +12,6 @@ import {
   type ViewId,
 } from './nav'
 
-// Every page file under _authenticated, as the path the router serves.
 const PAGE_PATHS = Object.keys(
   import.meta.glob('/src/routes/_authenticated/**/*.tsx')
 )
@@ -23,7 +22,6 @@ const PAGE_PATHS = Object.keys(
   .map((path) => path.replace(/\/index$/, '') || '/')
   .sort()
 
-// Mirror of PANEL_VIEWS in crates/control-plane/vm2-panel/src/acl.rs.
 const BACKEND_VIEWS: ViewId[] = [
   'overview',
   'cluster',
@@ -49,10 +47,8 @@ const BACKEND_VIEWS: ViewId[] = [
   'crag-subscription',
   'machines',
 ]
-// 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
 const FRONTEND_VIEWS: ViewId[] = ['lifecycles']
 const PANEL_VIEWS: ViewId[] = [...BACKEND_VIEWS, ...FRONTEND_VIEWS]
-// `/me` 归一之后各角色的视图（后端视图 + 跟随 `vm` 的 lifecycles）。
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
   admin: PANEL_VIEWS,
   super: [

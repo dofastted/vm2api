@@ -1,4 +1,3 @@
-/* 列表与弹出卡片共用面板色板，额度的中间两档单独区分。 */
 .vm-ed {
   --ve-hover: var(--muted);
   --ve-selected: var(--select-surface);
@@ -24,7 +23,6 @@
   white-space: nowrap;
 }
 
-/* 状态标记：颜色之外再用形状区分。正常圆点，受限菱形，不可用方块带横杠。 */
 .ve-mk {
   display: inline-block;
   flex: none;
@@ -75,7 +73,6 @@
   background: var(--status-bad-solid);
 }
 
-/* 页头 */
 .ve-page kbd {
   display: inline-grid;
   place-items: center;
@@ -137,7 +134,6 @@
   gap: 8px;
 }
 
-/* 工具栏 */
 .ve-tool {
   display: flex;
   flex-wrap: wrap;
@@ -217,7 +213,6 @@
   height: 13px;
 }
 
-/* 批量条：换一组 token，里面的共用按钮跟着变成深底配色 */
 .ve-batch {
   --background: transparent;
   --foreground: #fbfaf6;
@@ -238,7 +233,6 @@
   --card: #33302a;
 }
 
-/* 平台分段：底线就是这个平台的状态构成 */
 .ve-tabs {
   display: grid;
   grid-auto-flow: column;
@@ -315,7 +309,6 @@
   margin-top: 6px;
 }
 
-/* 简明模式的三段态势 */
 .ve-pos {
   display: grid;
   grid-template-columns: 0.98fr 1.06fr 1.12fr;
@@ -541,7 +534,6 @@ button.ve-focus:hover {
   color: var(--text-tertiary);
 }
 
-/* 剩余额度条。没有可信读数时只画虚线槽，不画填充。 */
 .ve-tr {
   height: 4px;
   overflow: hidden;
@@ -553,7 +545,6 @@ button.ve-focus:hover {
   height: 100%;
   border-radius: 2px;
 }
-/* 按实际用量分四档：青绿充足，蓝过半，橙吃紧，莓红快用完 */
 i[data-use='rich'] {
   background: var(--status-ok-solid);
 }
@@ -566,7 +557,6 @@ i[data-use='low'] {
 i[data-use='out'] {
   background: var(--status-bad-solid);
 }
-/* 七日条：一天一格，竖线是窗口剩余时间 */
 .ve-tr[data-week] {
   position: relative;
 }
@@ -643,7 +633,6 @@ b[data-level='out'] {
   margin: 4px 0;
 }
 
-/* 详细模式的单行 KPI 带 */
 .ve-kpi {
   display: flex;
   align-items: center;
@@ -712,7 +701,6 @@ b[data-level='out'] {
   color: var(--text-tertiary);
 }
 
-/* 简明列表：一组一张纸，组头吸顶 */
 .ve-grid {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) 296px 164px 168px 206px;
@@ -792,7 +780,6 @@ b[data-level='out'] {
   grid-column: 2;
   margin-top: 4px;
 }
-/* 次要标签：放不下的整个换到下一行并被裁掉，不挤状态原因 */
 .ve-rest {
   display: flex;
   flex: 1 1 0;
@@ -803,7 +790,6 @@ b[data-level='out'] {
   min-width: 0;
   overflow: hidden;
 }
-/* 首项不会自己换行，垫一个零宽的占位，放不下时才会整个落到下一行 */
 .ve-rest::before {
   width: 0;
   height: 20px;
@@ -814,7 +800,6 @@ b[data-level='out'] {
   font-size: 14.5px;
   font-weight: 500;
 }
-/* 套餐名太长时先截套餐（悬停看全名），邮箱留全 */
 .ve-who .l1 > .ve-tier {
   max-width: 120px;
   overflow: hidden;
@@ -844,7 +829,6 @@ b[data-level='out'] {
   gap: 18px;
   min-width: 0;
 }
-/* Google 有三个系列 */
 .ve-qs:has(> :nth-child(3)) {
   gap: 12px;
 }
@@ -898,8 +882,6 @@ b[data-level='out'] {
   margin-inline-end: auto;
 }
 
-/* 详细运维：页面占满一屏，只有表格自己滚动 */
-/* 基准高度取 0：按内容算会把换行后的应用顶栏压扁，按钮盖住标题 */
 .ve-page[data-layout='fixed'] {
   flex-basis: 0;
   padding-bottom: 0;
@@ -961,11 +943,9 @@ b[data-level='out'] {
 .ve-dt [role='cell'] {
   overflow: hidden;
 }
-/* 列宽拖条的层级只在自己的表头格里算，横向滚动时不会盖到固定列上 */
 .ve-dt [role='columnheader'] {
   isolation: isolate;
 }
-/* 最后一列让出操作列左侧渐隐的宽度，滚到头能看全 */
 .ve-dt [role='row'] > :nth-last-child(2) {
   padding-inline-end: 34px;
 }
@@ -1044,7 +1024,6 @@ b[data-level='out'] {
   background: linear-gradient(to right, transparent, var(--cell));
   pointer-events: none;
 }
-/* 编号自成一列，表头和各行同宽 */
 .ve-dt .code {
   flex: none;
   min-width: 66px;
@@ -1078,7 +1057,6 @@ b[data-level='out'] {
 .ve-dt .num .sub {
   justify-content: flex-end;
 }
-/* 行高固定，倒计时和取消按钮收在一行里，触屏也不撑出去 */
 .ve-dt [data-auto-stop-state='pending'] {
   padding-block: 0;
 }
@@ -1131,7 +1109,6 @@ b[data-level='out'] {
   color: var(--primary-foreground);
 }
 
-/* 手机上的详细运维：同一张卡往下展开 */
 .ve-extra {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1149,7 +1126,6 @@ b[data-level='out'] {
   overflow-wrap: anywhere;
 }
 
-/* 抽屉 */
 .ve-drawer {
   width: min(608px, 100vw);
   max-width: none;
@@ -1158,7 +1134,6 @@ b[data-level='out'] {
 .ve-drawer:focus {
   outline: none;
 }
-/* 共用的关闭按钮和上一台、下一台对齐 */
 .ve-drawer > button {
   top: calc(23px + env(safe-area-inset-top, 0px));
 }
@@ -1366,7 +1341,6 @@ b[data-level='out'] {
   background: var(--card);
 }
 
-/* 列宽先收窄，保证身份列放得下完整的状态原因 */
 @container vm-page (max-width: 1320px) {
   .ve-grid {
     grid-template-columns: 10px minmax(0, 1fr) 246px 118px 148px 186px;
@@ -1415,7 +1389,6 @@ b[data-level='out'] {
     display: none;
   }
 }
-/* 放不下一行时每台一张卡，信息不减少 */
 @container vm-page (max-width: 880px) {
   .ve-gh .col {
     display: none;

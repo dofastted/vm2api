@@ -8,7 +8,6 @@ import {
 } from '@/components/ui/popover'
 import { moveCol } from './vm-table-columns'
 
-/** 列显隐与顺序；列宽仍在表头上拖动，或聚焦把手后按 ←/→。 */
 export function VmColumnSettings({
   columns,
   order,
@@ -17,13 +16,11 @@ export function VmColumnSettings({
   onHiddenChange,
   onReset,
 }: {
-  /** 当前可设置的列，已按显示顺序排好。 */
   columns: readonly { id: string; label: string }[]
   order: string[]
   hidden: readonly string[]
   onOrderChange: (next: string[]) => void
   onHiddenChange: (next: string[]) => void
-  /** 列序、显隐或列宽改过时才传。 */
   onReset?: () => void
 }) {
   return (

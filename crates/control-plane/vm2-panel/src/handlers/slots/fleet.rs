@@ -220,7 +220,7 @@ pub async fn put_package(
     Extension(auth): Extension<AuthContext>,
     body: Body,
 ) -> Response {
-    let (_svc, lc, rt) = match ctx(&state) {
+    let (svc, lc, rt) = match ctx(&state) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -277,9 +277,20 @@ pub async fn put_package(
                 load_source: "vm_package_update".into(),
                 ..CommitOpts::default()
             };
-            commit
+            let committed = commit
                 .commit(&spec, Some(&id2), &opts, &|_| true)
-                .map_err(|e| pkg_fail(&e))
+                .map_err(|e| pkg_fail(&e))?;
+            if spec.credential.is_some()
+                && let Some(runtime) = &svc.cred_runtime
+            {
+                let vm = obj_value(&committed.vm);
+                let account_key = truthy(vm.pointer("/claude/account_uuid"))
+                    .then(|| vm2_schedcfg::claude::resolve_account_session_key(&vm));
+                runtime
+                    .credential_imported(&id2, account_key.as_deref())
+                    .await;
+            }
+            Ok(committed)
         })
         .await;
     let committed = match out {

@@ -23,7 +23,6 @@ export type PanelErrorMetadata = {
   type?: string
   code?: string
   details?: unknown
-  /** 放置预检失败（`placement_preflight_failed`）时的 `error.checks`。 */
   checks?: unknown
   data?: unknown
 }
@@ -148,12 +147,6 @@ function apiErrorFrom(payload: unknown, status: number, fallback: string) {
   return new ApiError(message, normalizedStatus, metadata)
 }
 
-/**
- * 没有 message 的失败响应要带上状态码，否则用户反馈里只剩一句没有信息量的
- * 「请求失败」：HTTP/2 下 `res.statusText` 恒为空串，网关返回 HTML 错误页时
- * `res.json()` 又退化成 `{}`，两者叠加就把唯一的线索吞掉了。带上状态码才能
- * 一眼分开网关拦截（403/502）和后端业务错误。
- */
 function transportFailure(status: number, statusText = ''): string {
   const text = String(statusText || '').trim()
   if (!status) return '请求失败'
@@ -229,13 +222,10 @@ export type VmPatch = {
   prompt_mask_override?: string | null
   dataplane?: 'wrap' | 'cc' | 'crag' | ''
   crag_kernel_version?: 'legacy' | 'v2' | ''
-  /** null = 去掉本槽覆盖，跟随分档 / 全局。 */
   max_concurrency?: number | null
   max_rpm?: number | null
-  /** OpenAI only; null clears the pin and follows codex.quota.max_sessions. */
   max_sessions?: number | null
   ws_warm_target?: number | null
-  /** Claude family mode; null clears the slot override. */
   max_primary_sessions?: number | null
   max_subagents_per_session?: number | null
   session_slots?: number | null
@@ -243,11 +233,8 @@ export type VmPatch = {
   allowed_models?: string[]
   auth_scheme?: string
   schedule_level?: number | 'auto' | null
-  /** 同优先级权重（1–100）；null 恢复默认 10。 */
   weight?: number | null
-  /** null = 清除工作时段，恢复 24h 接单。 */
   active_hours?: VmActiveHours | null
-  /** Docker 槽在线提升内存（仅上调）。 */
   memory?: string
   machine?: { memory?: string }
 }
@@ -407,7 +394,6 @@ type LoginPayload = {
   message?: string
 }
 
-/** 登录与验证码两步都是公开端点：不带会话、不触发会话过期。 */
 async function postLogin(
   base: string,
   path: string,
@@ -456,14 +442,9 @@ function sessionFrom(
   }
 }
 
-/**
- * 第一步：用户名 + 密码。账号开了两步验证时返回 `kind: 'totp'` 和
- * challenge，调用方再用 {@link loginTotpRequest} 带验证码换会话。
- */
 export async function loginRequest(input: {
   username: string
   password: string
-  /** 可选：一次性提交验证码，省掉第二步往返。 */
   code?: string
   base?: string
 }): Promise<LoginOutcome> {
@@ -483,7 +464,6 @@ export async function loginRequest(input: {
   return sessionFrom(res, json, url, input.username)
 }
 
-/** 第二步：challenge + 验证码（或恢复码）换会话。 */
 export async function loginTotpRequest(input: {
   challenge: string
   code: string
@@ -502,7 +482,6 @@ export function twoFactorStatusRequest() {
   return api<TwoFactorStatus>('/api/panel/2fa')
 }
 
-/** 生成待确认的密钥。改动第二因素要重新验证密码。 */
 export function twoFactorSetupRequest(password: string) {
   return api<TwoFactorSetup>('/api/panel/2fa/setup', {
     method: 'POST',
@@ -531,7 +510,6 @@ export function twoFactorRecoveryRequest(password: string) {
   })
 }
 
-/** 管理员解锁：清掉目标账号的两步验证，下次登录只要密码。 */
 export function resetUserTwoFactorRequest(id: string) {
   return api<{ username: string; reset: boolean }>(
     `/api/panel/users/${encodeURIComponent(id)}/2fa`,

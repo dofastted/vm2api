@@ -14,6 +14,7 @@ export const REASON_CODE_LABELS: Readonly<Record<string, string>> = {
   ban_suspected: '疑似封禁(复核中)',
   credential_revoked: '凭证已吊销',
   reauth: '需重新授权',
+  identity_drift: '身份漂移',
   verify_account: '需验证账号',
   location_unsupported: '地区不受支持',
   client_unsupported: '客户端不受支持',
@@ -192,7 +193,9 @@ export function verdictPrimaryView(
     }
   }
   if (cred.kind === 'needs_user_action') {
-    const label = USER_ACTION_LABELS[cred.action] || '需人工处理'
+    const label = findFinding(verdict, 'credential', 'identity_drift')
+      ? '身份漂移，请重新登录或重新授权'
+      : USER_ACTION_LABELS[cred.action] || '需人工处理'
     return {
       availability: 'unavailable',
       restricted: false,

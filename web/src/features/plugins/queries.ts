@@ -44,20 +44,16 @@ export function updatePlugin(
   })
 }
 
-/** What `claude-translation` saves: its writable settings, a key to store, or both. */
 export type ClaudeTranslationPatch = Partial<
   Omit<
     ClaudeTranslationConfig,
     'has_key' | 'key_source' | 'key_locked' | 'can_store'
   >
 > & {
-  /** Stored encrypted. Left out keeps the key in force. */
   api_key?: string
-  /** Forget the saved key. */
   clear_key?: boolean
 }
 
-/** `PUT` of `claude-translation`: saves a patch and returns the plugin as saved. */
 export function updateClaudeTranslation(
   id: string,
   payload: ClaudeTranslationPatch
@@ -71,19 +67,15 @@ export function updateClaudeTranslation(
   )
 }
 
-/** A test changes nothing: `connect` tries the key alone, `preview` translates `text`. */
 export type ClaudeTranslationPreview = ClaudeTranslationPatch &
   ({ action: 'connect' } | { action: 'preview'; text: string })
 
-/** The reply of a test. */
 export type ClaudeTranslationPreviewReply = {
   plugin_id: string
   text: string
-  /** The text needs no translation in that direction. */
   skipped: boolean
 }
 
-/** `run` of `claude-translation`: tries a patch without saving it. */
 export function previewClaudeTranslation(
   id: string,
   body: ClaudeTranslationPreview
@@ -122,7 +114,6 @@ export function recoverPluginSlot(id: string, vmId: string) {
 const audioPath = (id: string) =>
   `/api/panel/plugins/${encodeURIComponent(id)}/audio`
 
-/** One clip as a `data:` URL, for listening. */
 export function pluginAudioQueryOptions(
   id: string,
   kind: ProbeAudioKind,
@@ -135,7 +126,6 @@ export function pluginAudioQueryOptions(
   })
 }
 
-/** Upload or replace the custom clip; without `data` only answer and prompt change. */
 export function uploadPluginAudio(
   id: string,
   body: {

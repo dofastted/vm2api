@@ -48,7 +48,6 @@ export function PoolModelSelector({
     [value]
   )
   const preset = useMemo(() => detectPoolModelPreset(normalized), [normalized])
-  // 按产品需求，默认不展开全部模型清单，仅展示一键预设按钮
   const [showCustom, setShowCustom] = useState(false)
   const [search, setSearch] = useState('')
   const [manualId, setManualId] = useState('')

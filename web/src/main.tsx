@@ -50,8 +50,6 @@ const queryClient = new QueryClient({
         return failureCount < 1
       },
       refetchOnWindowFocus: false,
-      // panel data is dashboard-grade, not live — remounting a page within
-      // this window should read cache instead of re-hitting the gateway
       staleTime: 30_000,
     },
   },

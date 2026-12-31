@@ -162,7 +162,6 @@ describe('filterVms fleet chips', () => {
         (r) => r.id
       )
     ).toEqual(['vm-2', 'vm-1', 'vm-3'])
-    // Once restriction clears, vm-1 rises back ahead of vm-2
     const a1Recovered = {
       ...a1Restricted,
       restricted: false,

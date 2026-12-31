@@ -124,7 +124,6 @@ afterEach(() => {
 
 const PERMS = { credential: true, power: true }
 
-/** 列表行里那颗主按钮；权限不够时 `allowedAction` 会退回调度开关。 */
 function clickRowAction(vm: Vm): string | undefined {
   const action = allowedAction(vm, PERMS)
   if (action.kind === 'switch') throw new Error('没有主按钮')

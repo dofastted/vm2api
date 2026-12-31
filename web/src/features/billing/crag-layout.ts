@@ -1,12 +1,3 @@
-/**
- * presentation.layout —— crag-auth 目录里的可选排版声明。
- *
- * 全链路可选：缺失或非法时调用方退回各自的原有默认排版，绝不因排版字段
- * 让目录整体不可用。正式买家页与 /crag-preview 画布共用本模块，保证
- * 「有 layout 时」两边排版一致。
- */
-
-/** 线上形状：全部可选，未知键由 normalizeLayout 忽略。 */
 export type PresentationLayout = {
   plan_columns?: 1 | 2 | 3
   card_density?: 'regular' | 'compact'
@@ -16,27 +7,18 @@ export type PresentationLayout = {
   featured_label?: string
 }
 
-/** 解析后形状：字段全必填，消费侧无需再处理 undefined。 */
 export type ResolvedLayout = {
   planColumns: 1 | 2 | 3
   cardDensity: 'regular' | 'compact'
   ordersPosition: 'below' | 'side'
   showMonthlyPrice: boolean
   featuredSku: string | null
-  /** null 表示用 featuredFallback 兜底，不是「不显示角标」。 */
   featuredLabel: string | null
 }
 
 export const FEATURED_LABEL_MAX = 12
 export const featuredFallback = '推荐'
 
-/**
- * 逐字段宽容解析：非法字段丢弃回落默认，绝不抛错。
- *
- * 缺失、非对象、全字段非法都解析为同一份缺省排版（2 列 / regular / below /
- * 显示月价 / 无推荐），与 crag-auth 的语义一致 —— Auth 在布局等于默认时直接
- * 不写 `layout` 键，所以「没有 layout」和「layout 全取默认」是同一个状态。
- */
 export function normalizeLayout(value: unknown): ResolvedLayout {
   const raw: Record<string, unknown> =
     typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -72,25 +54,18 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
 }
 
-/**
- * 列数查表。Tailwind JIT 扫源码，类名必须是静态字面量，不能拼 `sm:grid-cols-${n}`。
- *
- * 契约只说「宽屏每行套餐数，窄屏仍单列」。3 列到 xl(1280px) 才放开 ——
- * 选购区右侧还有账单，1024px 塞 3 张卡会挤压名称和价格。
- */
+// Tailwind JIT requires static literal class names; do not interpolate sm:grid-cols-${n}.
 export const planColumnClass: Record<1 | 2 | 3, string> = {
   1: '',
   2: 'sm:grid-cols-2',
   3: 'sm:grid-cols-2 xl:grid-cols-3',
 }
 
-/** 密度类名。compact 只收紧空间，不删减任何信息。 */
 export const densityClass = {
   regular: { grid: 'gap-2', card: 'min-h-[4.5rem] px-4 py-2.5' },
   compact: { grid: 'gap-1.5', card: 'min-h-14 px-3.5 py-1.5' },
 } as const
 
-/** 拼类名并丢掉空片段，避免单列（空列数类名）留下多余空格。 */
 export function join(...parts: Array<string | undefined>) {
   return parts.filter(Boolean).join(' ')
 }

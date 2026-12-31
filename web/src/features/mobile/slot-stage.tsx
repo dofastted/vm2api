@@ -17,7 +17,6 @@ const VmSheet = lazy(() =>
   import('./vm-sheet').then((m) => ({ default: m.VmSheet }))
 )
 
-/** 待办页和虚拟机页共用：槽位操作、确认弹窗和单台详情。 */
 export function SlotStage({
   data,
   dialogs,

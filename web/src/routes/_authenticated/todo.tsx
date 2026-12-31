@@ -8,7 +8,6 @@ const TodoPage = lazy(() =>
   import('@/features/mobile/todo-page').then((m) => ({ default: m.TodoPage }))
 )
 
-/** 待办只有手机版；电脑上打开这个地址去虚拟机列表，要处理的都在那里。 */
 function TodoRoute() {
   if (!useIsMobile()) return <Navigate to='/vm' replace />
   return (

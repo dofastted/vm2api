@@ -47,7 +47,6 @@ import {
   type CodexSource,
 } from './codex-batch-store'
 
-/** 新增上号方式：在这里加一项和它的面板，结果列表与重试共用。 */
 const METHODS = [
   { value: 'oauth', label: 'OAuth 授权', Panel: OauthPanel },
   { value: 'file', label: '账号文件 / 粘贴 JSON', Panel: FilePanel },
@@ -129,7 +128,6 @@ export function CodexBatch() {
     useState<(typeof METHODS)[number]['value']>('oauth')
   const { Panel } = METHODS.find((m) => m.value === method) ?? METHODS[0]
   const rows = useCodexBatch((state) => state.rows)
-  // 授权链接只在本页内存里，刷新就对不上回调了；站内跳转不受影响。
   useBlocker({
     enableBeforeUnload: () => rows.some((row) => row.status === 'waiting'),
     shouldBlockFn: () => false,
@@ -353,7 +351,6 @@ function FilePanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
           />
         ) : null}
 
-        {/* 桌面端表格 */}
         <div className='hidden max-h-96 overflow-auto rounded-md border md:block'>
           <Table>
             <TableHeader>
@@ -404,7 +401,6 @@ function FilePanel({ proxyState }: { proxyState: BatchProxyOptionsState }) {
           </Table>
         </div>
 
-        {/* 移动端卡片列表 */}
         <ul className='max-h-[28rem] divide-y overflow-y-auto rounded-md border md:hidden'>
           {preview.items.map((item) => {
             const k = previewItemKey(item)
@@ -523,7 +519,6 @@ export function ProxyCell({
   row: BatchRow
   proxyState: BatchProxyOptionsState
 }) {
-  // 建槽失败（无 vmId）时允许直接改选代理再重试；未改选则沿用上次选中的代理。
   if (row.status === 'failed' && !row.vmId) {
     return (
       <div className='space-y-1'>
@@ -612,7 +607,6 @@ function Results({
         </div>
       </div>
 
-      {/* 桌面端结果表 */}
       <div className='hidden max-h-[32rem] overflow-auto rounded-md border md:block'>
         <Table>
           <TableHeader>
@@ -652,7 +646,6 @@ function Results({
         </Table>
       </div>
 
-      {/* 移动端结果卡片 */}
       <ul className='max-h-[36rem] divide-y overflow-y-auto rounded-md border md:hidden'>
         {rows.map((row) => (
           <li key={row.key} className='space-y-2 p-3'>

@@ -111,7 +111,7 @@ export function toPercentUsed(
   if (value == null) return null
   const n = Number(value)
   if (!Number.isFinite(n)) return null
-  // 成员 *_pct 的 1 表示 1%，VM utilization 的 1 表示 100%。保留旧版小数比例兼容。
+  // 成员 *_pct 的 1 表示 1%，VM utilization 的 1 表示 100%。
   const isRatio = n < 1 || (n === 1 && source === 'vm')
   return Math.round(isRatio ? n * 100 : n)
 }
@@ -291,7 +291,6 @@ export function PoolMembersTab({
     () => new Map(candidates.map((c) => [c.node_key, c])),
     [candidates]
   )
-  // Google 成员的状态和原因直接用机器页列表的同一套计算，两处说法一致。
   const geminiStatusMap = useMemo(() => {
     const inventory = geminiQ.data
     const now = Date.now()
@@ -393,7 +392,6 @@ export function PoolMembersTab({
     onError: (err: Error) => toast.error(err.message),
   })
 
-  // 合并实时候选元数据并计算有效等级
   const enriched = useMemo(() => {
     return draft.map((m) => {
       const key = m.node_key || nodeKeyOf(m.node_type, m.node_id)
@@ -445,7 +443,6 @@ export function PoolMembersTab({
     })
   }, [draft, candidateMap, pool, allPools])
 
-  // 按二态（可用在前，不可用在后）+ 受限沉底 + member_role (active > standby) + effective_weight_tier 降序分层
   const tierGroups = useMemo(() => {
     const nowMs = Date.now()
     const isMemberUnavailable = (item: (typeof enriched)[number]) =>
@@ -492,7 +489,6 @@ export function PoolMembersTab({
     return [...groups.values()]
   }, [enriched])
 
-  // 检测混用 auto 与 manual=5（PRD §4.2 混排标尺提示）
   const hasMixedAutoAndManual5 = useMemo(() => {
     const hasAuto = enriched.some(
       (i) => i.weightMode === 'auto' || i.weightMode === 'auto_7d_reset'
@@ -794,7 +790,6 @@ export function PoolMembersTab({
                         </div>
                       </div>
 
-                      {/* 行内编辑：权重等级覆盖 / sub_weight / active-standby / enabled */}
                       <div className='flex flex-wrap items-center gap-2'>
                         {row.member.node_type !== 'codex_vm' && (
                           <Select

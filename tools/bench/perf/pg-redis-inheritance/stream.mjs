@@ -1,26 +1,4 @@
 #!/usr/bin/env node
-/**
- * Live WSL verification, regression & load benchmark for `GET /api/panel/usage-logs/stream` SSE.
- *
- * Strictly asserts (exits non-zero on ANY failure):
- *   1. Contract & Resume:
- *      - SSE headers, `: connected` preamble, real HTTP 200 inference (zero 4xx/5xx),
- *        in-flight -> completed upsert, field-for-field parity with `GET /api/panel/usage-logs`.
- *      - Disconnect + `?after=` resume: 5/5 replayed, 0 duplicates, 0 missed.
- *      - HTTP 409 `snapshot_required` cases strictly return ONLY `{"ok":false,"code":"snapshot_required"}`.
- *   2. Per-connection load benchmark (1 / 20 / 100 subscribers @ 100 req/s steady + 500 req/s burst):
- *      - Measures completion-to-SSE latency for EVERY subscriber connection (per-conn p50/p95 + pooled p50/p95/p99).
- *      - Asserts 0 HTTP errors, 0 missed frames, 0 duplicate completed frames on EVERY connection.
- *      - Counts real PostgreSQL SQL executions via `pg_stat_statements` (reset before each scenario).
- *   3. Regression scenarios:
- *      - Dual-instance (`--peer-base`): write on Instance A, verify 100% SSE delivery on Instance B
- *        (including full dual-instance load if `--dual-subscribers` configured).
- *      - Fault injection (Redis watermark gap): inject unprovable Redis seq jump, verify subscriber
- *        receives `event: snapshot_required` and old cursor returns HTTP 409.
- *      - Revocation & tenant key transfer: transfer tenant API key A -> B and revoke/logout session;
- *        assert 0 leaked rows after revocation (live & replay).
- */
-
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -170,7 +148,6 @@ function runPsql(args, sql) {
     try {
       return execFileSync('psql', [args.pgUrl, '-v', 'ON_ERROR_STOP=1', '-AtF', '\t', '-c', sql], execOpts)
     } catch {
-      // fall through to docker exec
     }
   }
   return execFileSync(
@@ -508,7 +485,6 @@ async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders
       resolveConnected(false)
     }
   })()
-  // Prevent unhandled rejection before close() observes streamErrors.
   pump.catch(() => {})
   const connected = await Promise.race([connectedPromise, sleep(5000).then(() => false)])
   if (streamErrors.length > 0) {
@@ -623,7 +599,6 @@ async function verifyContractAndResume(args) {
   const resumeAnchor = completedFrame.frame.id
   assert(Boolean(resumeAnchor), 'Completed SSE frame missing id cursor')
 
-  // Disconnect & fire 5 real HTTP 200 requests while offline.
   const offlineReqIds = []
   for (let i = 0; i < 5; i++) {
     const r = await sendInference(args.base, args.apiKey, args.model, `resume-${i}`)
@@ -660,7 +635,6 @@ async function verifyContractAndResume(args) {
   )
   assert(dupCount === 0, `Expected 0 replay duplicates, got ${dupCount}`)
 
-  // Strictly verify 409 body has ONLY {"ok":false,"code":"snapshot_required"}.
   const epoch = resumeAnchor.split(':').slice(0, -1).join(':')
   const cases = [
     ['malformed', 'after=not-a-cursor'],
@@ -710,7 +684,6 @@ async function runSubscriberScenario(
 
   const subs = []
   for (let i = 0; i < subscriberCount; i++) {
-    // 80% unfiltered, 20% model-filtered (matching args.model so every request matches every sub).
     const query = i % 5 === 4 ? `model=${encodeURIComponent(args.model)}` : ''
     const idx = i
     const sub = await openSseSubscriber(readBase, auth, query, (f) => {
@@ -734,7 +707,6 @@ async function runSubscriberScenario(
     subs.push(sub)
   }
 
-  // Drain any quiet time and reset pg_stat_statements right before load starts.
   await sleep(150)
   resetPgStatStatements(args)
   const cpuStart = readProcCpuTicks(cpuPid)
@@ -794,7 +766,6 @@ async function runSubscriberScenario(
 
   await Promise.all(inflightPromises)
 
-  // Wait up to 3s for every subscriber to drain all committed events (PG flush + 50ms SSE batch + Redis relay).
   const drainDeadline = Date.now() + 3000
   while (Date.now() < drainDeadline) {
     let allCaughtUp = true
@@ -825,7 +796,6 @@ async function runSubscriberScenario(
     await sub.close()
   }
 
-  // Compute per-connection metrics across ALL connections!
   const perConnP50 = []
   const perConnP95 = []
   const perConnP99 = []
@@ -921,7 +891,6 @@ async function runSubscriberScenario(
     },
   }
 
-  // HARD PER-CONNECTION ASSERTIONS — any failure exits non-zero!
   assert(httpErrors === 0, `[${label}] httpErrors=${httpErrors} (must be 0): ${JSON.stringify(firstErrors)}`)
   assert(completionMap.size === seq && seq > 0, `[${label}] trackedCompleted=${completionMap.size} != sent=${seq}`)
   assert(snapshotRequiredSeen === 0, `[${label}] unexpected snapshot_required frames=${snapshotRequiredSeen}`)
@@ -958,7 +927,6 @@ async function verifyFaultTriggersSnapshotRequired(args, targetBase, faultName, 
   })
   assert(sub.status === 200, `[fault:${faultName}] initial subscribe expected 200, got ${sub.status}`)
 
-  // Fire 1 normal request so we have a valid cursor on targetBase.
   const r0 = await sendInference(args.base, args.apiKey, args.model, `fault-${faultName}-seed`)
   assert(r0.status === 200 && Boolean(r0.reqId), `[fault:${faultName}] seed request failed: ${r0.status}`)
   const seedDeadline = Date.now() + 4000
@@ -969,7 +937,6 @@ async function verifyFaultTriggersSnapshotRequired(args, targetBase, faultName, 
 
   const extra = await injectFault()
 
-  // Wait up to 8s (immediate on remote hint gen/seq change, or within 5s periodic watermark reconcile).
   const faultDeadline = Date.now() + 8000
   while (Date.now() < faultDeadline && !sawSnapshotRequired) {
     await sleep(40)
@@ -977,7 +944,6 @@ async function verifyFaultTriggersSnapshotRequired(args, targetBase, faultName, 
   await sub.close()
   assert(sawSnapshotRequired, `[fault:${faultName}] did not emit event: snapshot_required on ${targetBase}`)
 
-  // Reconnecting with the pre-fault cursor MUST now return HTTP 409 {"ok":false,"code":"snapshot_required"}.
   const r409 = await fetch(`${targetBase}/api/panel/usage-logs/stream?after=${encodeURIComponent(lastCursor)}`, {
     headers: { Accept: 'text/event-stream', ...auth },
   })
@@ -1003,7 +969,6 @@ async function runFaultInjectionScenario(args) {
   const genKey = `${args.redisPrefix}usage_logs:gen`
   const journalKey = `${args.redisPrefix}usage_logs:journal`
 
-  // 1. Unprovable Redis watermark gap (`INCRBY seq 5` without journal).
   const watermarkGap = await verifyFaultTriggersSnapshotRequired(args, targetBase, 'watermark-gap', async () => {
     runRedisCli(args, ['INCRBY', seqKey, '5'])
     const r1 = await sendInference(args.base, args.apiKey, args.model, 'fault-gap-trigger')
@@ -1011,7 +976,6 @@ async function runFaultInjectionScenario(args) {
     return { seqKey }
   })
 
-  // 2. Seq reset (`DEL usage_logs:seq`) + rapid catch-up -> publisher generation increments & triggers snapshot_required.
   const seqReset = await verifyFaultTriggersSnapshotRequired(args, targetBase, 'seq-reset', async () => {
     const genBefore = runRedisCli(args, ['GET', genKey])
     const seqBefore = Number(runRedisCli(args, ['GET', seqKey]) || 0)
@@ -1029,7 +993,6 @@ async function runFaultInjectionScenario(args) {
     return { seqKey, genKey, seqBefore, genBefore, genAfter }
   })
 
-  // 3. Publisher generation switch / Redis key wipe (`DEL seq gen journal`) -> fresh nonce & snapshot_required.
   const genSwitch = await verifyFaultTriggersSnapshotRequired(args, targetBase, 'gen-switch', async () => {
     const genBefore = runRedisCli(args, ['GET', genKey])
     runRedisCli(args, ['DEL', seqKey, genKey, journalKey])
@@ -1060,7 +1023,6 @@ async function runRevocationScenario(args) {
   const alicePass = `AlicePass!${suffix}`
   const bobPass = `BobPass!${suffix}`
 
-  // Create 2 tenant users via panel admin API.
   const createUser = async (username, password) => {
     const r = await fetch(`${args.base}/api/panel/users`, {
       method: 'POST',
@@ -1092,8 +1054,6 @@ async function runRevocationScenario(args) {
   const aliceToken = await loginUser(aliceUser, alicePass)
   const bobToken = await loginUser(bobUser, bobPass)
 
-  // Create an API key owned by Alice through the real panel API so key hashing, encryption,
-  // and gateway auth cache stay identical to production.
   const createKeyRes = await fetch(`${args.base}/api/panel/api-keys`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${aliceToken}` },
@@ -1107,15 +1067,12 @@ async function runRevocationScenario(args) {
   const keyId = createKeyJson?.item?.id || createKeyJson?.data?.item?.id
   const keySecret = createKeyJson?.item?.key || createKeyJson?.data?.item?.key
   assert(Boolean(keyId) && Boolean(keySecret), `Create Alice API key missing id/key: ${JSON.stringify(createKeyJson)}`)
-  // Allow this test key to route onto platform mock VMs while remaining tenant-owned by Alice
-  // (api_keys.user_id controls panel SSE visibility; api_keys.owner_id controls scheduler pool scope).
   runPsql(args, `UPDATE api_keys SET owner_id = '__platform__' WHERE id = '${keyId}';`)
 
   let leakedAfterTransferLive = 0
   let leakedAfterTransferReplay = 0
   let leakedAfterLogout = 0
 
-  // 1. Alice subscribes, receives pre-transfer row (via key ownership).
   const aliceFrames = []
   let preTransferCursor = null
   const subAlice = await openSseSubscriber(args.base, { authorization: `Bearer ${aliceToken}` }, '', (f) => {
@@ -1136,8 +1093,6 @@ async function runRevocationScenario(args) {
   )
   assert(Boolean(preTransferCursor), 'Missing pre-transfer cursor')
 
-  // Transfer key from Alice -> Bob in PG, then trigger a panel mutation as Bob so gateway cache
-  // invalidates and the hub records a key-ownership mutation boundary.
   runPsql(args, `UPDATE api_keys SET user_id = '${bobId}', owner_id = '__platform__' WHERE id = '${keyId}';`)
   const patchRes = await fetch(`${args.base}/api/panel/api-keys/${encodeURIComponent(keyId)}/reset-quota`, {
     method: 'POST',
@@ -1149,7 +1104,6 @@ async function runRevocationScenario(args) {
   )
   await sleep(100)
 
-  // Open Bob's stream and verify Bob receives post-transfer rows while Alice receives 0!
   const bobFrames = []
   const subBob = await openSseSubscriber(args.base, { authorization: `Bearer ${bobToken}` }, '', (f) => {
     if (f.event === 'log' && f.data) bobFrames.push(parseFrameJson(f, 'rev-bob'))
@@ -1184,7 +1138,6 @@ async function runRevocationScenario(args) {
   }
   await subBob.close()
 
-  // Replay check: Alice resumes from `preTransferCursor` -> MUST return HTTP 200 and receive 0 of the post-transfer rows!
   const replayFrames = []
   const subAliceReplay = await openSseSubscriber(
     args.base,
@@ -1207,7 +1160,6 @@ async function runRevocationScenario(args) {
   await subAliceReplay.close()
   leakedAfterTransferReplay = replayFrames.length
 
-  // 2. Session logout: Alice logs out -> her open SSE stream MUST close promptly and leak 0 rows!
   const logoutCountBefore = aliceFrames.length
   const logoutAt = Date.now()
   const logoutRes = await fetch(`${args.base}/api/panel/logout`, {
@@ -1221,7 +1173,6 @@ async function runRevocationScenario(args) {
   const closedAfterLogout = subAlice.isEnded()
   await subAlice.close()
 
-  // Fire 2 more requests after logout (on admin key / bob key) and confirm 0 frames after logout.
   for (let i = 0; i < 2; i++) {
     await sendInference(args.base, args.apiKey, args.model, `rev-after-logout-${i}`)
   }
@@ -1230,7 +1181,6 @@ async function runRevocationScenario(args) {
 
   const totalLeaked = leakedAfterTransferLive + leakedAfterTransferReplay + leakedAfterLogout
 
-  // Cleanup test key & users cleanly.
   runPsql(
     args,
     `DELETE FROM api_keys WHERE id = '${keyId}';

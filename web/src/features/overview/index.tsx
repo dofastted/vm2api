@@ -67,7 +67,6 @@ export function OverviewPage() {
   const gemini = useQuery({
     ...geminiInventoryOptions(),
     enabled: isAdmin,
-    // 总览页只需与 dashboard 一致的 staleTime 驱动，无需 1.5s/5s 高频轮询。
     refetchInterval: false,
   })
   const d = dash.data || {}
@@ -83,7 +82,6 @@ export function OverviewPage() {
     return { running, withToken }
   }, [vms])
   const available = vms.filter((v) => v.has_token && accountUsable(v)).length
-  // 后端查询失败时这些字段为 null，显示「—」，不当成 0。
   const usageKnown = [
     summary.requests,
     summary.tokens_in,
@@ -99,7 +97,6 @@ export function OverviewPage() {
         )
       : EMPTY_VMS
   const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
-  // Google 环境另查且仅管理员可查；没查到时不能显示成 0 个。
   const googleUnknown = !isAdmin
     ? '仅管理员可见'
     : gemini.data?.available
@@ -113,7 +110,6 @@ export function OverviewPage() {
   const cachePct =
     summary.cache_hit_rate != null ? Number(summary.cache_hit_rate) * 100 : null
 
-  // `/api/panel/dashboard` 已返回近 1 小时 `ops` 与 `muted_error_classes`，避免重复拉取 `/request-logs/stats`。
   const ops: OpsWindow | null = d.ops ?? null
   const opsSince = Date.parse(ops?.since ?? '') || undefined
   const serverMuted = d.muted_error_classes

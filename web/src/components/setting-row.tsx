@@ -57,7 +57,6 @@ function findSelectTriggerId(node: ReactNode): string | undefined {
   return undefined
 }
 
-/** 通用的「标签 + 说明 / 右侧控件」表单行，适用于 `divide-y` 容器。 */
 export function SettingRow({
   label,
   desc,

@@ -1,13 +1,8 @@
-//! `/api/panel/crag-subscription*` (`admin/crag-subscription-routes.mjs`): route table, request
-//! validation, error-to-message mapping, and dispatch onto [`HostSubscription`]. The panel
-//! package supplies the request facts (identity, headers, body) through [`ShopRequest`].
-
 use crate::error::{CragError, CragResult};
 use crate::shop::view::{ShopRequest, same_origin_post};
 use crate::subscription::{BoxFut, HostSubscription};
 use serde_json::{Map, Value, json};
 
-/// The subscription operations the routes call (implemented by [`HostSubscription`]).
 pub trait SubscriptionOps: Send + Sync {
     fn status(&self) -> BoxFut<'_, CragResult<Value>>;
     fn orders(&self, limit: i64, offset: i64) -> BoxFut<'_, CragResult<Value>>;
@@ -60,7 +55,6 @@ impl SubscriptionOps for HostSubscription {
 
 const ROOT: &str = "/api/panel/crag-subscription";
 
-/// `cragSubscriptionRoute(method, path)` → (action, vm id).
 pub fn crag_subscription_route(method: &str, path: &str) -> Option<(&'static str, Option<String>)> {
     if method == "GET" && path == ROOT {
         return Some(("status", None));
@@ -173,7 +167,6 @@ fn message(code: &str, action: &str) -> &'static str {
     }
 }
 
-/// A route response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteResponse {
     pub status: u16,
@@ -221,7 +214,6 @@ fn coded(code: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
-/// `createCragSubscriptionHandler({...})(req, res, { action, id })`. `get_vm` = `getVm(id)`.
 pub async fn handle_crag_subscription(
     sub: &dyn SubscriptionOps,
     req: &ShopRequest,

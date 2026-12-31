@@ -27,7 +27,6 @@ function shardState(shard: GeminiDaemonShardView): {
 type DaemonAction =
   { action: 'rebalance' } | { action: 'restart_shard'; shard_id: string }
 
-/** 宿主进程的实际状态和直接执行的操作，不经过保存栏。 */
 export function HostProcesses() {
   const qc = useQueryClient()
   const query = useQuery(geminiDaemonStatusQueryOptions())
@@ -156,7 +155,6 @@ export function HostProcesses() {
 }
 
 export function HostMaintenance() {
-  // 其他页面的「诊断与维护」链接带着锚点进来，内容加载好后再滚过去。
   useEffect(() => {
     if (!window.location.hash.endsWith(`#${GEMINI_MAINTENANCE_SECTION_ID}`)) {
       return

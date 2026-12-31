@@ -29,7 +29,6 @@ export function ForeignSessionPools() {
   )
   const [edit, setEdit] = useState<PoolEdit | null>(null)
   const selected = pools?.find((pool) => pool.id === edit?.id)
-  // 分组池独立保存，恢复继承时跟随已保存的全局值。
   const globalMode = serverValue(store.docs, store.scope, FOREIGN_SESSION_PATH)
   const save = useMutation({
     mutationFn: ({ id, mode }: PoolEdit) =>

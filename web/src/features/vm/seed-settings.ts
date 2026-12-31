@@ -18,7 +18,6 @@ export const REJECT_FLAGS = [
 
 const TOP_KEYS = ['theme', 'autoUpdates', 'grove_enabled'] as const
 
-/** Env keys rewritten by buildSlotSettingsEnv — editable UI would mislead. */
 const READONLY_SEED_ENV_KEYS = new Set([
   'TZ',
   'LANG',
@@ -64,7 +63,6 @@ export function partitionSeedEnvKeys(env: Record<string, string>): {
 export type SettingRow = {
   key: string
   value: string
-  /** True when this env key is also named in the editable claude.setting text. */
   inClaudeSetting: boolean
 }
 
@@ -92,7 +90,6 @@ export type SeedDraft = TelemetrySeedFlags & {
   reject_client_metadata_identity: boolean
   env: Record<string, string>
   theme: string
-  /** True when the slot follows SOCKS5 exit timezone at seed time. */
   timezoneFollow: boolean
   timezoneFixed: string
   locale: string
@@ -109,7 +106,6 @@ function settingText(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value.replace(/\r\n?/g, '\n') : fallback
 }
 
-/** Keys named by `KEY=value` lines. Comments and blanks do not count. */
 export function claudeSettingKeys(text: string): Set<string> {
   const keys = new Set<string>()
   for (const line of text.split('\n')) {
@@ -133,10 +129,6 @@ export function settingsEnv(
   return out
 }
 
-/**
- * Rows from the slot file `settings.json`. Missing file yields no rows —
- * the policy default string is not a substitute for the file.
- */
 export function settingsRows(
   settings: Record<string, unknown> | null | undefined,
   claudeSetting: string
@@ -217,7 +209,6 @@ export function sameDraft(a: SeedDraft, b: SeedDraft): boolean {
   )
 }
 
-/** Only explicit edits are sent; a stale draft must not reopen telemetry. */
 export function seedSaveBody(
   draft: SeedDraft,
   baseline: SeedDraft
@@ -273,7 +264,6 @@ export type TelemetryLive = {
   tone: 'on' | 'off' | 'unknown'
 }
 
-/** Policy intent and native observations are independent; neither invents a PID. */
 export function telemetryLive(
   seed: VmSeedSettings | null | undefined,
   observed: ObservedTelemetry | null | undefined,

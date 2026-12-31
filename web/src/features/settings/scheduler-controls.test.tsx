@@ -153,13 +153,11 @@ describe('scheduler controls', () => {
         )
       }
 
-      // 清空输入时保留空字符串，不立即被 Number('')=0 夹回 min
       renderStepper()
       hookState.inputProps?.onChange?.({ target: { value: '' } } as never)
       expect(onChange).not.toHaveBeenCalled()
       expect(renderStepper()).toContain('value=""')
 
-      // 合法输入过程不提前触发 onChange，失焦/回车/显式结算才提交
       hookState.inputProps?.onChange?.({ target: { value: '7' } } as never)
       expect(onChange).not.toHaveBeenCalled()
       expect(renderStepper()).toContain('value="7"')
@@ -168,7 +166,6 @@ describe('scheduler controls', () => {
       expect(onChange).toHaveBeenLastCalledWith(7)
       expect(current).toBe(7)
 
-      // 输入临时越界值 '0'，允许保留本地草稿直到失焦才夹紧到 min=1
       renderStepper()
       hookState.inputProps?.onChange?.({ target: { value: '0' } } as never)
       expect(onChange).toHaveBeenCalledTimes(1)
@@ -177,7 +174,6 @@ describe('scheduler controls', () => {
       expect(onChange).toHaveBeenLastCalledWith(1)
       expect(current).toBe(1)
 
-      // 输入超过上限的 '99'，按回车时夹紧到 max=10
       renderStepper()
       hookState.inputProps?.onChange?.({ target: { value: '99' } } as never)
       expect(onChange).toHaveBeenCalledTimes(2)
@@ -192,7 +188,6 @@ describe('scheduler controls', () => {
       expect(onChange).toHaveBeenLastCalledWith(10)
       expect(current).toBe(10)
 
-      // 加减按钮行为保持不变
       renderStepper()
       const decBtn = hookState.buttons.find(
         (b) => b['aria-label'] === '并发数减少'

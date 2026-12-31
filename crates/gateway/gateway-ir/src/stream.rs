@@ -1,7 +1,3 @@
-//! Symmetric response stream IR (`FlatStreamEvent` — 17 canonical variants) and
-//! `FlatResultCollector` (aggregates stream events into a non-streaming `CollectedFlatResponse`
-//! so streaming and non-streaming paths share 100% identical post-processing invariants).
-
 use crate::draft::AttemptIdMap;
 use crate::model::{FlatBlock, FlatMedia, FlatRole, IrError, SealedBlob, VendorSignature};
 use compact_str::CompactString;
@@ -9,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// OpenAI reports a cumulative split independent of Anthropic ephemeral caches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OpenAiCacheWrite {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,9 +46,6 @@ impl OpenAiCacheWrite {
     }
 }
 
-/// Protocol-neutral token usage telemetry.
-/// Uses `Option<u64>` so incremental `message_delta` updates do not overwrite `message_start`
-/// `input_tokens` / `cache_read_input_tokens` with zeros.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlatUsage {
     pub input_tokens: Option<u64>,
@@ -65,16 +57,12 @@ pub struct FlatUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_write: Option<OpenAiCacheWrite>,
     pub reasoning_tokens: Option<u64>,
-    /// Anthropic `usage.server_tool_use.web_search_requests` (cumulative server-side searches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search_requests: Option<u64>,
-    /// Image input tokens (`input_tokens_details.image_tokens`, subset of input tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_input_tokens: Option<u64>,
-    /// Image output tokens (`output_tokens_details.image_tokens`, subset of output tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_output_tokens: Option<u64>,
-    /// Aggregated tool usage is separate from the base model, even for one call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_tool: Option<OpenAiImageTool>,
 }
@@ -121,7 +109,6 @@ impl FlatUsage {
         );
         if let Some(writes) = newer.openai_write {
             // These are snapshots, never deltas. A trailing total-only snapshot
-            // can reuse the previous split only if the total is unchanged.
             if writes.sum() != Some(0)
                 || self
                     .openai_write
@@ -142,7 +129,6 @@ impl FlatUsage {
     }
 }
 
-/// Only allow numeric evidence through the converted Responses wire.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OpenAiImageTool {
     pub input_tokens: u64,
@@ -171,7 +157,6 @@ pub struct CachedModalities {
     pub cached_image_tokens: u64,
 }
 
-/// Canonical normalized stop reason across Anthropic, OpenAI Chat/Responses, and Gemini.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlatStopReason {
@@ -186,7 +171,6 @@ pub enum FlatStopReason {
     Other(CompactString),
 }
 
-/// Canonical in-stream or upstream error descriptor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalStreamError {
     pub code: CompactString,
@@ -196,54 +180,41 @@ pub struct CanonicalStreamError {
     pub is_context_length_exceeded: bool,
 }
 
-/// The 17 canonical streaming events emitted by `UpstreamEventDecoder` implementations and
-/// consumed identically by `ClientStreamEncoder` (SSE) and `FlatResultCollector` (JSON).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum FlatStreamEvent {
-    // 1
     MessageStart {
         message_id: String,
         model: String,
         role: FlatRole,
     },
-    // 2
     ThinkingStart {
         index: u32,
-        /// Optional upstream reasoning item ID (e.g. OpenAI Responses `rs_...`) so streaming
-        /// Responses encoders keep the same item ID across `output_item.added`, deltas, and `output_item.done`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
     },
-    // 3
     ThinkingDelta {
         index: u32,
         text: String,
     },
-    // 4
     ThinkingSignature {
         index: u32,
         signature: VendorSignature,
     },
-    // 5
     SealedThinking {
         index: u32,
         sealed: SealedBlob,
     },
-    // 6
     TextDelta {
         index: u32,
         text: String,
-        /// Optional OpenAI Responses assistant message phase (e.g. `"commentary"` or `"final_answer"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase: Option<CompactString>,
     },
-    // 7
     TextSignature {
         index: u32,
         signature: VendorSignature,
     },
-    // 8
     ToolCallStart {
         index: u32,
         call_id: String,
@@ -252,61 +223,44 @@ pub enum FlatStreamEvent {
         signature: Option<VendorSignature>,
         #[serde(default, skip_serializing_if = "is_false")]
         is_custom: bool,
-        /// Optional OpenAI Responses tool namespace (e.g. `"collaboration"`, `"clock"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         namespace: Option<CompactString>,
     },
-    // 9
     ToolCallArgsDelta {
         index: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
         partial_json: String,
     },
-    // 10
     ToolCallEnd {
         index: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
     },
-    // 11
     SearchResult {
         index: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         payload: Value,
     },
-    // 12
     MediaOutput {
         index: u32,
         media: FlatMedia,
     },
-    // 13
     Usage(FlatUsage),
-    // 14
     KeepAlive,
-    // 15
     Stop {
         reason: FlatStopReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_sequence: Option<String>,
-        /// Anthropic Auto-mode `message_delta.delta.safeguard_results` carried
-        /// through the flat-IR path losslessly (#4423). None keeps prior
-        /// on-wire behavior.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         safeguard_results: Option<Value>,
     },
-    // 16
     Error(CanonicalStreamError),
-    // 17 — Anthropic `citations_delta` attached to the text block at `index`.
     TextCitation {
         index: u32,
         citation: Value,
     },
-    // 18 — Optional upstream item metadata (e.g. OpenAI Responses `msg_...`, `fc_...`, `ctc_...`,
-    // `ig_...` item IDs, `output_text.logprobs` presence, `image_generation_call.revised_prompt`)
-    // so Responses encoders preserve upstream IDs & wire fields verbatim for WS incremental
-    // continuation without allocating per delta.
     ItemMeta {
         index: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,25 +269,19 @@ pub enum FlatStreamEvent {
         revised_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         has_output_logprobs: bool,
-        /// Codex upstream only; every encoder except the Responses one ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upstream_item: Option<UpstreamItem>,
     },
 }
 
-/// The upstream Responses item behind a flat block. The Codex kernel sends only the increment when
-/// the client replays each item as issued, so the Responses encoder needs the original.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpstreamItem {
-    /// `output_item.done` is still to come, possibly after `ToolCallEnd`.
     Pending,
     Done(Box<Value>),
 }
 
 impl FlatStreamEvent {
-    /// Applies reverse tool-ID, tool-name, virtual-path, Git-SHA, and redaction mappings from
-    /// `id_map` in-place so streaming and non-streaming outputs share one restoration step.
     pub fn apply_reverse_mappings(&mut self, id_map: &AttemptIdMap) {
         if id_map.is_empty() {
             return;
@@ -418,12 +366,6 @@ impl FlatStreamEvent {
     }
 }
 
-/// Returns true iff `item` is an OpenAI Responses local tool call or output item whose
-/// `action` / `operation` / `output` payload may contain caller or slot filesystem paths
-/// (`shell_call`, `local_shell_call`, `apply_patch_call`, and their `*_output` variants).
-///
-/// Hosted/encrypted opaque items (`compaction`, `reasoning`, `item_reference`, `web_search_call`,
-/// `mcp_call`, etc.) return `false`.
 pub fn is_responses_local_tool_item(item: &Value) -> bool {
     matches!(
         item.get("type").and_then(Value::as_str),
@@ -438,9 +380,6 @@ pub fn is_responses_local_tool_item(item: &Value) -> bool {
     )
 }
 
-/// Restores virtual paths, redaction placeholders, and masked Git SHAs inside mutable payload
-/// fields (`action`, `operation`, `output`) of OpenAI Responses local tool callback items while
-/// preserving encrypted/hosted opaque items and item identifiers (`id`, `call_id`, `type`, `status`).
 pub fn restore_responses_local_tool_item(val: &mut Value, id_map: &AttemptIdMap) {
     if !id_map.has_text_rewrites() || !is_responses_local_tool_item(val) {
         return;
@@ -501,8 +440,6 @@ fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
     id_map.restore_brand_aliases_in_json(&text)
 }
 
-/// Returns true iff `item` is an Anthropic opaque server/MCP tool call block (`server_tool_use`
-/// or `mcp_tool_use`) whose `"input"` field may carry caller or slot filesystem paths.
 pub fn is_anthropic_opaque_tool_use_block(item: &Value) -> bool {
     matches!(
         item.get("type").and_then(Value::as_str),
@@ -510,12 +447,6 @@ pub fn is_anthropic_opaque_tool_use_block(item: &Value) -> bool {
     )
 }
 
-/// Returns true iff `item` is an Anthropic opaque code-execution or MCP tool result block whose
-/// `"content"` field may carry caller or slot filesystem paths.
-///
-/// Hosted/encrypted/non-local blocks (`compaction`, `redacted_thinking`, `advisor_tool_result`,
-/// `advisor_redacted_result`, `web_search_tool_result`, `web_fetch_tool_result`,
-/// `tool_search_tool_result`) return `false`.
 pub fn is_anthropic_opaque_tool_result_block(item: &Value) -> bool {
     matches!(
         item.get("type").and_then(Value::as_str),
@@ -528,17 +459,10 @@ pub fn is_anthropic_opaque_tool_result_block(item: &Value) -> bool {
     )
 }
 
-/// Returns true iff `item` is an Anthropic opaque tool call or local-execution/MCP tool result
-/// block eligible for home-path/SHA/redaction rewriting and restoration.
 pub fn is_anthropic_opaque_tool_block(item: &Value) -> bool {
     is_anthropic_opaque_tool_use_block(item) || is_anthropic_opaque_tool_result_block(item)
 }
 
-/// Restores virtual paths, redaction placeholders, and masked Git SHAs inside mutable payload
-/// fields (`input` on `server_tool_use`/`mcp_tool_use`; `content` on `code_execution_tool_result`,
-/// `bash_code_execution_tool_result`, `text_editor_code_execution_tool_result`, `mcp_tool_result`)
-/// while leaving identifiers, signatures, encrypted blobs, base64 media payloads, and non-tool
-/// opaque blocks untouched.
 pub fn restore_anthropic_opaque_tool_block(val: &mut Value, id_map: &AttemptIdMap) -> bool {
     if !id_map.has_text_rewrites() {
         return false;
@@ -655,7 +579,6 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
-/// Aggregated non-streaming response produced by [`FlatResultCollector`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CollectedFlatResponse {
     pub message_id: String,
@@ -668,28 +591,20 @@ pub struct CollectedFlatResponse {
     pub usage: FlatUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_iterations: Option<Vec<Value>>,
-    /// Anthropic Auto-mode `message_delta.delta.safeguard_results` (#4423).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safeguard_results: Option<Value>,
-    /// Anthropic `text.citations[]` keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub text_citations: BTreeMap<usize, Vec<Value>>,
-    /// Upstream Responses reasoning IDs keyed by position in `blocks`, including unsealed summaries.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reasoning_item_ids: BTreeMap<usize, String>,
-    /// Positions in `blocks` whose `FlatBlock::ToolCall` originated from an upstream `custom_tool_call`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub custom_tool_blocks: BTreeSet<usize>,
-    /// Upstream OpenAI Responses tool namespaces keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_namespaces: BTreeMap<usize, CompactString>,
-    /// Upstream OpenAI Responses item IDs (`msg_...`, `fc_...`, `ctc_...`, `ig_...`) keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub item_ids: BTreeMap<usize, String>,
-    /// Upstream OpenAI Responses `image_generation_call.revised_prompt` keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub image_revised_prompts: BTreeMap<usize, String>,
-    /// Positions in `blocks` whose `FlatBlock::Text` carried an upstream `output_text.logprobs` array.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub text_logprobs_blocks: BTreeSet<usize>,
 }
@@ -733,12 +648,6 @@ impl BlockAccumulator {
     }
 }
 
-/// Deterministic event-to-response aggregator ensuring `stream=false` responses undergo the
-/// exact same normalization rules as `stream=true`:
-/// - Empty `partial_json: ""` on zero-arg tools finalizes cleanly to `"{}"` on `ToolCallEnd`
-///   (#2101); unclosed tool calls without `ToolCallEnd` fail closed as truncated.
-/// - Nameless tool calls are filtered out.
-/// - Presence of valid `ToolCall` blocks promotes `EndTurn` stop reason to `ToolUse`.
 #[derive(Debug, Default)]
 pub struct FlatResultCollector {
     message_id: String,
@@ -762,8 +671,6 @@ impl FlatResultCollector {
         Self::default()
     }
 
-    /// Record Anthropic `usage.iterations` (e.g. advisor iterations) without overwriting
-    /// a previously captured non-empty array with an empty one.
     pub fn set_usage_iterations(&mut self, iterations: Option<Vec<Value>>) {
         if let Some(iters) = iterations {
             if !iters.is_empty() {
@@ -993,8 +900,6 @@ impl FlatResultCollector {
         }
     }
 
-    /// Finalizes the collected stream into a [`CollectedFlatResponse`].
-    /// Fails closed on upstream `Error` events, missing `Stop` events, or unclosed `ToolCall` blocks.
     pub fn finish(self) -> Result<CollectedFlatResponse, IrError> {
         if let Some(err) = self.terminal_error {
             return Err(IrError::StreamError {
@@ -1075,7 +980,6 @@ impl FlatResultCollector {
                             "tool_call at index {idx} ({name}) never received ToolCallEnd"
                         )));
                     }
-                    // Filter nameless calls uniformly across streaming & non-streaming.
                     if name.trim().is_empty() {
                         continue;
                     }
@@ -1178,7 +1082,6 @@ mod tests {
             image_tool: None,
         };
 
-        // Incoming trailing delta with explicit Some(0) must not clobber established non-zero counts.
         usage.merge_from(&FlatUsage {
             input_tokens: Some(0),
             output_tokens: Some(0),
@@ -1205,7 +1108,6 @@ mod tests {
         assert_eq!(usage.image_input_tokens, Some(50));
         assert_eq!(usage.image_output_tokens, Some(60));
 
-        // Positive updates still advance cumulative counts.
         usage.merge_from(&FlatUsage {
             output_tokens: Some(190),
             reasoning_tokens: Some(75),
@@ -1217,7 +1119,6 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, Some(75));
         assert_eq!(usage.web_search_requests, Some(3));
 
-        // Explicit Some(0) still populates previously unset (None) fields.
         let mut empty = FlatUsage::default();
         empty.merge_from(&FlatUsage {
             input_tokens: Some(0),

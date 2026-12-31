@@ -147,7 +147,6 @@ function VerdictBadge({ slot }: { slot: PluginSlotState }) {
   )
 }
 
-/** Choose the largest fitted 3:2 image, accounting for the caption and grid gaps. */
 function showcaseLayout(
   width: number,
   height: number,
@@ -202,7 +201,6 @@ function PelicanShowcase({
   const bounds = (n: number) =>
     showcaseLayout(size.width, size.height, works.length, n).columns
   useEffect(() => {
-    // The dialog is a portal. Attach the observer only once its content is mounted.
     const update = () =>
       setFullscreen(
         Boolean(

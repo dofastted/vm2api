@@ -116,7 +116,6 @@ describe('panelFetch 401', () => {
       body: JSON.stringify({ name: 'same-account-key' }),
     })
 
-    // Another tab re-logs in as the same account and rotates localStorage token.
     values.set(LS_TOKEN, 'token-b')
     values.set(LS_USER, 'alice')
 
@@ -278,7 +277,6 @@ describe('two-step sign-in', () => {
   })
 
   it('does not mistake a missing token for a challenge', async () => {
-    // `totp_required` without a challenge is a malformed reply, not a second step.
     stubJson(401, { ok: false, totp_required: true })
     await expect(
       loginRequest({ username: 'admin', password: 'pw', base: '' })
@@ -308,7 +306,6 @@ describe('没有 message 的失败响应', () => {
   }
 
   it('带出状态码，不再只说一句「请求失败」', async () => {
-    // HTTP/2 下 `statusText` 恒为空串，状态码是唯一剩下的线索。
     stubStatus(502)
     await expect(api('/api/panel/vms/v1/oauth/exchange-code')).rejects.toThrow(
       '请求失败 (502)'
@@ -316,8 +313,6 @@ describe('没有 message 的失败响应', () => {
   })
 
   it('网关返回 HTML 错误页时同样能看出状态码', async () => {
-    // 反代 / WAF 拦截时响应体不是 JSON，`res.json()` 退化成 `{}`；状态码
-    // 是此时唯一能把网关拦截和后端业务错误分开的依据。
     stubStatus(403, '<!DOCTYPE html><title>403 Forbidden</title>')
     await expect(api('/api/panel/vms/v1/oauth/exchange-code')).rejects.toThrow(
       '请求失败 (403)'

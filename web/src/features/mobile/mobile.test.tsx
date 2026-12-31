@@ -213,7 +213,6 @@ describe('desktop version on a phone', () => {
   let storage: Map<string, string>
   let meta: { content: string; dataset: Record<string, string> }
   let html: { dataset: Record<string, string> }
-  /** 重新打开页面：跑一遍 index.html 里真正的首屏脚本。 */
   const open = (phone = true) => {
     meta = { content: MOBILE, dataset: { desktop: 'width=1280' } }
     html = { dataset: {} }

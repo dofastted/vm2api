@@ -164,7 +164,6 @@ describe('native policy acknowledgment', () => {
       isError: false,
     })
 
-    // 1. Idle slot: last upload 6 hours ago, 0 pending events, no errors -> still live (no false positive).
     const idleSlot: CragTelemetryState = {
       state: 'launch_policy',
       enabled: true,
@@ -191,7 +190,6 @@ describe('native policy acknowledgment', () => {
       }).tone
     ).toBe('on')
 
-    // 2. Normal in-interval batching (pending > 0 within 2*600 + 120 = 1320s) -> still live.
     const batchingSlot: CragTelemetryState = {
       ...idleSlot,
       last_upload_at: '2026-12-05T19:20:00.000Z',
@@ -202,7 +200,6 @@ describe('native policy acknowledgment', () => {
     })
     expect(slotState(vm, detailOf(batchingSlot), { now }).live).toBe('live')
 
-    // 3. Stalled backlog: pending > 0 and last upload > (2*600 + 120)s ago -> blocked, NOT false-green.
     const stalledSlot: CragTelemetryState = {
       ...idleSlot,
       last_upload_at: '2026-12-05T19:00:00.000Z',
@@ -223,7 +220,6 @@ describe('native policy acknowledgment', () => {
       ).tone
     ).toBe('off')
 
-    // Custom upload interval (60s -> stale threshold 240s = 4 min) respected via seed / opts.
     const shortIntervalStalled: CragTelemetryState = {
       ...idleSlot,
       upload_interval_seconds: null,
@@ -247,7 +243,6 @@ describe('native policy acknowledgment', () => {
       ).tone
     ).toBe('off')
 
-    // 4. Pending events with no upload_confirmed: before first attempt -> waiting (policy, not blocked, not green).
     const freshWaiting: CragTelemetryState = {
       ...idleSlot,
       upload_confirmed: false,
@@ -267,7 +262,6 @@ describe('native policy acknowledgment', () => {
       ).tone
     ).toBe('unknown')
 
-    // After an attempt still no confirmed upload while events pending -> stalled_backlog (blocked).
     const attemptedUnconfirmed: CragTelemetryState = {
       ...freshWaiting,
       last_attempt_at: '2026-12-05T19:29:00.000Z',
@@ -276,7 +270,6 @@ describe('native policy acknowledgment', () => {
       'blocked'
     )
 
-    // 5. audit_write_error breaks false-green even when upload_confirmed is true.
     const auditErrorSlot: CragTelemetryState = {
       ...idleSlot,
       last_upload_at: '2026-12-05T19:29:00.000Z',
@@ -296,7 +289,6 @@ describe('native policy acknowledgment', () => {
       ).tone
     ).toBe('off')
 
-    // 6. last_error breaks false-green even when upload_confirmed was previously true.
     const errorAfterSuccess: CragTelemetryState = {
       ...idleSlot,
       last_upload_at: '2026-12-05T19:29:00.000Z',
@@ -309,7 +301,6 @@ describe('native policy acknowledgment', () => {
       'CRAG 上传失败 · telemetry_transport_failed'
     )
 
-    // 7. Unexpected opt-out contradiction (enabled === true && opted_out === true) -> blocked + unconfirmed.
     const optedOutContradiction: CragTelemetryState = {
       ...idleSlot,
       enabled: true,
@@ -331,7 +322,6 @@ describe('native policy acknowledgment', () => {
       ).tone
     ).toBe('off')
 
-    // Intentional disable (desired false, enabled false, opted_out true) -> off & confirmed.
     const disabledVm: Vm = {
       ...vm,
       seed_policy: { telemetry_disabled: true },
@@ -347,7 +337,6 @@ describe('native policy acknowledgment', () => {
       'off'
     )
 
-    // CRAG 6.0.2 JSON log line with milliseconds and source:"crag" parses cleanly.
     const parsed = parseUploadLine(
       JSON.stringify({
         at: '2026-12-05T19:10:00.123Z',

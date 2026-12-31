@@ -22,7 +22,6 @@ const me = (role: string, views?: string[]): MeResponse => ({
   ...(views ? { views } : {}),
 })
 
-/** 认领 `auditor` 角色：最多看日志、只读、可导出。 */
 const auditExt: WebExtension = {
   id: 'audit',
   views: [{ id: 'audit-trail', route: '/audit-trail' }],
@@ -39,7 +38,6 @@ const auditExt: WebExtension = {
   capabilities: () => ({ canExport: true }),
 }
 
-/** 认领角色但不提供任何函数：一切按 fail-closed。 */
 const bareExt: WebExtension = {
   id: 'bare',
   roles: [{ value: 'guest_viewer', label: '访客' }],
@@ -117,7 +115,6 @@ describe('extension views and roles', () => {
     ])
     expect(normalizeMeViews('auditor', undefined, [auditExt])).toEqual(['logs'])
     expect(normalizeMeViews('guest_viewer', ['vm'], [bareExt])).toEqual([])
-    // 没有扩展认领时同一个角色就是未知角色。
     expect(normalizeMeViews('auditor', ['vm', 'logs'], [])).toEqual([])
   })
 
@@ -230,7 +227,6 @@ describe('P2-1 extensions cannot claim core roles or core views', () => {
       'vm',
       'lifecycles',
     ])
-    // 大小写变体不是主干角色，也没被认领：fail closed。
     expect(capabilitiesFor(me('User'), [hijack])).toEqual(
       FAIL_CLOSED_CAPABILITIES
     )

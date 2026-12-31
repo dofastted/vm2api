@@ -55,7 +55,6 @@ export type DraftPlan = Omit<CragPlan, 'amount_minor' | 'slot_limit'> & {
   slot_limit: number | 'unlimited' | null
 }
 
-/** 界面上的产品名。接口、错误码和查询参数里的产品标识不变。 */
 export const productNames: Record<CragProduct, string> = {
   'crag-v2': 'CRAG',
   craggemini: 'CRAG Gemini',
@@ -82,7 +81,6 @@ export const copyLabels: Record<CopyKey, string> = {
   empty_plans_text: '无套餐提示',
   empty_orders_text: '无历史订单提示',
 }
-/** 目录没有给文案时的缺省值。正式页与画布都从这里取，两边不会各写一份。 */
 export function defaultCopy(key: CopyKey, product: CragProduct): string {
   if (product === 'craggemini') {
     if (key === 'title') return '订阅 CRAG Gemini'
@@ -135,10 +133,6 @@ export function formatPlanDetails(
   }
 }
 
-/**
- * 套餐覆盖的月数。沿用既有推导：显式 months 优先，否则从 term 解析，
- * 无法判定时按 1 个月处理（折合月价因此不会显示）。
- */
 export function planMonths(term: string | null, months?: number): number {
   if (months != null && Number.isSafeInteger(months) && months >= 1)
     return months
@@ -147,10 +141,6 @@ export function planMonths(term: string | null, months?: number): number {
   return 1
 }
 
-/**
- * 折合月价。只对跨月套餐有意义：月卡（months <= 1）或未定价时返回 null，
- * 由调用方决定不渲染。
- */
 export function monthlyPrice(
   amountMinor: number | null,
   months: number

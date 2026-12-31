@@ -1,6 +1,5 @@
 import { Reveal } from './reveal'
 
-// Product facts, not traffic metrics: the page never shows numbers it cannot back.
 const FACTS = [
   { value: '3', label: '种标准协议入口' },
   { value: '1 : 1', label: '槽位与出口代理一一绑定' },

@@ -37,7 +37,6 @@ export function GeminiProxyPanel({
 }: {
   environment: GeminiEnvironment
   active: boolean
-  /** Gemini seats per row; a row whose seats other environments fill is not offered. */
   seats?: GeminiSeats | null
 }) {
   const client = useQueryClient()
@@ -85,8 +84,6 @@ export function GeminiProxyPanel({
         body: JSON.stringify({ proxy_id: proxyId }),
       }),
     onSuccess: async (updated) => {
-      // The test panel is keyed by the current binding, so no pulled model or
-      // selection from the previous proxy survives the change.
       await syncGeminiEnvironment(client, updated)
       setSelection(PROXY_RANDOM)
     },

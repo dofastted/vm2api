@@ -20,7 +20,6 @@ type ImportOutcome = {
   added: number
   duplicates: string[]
   parseFailed: number
-  /** skip_details 只回前 20 条，多出来的只知道数量。 */
   unlisted: number
 }
 
@@ -28,17 +27,14 @@ function outcomeOf(data: ImportResult): ImportOutcome {
   const details = data.skip_details || []
   return {
     added: Number(data.added ?? 0),
-    // duplicate 的 line 由网关拼成 host:port，不含账密，可以展示。
     duplicates: details
       .filter((d) => d.reason === 'duplicate' && d.line)
       .map((d) => String(d.line)),
-    // parse_failed 的 line 是原始输入，可能带账密 —— 只报数量，不回显。
     parseFailed: details.filter((d) => d.reason === 'parse_failed').length,
     unlisted: Math.max(0, Number(data.skipped ?? 0) - details.length),
   }
 }
 
-/** 与网关 importLines() 的跳过规则一致：空行与 `#` 注释行不算。 */
 function countLines(raw: string): number {
   return raw.split(/\r?\n/).filter((l) => {
     const t = l.trim()
@@ -49,7 +45,6 @@ function countLines(raw: string): number {
 export function ProxyImportPanel({ hasLocal }: { hasLocal: boolean }) {
   const refresh = useRefreshProxies()
   const [raw, setRaw] = useState('')
-  // 只决定「没写 scheme:// 前缀」的行按什么协议入库；写了前缀的以前缀为准。
   const [scheme, setScheme] = useState<ProxyScheme>('socks5')
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null)
   const lines = countLines(raw)

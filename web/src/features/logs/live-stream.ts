@@ -10,19 +10,15 @@ export type LiveLogsStatus = 'live' | 'reconnecting' | 'paused' | 'polling'
 export type LivePauseReason =
   'manual' | 'multi-page' | 'scrolled' | 'detail' | 'selection' | 'focus'
 
-/** 心跳看门狗超时：契约 15s 心跳，40s 没收到任何字节主动中止并重连。 */
 export const STREAM_WATCHDOG_MS = 40_000
 
 const RETRY_409_MS = 1000
 const RETRY_503_MS = 60_000
 const BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000] as const
 
-/** 保留兼容导出（404 降级为轮询后按退避继续探测，不做会话级永久禁用）。 */
 export function resetUsageLogsStreamSupport(): void {
-  // no-op
 }
 
-/** 重连退避：1s → 2s → 4s → 8s → 15s 封顶，叠加 ±20% 抖动避免网关重启惊群。 */
 export function computeReconnectBackoffMs(
   attemptIndex: number,
   random: () => number = Math.random
@@ -43,13 +39,10 @@ export type LiveStreamOp =
 export type StartUsageLogsStreamOptions = {
   filters: UsageLogFilters
   initialCursor?: string
-  /** 若提供，则每次连接时直接读取消费方维护的单一标量游标（最后已应用事件 id）。 */
   getCursor?: () => string | undefined
   signal: AbortSignal
-  /** 按线序投递单块解析出的所有 log / log_remove 操作；提供时优先于 onRows / onRemove。 */
   onOps?: (ops: LiveStreamOp[]) => void
   onRows: (rows: UsageLogRow[], nextCursor?: string, ack?: () => void) => void
-  /** 收到 `event: log_remove` 时按行键删除；落盘后经 `ack` 推进游标。 */
   onRemove?: (keys: string[], nextCursor?: string, ack?: () => void) => void
   onStatus: (status: LiveLogsStatus, detail?: string) => void
   onSnapshotRequired: () => void
@@ -106,14 +99,6 @@ function extractRowsFromLogFrame(data: string): UsageLogRow[] {
   return []
 }
 
-/**
- * 订阅 `/api/panel/usage-logs/stream` SSE 实时流（对齐 PR #4671 契约）：
- * - 事件类型：`event: log`（单行 JSON）、`event: log_remove`（`{"requestId","request_id"}`）、
- *   `event: snapshot_required`；游标取自 SSE `id:` 字段（`<epoch>:<seq>`）；
- * - 409 或流中 `event: snapshot_required` 清游标、丢弃同块断档前事件并通知重拉首页；
- * - 404 降级为轮询并按退避继续探测；401/403 降级不重连；503 60s 后重试；
- * - 40s 没收到任何字节由心跳看门狗主动 abort 并重连。
- */
 export function startUsageLogsStream(
   options: StartUsageLogsStreamOptions
 ): () => void {
@@ -206,7 +191,6 @@ export function startUsageLogsStream(
     }
 
     try {
-      // 响应头长时间挂起同样受 40s 无字节看门狗约束，超时后带最后已应用游标重连。
       resetWatchdog()
       const res = await fetcher(path, {
         signal: attemptController.signal,
@@ -264,7 +248,6 @@ export function startUsageLogsStream(
       const reader = res.body.getReader()
       localReader = reader
       attemptReader = reader
-      // 收到 200 响应头后重新开启 40s 首字节/无字节看门狗预算。
       resetWatchdog()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -300,7 +283,6 @@ export function startUsageLogsStream(
           const rawChunk = decoder.decode(value, { stream: true })
           buffer += rawChunk
 
-          // 先按完整帧边界（\n\n）切出已拼齐的块再判定注释心跳与建连，避免分片 ping 被漏判。
           const normalizedBuffer = buffer.replace(/\r\n/g, '\n')
           const lastBlockBoundary = normalizedBuffer.lastIndexOf('\n\n')
           const completeBlocks =
@@ -337,7 +319,7 @@ export function startUsageLogsStream(
                   ops.push({ kind: 'remove', key, id: frame.id || undefined })
                 }
               } catch {
-                // 忽略单帧 JSON 损坏，维持长连接
+                // ignore
               }
               continue
             }
@@ -348,13 +330,11 @@ export function startUsageLogsStream(
                   ops.push({ kind: 'log', row, id: frame.id || undefined })
                 }
               } catch {
-                // 忽略单帧 JSON 损坏，维持长连接
+                // ignore
               }
             }
           }
 
-          // 仅在收到有效操作（有效 log / log_remove）或建连后的完整健康心跳时才确认连接并重置退避；
-          // 坏 JSON 或空载荷帧不会重置退避。
           if (ops.length > 0) {
             if (!connectedNotified) {
               notifyConnectedAndLive()
@@ -367,8 +347,6 @@ export function startUsageLogsStream(
             markStreamProven(true)
           }
 
-          // 仅在收到 : connected 或有效事件帧建立连接后，后续心跳/数据字节才续期 40s 看门狗；
-          // 防止只推 : ping 却永不完成握手的半死流永久占住连接。
           if (connectedNotified) {
             resetWatchdog()
           }
@@ -390,7 +368,6 @@ export function startUsageLogsStream(
             continue
           }
 
-          // 兼容单测使用的 onRows / onRemove + ack 接口
           const batchRows: UsageLogRow[] = []
           const batchRemoveKeys = new Set<string>()
           let batchCursor: string | undefined

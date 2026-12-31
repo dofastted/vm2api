@@ -68,17 +68,11 @@ compose() {
     --project-directory "$ROOT" --project-name "$PROJECT" "$@"
 }
 
-# The ops subcommands of kin-gateway replace the Node helpers. An older binary boots a whole
-# gateway on an unknown word, so look for a marker in it instead of trying one. Ask again after
-# the container is replaced: either side of an upgrade (or a downgrade) may be the old one.
 GATEWAY_CLI=/opt/vm2api/image-bin/kin-gateway
 has_ops_cli() {
   docker exec "$CONTAINER" sh -c "test -x $GATEWAY_CLI && LC_ALL=C grep -qaF KIN_UPDATE_CRAG_CORE_WAIT_MS $GATEWAY_CLI" >/dev/null 2>&1
 }
 
-# A target image without Node carries node-free. Ask it, with this deployment's environment,
-# whether a setting still asks for Node, before the running control plane is replaced. Images
-# that ship Node are not asked, and only the refusal (78) stops the upgrade.
 NODE_PREFLIGHT='[ ! -f /opt/vm2api/image-bin/node-free ] || exec /opt/vm2api/image-bin/kin-gateway node-preflight'
 node_preflight() {
   rc=0
@@ -87,8 +81,6 @@ node_preflight() {
   [ "$rc" = 0 ] || echo "Could not check the target image for old Node settings (exit $rc); continuing" >&2
 }
 
-# The .mjs helper of an image that predates the subcommands. Delete once switching to or from
-# v2.0.253 and older is no longer supported.
 ops_script() {
   for script in "/opt/vm2api/legacy/scripts/$1.mjs" "/opt/vm2api/scripts/$1.mjs"; do
     if docker exec "$CONTAINER" test -f "$script" >/dev/null 2>&1; then
@@ -99,7 +91,6 @@ ops_script() {
   return 1
 }
 
-# The command that runs a helper in the container (split on purpose: no part has a space).
 ops_command() {
   if [ "$OPS_CLI" = yes ]; then
     echo "$GATEWAY_CLI $1"
@@ -109,8 +100,6 @@ ops_command() {
   fi
 }
 
-# Use the HTTP server's kernel client, so this also catches auth/protocol regressions.
-# Busy kernels may have no idle slots; process health still has to survive the update.
 probe() {
   if has_ops_cli; then
     docker exec "$CONTAINER" "$GATEWAY_CLI" upgrade-probe "$@"
@@ -119,7 +108,6 @@ probe() {
   fi
 }
 
-# The same check for an image without `upgrade-probe`.
 node_probe() {
   docker exec "$CONTAINER" node --input-type=module -e '
     const [mode, target, baseline = "[]"] = process.argv.slice(1)
@@ -199,8 +187,6 @@ source_staged_checkout_safe() (
 )
 
 source_environment_checkout_safe() (
-  # Check every link, including links in directory targets, before checkout.
-  # The helper can only replay paths available through its project mount.
   dir=$(pwd -P); base=$dir; rest=.env; hops=0
   while [ -n "$rest" ]; do
     part=${rest%%/*}
@@ -232,9 +218,6 @@ source_environment_checkout_safe() (
   done
 )
 
-# Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
-# operator edited one of them and the release changed it too, so set the edit aside, let the checkout
-# take the release version, then put the edit back (the loader merges new defaults over it).
 OPERATOR_CONFIG_FILES='config/routing.json config/intercept-rules.json config/distill-rules.json src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
 
 operator_config_set_aside() {
@@ -312,7 +295,6 @@ finish_source_upgrade() {
   exit "$status"
 }
 
-# Let the update request return before replacing its own HTTP server.
 sleep 2
 BASELINE=$(probe snapshot "$TAG")
 echo "Recording healthy slot kernels before upgrade: $BASELINE"
@@ -335,8 +317,6 @@ if [ -e .git ]; then
   if [ -e .env ] || [ -L .env ]; then
     [ -f .env ] && cp -pL .env "$SOURCE_SNAPSHOT/env" || exit 1
   fi
-  # Resolve the requested upstream tag without replacing same-named local tags.
-  # Use the install's own remote (mirrors and forks); fall back to the official repository only without one.
   SOURCE_REMOTE=$(git remote get-url origin 2>/dev/null || true)
   [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
   git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
@@ -348,8 +328,6 @@ if [ -e .git ]; then
   fi
   source_staged_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes staged paths; reconcile the index before upgrading.' >&2; exit 1; }
   source_environment_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes the active .env or its links.' >&2; exit 1; }
-  # Git carries non-conflicting operator changes. Clean defaults, including
-  # every protocol spec, must advance with the release instead of being copied back.
   operator_config_set_aside "$SOURCE_HEAD" "$SOURCE_TARGET" || exit 1
   git checkout --no-overwrite-ignore --detach "$SOURCE_TARGET"
   SOURCE_SWITCHED=yes
@@ -376,13 +354,9 @@ if [ -e .git ]; then
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
-  # A release can be visible before its architecture-specific image exists.
-  # Stage the target for Compose without pinning a failed upgrade in .env.
   export VM2API_IMAGE_TAG="$IMAGE_TAG"
   compose pull vm2api
   node_preflight
-  # Image upgrades do not refresh Compose files. Add only the bind missing
-  # from the effective configuration; leave operator files and mounts alone.
   CONFIG=$(compose config --format json vm2api)
   HAS_CRAG_BIND=$(printf '%s' "$CONFIG" | docker exec -i "$CONTAINER" python3 -c '
 import json, sys
@@ -394,7 +368,6 @@ except Exception:
 ')
   unset CONFIG
   if [ "$HAS_CRAG_BIND" = no ]; then
-    # Keep the overlay on disk: Compose records its path for later panel upgrades.
     CRAG_BIND_FILE=$(mktemp "$ROOT/.vm2api-crag-host-machine-id.XXXXXX")
     cat > "$CRAG_BIND_FILE" <<'EOF'
 services:
@@ -419,7 +392,6 @@ EOF
   fi
 fi
 
-# Protect existing SQLite deployments when upgrading to PG-capable releases:
 # do not let docker-compose.yml's default DATABASE_HOST flip an unmigrated kin.db onto PostgreSQL.
 if [ -f "$DATA_DIR/kin.db" ]; then
   touch .env
@@ -461,13 +433,10 @@ if [ "$CURRENT_ID" = "$PREVIOUS_ID" ]; then
   exit 1
 fi
 
-# Check the backend and previously healthy slots, rather than trusting VERSION.
 attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
     [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
-    # Image installs keep deploy/install.sh on the host; refresh it with VERSION so host-side
-    # commands (prepare-gemini) never run an older installer under the new tag (#4773).
     if [ ! -e .git ]; then
       INSTALLER_URL="https://raw.githubusercontent.com/${VM2API_GITHUB_REPO:-dofastted/vm2api}/$TAG/deploy/install.sh"
       INSTALLER_NEW=""
@@ -489,7 +458,6 @@ except Exception as error:
     fi
     OPS_CLI=no
     ! has_ops_cli || OPS_CLI=yes
-    # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
     crag_os_sync() {
       if [ "$OPS_CLI" = yes ]; then
         docker exec "$CONTAINER" "$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned "$@"
@@ -505,8 +473,6 @@ except Exception as error:
         fi
       fi
     fi
-    # Sync CRAG kernel and native Claude Code across slots (hits local cache when
-    # the upgraded image already unpacked the pinned release) before fleet-services.
     if ! UPDATE_CRAG=$(ops_command update-crag); then
       echo "CRAG upgrade helper is not present in the control plane; skipping CRAG/Claude Code sync" >&2
     elif [ "$ARCH" = amd64 ]; then
@@ -515,12 +481,6 @@ except Exception as error:
         echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or install.sh crag-update" >&2
       fi
     fi
-    # Slot payloads through the new server (it alone holds the cluster links):
-    # local slots take the new kernel/cli-node files, node slots move onto a
-    # rebuilt slot image, then exit helpers running an older program are
-    # rebuilt one at a time.
-    # Older control-plane images may not carry the helper yet; retry on the
-    # next image update instead of invalidating an otherwise verified upgrade.
     if ! FLEET_SERVICES=$(ops_command fleet-services); then
       echo "Slot refresh helper is not present in the control plane; retry after the next image update" >&2
     elif ! docker exec "$CONTAINER" $FLEET_SERVICES; then

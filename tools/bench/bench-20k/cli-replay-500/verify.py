@@ -17,8 +17,6 @@ def rows(path):
 
 def capture(folder):
     out = folder / "out"
-    # macOS tar can add AppleDouble sidecars on Linux. Still reject two
-    # real captures instead of silently choosing one of their plans.
     totals, = (p for p in out.glob("*-totals.csv") if not p.name.startswith("._"))
     run = totals.name.removesuffix("-totals.csv")
     with (out / f"{run}.jsonl").open() as f:
@@ -36,7 +34,6 @@ def duration(i):
 
 
 def peaks(spans):
-    # Ideal holds are half-open intervals. A slot can be reused at the end time.
     times = []
     for pool, begin, end in spans:
         times.extend([(begin, 1, pool), (end, -1, pool)])

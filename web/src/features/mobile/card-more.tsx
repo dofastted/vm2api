@@ -2,10 +2,6 @@ import { useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { useIsMobile } from '@/hooks/use-mobile'
 
-/**
- * `.m-cards` 表格里每行末尾的「更多」：展开这一行里标了 `data-m='more'` 的格子。
- * 只在手机上渲染，电脑版的列数不变。
- */
 export function CardMore({
   label,
   as: Cell = 'td',

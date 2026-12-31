@@ -1,4 +1,3 @@
-/** Safe per-VM native upload counts/status, without payloads or credentials. */
 export type UploadEntry = {
   at: number
   events: number

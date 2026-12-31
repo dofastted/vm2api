@@ -9,7 +9,6 @@ import { createGunzip, gzipSync } from 'node:zlib'
 import { extractCragArchive, verifyCragV2Tree } from '../../scripts/lib/crag-package.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-package.mjs'
 
-// The release build trusts these checks before it publishes CRAG kernels (scripts/fetch-payload.mjs).
 const ASSET = 'crag-v2-licensed-amd64.tar.gz'
 const sha256 = (body) => crypto.createHash('sha256').update(body).digest('hex')
 

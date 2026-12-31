@@ -108,7 +108,6 @@ type Props = {
   billing?: VmDetailPayload['billing']
 }
 
-/** 上一个 5H 窗口结束时的已用比例与花费；窗口翻转前没有记录。 */
 function PrevWindowMeter({ w }: { w: VmClosedWindow | null | undefined }) {
   if (!w) {
     return (
@@ -134,11 +133,6 @@ type Verdict = {
   notes: string[]
 }
 
-/**
- * 可服务跟账号 `availability` / 凭证死活走。
- * wrap `rust_health.reachable` 是 hop 就绪（process_up 且 ready_slots>=1），
- * 不能当成槽不可用。
- */
 function slotVerdict(
   vm: Vm,
   kernel: VmKernelSnapshot | null | undefined,
@@ -187,7 +181,6 @@ function slotVerdict(
     }
   }
   if (acc.cls === 'warn' || acc.cls === 'caution') notes.push(acc.text)
-  // 降智账号调度侧可能没有受限标记，原因和色调跟列表保持一致。
   const degraded = !notes.length && vmListState(vm) === 'restricted'
   if (degraded) notes.push(slotReason(vm, now))
   if (hop && kernelProcessUp(hop) && !kernelHopReady(hop)) {
@@ -236,7 +229,6 @@ function compactShortDate(iso: string | null | undefined, now: number): string {
   return base
 }
 
-/** 参考图风格分段胶囊：左侧灰底标签 + 右侧等宽数值。 */
 function MetaCapsule({
   label,
   value,
@@ -275,7 +267,6 @@ function MetaCapsule({
   )
 }
 
-/** 参考图风格 2 列紧凑进度条行（仅真实指标）。 */
 function GaugeRow({
   label,
   used,
@@ -360,7 +351,6 @@ export function VmStatusBoard(props: Props) {
   const live5 = formatWindowSpend(cost5, vm.estimate_5h)
   const proj5 = billing?.window_5h_projection
   const proj7 = billing?.window_7d_projection
-  // 本窗口用量太低算不出时，总额度借上个窗口的「花费 ÷ 结束时已用」。
   const spend5 =
     proj5?.source === 'previous' &&
     proj5.total_usd != null &&
@@ -447,7 +437,6 @@ export function VmStatusBoard(props: Props) {
 
   return (
     <section className='overflow-hidden rounded-xl border border-border/85 bg-card'>
-      {/* 顶部账号总览头（参考图风格：代号+实心档位徽标 / 粗体邮箱 / 语义状态胶囊 / 班次与元信息条 / 出口与运行时条） */}
       <div className='border-b border-border/75 bg-gradient-to-b from-muted/35 to-transparent p-3.5 sm:p-4'>
         <div className='flex flex-wrap items-start justify-between gap-2'>
           <div className='min-w-0'>
@@ -498,7 +487,6 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        {/* 语义状态与属性胶囊行 */}
         <div className='mt-2.5 flex flex-wrap items-center gap-1.5'>
           <span
             className={cn(
@@ -593,7 +581,6 @@ export function VmStatusBoard(props: Props) {
           />
         </div>
 
-        {/* 工作时段 + 分段元信息胶囊 */}
         <div className='mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11.5px] text-muted-foreground'>
           <span className='inline-flex items-center gap-1.5 tabular-nums'>
             <Clock className='size-3.5 text-muted-foreground/80' aria-hidden />
@@ -707,7 +694,6 @@ export function VmStatusBoard(props: Props) {
           </p>
         ) : null}
 
-        {/* 点分隔运行时 & 出口代理条 */}
         <div className='mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground'>
           <RuntimeChip vm={vm} />
           {revealNode ? (
@@ -745,9 +731,7 @@ export function VmStatusBoard(props: Props) {
         </div>
       </div>
 
-      {/* 主体三栏：左额度进度条 / 中消费账本与实时容量 / 右调度与运行明细 */}
       <div className='grid xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,0.95fr)]'>
-        {/* 栏 1：额度窗口与操作 */}
         <div className='min-w-0 p-3.5 sm:p-4 xl:pr-5'>
           <div className='flex items-center justify-between gap-2'>
             <h3 className='text-sm font-semibold'>额度</h3>
@@ -862,11 +846,9 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        {/* 栏 2：消费账本（参考图右栏样式）+ 2 列实时容量进度条 + 调度块 */}
         <div className='min-w-0 border-t border-border/75 p-3.5 sm:p-4 xl:border-t-0 xl:border-l xl:px-5'>
           <h3 className='text-sm font-semibold'>消耗与容量</h3>
 
-          {/* 消费账本：今日 / 周期窗口 / 全生命周期总消耗 */}
           <div className='mt-3 grid min-w-0 grid-cols-2 gap-3 rounded-lg border border-border/70 bg-muted/20 p-3'>
             <div className='min-w-0'>
               <div className='text-xs text-muted-foreground'>
@@ -911,7 +893,6 @@ export function VmStatusBoard(props: Props) {
             />
           </div>
 
-          {/* 参考图风格 2 列紧凑实时容量条（仅展示当前槽真实存在且有上限的指标） */}
           <div className='mt-3 grid grid-cols-1 gap-x-4 gap-y-2 rounded-lg border border-border/60 bg-background/50 p-2.5 sm:grid-cols-2'>
             {occ && occ.used != null ? (
               <GaugeRow
@@ -955,12 +936,10 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        {/* 栏 3：账号与运行明细 */}
         <div className='min-w-0 border-t border-border/75 p-3.5 sm:p-4 xl:border-t-0 xl:border-l xl:pl-5'>
           <h3 className='text-sm font-semibold'>运行与明细</h3>
           <div className='mt-2.5 divide-y'>
             <Field label='邮箱' compact>
-              {/* 详情面管理员审阅用：完整邮箱直出，不做脱敏 */}
               <span className='text-xs break-all' title={rawEmail || undefined}>
                 {rawEmail || '未绑定邮箱'}
               </span>

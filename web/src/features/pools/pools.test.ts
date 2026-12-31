@@ -323,7 +323,6 @@ describe('v4 locked defaults & provider prompt lock', () => {
     )
     expect(missingModeDraft.system_prompt_mode).toBe('inherit_global')
 
-    // Retired official_303 canonicalizes cleanly to official_full on read & payload build
     expect(normalizePoolPromptPreset('official_303')).toBe('official_full')
     expect(normalizePoolPromptPreset('official')).toBe('official')
     expect(
@@ -359,7 +358,6 @@ describe('v4 locked defaults & provider prompt lock', () => {
     const draftFromGlobal = createDefaultPoolDraft(customSticky)
     expect(draftFromGlobal.machine_ttl_seconds).toBe(172800)
     expect(draftFromGlobal.session_ttl_seconds).toBe(7200)
-    // 全局粘性开关关闭时，新建池的开关仍取池级缺省，不跟着被关掉。
     expect(draftFromGlobal.machine_sticky_enabled).toBe(
       POOL_LOCKED_DEFAULTS.machine_sticky_enabled
     )
@@ -378,7 +376,6 @@ describe('v4 locked defaults & provider prompt lock', () => {
       session_ttl_seconds: 604800,
     })
 
-    // 两个 TTL 的上下界各自夹取（machine 60..2592000，session 60..604800）。
     expect(
       resolveGlobalStickyPoolDefaults({
         sticky: { machine_ttl_seconds: 99999999, session_ttl_seconds: 1 },
@@ -814,7 +811,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
     const payload = buildPoolPayload(draft)
     expect(payload.allowed_models).toEqual([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])
 
-    // PoolPromptTab shows one-click tier presets without expanding full catalog by default
     const qc = new QueryClient()
     const html = renderToStaticMarkup(
       createElement(
@@ -984,7 +980,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         .thinking_signature_replace_mode
     ).toBe('off')
 
-    // Non-zero_inject pools and prompt-locked providers always normalize back to inherit.
     const officialDraft = createDefaultPoolDraft({
       provider_scope: 'anthropic',
       system_prompt_mode: 'official',
@@ -1083,7 +1078,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         ?.find((b) => b.includes('>解绑密钥<'))
 
     try {
-      // Until the change is known the key cannot be unbound.
       const waiting = setKey(key)
       expect(waiting).toContain('受影响的密钥：Strict Client')
       expect(confirmButton(waiting)).toContain('disabled=""')
@@ -1115,8 +1109,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       expect(ready).toContain('所有请求都会被拒绝')
       expect(confirmButton(ready)).not.toContain('disabled=""')
 
-      // Proven-identical legacy keys move to the new rules first, so losing the
-      // last pool can never widen them.
       dialog().handleConfirm?.()
       await vi.waitFor(() =>
         expect(calls).toEqual([
@@ -1125,7 +1117,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         ])
       )
 
-      // Other legacy keys keep the old rules; the consequence is stated.
       const old = (pool_binding_mode: 'strict_pool' | 'legacy_scope') =>
         setKey({
           ...key,

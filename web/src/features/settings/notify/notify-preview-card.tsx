@@ -267,7 +267,6 @@ export function NotifyPreviewCard({
           </div>
         )}
 
-        {/* Telegram-style bubble */}
         <div
           className='flex-1 rounded-xl border bg-muted/30 p-3.5'
           aria-busy={isPending || undefined}

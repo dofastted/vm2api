@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run from the repo root. Needs Docker, cli-replay, Python 3, Cargo, and bench-20k dependencies.
 set -euo pipefail
 out=$(mktemp -d "${TMPDIR:-/tmp}/dispatch.XXXXXXXX")
 echo "Results in $out"
@@ -19,7 +18,6 @@ cleanup() {
   done
 }
 trap cleanup EXIT
-# Keep loopback ports stable across crash/restart. Fail if another process wins the bind.
 read -r pg_port cache_port state_port DISPATCH_REPLAY_PORT < <(python3 -c '
 import socket
 ports=[socket.socket() for _ in range(4)]
@@ -89,7 +87,6 @@ if [[ ${1:-} == --dual || ${1:-} == --dual-compare || ${1:-} == --dual-ingress |
       arms=(shared previous previous shared previous shared shared previous)
     fi
     if [[ $1 == --dual-match ]]; then
-      # Freeze code and probes. Only the two children's board setting differs.
       DISPATCH_BASELINE_BIN=$bin
       sha256sum "$bin" >"$out/versions.log"
       case ${DISPATCH_MATCH:-live} in
@@ -117,7 +114,6 @@ if [[ ${1:-} == --dual || ${1:-} == --dual-compare || ${1:-} == --dual-ingress |
     test -x "${DISPATCH_BASELINE_BIN:?set the previous e2e_gateway_integration executable}"
     test -x "${DISPATCH_RPM_BIN:?set the RPM-only executable}"
     test -x "${DISPATCH_GUARD_BIN:?set the guard-only executable}"
-    # Four independent binaries. Balance position and first-order carry-over.
     arms=(previous rpm shared guard  rpm guard previous shared
           guard shared rpm previous  shared previous guard rpm)
     if [[ ${DISPATCH_REVERSE:-0} == 1 ]]; then

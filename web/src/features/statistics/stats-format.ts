@@ -1,6 +1,5 @@
 import type { StatsRange, StatsResolution } from '@/types/panel-statistics'
 
-/** 与 hub bento 图表同一套 10 色，序号 = 序列在 `series` 中的位置（与筛选无关，颜色稳定）。 */
 const SERIES_PALETTE = [
   'var(--chart-1)',
   'var(--chart-2)',
@@ -31,7 +30,6 @@ const formatters = new Map<string, Intl.DateTimeFormat>()
 function zonedParts(iso: string, timeZone: string) {
   let fmt = formatters.get(timeZone)
   if (!fmt) {
-    // h23：部分引擎在 hour12:false 下把午夜输出成 24。
     fmt = new Intl.DateTimeFormat('en-US', {
       timeZone,
       year: 'numeric',
@@ -55,7 +53,6 @@ function zonedParts(iso: string, timeZone: string) {
   }
 }
 
-// date-fns zh-CN 的 `MMMM`（一月…十二月），hub tooltip 表头沿用这个口径。
 const ZH_MONTHS = [
   '一月',
   '二月',
@@ -71,7 +68,6 @@ const ZH_MONTHS = [
   '十二月',
 ]
 
-/** 横轴刻度：小时桶 `HH:mm`，天桶 `M/d`，均按 `timeZone` 解释桶起点。 */
 export function formatBucketTick(
   iso: string,
   resolution: StatsResolution,
@@ -82,7 +78,6 @@ export function formatBucketTick(
   return resolution === 'hour' ? p.time : `${p.month}/${p.day}`
 }
 
-/** Tooltip 表头：小时桶 `MMMM d HH:mm`，天桶 `yyyy MMMM d`（zh-CN 月名）。 */
 export function formatBucketTitle(
   iso: string,
   resolution: StatsResolution,
@@ -96,10 +91,6 @@ export function formatBucketTitle(
     : `${p.year} ${month} ${p.day}`
 }
 
-/**
- * hub `calcPercentageChange`：较昨日同期的整数百分比。
- * 昨日为 0 时没有基数，今日有量记 +100，否则 0；任一侧缺失返回 null（不显示徽标）。
- */
 export function percentChange(
   current: number | null | undefined,
   previous: number | null | undefined
@@ -119,10 +110,6 @@ type SessionDisplay = {
 
 const LIVE_WINDOW_MS = 60_000
 
-/**
- * hub `getSessionDisplayStatus` 的 vm2api 版。`/usage-logs/active-sessions` 会叠加 `LiveLogCache`
- * 的 `in_progress` / `inflight_count`；流式进行中优先显示 LIVE，其余按最后一次完成请求区分 FAIL / LIVE / IDLE。
- */
 export function sessionDisplay(
   session: {
     lastStatus: number | null
@@ -183,7 +170,6 @@ export function cacheHitClass(pct: number) {
   return 'text-orange-600 dark:text-orange-400'
 }
 
-/** `detailSince` 的提示文案；窗口完整时返回 null。 */
 export function detailSinceNote(
   detailSince: string | null | undefined,
   timeZone: string

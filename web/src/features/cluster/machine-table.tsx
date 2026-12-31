@@ -92,7 +92,6 @@ function diskSub(m: Meter): string {
   return `${gib(m.used, 0)} / ${gib(m.total, 0)}G`
 }
 
-/** Hover text lists every mount; the column itself still shows the primary disk. */
 function diskTitle(m: ClusterMachine): string {
   const base = m.role === 'local' ? '数据目录所在磁盘' : '根分区'
   if (!m.disks?.length) return base
@@ -123,7 +122,6 @@ const GRID =
 const GRID_WITH_CREATOR =
   'grid-cols-[minmax(150px,1.35fr)_minmax(100px,.9fr)_minmax(160px,1.35fr)_minmax(104px,1fr)_minmax(116px,1.15fr)_minmax(108px,1.05fr)_minmax(76px,.8fr)_minmax(76px,.9fr)_minmax(80px,.8fr)]'
 
-/** 每台机器一行，本机和节点同一口径；点一行切到下面那台的页签。 */
 export function MachineTable({
   machines,
   selectedId,

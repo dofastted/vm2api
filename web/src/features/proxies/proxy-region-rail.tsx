@@ -18,17 +18,6 @@ import {
   regionShort,
 } from './proxy-region'
 
-/**
- * 地区分面。超宽屏（2xl）是表格左侧的竖栏；更窄时折成表格上方的一排
- * （sm 以上换行，手机横向滚动），把宽度让给表格 —— 笔记本宽度下竖栏会把
- * 列表挤到表格断点以下，退回卡片排布。
- *
- * 可收起：竖栏收成只显示地区代码与空位数的窄条；横排收成只剩当前选中的一档。
- * 收起不清除筛选。
- *
- * 每档右侧两个数：当前筛选下的条数、其中可绑的空位。找节点的问题通常是
- * 「这个地区还能不能塞」，所以空位和条数并排，不用点进去再数。
- */
 export function ProxyRegionRail({
   groups,
   value,
@@ -164,7 +153,6 @@ export function ProxyRegionRail({
             </li>
           )
         })}
-        {/* 横排里城市跟在选中的国家后面，竖栏里它们已经嵌在国家下方。 */}
         {collapsed
           ? null
           : active?.cities.map((c) => (
@@ -200,11 +188,9 @@ function RegionButton({
   onClick,
 }: {
   label: string
-  /** 竖栏收起时显示的短名。 */
   short: string
   tally: RegionTally
   on: boolean
-  /** 选中的是这个国家下的某个城市。 */
   within?: boolean
   nested?: boolean
   collapsed?: boolean

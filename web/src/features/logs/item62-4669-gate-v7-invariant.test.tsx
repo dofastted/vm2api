@@ -1,28 +1,3 @@
-/**
- * #4669 gate v7 — 447 tests. Replaces v6. Copy to web/src/features/logs/item62-4669-gate-v7-invariant.test.tsx
- * From web/ run ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v7-invariant.test.tsx
- * No new production exports or options. All deadlines are virtual.
- * A: T=45s (v4 normal maximum 43.25s) + 5s main / 3s fullscreen + 1.5s slack.
- * A held transport fails at 60/150s if still open. Like dev, a first GET may stay
- * pending throughout. Check D during the hold and start A on release. Handshake
- * snapshots are SSE-only, so apply the same recovery budget without prescribing
- * cancellation. v2-v5 separately cover their watchdog and obsolete generations.
- * A successful native read owns first paint through headers AND body, even past T.
- * No client deadline or competing read. Allow 500ms after completion for React.
- * B: 125s after service restoration covers an old 40s watchdog, 18s max jittered
- * backoff, 38s headers, 6.5s snapshot, 15s heartbeat and 7.5s slack. Then require
- * live delivery, 16s with zero polls, and an applied cursor on a forced reconnect.
- * A superseded response must not undo newer cache rows or their applied cursor.
- * C: retain v5 normal paths and manual Retry. Fragmented heartbeat comments are
- * valid. Every explicit reset owns a fresh T even in a single React commit.
- * D: per rolling 60s during failure allow 10 subscriptions (1/2/4/8/15s capped
- * backoff with -20% jitter gives at most 8 starts, plus two transition slots),
- * 24 main / 32 fullscreen list GETs (12/20 polls + 10 handshakes + 2 retries).
- * From the third EOF, gaps must exceed initial jitter (1.2s) even for 15s streams.
- * Per seed: 20 EOF + 12 recovery + 8 held reads and 3 families x 14 staggered
- * v5 prefixes. Slow probes start only after observing a fallback GET. A resumed
- * probe uses replay. Only a fresh probe needs a post-connect snapshot.
- */
 import { act, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -40,8 +15,6 @@ import { USAGE_LOGS_BATCH_QUERY_KEY, refreshUsageLogsQueries } from './queries'
 import { useLiveUsageLogs } from './use-live-usage-logs'
 import { VirtualizedLogsTable } from './virtualized-logs-table'
 
-// Capture only the currently mounted, enabled Retry control. Never choose a
-// request direction here: a spinner or a missing button cannot issue a GET.
 let retryClick: (() => void) | undefined
 vi.mock('@/components/ui/button', () => ({
   Button({
@@ -231,8 +204,6 @@ type Case = {
   fault: Failure
   prior?: Fault
 }
-// Rotate hosts and pair each v5 prefix with one sample of every fault family
-// per seed. The stride is coprime to all three family sizes (20, 12, 8).
 const matrix: Case[] = []
 for (const [s, seed] of seeds.entries()) {
   const add = (fault: Failure, resume: boolean, prior?: Fault) => {
@@ -307,8 +278,6 @@ async function delay(ms: number, signal?: AbortSignal) {
   })
 }
 
-// Pause either side of HTTP 200. A broken connection eventually rejects. A
-// healthy one resumes the original JSON body, including its initial bytes.
 async function heldRead(
   part: Hang['part'],
   duration: number,
@@ -433,7 +402,6 @@ class Backend {
           .slice(index + 1)
           .forEach((value, i) => stream.push(log(index + i + 2, value)))
       } else {
-        // Registration marker only available through the current HTTP snapshot.
         this.rows.unshift(row(`snapshot-${this.streams.length}`, ++this.clock))
       }
     }
@@ -471,7 +439,6 @@ class Backend {
       this.wedged = call
       return heldRead(this.hang.part, this.hang.duration, signal)
     }
-    // A reset must commit the empty query state before its fresh page arrives.
     if (this.hang?.phase === 'snapshot' && !this.wedged && !snapshot)
       await delay(300, signal)
     if (this.firstFailures || this.snapshotFailures) {
@@ -495,8 +462,6 @@ class Backend {
     return json({ logs: this.rows, hasMore: false, nextCursor: null })
   }
 }
-// Minimal DOM surface for ReactDOM in the repository's Node Vitest environment.
-// No event dispatch or layout emulation is needed for the button callback.
 function node(tag: string) {
   return Object.assign(new EventTarget(), {
     nodeType: tag === '#text' ? 3 : 1,
@@ -569,13 +534,11 @@ async function tick(ms = 0, action?: () => void) {
     action?.()
     await vi.advanceTimersByTimeAsync(ms)
   })
-  // Let React effects and TanStack's scheduled observer notifications both commit.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1)
   })
 }
 
-// Let committed renders reconfigure the real query observer between timers.
 async function advance(ms: number) {
   const end = Date.now() + ms
   while (Date.now() < end) await tick(Math.min(250, end - Date.now()) - 1)
@@ -674,8 +637,6 @@ async function mount(api: Backend, fullscreen: boolean, autoRefresh = true) {
       currentKey = [...USAGE_LOGS_BATCH_QUERY_KEY, currentFilters]
       await render()
     },
-    // Await even the native GET within act: React can commit just the final
-    // state. Never force an intermediate snapshotReady=false render here.
     refresh: () =>
       act(async () => {
         await refreshUsageLogsQueries(qc)
@@ -698,7 +659,6 @@ async function mount(api: Backend, fullscreen: boolean, autoRefresh = true) {
       }
     },
     retry: () => tick(5, () => retryClick?.()),
-    // Exercise a new native read on the same mounted page, as after a reset.
     reset: () =>
       tick(10, () => {
         void qc.resetQueries({ queryKey: key, exact: true })
@@ -737,8 +697,6 @@ async function insertDuring(h: Host, name: string) {
   h.api.insert(name)
   await visible(h, name, deadline)
 }
-// A read prefix settles on this same mounted query. A transport prefix hands
-// its still-active outage to the next failure without a healthy intervening SSE.
 async function prepare(test: Case, api: Backend, random: () => number) {
   const { prior, resume, fullscreen, fault } = test
   const priorRead = reads.find((f) => f === prior)
@@ -805,7 +763,6 @@ async function recover(h: Host, anchor: string | null, probeStart: number) {
   api.hang = undefined
   await advance(125000)
 
-  // A wedge can recover on its original stream, without any reconnect.
   if (probeStart >= 0) {
     const probes = api.streams.slice(probeStart)
     expect.soft(probes.length, 'B: missing probe').toBeGreaterThan(0)
@@ -909,7 +866,6 @@ async function exercise(test: Case) {
     await insertDuring(h, 'late')
     await advance(start + 120000 - Date.now())
     const attempts = api.streams.slice(firstStream)
-    // Long lifetimes alone may hide a reset even within the per-minute cap.
     const gaps = attempts
       .slice(3)
       .map((c, i) => c.at - attempts[i + 2].at - fault.lifetime)
@@ -932,8 +888,6 @@ async function exercise(test: Case) {
   budget(h, start, Date.now())
   await recover(h, anchor, firstStream)
 }
-// An old exchange may already have completed below the cancellation boundary.
-// Deliver its captured payload even after abort to exercise the write guard.
 function holdObsolete(
   api: Backend,
   kind: 'poll' | 'snapshot' | 'probe',
@@ -1069,8 +1023,6 @@ for (const view of ['main', 'fullscreen'] as const) {
           } else if (kind === 'probe') {
             await h.changeFilter()
           } else {
-            // A pre-probe polling response is still on the wire. The new stream
-            // registers at 60s, then a row arrives inside its 1s handshake window.
             api.snapshotMs = 1000
             await advance(start + 60500 - Date.now())
           }

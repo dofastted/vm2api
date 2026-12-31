@@ -73,7 +73,6 @@ const LIVE: Record<LiveKey, { legend: string; swatch: string; text: string }> =
     },
   }
 
-/** Desired policy is saved separately from publication and native acknowledgment. */
 async function writeTelemetry(id: string, enabled: boolean) {
   return api<VmSeedSettings>(
     `/api/panel/vms/${encodeURIComponent(id)}/seed-settings`,
@@ -89,7 +88,6 @@ async function refreshAfterWrite(qc: QueryClient, ids: string[]) {
   ])
 }
 
-/** 每个实例的遥测开关，点了就直接执行，不经过保存。 */
 export function TelemetryInstances() {
   const qc = useQueryClient()
   const dash = useQuery(dashboardQueryOptions())
@@ -100,7 +98,6 @@ export function TelemetryInstances() {
   const vms: Vm[] = dash.data?.vms || []
   const claude = vms.filter((vm) => !isCodexVm(vm))
   const codexCount = vms.length - claude.length
-  // A saved opt-out is not proof that the VM stopped its sender.
   const probed = claude
   const details = useQueries({
     queries: probed.map((vm) => ({

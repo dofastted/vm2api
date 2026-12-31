@@ -75,7 +75,6 @@ export function scheduleAutoRenewFrom(
   )
 }
 
-/** Payload shape for save/sync/default; auto_renew is only true in preheat mode. */
 export function scheduleModePayload(
   mode: ScheduleMode,
   autoRenew: boolean
@@ -169,10 +168,6 @@ export type FormState = {
   codex: boolean
 }
 
-/**
- * A refreshed plan: unchanged → keep; form already shows it → track; form
- * untouched since the last load → adopt; user is editing → stale (warn, never overwrite).
- */
 export function reconcileSchedule(
   form: FormState,
   base: TestSchedule | null,
@@ -199,7 +194,6 @@ function formFrom(schedule: TestSchedule): FormState {
   }
 }
 
-/** True when the form still shows exactly this stored plan. */
 function formShows(form: FormState, schedule: TestSchedule) {
   const mode = scheduleModeFrom(schedule.mode)
   return (
@@ -245,7 +239,6 @@ export function VmTestSchedule({
   const queryKey = ['panel', 'vm', vm.id, 'test-schedule'] as const
   const endpoint = `/api/panel/vms/${encodeURIComponent(vm.id)}/test-schedule`
   const loaded = useRef(false)
-  // The stored plan the form was last filled from; later refreshes compare against it.
   const base = useRef<TestSchedule | null>(null)
   const [stale, setStale] = useState(false)
   const [enabled, setEnabled] = useState(false)
@@ -265,7 +258,6 @@ export function VmTestSchedule({
         { signal }
       ),
     retry: false,
-    // Another tab, another admin or "sync to all" may change this plan while it is open.
     refetchInterval: 30_000,
   })
   const defaultQuery = useQuery({
@@ -410,7 +402,6 @@ export function VmTestSchedule({
           scope,
           ...(scope === 'ids' ? { vm_ids: [vm.id] } : {}),
           schedule: { ...structure, ...modeFields },
-          // "All slots" copies the whole scheduled test, switch included.
           ...(scope === 'all'
             ? {
                 test: {

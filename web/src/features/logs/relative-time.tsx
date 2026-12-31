@@ -9,7 +9,6 @@ import { formatShortDistance } from '@/features/logs/log-display'
 
 type Listener = () => void
 
-// 一个 10s 心跳驱动全部相对时间：虚拟列表里上百个单元格各开定时器既浪费又不同步。
 const listeners = new Set<Listener>()
 let intervalId: number | null = null
 
@@ -27,7 +26,6 @@ function subscribeToTick(listener: Listener): () => void {
   }
 }
 
-/** 相对时间（刚刚 / N秒前 …）或精确时刻（HH:mm:ss），悬停显示带时区偏移的绝对时间。 */
 export const RelativeTime = memo(function RelativeTime({
   date,
   mode = 'relative',

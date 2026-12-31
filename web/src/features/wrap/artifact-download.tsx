@@ -345,7 +345,7 @@ export function ArtifactDownload({
           }
           code = body?.error?.code || ''
         } catch {
-          // ignore non-json error bodies
+          // ignore
         }
         throw new Error(code || `http_${res.status}`)
       }

@@ -58,13 +58,10 @@ export function failureOf(error: unknown): Failure {
   }
 }
 
-/** 官方地址有各自的类型，其他地址算自定义。 */
 export function kindOf(protocol: Protocol, baseUrl: string) {
   if (trimUrl(baseUrl) !== PROTOCOLS[protocol].url) return 'custom'
   return protocol === 'anthropic' ? 'claude' : protocol
 }
-
-// ── 渠道 ───────────────────────────────────────────────────────
 
 type ModelsPayload = {
   models?: { name?: string; alias?: string }[]
@@ -85,7 +82,6 @@ type Connection = {
   auth: ApiEndpointAuthScheme
 }
 
-/** 用没保存的地址去取模型。`key` 是明文，`keyId` 是已保存的那把。 */
 export async function fetchModels(
   conn: Connection,
   source: { key: string; proxy_id: string } | { keyId: string },
@@ -109,7 +105,6 @@ export async function fetchModels(
   return namesOf(data)
 }
 
-/** 已保存的渠道重新获取，后端直接并进模型列表。 */
 export async function refreshModels(epId: string, keyId: string) {
   const data = await send<ModelsPayload>(
     'POST',
@@ -136,7 +131,6 @@ export function createChannelBody(
     auth_scheme: form.auth,
     max_concurrency: Number(form.max),
     models: models.map((name) => ({ name, alias: name })),
-    // 每把都写明走哪里，空的就是直连。
     api_key_entries: keys.map((api_key) => ({
       api_key,
       proxy_id: form.proxy_id,
@@ -174,8 +168,6 @@ export function putChannel(
   }
 }
 
-// ── 上游密钥 ───────────────────────────────────────────────────
-
 export const patchKey = (
   epId: string,
   keyId: string,
@@ -185,7 +177,6 @@ export const patchKey = (
 export const deleteKey = (epId: string, keyId: string) =>
   send('DELETE', keyPath(epId, keyId))
 
-/** 逐把添加。中途失败时返回加了几把，已经加上的不会再加一遍。 */
 export async function addKeys(
   epId: string,
   keys: string[],
@@ -217,7 +208,6 @@ export type TestReply =
   | { ok: true; status: number; ms: number; text: string }
   | ({ ok: false } & Failure)
 
-/** 面板限速按每秒 1 次恢复；密钥多时等一下再发，不能把没发出去的算成没通过。 */
 export async function waitForPanel<T>(
   work: () => Promise<T>,
   wait = () => new Promise<void>((done) => setTimeout(done, 3000)),
@@ -234,7 +224,6 @@ export async function waitForPanel<T>(
   }
 }
 
-/** 只测一把。`trial` 是没保存的地址和认证；代理始终用这把已保存的。 */
 export async function testKey(
   keyId: string,
   content: TestContent,
@@ -268,7 +257,6 @@ export async function testKey(
   }
 }
 
-/** 最多同时跑 `limit` 个；一个做完马上接下一个。 */
 export async function runLimited<T>(
   items: T[],
   limit: number,
@@ -281,8 +269,6 @@ export async function runLimited<T>(
     })
   )
 }
-
-// ── 调用密钥 ───────────────────────────────────────────────────
 
 const listKeys = async () =>
   (await api<ApiKeysPayload>('/api/panel/api-keys')).keys ?? []
@@ -303,10 +289,6 @@ const CALLER_STEPS: CallerSteps = {
   createKey: (body) => send('POST', '/api/panel/api-keys', body),
 }
 
-/**
- * 建池，再建只能用这个池的调用密钥。
- * 动手前先看上次做到哪：池建好了就接着用，密钥也建好了就直接用那一把，不会多建。
- */
 export async function createCaller(
   ep: ApiEndpoint,
   input: { name: string; days: number },
@@ -329,7 +311,6 @@ export async function createCaller(
           name: `${name}-${ep.id.slice(-4)}`,
           slug: `api-${ep.id}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
           provider_scope: PROTOCOLS[protocolOf(ep)].platform,
-          // 客户端发来的提示词不改写。
           system_prompt_mode: 'passthrough',
           prompt_mask_mode: 'off',
         })
@@ -374,10 +355,6 @@ export async function createCaller(
   }
 }
 
-/**
- * 加进这个渠道后的池成员；已经在里面就返回 null。
- * 删渠道时后端不清池成员，而保存时每个 id 都要存在，所以顺手去掉已删的渠道。
- */
 export function membersWith(
   pool: SchedulerPool,
   epId: string,
@@ -404,7 +381,6 @@ export function membersWith(
   ]
 }
 
-/** 把渠道加进一个已有的池；成员和渠道先取最新的再改，不覆盖别人刚加的。 */
 export async function joinPool(poolId: string, epId: string) {
   const [pool, listed] = await Promise.all([
     getSchedulerPool(poolId, undefined, true),
@@ -422,7 +398,6 @@ export async function revealCaller(id: string): Promise<string> {
   return secret
 }
 
-/** 用调用密钥走一遍网关，和真实客户端发的请求一样。 */
 export async function testCaller(
   protocol: Protocol,
   secret: string,
@@ -472,7 +447,6 @@ export async function testCaller(
         ms: Math.round(performance.now() - started),
         text: '',
       }
-    // 刚建好的密钥，网关还没认得它。
     if (fresh && res.status === 401)
       return {
         ok: false,

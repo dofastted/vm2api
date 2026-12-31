@@ -17,7 +17,7 @@ MBX = Path.home() / ".local/share/mise/installs/mr-boxington/2.0.0/mbx"
 START = Path("reserve.begin")
 REGISTRY = Path("cache-lock.json")
 HOMES = Path("observed-caches.json")
-LIMIT = 1490  # leave ten seconds to release both reservations
+LIMIT = 1490
 
 
 def ms():
@@ -29,8 +29,6 @@ def log(event, **fields):
 
 
 def build_activity(cargo, jobs, previous, proc=Path("/proc")):
-    # A Cargo parent waiting for a test child need not have a compiler alive.
-    # Keep process identity across samples, without recording command lines.
     current = {}
     disappeared = 0
     for pid, name in jobs:
@@ -52,8 +50,6 @@ def build_activity(cargo, jobs, previous, proc=Path("/proc")):
 
 
 def occupied_leases(pool, proc=Path("/proc")):
-    # mbx may leave a lease file after its owner exits. Only discount that
-    # file before calling mbx. Never edit it or relax inside()'s lock proof.
     leases = list(pool.iterdir())
     if not leases:
         return 0
@@ -158,9 +154,6 @@ def start(*, paired=False, no_wait=False):
                        if x.startswith("MemAvailable:"))) // 1024
         log("probe", cargo=[x["pid"] for x in cargo], jobs=work, leases=leases, waiters=waiters,
             mem=mem, observed=len(observed), **activity)
-        # A single functional reservation covers both workloads. Acquire at
-        # the first idle gap and run resource checks inside the reservation.
-        # The original paired performance comparison still requires quiet time.
         busy = bool(cargo or work or leases or waiters)
         if busy or ((no_wait or not paired) and mem < 12950):
             if no_wait:
@@ -180,7 +173,6 @@ def start(*, paired=False, no_wait=False):
         while not START.exists() and p.poll() is None and time.monotonic() - stamp < 2.5:
             time.sleep(.03)
         if not START.exists() and p.poll() is None:
-            # The child refuses expired admissions before writing the start marker.
             p.terminate()
             p.wait(timeout=5)
             log("lost_race", elapsed=time.monotonic() - stamp)

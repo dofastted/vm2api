@@ -4,12 +4,6 @@ set -eu
 ROOT="${KIN_PROJECT_ROOT:-/opt/vm2api}"
 IMAGE_BIN="/opt/vm2api/image-bin"
 mkdir -p "$ROOT/data"
-# Modes:
-#   (default)  leader boot: take the data-dir lock, refresh shared binaries, exec the server.
-#   standby    KIN_STANDBY=1 without its activation marker: a blue/green standby boots next to the
-#              leader. It neither locks nor touches shared files; the server takes the lock when it
-#              is activated and calls `vm2api-entrypoint sync` once the old controller has exited.
-#   sync       refresh shared binaries only (caller already holds the lock); prints WRAP_CHANGED=0|1.
 MODE="${1:-run}"
 STANDBY=0
 if [ "$MODE" = run ] && [ "${KIN_STANDBY:-}" = 1 ]; then
@@ -17,9 +11,6 @@ if [ "$MODE" = run ] && [ "${KIN_STANDBY:-}" = 1 ]; then
     STANDBY=1
   fi
 fi
-# A blue/green install (an activation marker exists) runs only through deploy/bluegreen/bg-deploy.sh.
-# A container started the single-container way (plain `docker compose up -d`) would contend with the
-# active colour for the lock and the shared files, so it refuses to start.
 if [ "$MODE" = run ] && [ "${KIN_STANDBY:-}" != 1 ]; then
   for marker in "$ROOT"/data/run/bg-active-*; do
     [ -e "$marker" ] || continue
@@ -29,7 +20,6 @@ if [ "$MODE" = run ] && [ "${KIN_STANDBY:-}" != 1 ]; then
   done
 fi
 if [ "$MODE" = run ] && [ "$STANDBY" = 0 ]; then
-  # The gateway holds this lock for its life; take it before replacing shared binaries or configuration.
   exec 9<"$ROOT/data"
   flock -n -E 75 9 || {
     rc=$?
@@ -39,16 +29,12 @@ if [ "$MODE" = run ] && [ "$STANDBY" = 0 ]; then
     exit "$rc"
   }
 fi
-# 这个镜像不含 Node。仍要求走 Node 的设置在改动任何共享文件之前报错退出（判断与升级预检是同一段代码）。
-# Only the image's own kin-gateway: an older one in $ROOT/bin does not know the subcommand.
 if [ "$MODE" = run ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
   "$IMAGE_BIN/kin-gateway" node-preflight --startup
 fi
 
 mkdir -p "$ROOT/vms" "$ROOT/bin"
 
-# 镜像安装没有仓库 checkout：把镜像内默认配置补进被 bind-mount 覆盖的 config（兼容旧宿主 src/config）。
-# claude-code-spec.json 是随版本发行的只读协议规范，升级时必须原子覆盖；其余运维配置保留已有文件。
 sync_config_dir() {
   cfg_dir="$1"
   for f in /opt/vm2api/image-config/*; do
@@ -73,10 +59,6 @@ if [ -d /opt/vm2api/image-config ]; then
   fi
 fi
 
-# Tier-2 protocol-spec.json overrides Tier-3 embedded claude-code-spec.json.
-# Refresh it monotonically from image-config when absent or <= release claude_version
-# so upgrades (e.g. 2.1.348 -> 2.1.354) are never masked by a stale Tier-2 file,
-# while any strictly newer cloud-pushed spec stays intact.
 sync_crag_protocol_spec() {
   [ "$STANDBY" = 0 ] || return 0
   img_spec="/opt/vm2api/image-config/claude-code-spec.json"
@@ -116,9 +98,6 @@ else:
 }
 sync_crag_protocol_spec
 
-# ARM64 主机的 amd64 兼容组件依赖宿主 qemu-x86_64 binfmt handler。
-# 静态 amd64 kin-proxy --version 正常以 0 退出；shell 返回 126/127 表示无法执行 x86 程序。
-# 只提示不阻塞：面板仍要能打开。
 X86_PROBE="${KIN_X86_PROBE_BIN:-/opt/vm2api/cluster-bin-amd64/kin-proxy}"
 if [ "$(uname -m)" = aarch64 ] && [ -f "$X86_PROBE" ]; then
   probe_rc=0
@@ -129,10 +108,7 @@ if [ "$(uname -m)" = aarch64 ] && [ -f "$X86_PROBE" ]; then
   fi
 fi
 
-# No seeded vm-01. A fresh fleet is empty. Seeding an active placeholder made
-# the only slot undeletable: DELETE refuses the active VM, and the next start
-# would recreate the files.
-
+# No seeded vm-01
 ensure_bin() {
   name="$1"
   dest="$ROOT/bin/$name"
@@ -157,8 +133,6 @@ sync_shared() {
   ensure_bin kin-codex-kernel
   ensure_bin kin-oauth-auth
   ensure_bin kin-computer
-  # Helpers that earlier releases copied here and nothing runs any more. An explicit list, never a
-  # pattern. A rollback copies them back from its own image-bin.
   for retired in kin-api-kernel kin-redact kin-scheduler; do
     rm -f "$ROOT/bin/$retired" "$ROOT/bin/$retired.new"
   done
@@ -170,12 +144,10 @@ sync_shared() {
   mkdir -p "$ROOT/share/wrap-cli"
   WRAP_CHANGED=0
   if [ -d /opt/vm2api/image-wrap-cli ]; then
-    # 首装先整目录落地（glibc239 / SAMPLE.json），再由下面的循环按内容覆盖可执行文件。
     if [ ! -f "$ROOT/share/wrap-cli/cli-node" ]; then
       cp -a /opt/vm2api/image-wrap-cli/. "$ROOT/share/wrap-cli/"
       WRAP_CHANGED=1
     fi
-    # cli-node 也随镜像覆盖：只在缺失时复制会让升级用户一直留着旧 ELF（#120 baseline 换不进去）。
     for name in kin-kernel.bin kin-kernel cli-node cc-node; do
       src="/opt/vm2api/image-wrap-cli/$name"
       dest="$ROOT/share/wrap-cli/$name"
@@ -189,7 +161,6 @@ sync_shared() {
       fi
     done
   fi
-  # The crag kernel no longer comes from a repo checkout; refresh it from the image like the wrap ELFs.
   if [ -f /opt/vm2api/image-crag/kin-kernel ]; then
     mkdir -p "$ROOT/share/crag"
     dest="$ROOT/share/crag/kin-kernel"
@@ -200,8 +171,6 @@ sync_shared() {
       WRAP_CHANGED=1
     fi
   fi
-  # Bind-mounted share starts empty on first boot, and upgrades may ship a newer
-  # signed CRAG + native Claude Code package for the same issuer.
   GW_CLI="${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}"
   if [ ! -x "$GW_CLI" ] && [ -x "$IMAGE_BIN/kin-gateway" ]; then
     GW_CLI="$IMAGE_BIN/kin-gateway"
@@ -236,7 +205,6 @@ else
     fi
   fi
   if [ -x "$GW_CLI" ]; then
-    # 只拉预构建客体镜像；拉不到不阻塞启动，建槽时再兜底构建。
     "$GW_CLI" pull-os --pull-only ubuntu || true
   fi
 fi
@@ -282,12 +250,6 @@ if [ -z "${VM2API_ADMIN_USER:-}" ]; then
 fi
 if [ -z "${VM2API_ADMIN_PASSWORD:-}" ]; then
   # Never seed a publicly known password on a panel that may be bound to 0.0.0.0 (#4436).
-  # A generated password is only safe if the operator can read it back afterwards, so it must
-  # land in a file that survives this container. Under the one-click installer $ENVF is the
-  # host's .env (written before the container starts); under a hand-written docker compose
-  # the host .env is only injected through env_file and no such file exists in here — a
-  # generated password would then live in this process alone and change on every restart,
-  # locking the operator out. Refuse to start instead and say exactly what to set.
   if [ -f "$ENVF" ] && [ -w "$ENVF" ]; then
     VM2API_ADMIN_PASSWORD="$(rand_hex | cut -c1-32)"
     export VM2API_ADMIN_PASSWORD
@@ -319,11 +281,7 @@ if [ "$STANDBY" = 0 ]; then
   export VM2API_BOOTSTRAP_LOCK_FD=9 VM2API_BOOTSTRAP_WRAP_CHANGED="$WRAP_CHANGED"
 fi
 
-# Fail-closed SQLite retirement guard (v2.0.0+ is PostgreSQL 18 only):
-# 1. Explicit VM2API_DB_DRIVER=sqlite in env or .env is rejected immediately (exit 78).
-# 2. Unmigrated legacy SQLite database file (KIN_DB_PATH, KIN_DATA_DIR/kin.db, data/kin.db or
-#    .local/arm64/data/kin.db) with no explicit PG config in env/.env is rejected instead of
-#    booting an empty PG instance.
+# Fail-closed SQLite retirement guard
 ENV_DB_DRIVER="$(env_get_file VM2API_DB_DRIVER "$ENVF")"
 EFF_DB_DRIVER="$(printf '%s' "${VM2API_DB_DRIVER:-${ENV_DB_DRIVER:-postgres}}" | tr '[:upper:]' '[:lower:]')"
 LEGACY_SQLITE_FILE=""
@@ -408,7 +366,6 @@ if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DA
   fi
 fi
 
-# PID 1 is kin-gateway: one Rust process serving the dataplane, the control plane and the scheduler.
 cd /opt/vm2api
 if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
   GATEWAY="$IMAGE_BIN/kin-gateway"
@@ -422,8 +379,6 @@ if [ ! -x "$GATEWAY" ]; then
   echo "vm2api: $GATEWAY missing or not executable. Rebuild the control-plane image so kin-gateway is staged in image-bin." >&2
   exit 1
 fi
-# In-process scheduling, billing and inventory projection contend on two glibc arenas.
-# Keep a finite cap even on large hosts and respect an operator's explicit limit.
 : "${MALLOC_ARENA_MAX:=16}"
 export MALLOC_ARENA_MAX
 exec "$GATEWAY"

@@ -1,15 +1,3 @@
-//! Schedule-state and bookkeeping routes of a slot: they only rewrite record fields, on the slot's
-//! serial queue, through vm2-slot's schedule helpers (`schedule_state`), plus scheduler / account
-//! notifications through [`SlotSchedRuntime`].
-//!
-//! * `POST /vms/:id/schedulable` (panel-routes.mjs:7356) — `setScheduleOff`
-//! * `POST /vms/schedule/hold` / `resume` (:7332 / :7347) — maintenance hold on every schedulable slot
-//! * `POST /vms/:id/auto-stop/cancel` (:9858) — `buildAutoStopCancelled`
-//! * `PATCH /vms/:id/owner` (:6302) — `persistVmOwner`
-//! * `POST /vms/:id/activate` / `deactivate` (:7450 / :7465) — legacy active pointer
-//! * `POST /vms/:id/cooldown/clear` (:7425, panel-api.mjs:392) and `circuit/reset` (:7438, :507)
-//! * `GET /vms/fleet-status` (:5477) — vm2-slot `fleet::fleet_status`
-
 use super::js::{or, string_or_empty, trim, truthy};
 use super::lifecycle::no_lifecycle;
 use super::list::{service, unavailable};
@@ -39,44 +27,30 @@ use vm2_slot::vm_file::Patch;
 mod drain;
 pub use drain::recover_pending_drains;
 
-/// Scheduler / account side effects of the schedule routes (vm2d glue).
 #[async_trait]
 pub trait SlotSchedRuntime: Send + Sync {
     async fn lock_codex_schedule(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>>;
     fn owns_codex(&self, vm: &Value) -> bool;
     fn unrest_codex(&self, vm: &Value, clear_ban: bool) -> bool;
-    /// `schedulerRuntime.unrestNode(formatNodeKey('claude_vm', id))`.
     async fn unrest_node(&self, vm_id: &str);
-    /// `schedulerRuntime.unrestNode(formatNodeKey(nodeType, id), { clearBan })`.
     async fn unrest_node_with_options(&self, vm_id: &str, clear_ban: bool) {
         let _ = clear_ban;
         self.unrest_node(vm_id).await;
     }
-    /// A person enabled this slot or lifted its ban: automatic stops made before now are undone
-    /// and only newer evidence may stop it again.
     async fn manual_enabled(&self, vm_id: &str) {
         let _ = vm_id;
     }
-    /// `poolScheduler.notifyCapacity(key)`.
     fn notify_capacity(&self, key: &str);
-    /// `waitForSlotDrain(poolScheduler, ids)` → `(drained, inflight)`.
     async fn wait_drained(&self, ids: &[String]) -> (bool, f64);
-    /// `clearVmCooldown`'s runtime part: clear account cooldowns / usage 429 flags / stale header
-    /// blocks for these keys, release sticky sessions → `(runtime_cleared, usage_flag_cleared, headers_refreshed)`.
     async fn clear_account_cooldowns(
         &self,
         vm: &Value,
         keys: &[String],
     ) -> Result<(u32, u32, u32), StatusCode>;
-    /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
-    /// `afoBackendModeStore.getConfig().allow_external_owner_ids`.
     fn allow_external_owner_ids(&self) -> bool;
-    /// `supplierTagStore.get('vm', id)`.
     fn supplier_tag(&self, vm_id: &str) -> Option<Value>;
-    /// `accountQuota.ensure(...)` + `reloadActiveVm` after the active pointer moved.
     fn active_changed(&self, vm_id: Option<&str>);
-    /// `lifecycleTracker.recordEvent` / `onCredentialStateChange` (camelCase Node payloads).
     fn lifecycle_event(&self, kind: &str, event: Value);
 }
 
@@ -140,11 +114,6 @@ fn now_ms(lc: &SlotLifecycle) -> i64 {
     lc.deps.clock.now_ms()
 }
 
-/// `POST /api/panel/vms/:id/siwc/enabled`.
-///
-/// This is deliberately separate from the ordinary schedule switch. The former chooses whether
-/// a signed-in ChatGPT credential may enter the SIWC pool, while the latter records a manual
-/// scheduling hold that also applies to ordinary Codex credentials.
 pub async fn siwc_enabled(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -228,7 +197,6 @@ static CREDENTIAL_FAILURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLo
     regex::Regex::new(r"(?i)oauth_revoked|oauth_invalid_grant|invalid_grant|refresh_token_missing|token has been revoked|token_revoked|invalidated oauth token").expect("re")
 });
 
-/// `POST /api/panel/vms/:id/schedulable`.
 pub async fn schedulable(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -513,7 +481,6 @@ async fn resume_one(
         .unwrap_or(false)
 }
 
-/// `POST /api/panel/vms/schedule/hold`.
 pub async fn schedule_hold(State(state): State<PanelState>, body: Body) -> Response {
     let (svc, lc) = match ctx(&state) {
         Ok(v) => v,
@@ -567,7 +534,6 @@ pub async fn schedule_hold(State(state): State<PanelState>, body: Body) -> Respo
     success(paused)
 }
 
-/// `POST /api/panel/vms/schedule/resume`.
 pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Response {
     let (_svc, lc) = match ctx(&state) {
         Ok(v) => v,
@@ -590,7 +556,6 @@ pub async fn schedule_resume(State(state): State<PanelState>, body: Body) -> Res
     )
 }
 
-/// `POST /api/panel/vms/:id/auto-stop/cancel`.
 pub async fn auto_stop_cancel(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -617,8 +582,6 @@ pub async fn auto_stop_cancel(
                     &json!({ "ok": true, "data": { "cancelled": false, "auto_stop": summarize_auto_stop(cur.get("auto_stop").map(to_serde).as_ref(), now as f64) } }),
                 );
             };
-            // buildAutoStopCancelled: `{ ...sanitizeAutoStop(existing), state: 'cancelled', cancelled_at,
-            // cancelled_by, cancel_reason }` (dead-slot-reaper.mjs:380).
             let cur_v = obj_value(&cur);
             let mut rec = match super::summary::sanitize_auto_stop(cur_v.get("auto_stop")) {
                 Some(Value::Object(m)) => m,
@@ -665,7 +628,6 @@ pub async fn auto_stop_cancel(
     out.unwrap_or_else(|e| busy(&e.to_string()))
 }
 
-/// `PATCH /api/panel/vms/:id/owner`.
 pub async fn owner(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -766,7 +728,6 @@ fn active_id(lc: &SlotLifecycle) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `POST /api/panel/vms/:id/activate`.
 pub async fn activate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -784,7 +745,6 @@ pub async fn activate(
         &vm2_slot::json_bridge::from_serde(&json!({ "active_vm": id, "updated_at": at })),
     );
     let path = active_path(&lc);
-    // P1-6 (N2): Hold shared `active.json` pointer lock across atomic write AND runtime notification
     // so concurrent D3 stale-pointer cleanup can never race and remove a newly activated live slot.
     let write_ok = vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
         if !lc.deps.store.exists(&id) {
@@ -815,7 +775,6 @@ fn remove_active_pointer_locked(locked_path: &std::path::Path) -> std::io::Resul
     }
 }
 
-/// `POST /api/panel/vms/:id/deactivate`.
 pub async fn deactivate(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -921,7 +880,6 @@ pub async fn clear_cooldown_for_vm(
     Ok((refreshed, counts))
 }
 
-/// `POST /api/panel/vms/:id/cooldown/clear` (`clearVmCooldown`, panel-api.mjs:392).
 pub async fn cooldown_clear(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1009,7 +967,6 @@ pub async fn cooldown_clear(
     out.unwrap_or_else(|e| busy(&e.to_string()))
 }
 
-/// `POST /api/panel/vms/:id/circuit/reset` (`resetVmCircuit`, panel-api.mjs:507).
 pub async fn circuit_reset(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1071,7 +1028,6 @@ pub async fn circuit_reset(
 
 /// Request body of [`maintain`]: switches only. Sizes are decided on the record inside the
 /// command, never taken from the caller's preview. Only an explicit `"dry_run": false` changes
-/// anything: the command stops slots and rewrites disks.
 fn maintain_options(body: &Value) -> Option<vm2_slot::maintain::Options> {
     let body = body.as_object()?;
     let flag = |k: &str| match body.get(k) {
@@ -1105,8 +1061,6 @@ fn maintain_options(body: &Value) -> Option<vm2_slot::maintain::Options> {
     })
 }
 
-/// `POST /api/panel/vms/:id/maintain`: the per-slot part of `vm-maintain`, run inside the
-/// gateway so that record writes and disk expansion are serialized with the slot's other work.
 pub async fn maintain(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1143,7 +1097,6 @@ pub async fn maintain(
     }
 }
 
-/// `GET /api/panel/vms/fleet-status`.
 pub async fn fleet_status(State(state): State<PanelState>) -> Response {
     let (_svc, lc) = match ctx(&state) {
         Ok(v) => v,
@@ -1159,7 +1112,6 @@ pub async fn fleet_status(State(state): State<PanelState>) -> Response {
     )
 }
 
-/// Remove recoverable cooldown / temporary-park fields from both Claude and Codex VM records.
 fn strip_vm_record_cooldown_fields(r: &mut vm2_slot::jscompat_local::json::JsObject) {
     if let Some(JsValue::Object(c)) = r.get_mut("claude") {
         c.remove("temp_unschedulable_until");
@@ -1227,14 +1179,11 @@ mod p1_5_deactivate_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(tmp.join("active.json/nested")).unwrap();
-        // Unlinking a directory fails (EISDIR / EPERM) — MUST propagate as Err, never Ok!
         assert!(
             remove_active_pointer_locked(&tmp.join("active.json")).is_err(),
             "P1-5: non-NotFound unlink error must propagate"
         );
-        // Missing file succeeds idempotently.
         assert!(remove_active_pointer_locked(&tmp.join("missing.json")).is_ok());
-        // Regular file is removed cleanly.
         let regular = tmp.join("ok.json");
         std::fs::write(&regular, b"{}").unwrap();
         assert!(remove_active_pointer_locked(&regular).is_ok());
@@ -1484,7 +1433,6 @@ mod drain_tests {
 
     #[tokio::test]
     async fn restart_recovers_only_an_interrupted_drain() {
-        // Run the real handler in a child so process exit bypasses every Rust destructor.
         const CHILD_DIR: &str = "VM2_PANEL_TEST_DRAIN_DIR";
         if let Ok(dir) = std::env::var(CHILD_DIR) {
             assert!(dir.len() == 36 && dir.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'));
@@ -1642,8 +1590,6 @@ mod drain_tests {
         let before = f.records();
         let (tag, prev) = f.lc.maintenance_enter("vm-a").await.unwrap();
         f.lc.maintenance_leave("vm-a", &tag, prev).await;
-        // Lose the second operation's in-memory snapshot as on restart. The runtime
-        // orphan recovery path must expose the previously committed panel hold again.
         f.lc.maintenance_enter("vm-b").await.unwrap();
         let orphan =
             schedule_resume(State(f.state()), Body::from(r#"{"reason":"maintenance"}"#)).await;

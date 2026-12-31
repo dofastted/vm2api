@@ -154,7 +154,6 @@ class CaptureTests(unittest.TestCase):
 
     def test_cache_discovery_excludes_symlinks_and_unrelated_tasks(self):
         with TemporaryDirectory() as root:
-            # macOS TMPDIR can itself be reached via the /var symlink.
             home = Path(root).resolve()
             lock = home / "build/vm2api-lab-cargo/.package-cache-mutate"
             lock.parent.mkdir(parents=True)

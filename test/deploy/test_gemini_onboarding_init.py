@@ -140,7 +140,6 @@ class InitTests(unittest.TestCase):
                 self.assertEqual(ob["current_step"], "init")
                 self.assertEqual(ob["steps"]["probe_models"]["status"], "pending")
                 cache.assert_not_called()
-                # Outside init, ordinary reads and imports still accept a project hint.
                 for imported in (False, True):
                     result = account.probe_oauth_token(fixture.PROXY, token, imported=imported)
                     self.assertEqual(result["project_id"], token["project_id"])

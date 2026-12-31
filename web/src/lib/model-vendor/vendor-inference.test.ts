@@ -9,7 +9,6 @@ import {
 
 describe('inferVendorFromModelName', () => {
   const cases: Array<{ modelId: string; expected: string }> = [
-    // 主力厂商裸名
     { modelId: 'claude-sonnet-4-5-20250929', expected: 'anthropic' },
     { modelId: 'claude-3-opus-20240229', expected: 'anthropic' },
     { modelId: 'gpt-4o-mini', expected: 'openai' },
@@ -61,33 +60,26 @@ describe('inferVendorFromModelName', () => {
     { modelId: 'falcon-180b', expected: 'tii' },
     { modelId: 'flux-pro-1.1', expected: 'bfl' },
     { modelId: '360gpt2-pro', expected: '360' },
-    // 蒸馏/衍生名归发布方
     { modelId: 'deepseek-r1-distill-qwen-32b', expected: 'deepseek' },
     { modelId: 'llama-3.1-nemotron-70b', expected: 'nvidia' },
-    // 带 vendor 前缀的斜杠调用名
     { modelId: 'anthropic/claude-sonnet-4-5', expected: 'anthropic' },
     { modelId: 'openai/gpt-5.5', expected: 'openai' },
     { modelId: 'deepseek-ai/DeepSeek-V3.2', expected: 'deepseek' },
     { modelId: 'meta-llama/llama-3.3-70b-instruct', expected: 'meta' },
     { modelId: 'x-ai/grok-4', expected: 'xai' },
     { modelId: 'z-ai/glm-4.7', expected: 'zhipuai' },
-    // 托管商前缀跳过 org、按模型段识别
     { modelId: 'openrouter/deepseek/deepseek-chat', expected: 'deepseek' },
     { modelId: 'together/meta-llama/Llama-3-70b', expected: 'meta' },
     { modelId: 'hf/deepseek-ai/DeepSeek-V3.2', expected: 'deepseek' },
     { modelId: 'novita/qwen/qwen3-32b', expected: 'alibaba' },
-    // Cloudflare Workers AI
     { modelId: '@cf/meta/llama-3-8b-instruct', expected: 'meta' },
     { modelId: '@cf/facebook/bart-large-cnn', expected: 'meta' },
-    // bedrock 区域/点前缀
     {
       modelId: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
       expected: 'anthropic',
     },
     { modelId: 'eu.amazon.nova-pro-v1:0', expected: 'amazon' },
-    // 托管商前缀污染的扁平名
     { modelId: 'coding-glm-4.7', expected: 'zhipuai' },
-    // LobeHub 品牌兜底
     { modelId: 'hailuo-video-01', expected: 'minimax' },
     { modelId: 'stability-sd3.5-large', expected: 'stability' },
     { modelId: 'suno-v4', expected: 'suno' },
@@ -110,7 +102,6 @@ describe('inferVendorFromModelName', () => {
   })
 
   it('prefers publisher keyword over host org', () => {
-    // fireworks 是托管商,应识别到 qwen -> alibaba
     expect(
       inferVendorFromModelName('fireworks/models/qwen2p5-14b-instruct')
     ).toBe('alibaba')

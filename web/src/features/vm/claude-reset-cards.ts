@@ -1,7 +1,6 @@
 export type CardKind = 'session' | 'weekly' | 'fable' | 'full'
 
 export type ResetCredit = {
-  /** Opaque per-slot card handle; absent on snapshots saved before card choice existed. */
   ref?: string
   kind?: CardKind
   state?: 'ready' | 'cooldown' | 'unavailable'
@@ -29,13 +28,10 @@ export type ResetPayload = {
   claude_reset_credits?: ResetSnapshot | null
 }
 
-/** Current usage shown next to the cards, so the confirm dialog can warn. */
 export type ResetUsage = {
   fiveHour?: number | null
   sevenDay?: number | null
-  /** null = no Fable usage window (e.g. Pro). */
   fable?: number | null
-  /** 7-day gate in percent; the slot is held back from here. */
   sevenDayGate?: number | null
 }
 
@@ -69,7 +65,6 @@ export function kindName(kind: CardKind | undefined) {
   return KIND_NAME[kind || 'full'] || KIND_NAME.full
 }
 
-/** 「使用 Fable 卡」：拉丁字母开头的卡名前补一个空格。 */
 export function spaced(name: string) {
   return /^[A-Za-z]/.test(name) ? ` ${name}` : name
 }
@@ -86,7 +81,6 @@ export function clearsText(credit: ResetCredit) {
   return `清 ${list.join('、')}${keepsWeekly ? '（7 天不清）' : ''}`
 }
 
-/** A card past its cooldown is offered again; the server re-checks before spending it. */
 export function liveState(
   credit: ResetCredit,
   snapshot: ResetSnapshot,
@@ -112,7 +106,6 @@ export function isLegacy(snapshot: ResetSnapshot | null | undefined) {
   return (snapshot?.credits || []).some((credit) => !credit.ref)
 }
 
-/** 总张数：上游不让用的卡不算；旧格式快照沿用原来的可兑换次数。 */
 export function claudeResetCount(snapshot: ResetSnapshot | null | undefined) {
   if (!snapshot) return 0
   if (isLegacy(snapshot))

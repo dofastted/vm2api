@@ -272,7 +272,6 @@ export function NotifyAuditTable({
           </div>
         )}
 
-        {/* Detail Drawer */}
         {selected && (
           <div
             id={detailId}

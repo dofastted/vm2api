@@ -32,9 +32,7 @@ export type CragShopHostUsage = {
   cli_node: number
 }
 
-/** 只含运行中的槽，仅管理员可读。 */
 export type CragShopSlots = {
-  /** null 表示未知，此时读宿主订阅的 available_seats。 */
   available_seats: number | 'unlimited' | null
   crag_matched: number
   crag_missing: number
@@ -62,7 +60,6 @@ export function resolveHostLabel(
   return `节点 ${nodeId}`
 }
 
-/** 整理本机（主控）与各集群节点的运行中槽位分布，主控始终排在第一位。 */
 export function clusterHostUsage(
   slots?: CragShopSlots,
   nodes?: readonly ClusterApiNode[]
@@ -85,7 +82,6 @@ export function clusterHostUsage(
     return row
   }
 
-  // 始终保留本机（主控），让管理员一眼看清本机与各节点各用了多少。
   ensure(null)
 
   if (slots?.by_host?.length) {
@@ -126,7 +122,6 @@ export function cragShopSlotsQueryOptions() {
         cache: 'no-store',
       }),
     retry: false,
-    // 旧后端没有这个接口，读不到就停，不再每 10 秒重试一次。
     refetchInterval: ({ state }) => (state.status === 'error' ? false : 10_000),
     refetchIntervalInBackground: false,
   })
@@ -174,7 +169,6 @@ export function switchErrorText(error: unknown) {
   return `没有切换：${error.message}`
 }
 
-/** 任务 succeeded 只表示内核换好了；deferred_start 说明槽没有启动，不能当成功。 */
 export function switchJobResult(job: VmKernelSwitchJob): SwitchResult {
   if (job.status === 'running')
     return { state: 'running', text: '正在切换，槽会重启' }
@@ -196,7 +190,6 @@ export function switchJobResult(job: VmKernelSwitchJob): SwitchResult {
 
 export type QuotaGrant = { code_id?: string; expires_at: number; slots: number }
 
-/** 把两种产品的额度明细整理成同一形状；不限额记为 Infinity。 */
 export function quotaGrants(
   host?: CragHostStatus | GeminiHostStatus,
   now = Math.floor(Date.now() / 1000)
@@ -225,7 +218,6 @@ export function quotaGrants(
     .sort((a, b) => a.expires_at - b.expires_at)
 }
 
-/** 到期水位：每到一个到期时刻，剩余槽位降一级。 */
 export function quotaLevels(grants: readonly QuotaGrant[], now: number) {
   const ends = [...new Set(grants.map((grant) => grant.expires_at))]
   return ends.map((end, index) => {

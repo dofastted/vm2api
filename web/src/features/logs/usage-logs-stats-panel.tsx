@@ -38,10 +38,6 @@ function Tile({
   )
 }
 
-/**
- * 当前筛选下的聚合（hub `UsageLogsStatsPanel`）。屏蔽非 auth 类或钻取错误类时
- * 后端只聚合最近 5000 条命中行，所以文案不宣称「全部」。
- */
 export const UsageLogsStatsPanel = memo(function UsageLogsStatsPanel({
   filters,
 }: {

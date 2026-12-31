@@ -1,11 +1,4 @@
 #!/usr/bin/env node
-/**
- * Full-spectrum telemetry collector for PG 18 + Redis 8 + SUT probes + PgLogWriter + Mock Upstream.
- *
- * All PG queries strictly read O(1) system statistics catalogs so telemetry sampling never perturbs
- * the SUT under test. Supports dependency injection (`pgClient`, `redisClient`, `fetchImpl`) for
- * fast zero-Docker unit testing alongside live PG/Redis/HTTP collection.
- */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,9 +16,6 @@ function round3(v) {
   return Math.round(v * 1000) / 1000
 }
 
-/**
- * Parse Redis `INFO` (and `INFO commandstats`) text into structured metrics & top commandstats.
- */
 export function parseRedisInfo(rawText) {
   const kv = {}
   const commandstats = {}
@@ -106,9 +96,6 @@ async function fetchJsonSafe(url, { headers = {}, method = 'GET', timeoutMs = 5_
   }
 }
 
-/**
- * Reset all SUT in-process probe counters (`POST /reset`) before a benchmark step.
- */
 export async function resetSutProbes(probeStatsUrls = [], { fetchImpl = fetch, timeoutMs = 5_000 } = {}) {
   const urls = Array.isArray(probeStatsUrls) ? probeStatsUrls.filter(Boolean) : []
   const results = await Promise.all(
@@ -297,7 +284,6 @@ async function sampleRedis(redisClient) {
       const cmdRaw = await redisClient.info('commandstats')
       if (typeof cmdRaw === 'string') raw = `${raw}\n${cmdRaw}`
     } catch {
-      // ignore if commandstats unsupported
     }
   }
   return parseRedisInfo(raw)
@@ -486,9 +472,6 @@ async function sampleMockUpstream(mockUpstreamUrl, { fetchImpl = fetch, timeoutM
   }
 }
 
-/**
- * Create a reusable telemetry collector for PG 18, Redis 8, SUT probes, PgLogWriter, and mock upstream.
- */
 export function createMetricsCollector({
   pgUrl = '',
   redisUrl = '',
@@ -567,13 +550,9 @@ function deltaNonNeg(after, before) {
   return Math.max(0, num(after) - num(before))
 }
 
-/**
- * Compute precise per-step deltas and rates between two collector snapshots.
- */
 export function diffSnapshots(before, after, { completedRequests = 0 } = {}) {
   const elapsedSec = Math.max(0.001, (num(after?.tsMs) - num(before?.tsMs)) / 1000)
 
-  // PostgreSQL deltas
   let postgres = null
   if (before?.postgres && after?.postgres && !before.postgres.error && !after.postgres.error) {
     const bDb = before.postgres.database || {}
@@ -652,7 +631,6 @@ export function diffSnapshots(before, after, { completedRequests = 0 } = {}) {
     }
   }
 
-  // Redis deltas
   let redis = null
   if (before?.redis && after?.redis && !before.redis.error && !after.redis.error) {
     const bR = before.redis
@@ -697,12 +675,10 @@ export function diffSnapshots(before, after, { completedRequests = 0 } = {}) {
     }
   }
 
-  // SUT Probe deltas
   let probes = null
   const bAgg = before?.probes?.aggregate
   const aAgg = after?.probes?.aggregate
   if (aAgg) {
-    // Handle case where probes were reset between snapshots or monotonically accumulated
     const awCountDelta =
       bAgg && aAgg.atomicsWait.count >= bAgg.atomicsWait.count
         ? aAgg.atomicsWait.count - bAgg.atomicsWait.count
@@ -745,7 +721,6 @@ export function diffSnapshots(before, after, { completedRequests = 0 } = {}) {
     }
   }
 
-  // PgLogWriter deltas
   let pgLogWriter = null
   const aW = after?.panelStats?.pgLogWriter
   const bW = before?.panelStats?.pgLogWriter
@@ -764,7 +739,6 @@ export function diffSnapshots(before, after, { completedRequests = 0 } = {}) {
     }
   }
 
-  // Mock Upstream deltas
   let mockUpstream = null
   if (before?.mockUpstream && after?.mockUpstream) {
     const bM = before.mockUpstream

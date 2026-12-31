@@ -1307,6 +1307,21 @@ impl RemediationRecoveryHook for RemediationRuntime {
         } else {
             claude_related_ids(&canonical_node_id, resolved_vm_id.as_deref(), node_id)
         };
+        if (is_codex
+            && self
+                .engine
+                .identity_drift_locked(&format!("codex_vm:{canonical_node_id}")))
+            || related_claude_ids.iter().any(|id| {
+                self.engine
+                    .identity_drift_locked(&format!("claude_vm:{id}"))
+            })
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "identity_drift",
+                "身份漂移，请重新登录或重新授权".into(),
+            ));
+        }
         let mut open_actions: Vec<RemediationActionRow> = self
             .store
             .remediation()

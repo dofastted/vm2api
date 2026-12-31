@@ -75,8 +75,6 @@ def report(folder, baseline):
     if any("pg_checkout" in v for v in stamps.values()):
         phases["key_wait"] = ("pg_start", "pg_checkout")
         phases["pool"] = ("pg_checkout", "pg_connected")
-    # Legacy captures lack these fields. Do not approximate them with the
-    # later unified handler timestamp or the detached task's join timestamp.
     coverage = len(ingress) == n and all("pg_committed" in v for v in stamps.values())
 
     def cohort(first, last):

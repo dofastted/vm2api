@@ -141,8 +141,6 @@ export function VmRecoveryDialog({
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({
-          // The detail prefix includes /diagnose: refetch full checks after
-          // recovery rather than publishing its compact runtime diagnosis.
           queryKey: vmQueryOptions(data.vm_id).queryKey,
         }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),

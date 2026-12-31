@@ -2,15 +2,6 @@ import type { ComponentPropsWithoutRef } from 'react'
 import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 
-/**
- * 骨架屏原语。移植自 claude-code-hub `components/loading/page-skeletons.tsx`
- * （零 Next/i18n 依赖，只用 Skeleton + cn）。
- *
- * 用途：`QueryGate` 的 `skeleton` 参数。默认那两块灰条（h-24 + h-64）与
- * 任何真实页面结构都不匹配，会造成「白屏 → 灰条 → 内容」三段跳；
- * 各页应传入与自身结构近似的骨架。
- */
-
 export function PageHeaderSkeleton({
   titleWidth = 'w-48',
   descriptionWidth = 'w-72',
@@ -81,7 +72,6 @@ export function SectionSkeleton({
   )
 }
 
-/** 表格骨架。kin 的数据密集表格是 flex 行，这里用 grid 近似列宽即可。 */
 export function TableSkeleton({
   rows = 6,
   columns = 4,
@@ -147,10 +137,6 @@ export function CardGridSkeleton({
   )
 }
 
-/**
- * 图表骨架（§4.2 ③）：指标 tab 条 + 4 条等距横向网格线 + X 轴刻度。
- * 在卡片内部已有真实 tab 条时传 `showTabs={false}`。
- */
 export function ChartSkeleton({
   height = 240,
   tabs = 3,

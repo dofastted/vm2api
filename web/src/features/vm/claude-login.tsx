@@ -15,11 +15,6 @@ import {
 } from '@/components/ws-terminal-lazy'
 import { prepareLoginTerminal } from './login-terminal-start'
 
-/**
- * Native CC obtains the grant; the panel importer remains its owner.
- * 以账号 tab 内嵌面板呈现（非 Dialog）：授权期间可自由切换到「桌面」
- * tab 完成浏览器登录再切回——授权链接、交互终端与提交状态随 tab 保活。
- */
 export function ClaudeLogin({
   vm,
   disabled,
@@ -43,9 +38,6 @@ export function ClaudeLogin({
   const canSubmit = connected && !committed
   const usableUrl = canSubmit ? url : ''
 
-  // Backstop for a stalled commit: the backend reads the grant and imports the
-  // credential over the node SSH link; if that link wedges, no terminal frame
-  // ever arrives and `submitted` would stay pending forever.
   useEffect(() => {
     if (!submitted || committed) return
     const timer = setTimeout(() => {
@@ -142,8 +134,6 @@ export function ClaudeLogin({
                   variant='outline'
                   disabled={!usableUrl}
                   onClick={async () => {
-                    // 纯 HTTP 面板没有 navigator.clipboard（secure-context only），
-                    // copyText 会回落到 execCommand；失败时给出可操作指引。
                     if (await copyText(usableUrl)) {
                       toast.success('已复制授权链接')
                     } else {

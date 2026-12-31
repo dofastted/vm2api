@@ -80,7 +80,6 @@ export function AllowedModelsCard({
   const inherit = !allowedListOf(vm)
   const gpt = isCodexVm(vm)
 
-  // model-policy 只有管理员能读；其他角色只看本槽已存的白名单。
   const policy = useQuery({
     ...modelPolicyQueryOptions(gpt ? 'openai' : 'anthropic'),
     enabled: enabled && canEdit,
@@ -125,7 +124,6 @@ export function AllowedModelsCard({
     } else {
       next = toggleAllowedModel(current, id, checked)
     }
-    // selecting everything is the same as inheriting — store null, not a full list
     const expected = items.map((m) => m.id)
     const covers =
       expected.length &&

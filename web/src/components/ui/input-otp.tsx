@@ -11,7 +11,6 @@ function InputOTP({
   ...props
 }: React.ComponentProps<typeof OTPInput> & {
   containerClassName?: string
-  /** 仅鉴权登录表单显式开启；其余页面默认禁止 Chrome 自动填充。 */
   allowAutofill?: boolean
 }) {
   return (

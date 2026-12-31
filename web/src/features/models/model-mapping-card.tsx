@@ -33,9 +33,7 @@ import {
 } from './model-mapping'
 
 type Props = {
-  /** Enabled GPT chat model ids, in catalog order. */
   targets: string[]
-  /** Image model ids and snapshots; they cannot be aliases. */
   imageIds: string[]
 }
 

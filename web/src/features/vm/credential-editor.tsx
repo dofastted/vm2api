@@ -33,11 +33,6 @@ function downloadJson(name: string, text: string) {
   URL.revokeObjectURL(url)
 }
 
-/**
- * The one place in the panel that shows credential plaintext.
- * Gated on role==='admin' and only fetched once the dialog is opened —
- * never preloaded with the detail page. See spec/frontend/api-contract.md.
- */
 export function CredentialEditorButton({ vmId }: { vmId: string }) {
   const me = useQuery(meQueryOptions())
   const [open, setOpen] = useState(false)

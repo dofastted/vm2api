@@ -1,10 +1,6 @@
 import type { HardRulesPolicy, RiskAuditPolicy } from '@/types/panel-routing'
 
-/**
- * Mirrors `UPSTREAM_400_CATEGORIES` in `vm2-risk/src/upstream.rs`.
- */
 export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
-  // Cleaned / Excluded (do NOT block caller session or device)
   auto_mode_classifier: '自动模式分类器侧请求',
   gateway_local: '网关/内核本地前置拒绝',
   account_disabled: '上游账号/组织被禁用或受限',
@@ -20,7 +16,6 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   capability_unsupported: '模型不支持该输入或能力',
   unknown: '其他上游 400 请求错误',
 
-  // Blocked (escalates 10m -> 30m -> 1440m -> permanent for policy refusals, or 10m replay cooldown)
   policy_refusal: '上游内容/使用政策拒答',
   third_party_client: '第三方客户端计费拒绝',
   tool_pair_broken: '工具调用历史配对损坏',
@@ -32,9 +27,6 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   beta_or_header_invalid: 'Beta 请求头或采样参数非法',
 }
 
-/**
- * Mirrors `GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES` in `vm2-risk/src/upstream.rs`.
- */
 export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
   string,
   string

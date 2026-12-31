@@ -1,5 +1,4 @@
 #!/bin/bash
-# Safe, zero-eval loaders for hardware.json resource plans and qemu-smbios.args.
 # Values with spaces or $(...) remain literal data and are never passed to eval.
 
 load_hw_plan() {

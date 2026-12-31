@@ -6,8 +6,6 @@ export function pct(value: unknown): number {
   if (!Number.isFinite(n)) return 0
   if (n < 0) return 0
   if (n > 100) return 100
-  // Extra utilization is 0–1+ (1.04 → 104%). Leftover Settings percents are whole 2–100.
-  // `1` is 100% on the ratio contract. Codex `used_percent` goes through usedPctOf().
   const leftoverSettingsPct = n > 1 && n <= 100 && Number.isInteger(n)
   return leftoverSettingsPct ? n : n * 100
 }
@@ -52,10 +50,6 @@ export function fmtExpiresAt(value: unknown): string {
   return new Date(ms).toLocaleString()
 }
 
-/**
- * 剩余时长 → 分钟精度倒计时：`3d4h12m` / `2h17m` / `45m` / `<1m`。
- * 秒级抖动无运营意义，统一向下取整到分钟。
- */
 export function fmtCountdown(leftMs: number): string {
   const totalMin = Math.floor(Math.max(0, leftMs) / 60000)
   if (totalMin < 1) return '<1m'
@@ -67,7 +61,6 @@ export function fmtCountdown(leftMs: number): string {
   return `${m}m`
 }
 
-/** ISO 时间 → `刚刚` / `5 分钟前` / `3 小时前` / `2 天前`；无法解析返回空串。 */
 export function fmtAgo(value: unknown, now: number = Date.now()): string {
   const t = Date.parse(String(value ?? ''))
   if (!Number.isFinite(t)) return ''
@@ -79,7 +72,6 @@ export function fmtAgo(value: unknown, now: number = Date.now()): string {
   return `${Math.floor(h / 24)} 天前`
 }
 
-/** 未来 ISO 时间 → `即将` / `5 分钟后` / `3 小时后` / `2 天后`；无法解析返回空串。 */
 export function fmtIn(value: unknown, now: number = Date.now()): string {
   const t = Date.parse(String(value ?? ''))
   if (!Number.isFinite(t)) return ''

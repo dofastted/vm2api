@@ -1,12 +1,5 @@
 import { cn } from '@/lib/utils'
 
-/**
- * 槽位格：一条代理的每个可绑槽位画成一格，已绑的按代理健康着色。
- *
- * 数字「3/5」回答多少，格子回答满不满 —— 运维扫一眼列表就能看出哪条还能塞槽位，
- * 不用在脑子里做减法。格子铺满容器宽度：上限 ≤10 一行，≤20 两行，再多格子会
- * 细到分不清，改成连续填充的量条。
- */
 export function SeatCells({
   used,
   limit,
@@ -15,7 +8,6 @@ export function SeatCells({
 }: {
   used: number
   limit: number
-  /** 已绑格的填充色（CSS color）。 */
   color: string
   className?: string
 }) {

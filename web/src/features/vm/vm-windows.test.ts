@@ -344,7 +344,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['7d', '7D'],
     ])
 
-    // Legacy / polluted backend payload with empty 5h placeholder (including phantom 300m).
     const legacy = vm({
       platform: 'openai',
       family: 'codex',
@@ -376,7 +375,6 @@ describe('codexWindowMode & weekly-only Codex accounts', () => {
       ['7d', 0],
     ])
 
-    // Expired weekly-only 7d stays single-window (pending refresh), never re-adds 5h.
     const expired = vm({
       platform: 'openai',
       family: 'codex',
@@ -552,7 +550,6 @@ describe('简明巡检的额度、原因与主按钮', () => {
       { key: '7d', left: 60 },
       { key: 'fable', left: null },
     ])
-    // 超额用量（1.04 即 104%）就是用完了，不出现负的剩余。
     expect(
       readings(vm({ utilization_5h: 1.04, utilization_7d_oi: 1.04 }))
     ).toMatchObject([
@@ -660,7 +657,6 @@ describe('简明巡检的额度、原因与主按钮', () => {
     })
     expect(vmListState(blocked)).toBe('unavailable')
     expect(slotReason(blocked, now)).toContain('UNSUPPORTED_CLIENT')
-    // 只有核验链接的提示不代表账号有问题。
     const healthy = gemini({
       availability_state: 'available',
       account_health: { status: 'available' },

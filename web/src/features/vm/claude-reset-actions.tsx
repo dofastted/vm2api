@@ -32,7 +32,6 @@ import {
 import { ResetAt } from '@/features/vm/detail-section-primitives'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
-/** 详情页：一张卡一行，各自「使用」，确认框只问这一张。 */
 function FullResetActions({
   vm,
   now,

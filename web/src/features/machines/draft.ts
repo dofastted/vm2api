@@ -24,7 +24,6 @@ import { checkKey, lastKey } from './ssh-key'
 export type PurposeId = 'web' | 'server' | 'linux' | 'own'
 
 export type Draft = {
-  /** 还没选用途时为 null。 */
   purpose: PurposeId | null
   host: string
   kind: MachineKind
@@ -34,7 +33,6 @@ export type Draft = {
   sshKey: string
   name: string
   ports: string
-  /** 用户自己动过端口，就不再跟着镜像换。 */
   portsTouched: boolean
   env: string
   restart: string
@@ -57,9 +55,7 @@ export const newDraft = (host: string): Draft => ({
   cmd: '',
 })
 
-/** 打开面板以后新建的一台，和当时填的内容。 */
 export type Recent = {
-  /** 任务的 id，也是机器自己的 id。 */
   id: string
   host: string
   name: string
@@ -67,10 +63,6 @@ export type Recent = {
   draft: Draft
 }
 
-/**
- * 后端的任务不带创建时填的内容，这里记着才能「改一下再建」。放在查询缓存里：离开这一页再
- * 回来还在，退出登录时跟着清掉；环境变量里可能有密码，所以不写进浏览器存储。
- */
 export const recentQueryOptions = queryOptions({
   queryKey: ['panel', 'machines-recent'] as const,
   queryFn: skipToken,
@@ -89,7 +81,6 @@ function nameProblem(name: string, machines: Machine[]): string | null {
     : null
 }
 
-/** 新建时填的内容，以及现在能不能建、还差什么。 */
 export function useDraft(
   hosts: Host[],
   machines: Record<string, Machine[]>,
@@ -120,7 +111,6 @@ export function useDraft(
   const key = useMemo(() => checkKey(d.sshKey), [d.sshKey])
   const size = sizeOf(d.size, d.kind)
 
-  // 第一次检查要在宿主机上拉一个小镜像，所以选了 KVM 才查。
   const probe = useQuery(kvmQueryOptions(d.host, kvm && !!host))
   const noKvm = !kvm
     ? null
@@ -139,7 +129,6 @@ export function useDraft(
   }
   const sizeError = size && host ? sizeProblem(size, host) : null
 
-  /** 现在还不能建的原因，按页面从上到下的顺序；能建为 null。 */
   const missing = !host
     ? '先选一台能用的宿主机'
     : checking

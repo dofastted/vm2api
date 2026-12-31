@@ -1,8 +1,3 @@
-/**
- * CRAG release package checks for scripts/fetch-payload.mjs: a bounded tar reader and the signature,
- * hash and ELF verifier. Build and release run before any kin-gateway exists, so this stays in
- * JavaScript; the gateway has its own copy of the same rules (crates/control-plane/vm2-crag).
- */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -14,7 +9,6 @@ const CRAG_V2_CAPS = Object.freeze(['official_full', 'zero', 'cancel', 'telemetr
 const CRAG_CLAUDE_DIR_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/
 const CRAG_CLAUDE_PATH_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 
-// Release archive limits.
 const MAX_ARCHIVE = 512 * 1024 * 1024
 const MAX_EXPANDED = 768 * 1024 * 1024
 const MAX_MEMBERS = 64
@@ -50,8 +44,6 @@ const CRAG_TAR_BASE_FILES = new Set([
 
 const CRAG_TAR_CLAUDE_FILES = new Set(['claude', 'LICENSE.md', 'THIRD_PARTY_NOTICES.txt'])
 
-// Parse the bounded ustar stream ourselves. No external extractor ever sees an
-// unchecked name, link, extension record, device, duplicate, or numeric size.
 class PackageTar extends Writable {
   constructor(root, asset) {
     super()
@@ -313,7 +305,6 @@ function safeCragMemberPath(rel) {
   )
 }
 
-// Members are hashed once per verification: size and the ELF header come from the same read.
 function memberDigest(file) {
   const fd = fs.openSync(file, 'r')
   try {
@@ -415,7 +406,6 @@ export function verifyCragV2Tree(dir, { arch, expectedIssuerPublicKeyId = null, 
       return { ok: false, code: 'crag_v2_manifest_invalid', error: `CRAG v2 manifest does not hash ${required}` }
     }
   }
-  // Ensure the manifest references at most one `claude-code-<semver>` directory.
   for (const rel of expected) {
     if (rel.startsWith('claude-code-') && !rel.startsWith(`${claude.dir}/`)) {
       return {
@@ -525,7 +515,6 @@ export function verifyCragV2Tree(dir, { arch, expectedIssuerPublicKeyId = null, 
         error: 'CRAG v2 payload key id does not match expected identity',
       }
     }
-    // Header only: the member loop above already hashed it against the manifest.
     const { head, size } = memberDigest(path.join(dir, payload.path))
     if (size <= 36 || head.subarray(0, 8).toString('ascii') !== 'CRAGV2E1') throw new Error('payload')
     const signed = {
