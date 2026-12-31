@@ -350,6 +350,61 @@ fn gemini_nodes_ignore_node_wide_quota_util_so_other_model_groups_stay_schedulab
 }
 
 #[test]
+fn gate_overshoot_keeps_only_continuations_until_the_first_stop() {
+    use scheduler_core::admission::filter_members_for;
+    use scheduler_proto::AnthropicQuotaPolicy;
+    let mut node = claude_node("home");
+    node.plan_tier = Some("pro".into());
+    let pool = pool_with(node.clone());
+    let req = make_req("claude-sonnet-4-6", ModelFamily::Claude);
+    for (pct, extra, guard, continuing, allowed) in [
+        (65., 0.35, true, false, false),
+        (96., 0.35, true, true, true),
+        (97., 0.35, true, true, false),
+        (99., 0.35, false, true, true),
+        (100., 1., false, true, false),
+        (70., 0.05, false, true, false),
+    ] {
+        let mut policy = AnthropicQuotaPolicy::default();
+        policy.tiers.pro.limit_5h = 0.65;
+        policy.quota.block_on_5h = true;
+        policy.quota.gate_overshoot = extra;
+        policy.quota.exhaustion_guard = guard;
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            anthropic_quota: Some(policy),
+            pools: vec![pool.clone()],
+            nodes: vec![node.clone()],
+            ..Default::default()
+        });
+        let nodes = DashMap::new();
+        seed_node(
+            &nodes,
+            &node.node_key,
+            NodeTelemetryUpdate {
+                node_key: node.node_key.clone(),
+                quota_util_5h_pct: Some(pct),
+                ..Default::default()
+            },
+        );
+        let (accepted, _) = filter_members_for(
+            &snap,
+            &pool,
+            &req,
+            &nodes,
+            5000,
+            continuing.then_some(&node.node_key),
+            None,
+        );
+        assert_eq!(
+            accepted.len(),
+            usize::from(allowed),
+            "pct={pct}, extra={extra}, guard={guard}"
+        );
+    }
+}
+
+#[test]
 fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
     let node = claude_node("v1");
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {

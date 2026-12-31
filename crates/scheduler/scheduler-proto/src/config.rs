@@ -214,6 +214,14 @@ fn default_gate_overshoot() -> f64 {
     0.05
 }
 
+pub fn normalize_gate_overshoot(value: f64) -> f64 {
+    if (0.0..=1.0).contains(&value) {
+        value
+    } else {
+        default_gate_overshoot()
+    }
+}
+
 fn default_critical_band() -> f64 {
     0.05
 }

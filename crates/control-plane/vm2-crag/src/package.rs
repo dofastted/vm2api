@@ -17,7 +17,7 @@ use crate::license::{LicenseError, PackageAuthority, PackageTrust};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -34,7 +34,7 @@ const CRAG_V2_CAPS: [&str; 5] = [
     "unix_socket_envelope",
 ];
 const MEMBER_HEAD_BYTES: usize = 64;
-const MAX_TRUST_ROOTS: usize = 512;
+const MAX_TRUST_ROOTS: usize = 8192;
 
 /// A refusal of `verifyCragV2Tree`: `{ ok: false, code, error }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1518,12 +1518,32 @@ struct TrustEntry {
     pem: Vec<u8>,
 }
 
+#[derive(Default)]
+struct TrustCache {
+    entries: HashMap<PathBuf, Arc<TrustEntry>>,
+    order: VecDeque<PathBuf>,
+}
+
+impl TrustCache {
+    fn insert(&mut self, root: PathBuf, entry: TrustEntry) {
+        if self.entries.insert(root.clone(), Arc::new(entry)).is_some() {
+            return;
+        }
+        self.order.push_back(root);
+        if self.order.len() > MAX_TRUST_ROOTS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+    }
+}
+
 /// The production [`PackageTrust`]: `trust(projectRoot, installedRoot, arch, opts)` over the
 /// downloaded package (`cragV2PackageRoot`) or a slot's installed tree.
 pub struct FsPackageTrust {
     env: PackageEnv,
     digests: Arc<DigestCache>,
-    cache: Mutex<Vec<(PathBuf, TrustEntry)>>,
+    cache: Mutex<TrustCache>,
 }
 
 impl FsPackageTrust {
@@ -1531,7 +1551,7 @@ impl FsPackageTrust {
         Self {
             env,
             digests: Arc::new(DigestCache::default()),
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(TrustCache::default()),
         }
     }
 
@@ -1569,26 +1589,26 @@ impl FsPackageTrust {
         let canonical = fs::canonicalize(&root).map_err(|_| unconfigured())?;
         let fingerprint = package_fingerprint(&canonical).ok_or_else(unconfigured)?;
         let use_installed = installed_root.is_some();
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(&canonical)
+            .cloned();
+        if let Some(e) = cached
+            && e.fingerprint == fingerprint
+            && e.use_installed == use_installed
+            && e.arch == arch
+            && e.allow_unbundled == allow_unbundled
+            && e.store_root == store_root
         {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = cache.iter().position(|(k, _)| *k == canonical) {
-                let (_, e) = cache.remove(pos);
-                if e.fingerprint == fingerprint
-                    && e.use_installed == use_installed
-                    && e.arch == arch
-                    && e.allow_unbundled == allow_unbundled
-                    && e.store_root == store_root
-                {
-                    if use_installed
-                        && !matches_crag_issuer(&self.env, &e.authority.issuer_id, &e.pem, arch)
-                    {
-                        return Err(unconfigured());
-                    }
-                    let a = e.authority.clone();
-                    cache.push((canonical, e));
-                    return Ok(a);
-                }
+            if use_installed
+                && !matches_crag_issuer(&self.env, &e.authority.issuer_id, &e.pem, arch)
+            {
+                return Err(unconfigured());
             }
+            return Ok(e.authority.clone());
         }
         let mut opts = VerifyOpts::new(arch);
         opts.allow_previous_claude = use_installed;
@@ -1626,7 +1646,7 @@ impl FsPackageTrust {
             return Err(unconfigured());
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.push((
+        cache.insert(
             canonical,
             TrustEntry {
                 fingerprint,
@@ -1637,10 +1657,7 @@ impl FsPackageTrust {
                 authority: authority.clone(),
                 pem,
             },
-        ));
-        if cache.len() > MAX_TRUST_ROOTS {
-            cache.remove(0);
-        }
+        );
         Ok(authority)
     }
 }
@@ -1683,6 +1700,84 @@ impl PackageTrust for FsPackageTrust {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn trust_hit_rechecks_issuer_and_package_fingerprint() {
+        let root = std::env::temp_dir().join(crate::env::HostEnv::system().random_uuid());
+        let installed = root.join("installed");
+        fs::create_dir_all(&installed).unwrap();
+        fs::create_dir(root.join("deploy")).unwrap();
+        let pins = root.join("deploy/payload.json");
+        let pem = b"fixture";
+        let pin = serde_json::json!({"files":[{
+            "path":"share/crag/kernels/v2/amd64/crag-license-public.pem",
+            "sha256":hex::encode(Sha256::digest(pem))
+        }]});
+        fs::write(&pins, pin.to_string()).unwrap();
+        let trust = FsPackageTrust::new(PackageEnv {
+            crag_v2_root: root.join("factory").to_string_lossy().into_owned(),
+            ..PackageEnv::from_process(root.clone())
+        });
+        let mut entry = fixture_entry();
+        entry.fingerprint = package_fingerprint(&installed).unwrap();
+        entry.pem = pem.to_vec();
+        trust
+            .cache
+            .lock()
+            .unwrap()
+            .insert(installed.canonicalize().unwrap(), entry);
+        let check = || trust.trust(Some(&installed), "amd64", None);
+        assert!(check().is_ok());
+        fs::write(&pins, "{}").unwrap();
+        assert!(check().is_err());
+        fs::write(&pins, pin.to_string()).unwrap();
+        assert!(check().is_ok());
+        fs::write(installed.join("unlisted"), b"changed").unwrap();
+        assert!(check().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trust_fleet_keeps_distinct_roots_and_replaces_duplicate_inserts() {
+        let entry = fixture_entry();
+        let mut cache = TrustCache::default();
+        for pass in 0..2 {
+            let mut misses = 0;
+            for i in 0..1000 {
+                let path = PathBuf::from(format!("slot-{i}"));
+                if !cache.entries.contains_key(&path) {
+                    misses += 1;
+                    cache.insert(path, entry.clone());
+                }
+            }
+            assert_eq!(misses, if pass == 0 { 1000 } else { 0 });
+        }
+        for i in 0..=MAX_TRUST_ROOTS {
+            let path = PathBuf::from(format!("slot-{i}"));
+            cache.insert(path.clone(), entry.clone());
+            cache.insert(path, entry.clone());
+        }
+        assert_eq!(cache.entries.len(), MAX_TRUST_ROOTS);
+        assert_eq!(cache.order.len(), MAX_TRUST_ROOTS);
+        assert!(!cache.entries.contains_key(Path::new("slot-0")));
+        assert!(cache.entries.contains_key(Path::new("slot-1")));
+    }
+
+    fn fixture_entry() -> TrustEntry {
+        TrustEntry {
+            fingerprint: String::new(),
+            use_installed: true,
+            arch: "amd64".into(),
+            allow_unbundled: false,
+            store_root: String::new(),
+            pem: Vec::new(),
+            authority: PackageAuthority {
+                public_key: ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
+                key_id: String::new(),
+                issuer_id: String::new(),
+            },
+        }
+    }
 
     #[test]
     fn crag_arm64_local_docker_ignores_legacy_x86_defaults() {

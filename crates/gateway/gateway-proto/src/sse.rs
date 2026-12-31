@@ -75,6 +75,8 @@ pub struct StreamOutcome {
     pub stop_reason: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details_category: Option<CompactString>,
+    #[serde(default)]
+    pub has_incomplete_tool_use: bool,
     pub error_class: Option<ErrorClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_status: Option<u16>,
@@ -959,6 +961,7 @@ impl SseStreamProcessor {
         if let Some(trailing) = self.decoder.finish() {
             self.process_frame(trailing).await?;
         }
+        self.outcome.has_incomplete_tool_use = self.has_incomplete_tool_use();
         // Forwarding an untyped fragment is not evidence of completion. Preserve
         // incomplete-stream accounting instead of synthesizing success at EOF.
         if self.warned_invalid_data && !self.saw_message_stop && !self.saw_error {
@@ -1163,6 +1166,17 @@ impl SseStreamProcessor {
         self.outcome.pre_commit_error = self.pre_commit_error.take();
 
         Ok(self.outcome)
+    }
+
+    // `tool_json` stays empty on the raw fast path, so nothing is parsed there.
+    fn has_incomplete_tool_use(&self) -> bool {
+        self.tool_indices
+            .iter()
+            .any(|idx| self.tracker.open_indices().contains(idx))
+            || self.tool_json.values().any(|raw| {
+                !raw.trim().is_empty()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err()
+            })
     }
 
     fn has_delta_transforms(&self) -> bool {
@@ -2626,6 +2640,64 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn refused_stream_reports_incomplete_tool_use_and_keeps_upstream_bytes() {
+        let stop =
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n";
+        for (partial, block_stop, observes_input, incomplete) in [
+            (r#"{\"command\":\"cat brief.md"#, "", false, true),
+            (r#"{\"command\":\"cat brief.md"#, "", true, true),
+            (r#"{\"command\":\"cat brief.md"#, stop, true, true),
+            (r#"{\"command\":\"ls\"}"#, stop, false, false),
+            (r#"{\"command\":\"ls\"}"#, stop, true, false),
+            ("", stop, true, false),
+        ] {
+            let raw = format!(
+                concat!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_cut\",\"model\":\"claude-fable-5-2\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n",
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_01JUDJ0pmCmCWJlwNlU6wIay\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n",
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{partial}\"}}}}\n\n",
+                    "{block_stop}",
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"reasoning_extraction\"}}}},\"usage\":{{\"output_tokens\":9}}}}\n\n",
+                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                partial = partial,
+                block_stop = block_stop
+            );
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut processor = SseStreamProcessor::with_config(
+                SseMode::Realtime,
+                SseTransformPlan::RawFastPath,
+                SseProcessorConfig {
+                    tool_id_seed: observes_input.then(|| "seed".to_owned()),
+                    ..SseProcessorConfig::default()
+                },
+                tx,
+            );
+            processor.push_chunk(raw.as_bytes()).await.unwrap();
+            let frames = raw.matches("\n\n").count();
+            assert_eq!(
+                processor.json_parse_count(),
+                if observes_input { frames } else { frames - 1 }
+            );
+            let outcome = processor.finish().await.unwrap();
+            assert_eq!(outcome.has_incomplete_tool_use, incomplete, "{raw}");
+            assert!(outcome.terminal_verified);
+            assert_eq!(outcome.stop_reason.as_deref(), Some("refusal"));
+            assert_eq!(
+                outcome.stop_details_category.as_deref(),
+                Some("reasoning_extraction")
+            );
+            if !observes_input {
+                let mut forwarded = Vec::new();
+                while let Ok(chunk) = rx.try_recv() {
+                    forwarded.extend_from_slice(&chunk);
+                }
+                assert_eq!(String::from_utf8(forwarded).unwrap(), raw);
+            }
+        }
     }
 
     #[tokio::test]

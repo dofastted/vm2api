@@ -85,6 +85,43 @@ pub struct FsLicenseConfig {
     pub device_activation_url: String,
 }
 
+#[cfg(target_os = "linux")]
+struct UniversalScan {
+    watch: inotify::Inotify,
+    started: std::time::Instant,
+    code: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl UniversalScan {
+    fn watch_directory(&self, mut dir: &Path) -> std::io::Result<()> {
+        use inotify::WatchMask as Mask;
+        let mask = Mask::CREATE
+            | Mask::DELETE
+            | Mask::MOVE
+            | Mask::MODIFY
+            | Mask::ATTRIB
+            | Mask::MOVE_SELF
+            | Mask::DELETE_SELF
+            | Mask::ONLYDIR
+            | Mask::DONT_FOLLOW;
+        loop {
+            match self.watch.watches().add(dir, mask) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    dir = dir.parent().ok_or(e)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn current(&mut self) -> bool {
+        self.started.elapsed() < std::time::Duration::from_secs(15)
+            && matches!(self.watch.read_events(&mut [0; 4096]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
 /// The file-backed license layer.
 pub struct FsLicense {
     cfg: FsLicenseConfig,
@@ -92,6 +129,8 @@ pub struct FsLicense {
     trust: Arc<dyn PackageTrust>,
     fetch: Arc<dyn Fetch>,
     redeeming: Mutex<std::collections::HashSet<PathBuf>>,
+    #[cfg(target_os = "linux")]
+    universal_scan: Mutex<Option<UniversalScan>>,
 }
 
 /// `deviceContext()` result.
@@ -115,6 +154,8 @@ impl FsLicense {
             trust,
             fetch,
             redeeming: Mutex::new(Default::default()),
+            #[cfg(target_os = "linux")]
+            universal_scan: Mutex::new(None),
         }
     }
 
@@ -264,6 +305,13 @@ impl FsLicense {
             Ok(())
         })();
         fsx::rm_force(&tmp);
+        #[cfg(target_os = "linux")]
+        if name == "registration.code" && result.is_ok() {
+            self.universal_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         result
     }
 
@@ -725,7 +773,48 @@ impl FsLicense {
             Err(e) if e.code == "ENOENT" => {}
             Err(e) => return Err(e),
         }
+        #[cfg(not(target_os = "linux"))]
+        return Ok(self.scan_universal_code(|_| {}).0);
+        #[cfg(target_os = "linux")]
+        {
+            let mut cache = self
+                .universal_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.as_mut()
+                && hit.current()
+            {
+                return Ok(hit.code.clone());
+            }
+            *cache = None;
+            let mut scan = inotify::Inotify::init().ok().map(|watch| UniversalScan {
+                watch,
+                started: std::time::Instant::now(),
+                code: None,
+            });
+            let mut track = |path: &Path| {
+                if let Some(s) = &scan
+                    && s.watch_directory(path).is_err()
+                {
+                    scan = None;
+                }
+            };
+            track(&self.root().join("vms"));
+            let (code, complete) = self.scan_universal_code(track);
+            if complete
+                && let Some(mut s) = scan
+                && s.current()
+            {
+                s.code.clone_from(&code);
+                *cache = Some(s);
+            }
+            Ok(code)
+        }
+    }
+
+    fn scan_universal_code(&self, mut track: impl FnMut(&Path)) -> (Option<String>, bool) {
         let mut found = String::new();
+        let mut complete = true;
         for vm in (self.cfg.list_vms)() {
             if js::truthy(vm.get("node_id")) {
                 continue;
@@ -733,11 +822,16 @@ impl FsLicense {
             let code = match self
                 .license_directory(&vm)
                 .map_err(CragError::from)
-                .and_then(|d| self.stored_registration(&d))
-            {
+                .and_then(|d| {
+                    track(&d);
+                    self.stored_registration(&d)
+                }) {
                 Ok(c) => c,
                 Err(e) if e.code == "ENOENT" => String::new(),
-                Err(_) => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
             };
             if !code.starts_with("CRAGU1.") {
                 continue;
@@ -745,10 +839,10 @@ impl FsLicense {
             if found.is_empty() {
                 found = code;
             } else if found != code {
-                return Ok(None);
+                return (None, complete);
             }
         }
-        Ok((!found.is_empty()).then_some(found))
+        ((!found.is_empty()).then_some(found), complete)
     }
 
     fn shared_universal_license(&self, vm: &Value, prefer: bool) -> CragResult<Option<Value>> {
@@ -1586,4 +1680,73 @@ impl PackageTrust for FixedTrust {
     fn package_manifest(&self) -> Option<PathBuf> {
         self.manifest.clone()
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn universal_scan_is_shared_and_observes_grant_changes_immediately() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let scans = Arc::new(AtomicUsize::new(0));
+    let root = std::env::temp_dir().join(HostEnv::system().random_uuid());
+    std::fs::create_dir_all(root.join("vms")).unwrap();
+    let fs = FsLicense::new(
+        FsLicenseConfig {
+            project_root: root.clone(),
+            run_root: None,
+            kin_data_dir: None,
+            owner: Arc::new(|_| (0, 0)),
+            device_activation_url: String::new(),
+            list_vms: Arc::new({
+                let scans = scans.clone();
+                move || {
+                    scans.fetch_add(1, Ordering::Relaxed);
+                    (0..400).map(|i| json!({"id": format!("v{i}")})).collect()
+                }
+            }),
+        },
+        HostEnv::system(),
+        Arc::new(crate::package::FsPackageTrust::new(
+            crate::package::PackageEnv::from_process(root.clone()),
+        )),
+        Arc::new(crate::fetch::NodeFetch),
+    );
+    let read = || fs.read_universal_code().unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    assert_eq!(read(), None);
+                }
+            });
+        }
+    });
+    let first = scans.load(Ordering::Relaxed);
+    let write = |dir: PathBuf, code: &str| {
+        std::fs::create_dir_all(&dir).unwrap();
+        fs.write_private(&dir, "registration.code", code, &Value::Null, true)
+            .unwrap();
+        dir.join("registration.code")
+    };
+    let slot = |i| {
+        fs.license_directory(&json!({"id":format!("v{i}")}))
+            .unwrap()
+    };
+    let one = write(slot(1), "CRAGU1.a");
+    assert_eq!(read().as_deref(), Some("CRAGU1.a"));
+    write(slot(1), "CRAGU1.b");
+    assert_eq!(read().as_deref(), Some("CRAGU1.b"));
+    std::fs::write(&one, "CRAGU1.e").unwrap();
+    assert_eq!(read().as_deref(), Some("CRAGU1.e"));
+    let two = write(slot(2), "CRAGU1.c");
+    assert_eq!(read(), None);
+    let host = write(fs.universal_directory(), "CRAGU1.d");
+    assert_eq!(read().as_deref(), Some("CRAGU1.d"));
+    std::fs::remove_file(host).unwrap();
+    assert_eq!(read(), None);
+    std::fs::remove_file(two).unwrap();
+    assert_eq!(read().as_deref(), Some("CRAGU1.e"));
+    std::fs::remove_file(one).unwrap();
+    assert_eq!(read(), None);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(first, 1);
 }

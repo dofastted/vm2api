@@ -40,7 +40,7 @@ pub const CRAG_HOST_FINGERPRINT_DOMAIN: &str = "crag-host-v1:";
 pub const MAX_CRAG_HOST_ENTITLEMENT_BYTES: usize = 1536 * 1024;
 const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 const MAX_HOST_ROSTER_ENTRIES: usize = 10_000;
-const MAX_TRUST_ROOTS: usize = 512;
+const MAX_TRUST_ROOTS: usize = 8192;
 const MAX_PRIVATE_FILE_BYTES: u64 = 32_768;
 const MAX_REGISTRATION_LEN: usize = 32_768;
 const MAX_UNIVERSAL_LEN: usize = 4096;
@@ -1146,6 +1146,20 @@ struct TrustCacheState {
     order: VecDeque<PathBuf>,
 }
 
+impl TrustCacheState {
+    fn insert(&mut self, canonical: PathBuf, entry: CachedTrustEntry) {
+        if self.entries.insert(canonical.clone(), entry).is_some() {
+            return;
+        }
+        self.order.push_back(canonical);
+        if self.order.len() > MAX_TRUST_ROOTS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+    }
+}
+
 pub struct LocalCragLicenseVerifier {
     fixed_authority: Option<CragAuthority>,
     expected_issuer_id: Option<String>,
@@ -1259,15 +1273,7 @@ impl LocalCragLicenseVerifier {
         }
 
         if let Ok(mut guard) = self.trust_cache.write() {
-            if !guard.entries.contains_key(&canonical) {
-                if guard.entries.len() >= MAX_TRUST_ROOTS {
-                    if let Some(evicted) = guard.order.pop_front() {
-                        guard.entries.remove(&evicted);
-                    }
-                }
-                guard.order.push_back(canonical.clone());
-            }
-            guard.entries.insert(
+            guard.insert(
                 canonical,
                 CachedTrustEntry {
                     fingerprint: fp,
@@ -2265,6 +2271,35 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trust_fleet_keeps_distinct_roots_and_replaces_duplicate_inserts() {
+        let mut cache = TrustCacheState::default();
+        let entry = CachedTrustEntry {
+            fingerprint: String::new(),
+            authority: vec_authority(),
+        };
+        for pass in 0..2 {
+            let mut misses = 0;
+            for i in 0..1000 {
+                let path = PathBuf::from(format!("slot-{i}"));
+                if !cache.entries.contains_key(&path) {
+                    misses += 1;
+                    cache.insert(path, entry.clone());
+                }
+            }
+            assert_eq!(misses, if pass == 0 { 1000 } else { 0 });
+        }
+        for i in 0..=MAX_TRUST_ROOTS {
+            let path = PathBuf::from(format!("slot-{i}"));
+            cache.insert(path.clone(), entry.clone());
+            cache.insert(path, entry.clone());
+        }
+        assert_eq!(cache.entries.len(), MAX_TRUST_ROOTS);
+        assert_eq!(cache.order.len(), MAX_TRUST_ROOTS);
+        assert!(!cache.entries.contains_key(Path::new("slot-0")));
+        assert!(cache.entries.contains_key(Path::new("slot-1")));
     }
 
     #[test]
