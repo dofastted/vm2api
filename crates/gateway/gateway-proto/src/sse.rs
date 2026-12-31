@@ -3127,7 +3127,13 @@ mod tests {
             (
                 "content_block_delta",
                 serde_json::json!({
-                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪/src/main.rs","old_string":"/home/techacc/drives/d/work/项目"}"#}
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/🧪/src/main.rs","old_string":"/home/techacc/drives/d/work/项目","payload":"{\"path\":\"/home/tech"#}
+                }),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({
+                    "type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": r#"acc/中文/日本語/🧪.rs\"}"}"#}
                 }),
             ),
             (
@@ -3139,7 +3145,9 @@ mod tests {
 
         for (ev_name, payload) in frames {
             let wire = format!("event: {ev_name}\ndata: {payload}\n\n");
-            proc.push_chunk(wire.as_bytes()).await.unwrap();
+            for byte in wire.as_bytes().chunks(1) {
+                proc.push_chunk(byte).await.unwrap();
+            }
         }
         proc.finish().await.unwrap();
 
@@ -3180,5 +3188,7 @@ mod tests {
         let edit_v: Value = serde_json::from_str(&edit_json).expect("valid edit json");
         assert_eq!(edit_v["file_path"], r"C:\Users\alice\中文\🧪\src\main.rs");
         assert_eq!(edit_v["old_string"], r"D:\work\项目");
+        let inner: Value = serde_json::from_str(edit_v["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["path"], r"C:\Users\alice\中文\日本語\🧪.rs");
     }
 }
