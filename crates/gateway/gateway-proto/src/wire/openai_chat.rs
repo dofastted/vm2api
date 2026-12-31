@@ -910,6 +910,7 @@ fn parse_chat_messages(
                 }
 
                 let texts = extract_chat_text_parts(mobj.get("content"))?;
+                let mut emitted_msg_sig = false;
                 for text_part in texts {
                     if !had_explicit_reasoning {
                         if let Some((think_inner, rest_text)) =
@@ -940,11 +941,16 @@ fn parse_chat_messages(
                         }
                     }
                     preview.push_assistant_tail_text(&text_part, is_trailing_msg);
-                    let msg_sig = if mobj.get("tool_calls").and_then(Value::as_array).is_none() {
+                    let msg_sig = if !emitted_msg_sig
+                        && mobj.get("tool_calls").and_then(Value::as_array).is_none()
+                    {
                         extract_google_thought_signature(mobj)
                     } else {
                         None
                     };
+                    if msg_sig.is_some() {
+                        emitted_msg_sig = true;
+                    }
                     if !text_part.is_empty() || msg_sig.is_some() {
                         req.items.push(FlatItem {
                             turn_index: 0,
@@ -952,6 +958,25 @@ fn parse_chat_messages(
                             block: FlatBlock::Text {
                                 text: text_part,
                                 signature: msg_sig,
+                                phase: None,
+                            },
+                            block_boundary: true,
+                            cache_ttl: None,
+                            cache_scope: None,
+                            is_system_context: false,
+                            readonly_protected: false,
+                        });
+                    }
+                }
+
+                if !emitted_msg_sig && mobj.get("tool_calls").and_then(Value::as_array).is_none() {
+                    if let Some(msg_sig) = extract_google_thought_signature(mobj) {
+                        req.items.push(FlatItem {
+                            turn_index: 0,
+                            role: FlatRole::Assistant,
+                            block: FlatBlock::Text {
+                                text: String::new(),
+                                signature: Some(msg_sig),
                                 phase: None,
                             },
                             block_boundary: true,
@@ -2126,6 +2151,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                     "type": "function",
                     "function": {
                         "name": name,
+                        "arguments": "",
                     }
                 });
                 if let Some(sig) = thought_sig {
@@ -2250,7 +2276,18 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                     reason
                 };
                 let fr = chat_wire_finish_reason(&effective);
-                self.emit_delta_chunk(out, json!({}), Some(fr));
+                let final_delta = if let Some(sig) = self.pending_gemini_thought_signature.take() {
+                    json!({
+                        "extra_content": {
+                            "google": {
+                                "thought_signature": sig,
+                            }
+                        }
+                    })
+                } else {
+                    json!({})
+                };
+                self.emit_delta_chunk(out, final_delta, Some(fr));
 
                 // Emit empty `choices: []` usage chunk before `[DONE]`.
                 let id = self.effective_id();
