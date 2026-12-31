@@ -837,6 +837,10 @@ impl CodexOAuthBuilder {
                 instructions_kept,
                 Some(ctx),
             );
+            input.retain(|item| {
+                item.as_object()
+                    .is_none_or(|obj| !is_unresolvable_reasoning_item(obj))
+            });
             normalize_codex_input_items_compat(&mut input);
 
             let mut tools = build_codex_function_tools(
@@ -1785,6 +1789,19 @@ fn is_gateway_marked_gemini_reasoning_item_raw(item: &Value) -> bool {
     !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A replayed `reasoning` item with an `id` but no `encrypted_content`. Requests go out with
+/// `store=false`, so the upstream cannot look the id up and answers 404 on every account.
+fn is_unresolvable_reasoning_item(obj: &Map<String, Value>) -> bool {
+    let non_blank = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    obj.get("type").and_then(Value::as_str) == Some("reasoning")
+        && non_blank("id")
+        && !non_blank("encrypted_content")
+}
+
 fn is_web_search_preview_alias(ty: &str) -> bool {
     ty.eq_ignore_ascii_case("web_search_preview") || ty.starts_with("web_search_preview_")
 }
@@ -2226,6 +2243,9 @@ fn sanitize_native_codex_input_items(
                             return false;
                         }
                     }
+                }
+                if is_unresolvable_reasoning_item(obj) {
+                    return false;
                 }
             }
             None
