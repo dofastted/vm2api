@@ -1281,6 +1281,7 @@ impl FailoverRunner {
                         fb_timeout,
                         idle_timeout,
                         Some(direct_ws_cancel.clone()),
+                        &mut codex_http_fallback.kernel_turn,
                     )
                     .await?;
                 attempt_meta.codex_kernel_account = envelope.account;

@@ -180,6 +180,8 @@ OpenAI/Codex 槽位默认采用 `runtime_type: "host"`，直接由控制面宿�
 | `shared`（默认） | 宿主机单实例 ABI 2 共享守护（`--shared`），通过控制面 UDS 维护多账号注册表、逐账号代理出口与独立凭据状态；若本地内核二进制不声明 `abi: 2` / `multi_account` 能力，自动按能力门禁回退到单槽模式。 |
 | `per-slot`（别名 `perslot` / `single` / `abi1`） | 显式回退至 ABI 1 逐槽独立进程模式，兼容旧版二进制与灰度排障。 |
 
+两个模式共用相同的取消回执。Codex 推理经内核发出后，若等待响应头超时或在提交前断流，网关先向原内核取消。内核确认已取消或请求已结束后，仍按原有预算决定是否用 HTTP 重发或切换账号。若无法确认，网关返回 `codex_submission_uncertain`，提示请求可能已经在上游运行，请手动重试。建连失败等未发送的情况仍可切换账号。
+
 ABI 2 共享模式下的关键运行契约：
 
 - **凭据单写者**：OAuth 导入、手动刷新与 401 自动轮换全部委托共享 Rust 内核执行（`PUT /internal/v1/accounts/:ref/credential`、`POST /internal/v1/accounts/:ref/credential/refresh`）；控制面不直接改写 `codex-credentials.json` 或在进程内并发刷新 RT。
