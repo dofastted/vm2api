@@ -48,6 +48,17 @@ def docker(*args, data=None):
     ).stdout.strip()
 
 
+def resolve_image(image, arch):
+    runnable = docker("image", "inspect", "--format", "{{.Id}}", image)
+    platform = ["--platform", f"linux/{arch}"] if arch else []
+    platform_id, actual = docker(
+        "image", "inspect", *platform, "--format", "{{.Id}} {{.Architecture}}", runnable
+    ).split()
+    if arch and actual != arch:
+        raise RuntimeError(f"requested {arch}, got {actual}")
+    return runnable, platform_id, actual
+
+
 def terminate(signum, frame):
     raise SystemExit(2)
 
@@ -138,14 +149,9 @@ class Lab:
         args = [net, "-v", f"{HERE}:/suite:ro", "--entrypoint", "sleep"]
         if binary:
             args.extend(["-v", f"{binary.resolve(strict=True)}:/gateway:ro"])
-            image = "python:3.13-slim-trixie"
+            image = docker("image", "inspect", "--format", "{{.Id}}", "python:3.13-slim-trixie")
         platform_args = ["--platform", f"linux/{arch}"] if arch else []
-        image_id, self.arch = docker(
-            "image", "inspect", *platform_args, "--format", "{{.Id}} {{.Architecture}}", image
-        ).split()
-        if arch and self.arch != arch:
-            raise RuntimeError(f"requested {arch}, got {self.arch}")
-        gateway = start(stack, *args, *platform_args, image_id, "infinity")
+        gateway = start(stack, *args, *platform_args, image, "infinity")
         until = time.monotonic() + 15
         while subprocess.call(
             ["docker", "exec", self.pg, "pg_isready", "-qh", "localhost", "-U", "postgres"], timeout=3
@@ -262,14 +268,12 @@ def main():
     target_args = ["--binary", str(args.binary)] if args.binary else ["--image", args.image]
     command = ["python3", sys.argv[0], *target_args, *(["--arch", args.arch] if args.arch else [])]
     if args.binary:
+        platform_id = None
         with args.binary.open("rb") as stream:
             identity = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
         architecture = docker("image", "inspect", "--format", "{{.Architecture}}", "python:3.13-slim-trixie")
     else:
-        arch_args = ["--platform", f"linux/{args.arch}"] if args.arch else []
-        identity, architecture = docker(
-            "image", "inspect", *arch_args, "--format", "{{.Id}} {{.Architecture}}", args.image
-        ).split()
+        identity, platform_id, architecture = resolve_image(args.image, args.arch)
         args.image = identity
     if args.impact:
         from impact import measure
@@ -296,6 +300,7 @@ def main():
             tier=args.tier,
             architecture=architecture,
             identity=identity,
+            platform_id=platform_id,
             board=mode,
             passed=passed,
             seconds=elapsed,

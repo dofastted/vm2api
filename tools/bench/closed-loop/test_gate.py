@@ -15,6 +15,13 @@ from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_multiarch_tag_keeps_runnable_index_id(self):
+        with patch.object(run, "docker", side_effect=["index", "child amd64"]) as inspect:
+            self.assertEqual(run.resolve_image("image:tag", "amd64"), ("index", "child", "amd64"))
+            self.assertEqual(inspect.call_args.args[-1], "index")
+        with patch.object(run, "docker", side_effect=["index", "child arm64"]), self.assertRaises(RuntimeError):
+            run.resolve_image("image:tag", "amd64")
+
     def test_board_defaults_and_explicit_replays(self):
         self.assertEqual(run.boards_for("quick", None), ("local",))
         for tier in ("full", "image"):
