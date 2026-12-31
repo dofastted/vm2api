@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   captureLoginAuthUrl,
+  GEMINI_AUTH_LINK_TIMEOUT_MS,
+  geminiAuthWaitMessage,
   formatTerminalCloseNote,
   isGeminiOfficialLogin,
   loginTerminalInput,
   loginAuthCode,
   loginAuthUrl,
+  loginTerminalRows,
   parseTerminalFrame,
   reconnectTerminalSocket,
   terminalPastePlan,
@@ -16,6 +19,22 @@ const shortUrl =
   'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
+  it('shows a recovery action when a connected Gemini login never emits a link', () => {
+    expect(GEMINI_AUTH_LINK_TIMEOUT_MS).toBe(30_000)
+    expect(geminiAuthWaitMessage(false, false)).toContain('正在连接')
+    expect(geminiAuthWaitMessage(true, false)).toContain('正在等待')
+    expect(geminiAuthWaitMessage(true, true)).toContain('30 秒')
+    expect(geminiAuthWaitMessage(true, true)).toContain('重启终端')
+  })
+
+  it('keeps enough PTY rows for the official login pager on small screens', () => {
+    expect(loginTerminalRows(9, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(30, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(200, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(9, true, 'claude')).toBe(9)
+    expect(loginTerminalRows(9, false, 'gemini')).toBe(9)
+  })
+
   it('submits a pasted login code and Enter as one terminal input frame', () => {
     expect(loginTerminalInput('code\r\n')).toBe('code\r')
   })
@@ -392,6 +411,26 @@ describe('login terminal shortcuts', () => {
       t: 'login',
       result: { environment: { id: 'gemini-1', auth_state: 'authorized' } },
     })
+  })
+
+  it('extracts Gemini OAuth URLs from the v2 endpoint across frames and OSC-8', () => {
+    const geminiV2Url =
+      'https://accounts.google.com/o/oauth2/v2/auth?client_id=test-client&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=test-state&code_challenge=test-challenge'
+    const cut = geminiV2Url.indexOf('&response_type=')
+    const first = captureLoginAuthUrl('', geminiV2Url.slice(0, cut), 'gemini')
+    expect(first.url).toBe('')
+    const second = captureLoginAuthUrl(
+      first.pending,
+      geminiV2Url.slice(cut),
+      'gemini'
+    )
+    expect(second.url).toBe('')
+    expect(captureLoginAuthUrl(second.pending, '\r\n', 'gemini').url).toBe(
+      geminiV2Url
+    )
+    expect(loginAuthUrl(`\x1b]8;;${geminiV2Url}\x07`, true, 'gemini')).toBe(
+      geminiV2Url
+    )
   })
 
   it('waits for close event or bounded timeout before reconnecting an open/connecting WebSocket', () => {
