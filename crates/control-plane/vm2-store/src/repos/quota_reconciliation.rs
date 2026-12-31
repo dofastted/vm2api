@@ -35,6 +35,7 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
         .query(
             &format!(
                 "SELECT h.owner_id, count(*) FROM request_quota_holds h
+                JOIN api_keys k ON k.id=h.api_key_id AND k.deleted_at IS NULL
                 WHERE {CANDIDATE} AND ($1::text IS NULL OR h.api_key_id=$1) GROUP BY h.owner_id"
             ),
             &[&key],
@@ -62,15 +63,16 @@ pub async fn list(store: &Store, key: Option<&str>, offset: i64, summary: bool) 
     let mut items = Vec::new();
     if !summary && offset < pending + uncertain {
         let rows = tx.query(&format!("WITH page AS MATERIALIZED (
-            SELECT h.op_id,h.api_key_id,h.request_id,h.dispatch_intent_at, COALESCE(h.owner_id=ANY($1::text[]),false) AS exited
-            FROM request_quota_holds h WHERE {CANDIDATE}
+            SELECT h.op_id,h.api_key_id,k.name,h.request_id,h.dispatch_intent_at, COALESCE(h.owner_id=ANY($1::text[]),false) AS exited
+            FROM request_quota_holds h JOIN api_keys k ON k.id=h.api_key_id AND k.deleted_at IS NULL
+            WHERE {CANDIDATE}
               AND (h.owner_id=ANY($1::text[]) OR COALESCE(h.owner_id,'')=ANY($2::text[]))
               AND ($3::text IS NULL OR h.api_key_id=$3)
             ORDER BY exited DESC,h.dispatch_intent_at,h.op_id LIMIT $4 OFFSET $5)
-            SELECT p.op_id,p.api_key_id,k.name,p.request_id,
+            SELECT p.op_id,p.api_key_id,p.name,p.request_id,
                    to_char(p.dispatch_intent_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
                    p.exited,u.model,u.vm_id
-              FROM page p JOIN api_keys k ON k.id=p.api_key_id
+              FROM page p
               LEFT JOIN usage_logs u ON u.request_id=p.request_id AND u.api_key_id=p.api_key_id
              ORDER BY p.exited DESC,p.dispatch_intent_at,p.op_id"),
             &[&exited,&unknown,&key,&PAGE_SIZE,&offset]).await?;
@@ -176,11 +178,23 @@ async fn resolve_locked(
             &[&op, &key, &now],
         )
         .await?;
-        tx.query_one("UPDATE api_keys SET requests=COALESCE(requests,0)+1,
+        let updated = tx.query_opt("UPDATE api_keys SET requests=COALESCE(requests,0)+1,
             quota_requests_used=COALESCE(quota_requests_used,0)+1,
             status=CASE WHEN status='active' AND quota_requests>0 AND COALESCE(quota_requests_used,0)+1>=quota_requests
                 THEN 'quota_exhausted' ELSE status END, updated_at=$2
             WHERE id=$1 AND deleted_at IS NULL RETURNING id", &[&key,&now]).await?;
+        if updated.is_none() {
+            return Ok(Resolution::Conflict);
+        }
+    } else if tx
+        .query_opt(
+            "SELECT 1 FROM api_keys WHERE id=$1 AND deleted_at IS NULL FOR SHARE",
+            &[&key],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(Resolution::Conflict);
     }
     let written = tx.execute("WITH removed AS (
         DELETE FROM request_quota_holds WHERE op_id=$1

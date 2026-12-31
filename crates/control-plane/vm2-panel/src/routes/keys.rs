@@ -274,5 +274,41 @@ mod tests {
             AND (SELECT count(*) FROM billing_applied_ops)=2
             AND (SELECT count(*) FROM request_quota_holds)=5
             FROM api_keys WHERE id='key-a'",&[]).await.unwrap().get::<_,bool>(0));
+
+        c.batch_execute(
+            "UPDATE api_keys SET quota_requests=11 WHERE id='key-a';
+                         INSERT INTO api_keys(id,name,key,created_at,updated_at)
+                         VALUES ('removed','Removed','synthetic-removed','','')",
+        )
+        .await
+        .unwrap();
+        c.execute("INSERT INTO request_quota_holds(op_id,api_key_id,request_id,owner_id,dispatch_intent_at)
+                   VALUES ('req:removed','removed','removed',$1,now()-interval '1 day'),
+                          ('req:visible','key-a','visible',$1,now())", &[&dead]).await.unwrap();
+        let before = call(app, admin.clone(), Value::Null).await.1;
+        assert_eq!(before["pending"], 2);
+        c.execute(
+            "UPDATE api_keys SET deleted_at=now()::text WHERE id='removed'",
+            &[],
+        )
+        .await
+        .unwrap();
+        let after = call(app, admin.clone(), Value::Null).await.1;
+        assert_eq!(act("req:removed", "used").await.0, 409, "{after}");
+        assert_eq!(act("req:removed", "release").await.0, 409);
+        assert_eq!(after["pending"], 1);
+        assert_eq!(after["items"].as_array().unwrap().len(), 2);
+        assert_eq!(after["items"][0]["op_id"], "req:visible");
+        assert!(
+            c.query_one(
+                "SELECT EXISTS (SELECT 1 FROM request_quota_holds WHERE op_id='req:removed')
+            AND NOT EXISTS (SELECT 1 FROM billing_applied_ops WHERE op_id='req:removed')
+            AND NOT EXISTS (SELECT 1 FROM request_quota_reconciliation WHERE op_id='req:removed')",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
     }
 }
