@@ -42,7 +42,7 @@ def wait_for(read, condition, description, seconds=4):
         time.sleep(0.04)
 
 
-def send_while_blocked(lab, case, docker, evidence):
+def send_while_blocked(lab, case, docker, evidence, lock_seconds=None):
     if case == "pg-pause":
         docker("pause", lab.pg)
         try:
@@ -54,8 +54,31 @@ def send_while_blocked(lab, case, docker, evidence):
         finally:
             docker("unpause", lab.pg)
     else:
+        if lock_seconds:
+            evidence["quota"] = lab.sql(
+                "UPDATE api_keys SET quota=0,quota_requests=0 WHERE id='anthropic' "
+                "RETURNING key_mode,quota_requests,quota;"
+            )
+            require_injection(evidence["quota"] == "standard|0|0", "unlimited standard key")
         lab.pg_cmd("touch", "/tmp/loop-delay")
         try:
+            if lock_seconds:
+                docker(
+                    "exec", "-d", lab.pg, "psql", "-Xq", "-U", "postgres", "-c",
+                    "BEGIN; SET LOCAL synchronous_commit=on; "
+                    "SELECT pg_advisory_xact_lock(hashtextextended('vm2api:request_budget:anthropic',0)); "
+                    "UPDATE api_keys SET updated_at=clock_timestamp()::text WHERE id='direct'; COMMIT;",
+                )
+                evidence["lock_owner"] = wait_for(
+                    lambda: lab.sql(
+                        "SELECT pid FROM pg_stat_activity JOIN pg_locks USING(pid) "
+                        "WHERE locktype='advisory' AND granted AND application_name='psql' "
+                        "AND lower(wait_event) IN ('walsync','walwrite');"
+                    ),
+                    bool,
+                    "quota lock not held across WAL sync",
+                    2,
+                )
             lab.ask({"case": case})
             deadline = time.monotonic() + 2
             marker = wait_for(
@@ -72,19 +95,21 @@ def send_while_blocked(lab, case, docker, evidence):
                 rows = lab.sql(
                     "SELECT pid,backend_type,wait_event FROM pg_stat_activity "
                     "WHERE lower(wait_event) IN ('walsync','walwrite') "
-                    f"AND (pid={pid} OR client_addr IS NOT NULL) ORDER BY pid;"
+                    f"AND (pid={pid} OR client_addr IS NOT NULL OR pid={int(evidence.get('lock_owner', 0))}) ORDER BY pid;"
                 ).splitlines()
                 samples.append(rows)
                 return rows
 
+            owner = evidence.get("lock_owner")
             evidence["wal_waiters"] = wait_for(
                 sample,
                 lambda rows: any(row.startswith(f"{pid}|") for row in rows)
+                and (not owner or any(row.startswith(f"{owner}|") for row in rows))
                 and any("|client backend|wal" in row.lower() for row in rows),
-                "no overlapping WAL sync and gateway wait",
+                "no overlapping WAL sync and client wait",
                 deadline - time.monotonic(),
             )
-            time.sleep(max(0, begin / 1000 + 3 - time.monotonic()))
+            time.sleep(max(0, begin / 1000 + (lock_seconds or 3) - time.monotonic()))
             evidence["blocked"] = lab.ask("blocked")
             evidence["release_ms"] = int(time.monotonic() * 1000)
         finally:
@@ -99,7 +124,10 @@ def send_while_blocked(lab, case, docker, evidence):
             for p, a, b, result in (map(int, line.split()) for line in log.splitlines())
             if result == 0 and p == pid
         ]
-        require_injection(3000 <= max(evidence["wal_sync_ms"], default=0) < 10000, "unverified WAL barrier")
+        duration = max(evidence["wal_sync_ms"], default=0)
+        require_injection(
+            (lock_seconds or 3) * 1000 <= duration < (15000 if lock_seconds else 10000), "unverified WAL barrier"
+        )
     return active
 
 
@@ -325,14 +353,14 @@ def check_dispatch(case, active, mid):
     return errors
 
 
-def exercise(lab, case, docker):
+def exercise(lab, case, docker, lock_seconds=None):
     before = lab.snapshot()
     require_injection(
         not check_state(before) and not any(before[k] for k in ("usage", "ops", "attempts", "sticky")), "clean baseline"
     )
     evidence = {}
     if case in ("slow-disk", "pg-pause"):
-        active = send_while_blocked(lab, case, docker, evidence)
+        active = send_while_blocked(lab, case, docker, evidence, lock_seconds)
     else:
         active = lab.ask({"case": case})
     mid = lab.snapshot()
