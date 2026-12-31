@@ -21,7 +21,6 @@ assert spec and spec.loader
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
-# Different lengths, so restoring also covers "larger than the new pin" and back.
 GO = b"previous Go egress fixture, never executed, and the longer of the two\n"
 RUST = b"Rust egress fixture, never executed\n"
 
@@ -86,7 +85,6 @@ class RestoreEgressTests(unittest.TestCase):
             (tools / name).write_text("#!/bin/sh\nexit 99\n")
             (tools / name).chmod(0o755)
         path = str(tools) + ":" + self.broker.SYSTEM_ENV["PATH"]
-        # The CI runner's own AppArmor policy is not part of this fixture.
         for patcher in (
             patch.dict(self.broker.SYSTEM_ENV, {"PATH": path}),
             patch.object(self.broker.Maintenance, "apparmor_userns_restricted", lambda _: False),
@@ -161,7 +159,6 @@ class RestoreEgressTests(unittest.TestCase):
 
             fixture.job("update_native", release)
             self.assertEqual(self.host_state(fixture)[0], new)
-            # The rollback backup keeps no copy of the replaced program.
             self.assertTrue((daemon.backup / "good.json").is_file())
             for name in ("runtime/bin/kin-egress", "egress-previous", "egress.json"):
                 self.assertFalse((daemon.backup / "before" / name).exists(), name)
@@ -187,7 +184,6 @@ class RestoreEgressTests(unittest.TestCase):
         }
         smoke.write_json(bundle / "deploy/payload.json", descriptor)
         smoke.write_json(bundle / "catalog.json", [])
-        # Stands in for the broker: records the tag, serves the newest release without one.
         served = {f"payload-2026.12.28-gemini-{v}": str(path) for v, path in releases.items()}
         self.fetched = self.root / "fetched.jsonl"
         (bundle / "scripts/fetch-default-gemini.py").write_text(f"""import json, shutil, sys
@@ -238,7 +234,6 @@ shutil.copytree(served[tag] if tag else list(served.values())[-1], option("--des
                     first = fixture.status()
                     self.assertEqual(first["releases"], [])
                     self.assertTrue(first["supports_remote_releases"])
-                    # Nothing to update yet, and no subscription: the prepared host is untouched.
                     fixture.job("update_native", wanted, "update_requires_valid_payload")
                     (self.root / "unsubscribed").touch()
                     done = fixture.status()
@@ -267,7 +262,6 @@ shutil.copytree(served[tag] if tag else list(served.values())[-1], option("--des
             before = fixture.manifest()
             for action in ("update_native", "update_cli"):
                 fixture.job(action, None, "local_payload_source_required")
-            # A damaged package is fetched again.
             (fixture.current / "craggemini").write_bytes(b"damaged")
             fixture.job("repair")
         self.assertEqual(fixture.manifest(), before)
@@ -285,7 +279,6 @@ shutil.copytree(served[tag] if tag else list(served.values())[-1], option("--des
         self.crash_after_apply(fixture, bundle)
         self.assertEqual(self.host_state(fixture)[0], RUST)
         daemon = fixture.daemon(bundle)
-        # Older daemons pin-check this path while restoring and would never finish.
         self.assertFalse((daemon.transaction / "before/runtime/bin/kin-egress").exists())
         daemon.finish_transaction()
         self.assertEqual(self.host_state(fixture), before)

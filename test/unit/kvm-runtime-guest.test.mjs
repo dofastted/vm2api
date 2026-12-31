@@ -155,7 +155,6 @@ test('kin-kvm-entry stops a custom-erofs guest through its own init and falls ba
     )
     assert.equal(mkSock.status, 0, mkSock.stderr)
 
-    // External stub: `timeout` can only run programs, so a shell function would never be seen.
     const stub = path.join(binDir, 'kin-guest-exec')
     fs.writeFileSync(
       stub,
@@ -202,7 +201,6 @@ powerdown
         ...process.env,
         PATH: withTool ? `${binDir}:${process.env.PATH}` : process.env.PATH,
         KIN_PROC_ROOT: procRoot,
-        // The wait counts iterations, not seconds: 10 x 0.03s must outlast the stubs' 0.08s delayed exit.
         KIN_KVM_POWERDOWN_WAIT_SEC: '10',
         KIN_KVM_POWERDOWN_POLL_SEC: '0.03',
         SLOT_KVM: slotKvm,
@@ -220,7 +218,6 @@ powerdown
       return { events, stdout: res.stdout, ms: Date.now() - t0, gone: !fs.existsSync(path.join(procRoot, '233')) }
     }
 
-    // 1. custom-erofs, ssh works: PID 1 is told to shut down; no ACPI event, no quit, no SIGKILL.
     const ok = run({ mode: 'custom-erofs' })
     assert.match(ok.events, /guestexec:-- sh -c kill -TERM 1/)
     assert.doesNotMatch(ok.events, /qmp:system_powerdown/)
@@ -228,7 +225,6 @@ powerdown
     assert.match(ok.stdout, /guest init/)
     assert.ok(ok.gone)
 
-    // 2. custom-erofs, guest ssh unavailable: falls back to the ACPI powerdown path unchanged.
     const failed = run({ mode: 'custom-erofs', exec: 'fail', acpiExits: true })
     assert.match(failed.events, /guestexec:/)
     assert.match(failed.events, /qmp:system_powerdown/)
@@ -236,7 +232,6 @@ powerdown
     assert.match(failed.stdout, /QMP system_powerdown/)
     assert.ok(failed.gone)
 
-    // 3. custom-erofs, ssh hangs: the attempt is bounded, then ACPI powerdown runs.
     const hung = run({
       mode: 'custom-erofs',
       exec: 'hang',
@@ -247,19 +242,16 @@ powerdown
     assert.ok(hung.ms < 5000, `a hanging guest ssh must not stall the stop (took ${hung.ms}ms)`)
     assert.ok(hung.gone)
 
-    // 4. legacy (systemd) guests already honour the ACPI event; TERM to systemd would only re-exec it.
     for (const mode of ['legacy', undefined]) {
       const legacy = run({ mode, acpiExits: true })
       assert.doesNotMatch(legacy.events, /guestexec:/, `mode=${mode}`)
       assert.match(legacy.events, /qmp:system_powerdown/, `mode=${mode}`)
     }
 
-    // 5. custom-erofs without the exec tool on PATH: same fallback.
     const noTool = run({ mode: 'custom-erofs', withTool: false, acpiExits: true })
     assert.doesNotMatch(noTool.events, /guestexec:/)
     assert.match(noTool.events, /qmp:system_powerdown/)
 
-    // 6. TERM accepted but the guest never powers off: the existing quit / SIGKILL escalation still runs.
     const stuck = run({
       mode: 'custom-erofs',
       exec: 'ok_but_guest_stays_up',

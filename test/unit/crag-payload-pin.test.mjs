@@ -5,8 +5,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 test('payload.json versioned CRAG assets are named after the pinned release version', () => {
-  // The loader, encrypted payload and manifest are the only assets whose release names embed the version;
-  // forgetting to rename one while bumping the pin points fetch-payload at the previous release's file.
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
   const payload = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
   const version = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+)$/.exec(payload.crag_release)?.[1]

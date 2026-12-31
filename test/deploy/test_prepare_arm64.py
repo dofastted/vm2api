@@ -255,9 +255,6 @@ class TransactionTests(unittest.TestCase):
 class HostOperationTests(unittest.TestCase):
     def test_legacy_manager_is_not_queried_for_check_or_idempotent_prepare(self):
         ops = arm64.Operations()
-        # A legacy qemu-x86_64 record may coexist with the managed kernel
-        # handler. update-binfmts --display reports kernel existence, so it
-        # cannot be used to require an independent "disabled" legacy state.
         with mock.patch.object(ops, "preflight"), \
              mock.patch.object(ops, "managed_bytes", side_effect=lambda path: arm64.CONF_BYTES if path == arm64.CONF else elf()), \
              mock.patch.object(ops, "executable", return_value=True), \

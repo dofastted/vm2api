@@ -39,7 +39,6 @@ def run_defs(
         capture_output=True,
         text=True,
         timeout=15,
-        # setsid: the child has no controlling terminal, as under cron, CI or ssh without -t.
         start_new_session=no_tty,
     )
 
@@ -172,7 +171,6 @@ fetch_file() {{ printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"; }
     def test_an_aborted_upgrade_puts_the_old_scripts_back(self):
         failures = {
             "host preparation": "prepare_crag_host() { return 1; }\ncmd_upgrade",
-            # The overlay must match the script, so a failed download cannot leave a mixed pair.
             "download": """fetch_file() {
   [ "$2" != deploy/bluegreen/compose.bluegreen.yml ] || exit 1
   printf '%s %s\\n' "$1" "$2" > "$3.new" && mv -f "$3.new" "$3"
@@ -475,7 +473,6 @@ class CustomSqlitePathGuardTests(unittest.TestCase):
     def test_migrated_and_stale_settings_still_upgrade(self):
         (self.root / "data" / "custom.db").write_text("sqlite", encoding="utf-8")
         for env_text in (
-            # What replace-db-to-pg.sh leaves behind: it keeps the SQLite file and KIN_DB_PATH.
             "KIN_DB_PATH=/opt/vm2api/data/custom.db\nVM2API_DB_DRIVER=postgres\nDATABASE_URL=postgresql://u:p@127.0.0.1:5432/v\n",
             "KIN_DB_PATH=/opt/vm2api/data/custom.db\nVM2API_DB_DRIVER=postgres\n",
             "KIN_DB_PATH=/opt/vm2api/data/absent.db\n",
@@ -536,14 +533,12 @@ cmd_upgrade""",
         for env in (
             {"KIN_DB_PATH": str(self.root / "data" / "custom.db")},
             {"KIN_DB_PATH": "./data/custom.db"},
-            # Only a docker-compose.override.yml can move KIN_DATA_DIR; .env cannot.
             {"KIN_DATA_DIR": str(custom_dir)},
         ):
             with self.subTest(env=env):
                 res = self.boot(**env)
                 self.assertEqual(res.returncode, 78, res.stdout + res.stderr)
                 self.assertNotIn("reached", res.stdout)
-                # An install an older release already moved to PostgreSQL needs to know the way out.
                 self.assertEqual("remove KIN_DB_PATH" in res.stderr, "KIN_DB_PATH" in env)
 
     def test_entrypoint_boots_migrated_and_stale_settings(self):
@@ -1026,7 +1021,6 @@ class MigrateScriptVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "app"
             (root / "deploy").mkdir(parents=True)
-            # A newer installer run from a local file, with the script of its own release beside it.
             local = Path(tmp) / "local" / "deploy"
             local.mkdir(parents=True)
             (local / "replace-db-to-pg.sh").write_text("# beside the installer\n", encoding="utf-8")
@@ -1048,7 +1042,6 @@ ensure_migrate_script
                 ["bash", str(local / "harness.sh")], capture_output=True, text=True, timeout=15
             )
             if res.returncode == 0:
-                # The caller runs whatever this prints.
                 self.assertEqual(res.stdout, f"{script}\n")
             return (
                 res,
@@ -1074,7 +1067,6 @@ ensure_migrate_script
                 self.assertEqual(script, "# fetched v2.0.251\n")
 
     def test_piped_installer_reuses_an_installed_script_that_can_roll_back(self):
-        # curl | bash has no file of its own, so db-rollback must not need the network.
         for installed in ("select_rollback_backup() { :; }\n", "verify_pg_migrator_ready() { :; }\n"):
             with self.subTest(installed=installed), tempfile.TemporaryDirectory() as tmp:
                 script = Path(tmp) / "deploy" / "replace-db-to-pg.sh"
@@ -1084,7 +1076,6 @@ ensure_migrate_script
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout, f"{script}\n")
 
-    # v2.0.146 onwards: records the source database identity that the current rollback verifies.
     OLD_ROLLBACK_SCRIPT = "verify_pg_migrator_ready() { :; }\nselect_rollback_backup() { :; }\n# sqlite-source-id\n"
     NEW_ROLLBACK_SCRIPT = "#!/usr/bin/env bash\nselect_rollback_backup() { :; }  # main\nif false; then\n  do_rollback\nfi\n"
 
@@ -1110,7 +1101,6 @@ fetch_file() {{ {fetch}; }}
         return res, script, script.read_text(encoding="utf-8")
 
     def test_piped_rollback_replaces_an_installed_script_with_mains(self):
-        # The installer silences the download, so the call is recorded in a file.
         fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
         res, script, content = self.run_piped("ensure_migrate_script rollback", fetch)
         self.assertEqual(res.stdout, f"{script}\n")
@@ -1143,7 +1133,6 @@ fetch_file() {{ {fetch}; }}
                 self.assertEqual(content, self.OLD_ROLLBACK_SCRIPT)
 
     def test_scripts_that_never_recorded_the_source_identity_stay(self):
-        # v2.0.0-v2.0.145 roll back without it; the current script would refuse their backups.
         installed = "verify_pg_migrator_ready() { :; }\ndo_rollback() { :; }\n"
         fetch = 'echo "$1 $2" >> "$INSTALL_DIR/fetch.log"; printf %s "$NEW" > "$3"'
         res, script, content = self.run_piped("ensure_migrate_script rollback", fetch, installed=installed)
@@ -1177,7 +1166,6 @@ fetch_file() {{ {fetch}; }}
                 self.assertIn(flag, res.stdout)
 
     def test_the_current_script_is_never_taken_for_a_migrator(self):
-        # ensure_migrate_script keeps an installed script for an old target only when it has this marker.
         self.assertNotIn("verify_pg_migrator_ready", REPLACE_PG.read_text(encoding="utf-8"))
 
     def test_current_and_unversioned_runs_take_the_script_beside_the_installer(self):
@@ -1210,31 +1198,26 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
     def test_routes_fresh_existing_sqlite_systemd_and_maintenance_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            # 1. Fresh host -> install --db postgres
             self.assertEqual(
                 self.run_wrapper(d, ["--no-redis"]),
                 ["install", "--db", "postgres", "--dir", str(d), "--no-redis"],
             )
-            # 2. Existing SQLite systemd host (no docker-compose.yml) -> db-migrate
             (d / "data").mkdir()
             (d / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
             self.assertEqual(
                 self.run_wrapper(d, ["--yes"]),
                 ["db-migrate", "--dir", str(d), "--yes"],
             )
-            # 3. Existing SQLite Docker Compose host -> upgrade --auto-migrate
             (d / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
             self.assertEqual(
                 self.run_wrapper(d, ["--yes"]),
                 ["upgrade", "--auto-migrate", "--dir", str(d), "--yes"],
             )
-            # 4. Already migrated PostgreSQL Docker host -> upgrade --db postgres
             (d / ".env").write_text("VM2API_DB_DRIVER=postgres\n", encoding="utf-8")
             self.assertEqual(
                 self.run_wrapper(d, []),
                 ["upgrade", "--db", "postgres", "--dir", str(d)],
             )
-            # 5. Rollback & status
             self.assertEqual(self.run_wrapper(d, ["--rollback"]), ["db-rollback", "--dir", str(d)])
             self.assertEqual(self.run_wrapper(d, ["--status"]), ["db-status", "--dir", str(d)])
             self.assertEqual(
@@ -1275,7 +1258,6 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
             wrapper_dir = Path(tmp) / "wrapper"
             (d / "data").mkdir(parents=True)
             (d / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
-            # Leftover docker-compose.yml co-existing on a live systemd/overlay host
             (d / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
             fake_bin.mkdir()
             wrapper_dir.mkdir()
@@ -1298,7 +1280,6 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
             env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
             env["VM2API_SYSTEMD_DROPIN_DIR"] = str(Path(tmp) / "dropin")
 
-            # Unmigrated SQLite on systemd + leftover docker-compose.yml -> MUST route to db-migrate (not Docker upgrade!)
             res = subprocess.run(
                 ["bash", str(wrapper_dir / "install-pg.sh"), "--dir", str(d), "--yes"],
                 env=env,
@@ -1309,7 +1290,6 @@ class InstallPgWrapperRoutingTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(out_file.read_text(encoding="utf-8").splitlines(), ["db-migrate", "--dir", str(d), "--yes"])
 
-            # Once migrated via .env.postgres -> routes to db-status (never Docker upgrade!)
             (d / ".env.postgres").write_text("VM2API_DB_DRIVER=postgres\n", encoding="utf-8")
             res2 = subprocess.run(
                 ["bash", str(wrapper_dir / "install-pg.sh"), "--dir", str(d)],
@@ -1330,7 +1310,6 @@ class ReplaceDbToPgPreflightTests(unittest.TestCase):
             (root / "data").mkdir(parents=True)
             custom_db = root / "data" / "custom-kin.db"
             custom_db.write_text("sqlite", encoding="utf-8")
-            # Stale .env has PORT=8787, while systemd strangler.conf overrides PORT=8788 & KIN_DB_PATH
             (root / ".env").write_text("PORT=8787\nVM2API_API_KEY=old-key\n", encoding="utf-8")
             fake_bin.mkdir()
 
@@ -1396,7 +1375,6 @@ exit 0
             (root / ".local" / "arm64" / "data" / "kin.db").write_text("sqlite", encoding="utf-8")
             (root / ".env").write_text("COMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\n", encoding="utf-8")
 
-            # 1. Non-interactive upgrade targeting v2.0.0 without explicit choice fails closed
             fail_res = run_defs(
                 f"""
 INSTALL_DIR="{root}"
@@ -1409,7 +1387,6 @@ resolve_sqlite_upgrade_choice v2.0.0 source
             self.assertIn("--migrate-pg", fail_res.stdout + fail_res.stderr)
             self.assertIn("--keep-sqlite", fail_res.stdout + fail_res.stderr)
 
-            # 2. --keep-sqlite clamps v2.0.0 to SQLITE_LAST_TAG
             keep_res = run_defs(
                 f"""
 INSTALL_DIR="{root}"
@@ -1424,7 +1401,6 @@ echo "ACTION=$UPGRADE_SQLITE_ACTION TAG=$UPGRADE_RESOLVED_TAG DATA=$(resolve_hos
             self.assertIn("TAG=v1.5.160", keep_res.stdout)
             self.assertIn(".local/arm64/data", keep_res.stdout)
 
-            # 3. --keep-sqlite + explicit --version v2.0.0 is rejected
             conflict_res = run_defs(
                 f"""
 INSTALL_DIR="{root}"
@@ -1436,7 +1412,6 @@ resolve_sqlite_upgrade_choice v2.0.0 source
             )
             self.assertNotEqual(conflict_res.returncode, 0)
 
-            # 4. A saved VM2API_LEGACY_SQLITE_PIN does not authorize an unattended upgrade
             pin_env = "COMPOSE_FILE=docker-compose.yml:docker-compose.arm64.yml\nVM2API_LEGACY_SQLITE_PIN=v1.5.160\n"
             (root / ".env").write_text(pin_env, encoding="utf-8")
             pin_res = run_defs(
@@ -1455,7 +1430,6 @@ echo REACHED
             self.assertIn("upgrade --keep-sqlite", pin_out)
             self.assertEqual((root / ".env").read_text(encoding="utf-8"), pin_env)
 
-            # 5. --migrate-pg overrides pin and selects migrate_pg action for v2.0.0
             mig_res = run_defs(
                 f"""
 INSTALL_DIR="{root}"
@@ -1657,7 +1631,6 @@ class RollbackSafetyTests(unittest.TestCase):
 
     def test_no_backup_does_not_stop_or_switch_the_running_backend(self):
         self.assert_untouched(self.run_script())
-        # A mistyped --dir cannot be locked, which is not the same as another run holding the lock.
         result = self.run_script('INSTALL_DIR="$INSTALL_DIR/missing"; do_rollback')
         self.assert_untouched(result)
         self.assertNotIn("已有一次部署", result.stderr)
@@ -1710,7 +1683,6 @@ class RollbackSafetyTests(unittest.TestCase):
         return wal, saved, reset
 
     def test_empty_wal_counts_as_no_wal_on_either_side(self):
-        # A read-only open of a WAL-mode database leaves a 0-byte -wal that the backup lacks.
         wal, saved, reset = self.empty_wal_cases()
         for label, side in (("live only", (wal,)), ("backup only", (saved,)), ("both", (wal, saved))):
             with self.subTest(label):
@@ -1786,7 +1758,6 @@ do_rollback
 
     def test_failed_start_is_logged_without_the_output_of_compose(self):
         self.backup(identity=True)
-        # Compose quotes the line of .env it cannot read.
         result = self.run_script('''
 start_control_plane() { echo 'unterminated quoted value "s3cret' >&2; return 7; }
 do_rollback
@@ -1911,14 +1882,13 @@ sleep() {
 }
 do_rollback
 ''')
-        # What becomes of a container which was still exiting when the script ended.
         exiting = (self.root / "exiting").exists()
         state = "false first" if exiting else (self.root / "state").read_text().strip()
         return result, (self.root / "events").read_text().splitlines(), state
 
     def test_bluegreen_stop_signals_twice_before_the_container_is_killed(self):
         self.backup(identity=True)
-        for ends, waits in ((0, 40), (1, 0)):  # 60s in all, as before
+        for ends, waits in ((0, 40), (1, 0)):
             with self.subTest(ends=ends):
                 result, events, state = self.run_bluegreen_rollback(TERM_ENDS_IT=ends)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1927,7 +1897,6 @@ do_rollback
                     "docker update --restart=no vm2api-blue",
                     "docker kill --signal=TERM vm2api-blue",
                     "docker stop -t 20 vm2api-blue",
-                    # Leaves the policy as it was: whatever starts the container again may not set it.
                     "docker update --restart=unless-stopped vm2api-blue",
                     "start",
                 ])
@@ -1981,8 +1950,6 @@ do_rollback
 
     def test_interrupted_rollback_still_switches_and_starts_the_control_plane(self):
         self.backup(identity=True)
-        # `step` signals the process group as a terminal does. Its reader is gone as well, as after `| tee`. A command
-        # in that group stops: docker and git handle Ctrl-C themselves, even where the script ignores it.
         stubs = '''
 step() {
   [ "$1" = "$INTERRUPT_AT" ] && [ ! -e "$INSTALL_DIR/interrupted" ] || return 0
@@ -2013,7 +1980,6 @@ do_rollback
                 events = self.root / "events"
                 self.assertEqual(events.read_text().split() if events.exists() else [], ["stop", "start"])
                 self.assertEqual(self.env.read_text(), "VM2API_DB_DRIVER=sqlite\nVM2API_IMAGE_TAG=v1.5.160\n")
-                # Nobody was there to read the result.
                 self.assertIn("回滚完成", self.rollback_log())
 
     def test_rollback_keeps_deploys_out_and_restarts_the_color_itself(self):
@@ -2040,7 +2006,6 @@ esac
         make_exe(self.root / "bin/curl", "#!/bin/sh\necho '{\"status\":\"ok\"}'\n")
         make_exe(self.root / "bin/sleep", "#!/bin/sh\nexit 0\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith(("BG_", "VM2API_", "COMPOSE_"))}
-        # Whatever gets past the stand-in must not reach a real daemon.
         env.update(FIXTURE=str(self.root), DOCKER_HOST="unix:///nonexistent/docker.sock", PATH=f"{self.root / 'bin'}:{env['PATH']}")
         calls = self.root / "calls"
         rollback = ["bash", str(REPLACE_PG), "--dir", str(self.root), "--rollback"]
@@ -2052,7 +2017,6 @@ esac
                     time.sleep(0.05)
                 before = calls.read_text()
                 self.assertIn("docker kill", before)
-                # The scripts agree on the lock whatever the state directory of blue/green is.
                 for command, extra in ((["bash", str(deploy)], {}), (["bash", str(deploy), "--restart"], {}),
                                        (["bash", str(deploy)], {"BG_STATE_DIR": str(self.root / "elsewhere")}),
                                        (rollback, {})):
@@ -2123,8 +2087,6 @@ esac
         self.assertEqual(version.read_text(), "saved deployment version")
 
     def test_checkout_refuses_to_restore_metadata_over_local_edit(self):
-        # VERSION is identical in both commits, so git itself would never touch it; only the explicit
-        # check keeps the later restore of VERSION.bak from silently replacing the operator's edit.
         self.git("init", "-q")
         version = self.root / "VERSION"
         routing = self.root / "routing.json"
@@ -2212,8 +2174,6 @@ esac
         result = self.run_script(f'SQLITE_PATH="{live}/kin.db"; do_rollback')
         self.assert_untouched(result)
         self.assertEqual(os.readlink(live), "data")
-        # The recorded original input must also be checked without --sqlite;
-        # its canonical target alone would hide the directory link.
         self.record_identity(live / "kin.db", backup)
         self.assert_untouched(self.run_script())
 
@@ -2239,9 +2199,6 @@ esac
         self.assertFalse(live.is_symlink())
 
 
-
-# `curl` stub: `/health` answers per HEALTH_OK; each `/api/panel/version` probe prints the next
-# status code from PANEL_CODES (the last one repeats). Every call is logged to TRACE.
 READY_CURL_MOCK = r'''
 sleep() { echo "sleep $*" >> "$TRACE"; }
 curl() {
@@ -2328,7 +2285,6 @@ verify_db_runtime() { :; }
             first_exec = next(i for i, c in enumerate(calls) if c.startswith("docker exec"))
             last_probe = max(i for i, c in enumerate(calls) if c.endswith("/api/panel/version"))
             self.assertLess(last_probe, first_exec)
-
 
 
 class ControllingTerminalTests(unittest.TestCase):

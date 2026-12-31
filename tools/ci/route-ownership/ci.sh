@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Self-contained route-ownership gate: throwaway PG18 + Redis, then probe contracts/routes.json
-# against a real kin-gateway: default and all (every route has a Rust handler, unregistered paths 404);
-# node checks that KIN_CONTROL_PLANE=node is refused at startup.
-#   GATEWAY_BIN=/path/to/kin-gateway bash tools/ci/route-ownership/ci.sh
-# Needs docker, node (with dependencies installed) and python3.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../../.." && pwd)
 : "${GATEWAY_BIN:?path to a built kin-gateway}"

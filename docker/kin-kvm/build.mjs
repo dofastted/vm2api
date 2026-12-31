@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-/**
- * KVM runner provisioning: pull prebuilt kin-kvm images, fall back to the
- * in-repo Dockerfile. `--pull-only` never builds (boot prewarm must not block
- * on downloading a cloud image; the slot start path builds lazily).
- */
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +30,6 @@ for (const [kernel, meta] of Object.entries(OS_CATALOG)) {
   ) {
     continue
   }
-  // Tags are mutable: --pull refreshes an existing image so runner fixes reach cached hosts.
   if (pull && spawnSync('docker', ['pull', kvm.image], { stdio: 'inherit' }).status === 0) continue
   if (!force && imageExists(kvm.image)) {
     console.log(`vm2api: keep existing ${kvm.image}`)

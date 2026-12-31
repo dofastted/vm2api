@@ -25,7 +25,6 @@ def make_permit(payload_key_id, version=1):
     return f"CRAGS1.{encoded}.{'A' * 86}"
 
 
-# 1. CLI error classification preserves structured JSON codes, stderr semantics, and sync-pending.
 assert impl.classify_craggemini_license_cli_error(
     json.dumps({"code": "license_payload_key_mismatch"}), ""
 ) == (403, "license_payload_key_mismatch")
@@ -96,7 +95,6 @@ with patch.object(impl, "_apparmor_sandbox_evidence", return_value=False):
         "", "bwrap: failed to setup new user namespace: Operation not permitted"
     ) == (503, "gemini_sandbox_unavailable")
 
-# 1b. bwrap failures on crag_host_dir distinguish permission denied vs missing path.
 assert impl.classify_craggemini_license_cli_error(
     "",
     "bwrap: Can't find source path /opt/vm2api/data/crag-gemini-subscription/public: Permission denied",
@@ -108,7 +106,6 @@ assert impl.classify_craggemini_license_cli_error(
     crag_host_dir="/opt/vm2api/data/crag-gemini-subscription/public",
 ) == (503, "gemini_crag_host_dir_missing")
 
-# 2. Permit payload_key_id extraction & status reconciliation (including v0.4.10 and v0.6.0 v2 permit compatibility).
 assert impl.extract_permit_payload_key_id(make_permit(KEY_A, version=1)) == KEY_A
 assert impl.extract_permit_payload_key_id(make_permit(KEY_B, version=2)) == KEY_B
 assert impl.extract_permit_payload_key_id("invalid-token") is None
@@ -142,7 +139,6 @@ reconciled_match = impl.reconcile_craggemini_license_status(
 assert reconciled_match["valid"] is True
 assert reconciled_match.get("code") is None
 
-# 3. Host.license_status reads manifest.json, registration.code, and sync-pending end-to-end.
 with tempfile.TemporaryDirectory(prefix="gemini-license-align-") as tmp:
     root = Path(tmp)
     payload_dir = root / "payload"
@@ -193,7 +189,6 @@ with tempfile.TemporaryDirectory(prefix="gemini-license-align-") as tmp:
     assert sandbox_status["valid"] is False
     assert sandbox_status["code"] == "gemini_sandbox_unavailable"
 
-# 4. Native worker error mapping preserves new codes with aligned HTTP statuses.
 err_key = native_impl._map_worker_error(403, {"code": "license_payload_key_mismatch", "error": "mismatch"})
 assert (err_key.code, err_key.status) == ("license_payload_key_mismatch", 403)
 err_sup = native_impl._map_worker_error(403, {"code": "license_format_superseded", "error": "superseded"})
@@ -227,8 +222,6 @@ assert (err_ctx_traj.code, err_ctx_traj.status, err_ctx_traj.retryable, err_ctx_
     400,
 )
 
-# 5. >50 OAuth environments: parallel bounded prewarm, SWR on entitlement roster update,
-#    and fail-closed invalidation when entitlement.code is removed or revoked is added.
 import threading
 import time as _time
 
@@ -283,14 +276,10 @@ with tempfile.TemporaryDirectory(prefix="gemini-license-scale-") as tmp:
         }
 
     with patch.object(host, "run_craggemini_license_cli", side_effect=fake_cli):
-        # Cold prewarm runs concurrently across >50 envs.
         host._prewarm_license_cache_unlocked(envs, allow_swr=True)
         assert stats["total"] == 55
         assert stats["peak"] >= 2, f"expected parallel prewarm, got peak={stats['peak']}"
 
-        # Adding a 56th env updates entitlement.code; list SWR serves the 55 existing
-        # envs synchronously without re-forking them on the request path, while verifying
-        # only the newly added env synchronously.
         new_eid = f"gemini-{55:024x}"
         new_lic = root / new_eid / "crag-license"
         new_lic.mkdir(parents=True)
@@ -310,18 +299,15 @@ with tempfile.TemporaryDirectory(prefix="gemini-license-scale-") as tmp:
             host._prewarm_license_cache_unlocked(envs_56, allow_swr=True)
             assert stats["total"] - before == 1, f"expected only 1 blocking check for new env, got {stats['total'] - before}"
             assert len(bg_scheduled) == 55
-            # Cached view under allow_swr=True succeeds with zero extra CLI forks.
             for item in envs_56:
                 st = host.license_status(item, use_cache=True, allow_swr=True)
                 assert st["valid"] is True
             assert stats["total"] - before == 1
 
-        # Fail-closed: deleting entitlement.code invalidates SWR immediately.
         ent_file.unlink()
         cached_after_del, _ = host._get_cached_license_status(envs[0], allow_swr=True)
         assert cached_after_del is None, "deleting entitlement.code must invalidate SWR immediately"
 
-        # Fail-closed: adding revoked file invalidates SWR immediately.
         ent_file.write_text("CRAGH2.v3\n")
         host.license_status(envs[0], use_cache=True, allow_swr=False)
         (host_dir / "revoked").write_text("1\n")
