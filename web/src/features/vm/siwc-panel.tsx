@@ -13,6 +13,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
+import { Switch } from '@/components/ui/switch'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import type { CommitResult } from '@/features/vm/credential-panel'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
@@ -69,9 +70,11 @@ function LinkCountdown({ expiresAt }: { expiresAt: number }) {
 export function SiwcPanel({
   vm,
   onCommitted,
+  canToggle = false,
 }: {
   vm: Vm
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
+  canToggle?: boolean
 }) {
   const qc = useQueryClient()
   const terms = useSiwcTerms()
@@ -137,7 +140,25 @@ export function SiwcPanel({
     onSettled: invalidate,
   })
 
-  const busy = generate.isPending || exchange.isPending || refresh.isPending
+  const admission = useMutation({
+    meta: { vmWrite: true },
+    mutationFn: (enabled: boolean) =>
+      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/siwc/enabled`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: async () => {
+      await invalidate()
+      toast.success('已更新 SIWC 推理号池开关')
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  const busy =
+    generate.isPending ||
+    exchange.isPending ||
+    refresh.isPending ||
+    admission.isPending
   const siwc = vm.siwc
   const termsUsable = Boolean(terms.query.data?.usable)
 
@@ -184,7 +205,7 @@ export function SiwcPanel({
       <SiwcTermsGate compact>
         <div className='space-y-3'>
           <p className='text-xs text-muted-foreground'>
-            用 ChatGPT 账号登录并保存授权。目前只上号，不参与调度。
+            用 ChatGPT 账号登录并保存授权。登录完成后，管理员还需打开 SIWC 推理号池开关。
           </p>
           <div className='space-y-1'>
             <Label htmlFor='siwc-agent-name'>应用名</Label>
@@ -225,6 +246,23 @@ export function SiwcPanel({
           <dt className='text-muted-foreground'>Access 到期</dt>
           <dd>{fmtExpiresAt(siwc.expires_at)}</dd>
         </dl>
+        {canToggle ? (
+          <div className='flex items-center justify-between gap-3 rounded-md bg-muted/30 px-2.5 py-2'>
+            <div className='space-y-0.5'>
+              <Label htmlFor='siwc-enabled'>加入 SIWC 推理号池</Label>
+              <p className='text-xs text-muted-foreground'>
+                关闭只停用 SIWC 推理，槽位上的普通 Codex 凭证仍可继续使用。
+              </p>
+            </div>
+            <Switch
+              id='siwc-enabled'
+              checked={siwc.enabled === true}
+              disabled={busy}
+              onCheckedChange={(next) => admission.mutate(next)}
+              aria-label='加入 SIWC 推理号池'
+            />
+          </div>
+        ) : null}
         {siwc.refresh_error === 'unavailable' ? (
           <p className='text-xs text-[color:var(--status-caution)]'>
             上次刷新没有成功，凭证已保留，可稍后重试。

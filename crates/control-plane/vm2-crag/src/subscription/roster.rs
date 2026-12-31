@@ -46,6 +46,18 @@ impl Inner {
                     });
             }
             self.kvm_reconcile_due = false;
+            self.remote_reconcile_due = true;
+        }
+    }
+
+    fn reconcile_remote_targets(&mut self, targets: &[Value]) {
+        self.remote_sync_pending
+            .retain(|id| targets.iter().any(|vm| vm_id(vm) == id));
+        if self.remote_reconcile_due || self.kvm_reconcile_due {
+            for vm in targets {
+                self.remote_sync_pending.insert(vm_id(vm).to_string());
+            }
+            self.remote_reconcile_due = false;
         }
     }
 }
@@ -556,6 +568,9 @@ impl HostSubscription {
         for target in &targets {
             let permit = match self.license.release_candidate(target, Some(host_id), true) {
                 Ok(p) => p,
+                // A permit belonging to a previous controller does not occupy a seat on this host
+                // and must not block orphan cleanup.
+                Err(e) if e.code == "license_binding_mismatch" => None,
                 Err(_) => {
                     unreadable = true;
                     None
@@ -573,12 +588,7 @@ impl HostSubscription {
             if tid == vm_id(vm) || self.reserved(&tid) {
                 continue;
             }
-            let pending_kernel = target
-                .get("kernel_operation")
-                .and_then(|k| k.get("phase"))
-                .and_then(Value::as_str)
-                == Some("pending");
-            if pending_kernel || self.host.vm_lock_busy(&tid) {
+            if super::seats::in_transition(target) || self.host.vm_lock_busy(&tid) {
                 continue;
             }
             let entry = runtime.get(&tid);
@@ -1078,18 +1088,97 @@ impl HostSubscription {
             .collect()
     }
 
-    /// `pushRemoteOnlineBindings()` (best effort).
-    pub(crate) async fn push_remote_online_bindings(&self) -> CragResult<()> {
-        for vm in self.remote_bindings().await {
-            let lic = self.license.get_license(&vm, true);
-            if !lic.valid() || lic.scope() != Some("host") {
-                continue;
+    /// Push the current host grant to one running remote slot and track failed deliveries so the
+    /// 15 s refresh loop can retry once the node returns online.
+    async fn sync_remote_binding(&self, vm: &Value) -> CragResult<bool> {
+        let id = vm_id(vm).to_string();
+        let lic = self.license.get_license(vm, true);
+        if !lic.valid() || lic.scope() != Some("host") {
+            self.lock().remote_sync_pending.remove(&id);
+            return Ok(false);
+        }
+        let r = if is_kvm_runtime(vm) {
+            self.host.publish_kvm_binding(vm, false).await
+        } else {
+            self.host.publish_cluster_binding(vm, false).await
+        };
+        match &r {
+            Ok(true) => {
+                self.lock().remote_sync_pending.remove(&id);
             }
-            let _ = if is_kvm_runtime(&vm) {
-                self.host.publish_kvm_binding(&vm, false).await
-            } else {
-                self.host.publish_cluster_binding(&vm, false).await
+            Ok(false) => {
+                self.lock().remote_sync_pending.insert(id.clone());
+                tracing::warn!(target: "crag-subscription", vm = %id, "remote slot license sync did not deliver; queued for retry");
+            }
+            Err(e) => {
+                self.lock().remote_sync_pending.insert(id.clone());
+                tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "remote slot license sync failed; queued for retry");
+            }
+        }
+        r
+    }
+
+    /// Running remote node slots whose latest host grant push has not succeeded yet.
+    pub fn remote_sync_pending(&self) -> Vec<String> {
+        self.lock().remote_sync_pending.iter().cloned().collect()
+    }
+
+    /// `pushRemoteOnlineBindings()` (best effort; failures are queued for periodic retry).
+    pub(crate) async fn push_remote_online_bindings(&self) -> CragResult<()> {
+        let targets = self.remote_bindings().await;
+        self.lock().reconcile_remote_targets(&targets);
+        for vm in &targets {
+            let _ = self.sync_remote_binding(vm).await;
+        }
+        Ok(())
+    }
+
+    /// Retry pending or startup-unverified host grant pushes to running remote cluster slots
+    /// (Docker and KVM) so slots on nodes that were offline during a renewal/rebind or across a
+    /// controller restart converge without manual intervention.
+    pub async fn retry_failed_remote_bindings(&self) -> CragResult<()> {
+        {
+            let g = self.lock();
+            if g.exclusive.is_some()
+                || (!g.remote_reconcile_due
+                    && !g.kvm_reconcile_due
+                    && g.remote_sync_pending.is_empty())
+            {
+                return Ok(());
+            }
+        }
+        let targets = self.remote_bindings().await;
+        let order: Vec<String> = {
+            let mut g = self.lock();
+            g.reconcile_remote_targets(&targets);
+            let ids: Vec<String> = g.remote_sync_pending.iter().cloned().collect();
+            let at = g
+                .remote_sync_cursor
+                .as_ref()
+                .and_then(|c| ids.iter().position(|id| id > c))
+                .unwrap_or(0);
+            ids[at..].iter().chain(&ids[..at]).cloned().collect()
+        };
+        let started = tokio::time::Instant::now();
+        for id in order {
+            let left = KVM_SYNC_PASS_BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() || self.exclusive_active() {
+                break;
+            }
+            let Some(vm) = targets.iter().find(|vm| vm_id(vm) == id) else {
+                continue;
             };
+            let budget = left.min(KVM_SYNC_SLOT_BUDGET);
+            let timed_out = tokio::time::timeout(budget, self.sync_remote_binding(vm))
+                .await
+                .is_err();
+            if !timed_out || budget == KVM_SYNC_SLOT_BUDGET {
+                self.lock().remote_sync_cursor = Some(id.clone());
+            }
+            if timed_out {
+                self.lock().remote_sync_pending.insert(id.clone());
+                tracing::warn!(target: "crag-subscription", vm = %id, "remote slot license sync timed out; queued for retry");
+            }
         }
         Ok(())
     }
@@ -1147,7 +1236,13 @@ impl HostSubscription {
         let Some(previous) = previous else {
             return destroy(false).await;
         };
-        let permit = self.license.release_candidate(vm, Some(&host_id), true)?;
+        let permit = match self.license.release_candidate(vm, Some(&host_id), true) {
+            Ok(p) => p,
+            // A slot carrying a permit from another controller does not hold a seat on this host;
+            // allow teardown to proceed cleanly instead of blocking delete with 403.
+            Err(e) if e.code == "license_binding_mismatch" => None,
+            Err(e) => return Err(e.into()),
+        };
         let id = vm_id(vm).to_string();
         if previous.claims.version == 1 {
             let Some(permit) = permit else {
@@ -1245,7 +1340,11 @@ impl HostSubscription {
         let Some(previous) = self.current(&host_id, None)? else {
             return Ok(unchanged(false));
         };
-        let current_permit = self.license.release_candidate(vm, Some(&host_id), true)?;
+        let current_permit = match self.license.release_candidate(vm, Some(&host_id), true) {
+            Ok(p) => p,
+            Err(e) if e.code == "license_binding_mismatch" => None,
+            Err(e) => return Err(e.into()),
+        };
         if previous.claims.version != 2 {
             return Ok(Released {
                 reclaim_pending: current_permit.is_some(),
@@ -1355,7 +1454,7 @@ impl HostSubscription {
 }
 
 /// `{ host_id, action: 'release', vm_id, permit_sha256, proven: true, reclaim: true }`.
-fn release_intent(host_id: &str, vm: &str, permit: &str) -> Map<String, Value> {
+pub(crate) fn release_intent(host_id: &str, vm: &str, permit: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("host_id".into(), Value::String(host_id.into()));
     m.insert("action".into(), Value::String("release".into()));

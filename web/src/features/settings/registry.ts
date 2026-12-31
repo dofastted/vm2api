@@ -1278,6 +1278,10 @@ const ACCESS_OPENAI: SettingPage = {
   basic: [
     G('谁能用', [
       S('开放 OpenAI 模型', 'codex.enabled'),
+      S('SIWC 推理号池', 'codex.siwc.enabled', {
+        ...byCodex,
+        hint: '关闭后纯 SIWC 槽停止进入推理号池，带普通 Codex 凭证的槽仍可继续服务。',
+      }),
       S('Codex 客户端', 'codex.clients.official_codex', allow),
       S('OpenAI 兼容客户端', 'codex.clients.openai_compatible', allow),
       S('Claude Code', 'codex.clients.claude_code', allow),

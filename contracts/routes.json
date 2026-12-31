@@ -1344,6 +1344,13 @@
   },
   {
    "method": "POST",
+   "path": "/api/panel/vms/:id/siwc/enabled",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
    "path": "/api/panel/vms/:id/oauth/generate-auth-url",
    "aliases": [],
    "group": "oauth",

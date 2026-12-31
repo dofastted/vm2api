@@ -200,7 +200,7 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
         match btype {
             "text" => {
                 if let Some(Value::String(s)) = obj.get_mut("text") {
-                    let restored = id_map.restore_virtual_paths_in_text(s);
+                    let restored = id_map.restore_mapped_text_cow_for_response(s).into_owned();
                     let restored = id_map.restore_git_shas_in_text(&restored);
                     let restored = id_map.restore_brand_aliases_in_text(&restored);
                     if restored != *s {
@@ -211,7 +211,7 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
             }
             "thinking" => {
                 if let Some(Value::String(s)) = obj.get_mut("thinking") {
-                    let restored = id_map.restore_virtual_paths_in_text(s);
+                    let restored = id_map.restore_mapped_text_cow_for_response(s).into_owned();
                     let restored = id_map.restore_git_shas_in_text(&restored);
                     let restored = id_map.restore_brand_aliases_in_text(&restored);
                     if restored != *s {
@@ -719,4 +719,60 @@ pub fn assemble_native_anthropic_message_from_sse_with_id_map(
         tool_name_restore,
         text_path_restore,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::AttemptIdMap;
+
+    #[test]
+    fn native_non_streaming_10_json_restores_full_text_and_embedded_json() {
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping(r"C:\Users\alice\中文", "/home/techacc/中文");
+        let upstream_text = concat!(
+            r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with /home/techacc/中文/项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"/home/techacc/中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#
+        );
+        let upstream = serde_json::json!({
+            "id": "msg_test_native_10_json",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [
+                {"type": "text", "text": upstream_text},
+                {"type": "thinking", "thinking": "thinking JSON {\"path\":\"/home/techacc/中文\"}"},
+                {"type": "tool_use", "id": "tool_1", "name": "read", "input": {"path": "/home/techacc/中文"}}
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+
+        let result =
+            build_native_message_result(upstream, None, None, None, None, None, Some(&id_map))
+                .expect("native response should restore");
+        let body: Value = serde_json::from_slice(&result.body_bytes).expect("valid response JSON");
+        let restored = body["content"][0]["text"].as_str().expect("text block");
+        assert_eq!(
+            restored,
+            concat!(
+                r#"cli-replay echo (turn 1, anthropic, model claude-sonnet-4-6): RG5288:10:json current /tmp/claude-501/-home-techacc-u3/工具/文件.txt with C:\Users\alice\中文\项目, /home/techacc-u2/项目, \\中文\项目, and JSON {"path":"C:\\Users\\alice\\中文","quote":"\"","slash":"\\中文"}; also keep Japanese 日本語, emoji 🧪, combining é, and fullwidth punctuation：；（）"#
+            )
+        );
+        let embedded = restored
+            .split_once("and JSON ")
+            .and_then(|(_, rest)| rest.split_once("; also keep"))
+            .map(|(json, _)| json)
+            .expect("embedded JSON fixture");
+        let parsed: Value = serde_json::from_str(embedded).expect("embedded JSON must parse");
+        assert_eq!(parsed["path"], r#"C:\Users\alice\中文"#);
+        assert_eq!(
+            body["content"][1]["thinking"],
+            r#"thinking JSON {"path":"C:\\Users\\alice\\中文"}"#
+        );
+        assert_eq!(
+            body["content"][2]["input"]["path"],
+            r#"C:\Users\alice\中文"#
+        );
+    }
 }

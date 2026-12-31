@@ -233,6 +233,7 @@ pub(super) fn target_channel_via(ch: TargetChannel) -> &'static str {
         TargetChannel::CcNativeCrag => "crag-uds",
         TargetChannel::CcNativeShm => "shm",
         TargetChannel::CodexOAuth => "codex-uds",
+        TargetChannel::Siwc => "siwc",
         TargetChannel::GeminiCrag => "craggemini",
         TargetChannel::GoogleAiPlan => "google-ai-plan",
         TargetChannel::ApiDirect(_) => "api-direct",
@@ -244,6 +245,7 @@ pub(super) fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static s
         TargetChannel::GeminiCrag
         | TargetChannel::GoogleAiPlan
         | TargetChannel::CodexOAuth
+        | TargetChannel::Siwc
         | TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm => Some("oauth"),
         TargetChannel::ApiDirect(_) => Some("apikey"),
@@ -265,7 +267,7 @@ pub(super) fn canonical_logged_usage_account_id(
 ) -> String {
     if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
-    } else if matches!(ch, TargetChannel::CodexOAuth) {
+    } else if matches!(ch, TargetChannel::CodexOAuth | TargetChannel::Siwc) {
         gateway_store::canonical_openai_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
@@ -281,13 +283,15 @@ pub(super) fn resolve_effective_billing_service_tier<'a>(
     up_model: &str,
     service_tier: Option<&'a str>,
 ) -> Option<&'a str> {
-    if matches!(target_channel, TargetChannel::CodexOAuth)
-        && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+    if matches!(
+        target_channel,
+        TargetChannel::CodexOAuth | TargetChannel::Siwc
+    ) && (gateway_platform::codex_oauth::resolve_codex_fast_alias(req_model)
+        .1
+        .is_some()
+        || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
             .1
-            .is_some()
-            || gateway_platform::codex_oauth::resolve_codex_fast_alias(up_model)
-                .1
-                .is_some())
+            .is_some())
     {
         return Some("priority");
     }
@@ -372,6 +376,17 @@ pub(super) fn committed_stream_log_outcome(
         "upstream_stream_error"
     };
     ("incomplete", Some(code.to_owned()))
+}
+
+fn siwc_stream_upstream_status(target_channel: TargetChannel, error_code: Option<&str>) -> u16 {
+    if target_channel != TargetChannel::Siwc {
+        return 200;
+    }
+    match error_code {
+        Some("subscription_sharing_usage_limit_exceeded") => 429,
+        Some("subscription_sharing_usage_unavailable") => 503,
+        _ => 200,
+    }
 }
 
 pub(super) fn observe_stream_events_for_log(
@@ -628,6 +643,8 @@ pub(super) async fn record_usage_and_billing_impl(
             meta.final_state
         };
         let attempt_error_code = meta.error_code.clone();
+        let upstream_status =
+            siwc_stream_upstream_status(target_channel, attempt_error_code.as_deref());
         let attempt_row = RequestAttemptRow {
             request_id: ctx.request_id.to_string(),
             attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
@@ -640,7 +657,7 @@ pub(super) async fn record_usage_and_billing_impl(
                     .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
             )),
             completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
-            upstream_status: Some(200),
+            upstream_status: Some(i32::from(upstream_status)),
             error_scope: attempt_error_code.is_some().then(|| "stream".to_owned()),
             action: Some(
                 if attempt_error_code.is_some() {
@@ -669,7 +686,7 @@ pub(super) async fn record_usage_and_billing_impl(
             }),
             error_details_json: attempt_error_code.as_deref().map(|code| {
                 meta.diagnostics.failure_details(
-                    200,
+                    upstream_status,
                     code,
                     meta.diagnostics.upstream_type.as_deref().or(Some(code)),
                 )
@@ -709,7 +726,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 stream: Some(i32::from(stream)),
                 has_tools: Some(i32::from(meta.has_tools)),
                 status: Some(200),
-                upstream_status: Some(200),
+                upstream_status: Some(i32::from(upstream_status)),
                 duration_ms: Some(duration_ms),
                 first_byte_ms: meta.first_byte_ms,
                 first_token_ms: meta.first_token_ms,
@@ -2223,7 +2240,11 @@ impl FailoverRunner {
 
 #[cfg(test)]
 mod stop_category_tests {
-    use super::{ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category};
+    use super::{
+        ProtoCacheTtl, cache_ttl_for_pricing, enrich_intercept_stop_category,
+        target_channel_auth_method, target_channel_via,
+    };
+    use gateway_ir::{TargetChannel, WireProtocol};
 
     #[test]
     fn split_cache_pricing_ignores_fallback_ttl() {
@@ -2286,5 +2307,19 @@ mod stop_category_tests {
         let fresh = enrich_intercept_stop_category(None, Some("cyber")).unwrap();
         let parsed_fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
         assert_eq!(parsed_fresh["stop_category"], "cyber");
+    }
+
+    #[test]
+    fn siwc_billing_is_distinct_while_using_the_openai_oauth_pricing_lane() {
+        assert_eq!(target_channel_via(TargetChannel::Siwc), "siwc");
+        assert_eq!(
+            target_channel_auth_method(TargetChannel::Siwc),
+            Some("oauth")
+        );
+        assert_eq!(target_channel_via(TargetChannel::CodexOAuth), "codex-uds");
+        assert_eq!(
+            target_channel_auth_method(TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)),
+            Some("apikey")
+        );
     }
 }

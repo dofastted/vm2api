@@ -95,6 +95,8 @@ export type CragHostStatus = {
    * `host_id_collision`, where another machine -- typically a VPS cloned from
    * the same image, keeping its machine-id -- holds the same host id. */
   credential_recovery?: 'host_id_collision' | 'failed' | 'not_activated'
+  /** 本次取回或兑换是否在未激活主机遇到标识冲突时自动更换了本机标识。 */
+  identity_rebuilt?: boolean
   state: 'unavailable' | 'unredeemed' | 'active' | 'expired' | 'sync_pending'
   slot_limit?: number | 'unlimited'
   expires_at?: number
@@ -239,6 +241,7 @@ export type GeminiHostStatus = {
     slot_limit?: number | null
   }>
   credential_recovery?: 'host_id_collision' | 'failed' | 'not_activated'
+  identity_rebuilt?: boolean
 }
 
 export function geminiCragSubscriptionQueryOptions(sync = false) {

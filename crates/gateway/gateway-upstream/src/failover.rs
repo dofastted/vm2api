@@ -497,6 +497,7 @@ pub struct FailoverRunner {
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
+    siwc_provider: Arc<parking_lot::RwLock<Option<Arc<dyn crate::siwc::SiwcCredentialProvider>>>>,
     config: FailoverConfig,
 }
 
@@ -727,6 +728,7 @@ impl FailoverRunner {
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
             prompt_translator: None,
+            siwc_provider: Arc::new(parking_lot::RwLock::new(None)),
             config,
         }
     }
@@ -734,6 +736,22 @@ impl FailoverRunner {
     pub fn with_codex_client(mut self, codex_client: Arc<CodexUdsClient>) -> Self {
         self.codex_client = codex_client;
         self
+    }
+
+    pub fn with_siwc_provider(
+        self,
+        provider: Arc<dyn crate::siwc::SiwcCredentialProvider>,
+    ) -> Self {
+        *self.siwc_provider.write() = Some(provider);
+        self
+    }
+
+    pub fn set_siwc_provider(&self, provider: Arc<dyn crate::siwc::SiwcCredentialProvider>) {
+        *self.siwc_provider.write() = Some(provider);
+    }
+
+    pub(crate) fn siwc_provider(&self) -> Option<Arc<dyn crate::siwc::SiwcCredentialProvider>> {
+        self.siwc_provider.read().clone()
     }
 
     /// Share Codex file ownership through state Redis instead of process memory.
