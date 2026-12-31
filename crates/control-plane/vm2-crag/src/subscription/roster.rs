@@ -671,7 +671,7 @@ impl HostSubscription {
                         pending: rights.pending,
                         host_only: true,
                         fresh: true,
-                        timeout_ms: Some(4000),
+                        timeout_ms: Some(super::RUNTIME_SNAPSHOT_TIMEOUT_MS),
                     })
                     .await?
             }

@@ -67,6 +67,8 @@ impl RuntimeSnapshot {
     }
 }
 
+pub(crate) const RUNTIME_SNAPSHOT_TIMEOUT_MS: u64 = 8000;
+
 /// Arguments of `runtimeInventory.snapshot(...)`.
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotArgs {
