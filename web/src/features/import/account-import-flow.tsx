@@ -465,6 +465,7 @@ export function AccountImportFlow() {
   )
   const selectedProxy = proxies.find((p) => p.id === state.proxyId) ?? null
   const selectedVm = matchingVms.find((v) => v.id === state.targetVmId) ?? null
+  const currentProxyId = selectedVm?.proxy_id || selectedVm?.proxy?.id
 
   const patch = (partial: Partial<AccountImportFormState>) =>
     setState((prev) => ({ ...prev, ...partial }))
@@ -481,9 +482,9 @@ export function AccountImportFlow() {
   })
   const resolveExit = () => {
     if (existing && !state.proxyId) {
-      const id = selectedVm?.proxy_id || selectedVm?.proxy?.id
-      if (!id) throw new Error('目标槽位没有绑定代理，请先选择代理。')
-      return id
+      if (!currentProxyId)
+        throw new Error('目标槽位没有绑定代理，请先选择代理。')
+      return currentProxyId
     }
     return resolveAccountProxy(state.proxyId, options)
   }
@@ -790,12 +791,15 @@ export function AccountImportFlow() {
                   patch({ proxyId: v === PROXY_RANDOM && !existing ? '' : v })
                 }}
               />
-              {existing && state.proxyId && (
-                <p className='text-xs text-muted-foreground'>
-                  提交时会更换 {selectedVm?.name || state.targetVmId}{' '}
-                  的出口代理。
-                </p>
-              )}
+              {existing &&
+                currentProxyId &&
+                state.proxyId &&
+                state.proxyId !== currentProxyId && (
+                  <p className='text-xs text-muted-foreground'>
+                    提交时会更换 {selectedVm?.name || state.targetVmId}{' '}
+                    的出口代理。
+                  </p>
+                )}
             </div>
           </div>
         </section>
