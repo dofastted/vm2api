@@ -639,7 +639,7 @@ const PAYLOAD_ACTIONS: &[&str] = &["install", "repair", "update_cli", "update_na
 /// `test/unit/gemini-host-bundle-compat.test.mjs` enforces updates when bundled files change.
 pub(super) const MIN_HOST_BUNDLE_VERSION: &str = "2.0.295";
 /// Release that last changed any host bundle file; compatible older bundles auto-sync via [`super::host_sync`].
-pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.295";
+pub(super) const LATEST_HOST_BUNDLE_CHANGE: &str = "2.0.296";
 
 pub(super) const HOST_BUNDLE_OUTDATED: &str = "gemini_host_bundle_outdated";
 const HOST_BUNDLE_UPDATE_AVAILABLE: &str = "gemini_host_bundle_update_available";
@@ -831,7 +831,7 @@ mod tests {
         let (status, ops) = submit("update_native", (Some("2.0.295"), Some("2.0.296"))).await;
         assert_eq!(status, 200);
         assert_eq!(ops, vec![MaintenanceOp::Status, MaintenanceOp::Jobs]);
-        let mut raw = snapshot(Some("2.0.295"), Some("2.0.296"));
+        let mut raw = snapshot(Some(LATEST_HOST_BUNDLE_CHANGE), Some("2.0.296"));
         raw["checks"] = outdated;
         assert_eq!(
             snapshot_view(&raw, Some("2.0.296")).unwrap()["checks"],

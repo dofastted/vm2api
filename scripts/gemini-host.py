@@ -13513,14 +13513,13 @@ class Host:
             ):
                 raise Failure(409, "gemini_operation_busy")
             self._remember_runtime_proxy(env, proxy_url, egress_opts)
-            # Only periodic, profile-backed reads need to leave the serialized
-            # control path. Keep imports and explicit recovery on their old path.
+            # Profile-backed reads of an authorized account leave the serialized control
+            # path: they take seconds and would stall every other operation. Keep imports
+            # and re-authorization on it.
             periodic = bool(body.get("periodic"))
             force_models = bool(body.get("force_pull_models"))
             if (
-                not periodic
-                or force_models
-                or env.get("auth_method") == "api_key"
+                env.get("auth_method") == "api_key"
                 or env.get("oauth_imported")
                 or env["auth_state"] != "authorized"
             ):
@@ -13540,12 +13539,13 @@ class Host:
             return self.refresh_account(
                 snapshot,
                 proxy_url,
-                periodic=True,
+                periodic=periodic,
+                force_pull_models=force_models,
                 refresh_target=(env, binding),
                 **({"egress_options": egress_opts} if egress_opts else {}),
             )
         except Failure as error:
-            if error.code not in ("invalid_grant", "gemini_account_ineligible"):
+            if not periodic or error.code not in ("invalid_grant", "gemini_account_ineligible"):
                 raise
             with self.lock:
                 live = self._refresh_target_locked(snapshot, (env, binding))
@@ -14655,6 +14655,8 @@ class Host:
             return self._run_with_maintenance_lock(
                 lambda: self.onboarding_request(operation, body)
             )
+        if operation in ("models", "proxy-probe"):
+            return self._run_with_maintenance_lock(lambda: self._proxied_request(operation, body))
         # Build list views outside the global Host lock so 100+ profile token reads
         # and uncached CRAGGemini license checks never stall concurrent control-plane traffic.
         if operation == "list":
@@ -14710,6 +14712,35 @@ class Host:
             finally:
                 with self._get_admission_lock():
                     self._admission_change = None
+
+    def _proxied_request(self, operation, body):
+        """Reads through the account's proxy. A proxy that hangs must only hold up this account,
+        so the host lock covers the checks; pull_models re-checks the account when it commits."""
+        with self.lock:
+            identifier = body.get("id")
+            if not isinstance(identifier, str) or identifier not in self.environments:
+                raise Failure(404)
+            env = self.environments[identifier]
+            if operation == "models" and identifier in self._account_refreshing:
+                raise Failure(409, "gemini_operation_busy")
+            if body.get("proxy_id") != env["proxy_id"]:
+                raise Failure(409)
+            proxy_url = body.get("proxy_url")
+            proxy_config(proxy_url)
+            verify_proxy_sha256(body, proxy_url)
+            egress_opts = normalize_egress_options(body.get("egress_options"))
+            if operation == "models":
+                self._remember_runtime_proxy(env, proxy_url, egress_opts)
+                self._account_refreshing.add(identifier)
+        if operation == "proxy-probe":
+            return self.probe_proxy(env, proxy_url)
+        try:
+            return self.pull_models(
+                env, proxy_url, **({"egress_options": egress_opts} if egress_opts else {})
+            )
+        finally:
+            with self.lock:
+                self._account_refreshing.discard(identifier)
 
     def _infer_admit(self, identifier):
         # Cleanup can spend 500 ms per worker in health I/O under the global lock.
@@ -15311,7 +15342,7 @@ class Host:
         # same-slot profile changes until it exits, without stalling other slots.
         if identifier in getattr(self, "_account_refreshing", ()) and operation in (
             "delete", "disable", "authorize-rt", "onboarding-reset",
-            "fingerprint-reset", "terminal-start", "models",
+            "fingerprint-reset", "terminal-start",
         ):
             raise Failure(409, "gemini_operation_busy")
         if operation == "get":
@@ -15442,13 +15473,6 @@ class Host:
                 proxy_url,
                 model=body.get("model"),
                 **({"egress_options": egress_opts} if egress_opts else {}),
-            )
-        if operation == "proxy-probe":
-            return self.probe_proxy(env, proxy_url)
-        if operation == "models":
-            self._remember_runtime_proxy(env, proxy_url, egress_opts)
-            return self.pull_models(
-                env, proxy_url, **({"egress_options": egress_opts} if egress_opts else {})
             )
         if operation == "test-chat":
             return self.start_run(env, proxy_url, body)

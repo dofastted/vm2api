@@ -1260,8 +1260,8 @@ def test_secret_vectors_at_rest_and_on_wire():
         assert host_mod._safe_error_action_url(encoded_nested_bare_authuser) == encoded_nested_bare_authuser
 
 
-def test_periodic_refresh_keeps_inventory_live_and_discards_stale_results():
-    for change_binding in (False, True):
+def test_refresh_keeps_inventory_live_and_discards_stale_results():
+    for change_binding, periodic in ((False, True), (True, True), (False, False), (True, False)):
         with (
             tempfile.TemporaryDirectory(prefix="gemini-refresh-") as tmp,
             patch.object(host_mod, "check_root_owned"),
@@ -1273,7 +1273,7 @@ def test_periodic_refresh_keeps_inventory_live_and_discards_stale_results():
                 "proxy_id": "px-1",
                 "proxy_url": PROXY,
                 "proxy_sha256": PROXY_SHA,
-                "periodic": True,
+                "periodic": periodic,
             }
             probing, release = threading.Event(), threading.Event()
 
@@ -1345,6 +1345,43 @@ def test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes():
             sync.assert_not_called()
             headless.return_value.close.assert_called_once()
             assert "call_models" not in host.environments[ENV_ID]
+
+
+def test_models_behind_a_hung_proxy_only_hold_up_their_own_account():
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_models():
+        entered.set()
+        assert release.wait(5)
+        return {"state": "completed", "models": ["gemini-3-flash"]}
+
+    with (
+        tempfile.TemporaryDirectory(prefix="gemini-models-") as tmp,
+        patch.object(host_mod, "check_root_owned"),
+        patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        patch.object(host_mod, "Headless") as headless,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        body = {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY}
+        expect_conflict(lambda: host.request("models", {**body, "proxy_id": "px-other"}))
+        headless.assert_not_called()
+        headless.return_value.poll.side_effect = slow_models
+        with patch.object(host, "_sync_profile_token", return_value=False):
+            models = pool.submit(host.request, "models", body)
+            try:
+                assert entered.wait(2)
+                listed = pool.submit(host.request, "list", {}).result(timeout=1)
+                assert listed["environments"][0]["id"] == ENV_ID
+                # The client may be rotating this account's token.
+                for op in ("delete", "onboarding-reset", "models"):
+                    assert expect_conflict(lambda: host.request(op, body)) == "gemini_operation_busy"
+                assert host.request("maintenance-status", {})["busy"]
+            finally:
+                release.set()
+            models.result(timeout=2)
+        assert host.environments[ENV_ID]["call_models"] == ["gemini-3-flash"]
+        assert not host._account_refreshing
 
 
 def test_usage_timeout_persists_rotation_before_home_cleanup():
@@ -1759,8 +1796,9 @@ if __name__ == "__main__":
     test_failed_immediate_account_write_is_made_up_for_by_cleanup()
     test_service_survives_a_failed_catch_up_write_and_writes_later()
     test_usage_timeout_persists_rotation_before_home_cleanup()
-    test_periodic_refresh_keeps_inventory_live_and_discards_stale_results()
+    test_refresh_keeps_inventory_live_and_discards_stale_results()
     test_periodic_model_pull_rechecks_binding_before_token_and_catalog_writes()
+    test_models_behind_a_hung_proxy_only_hold_up_their_own_account()
     test_admission_during_environment_save()
     test_cleanup_resumes_oldest_first_and_rechecks_sessions()
     test_admission_during_slow_cleanup()
