@@ -6,6 +6,7 @@ import {
   loginTerminalInput,
   loginAuthCode,
   loginAuthUrl,
+  loginTerminalRows,
   parseTerminalFrame,
   reconnectTerminalSocket,
   terminalPastePlan,
@@ -16,6 +17,14 @@ const shortUrl =
   'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
+  it('keeps enough PTY rows for the official login pager on small screens', () => {
+    expect(loginTerminalRows(9, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(30, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(200, true, 'gemini')).toBe(200)
+    expect(loginTerminalRows(9, true, 'claude')).toBe(9)
+    expect(loginTerminalRows(9, false, 'gemini')).toBe(9)
+  })
+
   it('submits a pasted login code and Enter as one terminal input frame', () => {
     expect(loginTerminalInput('code\r\n')).toBe('code\r')
   })

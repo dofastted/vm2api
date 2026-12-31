@@ -22,6 +22,17 @@ const CALLBACK_ORIGINS: Record<string, true> = {
 }
 const CODE_PART = /^[A-Za-z0-9._~+/%=-]+$/
 const URL_TAIL = 4096
+export const OFFICIAL_LOGIN_MIN_ROWS = 200
+
+export function loginTerminalRows(
+  rows: number,
+  officialLogin: boolean | undefined,
+  provider: LoginAuthProvider = 'claude'
+): number {
+  return isGeminiOfficialLogin(officialLogin, provider)
+    ? Math.max(rows, OFFICIAL_LOGIN_MIN_ROWS)
+    : rows
+}
 
 function isAllowedAuthOriginPath(
   parsed: URL,

@@ -15,6 +15,7 @@ import {
   formatTerminalCloseNote,
   isGeminiOfficialLogin,
   loginAuthUrl,
+  loginTerminalRows,
   parseTerminalFrame,
   reconnectTerminalSocket,
   terminalPastePlan,
@@ -369,7 +370,11 @@ export const WsTerminal = forwardRef<
       }
     })
     const onResize = term.onResize(({ cols, rows }) =>
-      send({ t: 'r', c: cols, r: rows })
+      send({
+        t: 'r',
+        c: cols,
+        r: loginTerminalRows(rows, officialLogin, authProvider),
+      })
     )
     const observer = new ResizeObserver(fitTerminal)
     observer.observe(host)
@@ -386,7 +391,9 @@ export const WsTerminal = forwardRef<
         base.search = new URLSearchParams({
           ticket,
           cols: String(term.cols),
-          rows: String(term.rows),
+          rows: String(
+            loginTerminalRows(term.rows, officialLogin, authProvider)
+          ),
           ...(officialLogin ? { login: '1' } : {}),
         }).toString()
         ws = new WebSocket(base.toString())
