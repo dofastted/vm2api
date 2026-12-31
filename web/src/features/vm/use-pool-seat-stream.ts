@@ -665,14 +665,25 @@ export function patchDashboardVms(
  * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
  * 各页照常靠轮询刷新。
  */
-export function usePoolSeatStream(enabled = true) {
+export function usePoolSeatStream(
+  enabled = true,
+  onStatusChange?: (connected: boolean) => void
+) {
   const qc = useQueryClient()
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      onStatusChange?.(false)
+      return
+    }
     const listKey = vmsListQueryOptions().queryKey
     const ctrl = new AbortController()
     let retry: number | undefined
     let streamOpen = false
+    const setStreamOpen = (next: boolean) => {
+      if (streamOpen === next) return
+      streamOpen = next
+      onStatusChange?.(next)
+    }
     let liveSnap: PoolSeatSnapshot | undefined
     // 推送过的额度和代理状态，带收到的时间。
     const quotaSeen = new Map<string, { at: number; delta: QuotaDelta }>()
@@ -777,7 +788,7 @@ export function usePoolSeatStream(enabled = true) {
         // 鉴权失败不重连：等下次挂载（重新登录后）再订阅。
         if (res.status === 401 || res.status === 403) fatal = true
         if (!res.ok || !res.body) return
-        streamOpen = true
+        setStreamOpen(true)
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         let buffer = ''
         for (;;) {
@@ -815,7 +826,7 @@ export function usePoolSeatStream(enabled = true) {
       } finally {
         forget()
         liveSnap = undefined
-        streamOpen = false
+        setStreamOpen(false)
         if (!ctrl.signal.aborted && !fatal) {
           retry = window.setTimeout(() => void connect(), RETRY_MS)
         }
@@ -825,9 +836,9 @@ export function usePoolSeatStream(enabled = true) {
     void connect()
     return () => {
       unsubscribe()
-      streamOpen = false
+      setStreamOpen(false)
       ctrl.abort()
       clearTimeout(retry)
     }
-  }, [qc, enabled])
+  }, [qc, enabled, onStatusChange])
 }

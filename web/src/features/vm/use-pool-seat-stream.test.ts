@@ -17,8 +17,13 @@ import type {
   GeminiEnvironment,
   GeminiInventory,
 } from '@/features/import/gemini-environments'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import {
+  GEMINI_AUTH_POLL_MS,
+  geminiInventoryOptions,
+  geminiInventoryRefetchInterval,
+} from '@/features/import/gemini-operations'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { vmSlotsPollIntervals } from '@/features/vm/use-vm-slots'
 import {
   mergeGeminiEnvironmentSeat,
   mergeQuotaVm,
@@ -1201,5 +1206,64 @@ describe('the seat stream and the list it writes into', () => {
     expect(writes).toBe(3)
     await frames()
     expect(writes).toBe(3)
+  })
+
+  it('reports SSE connection status transitions via onStatusChange', async () => {
+    vi.stubGlobal('window', globalThis)
+    const transitions: boolean[] = []
+    hook.effects.length = 0
+    usePoolSeatStream(true, (connected) => transitions.push(connected))
+    const stop = hook.effects.pop()?.()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(transitions).toEqual([true])
+    out.close()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(transitions).toEqual([true, false])
+    stop?.()
+  })
+})
+
+describe('slot polling intervals with SSE backoff', () => {
+  it('relaxes polling to 30s when SSE is live, falls back to 5s when disconnected, and 60s in background', () => {
+    expect(vmSlotsPollIntervals({ live: true, streamConnected: true })).toEqual(
+      {
+        vmsPollMs: 30_000,
+        geminiPollMs: 30_000,
+      }
+    )
+    expect(
+      vmSlotsPollIntervals({ live: true, streamConnected: false })
+    ).toEqual({
+      vmsPollMs: 5000,
+      geminiPollMs: 5000,
+    })
+    expect(
+      vmSlotsPollIntervals({ live: false, streamConnected: false })
+    ).toEqual({
+      vmsPollMs: 60_000,
+      geminiPollMs: 60_000,
+    })
+  })
+
+  it('honors custom normalPollMs in geminiInventoryRefetchInterval while keeping 1.5s during authorizing', () => {
+    expect(
+      geminiInventoryRefetchInterval(
+        'success',
+        { available: true, environments: [] },
+        30_000
+      )
+    ).toBe(30_000)
+    expect(
+      geminiInventoryRefetchInterval(
+        'success',
+        {
+          available: true,
+          environments: [
+            { id: 'g-1', auth_state: 'authorizing' } as GeminiEnvironment,
+          ],
+        },
+        30_000
+      )
+    ).toBe(GEMINI_AUTH_POLL_MS)
   })
 })
