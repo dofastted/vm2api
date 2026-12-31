@@ -1,7 +1,6 @@
 import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 
-/** gateway 真实 2.1.321 模板常量（按槽位时区与模型渲染），不含 billing。 */
 export function personaPreviewVarsQueryOptions(
   timezone: string,
   model = 'claude-sonnet-5-5'

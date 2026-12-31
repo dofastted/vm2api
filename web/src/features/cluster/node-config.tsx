@@ -101,7 +101,6 @@ function NodeEditForm({
   onClose: () => void
 } & Counts) {
   const qc = useQueryClient()
-  // `base` is captured when editing starts. Polling updates `current`, never this draft.
   const [label, setLabel] = useState(base.label)
   const [draft, setDraft] = useState(() => connectionDraft(base))
   const [pending, setPending] = useState<'probe' | 'save' | null>(null)
@@ -219,7 +218,6 @@ function NodeEditForm({
       }
     } finally {
       if (requests.current.accepts(request)) setPending(null)
-      // A cancelled HTTP request may already have committed; always refresh by node id.
       void qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
       void qc.invalidateQueries({ queryKey: CLUSTER_LOCAL_KEY })
       void qc.invalidateQueries({ queryKey: ['panel', 'cluster', base.id] })

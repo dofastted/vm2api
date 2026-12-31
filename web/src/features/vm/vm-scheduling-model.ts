@@ -29,12 +29,9 @@ export type Draft = {
   rpm: Knob<number>
   sessions: Knob<number>
   warm: Knob<number>
-  /** 'auto' = 按 7D 重置倒计时自动算；数字 = 手动 1–10。 */
   level: 'auto' | number
-  /** 同优先级权重（1–100）；own=false 跟随默认 10。 */
   weight: Knob<number>
   quota: Record<QuotaKey, Knob<number | boolean>>
-  /** 工作时段；own=false = 跟随全局（24h 接单）。timezone 是已钉住的值，面板不改但要原样带回。 */
   hours: {
     own: boolean
     start: string
@@ -260,7 +257,6 @@ export function dayPreset(days: number[]): DayPreset {
   return 'custom'
 }
 
-/** 只发生变化的字段；null = 去掉本槽覆盖。 */
 export function patchOf(vm: Vm, draft: Draft): VmPatch {
   const body: VmPatch = {}
   const before = draftOf(vm)

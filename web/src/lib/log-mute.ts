@@ -2,7 +2,6 @@ import type { ErrorOwner } from '@/types/panel-logs'
 
 const LS_LOG_MUTE = 'kin_log_muted_classes'
 
-/** 后端 `ERROR_CLASSES` 的完整镜像（`crates/control-plane/vm2-core/src/errors/class.rs`）。label 是后端权威中文，改动需同步。 */
 export const ERROR_CLASS_META: Record<
   string,
   { label: string; owner: ErrorOwner }
@@ -25,7 +24,6 @@ export const ERROR_CLASS_META: Record<
 
 export const ERROR_CLASS_IDS = Object.keys(ERROR_CLASS_META)
 
-/** 后端 `DEFAULT_MUTED_ERROR_CLASSES`：字段缺失时的回落值。 */
 export const DEFAULT_MUTED_CLASSES = ['auth']
 
 function normalize(raw: unknown): string[] {
@@ -49,12 +47,6 @@ function readLocal(): string[] | null {
   }
 }
 
-/**
- * 三级回退读取屏蔽列表：localStorage → 服务端快照 → 默认 `['auth']`。
- *
- * 服务端的 `muted_error_classes` **可能整个 key 缺失**（`routing.json` 里没这个字段），
- * 那种情况下必须回落 `['auth']` 而不是 `[]` —— 显式 `[]` 是「不屏蔽任何类」的另一种状态。
- */
 export function resolveMutedClasses(
   serverValue?: string[] | null | undefined
 ): string[] {
@@ -72,12 +64,6 @@ export function writeMutedClasses(classes: string[]): void {
   }
 }
 
-/**
- * 掩码入站 Key。后端**不掩码**，只截断到 240 字符，且值是攻击者可控字符串。
- * 保留前 8 后 4 便于运维比对，中间恒定替换。
- *
- * 调用方仍需遵守：不放进 `title=`、不给复制按钮、不写 console / toast。
- */
 export function maskPresentedKey(raw: unknown): string {
   const value = String(raw ?? '').trim()
   if (!value) return '—'

@@ -3,7 +3,6 @@ import type { PersonaPreset } from '@/types/panel-routing'
 import { personaPresetLabel } from '@/lib/persona-template'
 import { outboundProfileQueryOptions } from './queries'
 
-/** 只读：按已保存的设置，实际发给 Anthropic 的版本和请求头。 */
 export function OutboundReference() {
   const query = useQuery(outboundProfileQueryOptions())
   const profile = query.data?.profile

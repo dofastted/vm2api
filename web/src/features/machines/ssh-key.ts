@@ -1,7 +1,3 @@
-/**
- * 只收公钥。规则和后端 `kvm.rs` 的 `ssh_key()` 一致，另外多查一步「有没有复制全」：
- * 后端只看开头的类型名，少了半截的公钥能建成，但永远登不进去。
- */
 const KINDS = [
   'ssh-ed25519',
   'ssh-rsa',
@@ -18,7 +14,6 @@ export type KeyCheck =
   | { state: 'private' }
   | { state: 'bad'; text: string }
 
-/** 私钥的几种样子：OpenSSH / PEM、PuTTY 的 .ppk，以及去掉头尾只剩正文的。 */
 export function isPrivateKey(text: string): boolean {
   if (
     /PRIVATE KEY|PuTTY-User-Key-File|Private-(Lines|MAC|Hash)/i.test(text) ||
@@ -26,7 +21,6 @@ export function isPrivateKey(text: string): boolean {
   ) {
     return true
   }
-  // 断成几行的公钥，中间某一行可能碰巧像 PEM 正文：接起来是完整公钥就不算。
   return (
     /(^|\s)M[CGHI][A-Za-z0-9+/]{38}/.test(text) &&
     !/PUBLIC KEY/.test(text) &&
@@ -47,10 +41,8 @@ function parseBody(kind: string, data: string): Parsed {
   try {
     raw = atob(data)
   } catch {
-    // 长度不是 4 的倍数，多半是少复制了几个字。
     return /^[A-Za-z0-9+/]+=*$/.test(data) ? 'cut' : 'garbage'
   }
-  // 逐段读：4 字节长度 + 内容，正好读完才算完整。
   let at = 0
   let fields = 0
   while (at < raw.length) {
@@ -117,7 +109,6 @@ function checkLine(line: string): KeyCheck {
   return { state: 'ok', key, kind, comment }
 }
 
-/** PuTTYgen 存出来的公钥（RFC 4716）换成一行的写法。 */
 function fromSsh2(text: string): string | null {
   const m = text.match(
     /---- BEGIN SSH2 PUBLIC KEY ----([\s\S]*?)---- END SSH2 PUBLIC KEY ----/
@@ -159,7 +150,6 @@ export function checkKey(text: string): KeyCheck {
       state: 'bad',
       text: `这里有 ${good.length} 个公钥，只能放一个。留下一行就行。`,
     }
-  // 终端窗口窄，复制时一行断成了几行。
   const joined = checkLine(rows.join(''))
   if (joined.state === 'ok')
     return { ...joined, note: '断开的几行已经接好了。' }
@@ -170,7 +160,6 @@ export function checkKey(text: string): KeyCheck {
 
 const LAST = 'vm2api-machines-public-key'
 
-/** 上次用过的公钥。存的内容不是完整公钥时当作没有。 */
 export function lastKey(): string {
   try {
     const seen = checkKey(localStorage.getItem(LAST) ?? '')
@@ -180,14 +169,13 @@ export function lastKey(): string {
   }
 }
 
-/** 只存核对过的公钥，别的一律不写进浏览器。 */
 export function rememberKey(text: string) {
   const seen = checkKey(text)
   if (seen.state !== 'ok') return
   try {
     localStorage.setItem(LAST, seen.key)
   } catch {
-    // 浏览器不让存就算了，下次再贴。
+    // ignore
   }
 }
 
@@ -202,13 +190,11 @@ export const KEY_COMMANDS: Record<
   unix: {
     name: 'macOS / Linux',
     open: '打开「终端」。macOS 按 ⌘ + 空格，搜「终端」。',
-    // 有就直接显示，没有就先生成。只动 .pub 不存在的情况，不会覆盖已有的钥匙。
     run: '[ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519; cat ~/.ssh/id_ed25519.pub',
   },
   windows: {
     name: 'Windows',
     open: '在「开始」菜单里搜 PowerShell，打开它。',
-    // 第一次用的电脑没有 .ssh 目录，不先建好 ssh-keygen 会存不下来。
     run: '$k="$env:USERPROFILE\\.ssh\\id_ed25519"; if(!(Test-Path "$k.pub")){$null=mkdir -Force "$env:USERPROFILE\\.ssh"; ssh-keygen -t ed25519 -f $k}; Get-Content "$k.pub"',
   },
 }

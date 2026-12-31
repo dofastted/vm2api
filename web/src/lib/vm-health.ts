@@ -1,7 +1,3 @@
-/**
- * 健康度只看请求：成功 ÷ (成功 + 失败)，判定与后端 SLA 口径一致。
- * 没有请求就没有健康度，不推断、不探测。
- */
 export type HealthBucket = [number, number]
 export type SlotState = 'ok' | 'slow' | 'down' | 'none'
 export type HealthTone = 'ok' | 'caution' | 'warn' | 'bad' | 'none'
@@ -10,11 +6,9 @@ export type HealthSummary = {
   req: number
   ok: number
   err: number
-  /** 0–100；无请求为 null */
   pct: number | null
   tone: HealthTone
   slots: SlotState[]
-  /** 有请求的格数 */
   active: number
 }
 

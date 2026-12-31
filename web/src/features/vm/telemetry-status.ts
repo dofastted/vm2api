@@ -32,13 +32,6 @@ export function cragStaleThresholdMs(
   return (intervalSec * 2 + 120) * 1000
 }
 
-/**
- * Classify a CRAG `launch_policy` observation into an unambiguous health state.
- * Idle slots (`pending_events === 0`, no error, no audit write error) stay verified
- * because CRAG does not emit empty heartbeat batches when there is zero traffic.
- * Priority: opt-out contradiction -> policy mismatch -> last_error -> audit_write_error ->
- * stalled backlog -> verified -> waiting / legacy_unverified.
- */
 export function classifyCragTelemetry(
   telemetry: CragTelemetryState,
   desired: boolean | null = null,
@@ -102,7 +95,6 @@ export function classifyCragTelemetry(
   return { kind: 'legacy_unverified' }
 }
 
-/** A saved switch is not the VM's acknowledgement or proof of a cleared queue. */
 export function telemetryPolicyConfirmed(
   telemetry: NativeTelemetry,
   enabled: boolean

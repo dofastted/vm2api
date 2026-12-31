@@ -21,7 +21,6 @@ import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import type { FleetDialogKind } from './fleet-dialogs'
 
-// 维护弹窗点开才下载；提交期间弹窗不能关闭，所以按钮不用再显示加载态。
 const FleetDialogs = lazy(() =>
   import('./fleet-dialogs').then((m) => ({ default: m.FleetDialogs }))
 )
@@ -72,7 +71,6 @@ export function FleetActions({
 } = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
-  // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
   const canManage = me.data?.role === 'admin'
   const [dialog, setDialog] = useState<FleetDialogKind | null>(null)
   const [opened, setOpened] = useState(false)

@@ -4,10 +4,8 @@ import { Input } from '@/components/ui/input'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import type { CragHostStatus } from './queries'
 
-/** 订单号形状，与授权服务对该列的 CHECK 一致。 */
 const validOrderId = (value: string) => /^[0-9a-zA-Z_-]{1,64}$/.test(value)
 
-/** 整机迁移归属凭证：原宿主机下任一订单号或 CRAGR1 兑换码。 */
 const validMigrationProof = (value: string) => {
   const trimmed = value.trim()
   return trimmed.startsWith('CRAGR1.')
@@ -15,7 +13,6 @@ const validMigrationProof = (value: string) => {
     : validOrderId(trimmed)
 }
 
-/** 64 位宿主机 ID 或 32 位 / 带连字符设备 UUID。 */
 const validHostOrUuid = (value: string) => {
   const trimmed = value.trim().toLowerCase()
   if (/^[a-f0-9]{64}$/.test(trimmed)) return true
@@ -94,7 +91,6 @@ export function CragDeviceIdentity({
             onClick={() => {
               void navigator.clipboard?.writeText(uuid).then(
                 () => setCopied(true),
-                // 复制失败不提示失败：标识本身带 select-all，手动选中照样能取。
                 () => {}
               )
             }}
@@ -103,7 +99,6 @@ export function CragDeviceIdentity({
           </Button>
         </>
       ) : null}
-      {/* 迁入不要求本机已有订阅：换机的常态恰恰是新机器还是空的。 */}
       <Button
         type='button'
         variant='ghost'

@@ -10,10 +10,6 @@ import { BlockLeave } from '@/components/block-leave'
 import { CreateVmForm, useCreateVmDraft } from '@/features/vm/create-vm-form'
 import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
-/**
- * 槽位页的快捷创建。完整的「创建 → 出口 → 账号 → 上线」在导入页；
- * 这里只建槽，可选创建后直接开机 / 分配出口。
- */
 export function CreateVmDialog({
   open,
   onOpenChange,
@@ -22,7 +18,6 @@ export function CreateVmDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 预选放在哪台机器（集群页「在这台机器上新建槽」）；空 = 本机。 */
   nodeId?: string
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
@@ -51,7 +46,6 @@ export function CreateVmDialog({
   )
 }
 
-// 每次打开都是新草稿：关闭即卸载，不残留上次的选择。
 export function CreateVmBody({
   nodeId,
   onDone,

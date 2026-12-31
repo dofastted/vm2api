@@ -5,16 +5,12 @@ import { degradationOnly, slotReason } from '@/features/vm/vm-brief-model'
 import { needsAttention, vmListState } from '@/features/vm/vm-rack-model'
 
 export type TodoLists = {
-  /** 不可用，且要人处理。 */
   todo: Vm[]
-  /** 受限，多数会自己恢复；先恢复的在前。 */
   waiting: Vm[]
-  /** 自己关掉的台数。 */
   manual: number
   normal: number
 }
 
-/** 待办页和底部导航的数量都从这里取。 */
 export function todoLists(vms: readonly Vm[]): TodoLists {
   const out: TodoLists = { todo: [], waiting: [], manual: 0, normal: 0 }
   for (const vm of vms) {
@@ -33,7 +29,6 @@ export function todoLists(vms: readonly Vm[]): TodoLists {
   return out
 }
 
-/** 「等待恢复」的一行：左边写原因，右边写什么时候好。 */
 export function waitingLine(
   vm: Vm,
   now: number

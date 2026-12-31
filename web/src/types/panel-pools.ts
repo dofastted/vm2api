@@ -83,7 +83,6 @@ export type SchedulerPoolMember = {
   member_order: number
   created_at?: string
   updated_at?: string
-  // Live node metadata / telemetry (populated by backend aggregation or client join)
   name?: string | null
   email?: string | null
   provider?: string | null
@@ -197,7 +196,6 @@ export type SchedulerPool = {
   members?: SchedulerPoolMember[]
   metrics?: SchedulerPoolMetrics
   bound_keys?: PoolBoundKeySummary[]
-  // Flat summary aliases (tolerant of backend variations)
   total_members?: number
   healthy_members?: number
   inflight?: number

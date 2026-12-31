@@ -364,7 +364,6 @@ describe('CRAGGemini one-click download and system install UI', () => {
       issue: null,
     })
 
-    // Two versions are newer; the newest is chosen without a click.
     const older = versions({
       supports_remote_releases: true,
       payload: payload('0.6.11'),
@@ -374,7 +373,6 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(updateButton(older)).toBeDefined()
     expect(updateButton(older)).not.toContain('disabled=""')
 
-    // Nothing is installed: the version can be installed, not updated to.
     const fresh = versions({
       supports_remote_releases: true,
       payload: payload(null),
@@ -396,7 +394,6 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(unsubscribed).toContain('订阅 CRAGGemini 后可以在这里选择版本')
     expect(updateButton(unsubscribed)).toContain('disabled=""')
 
-    // A host that only takes local packages is not offered downloads.
     expect(versions({ payload: payload('0.6.12') })).toContain(
       '没有可更新的版本'
     )

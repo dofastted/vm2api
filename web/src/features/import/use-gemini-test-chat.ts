@@ -84,7 +84,6 @@ export function useGeminiTestChat(resource: string) {
       setCancelError(null)
       publish(latest)
       try {
-        // Keep awaiting the start response on close so a late run ID can be cancelled.
         const payload: TestInput = {
           model: input.model,
           prompt: input.prompt,
@@ -134,7 +133,6 @@ export function useGeminiTestChat(resource: string) {
               publish({
                 ...snapshot,
                 model: input.model,
-                // Snapshots are cumulative. Keep partial text if a final failure omits it.
                 text: snapshot.text || latest.text,
                 usage: snapshot.usage ?? latest.usage,
               })
@@ -143,8 +141,6 @@ export function useGeminiTestChat(resource: string) {
             }
           } catch (error) {
             if (signal.aborted) continue
-            // Polling could fail while a paid upstream request is still running.
-            // Cancel before releasing the mutation lock or showing a retry action.
             if (!isApiError(error) || error.status !== 404) {
               try {
                 await cancel()

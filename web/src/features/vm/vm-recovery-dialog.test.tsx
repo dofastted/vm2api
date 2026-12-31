@@ -42,8 +42,6 @@ vi.mock('sonner', () => ({
   toast: { success: captured.success, error: captured.error },
 }))
 
-// Render the dialog body without a DOM portal; keep the recovery component and
-// React Query cache real so a partial post-recovery sample reaches its consumer.
 vi.mock('@/components/ui/dialog', () => {
   const Element = ({ children }: { children: ReactNode }) => (
     <div>{children}</div>
@@ -71,8 +69,6 @@ describe('recovery diagnosis rendering', () => {
         defaultOptions: { queries: { retry: false, staleTime: Infinity } },
       })
       const vm = { id: 'vm-a', platform: 'openai', status: 'running' } as Vm
-      // SlotRuntime::diagnose currently returns raw: { ok }. The recovery
-      // mutation writes that value to this shared diagnosis cache.
       client.setQueryData(['panel', 'vm', vm.id, 'diagnose'], diagnosis)
       try {
         const html = renderToStaticMarkup(

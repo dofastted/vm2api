@@ -21,11 +21,9 @@ export type DraftMessage = {
   theme: 'light' | 'dark'
   edit: boolean
   seq?: number
-  /** 父页能处理的扩展消息。旧编辑器不带这个字段，此时不显示对应控件。 */
   caps?: string[]
 }
 
-/** 画布声明的能力，也是判断父页能力时用的键。 */
 export const previewCaps = ['layout-1', 'reorder-1', 'product-1'] as const
 export type PreviewCap = (typeof previewCaps)[number]
 
@@ -46,8 +44,6 @@ export type PreviewEdit =
       field: 'name' | 'description'
       value: string
     }
-  // 角标文案走 edit 通道：父页的 crag-preview:layout 只认下面 PreviewLayout 的三个键，
-  // featured_label 由它的 crag-preview:edit 分支按 target:'layout' 处理。
   | { target: 'layout'; key: 'featured_label'; value: string }
 
 export type PreviewLayout =
@@ -55,7 +51,6 @@ export type PreviewLayout =
   | { key: 'orders_position'; value: 'below' | 'side' }
   | { key: 'featured_sku'; value: string | null }
 
-/** before 为 null 表示移到最后一个上架套餐之后。 */
 export type PreviewReorder = { sku: string; before: string | null }
 
 export type PreviewFocus =
@@ -133,12 +128,6 @@ function validCommerce(value: unknown): value is CommerceRules {
   )
 }
 
-/**
- * presentation 校验。`layout` 的内容只校验到「是对象」为止，具体取值交
- * normalizeLayout 逐字段兜底 —— 一个排版字段的取值错不该让整条草稿被丢弃。
- *
- * 顶层未知文案键仍整条拒绝，沿用既有协议强度，未在本次放宽。
- */
 function validPresentation(value: unknown): value is Presentation {
   return (
     record(value) &&

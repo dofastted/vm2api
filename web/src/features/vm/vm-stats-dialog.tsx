@@ -71,7 +71,6 @@ import {
   type StatsDayPoint,
 } from '@/features/vm/vm-stats-model'
 
-/** tokens 量级大，K / M / B 缩写比千分位好读。 */
 export function fmtTokens(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
@@ -109,7 +108,6 @@ const ACCENT = {
   },
 } as const
 
-/** 顶部四张渐变指标卡：大数字 + 一行口径说明。 */
 export function MetricCard({
   accent,
   icon,
@@ -147,7 +145,6 @@ export function MetricCard({
   )
 }
 
-/** 带彩色图标头的信息卡，行内左标签右数值。 */
 export function InfoCard({
   tone,
   icon,
@@ -249,7 +246,6 @@ function TrendTip({
   )
 }
 
-/** 双轴趋势：面积是费用（左轴），折线是请求数（右轴）。 */
 export function TrendChart({ points }: { points: StatsDayPoint[] }) {
   return (
     <div className='h-60'>
@@ -343,7 +339,6 @@ export function TrendChart({ points }: { points: StatsDayPoint[] }) {
   )
 }
 
-/** 环形图 + 右侧明细表：占比按请求数，表里同时给 tokens 与费用。 */
 export function DistributionChart({
   rows,
   empty,
@@ -436,7 +431,6 @@ export function DistributionChart({
   )
 }
 
-/** 入站路径分布：横向条比表格更容易一眼看出主次。 */
 export function EndpointBars({ rows }: { rows: VmUsageStatsRank[] }) {
   const max = Math.max(1, ...rows.map((r) => r.requests))
   if (!rows.length) {
@@ -476,9 +470,7 @@ export function EndpointBars({ rows }: { rows: VmUsageStatsRank[] }) {
 type WindowCell = {
   key: string
   label: string
-  /** 已用百分比 0–100；未探测为 null。 */
   pct: number | null
-  /** 起止或重置时刻。 */
   when: string
   cost: number
   requests: number | null
@@ -491,7 +483,6 @@ const periodTokens = (p: VmBillingPeriod) =>
   p.cache_read_tokens +
   p.cache_creation_tokens
 
-/** 窗口一格：标签 · 已用% / 占用条 / 起止或重置 / 花费 · 请求 · tokens。 */
 function WindowLine({ cell }: { cell: WindowCell }) {
   const { pct } = cell
   const nums = [
@@ -576,7 +567,6 @@ function closedCell(label: string, w: VmClosedWindow | null | undefined) {
   } satisfies WindowCell
 }
 
-/** 上个窗口靠后端在窗口翻转时归档，翻转前没有记录。 */
 function QuotaWindows({
   vm,
   accounts,
@@ -979,7 +969,6 @@ function StatsBody({
   )
 }
 
-/** 查看近 30 天用量的可视化面板。 */
 export function VmStatsDialog({
   vm,
   accounts,

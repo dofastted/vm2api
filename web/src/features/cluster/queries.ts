@@ -14,7 +14,6 @@ import { api } from '@/lib/api'
 
 export const CLUSTER_NODES_KEY = ['panel', 'cluster', 'nodes'] as const
 
-/** 节点存在非稳态（连接中/退避/安装/待探测）时 5s 轮询，全部稳态时退避到 20s。 */
 export const CLUSTER_NODES_ACTIVE_POLL_MS = 5000
 export const CLUSTER_NODES_STEADY_POLL_MS = 20_000
 
@@ -71,7 +70,6 @@ export function clusterNodesQueryOptions(
 
 export const CLUSTER_LOCAL_KEY = ['panel', 'cluster', 'local'] as const
 
-/** 服务端缓存 30s；`refresh` 强制重新观测（两次远端 exec）。 */
 export function clusterLocalQueryOptions() {
   return queryOptions({
     queryKey: CLUSTER_LOCAL_KEY,
@@ -136,10 +134,6 @@ export function updateClusterNode(
   })
 }
 
-/**
- * 放置预检。服务端是 POST（要实际 SSH 过去跑检查），但语义是只读观测，
- * 按 节点 + 内核 缓存成 query；不自动轮询，由调用方手动 refetch。
- */
 export function nodePreflightQueryOptions(
   nodeId: string,
   kernel: string,
@@ -166,7 +160,6 @@ export function nodePreflightQueryOptions(
   })
 }
 
-/** 构建中每 3s 轮询一次；done / failed / 无任务时停。 */
 export function slotImageJobQueryOptions(
   nodeId: string,
   kernel: string,

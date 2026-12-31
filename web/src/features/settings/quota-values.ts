@@ -9,5 +9,4 @@ export const DAILY_SESSION_STEPS: [number, string][] = [
   [200, '200'],
 ]
 
-/** 主会话、子代理和「老会话可超出」的最大值，与后端 capacity::session_limit_max 一致。 */
 export const sessionLimitMax = (openai: boolean) => (openai ? 256 : 20)

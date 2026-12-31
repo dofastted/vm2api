@@ -328,7 +328,6 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   expect(standaloneCardHtml).toContain('独立接入账号')
   expect(standaloneCardHtml).not.toContain('本账号请求链路')
 
-  // OAuth polling transitions strictly follow session.state (never pre-existing credential.ready).
   expect(resolveOAuthPollOutcome({ state: 'pending' })).toEqual({
     kind: 'pending',
   })
@@ -418,7 +417,6 @@ describe('official forwarding accounts', () => {
       deleteTriggers[0]?.onClick?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Empty value -> disabled & Enter/handleConfirm blocked
       const openHtml = renderSection()
       const emptyDialog =
         slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
@@ -432,7 +430,6 @@ describe('official forwarding accounts', () => {
         ?.onKeyDown?.(enterEvent())
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Wrong ID -> stays disabled & blocked
       slotFixture.inputs
         .find((i) => i.placeholder?.startsWith('gap-'))
         ?.onChange?.({ target: { value: 'wrong-id' } })
@@ -443,14 +440,12 @@ describe('official forwarding accounts', () => {
       wrongDialog?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Cancel clears input
       wrongDialog?.onOpenChange(false)
       renderSection()
       expect(
         slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
       ).toBe(false)
 
-      // Switching target opens with clean empty input
       slotFixture.buttonClicks
         .filter((b) => b.label === '删除账号')[1]
         ?.onClick?.()
@@ -462,7 +457,6 @@ describe('official forwarding accounts', () => {
         slotFixture.inputs.find((i) => i.placeholder?.startsWith('gap-'))?.value
       ).toBe('')
 
-      // Matching ID (with whitespace) enables confirm & triggers DELETE via Enter and handleConfirm
       slotFixture.inputs
         .find((i) => i.placeholder?.startsWith('gap-'))
         ?.onChange?.({ target: { value: ' gap-standalone-2 ' } })
@@ -478,7 +472,6 @@ describe('official forwarding accounts', () => {
         { method: 'DELETE' }
       )
 
-      // During isLoading, confirm button inside dialog is disabled and Enter/confirm ignored
       slotFixture.pendingPredicate = (opts) =>
         String(opts.mutationFn).includes('DELETE')
       apiSpy.mockClear()
@@ -499,7 +492,6 @@ describe('official forwarding accounts', () => {
         ?.onKeyDown?.(enterEvent())
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Success callback closes dialog and clears input
       slotFixture.pendingPredicate = null
       const delMut = slotFixture.mutations.find((m) =>
         String(m.options.mutationFn).includes('DELETE')
@@ -646,7 +638,6 @@ describe('official forwarding accounts', () => {
     const onRegularReauth = vi.fn()
 
     try {
-      // 1) Unconfigured Google AI Plan OAuth client: button disabled, clear notice, no 400 request
       slotFixture.googleAiPlanStatus = {
         ok: true,
         runtime: 'rust',
@@ -698,7 +689,6 @@ describe('official forwarding accounts', () => {
       regularBtn?.onClick?.()
       expect(onRegularReauth).toHaveBeenCalledTimes(1)
 
-      // 2) Configured Google AI Plan OAuth client: normal flow works without warning
       slotFixture.googleAiPlanStatus = {
         ok: true,
         runtime: 'rust',

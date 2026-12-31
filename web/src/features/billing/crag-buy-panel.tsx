@@ -22,14 +22,8 @@ import {
 } from './crag-layout'
 import { StoreFold, StoreSegment, type FoldId } from './crag-store-view'
 
-/*
- * 选购面板：左边选方案，右边应付金额，下面折叠计价明细。
- * 正式页传服务端报价，画布传草稿估价；排版与文案只在这里写一次。
- */
-
 export type SpecialSku = 'custom' | 'access_pass' | 'renewal'
 
-/** none=目录没开；needed=要一起开通；owned=本机已有。 */
 export type PassState = 'none' | 'checking' | 'error' | 'needed' | 'owned'
 
 export type Bill = {
@@ -47,7 +41,6 @@ type QuoteAmounts = {
   access_pass_amount_minor?: number
 }
 
-/** 画布的可编辑插槽。正式页不传，对应位置就是纯文本。 */
 export type PlanEditor = {
   name: (plan: DraftPlan) => ReactNode
   description: (plan: DraftPlan) => ReactNode
@@ -69,7 +62,6 @@ const slotCount = (limit: DraftPlan['slot_limit']) =>
 const monthsText = (months: number) =>
   months % 12 === 0 ? `${months / 12} 年` : `${months} 个月`
 
-/** 草稿里 0 或负数表示还没填，不能显示成 ¥0。 */
 const priced = (amount: number | null) =>
   amount != null && amount > 0 ? amount : null
 
@@ -80,7 +72,6 @@ export function planName(plan: DraftPlan) {
   )
 }
 
-/** 默认选中：推荐套餐优先，其次第一个有货的。两边用同一条规则。 */
 export function defaultSku(
   plans: readonly DraftPlan[],
   customEnabled: boolean,
@@ -98,7 +89,6 @@ export function defaultSku(
   )
 }
 
-/** 账单行。有服务端报价就以报价为准，否则按目录价估算。 */
 export function buildBill({
   sku,
   plans,
@@ -167,7 +157,6 @@ export function buildBill({
       note: `送 ${pass.bonus_slots} 个槽位 ${pass.bonus_days} 天，只需开通一次`,
       amount: quote?.access_pass_amount_minor ?? pass.amount_minor,
     })
-  // 核价后槽位那一行也以服务端为准，避免逐项金额和应付对不上。
   if (quote && lines[0] && lines[0].key !== 'access_pass')
     lines[0].amount =
       quote.subtotal_minor -
@@ -273,7 +262,6 @@ export function BuyPanel({
   editor,
 }: {
   copy: (key: CopyKey) => ReactNode
-  /** 只含上架的套餐，按目录顺序。 */
   plans: readonly DraftPlan[]
   rules?: CommerceRules | null
   layout: ResolvedLayout
@@ -293,7 +281,6 @@ export function BuyPanel({
     onMonthsBlur?: () => void
   }
   bill: Bill
-  /** false 时金额只是参考价，还没有服务端报价。 */
   quoted?: boolean
   status?: ReactNode
   coupon?: ReactNode
@@ -310,7 +297,6 @@ export function BuyPanel({
   detailOpen: boolean
   onToggle: (id: FoldId) => void
   detailExtra?: ReactNode
-  /** 画布专用：正在编辑的下架套餐。 */
   hiddenPlan?: DraftPlan
   side?: ReactNode
   editor?: PlanEditor
@@ -318,7 +304,6 @@ export function BuyPanel({
   const id = useId()
   const customEnabled = !!rules && rules.custom_enabled !== false
   const policy = rules?.access_pass?.enabled ? rules.access_pass : undefined
-  // 目录刷新后原来选的方式可能已经关闭，此时回到套餐列表重新选。
   const mode: 'plan' | SpecialSku =
     (sku === 'custom' && customEnabled) ||
     (sku === 'access_pass' && policy) ||
@@ -893,7 +878,6 @@ function PassSection({
   )
 }
 
-/** 优惠码：默认只有一行入口；填过或有提示时保持展开，不把原因藏起来。 */
 export function CouponRow({
   open,
   value,

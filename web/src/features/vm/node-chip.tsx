@@ -4,11 +4,6 @@ import { cn } from '@/lib/utils'
 import { meQueryOptions } from '@/features/auth/queries'
 import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 
-/**
- * 槽位所在服务器：本机写 `local`，节点写标签。
- * 节点列表只有 admin / super 可读；其余角色或未加载完时直接显示 node_id。
- * 不挂轮询：列表每行一个实例，靠共享缓存拿标签，避免 N 个定时器。
- */
 export function NodeChip({
   nodeId,
   className,

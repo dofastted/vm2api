@@ -414,8 +414,6 @@ function extractOptionalAuthMeta(
         tosAccepted = raw
       }
     }
-    // AGY >= 1.5.2x unified consumer marker (#4392); only an explicit boolean counts, so a
-    // missing key stays missing instead of being inferred downstream.
     if (unified === undefined) {
       const raw = src.unified !== undefined ? src.unified : src.isUnified
       if (typeof raw === 'boolean') {
@@ -632,14 +630,12 @@ function tryParseSingleObject(
   index?: number,
   inherited?: InheritedAccountContext
 ): ParsedGeminiAccount | null {
-  // 1. sub2api single account object: `{ platform, type, credentials: { ... } }`
   if (isRecord(doc.credentials)) {
     const platform = normalizedTag(doc.platform)
     if (platform && !GEMINI_PLATFORMS.has(platform)) return null
     return parseSub2apiAccount(doc, index, inherited)
   }
 
-  // Reject explicitly non-Gemini providers (e.g. CPA claude / codex / kimi / xai)
   const typeTag = normalizedTag(doc.type)
   if (typeTag && NON_GEMINI_PROVIDERS.has(typeTag)) {
     return null
@@ -661,7 +657,6 @@ function tryParseSingleObject(
       doc.project_id ?? doc.projectId ?? doc.cloudaicompanionProject
     ) || inherited?.project_id
 
-  // 2. Nested `token` shape: Antigravity Tools, official agy token, or CPA Gemini CLI
   if (isRecord(doc.token)) {
     const tokenObj = doc.token
     const rt = extractRefreshToken(tokenObj, doc)
@@ -732,9 +727,6 @@ function tryParseSingleObject(
     }
   }
 
-  // 3. Flat shape: Antigravity Manager / Antigravity2API (`{ email, refresh_token }`),
-  // schema_version 2 accounts (`{ email, refresh_token, oauth_client_key, is_gcp_tos, project_id }`),
-  // opencode-antigravity-auth (`{ refreshToken }`), CPA Antigravity / Gemini top-level
   const rt = extractRefreshToken(doc)
   const accessToken = extractAccessToken(doc)
   const expiryTimestamp = extractExpirySeconds(doc)
@@ -818,12 +810,10 @@ function looksLikeAccountNode(doc: Record<string, unknown>): boolean {
 const API_KEY_RETIRED_MESSAGE =
   'Gemini API Key 环境已下线，请改用 API 渠道（协议选 Gemini）。'
 
-/** An account that only has a Gemini API key; those can no longer be imported. */
 function isApiKeyAccount(node: Record<string, unknown>): boolean {
   const creds = isRecord(node.credentials) ? node.credentials : node
   const hasKey = ['api_key', 'apiKey'].some((key) => cleanText(creds[key], 512))
   if (!hasKey) return false
-  // A container that also holds account lists is still walked.
   if (
     creds === node &&
     Object.values(node).some((v) => v && typeof v === 'object')
@@ -954,8 +944,6 @@ function collectFromNode(
     return
   }
 
-  // Recurse into nested containers (`accounts`, `tokens`, `data.accounts`, arbitrary object maps/arrays),
-  // preserving outer email/name/project_id/oauth_client_key/is_gcp_tos metadata.
   const nextInherited = mergeInheritedContext(inherited, node)
   let recursed = false
   for (const child of Object.values(node)) {
@@ -1007,7 +995,6 @@ export function parseGeminiAccountImportData(
     if (isVmPackageRecord(data)) {
       throw new Error(VM_PACKAGE_IMPORT_ERROR)
     }
-    // Explicit top-level single-account provider errors for clear user feedback
     const bundle =
       isRecord(data.data) &&
       (Array.isArray(data.data.accounts) || Array.isArray(data.data.tokens))
@@ -1093,9 +1080,7 @@ export function parseGeminiAccountImportText(
   if (jsonValid) {
     return parseGeminiAccountImportData(parsed)
   }
-  // Reject vm2api-vm-package text (e.g. NDJSON or truncated JSON) before bare-token regex fallback
   assertNotVmPackageText(trimmed)
-  // Fallback aligned with Antigravity2API: extract bare `1//...` refresh tokens from plain text
   const tokens = extractBareRefreshTokens(trimmed)
   if (tokens.length > 0) {
     return {

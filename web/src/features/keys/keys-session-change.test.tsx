@@ -166,7 +166,6 @@ function installBrowser() {
   return values
 }
 
-/** KeysPage 的第一个 useState：编辑窗口。 */
 const CREATING = { seq: 1, open: true, item: null, image: false, name: '' }
 
 function makeDraft(name = 'Prod Key'): KeyDraft {
@@ -218,22 +217,18 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     }
 
     renderPage()
-    // Open create dialog (index 0 in KeysPage useState is createOpen)
     harness.hooks!.values[0] = CREATING
-    // 窗口按需加载，等它加载完再断言。
     await vi.waitFor(() => {
       renderPage()
       expect(harness.createDialogProps?.open).toBe(true)
     })
 
-    // Submit create mutation (0th useMutation in KeysPage is `create`)
     const createMutation = harness.mutations[0]
     expect(createMutation).toBeDefined()
     const inflight = createMutation.run(makeDraft('Prod Key'))
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
-    // Another tab logs in as the SAME account and rotates localStorage token.
     storage.set(LS_TOKEN, 'token-b')
     storage.set(LS_USER, 'alice')
 
@@ -263,7 +258,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
   it('reveals the created key normally when same account rotates token even if stored username is missing on one side', async () => {
     const storage = installBrowser()
-    // Simulate missing stored username on initial tab (e.g. token-only session)
     setSession('token-a')
     storage.delete(LS_USER)
 
@@ -293,7 +287,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
     renderPage()
     harness.hooks!.values[0] = CREATING
-    // 窗口按需加载，等它加载完再断言。
     await vi.waitFor(() => {
       renderPage()
       expect(harness.createDialogProps?.open).toBe(true)
@@ -304,7 +297,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
-    // Another tab re-logs in as the same account and writes both token and username.
     storage.set(LS_TOKEN, 'token-b')
     storage.set(LS_USER, 'alice')
 
@@ -365,8 +357,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    // Subscribe a real active QueryObserver so KeysPage's invalidateQueries
-    // drives an actual refetch without any test-initiated fetchQuery call.
     const observer = new QueryObserver(qc, apiKeysQueryOptions())
     const unsubscribe = observer.subscribe(() => undefined)
     try {
@@ -392,7 +382,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
       renderPage()
       harness.hooks!.values[0] = CREATING
-      // 窗口按需加载，等它加载完再断言。
       await vi.waitFor(() => {
         renderPage()
         expect(harness.createDialogProps?.open).toBe(true)
@@ -411,7 +400,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
         ).toHaveLength(1)
       )
 
-      // Another tab switches to a different account (bob) while POST is in flight.
       storage.set(LS_TOKEN, 'token-b')
       storage.set(LS_USER, 'bob')
 
@@ -427,7 +415,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
       )
       await inflight
 
-      // Application's invalidateQueries must drive the refetch with the new token.
       const postCalls = fetchMock.mock.calls.filter(
         ([u, init]) =>
           String(u).includes('/api/panel/api-keys') &&
@@ -445,7 +432,6 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
         'Authorization'
       )
 
-      // Independent assertions preserved: single POST & app-driven list refresh with new token.
       expect(postCalls).toHaveLength(1)
       expect(getCalls).toHaveLength(2)
       expect(initialGetAuth).toBe('Bearer token-a')

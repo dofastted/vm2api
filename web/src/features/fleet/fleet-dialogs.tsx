@@ -90,7 +90,6 @@ export function FleetDialogs({
       onClose()
     },
     onError: (error: Error) => {
-      // 部分槽失败时网关回 400，正文仍是逐槽报告。
       const report = syncReportFromError(error)
       toast.error(
         report ? `kernel 重装 ${syncReportSummary(report)}` : error.message

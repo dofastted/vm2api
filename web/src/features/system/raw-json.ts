@@ -1,12 +1,10 @@
 import type { PersonaPreset } from '@/types/panel-routing'
 import type { SystemPreviewBlock } from '@/lib/persona-template'
 
-/** 0注入模式禁用 JSON 原始内容加载与展示。 */
 export function canShowRawJson(mode: string): boolean {
   return mode !== 'zero'
 }
 
-/** 根据当前模式计算最终展开态：切入 0注入或切换档位时立刻收起。 */
 export function resolveRawJsonOpen(
   openForMode: string | null,
   currentMode: string
@@ -14,7 +12,6 @@ export function resolveRawJsonOpen(
   return canShowRawJson(currentMode) && openForMode === currentMode
 }
 
-/** 仅在用户显式点击「加载 JSON 原始内容」时惰性构造出站 JSON 预览。 */
 export function buildAnthropicRawJsonPayload(
   preset: PersonaPreset,
   rendered: readonly SystemPreviewBlock[]

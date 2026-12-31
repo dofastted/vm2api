@@ -1,4 +1,3 @@
-/** Keep existing allowlists usable after canonicalizing dotted ids. */
 export function canonicalAllowedModelId(id: string) {
   return String(id)
     .trim()
@@ -8,7 +7,6 @@ export function canonicalAllowedModelId(id: string) {
     .replace(/^claude-sonnet-5[.-]6(?=-|$)/i, 'claude-sonnet-5-6')
 }
 
-/** Match dated aliases without treating a point release as its parent model. */
 export function matchesAllowedModel(modelId: string, entry: string) {
   const model = canonicalAllowedModelId(modelId).toLowerCase()
   const allowed = canonicalAllowedModelId(entry).toLowerCase()

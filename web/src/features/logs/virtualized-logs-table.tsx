@@ -113,7 +113,6 @@ type LiveTickListener = () => void
 const liveTickListeners = new Set<LiveTickListener>()
 let liveTickInterval: number | null = null
 
-// 单一 1s 心跳仅在存在在飞请求行时启动；无在飞请求时零定时器开销。
 function subscribeToLiveTick(listener: LiveTickListener): () => void {
   liveTickListeners.add(listener)
   if (liveTickInterval == null && typeof window !== 'undefined') {
@@ -828,7 +827,6 @@ const LogRow = memo(function LogRow({
   )
 })
 
-/** 手机端（<md）紧凑 3 行日志卡片行，复用同一虚拟列表数据源与点击详情回调。 */
 const MobileLogRow = memo(function MobileLogRow({
   row,
   hidden,
@@ -917,7 +915,6 @@ const MobileLogRow = memo(function MobileLogRow({
           ) : null}
         </div>
         {hidden('provider') ? null : (
-          // 单个编号只有悬停说明，点它要落到整行上；重试多次的按钮照常能点。
           <div className='pointer-events-none relative z-10 max-w-[42%] shrink-0 overflow-hidden **:data-[slot=popover-trigger]:pointer-events-auto'>
             <ProviderCell
               row={row}
@@ -992,16 +989,11 @@ export type LiveAnimationBus = {
 
 const LIVE_ANNOUNCEMENT_THROTTLE_MS = 5000
 
-/** 换掉手机上的默认卡片行；高度按行给，展开的那行可以更高。 */
 export type LogCard = {
   height: (row: UsageLogRow) => number
   render: (row: UsageLogRow, timeMode: 'relative' | 'absolute') => ReactNode
 }
 
-/**
- * 键集游标的无限虚拟列表（hub `VirtualizedLogsTable`）。
- * 轮询只在列表停在顶部附近时进行：往下翻时重拉所有已加载页既慢又会打乱阅读。
- */
 export function VirtualizedLogsTable({
   filters,
   autoRefreshEnabled,
@@ -1060,7 +1052,6 @@ export function VirtualizedLogsTable({
   liveAnimationBus?: LiveAnimationBus
   onClearFilters?: () => void
   card?: LogCard
-  /** 只看进行中。后端没有这个条件；进行中的请求都并在第一页，不用往后翻。 */
   inFlightOnly?: boolean
 }) {
   const isMobile = useIsMobile()
@@ -1068,8 +1059,6 @@ export function VirtualizedLogsTable({
   const rowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
   const tableRootRef = useRef<HTMLDivElement>(null)
   const scrolledDownRef = useRef(false)
-  // 周期 GET 仅在明确处于轮询降级（liveStatus === 'polling'）或未启用 SSE（liveStatus === undefined）时开启；
-  // SSE 建连/重连/握手重试期间（reconnecting/live/paused）一律隔离轮询。
   const pollingFallback =
     livePollingFallback ??
     (!liveActive && (liveStatus === undefined || liveStatus === 'polling'))
@@ -1208,7 +1197,6 @@ export function VirtualizedLogsTable({
   const pageCount = pages?.length ?? 0
   const lastPageEmpty =
     !!pages?.length && pages[pages.length - 1].logs.length === 0
-  // 翻页失败时 TanStack 保留上一页的游标，须等用户刷新或切换筛选后再翻页。
   const canAutoFetch = Boolean(
     hasNextPage &&
     !isFetchNextPageError &&
@@ -1273,7 +1261,6 @@ export function VirtualizedLogsTable({
     }
   }, [isMobile, rowHeight, card, clearLiveShifting])
 
-  // 实时新行/终态转换动效通过 DOM 属性直接写入，不走 React state，避免整表重渲。
   useEffect(() => {
     if (!liveAnimationBus) return
     const activeCleanups = new Map<HTMLElement, () => void>()
@@ -1310,7 +1297,6 @@ export function VirtualizedLogsTable({
           if (!kind) return
           activeCleanups.get(el)?.()
           delete el.dataset.liveEnter
-          // 触发一次属性写入以支持同键连续过渡（例如 enter -> settle）。
           el.dataset.liveEnter = kind
 
           let cleaned = false
@@ -1327,7 +1313,6 @@ export function VirtualizedLogsTable({
             }
           }
           const onAnimationEnd = (event: AnimationEvent) => {
-            // 仅响应外层 ::after 的 logs-live-flash 结束事件，忽略内层 160ms logs-live-enter 冒泡。
             if (event.animationName !== 'logs-live-flash') return
             clearAttr()
           }
@@ -1348,7 +1333,6 @@ export function VirtualizedLogsTable({
     }
   }, [liveAnimationBus, parentRef, clearLiveShifting])
 
-  // 屏幕阅读器播报「N 条新日志」计数，节流到 >=5s 一次。
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
   const lastAnnouncementAtRef = useRef(0)
   useEffect(() => {
@@ -1373,8 +1357,6 @@ export function VirtualizedLogsTable({
     return () => clearTimeout(timer)
   }, [livePendingCount])
 
-  // 后端在屏蔽类 / 错误类的 JS 后过滤扫到上限时会回一页空数据但 hasMore=true：
-  // 这时虚拟列表里没有新行可触发「接近末尾」，需要主动接着拉。
   useEffect(() => {
     if (canAutoFetch && lastPageEmpty && !isFetchingNextPage)
       void fetchNextPage()
@@ -1392,8 +1374,6 @@ export function VirtualizedLogsTable({
   const queryKeyRef = useRef(batchQueryOptions.queryKey)
   queryKeyRef.current = batchQueryOptions.queryKey
 
-  // 已加载多页（pages.length > 1）但用户滚回顶部时，仅后台静默拉取第 1 页并原地合并，
-  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。仅在明确轮询降级时运行。
   useEffect(() => {
     if (
       !queryClient ||
@@ -1428,7 +1408,6 @@ export function VirtualizedLogsTable({
       const targetKey = queryKeyRef.current
       void fetchUsageLogsPage(filtersRef.current, null)
         .then((freshFirstPage) => {
-          // 已经发出的首页轮询也不能用 setQueryData 清掉翻页错误。
           if (
             cancelled ||
             queryClient.getQueryState(targetKey)?.status === 'error'
@@ -1875,7 +1854,6 @@ export function VirtualizedLogsTable({
             aria-colcount={isMobile ? undefined : visibleCols.length}
             className='flex h-full flex-col'
           >
-            {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
             {isMobile ? null : (
               <div
                 data-logs-header=''

@@ -32,7 +32,6 @@ const LazyDockerTab = lazy(() =>
 
 export type SshPanelTab = 'terminal' | 'docker' | 'link'
 
-/** 弹出式节点面板：终端 / Docker / 连接。`node` 跟着节点列表轮询刷新；`tab` 是打开时停在哪一页。 */
 export function SshPanel({
   node,
   nodes,

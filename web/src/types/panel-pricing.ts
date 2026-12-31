@@ -1,4 +1,3 @@
-/** USD per 1M tokens unless noted. */
 export type Price = {
   input: number
   output: number
@@ -22,7 +21,6 @@ export type Price = {
     image_output?: number
     image_request?: number
   }
-  /** GPT Image: image-token rates; the base fields price the text tokens. */
   image?: { input: number; output: number; cache_read: number }
 }
 

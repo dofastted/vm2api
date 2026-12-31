@@ -1,4 +1,3 @@
-/** 测试、获取模型失败的原因。认不出的归到 other，原样显示后端的话。 */
 export type FailKind =
   | 'bad_key'
   | 'unreachable'
@@ -14,7 +13,6 @@ export type FailKind =
 export type Failure = { kind: FailKind; raw: string; status?: number }
 
 type FailText = {
-  /** 状态标签。 */
   short: string
   title: string
   why: (host: string) => string
@@ -88,7 +86,6 @@ export const FAILS: Record<FailKind, FailText> = {
   },
 }
 
-/** 只是等一等或补一项就好的，不用红色。 */
 export const SOFT_FAILS: FailKind[] = ['no_models', 'limit', 'syncing']
 
 const CODES: Record<string, FailKind> = {
@@ -97,7 +94,6 @@ const CODES: Record<string, FailKind> = {
   invalid_proxy_url: 'proxy_bad',
 }
 
-/** 面板自己的限速，请求还没发给上游，不能说成上游的问题。 */
 export const PANEL_LIMIT = 'gateway_rate_limit'
 
 const TEXTS: [RegExp, FailKind][] = [
@@ -122,10 +118,6 @@ const TEXTS: [RegExp, FailKind][] = [
   ],
 ]
 
-/**
- * 获取模型时上游的 401 会被面板改成 500，只剩文字可认；测试接口则保留上游状态码。
- * 状态码和文字都认不出时不猜，原样给用户看。
- */
 export function classifyFailure(input: {
   status?: number
   code?: string
@@ -153,11 +145,9 @@ export function classifyFailure(input: {
   return done('other')
 }
 
-/** 后端的话有的带句号有的不带，后面还要接着写时补齐，不重复。 */
 export const sentence = (text: string) =>
   /[。.！!？?]$/.test(text) ? text : `${text}。`
 
-/** 日常页写在出错那一行：先说原因，再说下一步。 */
 export function rowReason(
   kind: FailKind,
   opts: { raw?: string; relay?: boolean }

@@ -34,16 +34,13 @@ import {
 } from './vm-brief-model'
 import type { VmListState } from './vm-rack-model'
 
-/** 抽屉打开后要停在哪一段。 */
 export type SlotSection = 'load' | 'actions'
 export type OpenSlot = (vm: Vm, section?: SlotSection) => void
 
-/** 状态标记：颜色之外再用形状区分，旁边必须有文字。 */
 export function StateMark({ state }: { state: VmListState }) {
   return <i aria-hidden className={`ve-mk ${state}`} />
 }
 
-/** 成功率的文字颜色：95% 以上不着色，免得一屏都像在报警。 */
 export const RATE_FG: Record<HealthTone, string> = {
   ok: '',
   caution: '',
@@ -52,7 +49,6 @@ export const RATE_FG: Record<HealthTone, string> = {
   none: 'text-[color:var(--text-tertiary)]',
 }
 
-/** 套餐徽章。等级是分类，用淡底，颜色留给状态。 */
 export function TierBadge({ vm }: { vm: Vm }) {
   const plan = slotGeminiPlanLabel(vm)
   const byKey = vm.gemini
@@ -74,7 +70,6 @@ export function TierBadge({ vm }: { vm: Vm }) {
   )
 }
 
-/** 状态旁边的推理内核。 */
 export function KernelTag({ vm }: { vm: Vm }) {
   const { label, title } = slotKernel(vm)
   return (
@@ -84,10 +79,6 @@ export function KernelTag({ vm }: { vm: Vm }) {
   )
 }
 
-/**
- * 剩余额度条，颜色按实际用量分四档；`left` 为 null 时画虚线槽，不冒充 0% 或 100%。
- * `week` 是七日条：按天分成七格，`timeLeft` 处的竖线是窗口剩余时间。
- */
 export function LeftTrack({
   left,
   week = false,
@@ -112,7 +103,6 @@ export function LeftTrack({
   )
 }
 
-/** 额度条颜色的图例。 */
 export function UsageLegend() {
   return (
     <div className='ve-lg' aria-label='额度条颜色'>
@@ -153,7 +143,6 @@ function QuotaMeter({ item, now }: { item: QuotaReading; now: number }) {
   )
 }
 
-/** 一台槽的剩余额度。Fable 周额度放在抽屉和详细表里，这里只留主窗口。 */
 export function QuotaSummary({ vm, now }: { vm: Vm; now: number }) {
   const quota = slotQuota(vm, now)
   if (quota.kind === 'text') {
@@ -183,7 +172,6 @@ export function QuotaSummary({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-/** 读数时效独立于可用状态，余额为零或上游限流时也要标明过期。 */
 export function CodexBalance({ vm, now }: { vm: Vm; now: number }) {
   const { balanceText, fetchedAtMs, agoText } = describeCodexCredits(vm, now)
   const stale = codexCreditSnapshot(vm) && !codexCreditsFresh(fetchedAtMs, now)
@@ -226,7 +214,6 @@ export function CodexCreditSummary({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-/** 请求健康微柱：柱高是请求量（开方），颜色是错误率档位；没有请求只留底线刻度。 */
 export function HealthPulse({
   raw,
   length = 48,
@@ -266,7 +253,6 @@ export function HealthPulse({
   )
 }
 
-/** 这台槽眼下最该做的一步。`switch` 由调用方放调度开关，不进这里。 */
 export function SlotActionButton({
   vm,
   action,

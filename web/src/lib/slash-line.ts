@@ -1,16 +1,5 @@
-/**
- * 终端内快捷指令的行规程。shell 自己管行编辑，面板只在「shell 行为空」时
- * 截住开头的 `/`：缓冲仍是某条指令的前缀就本地回显，一旦不是（如
- * `/usr/bin/id`），擦掉本地回显、把已输入内容原样交给 shell。
- *
- * `clean` 是保守估计：只有回车 / Ctrl-C / Ctrl-U 之后才算空行；方向键、
- * 退格到空等一律视为不空，宁可不拦也不吞 shell 的输入。
- */
-
 export type SlashLine = {
-  /** shell 当前行是否为空（面板侧估计）。 */
   clean: boolean
-  /** 正在本地编辑的指令；null = 未拦截。 */
   buf: string | null
 }
 
@@ -21,7 +10,6 @@ export type SlashAction =
 
 export const SLASH_IDLE: SlashLine = { clean: true, buf: null }
 
-/** 光标回退 n 格并清到行尾：擦掉本地回显。 */
 export function eraseEcho(n: number): string {
   return n > 0 ? `${'\b'.repeat(n)}\x1b[K` : ''
 }
@@ -47,10 +35,6 @@ function handOff(buf: string, data: string) {
   }
 }
 
-/**
- * @param intercept 允许拦截：普通缓冲区（vim / less 等全屏程序在 alternate
- *   缓冲区里，`/` 是它们的搜索键）且确有指令。
- */
 export function slashInput(
   line: SlashLine,
   data: string,

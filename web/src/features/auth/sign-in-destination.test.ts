@@ -21,7 +21,6 @@ describe('usableRedirect', () => {
     expect(usableRedirect('/login?redirect=%2Fkeys')).toBeNull()
     expect(usableRedirect('/welcome')).toBeNull()
     expect(usableRedirect('/welcome?setup=true')).toBeNull()
-    // The check is a word boundary, kept exactly as it was: a hyphen ends the word, letters do not.
     expect(usableRedirect('/welcome-pack')).toBeNull()
     expect(usableRedirect('/welcomes')).toBe('/welcomes')
     expect(usableRedirect('/loginx')).toBe('/loginx')
@@ -34,7 +33,6 @@ describe('resolveSignInDestination', () => {
     await expect(
       resolveSignInDestination('/keys', needsWelcome)
     ).resolves.toEqual({ kind: 'redirect', href: '/keys' })
-    // The bug: the onboarding request used to run first and send the user to /welcome, losing the link.
     expect(needsWelcome).not.toHaveBeenCalled()
   })
 

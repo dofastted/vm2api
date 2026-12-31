@@ -47,9 +47,6 @@ export function ProxyChip({
     subscribed: !perms,
   })
   const refresh = useRefreshProxies()
-  // 点击芯片 = 探测这个槽位自己的出口：SOCKS5 走代理，local 走它所在 VPS 那条本地代理
-  // （集群槽经节点本机出网），返回真实的出口 IP 与地理。接口只对 admin 开放；
-  // 未绑定或被策略封禁的槽位没有可测的出口。
   const canProbe =
     !vm.gemini &&
     (perms?.admin ?? me.data?.role === 'admin') &&
@@ -61,7 +58,6 @@ export function ProxyChip({
       api(`/api/panel/vms/${encodeURIComponent(vm.id)}/exit-probe`, {
         method: 'POST',
       }) as Promise<{
-        // api() 已拆掉 { ok, data } 外壳。
         proxy_id?: string
         geo?: ProxyGeo | null
       }>,
@@ -69,8 +65,6 @@ export function ProxyChip({
       const geo = res?.geo
       const ip = geo?.ip?.trim()
       if (!geo || geo.error || !ip) {
-        // A successful connectivity check does not imply a fresh exit IP.
-        // Only show a previous reading when it belongs to this exact binding.
         const cached = vm.proxy?.geo
         if (
           !nodeLocal &&
@@ -96,7 +90,6 @@ export function ProxyChip({
         `出口 ${ip}${where ? ` · ${where}` : ''}${geo.isp ? ` · ${geo.isp}` : ''}`,
         { id: toastId }
       )
-      // 本地代理的结果写回那台 VPS 的代理行，代理池页同步刷新。
       void refresh()
     },
     onError: (error: Error, _vars, toastId) =>
@@ -169,7 +162,6 @@ export function ProxyChip({
             </span>
           ) : null}
           {compact && !blocked && vm.proxy && proxyIsLocal(vm.proxy) ? (
-            // local 出口只有一条共用记录：必须写明是哪台 VPS 的本机出口。
             <span className='truncate text-[11px]'>{host}</span>
           ) : null}
           {lat != null ? (

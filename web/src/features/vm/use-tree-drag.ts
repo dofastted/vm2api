@@ -6,21 +6,13 @@ import {
 } from 'react'
 import type { TreeMove } from './vm-tree-model'
 
-/** 移动超过这么多像素才算拖动，否则还是点击。 */
 const THRESHOLD = 6
-/** 离屏幕上下边这么近时自动滚动。 */
 const EDGE = 72
-/** 这些控件上按下不开始拖动。 */
 const CONTROLS =
   'a, input, [role="switch"], [role="checkbox"], [data-slot-action], [aria-haspopup]'
 
 type Drop = Pick<TreeMove, 'to' | 'side'>
 
-/**
- * 方格和分支的拖动排序。用指针事件而不是 HTML5 拖放，触屏也能用：鼠标按住整块就能拖，
- * 触屏只认拖动柄，其余地方留给滚动。可拖的元素标 `data-drag-kind`、`data-drag-id`、
- * `data-drag-group`，只能落在同类同组的元素上。
- */
 export function useTreeDrag(onMove: (move: TreeMove) => void) {
   const [drag, setDrag] = useState<{
     kind: TreeMove['kind']
@@ -37,7 +29,6 @@ export function useTreeDrag(onMove: (move: TreeMove) => void) {
     const grip = target.closest('[data-drag-grip]')
     if (!grip && (e.pointerType !== 'mouse' || target.closest(CONTROLS))) return
     const kind = source.dataset.dragKind as TreeMove['kind']
-    // 分支只能从标题那一行拖，方格之间的空白不算。
     if (kind === 'branch' && !target.closest('header')) return
     stop.current?.()
     const from = source.dataset.dragId ?? ''

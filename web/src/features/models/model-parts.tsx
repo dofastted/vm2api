@@ -89,7 +89,6 @@ export function Metric({
   )
 }
 
-/** Shared card price summary across Anthropic, OpenAI, Google, and API channels. */
 export function PriceSummary({
   price,
   source,
@@ -151,7 +150,6 @@ export function PriceSummary({
   )
 }
 
-/** Shared dialog price breakdown with unified labels and field order. */
 export function PriceFactsPanel({
   price,
   source,

@@ -52,11 +52,6 @@ export function systemPromptSaveToast(
   return `已保存 · Anthropic · ${label}`
 }
 
-/**
- * 系统提示词页保存体：只发 `compatibility` 里改过的键。PUT /routing 按段合并、
- * compatibility 内再浅合并，整份回写会把别处（设置页、其它标签）改过的值回滚。
- * 仅切换 Google 回包遮罩时跳过内核同步字段，其他保存照旧携带 persona_preset / persona_inject。
- */
 export function compatibilityPatch(
   draft: Compat,
   server: Compat | undefined
@@ -96,8 +91,6 @@ export function compatibilityPatch(
   if (
     Object.prototype.hasOwnProperty.call(draft, 'craggemini_system_prompt_tag')
   ) {
-    // Send the normalized bare tag (angle brackets stripped). Invalid/reserved drafts are blocked
-    // earlier by `cragGeminiPromptProblem`, and the server re-validates fail-closed.
     full.craggemini_system_prompt_tag =
       cragGeminiSystemPromptTagFromCompat(draft)
   }
@@ -107,8 +100,6 @@ export function compatibilityPatch(
       'craggemini_custom_agent_profile'
     )
   ) {
-    // Send the trimmed custom agent name (blank restores default `coding-agent`). Invalid drafts
-    // are blocked earlier by `cragGeminiPromptProblem`, and the server re-validates fail-closed.
     full.craggemini_custom_agent_profile =
       cragGeminiCustomAgentProfileFromCompat(draft)
   }
@@ -165,12 +156,6 @@ function jsonEq(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
-/**
- * 将服务端最新 `routing.data` 合并到本地 `draft`：
- * - 保存成功后传 `submittedDraft`：凡自点击保存起未再被用户修改的字段，直接采用服务端规范化结果
- *   （例如 `<audit_tag>` 规范化为 `audit_tag`），消除保存后仍显示未保存的假脏状态；
- * - 后台刷新（`submittedDraft == null`）：仅同步未改动（与旧服务端一致）的字段，保留用户未保存草稿。
- */
 function mergeObjectKeys(
   prevObj: Record<string, unknown>,
   baseObj: Record<string, unknown> | undefined,
@@ -218,8 +203,6 @@ export function mergeRoutingDraftFromServer({
     if (!prevCompat) return nextCompat
     const baseCompat = asRecord(baseline.compatibility)
     let merged = mergeObjectKeys(prevCompat, baseCompat, nextCompat)
-    // Undo can remove the field on a legacy draft. Once the submitted preset is
-    // persisted, omission no longer reverses it in a shallow PUT patch.
     if (
       submittedDraft &&
       prevCompat.craggemini_persona_preset === undefined &&
@@ -231,7 +214,6 @@ export function mergeRoutingDraftFromServer({
         nextCompat
       )
     }
-    // A save or background refresh can change the other preset independently.
     let masks = nextCompat ?? {}
     for (const preset of CRAGGEMINI_PERSONA_PRESETS) {
       const enabled = cragGeminiUsageMaskEnabled(prevCompat, preset)

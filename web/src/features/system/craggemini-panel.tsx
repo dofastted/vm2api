@@ -508,8 +508,6 @@ export function CragGeminiPanel({
   const placement = cragGeminiSystemPlacementFromCompat(compat)
   const placementOverridden = inboundMode === 'strict_pure'
   const systemPromptTag = cragGeminiSystemPromptTagFromCompat(compat)
-  // Raw draft so the field can show an in-progress/invalid value with inline feedback instead of
-  // silently snapping back to the normalized tag on every keystroke.
   const systemPromptTagDraft =
     typeof compat?.craggemini_system_prompt_tag === 'string'
       ? (compat.craggemini_system_prompt_tag as string)

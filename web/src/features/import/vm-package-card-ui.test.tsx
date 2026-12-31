@@ -12,11 +12,6 @@ import {
 } from './account-import-model'
 import { VmPackageImportCard } from './vm-package-card'
 
-/**
- * 组件级：真实渲染「导入 JSON 包」卡片 → 粘贴包 → 在「模拟计算机系统」里选 → 点创建，
- * 核对发到 /api/panel/vms/package 的请求体。没有 jsdom：SSR 渲染 + 记录 JSX props 调用真实回调。
- * 全部为合成数据。
- */
 const ui = vi.hoisted(() => ({
   active: false,
   values: [] as unknown[],

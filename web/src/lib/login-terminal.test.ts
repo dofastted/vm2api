@@ -178,7 +178,6 @@ describe('login terminal shortcuts', () => {
     expect(loginAuthUrl(stTerminated)).toBe(fullWithHint)
     expect(captureLoginAuthUrl('', stTerminated).url).toBe(fullWithHint)
 
-    // Non-auth OSC-8 links fall back to ANSI-stripped plain text.
     const fallbackText =
       `\x1b]8;;https://docs.anthropic.com\x07docs\x1b]8;;\x07 ` +
       `\x1b[94m${url.replace('&state=', '&\x1b[39m\r\n\x1b[94mstate=')}\x1b[39m\r\n`
@@ -186,7 +185,6 @@ describe('login terminal shortcuts', () => {
   })
 
   it('rejects truncated short tokens, disallowed origins/paths, and malformed URLs without throwing', () => {
-    // 26-char truncated visible line from 60-col wrap and 43-char boundary (needs >= 44)
     expect(
       loginAuthUrl(
         'https://claude.ai/oauth/authorize?I3LzGmeKD8DuhU5fq-rWsF04-s'
@@ -195,17 +193,14 @@ describe('login terminal shortcuts', () => {
     expect(
       loginAuthUrl(`https://claude.ai/oauth/authorize?${'a'.repeat(43)}`)
     ).toBe('')
-    // Bare token with invalid character
     expect(
       loginAuthUrl(`https://claude.ai/oauth/authorize?z-${'a'.repeat(42)}~`)
     ).toBe('')
-    // First query param has '=' and no state
     expect(
       loginAuthUrl(
         'https://claude.ai/oauth/authorize?foo=bar&z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
       )
     ).toBe('')
-    // Disallowed host / path / port / userinfo (single-rule violations)
     expect(
       loginAuthUrl(
         'https://evil.claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
@@ -231,7 +226,6 @@ describe('login terminal shortcuts', () => {
         '\x1b]8;;https://user@claude.ai/oauth/authorize?state=abc\x07click\x1b]8;;\x07'
       )
     ).toBe('')
-    // Malformed URLs must return '' without throwing
     expect(() =>
       loginAuthUrl(
         '\x1b]8;;https://claude.ai:99999/oauth/authorize?state=abc\x07\x1b]8;;https://[::1/oauth/authorize?state=abc\x07'
@@ -387,7 +381,6 @@ describe('login terminal shortcuts', () => {
         'gemini'
       )
     ).toBe('')
-    // Accidentally pasting the Google authorize URL instead of the callback URL must be rejected.
     expect(loginAuthCode(gUrl, 'gemini')).toBe('')
     expect(loginAuthCode('bad code with spaces', 'gemini')).toBe('')
     expect(
@@ -469,7 +462,6 @@ describe('login terminal shortcuts', () => {
         }
       }
 
-      // 1. OPEN socket waits for close event before advancing session
       const openWs = createMockSocket(1)
       let beforeCount = 0
       let reconnectCount = 0
@@ -491,7 +483,6 @@ describe('login terminal shortcuts', () => {
       expect(reconnectCount).toBe(1)
       expect(openWs.listenerCount).toBe(0)
 
-      // 2. CONNECTING socket waits for close and falls back to 1500ms timeout if close never arrives
       const connectingWs = createMockSocket(0)
       let timeoutReconnects = 0
       reconnectTerminalSocket({
@@ -509,7 +500,6 @@ describe('login terminal shortcuts', () => {
       connectingWs.emitClose()
       expect(timeoutReconnects).toBe(1)
 
-      // 3. Unmount / cancel aborts pending reconnect without incrementing session
       const unmountingWs = createMockSocket(1)
       let unmountedReconnects = 0
       let mounted = true
@@ -527,7 +517,6 @@ describe('login terminal shortcuts', () => {
       expect(unmountedReconnects).toBe(0)
       expect(unmountingWs.listenerCount).toBe(0)
 
-      // 4. Null or CLOSED socket reconnects immediately without calling close()
       let immediateCount = 0
       reconnectTerminalSocket({
         socket: null,

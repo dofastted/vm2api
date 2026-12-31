@@ -3,7 +3,6 @@ import { cn } from '@/lib/utils'
 import { seatTitle } from '@/lib/vm-status'
 import { rackCapacity } from './vm-rack-model'
 
-/** Claude 展示会话占位，GPT 和 Gemini 展示在途请求与并发上限。 */
 export function VmSeats({
   vm,
   compact = false,

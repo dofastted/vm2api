@@ -430,7 +430,6 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
   })
 
   test('parses schema_version 2 export, bare RT special chars, relaxed types, tokens bundle, and nested outer metadata', () => {
-    // Redacted Format 2 fixture (antigravity-accounts-2026-11-28_04-34-13.json)
     const format2 = parseGeminiAccountImportData({
       schema_version: 2,
       accounts: [
@@ -478,7 +477,6 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
       },
     })
 
-    // Bare refresh tokens with `.`, `~`, `+`, `/` must not be truncated
     const specialRt = '1//06Bare.Token~with+plus/slash_999'
     expect(extractBareRefreshTokens(`RT: ${specialRt}`)).toEqual([specialRt])
     const parsedBare = parseGeminiAccountImportText(`RT: ${specialRt}`)
@@ -487,7 +485,6 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
       oauth_account: { refresh_token: specialRt },
     })
 
-    // Generic `{ type: "antigravity-export", tokens: [...] }` + relaxed account `type`
     const relaxed = parseGeminiAccountImportData({
       type: 'antigravity-export',
       tokens: [
@@ -521,7 +518,6 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
     expect(relaxed.format).toBe('antigravity_rt')
     expect(relaxed.accounts).toHaveLength(5)
 
-    // Outer email/name/project_id/oauth_client_key/is_gcp_tos preserved when descending into nested object
     const nested = parseGeminiAccountImportData({
       email: 'outer@gmail.com',
       name: 'Outer Env',
@@ -629,9 +625,6 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
     ).toThrow(/导入 JSON 包/)
   })
 
-  // #4392: AGY >= 1.5.2x marks a unified consumer token with `unified: true`. Dropping it here
-  // means the host later sees only the OAuth client that accepted the refresh, which flips a
-  // consumer account to gcp and makes AGY report "not logged in".
   test('carries an explicit unified marker through to the host payload', () => {
     const parsed = parseGeminiAccountImportData({
       token: {
@@ -662,7 +655,6 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
       oauth_account: { unified: false },
     })
 
-    // Missing stays missing, and a non-boolean is ignored rather than coerced.
     for (const input of [
       { refresh_token: '1//06SyntheticNoMarker_abc' },
       { refresh_token: '1//06SyntheticNoMarker_abc', unified: 'true' },

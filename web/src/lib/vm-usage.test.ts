@@ -146,8 +146,6 @@ describe('vm cost ledger labels', () => {
       cost: 19,
       tokens: 41,
     })
-    // 可见标签本身必须能区分两种口径：`note` 走 `title`，触屏无悬停、
-    // 这两处又是不可聚焦的 `<td>`/`<span>`，不能让它承载唯一的区分。
     expect(retained[2].label).not.toBe(archived[2].label)
   })
 
@@ -221,7 +219,6 @@ describe('vm cost ledger labels', () => {
     expect(vmTotalTokens(geminiVm)).toBe(900_000)
     expect(vmCostLedger(geminiVm)[2].label).toBe('账号总计')
 
-    // Newly swapped credential with both zero stays zero.
     const swapped = {
       ...geminiVm,
       lifetime_usage: { cost: 0, tokens: 0, requests: 0 },

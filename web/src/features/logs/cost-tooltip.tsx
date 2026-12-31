@@ -45,10 +45,6 @@ function TtlChip({ ttl }: { ttl: '5m' | '1h' }) {
   )
 }
 
-/**
- * 成本列 tooltip（hub `renderCostTooltip`）。明细金额是官方标准价，
- * 分组倍率生效时总费用 = 实收，基础合计划线展示。
- */
 export function CostTooltipContent({ row }: { row: UsageLogRow }) {
   const breakdown = row.costBreakdown
   const image = breakdown?.imageBilling

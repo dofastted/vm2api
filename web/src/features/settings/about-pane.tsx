@@ -22,7 +22,6 @@ import { GeminiHostUpgradeNotice } from './gemini-host-upgrade-notice'
 const DEFAULT_UPGRADE_COMMAND =
   'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'
 
-// How long a failing version poll still counts as "the control plane is restarting" during an in-panel upgrade.
 const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
 
 export function AboutPane() {
@@ -40,9 +39,6 @@ export function AboutPane() {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const data = version.data
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
-  // A 502 / dropped connection while the control plane restarts is expected, but only for a while: `upgradeTarget`
-  // is cleared only when the backend answers again, so a control plane that never comes back would otherwise be
-  // shown as "restarting" forever. `dataUpdatedAt` stays at the last successful poll for the whole error streak.
   const restartingDuringUpgrade =
     updateRunning &&
     version.isError &&

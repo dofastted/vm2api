@@ -38,7 +38,6 @@ async function downloadTemplate(kind: 'pc') {
   }
 }
 
-/** 后端拒收（密钥、超限、格式错）时给出带路径的说明；从不回显原文。 */
 export function rejectionText(error: unknown): string {
   if (!isApiError(error)) return (error as Error)?.message || '校验失败'
   const details = error.details as { path?: unknown } | undefined
@@ -90,7 +89,6 @@ export function ReportView({ report }: { report: ComputerDatabaseReport }) {
   )
 }
 
-/** 「校验并预览」：干跑按所选导入方式判定（满库选「按系统替换」不会被当成追加误禁）。 */
 export function validateDatabaseImport(req: {
   content: string
   mode: DatabaseImportMode

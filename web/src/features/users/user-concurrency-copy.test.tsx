@@ -373,7 +373,6 @@ describe('users destructive confirmations', () => {
       html.split('data-slot="alert-dialog-content"')[1] || ''
 
     try {
-      // 1. Reset 2FA confirmation + isLoading lock
       renderPage()
       usersHarness.menuItems
         .find((m) => m.ariaLabel === '重置 alice 两步验证')
@@ -414,7 +413,6 @@ describe('users destructive confirmations', () => {
         )?.open
       ).toBe(true)
 
-      // 2. Delete user requires ID gate (empty, wrong, cancel, switch target, match + Enter, isLoading, success clear)
       usersHarness.pendingPredicate = null
       renderPage()
       usersHarness.confirmDialogs
@@ -440,7 +438,6 @@ describe('users destructive confirmations', () => {
         ?.onKeyDown?.(enterEvent())
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Wrong ID -> disabled
       usersHarness.inputs
         .find((i) => i.ariaLabel === '确认 ID')
         ?.onChange?.({ target: { value: 'wrong-user' } })
@@ -452,7 +449,6 @@ describe('users destructive confirmations', () => {
       delDialogWrong?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Cancel clears input, switching to bob starts empty
       delDialogWrong?.onOpenChange(false)
       renderPage()
       usersHarness.menuItems
@@ -467,7 +463,6 @@ describe('users destructive confirmations', () => {
         usersHarness.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
       ).toBe('')
 
-      // Match bob's ID ('u2') -> enables confirm and triggers DELETE on Enter
       usersHarness.inputs
         .find((i) => i.ariaLabel === '确认 ID')
         ?.onChange?.({ target: { value: ' u2 ' } })
@@ -483,7 +478,6 @@ describe('users destructive confirmations', () => {
         method: 'DELETE',
       })
 
-      // During isLoading, confirm button inside dialog is disabled and blocks re-entry/close
       usersHarness.pendingPredicate = (opts) =>
         String(opts.mutationFn).includes('DELETE')
       apiSpy.mockClear()
@@ -505,7 +499,6 @@ describe('users destructive confirmations', () => {
         ?.onKeyDown?.(enterEvent())
       expect(apiSpy).not.toHaveBeenCalled()
 
-      // Success closes dialog and clears input
       usersHarness.pendingPredicate = null
       const delMut = usersHarness.mutations.find((m) =>
         String(m.options.mutationFn).includes('DELETE')
@@ -519,8 +512,6 @@ describe('users destructive confirmations', () => {
       renderPage()
       expect(usersHarness.confirmDialogs.find((d) => d.open)).toBeUndefined()
 
-      // 3. CreateUserDialog & PasswordForm link aria-describedby, validate quota integers & username v-mode pattern,
-      // and persist create lock across close/reopen without stale close
       usersHarness.buttonClicks.find((b) => b.label === '新建用户')?.onClick?.()
       const createDlgHtml = renderPage()
       expect(createDlgHtml).toContain('aria-describedby=')
@@ -537,7 +528,6 @@ describe('users destructive confirmations', () => {
       )
       expect(createSubmitBtn?.disabled).toBeUndefined()
 
-      // Quota 1.5 shows integer error after blur and links aria-describedby
       const quotaInput = usersHarness.inputs.find((i) => i.id === 'user-quota')
       quotaInput?.onChange?.({ target: { value: '1.5' } })
       quotaInput?.onBlur?.()
@@ -554,7 +544,6 @@ describe('users destructive confirmations', () => {
       )
       expect(createMut).toBeDefined()
 
-      // Closing and reopening while create POST is pending keeps submit button locked (disabled via loading)
       usersHarness.pendingPredicate = (opts) =>
         String(opts.mutationFn).includes('/api/panel/users') &&
         String(opts.mutationFn).includes('POST')
@@ -570,7 +559,6 @@ describe('users destructive confirmations', () => {
         'disabled="" aria-busy="true" type="submit"'
       )
 
-      // Stale onSuccess from an earlier openId must NOT close reopened session
       await createMut?.options.onSuccess?.(
         { ok: true },
         { body: {}, openId: 999 },
@@ -579,7 +567,6 @@ describe('users destructive confirmations', () => {
       )
       expect(renderPage()).toContain('data-slot="dialog"')
 
-      // Matching openId closes the dialog on success
       await createMut?.options.onSuccess?.(
         { ok: true },
         { body: {}, openId: 1 },

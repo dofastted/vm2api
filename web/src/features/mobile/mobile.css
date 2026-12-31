@@ -1,6 +1,3 @@
-/* 手机版（768px 以下）的外壳和五个主入口。 */
-
-/* ---------- 顶栏和底部导航 ---------- */
 .m-top {
   position: sticky;
   top: 0;
@@ -117,7 +114,6 @@
   text-align: center;
 }
 
-/* ---------- 页面 ---------- */
 .m-page {
   padding: 0 0 calc(24px + var(--bottom-inset));
   font-size: 15px;
@@ -271,7 +267,6 @@
   font-size: 18px;
   color: var(--foreground);
 }
-/* 开关本身只有 18px 高，把可点的范围撑到 44px */
 .m-line [data-slot='switch'] {
   position: relative;
 }
@@ -305,7 +300,6 @@
   padding-inline: 16px;
 }
 
-/* ---------- 待办 ---------- */
 .m-hero {
   padding: 14px 20px 20px;
 }
@@ -484,8 +478,6 @@
   font-size: 12px;
 }
 
-/* ---------- 虚拟机 ---------- */
-/* 整体情况：随内容滚走，不和筛选一起吸顶 */
 .m-page > .m-sum {
   display: grid;
   gap: 6px;
@@ -607,7 +599,6 @@
   min-width: 40px;
   font-size: 16px;
 }
-/* 原因短就和账号同一行，长了账号自己换到下一行 */
 .m-row .l2 {
   display: flex;
   flex-wrap: wrap;
@@ -670,7 +661,6 @@
 .m-vms:has(.m-batch) {
   padding-bottom: calc(150px + var(--bottom-inset));
 }
-/* 批量条两行各自横向滑动，不占掉半屏 */
 .m-batch .ve-batch {
   display: grid;
   margin: 0;
@@ -690,7 +680,6 @@
   font-size: 13px;
 }
 
-/* ---------- 从下方升起的面板 ---------- */
 .m-shade {
   position: fixed;
   inset: 0;
@@ -839,7 +828,6 @@
   display: none;
 }
 
-/* 单台面板：正文沿用电脑版抽屉，控件放大到能点准 */
 .m-vm .ve-body {
   padding: 0 20px 20px;
 }
@@ -863,7 +851,6 @@
   padding-inline: 14px;
 }
 
-/* ---------- 日志 ---------- */
 .m-act {
   display: inline-flex;
   align-items: center;
@@ -879,7 +866,6 @@
   width: 17px;
   height: 17px;
 }
-/* 列表自己滚动，页面不滚；高度正好是顶栏和底部导航之间 */
 .m-logs {
   display: flex;
   flex-direction: column;
@@ -905,7 +891,6 @@
   padding-block: 0;
   color: var(--muted-foreground);
 }
-/* 悬浮按钮（.fixed）要留在视口定位，可点范围用 Button 自带的 44px。 */
 .m-logbox button[class*='rounded']:not(.fixed) {
   position: relative;
 }
@@ -1001,7 +986,6 @@
   font-size: 16px;
 }
 
-/* ---------- 密钥 ---------- */
 .m-key {
   display: grid;
   gap: 7px;
@@ -1052,7 +1036,6 @@
   overflow-wrap: anywhere;
 }
 
-/* ---------- 更多 ---------- */
 .m-more {
   padding-inline: 16px;
 }
@@ -1087,10 +1070,6 @@
   height: 44px;
 }
 
-/* 横屏太矮，筛选跟着内容滚走，把地方让给机器 */
-/* ---------- 弹窗、菜单里的触控目标 ---------- */
-/* 弹窗渲染在 body 下，不在 .m-page 里，所以按 role 匹配，全站共用这一处。
-   这一段放在 components 层：只兜底到 44px，组件自己写了更高的照旧。 */
 @layer components {
   @media (max-width: 767px) {
     :is(
@@ -1122,7 +1101,6 @@
       summary {
         align-content: center;
       }
-      /* 小方块、开关、标签和文字链接看上去不变，可点范围在下面另外撑开 */
       :is(
         [data-slot='switch'],
         [data-slot='checkbox'],
@@ -1136,7 +1114,6 @@
         min-width: 0;
         min-height: 0;
       }
-      /* 右上角的关闭：图标留在原处，按钮向四周长到 44px */
       > button.absolute {
         display: grid;
         place-items: center;
@@ -1149,7 +1126,6 @@
         min-height: 48px;
       }
     }
-    /* 按钮变高后，矮屏上也要能滚到底部的按钮 */
     [role='alertdialog'] {
       max-height: calc(100dvh - 16px);
       overflow-y: auto;
@@ -1158,7 +1134,6 @@
       max-height: var(--radix-popover-content-available-height);
       overflow-y: auto;
     }
-    /* 长的编号、选项不能把弹窗和下拉撑出屏幕 */
     :is([data-slot='dialog-content'], [role='alertdialog']) {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -1170,7 +1145,6 @@
 /* 这几条要盖过组件自带的工具类，不放进 layer。 */
 @media (max-width: 767px) {
   :is([role='dialog'], [role='alertdialog']) {
-    /* 按钮本身够大了，原来向外多伸的可点范围会压到旁边的按钮 */
     button[class*='after:-inset']::after {
       inset: 0;
     }
@@ -1194,28 +1168,22 @@
     [data-row-stop]::after {
       z-index: 1;
     }
-    /* 按钮贴着弹窗边，焦点框画在里面才不会被切掉 */
     > button.absolute:focus {
       outline: 2px solid var(--ring);
       outline-offset: -10px;
       box-shadow: none;
     }
-    /* 全屏日志里只有悬停说明的标签，点它等于点这一行 */
     [data-logs-row] .cursor-help {
       pointer-events: none;
     }
-    /* 「几次」按钮的可点范围比字高，外面几层只裁横向 */
     [data-logs-row] div:has([data-slot='popover-trigger']) {
       overflow: clip visible;
     }
-    /* 七列各 44px，320 宽正好放下 */
     [data-slot='calendar'] {
       --cell-size: 44px;
       padding: clamp(0px, (100vw - 320px) / 2, 12px);
     }
   }
-  /* 弹窗一打开就可能带出提示气泡，不能挡住下面的按钮；里面有链接的除外。
-     Radix 在弹窗里给气泡写了行内样式，所以要 !important。 */
   [data-slot='tooltip-content']:not(:has(a, button)) {
     &,
     & * {
@@ -1227,14 +1195,9 @@
   }
 }
 
-/* ---------- 「更多」里的页面 ---------- */
-/* 五个主入口（.m-page）自己管尺寸，这里只兜底其余页面。
-   组件上的小字号、矮按钮是工具类写的，所以不放进 layer。 */
 @media (max-width: 767px) {
-  /* 字号和对比度连弹窗一起管，弹窗挂在 main 外面 */
   :is(main:not(.m-page), [role='dialog']:not(.m-sheet), [role='alertdialog']) {
     --text-tertiary: var(--muted-foreground);
-    /* fieldset 默认不肯比内容窄，长选项会把整张表单撑出屏幕 */
     fieldset {
       min-width: 0;
     }
@@ -1254,7 +1217,6 @@
     ) {
       font-size: 12px;
     }
-    /* 次要文字靠颜色区分就够了，再叠透明度就看不清 */
     :is(
       .text-muted-foreground\/90,
       .text-muted-foreground\/80,
@@ -1265,7 +1227,6 @@
     ) {
       color: var(--muted-foreground);
     }
-    /* 状态色里偏亮的几档在白底上不到 4.5:1，换成状态轴的文字色 */
     :is(
       .text-emerald-500,
       .text-emerald-600,
@@ -1294,13 +1255,10 @@
       opacity: 1;
     }
   }
-  /* 保存条浮在页面上，滚到底时给最后一段内容让出位置 */
   main:has([data-slot='save-bar']) {
     padding-bottom: calc(5.75rem + var(--bottom-inset));
   }
-  /* 这两个类在页面、面板和弹窗里都要生效，面板和弹窗挂在 main 外面 */
   :is(main, [role='dialog'], [role='alertdialog']) {
-    /* 单独放着的文字链接，句子里的不加 */
     .m-tap {
       position: relative;
       z-index: 1;
@@ -1309,7 +1267,6 @@
       min-width: 44px;
       min-height: 44px;
     }
-    /* 小徽章样子不变，上下留白算进可点范围，折行后也不会互相压住 */
     .m-hit {
       position: relative;
       justify-content: center;
@@ -1329,7 +1286,6 @@
     input:not([type='checkbox'], [type='radio'], [type='range']) {
       min-height: 44px;
     }
-    /* 只管独立的按钮：分段、页签靠内容撑宽，写死最小宽度字会挤出来 */
     [data-slot='button']:not(.flex-1),
     button:is(.size-6, .size-7, .size-8, .size-9) {
       min-width: 44px;
@@ -1348,7 +1304,6 @@
       height: auto;
       min-height: 50px;
     }
-    /* 开关、勾选框和文字按钮样子不变，只撑开可点范围 */
     :is(
       [data-slot='switch'],
       [data-slot='checkbox'],
@@ -1374,7 +1329,6 @@
   }
 }
 
-/* 长页面的分段条 */
 .m-jump {
   position: sticky;
   top: var(--app-header-height);
@@ -1405,8 +1359,6 @@
   }
 }
 
-/* 表格在手机上改成一行一张卡片：格子标 `data-label` 写列名，
-   `data-m` 定位置（head 名称、end 右上角、half 半行、full 整行、more 点开才看）。 */
 @media (max-width: 767px) {
   .m-cards {
     display: block;
@@ -1414,7 +1366,6 @@
     :is(tbody, [role='rowgroup']) {
       display: block;
     }
-    /* 列名看不见但仍能读出来 */
     :is(thead, [role='rowgroup']:has([role='columnheader'])) {
       position: absolute;
       width: 1px;
@@ -1448,7 +1399,6 @@
         font: 400 12px/1.4 var(--font-sans, inherit);
         content: attr(data-label);
       }
-      /* 电脑版一格放不下就截断，手机上换行看全 */
       &[data-label] :is(.truncate, .whitespace-nowrap),
       &[data-label].truncate {
         overflow: visible;

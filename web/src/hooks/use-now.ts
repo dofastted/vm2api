@@ -41,17 +41,12 @@ function subscribeSharedClock(intervalMs: number, listener: () => void) {
   }
 }
 
-/** 仅用于单测断言共享时钟活跃间隔数。 */
 export function activeSharedClockCount(): number {
   return clockBuckets.size
 }
 
 const NOOP_UNSUBSCRIBE = () => {}
 
-/**
- * 共享心跳时钟，驱动分钟精度的倒计时显示。
- * 相同 `intervalMs` 的所有订阅者共享单个 `setInterval`，无订阅者时自动停表。
- */
 export function useNow(intervalMs = 30_000, enabled = true): number {
   const initialNowRef = useRef<number | null>(null)
   const prevEnabledRef = useRef(enabled)

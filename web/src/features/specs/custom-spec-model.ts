@@ -8,7 +8,6 @@ import type {
 } from '@/types/panel-computer-specs'
 import { VM_LOCALES } from '@/features/vm/create-options'
 
-/** 手动填写的硬件字段。和后端白名单一一对应，其余键后端会丢弃。 */
 export type SpecField = {
   key: string
   label: string
@@ -86,7 +85,6 @@ export function fieldsFor(_os: CustomSpecOs): SpecField[] {
 
 export const SPEC_OS_OPTIONS: [CustomSpecOs, string][] = [['linux', 'Linux']]
 
-/** 表单草稿：数值字段先按字符串存，提交时再转。 */
 export type SpecDraft = {
   name: string
   os: CustomSpecOs
@@ -110,10 +108,8 @@ export function emptySpecDraft(os: CustomSpecOs = 'linux'): SpecDraft {
 }
 
 const OUI_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}\1[0-9a-f]{2}$/i
-/** kin-computer `_pc_processor`：只填线程时按 6 核计。 */
 const PC_DEFAULT_CORES = 6
 
-/** 单播 OUI：三字节、组播位为 0。 */
 export function isUnicastOui(raw: string): boolean {
   const v = raw.trim()
   if (!OUI_RE.test(v)) return false
@@ -126,7 +122,6 @@ function int(raw: string | undefined): number | null {
   return Number.isInteger(n) ? n : NaN
 }
 
-/** 实时字段校验（与后端同口径；后端仍做最终校验）。键：`name` / `hardware.<key>` / `mac_oui` / `preset.*`。 */
 export function specDraftErrors(d: SpecDraft): Record<string, string> {
   const e: Record<string, string> = {}
   const name = d.name.trim()
@@ -175,7 +170,6 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
   return e
 }
 
-/** 草稿 → 提交载荷（只发白名单字段，空值不发）。 */
 export function specPayload(d: SpecDraft): CustomSpecInput {
   const hardware: Record<string, string | number> = {}
   for (const f of fieldsFor(d.os)) {
@@ -196,7 +190,6 @@ export function specPayload(d: SpecDraft): CustomSpecInput {
   }
 }
 
-/** 已保存规格 → 编辑草稿。 */
 export function draftFromSpec(spec: {
   name: string
   os: CustomSpecOs
@@ -228,7 +221,6 @@ export type PreviewRow = {
 
 const DERIVED = '每槽独立随机派生'
 
-/** 将写入 identity.json / slot-hardware-manifest.json / 10-slot-preset.json 的摘要。 */
 export function specPreviewRows(d: SpecDraft): PreviewRow[] {
   const hw = d.hardware
   const v = (k: string) => (hw[k] ?? '').trim() || '—'
@@ -266,11 +258,8 @@ export function specPreviewRows(d: SpecDraft): PreviewRow[] {
   return rows
 }
 
-// ------------------------------------------------------------------ database import
-
 export const DATABASE_FILE_ACCEPT = '.json,.jsonl,.ndjson,application/json'
 
-/** 读前预检：后端同样限 2 MiB。 */
 export const DATABASE_MAX_BYTES = 2 * 1024 * 1024
 
 export const STRIPPED_LABELS: Record<string, string> = {
@@ -303,8 +292,6 @@ export function strippedTotal(
   return Object.values(fields || {}).reduce((a, b) => a + b, 0)
 }
 
-// ------------------------------------------------------------------ create form source
-
 export const COMPUTER_SOURCE_OPTIONS: [ComputerSource, string][] = [
   ['builtin', '内置真机池（默认）'],
   ['user_db', '共享真机数据库'],
@@ -312,7 +299,6 @@ export const COMPUTER_SOURCE_OPTIONS: [ComputerSource, string][] = [
   ['custom_spec', '指定自定义规格'],
 ]
 
-/** 共享真机数据库里可用的 Linux PC 模板条数。 */
 export function databaseCountForOs(
   db: CreateOptionDatabase | null | undefined,
   _os: string
@@ -321,7 +307,6 @@ export function databaseCountForOs(
   return db.distribution.pc
 }
 
-/** 建槽载荷里的来源字段；builtin 不发任何新字段，与旧版完全一致。共享库不需要库 ID。 */
 export function computerSourcePayload(input: {
   source: ComputerSource
   specId: string
@@ -337,9 +322,6 @@ export function computerSourcePayload(input: {
   return { computer_source: input.source }
 }
 
-/**
- * Claude 槽建槽载荷里与计算机相关的字段。3-OS 模拟已下线，始终发 `computer_os: 'linux'`。
- */
 export function claudeComputerFields<D extends string>(input: {
   dataplane: D
   computerOs: string
@@ -354,7 +336,6 @@ export function claudeComputerFields<D extends string>(input: {
   }
 }
 
-/** 选了来源但还不能提交的原因；null = 可以提交。合并模式在共享库为空时回落内置池，不拦。 */
 export function computerSourceBlockedReason(input: {
   source: ComputerSource
   specId: string
@@ -385,7 +366,6 @@ export const DATABASE_IMPORT_MODES: [DatabaseImportMode, string, string][] = [
   ],
 ]
 
-/** 「确认导入」的请求体。 */
 export function databaseImportBody(input: {
   content: string
   mode: DatabaseImportMode
@@ -393,17 +373,12 @@ export function databaseImportBody(input: {
   return { content: input.content, mode: input.mode }
 }
 
-/** 干跑通过且至少一条有效模板，才允许确认导入。 */
 export function canImportDatabase(
   report: { valid: boolean; entries: number } | null
 ): boolean {
   return !!report && report.valid && report.entries > 0
 }
 
-/**
- * 建槽载荷里的 `locale`。自定义规格且用户没手动选语言时不发，让规格预设生效
- * （优先级：本次手选 > 规格预设 > 全局默认）；其余来源与旧版一致，总是发。
- */
 export function createLocaleField(input: {
   source: ComputerSource
   localeOverride: string | null
@@ -413,7 +388,6 @@ export function createLocaleField(input: {
   return { locale: input.locale }
 }
 
-/** 干跑预览对应的内容 + 导入方式指纹；任一变化，旧预览作废。 */
 export function importPreviewKey(
   content: string,
   mode: DatabaseImportMode
@@ -426,7 +400,6 @@ export function importPreviewKey(
   return `${mode}:${content.length}:${h.toString(16)}`
 }
 
-/** 预览响应仍然有效：是最新一次请求的回包，且内容与方式没变。 */
 export function previewStillCurrent(input: {
   requestId: number
   latestId: number

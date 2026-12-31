@@ -27,7 +27,6 @@ function AlertDialogOverlay({
       data-slot='alert-dialog-overlay'
       onMouseDown={(event) => {
         onMouseDown?.(event)
-        // 阻止点击遮罩时浏览器把弹窗内焦点失焦回退到 body。
         if (!event.defaultPrevented) {
           event.preventDefault()
         }
