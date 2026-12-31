@@ -90,7 +90,6 @@ function LoadingGrid() {
   )
 }
 
-/** 租户统计：今日明细，以及 7 天 / 30 天 / 本月的同一组参数。 */
 export function TenantUsage({ tz }: { tz: string }) {
   const [history, setHistory] = useState<HistoryRange>('7days')
   const overview = useQuery(usageOverviewQueryOptions(tz))

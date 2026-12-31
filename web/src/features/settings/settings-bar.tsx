@@ -108,7 +108,6 @@ function ResultText({
   }
 }
 
-/** 保存后逐项列出网关实际在用的值，最多四项。 */
 function LiveValues({
   scope,
   docs,
@@ -169,9 +168,7 @@ export function SettingsBar({
   docs: ServerDocs
   draft: Draft
   wrongCount: number
-  /** 填错的内容在哪一页。 */
   wrongPage: string | undefined
-  /** 几项设置之间互相矛盾的原因。 */
   blocked: string | undefined
   saving: ScopeId | null
   result: ScopeResult | undefined
@@ -308,7 +305,6 @@ export function SettingsBar({
       </div>
     )
   } else if (docs.routing?.applied === false) {
-    // 刷新页面后没有保存结果，靠读取接口判断；这时显示的是网关在用的旧值。
     bar = (
       <div className='set-savebar' data-tone='warn' role='alert'>
         <div className='set-savebar-text'>

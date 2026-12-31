@@ -9,11 +9,6 @@ function Sk({ className }: { className: string }) {
 const repeat = <T,>(n: number, fn: (i: number) => T) =>
   Array.from({ length: n }, (_, i) => fn(i))
 
-/**
- * 总览页首屏骨架。与实际结构对应：hero（gauge + 健康条/图例 + 主机列）→
- * 号池额度 → KPI 行 → 服务质量 / 模型家族面板 → 错误集合，避免灰条跳内容。
- * 占位块为静态元素，不带无限脉冲动画，满足减弱动效要求。
- */
 export function OverviewSkeleton() {
   const skTitle = <Sk className='h-4 w-16' />
   const skMeta = <Sk className='h-3 w-12' />

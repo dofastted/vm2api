@@ -77,7 +77,6 @@ export function Field({
   )
 }
 
-/** 用量/剩余条。颜色只在异常档出现，健康填充走主色；`gate` 画出配额闸线。 */
 export function Meter({
   label,
   value,
@@ -89,7 +88,6 @@ export function Meter({
   value: number | null
   hint?: string
   kind?: 'used' | 'remain'
-  /** 闸线百分比（0–100），到这里写成受限并切号。 */
   gate?: number
 }) {
   const p = Math.max(0, Math.min(100, Number(value) || 0))
@@ -164,8 +162,6 @@ export function quotaWindowHint(
   return bits.join(' · ')
 }
 
-/** 重置时刻：绝对时间 + 分钟精度倒计时。后端给的是秒级 epoch 串，
-    `fmtExpiresAt` 解析不了会回显原始数字，这里走 `expiresAtToMs`。 */
 export function ResetAt({ value, now }: { value: unknown; now: number }) {
   const at = expiresAtToMs(value)
   const cd = resetCountdown(value, now)

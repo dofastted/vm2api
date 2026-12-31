@@ -60,7 +60,6 @@ export function MigrateSlotDialog({
 
 function MigrationForm({ vm, nodes }: { vm: Vm; nodes: ClusterApiNode[] }) {
   const qc = useQueryClient()
-  // A control-plane slot (no node_id) can only be resized in place: target 'local'.
   const local = !vm.node_id
   const [target, setTarget] = useState(vm.node_id || (local ? 'local' : ''))
   const [memory, setMemory] = useState(vm.machine?.memory || '2g')

@@ -338,7 +338,6 @@ describe('Gemini account presentation', () => {
     )
     expect(geminiInferenceErrorLabel(null)).toBe('未知原因')
 
-    // A legacy error cannot override the current test verdict.
     const parked502 = geminiSlot({
       ...candidate,
       unschedulable: {
@@ -449,8 +448,6 @@ describe('Gemini account presentation', () => {
     expect(geminiInferenceErrorAction('gemini_oauth_required')).toContain(
       '重新完成官方 Google 授权'
     )
-    // #4392: AGY "not logged in" maps here even when the RT refresh succeeded,
-    // so the copy must not claim the grant was revoked.
     expect(geminiInferenceErrorAction('gemini_oauth_required')).not.toContain(
       'invalid_grant'
     )
@@ -939,14 +936,12 @@ describe('Workspace / Business Team unprobeable reactive quota', () => {
     expect(status.restricted).toBe(false)
     expect(status.tone).toEqual({ key: 'pool', cls: 'ok', text: '可用' })
 
-    // Fallback detection without quota_status still recognizes ws-* plan and empty usage_groups.
     expect(
       isGeminiQuotaUnprobeable({
         auth_method: 'oauth',
         account: wsEnv.account,
       })
     ).toBe(true)
-    // Consumer g1-pro-tier without buckets yet is NOT unprobeable.
     expect(
       isGeminiQuotaUnprobeable({
         auth_method: 'oauth',
@@ -959,7 +954,6 @@ describe('Workspace / Business Team unprobeable reactive quota', () => {
       })
     ).toBe(false)
 
-    // Revoked Workspace account still surfaces reauth_required as unavailable.
     const revokedStatus = geminiAccountStatus({
       ...wsEnv,
       auth_state: 'reauth_required',

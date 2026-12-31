@@ -22,7 +22,6 @@ import {
   type CodexSource,
 } from './codex-batch-store'
 
-// 登录态在模块加载时就读 localStorage。
 vi.hoisted(() =>
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
 )
@@ -50,7 +49,6 @@ function mkProxy(
   }
 }
 
-/** 假后端：账号文件是 `{accounts:[{who, token}]}` 或 NDJSON，换票用 `code` 里的名字，按真实 bind_limit 校验代理。 */
 function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
   const slots = new Map<string, string | null>()
   const slotProxy = new Map<string, string>()
@@ -135,7 +133,7 @@ function fakePanel(initialProxies?: VmProxySnap[], poolBindLimit = 5) {
                   }
                 })
               } catch {
-                // fall through
+                // ignore
               }
             }
             const message = '不是合法 JSON'
@@ -270,7 +268,6 @@ describe('批量代理选择与随机分散', () => {
     const picked = ['a', 'b', 'c', 'd'].map((k) => res.get(k)?.proxyId)
     expect(picked.filter((id) => id === 'px-ok-1')).toHaveLength(2)
     expect(picked.filter((id) => id === 'px-ok-2')).toHaveLength(2)
-    // 第 5 个超出两台代理总容量 4：不能悄悄选本地代理或禁用/失败/降级/租户代理。
     expect(res.get('e')?.proxyId).toBeNull()
     expect(res.get('e')?.error).toContain('不会自动直连')
   })
@@ -314,7 +311,6 @@ describe('Codex 批量上号', () => {
       ['bad.json', 'failed', '不是合法 JSON'],
       ['c@x.io', 'done', '已上线'],
     ])
-    // 两个成功账号分散到两个不同外部代理，且在结果行上记录选中代理名称。
     expect(new Set([rows()[0].proxyId, rows()[2].proxyId])).toEqual(
       new Set(['px-1', 'px-2'])
     )
@@ -362,7 +358,6 @@ describe('Codex 批量上号', () => {
       proxyId: 'px-free',
     })
 
-    // 未改选直接重试：沿用 px-full（仍然因满额失败）。
     await retryRow(client, rows()[0])
     expect(rows()[0]).toMatchObject({ status: 'failed', proxyId: 'px-full' })
     const createCalls = panel.calls.filter((c) =>
@@ -374,7 +369,6 @@ describe('Codex 批量上号', () => {
       auto_allocate_proxy: false,
     })
 
-    // 改选到 px-free 后重试成功。
     setRowProxyChoice(rows()[0].key, 'px-free')
     await retryRow(client, rows()[0])
     expect(rows()[0]).toMatchObject({

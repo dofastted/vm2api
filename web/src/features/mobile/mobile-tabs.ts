@@ -13,7 +13,6 @@ import {
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { BACKGROUND_POLL_MS } from '@/features/vm/use-vm-slots'
 
-/** 底部导航的五个入口。图标在导航组件里配，这里只管去哪和叫什么。 */
 export const MOBILE_TABS = [
   { to: '/todo', title: '待办' },
   { to: '/vm', title: VIEW_TITLES.vm },
@@ -23,7 +22,6 @@ export const MOBILE_TABS = [
 ] as const
 export type MobileTab = (typeof MOBILE_TABS)[number]
 
-/** 当前账号能打开的入口；`/me` 还没回来时一个也不显示。 */
 export function mobileTabs(
   me:
     | { role?: string | null; views?: readonly string[] | null }
@@ -35,7 +33,6 @@ export function mobileTabs(
   return MOBILE_TABS.filter((tab) => canOpenPath(views, tab.to))
 }
 
-/** 页面归在哪个入口下。没有自己入口的页面都从「更多」进。 */
 export function activeTab(pathname: string): MobileTab['to'] {
   const head = `/${canonicalPath(pathname).split('/')[1] ?? ''}`
   return MOBILE_TABS.find((tab) => tab.to === head)?.to ?? '/more'

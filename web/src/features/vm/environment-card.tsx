@@ -18,10 +18,6 @@ type VmEnvironmentCardProps = {
   onFollowProxy: () => void
 }
 
-/**
- * 槽位环境设置。目前只有时区：kernel.json 的 timezone 热读，不必重启内核。
- * 容器进程环境变量 TZ 仍要换容器才变。
- */
 export function VmEnvironmentCard({
   vm,
   proxy,
@@ -31,7 +27,6 @@ export function VmEnvironmentCard({
 }: VmEnvironmentCardProps) {
   const current = String(vm.timezone || '')
   const [draft, setDraft] = useState(current)
-  // 槽位切换或后端回写新时区后，草稿跟随服务端值重置。
   useEffect(() => setDraft(current), [current])
 
   const proxyZone = validTimezone(proxy?.geo?.timezone)

@@ -20,7 +20,6 @@ function TabsList({
   style,
   ...props
 }: React.ComponentProps<typeof TabsPrimitive.List>) {
-  // Pure CSS scroll shadows when overflowing horizontally (local covers scroll gradients until scrolled).
   const scrollShadowStyle =
     className && /\bbg-(?!muted(?:\s|$))/.test(className)
       ? style

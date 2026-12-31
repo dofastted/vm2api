@@ -22,7 +22,6 @@ export type CreateExit = {
   dedicated?: ReadonlySet<string>
   poolLimit: number
   labelOpts: LocalProxyLabelOpts
-  /** 提交用；null = 自动分配。 */
   proxyId: string | null
 }
 
@@ -66,7 +65,6 @@ export function CreateExitField({
   remote,
 }: {
   exit: CreateExit
-  /** 目标是集群节点。 */
   remote: boolean
 }) {
   return (

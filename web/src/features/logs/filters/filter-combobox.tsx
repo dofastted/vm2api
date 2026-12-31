@@ -16,7 +16,6 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 
-/** hub 用户/供应商下拉的 Popover + Command 组合，按名称在客户端过滤。 */
 export function FilterCombobox({
   id,
   value,

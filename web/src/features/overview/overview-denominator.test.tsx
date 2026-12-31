@@ -421,7 +421,6 @@ describe('Overview manual refresh with FleetActions', () => {
       expect(geminiCount).toBe(2)
     })
     await new Promise((resolve) => setTimeout(resolve, 0))
-    // 必须等待 Gemini 盘点请求完成后再提示「已刷新」。
     expect(mockQueryState.toastSuccess).not.toHaveBeenCalled()
 
     resolveSecondGemini(

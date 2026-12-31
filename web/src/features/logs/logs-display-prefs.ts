@@ -44,7 +44,6 @@ export const LOGS_COLUMN_ORDER: readonly LogsColumnId[] = [
   'performance',
 ] as const
 
-/** 与 `virtualized-logs-table.tsx` 原有列比例（min-w / flex）一致的单一规格表。 */
 export const LOGS_COLUMN_SPECS: Record<LogsColumnId, LogsColumnSpec> = {
   time: {
     id: 'time',

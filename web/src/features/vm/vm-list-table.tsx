@@ -130,25 +130,18 @@ import {
   type TableColumns,
 } from './vm-table-columns'
 
-/** 点到这些元素时不算点了整行。 */
 const ROW_INTERACTIVE =
   'button, a, input, select, textarea, label, [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
 
-/** 表格每页行数；不足一页时不出现翻页条。 */
 const VM_TABLE_PAGE_SIZE = 50
-/** 行高固定，虚拟化不用逐行量。和 vm-editorial.css 里的 .ve-dt 一致。 */
 const ROW_HEIGHT = 47
 
 const NONE = <span className='ve-3'>—</span>
 
-// ---------- 一行的数据 ----------
-
-/** 一行需要的数字，排序与渲染共用。 */
 type RowData = {
   vm: Vm
   health: number | null
   quota: SlotQuota
-  /** 5H / 7D / Fable 以及 Codex 的自定义窗口，都是剩余口径。 */
   windows: QuotaReading[]
   today: ReturnType<typeof vmTodayStats>
   hasSeats: boolean
@@ -188,9 +181,7 @@ const leftOf = (key: string) => (r: RowData) =>
     ? null
     : (r.windows.find((w) => w.key === key)?.left ?? null)
 
-/** 能排序的列。没有读数返回 null，排在同状态的最后。 */
 const SORT_VALUE = {
-  /** 先分厂牌再按序号，和「编号顺序」一致。 */
   code: (r: RowData) => {
     const seq = slotSeqOf(r.vm)
     return seq == null ? null : slotProviderOrder(r.vm) * 1e9 + seq
@@ -235,7 +226,6 @@ type SortKey = keyof typeof SORT_VALUE
 const isSortKey = (key: string): key is SortKey =>
   Object.prototype.hasOwnProperty.call(SORT_VALUE, key)
 
-/** 第一次点按升序的列：先看差的、快用完的、快到期的。其余先看大的。 */
 const ASC_FIRST: ReadonlySet<string> = new Set([
   'code',
   'name',
@@ -245,10 +235,6 @@ const ASC_FIRST: ReadonlySet<string> = new Set([
   'expiry',
 ])
 
-/**
- * 点一次表头后的排序列：默认方向 → 反向 → 取消。
- * 普通点击只按这一列排；`additive`（按住 Shift）保留其他列，新列接在最后。
- */
 export function nextColSort(
   sort: readonly VmTableSort[],
   key: string,
@@ -266,10 +252,6 @@ export function nextColSort(
   )
 }
 
-/**
- * 可用在前、受限沉底、不可用最后（凭证失效的再往后）；排序只在同状态内生效。
- * 按编号排是为了按号找槽，要整张表连号，不分状态。
- */
 function stateRank(vm: Vm): number {
   if (availabilityStateOf(vm) !== 'unavailable')
     return vmListState(vm) === 'restricted' ? 1 : 0
@@ -301,8 +283,6 @@ function sortRows(rows: RowData[], sort: readonly VmTableSort[]): RowData[] {
     })
     .map((x) => x.r)
 }
-
-// ---------- 单元格 ----------
 
 export function formatGeminiGeoChip(
   geo?: GeminiComputerGeo | null
@@ -436,7 +416,6 @@ function IdentityCell({
   )
 }
 
-/** 实例：运行方式、内核、所在机器。默认不显示。 */
 function InstanceCell({ vm }: { vm: Vm }) {
   const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
   const type = (vm.runtime as { type?: unknown } | undefined)?.type
@@ -477,7 +456,6 @@ function ExitCell({ vm }: { vm: Vm }) {
       <ProxyChip
         vm={vm}
         perms={perms}
-        // 通畅是常态，不铺底色；有问题的才显眼。
         className={cn(
           'max-w-[190px]',
           vmProxyTone(vm) === 'ok' && 'bg-transparent p-0 text-foreground'
@@ -520,7 +498,6 @@ function PriorityText({ vm }: { vm: Vm }) {
   )
 }
 
-/** 一行状态原因，颜色跟着状态走。 */
 function ReasonText({ vm, text }: { vm: Vm; text: string | null }) {
   return (
     <span
@@ -535,7 +512,6 @@ function ReasonText({ vm, text }: { vm: Vm; text: string | null }) {
   )
 }
 
-/** 健康诊断的提醒。 */
 function SlotHealth({ vm, now }: { vm: Vm; now: number }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
@@ -551,7 +527,6 @@ function SlotHealth({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-/** 自动关机的倒计时或结果。 */
 function SlotAutoStop({ vm }: { vm: Vm }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
@@ -575,7 +550,6 @@ function fullReason(vm: Vm, now: number): string | null {
     : base
 }
 
-/** 开关、优先级和推理内核。OpenAI 的提醒和原因都在「模型降级」列，这里不重复。 */
 function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const readOnly = useVmActions().readOnly === true
   const codex = isCodexVm(vm)
@@ -647,7 +621,6 @@ const QUOTA_TEXT: Record<
   unknown: '额度未知',
 }
 
-/** 一个窗口的剩余额度。没有可信读数时写原因，不画进度条。 */
 function QuotaCell({
   r,
   window,
@@ -673,7 +646,6 @@ function QuotaCell({
         </span>
       )
     }
-    // Codex 的自定义周期（如 24h）没有自己的列，按顺序借用 5H、7D 两列并写明周期。
     const custom = r.windows.filter(
       (w) => !['5h', '7d', 'fable'].includes(w.key)
     )
@@ -709,16 +681,10 @@ function QuotaCell({
   )
 }
 
-/**
- * OpenAI 的所有提醒都在这一列：上面是降级、诊断和停调标记，下面写原因。
- * 第二行只写一样：原因、自动关机倒计时或检测时间，免得把 7D 列挤到操作列底下。
- * 检测时间在徽章的悬停提示里一直有。
- */
 function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
   const deg = vm.openai_degradation ?? null
   const state = vmListState(vm)
   const base = fullReason(vm, now)
-  // 只因降级受限、或者一切正常时，槽位原因没有新信息。
   const known =
     !vm.warmup &&
     (state === 'normal'
@@ -752,7 +718,6 @@ function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-/** Gemini 各模型系列的剩余额度，下面一行是可用模型数和 AI 积分。 */
 function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
   const { vm, quota } = r
   const env = vm.gemini
@@ -767,7 +732,6 @@ function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
   const geoSource = classifyGeoSource(geo?.source)
   const displayModelId = (m: (typeof availability.models)[number]): string =>
     m.provider === 'google' ? m.publicId : m.rawId
-  // 主文写了额度不可信（快照过期、未知等），悬停提示也不给旧余量和旧重置时间。
   const untrusted =
     quota.kind === 'text' || env.quota_status?.snapshot_state === 'unknown'
   const models = untrusted
@@ -903,7 +867,6 @@ function overflowShortfall(vm: Vm): string {
   return `老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
 }
 
-/** 请求中 / 现在的上限。上限变化时格子里直接能看到，差在哪里写在悬停提示里。 */
 function InflightCell({ vm, inflight }: { vm: Vm; inflight: number }) {
   const max = requestLimit(vm) || '不限'
   const title = [
@@ -1017,7 +980,6 @@ const COLS: Record<string, Col> = {
   supplier: { cell: (r) => <SupplierCell vm={r.vm} /> },
 }
 
-/** 手机上的详细运维：同一张卡片往下展开其余字段，不让表格横向滚。 */
 export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const r = rowData(vm, now)
   const readOnly = useVmActions().readOnly === true
@@ -1045,9 +1007,6 @@ export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-// ---------- 表格 ----------
-
-/** 所有可移动列表头共用把手，调宽手势不冒泡为换序拖动。 */
 function ColResizer({
   id,
   width,
@@ -1116,7 +1075,6 @@ function ColResizer({
   )
 }
 
-/** 把手所在表头格现在的宽度，拖动和键盘调宽都从它算起。 */
 function headerWidth(handle: Element): number {
   return (
     handle.closest('[role="columnheader"]')?.getBoundingClientRect().width || 0
@@ -1131,9 +1089,7 @@ type RowProps = {
   open: boolean
   selected: boolean
   onOpen: OpenSlot
-  /** 传了就是批量勾选状态，点整行也是勾选。 */
   onToggle?: VmBatchSelection['onToggle']
-  /** 在整页里第几行，从 1 起；表头是第 1 行。 */
   index: number
 }
 
@@ -1163,7 +1119,6 @@ const VmTableRow = memo(function VmTableRow({
       data-selected={selected ? '' : undefined}
       onClick={(e) => {
         const target = e.target as Element
-        // 菜单和弹窗挂在 body 上，但 React 事件仍会冒泡到这一行。
         if (!e.currentTarget.contains(target)) return
         if (target.closest(ROW_INTERACTIVE)) return
         if (String(globalThis.getSelection?.() ?? '')) return
@@ -1219,7 +1174,6 @@ const VmTableRow = memo(function VmTableRow({
   )
 })
 
-/** 详细运维的表格。排序和列布局由页面持有，工具栏上才能一起显示和清除。 */
 export function VmTable({
   vms,
   scope = 'all',
@@ -1236,22 +1190,17 @@ export function VmTable({
   initialScroll = 0,
 }: {
   vms: Vm[]
-  /** 当前平台，决定平台专属列的表头。 */
   scope?: string
   columns: TableColumns
-  /** 排序列，靠前的优先；不认识的列忽略。 */
   sort: readonly VmTableSort[]
   onSortChange: (sort: VmTableSort[]) => void
   page?: number
   onPageChange: (page: number) => void
-  /** 本页实际行序，供批量勾选和抽屉翻页使用。 */
   onPageIds?: (ids: string[]) => void
   showSlotCode?: boolean
-  /** 抽屉里正开着的那台。 */
   openId?: string | null
   selection?: VmBatchSelection
   onOpen: OpenSlot
-  /** 回到本页时先滚到这里；列表数据没到齐之前传 0。 */
   initialScroll?: number
 }) {
   const now = useNow()
@@ -1339,7 +1288,6 @@ export function VmTable({
     stopResize.current = finish
   }
 
-  /** ↑ / ↓ 在各行的打开按钮之间移动。 */
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
     const target = e.target as HTMLElement
@@ -1358,7 +1306,6 @@ export function VmTable({
     : 0
   const allPicked = pageIds.length > 0 && picked === pageIds.length
 
-  /** 表头里可以排序的文字。 */
   const sortLabel = (key: string, label: string) => {
     if (!isSortKey(key)) return label
     const at = sort.findIndex((s) => s.key === key)
@@ -1383,7 +1330,6 @@ export function VmTable({
       </button>
     )
   }
-  // 读屏一次只认一列，报优先级最高的那列。
   const ariaSort = (key: string) =>
     sort[0]?.key === key
       ? sort[0].dir > 0
@@ -1398,7 +1344,6 @@ export function VmTable({
         data-vm-table
         data-virtualized={virtual ? 'true' : undefined}
         className='ve-tw'
-        // 屏幕很矮时至少露出五行，再不够就让页面滚动。
         style={{ '--ve-rows': Math.min(pageRows.length, 5) } as CSSProperties}
       >
         <div

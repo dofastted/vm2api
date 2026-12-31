@@ -46,7 +46,6 @@ const MS_FORMAT = new Intl.NumberFormat('zh-CN', {
   maximumFractionDigits: 0,
 })
 
-/** <1s 用毫秒，否则 1 位小数秒（hub `formatResponseTime`）。 */
 function formatResponseTime(ms: number | null): string {
   if (ms == null || !Number.isFinite(ms)) return '-'
   if (ms < 1000) return MS_FORMAT.format(ms)

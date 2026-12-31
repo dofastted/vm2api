@@ -57,7 +57,6 @@ export function normalizeSlotPersonaPreset(
   return fallback
 }
 
-/** Gateway PATCH: empty string means inherit the settings-page preset. */
 export function slotPersonaPatchValue(value: SlotPersonaPreset) {
   return value === 'inherit' ? '' : value
 }

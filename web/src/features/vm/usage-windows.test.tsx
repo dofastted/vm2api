@@ -41,7 +41,6 @@ it('shows a stale Codex window as pending until a new sample arrives', () => {
   }
   const draw = (now: number) =>
     renderToStaticMarkup(<QuotaSummary vm={vm} now={now} />)
-  // 上报的是已用，界面写剩余：95 → 5，37 → 63
   expect(draw(Date.parse(reset) - 1)).toContain('>5%<')
   const expired = draw(Date.parse(reset))
   expect(expired).toContain('待刷新')

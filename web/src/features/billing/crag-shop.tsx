@@ -146,7 +146,7 @@ function writeCachedCatalog(
       JSON.stringify(snapshot)
     )
   } catch {
-    // Ignore storage quota or restricted browser mode failures.
+    // ignore
   }
 }
 
@@ -266,8 +266,6 @@ function applicationError(
   ) {
     text = quoteProblem(error)
   } else if (code === 'shop_session_stale') {
-    // Not the same as being signed out: the session is valid but predates the buyer
-    // binding, so "please sign in" would be advice the user is already following.
     text = '登录状态需要刷新才能读取订单。请重新登录一次，不要重复购买。'
   } else if (isApiError(error) && error.status === 401) {
     text = '登录已过期，请重新登录后核对原订单。'
@@ -302,10 +300,8 @@ export type ShopContext = {
   orders: readonly Order[] | undefined
   onUpdated: () => void
   onRenewOrder: (orderId: string, amountMinor: number, method: Method) => void
-  /** 滚回选购区，补买槽位时用。 */
   onBuyMore: () => void
   tool: ShopTool | undefined
-  /** 选中一个高级工具；折叠着时一并展开。 */
   onTool: (tool: ShopTool) => void
 }
 
@@ -322,7 +318,6 @@ export type ShopTool =
 
 export type ShopSlots = {
   summary: SlotsSummary
-  /** 运行中的 cli-node 槽数量，用户勾选确认后才会切换。 */
   switchable?: number
   body: (ctx: ShopContext, focusSwitch: boolean) => ReactNode
 }
@@ -347,9 +342,7 @@ export function ShopOrders({
   onProduct?: (product: ShopProduct) => void
   onFulfilledActive?: () => void
   onApplyRenewal?: (orderId: string) => Promise<void>
-  /** 只有异常时才出现，正常时返回 null。 */
   alerts?: (ctx: ShopContext) => ReactNode
-  /** 折叠区收起时不读运行中的槽，参数为 undefined，摘要只用宿主数据。 */
   slots?: (running?: CragShopSlots) => ShopSlots
   tools?: (ctx: ShopContext) => ReactNode
   isAdmin: boolean
@@ -394,8 +387,7 @@ export function ShopOrders({
     Record<string, ApplicationFeedback>
   >({})
   const [ordersProblem, setOrdersProblem] = useState('')
-  // Keep these last: the unit tests inject state by useState call order, so inserting a
-  // hook above shifts every index after it and silently rewires unrelated assertions.
+  // Keep these last: unit tests inject state by useState call order.
   const [recoverOpen, setRecoverOpen] = useState(false)
   const [recoverId, setRecoverId] = useState('')
   const [pendingPurchase, setPendingPurchase] = useState<PendingPurchase>()
@@ -432,8 +424,6 @@ export function ShopOrders({
     setNotice('')
     setOrdersProblem('')
   }
-  // A cancelled or expired checkout is history, not work. It stays reachable, but the
-  // order the buyer came for should not have to be found among closed ones.
   const activeOrders = orders?.filter((order) => order.status !== 'cancelled')
   const closedOrders = orders?.filter((order) => order.status === 'cancelled')
   const targets = useQuery({
@@ -453,7 +443,6 @@ export function ShopOrders({
     ...cragShopSlotsQueryOptions(),
     enabled: isAdmin && !isGemini && slotsOpen,
   })
-  // 收起后不再轮询，缓存里的旧数字也不用。
   const slots = slotsFor?.(
     isAdmin && !isGemini && slotsOpen && !runningSlots.isError
       ? runningSlots.data
@@ -486,7 +475,6 @@ export function ShopOrders({
     let lastCheckedAt = 0
 
     function loadCatalog(force = false) {
-      // Focus, interval and manual refresh share one bounded request.
       if (active) return
       const now = Date.now()
       if (
@@ -554,7 +542,6 @@ export function ShopOrders({
           setCatalogRevision((current) => current + 1)
           const fallbackSku = defaultPlanSku(catalogData)
           if (fallbackSku !== undefined) {
-            // Keep the buyer's choice across refreshes, even while payment is closed.
             setPlanSku((sku) => sku ?? fallbackSku)
           }
         })
@@ -678,7 +665,6 @@ export function ShopOrders({
   useEffect(() => {
     if (!watchedId) return
     const controller = new AbortController()
-    // 只更新这一单，不走整页刷新，免得按钮每隔几秒闪一次禁用。
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return
       void request<Order>(`${root}/orders/${encodeURIComponent(watchedId)}`, {
@@ -695,7 +681,6 @@ export function ShopOrders({
           if (updated.activation?.state === 'active') onFulfilledActive?.()
         },
         () => {
-          // 下一轮会再读；列表里仍是上次确认的状态。
         }
       )
     }, orderPollMs)
@@ -703,7 +688,6 @@ export function ShopOrders({
       window.clearInterval(interval)
       controller.abort()
     }
-    // onFulfilledActive 每次渲染都是新函数，放进依赖会让计时器一直重来。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request, root, watchedId])
 
@@ -842,7 +826,7 @@ export function ShopOrders({
         try {
           if (await confirm(await requestOrder(false))) return
         } catch {
-          // A failed status request cannot establish whether redemption succeeded.
+          // ignore
         }
       }
       feedback({
@@ -940,8 +924,6 @@ export function ShopOrders({
     catalog.status === 'ready' ? catalog.data.presentation : undefined
   // 纯函数，不包 useMemo：预览页的测试 mock 对 hook 调用顺序敏感，两边保持同一写法。
   const layout = normalizeLayout(presentation?.layout)
-  // 目录没有 layout 时等同于全默认排版（crag-auth 在布局等于默认时直接不写该键），
-  // 所以订单区位置一律由 orders_position 决定，不再看 isAdmin。
   const ordersSide = layout.ordersPosition === 'side'
   const commerce =
     catalog.status === 'ready' ? catalog.data.commerce : undefined
@@ -990,7 +972,6 @@ export function ShopOrders({
         ? { vm_id: targetVmId }
         : undefined
     const last = intent.current
-    // Keep a retry on the exact original request even if the target has since gone offline.
     const same =
       last &&
       last.sku === selection.sku &&
@@ -1155,7 +1136,6 @@ export function ShopOrders({
           item.order_id === updated.order_id ? updated : item
         )
       )
-      // 接口返回 200 不代表成功，以返回的 activation 为准。
       const state = updated.activation?.state
       if (state === 'active') {
         onFulfilledActive?.()
@@ -1171,8 +1151,6 @@ export function ShopOrders({
     await run(async () => {
       setClaim(undefined)
       setCopiedVoucher(null)
-      // `request`, not `api`: on the device page there is no panel session, so `api`
-      // would reject this locally with a 401 before it was ever sent.
       const code = await request<{ order_id: string; redemption_code: string }>(
         `${root}/orders/${encodeURIComponent(order.order_id)}/claim`,
         { method: 'POST', body: '{}' }
@@ -1485,7 +1463,6 @@ export function ShopOrders({
     ) : (
       ordersSummary(orders && countOrders(orders))
     ),
-    // 有槽位摘要时进度跟着槽位走，免登录页没有槽位摘要，跟着订单走。
     live: slots ? null : live,
     body: ordersBody,
   }
@@ -1526,7 +1503,6 @@ export function ShopOrders({
       </div>
     ) : commerce && hasPurchaseOptions ? (
       <CragCommerce
-        // 单价和上下限按产品分开，换产品时槽位数、月数和优惠码都要重来。
         key={product}
         rules={commerce}
         plans={plans}
@@ -1824,7 +1800,6 @@ export function ShopOrders({
   )
 }
 
-/** 折叠区可能刚打开，等这一帧画完再滚动。 */
 function scrollToSection(id: string) {
   if (typeof requestAnimationFrame !== 'function') return
   requestAnimationFrame(() => {

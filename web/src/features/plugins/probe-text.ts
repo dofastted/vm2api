@@ -1,23 +1,15 @@
 import type { PluginSlotState } from '@/types/panel-plugins'
 
-/**
- * 后端存的是排查用的短语，这里翻成一句人话。格式对不上就原样返回：不丢内容，
- * 也不推断好坏——`tone` 只取后端的 `last_probe_result`，账号结论另看 status / restricted。
- */
 export type ProbeTone = 'ok' | 'bad' | 'error' | 'none'
 
 export type ProbeText = {
   tone: ProbeTone
   text: string
   sub: string
-  /** 登录失效，自动检测恢复不了，要人工重新授权。 */
   login: boolean
-  /** 从业务流量的响应特征判断的，不是主动探测。 */
   passive: boolean
   clip?: string
-  /** [全文, 题名, 结果, 没有结果的原因] */
   quiz: RegExpMatchArray | null
-  /** [全文, 判定, 模型回答] */
   heard: RegExpMatchArray | null
 }
 
@@ -27,9 +19,7 @@ const TONE: Record<string, ProbeTone> = {
   error: 'error',
 }
 
-/** `音频通过 · 糖果题答错 · …`；没有结果时题名后面带括号写原因。 */
 const QUIZ_RE = /^音频通过 · (.+?)(通过|答错|未确定)(?:（(.+?)）)?(?= · |$)/
-/** `200/听写错误 · 数字音频 · 听到「none」 · 输入 32 token · …` */
 const HEARD_RE =
   /(?:^|^音频通过 · .+ · )200\/(听写正确|听写错误|音频已计入|音频被丢弃|无法判定) · [^·]+ · (?:听到|回复)「([\s\S]*)」 · 输入 /
 const LOGIN_RE = /requires reauthorization|\bauth_dead\b/
@@ -127,7 +117,6 @@ const ACTION: Record<string, string> = {
   MANUAL_RECOVER: '已手动恢复调度',
 }
 
-/** 最近动作翻成人话；认不出的原样返回。 */
 export function actionText(slot: PluginSlotState, threshold: number): string {
   const raw = slot.last_action
   if (!raw) return '还没有动作'
@@ -150,7 +139,6 @@ export function actionText(slot: PluginSlotState, threshold: number): string {
     text = `换代理失败：${code === 'degraded_pool_changed' ? '选中的节点已不在专属代理池里，下次再选' : code}`
   }
   if (!text) return raw
-  // 旧记录中受限账号再次被动命中时，last_action 可能仍是更早的动作。
   if (
     slot.restricted &&
     result === 'degraded' &&
@@ -161,7 +149,6 @@ export function actionText(slot: PluginSlotState, threshold: number): string {
   return main === raw ? text : `${text}，${limit}`
 }
 
-/** 准确时间 `12/25 03:11:55`（本地时区），不是今年的带年份。 */
 export function fmtClock(value: string, now: number): string {
   const d = new Date(value)
   if (Number.isNaN(d.getTime())) return value

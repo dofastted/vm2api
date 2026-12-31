@@ -76,7 +76,6 @@ function useCopyFeedback() {
   return { done, copy }
 }
 
-/** Short copyable chip used on entry strips and the welcome snippets. */
 export function CopyChip({
   text,
   mono = true,
@@ -112,7 +111,6 @@ export function CopyChip({
   )
 }
 
-/** Icon-only copy control for multiline snippets. */
 export function CopyButton({
   text,
   label,

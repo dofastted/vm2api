@@ -1,6 +1,5 @@
 import { api } from '@/lib/api'
 
-/** 品牌清洗和 Google 清洗的自定义规则，两边字段相同。 */
 export type SanitizerRule = {
   id: string
   label: string
@@ -75,7 +74,6 @@ export type SanitizerId = keyof typeof SANITIZERS
 
 export const MAX_SANITIZER_RULES = 64
 
-/** 只有 * 的规则会匹配所有内容，后端不收。转义过的 \* 算普通字符。 */
 export function isPureWildcard(pattern: string): boolean {
   return pattern.replace(/\\[nrt\\*]/g, 'x').replace(/\*/g, '') === ''
 }
@@ -120,7 +118,6 @@ export type PreviewResult = {
   changed: boolean
 }
 
-/** 用页面上的规则（含未保存的）试一段文本，不影响线上。 */
 export async function previewSanitizer(
   kind: SanitizerId,
   text: PreviewText,
@@ -132,7 +129,6 @@ export async function previewSanitizer(
       body: JSON.stringify({ channel: 'craggemini', ...text, config }),
     })
   }
-  // 这个接口把提示词叫 system。
   type Raw = Omit<PreviewText, 'prompt'> & { system: string }
   const { prompt, ...rest } = text
   const data = await api<{ before: Raw; after: Raw; changed: boolean }>(
@@ -157,8 +153,6 @@ export async function previewSanitizer(
     changed: data.changed,
   }
 }
-
-/* ---------- 内容脱敏的匹配规则 ---------- */
 
 export type RedactionRule = { kind: string; prefix: string; regex: string }
 export type RedactionRuleItem = {

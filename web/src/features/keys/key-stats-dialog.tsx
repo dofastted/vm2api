@@ -35,7 +35,6 @@ import {
 } from '@/features/vm/vm-stats-dialog'
 import { summarizeUsageStats } from '@/features/vm/vm-stats-model'
 
-/** 一把密钥近 30 天的用量。版式跟虚拟机「查看统计」相同，数据只含这把 key。 */
 export function KeyStatsDialog({
   item,
   vms,

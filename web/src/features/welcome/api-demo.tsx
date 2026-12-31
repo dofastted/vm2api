@@ -31,7 +31,6 @@ const TONES = {
   },
 }
 
-// Example payloads mirror the three entries documented on /guide/api.
 const DEMOS: Demo[] = [
   {
     id: 'messages',
@@ -87,7 +86,6 @@ const DEMOS: Demo[] = [
 
 const STRING_RE = /"[^"]*"/g
 
-/** Colors JSON-ish lines: keys sky, string values amber, punctuation muted. */
 function Json({ line }: { line: string }) {
   const parts: React.ReactNode[] = []
   let cursor = 0
@@ -126,7 +124,6 @@ function Json({ line }: { line: string }) {
   return <div className='break-words whitespace-pre-wrap'>{parts}</div>
 }
 
-/** Static request/response card: switching tabs is the only interaction. */
 export function ApiDemo({ baseUrl }: { baseUrl: string }) {
   const [activeId, setActiveId] = useState<string>(DEMOS[0].id)
   const demo = DEMOS.find((d) => d.id === activeId) ?? DEMOS[0]

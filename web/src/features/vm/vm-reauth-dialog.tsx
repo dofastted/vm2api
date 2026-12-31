@@ -13,7 +13,6 @@ import { CredentialPanel } from '@/features/vm/credential-panel'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
-/** 重新授权：复用导入凭证面板（授权链接 / 粘贴 code / 直接写入）。 */
 export function VmReauthDialog({
   vm,
   onOpenChange,

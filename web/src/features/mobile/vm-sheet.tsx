@@ -25,7 +25,6 @@ import { BottomSheet } from './bottom-sheet'
 
 export type OpenedSlot = { id: string; section?: SlotSection }
 
-/** 固定在底部的主要操作：眼下该做的那一步，没有就放连通性测试。 */
 function MainAction({
   vm,
   now,
@@ -55,7 +54,6 @@ function MainAction({
   )
 }
 
-/** 单台详情。内容和电脑版抽屉是同一份，只换了外框和操作的位置。 */
 export function VmSheet({
   vm,
   section,
@@ -65,13 +63,11 @@ export function VmSheet({
 }: {
   vm: Vm | null
   section?: SlotSection
-  /** 屏幕上从上到下的顺序，用来翻上一台、下一台。 */
   order: readonly string[]
   onOpen: (next: OpenedSlot) => void
   onClose: () => void
 }) {
   const now = useNow()
-  // 关闭动画期间还要画着最后那台。
   const [last, setLast] = useState(vm)
   if (vm && vm !== last) setLast(vm)
   const shown = vm ?? last

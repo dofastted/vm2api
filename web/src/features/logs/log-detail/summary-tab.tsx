@@ -302,7 +302,6 @@ function extractJevScores(details: UsageLogRow['errorDetails']) {
   return items
 }
 
-// 观察放行会在原裁决上追加原因。投递前拦截则只写错误码和终态。
 function foreignSessionVerdict(row: UsageLogRow) {
   const codes = [row.errorCode, row.finalState]
   if (codes.includes('session_verification_unavailable')) {
@@ -826,7 +825,6 @@ function resolveFailureGuidance(
   return null
 }
 
-/** 「概览」：hub SummaryTab 的各区块，按 vm2api 实有字段取舍。 */
 export function SummaryTab({
   row,
   scrollToRedirect,

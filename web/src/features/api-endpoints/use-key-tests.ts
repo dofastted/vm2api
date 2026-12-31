@@ -21,10 +21,8 @@ export type KeyTests = ReturnType<typeof useKeyTests>
 
 const MAX_PARALLEL = 3
 
-/** 逐把测试上游密钥：结果按自己发出的请求对应到行，一把一把地出。 */
 export function useKeyTests(proxies: VmProxySnap[] | undefined) {
   const [results, setResults] = useState(readResults)
-  /** 用没保存的地址测的，不改这把密钥的状态。 */
   const [trials, setTrials] = useState<Record<string, TestResult>>({})
   const [testing, setTesting] = useState<Record<string, 'wait' | 'run'>>({})
   const [batch, setBatch] = useState<{ done: number; total: number } | null>(
@@ -32,7 +30,6 @@ export function useKeyTests(proxies: VmProxySnap[] | undefined) {
   )
   const [shared, setShared] = useState({ message: 'Hi', max_tokens: 256 })
   const [models, setModels] = useState<Record<string, string>>({})
-  // 测到一半换了密钥或代理，回来的结果已经不算数。
   const version = useRef<Record<string, number>>({})
   const running = useRef(new Set<string>())
 
@@ -91,7 +88,6 @@ export function useKeyTests(proxies: VmProxySnap[] | undefined) {
     return result
   }
 
-  /** 最多同时测 3 把，测完一把出一行。 */
   async function testMany(
     jobs: TestJob[],
     options: { trial?: Trial; model?: string } = {}
@@ -123,7 +119,6 @@ export function useKeyTests(proxies: VmProxySnap[] | undefined) {
     testMany,
     forget,
     clearTrials: useCallback(() => setTrials({}), []),
-    /** 保存了试过的地址：这些结果从此算数，没试过的作废。 */
     adoptTrials: (ids: string[]) => {
       const kept = Object.fromEntries(
         ids

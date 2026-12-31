@@ -68,15 +68,8 @@ export type CragGeminiSystemPromptRule = {
 }
 
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
-/**
- * SSOT mirror of `routing.compatibility.craggemini_system_prompt_tag`
- * (Rust `gateway-sanitize::gemini_waf`): the XML tag
- * wrapping caller system directives relocated into `contents[]`.
- */
 export const CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT = 'system_prompt'
-/** Safe XML identifier: ASCII letter first, then letters/digits/underscore/hyphen, <= 64 chars. */
 export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/
-/** Host-reserved tags that may NOT be reused as the wrapper tag (case-insensitive). */
 export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED = [
   'identity',
   'USER_REQUEST',
@@ -101,12 +94,6 @@ export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED = [
   'cli_overrides',
 ] as const
 
-/**
- * SSOT mirror of `routing.compatibility.craggemini_custom_agent_profile`
- * (Rust `gateway-sanitize::gemini_waf`,
- * `test/fixtures/gemini-custom-agent-profile-golden.json`): the custom agent name used in
- * zero-inject mode (`craggemini_persona_preset = zero`).
- */
 export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT = 'coding-agent'
 export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_RESERVED = [
@@ -190,7 +177,6 @@ export function setCragGeminiPersona(
   server?: Compat
 ): Compat {
   const next = { ...compat }
-  // Undo restores the original spelling or absence, even on legacy inherited configurations.
   if (server && preset === cragGeminiPersonaFromCompat(server)) {
     if ('craggemini_persona_preset' in server) {
       next.craggemini_persona_preset = server.craggemini_persona_preset
@@ -238,10 +224,6 @@ export function cragGeminiSystemPlacementFromCompat(
   return 'contents'
 }
 
-/**
- * Strips whitespace plus one matched `<`/`>` pair so the panel accepts either `system_prompt` or
- * `<system_prompt>`. Returns the bare candidate (not validated).
- */
 export function canonicalizeCragGeminiSystemPromptTagInput(
   value: unknown
 ): string {
@@ -252,7 +234,6 @@ export function canonicalizeCragGeminiSystemPromptTagInput(
   return raw
 }
 
-/** True when `tag` collides with a host-reserved envelope name (case-insensitive). */
 export function isReservedCragGeminiSystemPromptTag(tag: string): boolean {
   const lower = tag.toLowerCase()
   return CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED.some(
@@ -260,10 +241,6 @@ export function isReservedCragGeminiSystemPromptTag(tag: string): boolean {
   )
 }
 
-/**
- * Read-path normalizer: fails SAFE back to `system_prompt` for missing/invalid/reserved values, so
- * a bad stored config can never drop the wrapper or emit a host-reserved envelope.
- */
 export function cragGeminiSystemPromptTagFromCompat(
   compat: Compat | undefined
 ): string {
@@ -280,10 +257,6 @@ export function cragGeminiSystemPromptTagFromCompat(
   return candidate
 }
 
-/**
- * Returns `null` when `value` is a usable custom agent name, otherwise a short machine reason:
- * `format` | `reserved` | `brand`. Matches `test/fixtures/gemini-custom-agent-profile-golden.json`.
- */
 export function cragGeminiCustomAgentProfileProblem(
   value: unknown
 ): CragGeminiCustomAgentProfileProblemCode | null {
@@ -307,10 +280,6 @@ export function cragGeminiCustomAgentProfileProblem(
   return null
 }
 
-/**
- * Save/inline validation message for `routing.compatibility.craggemini_custom_agent_profile`.
- * Blank / unset values return `null` because clearing restores the default `coding-agent`.
- */
 export function cragGeminiCustomAgentProfileProblemMessage(
   value: unknown
 ): string | null {
@@ -333,7 +302,6 @@ export function cragGeminiCustomAgentProfileProblemMessage(
   return null
 }
 
-/** Read-path normalizer: empty / invalid / reserved / brand-tainted values fall back to `coding-agent`. */
 export function normalizeCragGeminiCustomAgentProfile(value: unknown): string {
   if (cragGeminiCustomAgentProfileProblem(value) !== null) {
     return CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT
@@ -557,7 +525,7 @@ export function applyCragGeminiPreviewRules(
       const re = new RegExp(rule.pattern, rule.case_sensitive ? 'g' : 'gi')
       out = out.replace(re, replacement)
     } catch {
-      // Ignore invalid regex during live typing; validation blocks save.
+      // ignore
     }
   }
   return out

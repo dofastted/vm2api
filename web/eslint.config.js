@@ -25,9 +25,6 @@ export default defineConfig(
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
-      // React Hooks 7 adds compiler-oriented rules that require behavior-level
-      // rewrites. Keep this structural branch on the repository's prior lint
-      // contract; behavior migrations belong in a separate task.
       'react-hooks/set-state-in-effect': 'off',
       'react-hooks/refs': 'off',
       'react-hooks/purity': 'off',
@@ -50,7 +47,6 @@ export default defineConfig(
           ignoreRestSiblings: true,
         },
       ],
-      // Enforce type-only imports for TypeScript types
       '@typescript-eslint/consistent-type-imports': [
         'error',
         {
@@ -59,7 +55,6 @@ export default defineConfig(
           disallowTypeAnnotations: false,
         },
       ],
-      // Keep formatter-separated type imports without allowing duplicate value imports.
       'no-duplicate-imports': ['error', { allowSeparateTypeImports: true }],
     },
   },

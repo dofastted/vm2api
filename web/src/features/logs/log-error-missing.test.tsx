@@ -98,7 +98,6 @@ describe('log error collection missing wording', () => {
       </QueryClientProvider>
     )
     expect(failed).toContain('错误统计加载失败')
-    // Review suggestion B: the stats error offers a retry button.
     expect(failed).toMatch(
       /data-slot="log-stats-error"[\s\S]*?<button[^>]*>(?:<span[^>]*>)?重试(?:<\/span>)?<\/button>/
     )
@@ -168,13 +167,11 @@ describe('log error collection missing wording', () => {
       return captured!
     }
 
-    // 1. 首次折叠：不挂载 UsageLogsFilters、不设 forceMount。
     const initialTree = renderProbe()
     const initialContent = findByType(initialTree, CollapsibleContent)
     expect(initialContent?.props.forceMount).toBeUndefined()
     expect(findByType(initialContent, UsageLogsFilters)).toBeUndefined()
 
-    // 2. 首次展开：挂载 UsageLogsFilters 且开启 forceMount 锁存。
     const collapsible = findByType(initialTree, Collapsible)
     ;(collapsible?.props.onOpenChange as (open: boolean) => void)(true)
     const expandedTree = renderProbe()
@@ -185,7 +182,6 @@ describe('log error collection missing wording', () => {
     )
     expect(findByType(expandedContent, UsageLogsFilters)).toBeDefined()
 
-    // 3. 未应用即折叠：保持挂载（forceMount=true），仅通过 hidden 隐藏。
     ;(
       findByType(expandedTree, Collapsible)?.props.onOpenChange as (
         open: boolean
@@ -202,7 +198,6 @@ describe('log error collection missing wording', () => {
     )
     expect(findByType(collapsedAgainContent, UsageLogsFilters)).toBeDefined()
 
-    // 4. 再次展开：hidden 移除且表单从未卸载；应用与重置仍同步 URL。
     ;(
       findByType(collapsedAgainTree, Collapsible)?.props.onOpenChange as (
         open: boolean
@@ -389,16 +384,13 @@ describe('/logs route loader prefetch', () => {
       preload: boolean
     }) => Promise<void>
 
-    // 悬停触发预取：必须在 stats/batch 返回前立即结束 loader，不能阻塞导航。
     await loader({ context: { queryClient }, deps: {}, preload: true })
     expect(calls).toHaveLength(1)
     expect(calls[0]).toMatch(/^\/api\/panel\/request-logs\/stats\?/)
 
-    // 预取进行中点击进入：立即返回且复用在途 stats 请求，不重复发起。
     await loader({ context: { queryClient }, deps: {}, preload: false })
     expect(calls).toHaveLength(1)
 
-    // stats 返回后按服务端 muted_error_classes 在后台链式预取首屏列表。
     statsDeferred.resolve({ muted_error_classes: ['quota'] })
     await vi.waitFor(() => {
       expect(calls).toHaveLength(2)
@@ -447,7 +439,6 @@ describe('/logs route loader prefetch', () => {
       expect(calls).toHaveLength(2)
     })
 
-    // 预取完成后点击：stats 与首屏列表均命中缓存，不再发网络请求。
     await loader({ context: { queryClient }, deps: {}, preload: false })
     expect(calls).toHaveLength(2)
   })

@@ -17,10 +17,6 @@ import {
   importGeminiProxyText,
 } from './gemini-operations'
 
-/**
- * Step 1 of Gemini import: configure a new SOCKS5 / HTTP proxy inline or pick
- * an open proxy from the existing pool, with a compact summary of the selection.
- */
 export function GeminiImportProxy({
   exits,
   options,

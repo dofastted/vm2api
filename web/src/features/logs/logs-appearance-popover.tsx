@@ -18,7 +18,6 @@ export interface LogsAppearancePopoverProps {
   appearance: LogsAppearancePrefs
   onAppearanceChange: (next: LogsAppearancePrefs) => void
   hasCustomWidths: boolean
-  /** 不传就不显示「列宽」：手机上没有列，不能让人误清电脑版的设置。 */
   onResetWidths?: () => void
   className?: string
   inline?: boolean

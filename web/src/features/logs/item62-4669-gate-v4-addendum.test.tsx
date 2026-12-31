@@ -1,16 +1,3 @@
-/**
- * #4669 gate v4 addendum — 15 cases. Keep v2 and v3 as separate gates.
- * Place at web/src/features/logs/item62-4669-gate-v4-addendum.test.tsx
- * From web/ run ./node_modules/.bin/vitest run src/features/logs/item62-4669-gate-v4-addendum.test.tsx
- * No additional exports, dependencies or hook options required.
- *
- * The public VirtualizedLogsTable owns useInfiniteQuery, refetchInterval, auto-scan
- * and the actual Retry onClick. The fullscreen host keeps the inactive main table
- * mounted, sharing its query. Only presentation/layout is stubbed for Node.
- * The malformed-body test uses the same production query options directly to
- * observe the cache before a rendering error can hide an invalid page.
- * Timings are virtual. Assertions use only HTTP requests, signals and cached rows.
- */
 import { act, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -30,8 +17,6 @@ import {
 import { useLiveUsageLogs } from './use-live-usage-logs'
 import { VirtualizedLogsTable } from './virtualized-logs-table'
 
-// Capture only the currently mounted, enabled Retry control. Never choose a
-// request direction here: a spinner or a missing button cannot issue a GET.
 let retryClick: (() => void) | undefined
 vi.mock('@/components/ui/button', () => ({
   Button({
@@ -152,7 +137,6 @@ function row(name: string, time = 1): UsageLogRow {
 }
 
 function page(logs: UsageLogRow[], hasMore = false): Page {
-  // An empty post-filter page can still have a scan cursor.
   const last = logs[logs.length - 1] ?? history
   return {
     logs,
@@ -276,8 +260,6 @@ class Backend {
     if (reply) return reply(signal)
     if (next) return json(this.next)
     if (this.firstSnapshotFault && this.streams.length) {
-      // The initial native GET succeeds. Each subscription's first GET fails.
-      // All subsequent requests, even an accidental poll, take the same 6.5s.
       if (this.generationWithSnapshot !== this.streams.length) {
         this.generationWithSnapshot = this.streams.length
         if (this.streams.length === 1 && this.firstSnapshotFault === 'timeout')
@@ -290,8 +272,6 @@ class Backend {
   }
 }
 
-// Minimal DOM surface for ReactDOM in the repository's Node Vitest environment.
-// No event dispatch or layout emulation is needed for the button callback.
 function node(tag: string) {
   return Object.assign(new EventTarget(), {
     nodeType: tag === '#text' ? 3 : 1,
@@ -363,13 +343,11 @@ async function tick(ms = 0, action?: () => void) {
     action?.()
     await vi.advanceTimersByTimeAsync(ms)
   })
-  // Let React effects and TanStack's scheduled observer notifications both commit.
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1)
   })
 }
 
-// Let committed renders reconfigure the real query observer between timers.
 async function advance(ms: number) {
   const end = Date.now() + ms
   while (Date.now() < end) await tick(Math.min(250, end - Date.now()) - 1)
@@ -513,8 +491,6 @@ describe('#4669 gate v4', () => {
         expect(api.cursors).toEqual([null])
         api.first = page([row('snapshot', 1), base])
         await advance(90_000)
-        // A healthy transport sends pings throughout. The only GETs are native
-        // page one, failed snapshot and its retry. Zero SSE restarts in 90s.
         expect.soft(api.cursors).toEqual([null])
         expect.soft(api.lists.map((c) => c.at)).toHaveLength(3)
         if (fault === 'timeout')
@@ -537,7 +513,6 @@ describe('#4669 gate v4', () => {
       const before = api.lists.length
       await h.disconnect()
       await advance(90_000)
-      // Exactly one break: at most two subscriptions including the initial one.
       expect.soft(api.lists.map((c) => c.at)).toHaveLength(before)
       expect.soft(api.cursors).toEqual([null, 'ul-a:1'])
       expect.soft(api.streams[1]?.signal?.aborted).toBe(false)
@@ -597,8 +572,6 @@ describe('#4669 gate v4', () => {
     async (phase) => {
       const api = new Backend()
       const scan = page([], true)
-      // The table sees an empty scan page on handshake, then auto-fetches the
-      // next cursor. Fail both the request and TanStack's one native retry.
       api.firstReplies.push(
         async () => json(page([base])),
         async () => json(scan),
@@ -640,8 +613,6 @@ describe('#4669 gate v4', () => {
     expect(h.rows()).toEqual([['healthy']])
   })
 
-  // Disable the table's timer here to isolate header/body deadlines from P1-B.
-  // A successful header starts a new 40s budget for the first body byte.
   it.each([35_000, 38_000])(
     'P2-3: HTTP 200 at %ims then connected 4s later survives',
     async (headerMs) => {
@@ -670,7 +641,6 @@ describe('#4669 gate v4', () => {
     expect(api.cursors).toEqual([null, 'ul-a:1'])
     const slow = api.streams[1]
     const deadline = slow.at + 38_000 + 40_000
-    // The next attempt can respond immediately after the stalled one times out.
     await advance(slow.at + 39_000 - Date.now())
     api.headerMs = 0
     api.firstByteMs = 0

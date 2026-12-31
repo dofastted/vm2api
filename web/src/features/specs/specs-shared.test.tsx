@@ -178,11 +178,9 @@ describe('SpecsPage by role (shared store)', () => {
       expect(html).toContain('共享真机数据库')
       expect(html).toContain('Alice 的 Linux PC')
       expect(html).toContain('共 3 条模板')
-      // Everyone may change the shared items: no read-only markers, no share toggle.
       expect(html).toContain('编辑')
       expect(html).not.toContain('只读')
       expect(html).not.toContain('共享给所有用户')
-      // The admin-only defaults form is neither rendered nor queried.
       expect(html).not.toContain('默认形态')
       expect(qc.getQueryCache().find({ queryKey: ['panel', 'routing'] })).toBe(
         undefined
@@ -408,7 +406,6 @@ describe('create form source selection', () => {
         computerOs: 'linux',
       })
     ).toBeNull()
-    // merged falls back to the bundled pool when the shared database has nothing.
     expect(
       computerSourceBlockedReason({
         ...base,
@@ -477,7 +474,6 @@ describe('Codex round 1 P2-4: the spec preset is not overridden by defaults', ()
         locale: 'ja_JP.UTF-8',
       })
     ).toEqual({ locale: 'ja_JP.UTF-8' })
-    // builtin / database sources: exactly as before.
     for (const source of ['builtin', 'user_db'] as const) {
       expect(
         createLocaleField({
@@ -496,7 +492,6 @@ describe('Codex round 1 P2-8: a dry run only counts for what it checked', () => 
     expect(importPreviewKey('[{"a":1}]', 'append')).toBe(key)
     expect(importPreviewKey('[{"a":2}]', 'append')).not.toBe(key)
     expect(importPreviewKey('[{"a":1}]', 'replace')).not.toBe(key)
-    // A response answers the request it was sent for, and only the newest one counts.
     expect(
       previewStillCurrent({ requestId: 2, latestId: 2, key, currentKey: key })
     ).toBe(true)

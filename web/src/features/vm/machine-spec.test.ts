@@ -263,7 +263,6 @@ describe('memory raise', () => {
   })
 
   it('drops a stale target after a successful raise', () => {
-    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到最小可提档 3g。
     const after = memoryRaiseOptions('2g')
     expect(memoryRaiseTarget('2g', after)).toBe('3g')
     expect(memoryRaiseTarget(null, after)).toBe('3g')

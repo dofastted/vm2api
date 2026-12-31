@@ -65,16 +65,9 @@ export function batchProxyDisplayLabel(
 export type BatchProxyRequest = {
   key: string
   choice: BatchProxyChoice
-  /** 重试时在用户未改选的情况下沿用的上一次代理 ID。 */
   stickyProxyId?: string | null
 }
 
-/**
- * 为一批待导入账号分配代理：
- * 1. 先处理手动指定与重试沿用，扣减它们占用的空位，避免随机项抢占手动项的名额；
- * 2. 随机项只从当前可用、对 Codex 开放、非本地且有余位的代理里选，按「本批最少分配 → 总占用最少 → 随机打散」尽量分散；
- * 3. 无可用外部代理时不悄悄直连，直接返回明确错误。
- */
 export function resolveBatchProxies(
   requests: readonly BatchProxyRequest[],
   pool: BatchProxyPool,
@@ -89,7 +82,6 @@ export function resolveBatchProxies(
   const out = new Map<string, BatchProxyResolution>()
   const randomPending: BatchProxyRequest[] = []
 
-  // Step 1: 手动选择 & 重试沿用
   for (const req of requests) {
     const explicitId =
       req.choice !== PROXY_RANDOM ? req.choice : (req.stickyProxyId ?? null)
@@ -109,7 +101,6 @@ export function resolveBatchProxies(
     })
   }
 
-  // Step 2: 随机代理分散分配（仅可用、对 Codex 开放、非本地、有空位）
   const eligible = vmProxyOptions(pool.proxies, pool.poolLimit, {
     dedicated: pool.degradedPoolIds,
     nodeId: null,

@@ -8,7 +8,6 @@ import { CompactResetActions } from '@/features/vm/claude-reset-compact'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { codexWindowMode } from '@/features/vm/vm-rack-model'
 
-// Gemini 的查询按钮只在页面上有 Gemini 槽位时下载；占位与按钮同高，不跳动。
 const GeminiQuotaActions = lazy(() =>
   import('@/features/vm/gemini-quota-actions').then((m) => ({
     default: m.GeminiQuotaActions,
@@ -21,7 +20,6 @@ function observationPercent(value: number | null | undefined) {
     : `${(value * 100).toFixed(0)}%`
 }
 
-/** Mutable stored state, not raw query receipts; shown only on divergence or staleness. */
 export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
   const observations = vm.quota_observations
   const official = observations?.official
@@ -85,7 +83,6 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-/** GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。 */
 export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
   if (usePanelCapabilities().readOnly) return null
   if (vm.gemini) {

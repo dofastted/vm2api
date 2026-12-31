@@ -188,7 +188,6 @@ export function PoolDetailPage() {
       >
         {pool ? (
           <div className='space-y-4'>
-            {/* 顶部操作与身份栏 */}
             <div className='flex flex-wrap items-center gap-2 rounded-xl border bg-card px-3.5 py-2.5'>
               <Button variant='ghost' size='sm' asChild>
                 <Link to='/pools'>
@@ -282,7 +281,6 @@ export function PoolDetailPage() {
               </div>
             </div>
 
-            {/* 5 个聚焦 Tab */}
             <Tabs
               value={tab}
               onValueChange={handleTabChange}

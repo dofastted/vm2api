@@ -24,9 +24,7 @@ const ENV_FLAGS: [string, PresetFlagField][] = [
 
 type Row = {
   id: string
-  /** 开关位置。 */
   on: boolean
-  /** 实际是否发送。 */
   sent: boolean
   effect: string
   disabled?: boolean
@@ -81,7 +79,6 @@ function SwitchRow({ preset, row }: { preset: PersonaPreset; row: Row }) {
   )
 }
 
-/** 当前档里真正影响出站请求的开关。 */
 export function PromptFields({
   preset,
   compat,
@@ -126,7 +123,6 @@ export function PromptFields({
   })
 
   const runtimeOn = isPresetSectionEnabled(compat, preset, 'env')
-  // 这两个键页面不显示，但存着打开时环境段照常发送，关子项停不下来。
   const hiddenOn =
     presetFlagEnabled(compat, 'persona_env_instructions_presets', preset) ||
     presetFlagEnabled(compat, 'model_env_extra_presets', preset)

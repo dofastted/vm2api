@@ -22,22 +22,16 @@ import { type ProxyEditResult, editOutcome } from './proxy-results'
 import { type ProxyScheme, proxySchemeOf } from './proxy-scheme'
 import { ProxySchemeToggle } from './proxy-scheme-toggle'
 
-/** 与网关 PROXY_LABEL_MAX 一致。 */
 const PROXY_LABEL_MAX = 64
 
 type EditResult = ProxyEditResult & { proxy?: VmProxySnap }
 
-/**
- * 编辑单条代理。账密**不预填** —— 后端不返回账密（只给 has_auth 布尔），
- * 所以留空的语义是「不修改」，与网关 `PUT /proxies/:id` 的按键存在性判定一致。
- */
 export function ProxyEditDialog({
   proxy,
   impact,
   unknown,
   onOpenChange,
 }: {
-  /** null 时关闭。传入即打开并以该条为编辑目标。 */
   impact?: ProxyBatchImpact
   unknown?: boolean
   proxy: VmProxySnap | null
@@ -61,13 +55,10 @@ export function ProxyEditDialog({
   const portInputRef = useRef<HTMLInputElement>(null)
   const usernameInputRef = useRef<HTMLInputElement>(null)
 
-  // 代理名称只影响显示：只改名称时网关不会重载已绑槽位的 worker。
   const labelChanged = label.trim() !== String(proxy?.label || '')
   const localProxy = proxy?.kind === 'local' || proxy?.scheme === 'local'
   const schemeChanged = !localProxy && scheme !== proxySchemeOf(proxy?.scheme)
 
-  // 按 id 重置，而不是按对象身份。代理页每次 refetch 都会产出新的 proxy 对象，
-  // 若依赖对象引用，编辑期间的一次后台刷新就会把用户正在输入的账密清空。
   const proxyId = proxy?.id || ''
   useEffect(() => {
     if (!proxyId) return
@@ -90,8 +81,6 @@ export function ProxyEditDialog({
 
   const save = useMutation({
     mutationFn: () => {
-      // 只发真正改动的键：网关按「键是否存在」区分「不动」与「清空」，
-      // 无脑全量提交会把留空的账密框当成清除指令。
       const patch: Record<string, unknown> = {}
       if (schemeChanged) patch.scheme = scheme
       if (host.trim() && host.trim() !== proxy?.host) patch.host = host.trim()
@@ -120,7 +109,6 @@ export function ProxyEditDialog({
       )
     },
     onSuccess: async (data) => {
-      // 池已经改了，只是部分槽位或出口转发没跟上 —— 说清楚而不是笼统报成功。
       const out = editOutcome(data)
       toast[out.level](out.text)
       onOpenChange(false)
@@ -133,14 +121,9 @@ export function ProxyEditDialog({
   })
 
   const portNum = Number(port.trim())
-  // 空值也算不合法：清空输入框并不表示「删除端口」，而且清空后 patch 里既不
-  // 会带 host/port 也不带账密，提交出去只会换回一个 no_editable_fields 400。
   const portBad =
     !port.trim() || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535
   const hostBad = !host.trim()
-  // SOCKS5 没有「只有密码」的认证方式，后端 socks5Record() 见用户名为空就把
-  // 密码一并丢掉。原本无账密的代理若只填密码，网关会以
-  // password_without_username 拒掉 —— 在这里先拦住，别让用户白填一遍。
   const passwordWithoutUser =
     !clearAuth && !!password && !username.trim() && !proxy?.has_auth
   const connectionChanged = !(
@@ -329,8 +312,6 @@ export function ProxyEditDialog({
                     checked={clearAuth}
                     onChange={(e) => {
                       setClearAuth(e.target.checked)
-                      // 勾上就把两个框清空：留着已输入的账密既不会提交（patch 只发
-                      // username: ''），取消勾选后又会突然复活，看着像输入被吞了。
                       if (e.target.checked) {
                         setUsername('')
                         setPassword('')

@@ -14,8 +14,6 @@ function show(value: unknown) {
   return String(value ?? '未设置')
 }
 
-// Only compare known, editable settings. Never copy an entire seed over a
-// discovered row: toggles, aliases, identity and other overrides are independent.
 export function presetChanges(model: Entry, preset: Entry) {
   const changes: Change[] = []
   function compare(
@@ -44,7 +42,6 @@ export function presetChanges(model: Entry, preset: Entry) {
     })
   }
   const caps = preset.capabilities
-  // The mode and its two flags are one capability, not three independent choices.
   if (
     caps?.thinking_mode &&
     caps.supports_adaptive != null &&

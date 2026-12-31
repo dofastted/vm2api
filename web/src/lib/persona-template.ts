@@ -1,10 +1,3 @@
-/**
- * system 提示词页的开关读写与出站预览。
- *
- * 取值顺序和缺省值对齐网关（`gateway-platform/src/cc_native.rs` 的
- * `from_routing_compat`、`gateway-upstream/src/unified/dispatch.rs`），抄错不会
- * 报错，只会让页面和实际请求对不上。预览只用于展示，不参与任何请求。
- */
 import type { PersonaPreset } from '@/types/panel-routing'
 
 type Compat = Record<string, unknown>
@@ -13,7 +6,6 @@ export const CLI_IDENTITY =
   "You are Claude Code, Anthropic's official CLI for Claude."
 
 const DEFAULT_PERSONA_PRESET: PersonaPreset = 'official_full'
-/** 只读兼容别名；不再作为可选档位展示。 */
 const OFFICIAL_303_PRESET = 'official_303'
 
 const PERSONA_PRESET_LABELS: Record<PersonaPreset, string> = {
@@ -60,7 +52,6 @@ export function personaPresetLabel(preset: PersonaPreset): string {
   return PERSONA_PRESET_LABELS[normalizePersonaPreset(preset)]
 }
 
-/** legacy persona_inject → preset。rewrite / overwrite / append / none 都落 custom。 */
 function personaPresetFromLegacyMode(mode: unknown): PersonaPreset {
   const raw = String(mode ?? '')
     .trim()
@@ -83,7 +74,6 @@ function personaPresetFromLegacyMode(mode: unknown): PersonaPreset {
   return 'custom'
 }
 
-/** 页面上会改写的按档开关字段。 */
 const PRESET_FLAG_FIELDS = [
   'persona_env_presets',
   'model_env_extra_presets',
@@ -96,7 +86,6 @@ const PRESET_FLAG_FIELDS = [
 
 export type PresetFlagField = (typeof PRESET_FLAG_FIELDS)[number]
 
-/** 退役的 official_303 档位与开关在读取时归并到 official_full。 */
 export function canonicalPersonaCompat<T extends Compat>(
   compat: T | undefined
 ): T {
@@ -129,7 +118,6 @@ export function canonicalPersonaCompat<T extends Compat>(
   return next as T
 }
 
-/** 没写 persona_preset 时，依次回落 legacy persona_inject → crag_persona_preset → 默认档。 */
 export function personaPresetFromCompat(
   compat: Compat | undefined
 ): PersonaPreset {
@@ -143,7 +131,6 @@ export function personaPresetFromCompat(
   return DEFAULT_PERSONA_PRESET
 }
 
-/** 三档写回对应 inject。custom 才保留未知旧值，避免把完整官方提示词折成 rewrite。 */
 export function personaInjectFromPreset(
   preset: PersonaPreset,
   legacy: unknown
@@ -155,15 +142,12 @@ export function personaInjectFromPreset(
   return String(legacy ?? '').trim() || 'rewrite'
 }
 
-/* ── 按档开关 ──────────────────────────────────────────────── */
-
 function asMap(value: unknown): Compat {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Compat)
     : {}
 }
 
-/** `compat[field][preset]`；没写或不是布尔时返回 undefined。 */
 function storedFlag(
   compat: Compat | undefined,
   field: string,
@@ -185,15 +169,10 @@ function storedSection(
   return typeof value === 'boolean' ? value : undefined
 }
 
-/** 只有官方两档看段落开关；0注入和自定义由网关固定为全部关闭。 */
 function isOfficialPreset(preset: PersonaPreset): boolean {
   return preset === 'official' || preset === 'official_full'
 }
 
-/**
- * 环境段里的子开关。任何一个显式打开，环境段就会发送。
- * 长环境说明和模型附加句当前内核不使用、页面不显示，但网关判断是否发送时仍会看。
- */
 const ENV_SUB_FIELDS = [
   'persona_env_instructions_presets',
   'persona_timezone_presets',
@@ -210,7 +189,6 @@ function presetFlagDefault(
   if (field === 'persona_env_presets' || field === 'persona_guidance_presets') {
     return key === 'official_full'
   }
-  // 时区和语言：只要环境段会发送，网关就默认带上。
   if (
     field === 'persona_timezone_presets' ||
     field === 'persona_locale_presets'
@@ -235,7 +213,6 @@ export function presetFlagEnabled(
   return storedFlag(compat, field, key) ?? presetFlagDefault(field, key, compat)
 }
 
-/** 段落缺省值（`persona_block_presets` 没写这一项时）。 */
 function sectionFallback(
   compat: Compat | undefined,
   preset: PersonaPreset,
@@ -257,7 +234,6 @@ export function isPresetSectionEnabled(
   return storedSection(compat, key, id) ?? sectionFallback(compat, key, id)
 }
 
-/** 环境总开关。 */
 export function isPresetEnvEnabled(
   compat: Compat | undefined,
   preset: PersonaPreset
@@ -269,7 +245,6 @@ export function isPresetEnvEnabled(
   )
 }
 
-/** 环境段是否真的发送：总开关打开，且运行环境或任一子开关打开。 */
 export function isPresetEnvSent(
   compat: Compat | undefined,
   preset: PersonaPreset
@@ -282,10 +257,6 @@ export function isPresetEnvSent(
   )
 }
 
-/**
- * 只改当前档这一个值，其他档和其他键原样保留。改回缺省值且服务端本来没有
- * 这一项时删掉，避免无意义的 dirty。
- */
 export function setPresetFlag(
   compat: Compat,
   field: PresetFlagField,
@@ -308,7 +279,6 @@ export function setPresetFlag(
   return next
 }
 
-/** 核心提示词 / 行为指引 / 运行环境。行为指引同时写旧的 persona_guidance_presets。 */
 export function setPresetSection(
   compat: Compat,
   preset: PersonaPreset,
@@ -341,9 +311,6 @@ export function setPresetSection(
   return next
 }
 
-/* ── 仅预览 ────────────────────────────────────────────────── */
-
-/** 请求级内容在预览里用可辨认的占位，不是真实文本。 */
 export const PREVIEW_CALLER_SYSTEM = '‹调用方 system›'
 
 export type SystemPreviewBlock = {
@@ -354,11 +321,6 @@ export type SystemPreviewBlock = {
   region: 'system' | 'messages · role=system' | 'messages · 首条 user'
 }
 
-/**
- * 按当前开关列出网关会发给上游的提示词段。`vars` 是
- * `/api/panel/persona/preview-vars` 给的官方文本。0注入计费头里的身份字段
- * 沿用页面原有做法，不显示。
- */
 export function previewSystemBlocks(
   compat: Compat,
   preset: PersonaPreset,
@@ -377,7 +339,6 @@ export function previewSystemBlocks(
   }
 
   const version = vars.cli_version?.trim() || '2.1.321'
-  // 网关在内核槽上固定发 cli，不看 compatibility.cc_entrypoint。
   const billing = `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=cli; cch=00000;`
   push('billing', billing)
 

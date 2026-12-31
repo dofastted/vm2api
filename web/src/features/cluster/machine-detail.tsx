@@ -117,8 +117,6 @@ const DOT: Record<NonNullable<DetailRow['tone']>, string> = {
   bad: 'var(--status-bad)',
 }
 
-// MachineTabs replaced by shadcn Tabs in MachineDetail below.
-
 function CapacityBar({ m }: { m: ClusterMachine }) {
   const c = m.capacity
   if (!c) return null
@@ -473,7 +471,6 @@ function ConnectionDetails({
   )
 }
 
-/** 选中那台机器的页：动作、内存余量、它上面的槽、连接详情。 */
 export function MachineDetail({
   machines,
   selectedId,
@@ -494,7 +491,6 @@ export function MachineDetail({
   poolNameOf: (vmId: string) => string | null
   poolsLoading?: boolean
   canManage: boolean
-  /** 主控的连接详情；节点的同类信息在「连接设置」面板里，不在这里重复。 */
   localDetails: {
     rows: DetailRow[] | null
     summary: string

@@ -446,19 +446,16 @@ describe('Docker probe wording', () => {
     try {
       expect(renderDirect()).not.toContain('role="alertdialog"')
 
-      // 1. 打开确认框但不发 DELETE
       btnWithText('关闭直连')?.onClick?.({} as never)
       const openedHtml = renderDirect()
       expect(openedHtml).toContain('role="alertdialog"')
       expect(openedHtml).toContain('关闭直连通道')
       expect(clusterMock.apiCalls).toHaveLength(0)
 
-      // 2. 取消关闭确认框，依然零请求
       clusterMock.alertDialog?.cancelClick?.()
       expect(renderDirect()).not.toContain('role="alertdialog"')
       expect(clusterMock.apiCalls).toHaveLength(0)
 
-      // 3. 重新打开并确认：进入 pending，屏蔽 Esc 与遮罩关闭，按钮锁定
       btnWithText('关闭直连')?.onClick?.({} as never)
       renderDirect()
 
@@ -500,7 +497,6 @@ describe('Docker probe wording', () => {
       clusterMock.alertDialog?.onOpenChange?.(false)
       expect(renderDirect()).toContain('role="alertdialog"')
 
-      // 4. 失败后保留原确认框与错误提示，支持原地重试
       rejectDel(new Error('500 gate error'))
       await flush()
       const errHtml = renderDirect()
@@ -510,7 +506,6 @@ describe('Docker probe wording', () => {
         msg: '500 gate error',
       })
 
-      // 5. 重试成功后关闭确认框
       const retryConfirmBtn = clusterMock.buttons
         .filter((b) =>
           renderToStaticMarkup(
@@ -604,7 +599,6 @@ describe('Docker probe wording', () => {
         clusterMock.menuItems.some((m) => m.text.includes('删除容器'))
       ).toBe(true)
 
-      // 重启与停止都必须先弹出确认框，不直接发 POST
       clusterMock.menuItems[0]?.onSelect?.()
       const restartConfirmHtml = renderDocker()
       expect(restartConfirmHtml).toContain('重启容器 · kin-01')
@@ -614,7 +608,6 @@ describe('Docker probe wording', () => {
       clusterMock.alertDialog?.onOpenChange?.(false)
       renderDocker()
 
-      // 删除确认显示容器名称与 12 位 ID
       clusterMock.menuItems[1]?.onSelect?.()
       const removeConfirmHtml = renderDocker()
       expect(removeConfirmHtml).toContain('删除容器 · kin-01')
@@ -622,7 +615,6 @@ describe('Docker probe wording', () => {
       clusterMock.alertDialog?.onOpenChange?.(false)
       renderDocker()
 
-      // 停止 kin-01：先开确认再发 POST，pending 期间 kin-02 不被锁住
       const stopBtn1 = clusterMock.buttons.find(
         (b) => b['aria-label'] === '停止容器 kin-01'
       )

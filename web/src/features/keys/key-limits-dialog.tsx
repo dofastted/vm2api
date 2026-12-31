@@ -72,7 +72,6 @@ const CONCURRENCY = [0, 1, 2, 4, 8, 16, 20, 32, 64]
 const REQUESTS = [0, 1000, 5000, 10000, 50000, 100000]
 const RPM = [0, 30, 60, 120, 300, 600]
 const DAYS = [30, 7, 90, 365, 0]
-/** 连续点选合并成一次预览请求。 */
 const PREVIEW_DELAY_MS = 200
 
 const AMOUNT_FIELDS = [
@@ -89,7 +88,6 @@ const WINDOWS: [AmountField, string][] = [
 ]
 export const AMOUNT_ERROR = '金额要填 0 或更大的数字，留空表示不限'
 
-/** 留空 = 不限（0）；写错时返回 null，不能悄悄变成不限。 */
 export function parseAmount(raw: string): number | null {
   const text = raw.trim()
   if (!text) return 0
@@ -106,7 +104,6 @@ function withCurrent(options: number[], current: number): number[] {
 export type KeyLimitsDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 有值 = 编辑。每次打开由调用方换 key 重新挂载，所以只读一次。 */
   initial?: ApiKeyItem | null
   startImage?: boolean
   startName?: string
@@ -119,7 +116,6 @@ export type KeyLimitsDialogProps = {
   vmsReady?: boolean
   vmsError?: boolean
   onRetryVms?: () => void
-  /** 更换用途并新建，沿用当前名称。 */
   onReissue?: (name: string) => void
 }
 
@@ -152,7 +148,6 @@ export function KeyLimitsDialog({
   })
   const [draft, setDraft] = useState(start.draft)
   const [amounts, setAmounts] = useState(start.amounts)
-  /** 字符串 = 还不能保存的原因。 */
   const [policy, setPolicy] = useState<ImagePolicy | string>(
     '正在加载生图模型…'
   )
@@ -175,7 +170,6 @@ export function KeyLimitsDialog({
   }, [scope])
 
   const view = initial ? keyScopeView(initial, isAdmin) : null
-  // 后端不允许普通用户改动带分组池或 Google 的范围。
   const locked =
     !isAdmin &&
     !!initial &&
@@ -216,7 +210,6 @@ export function KeyLimitsDialog({
     enabled: open && editable && settled !== null,
     placeholderData: keepPreviousData,
   })
-  // 只有和当前选择对得上的结果才用来说明范围，旧结果不算。
   const fresh =
     settled === scope && !preview.isPlaceholderData && !preview.isError
       ? preview.data
@@ -224,7 +217,6 @@ export function KeyLimitsDialog({
 
   const scopeChanged = scopeKey(scope) !== scopeKey(start.draft.scope)
   const converting = view?.kind === 'legacy' && scope !== null
-  // 改动已有密钥的范围时，先让人看到增减再允许保存。
   const awaitingChange =
     !!initial && editable && scopeChanged && !scopeIsEmpty(scope) && !fresh
   const dirty =

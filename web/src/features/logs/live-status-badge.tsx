@@ -13,7 +13,6 @@ export type LiveStatusBadgeProps = {
   bursting?: boolean
   pendingCount?: number
   pauseReason?: LivePauseReason | null
-  /** 降级轮询时的真实轮询间隔（毫秒），默认 5000。 */
   pollIntervalMs?: number
   isMobile?: boolean
   onTogglePause?: () => void

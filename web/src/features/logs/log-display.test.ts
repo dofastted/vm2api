@@ -246,7 +246,6 @@ describe('display helpers', () => {
   })
 
   it('does not treat a committed 2xx with a failed terminal as success (#1213)', () => {
-    // A CRAG queue timeout is rejected inside an already-committed stream.
     expect(statusBadgeClass(200, 'rejected')).not.toContain('bg-green-100')
     expect(statusBadgeClass(200, 'rejected')).toContain('bg-orange-100')
     expect(statusBadgeTooltip(200, 'rejected', 'pool_overloaded')).toBe(
@@ -260,14 +259,12 @@ describe('display helpers', () => {
   })
 
   it('keeps successful and unrecorded terminals green (#1213)', () => {
-    // Older rows carry no terminal state; they must not be reclassified.
     expect(statusBadgeClass(200, null)).toContain('bg-green-100')
     expect(statusBadgeClass(200, undefined)).toContain('bg-green-100')
     expect(statusBadgeClass(200)).toContain('bg-green-100')
     expect(statusBadgeClass(200, 'verified')).toContain('bg-green-100')
     expect(statusBadgeTooltip(200, null, 'x')).toBeNull()
     expect(statusBadgeTooltip(200, 'verified', 'x')).toBeNull()
-    // Historical local 200 short-circuit rows wrote their `via` tag into `final_state`.
     for (const state of [
       'health-cache',
       'warmup-intercept',
@@ -279,7 +276,6 @@ describe('display helpers', () => {
         chainItemStatus(attempt({ attemptNumber: 1, terminalState: state }))
       ).toBe('success')
     }
-    // A non-2xx status keeps its own colour regardless of the terminal.
     expect(statusBadgeClass(503, 'rejected')).toContain('bg-red-100')
     expect(statusBadgeClass(429, 'rejected')).toContain('bg-yellow-100')
   })
@@ -371,7 +367,6 @@ describe('display helpers', () => {
       isGeminiTierEquivalentModel('gemini-3.1-pro-preview', 'gemini-3.1-pro')
     ).toBe(false)
 
-    // ultra tier alias matches xhigh and bare modelVersion, but flags explicit lower tier downgrade.
     expect(
       isGeminiTierEquivalentModel('gemini-4-neon-ultra', 'gemini-4-neon-xhigh')
     ).toBe(true)
@@ -385,7 +380,6 @@ describe('display helpers', () => {
       isGeminiTierEquivalentModel('gemini-4-neon-ultra', 'gemini-4-neon-high')
     ).toBe(false)
 
-    // gemini-4-helium alias matches canonical gemini-helium across tiers and casing.
     expect(
       isGeminiTierEquivalentModel('gemini-4-helium', 'gemini-helium')
     ).toBe(true)
@@ -398,7 +392,6 @@ describe('display helpers', () => {
   })
 
   it('resolves requested/actual thinking effort mapping, legacy fallback, and badge styling', () => {
-    // Explicit backend actualReasoningEffort: ultra -> xhigh and clamped ultra -> high.
     expect(
       resolveThinkingEffortDisplay({
         reasoningEffort: 'ultra',
@@ -441,7 +434,6 @@ describe('display helpers', () => {
       isMapped: true,
     })
 
-    // Legacy rows (actualReasoningEffort=null) recover actual tier from suffixed Gemini upstream_model.
     expect(
       resolveThinkingEffortDisplay({
         reasoningEffort: 'ultra',
@@ -470,7 +462,6 @@ describe('display helpers', () => {
       isMapped: true,
     })
 
-    // Disabled thinking on legacy tiered Gemini slug must stay single 'none', not 'none/low'.
     expect(
       resolveThinkingEffortDisplay({
         reasoningEffort: 'none',
@@ -485,7 +476,6 @@ describe('display helpers', () => {
       isMapped: false,
     })
 
-    // Equal requested & actual (and native Codex ultra) show single label with proper non-gray styling.
     expect(
       resolveThinkingEffortDisplay({
         reasoningEffort: 'ultra',
@@ -807,7 +797,6 @@ describe('in-flight log helpers and stable row key', () => {
       originalModel: null,
     }
     expect(clientSessionLabel(row)).toBe('第三方')
-    // Rejected before an account was picked.
     expect(clientSessionLabel({ ...row, vmId: null })).toBe('第三方')
     expect(clientSessionLabel({ ...row, clientSessionId: 'abc' })).toBe('abc')
     expect(
@@ -909,7 +898,6 @@ describe('progressive cache-read token color scale', () => {
     expect(new Set(progressiveStyles.map((s) => s.tier)).size).toBe(9)
     expect(new Set(progressiveStyles.map((s) => s.className)).size).toBe(9)
 
-    // 100K+ tiers carry explicit dark-mode contrast classes; 1M+ tiers add pill highlight.
     for (const style of styles.slice(2)) {
       expect(style.className).toContain('dark:text-')
     }
