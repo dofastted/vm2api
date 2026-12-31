@@ -145,6 +145,17 @@ describe('isProxyFailedOrDead & quickSelectProxyIds', () => {
       quickSelectProxyIds([localIdle, bound, idle1, idle2], 'idle')
     ).toEqual(['px-idle-1', 'px-idle-2'])
   })
+
+  it('excludes Gemini-capable rows when idle status cannot be verified', () => {
+    const rows = [
+      px({ id: 'socks', kind: 'socks5' }),
+      px({ id: 'http', kind: 'http' }),
+      px({ id: 'v6', address_family: 6 }),
+      px({ id: 'bound', address_family: 6, bound_vm_ids: ['vm'] }),
+    ]
+    expect(quickSelectProxyIds(rows, 'idle', null)).toEqual(['v6'])
+    expect(quickSelectProxyIds(rows, 'idle')).toEqual(['socks', 'http', 'v6'])
+  })
 })
 
 describe('partitionProxyBatchTargets & summarizeProxyBatchImpact', () => {
@@ -200,6 +211,7 @@ describe('partitionProxyBatchTargets & summarizeProxyBatchImpact', () => {
     expect(impact).toEqual({
       boundProxies: 2,
       totalBoundVms: 3,
+      accounts: ['Claude · vm-1', 'Claude · vm-2', 'Claude · vm-3'],
       localCount: 1,
     })
   })

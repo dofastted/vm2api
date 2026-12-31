@@ -16,10 +16,11 @@ import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
+import type { ProxyBatchImpact } from './proxy-batch-model'
+import { ProxyImpact } from './proxy-impact'
 import { type ProxyEditResult, editOutcome } from './proxy-results'
 import { type ProxyScheme, proxySchemeOf } from './proxy-scheme'
 import { ProxySchemeToggle } from './proxy-scheme-toggle'
-import { proxyBoundIds } from './proxy-sort'
 
 /** 与网关 PROXY_LABEL_MAX 一致。 */
 const PROXY_LABEL_MAX = 64
@@ -32,9 +33,13 @@ type EditResult = ProxyEditResult & { proxy?: VmProxySnap }
  */
 export function ProxyEditDialog({
   proxy,
+  impact,
+  unknown,
   onOpenChange,
 }: {
   /** null 时关闭。传入即打开并以该条为编辑目标。 */
+  impact?: ProxyBatchImpact
+  unknown?: boolean
   proxy: VmProxySnap | null
   onOpenChange: (open: boolean) => void
 }) {
@@ -56,7 +61,6 @@ export function ProxyEditDialog({
   const portInputRef = useRef<HTMLInputElement>(null)
   const usernameInputRef = useRef<HTMLInputElement>(null)
 
-  const boundCount = proxyBoundIds(proxy || undefined).length
   // 代理名称只影响显示：只改名称时网关不会重载已绑槽位的 worker。
   const labelChanged = label.trim() !== String(proxy?.label || '')
   const localProxy = proxy?.kind === 'local' || proxy?.scheme === 'local'
@@ -396,10 +400,10 @@ export function ProxyEditDialog({
                   只填密码没用，代理认证得有用户名才行。
                 </p>
               ) : null}
-              {boundCount && connectionChanged ? (
-                <p className='text-xs text-[color:var(--status-caution)]'>
-                  这条代理正带着 {boundCount} 台机器，保存后它们会重连一次。
-                </p>
+              {impact &&
+              (impact.accounts.length > 0 || unknown) &&
+              connectionChanged ? (
+                <ProxyImpact action='edit' impact={impact} unknown={unknown} />
               ) : null}
             </div>
             <DialogFooter>

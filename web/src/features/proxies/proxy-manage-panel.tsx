@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import type { GeminiSeats } from '../import/gemini-operations'
 import { proxyBoundIds, proxyIsLocal } from './proxy-sort'
 import { useRefreshProxies } from './queries'
 
@@ -60,6 +61,7 @@ function reportEgress(data: ConfigResult, okText: string) {
 }
 
 export function ProxyManagePanel({
+  gemini,
   proxies,
   bindLimit,
   probeMin,
@@ -68,6 +70,7 @@ export function ProxyManagePanel({
   onDirtyChange,
   seatCells: SeatCells,
 }: {
+  gemini?: GeminiSeats | null
   proxies: VmProxySnap[]
   bindLimit: number
   probeMin: number
@@ -130,10 +133,9 @@ export function ProxyManagePanel({
   const allBlocked = outlets.length > 0 && blocked.length === outlets.length
   const [bulkTarget, setBulkTarget] = useState<boolean | null>(null)
 
-  const maxUsed = proxies.reduce(
-    (n, p) => Math.max(n, proxyBoundIds(p).length),
-    0
-  )
+  const peak = (p: VmProxySnap) =>
+    Math.max(proxyBoundIds(p).length, gemini?.use.get(p.id || '')?.length ?? 0)
+  const maxUsed = proxies.reduce((n, p) => Math.max(n, peak(p)), 0)
 
   const save = useMutation({
     mutationFn: () => {
@@ -180,7 +182,7 @@ export function ProxyManagePanel({
   const customShown =
     customOpen ??
     !DNS_CHOICES.some((choice) => choice.value === draft.dns_primary)
-  const over = proxies.filter((p) => proxyBoundIds(p).length > draft.bind_limit)
+  const over = proxies.filter((p) => peak(p) > draft.bind_limit)
   const dnsInvalid = customShown && !/^https:\/\/.+/.test(draft.dns_primary)
   const showDnsError = dnsInvalid && dnsTouched
 
@@ -190,16 +192,14 @@ export function ProxyManagePanel({
         <fieldset>
           <legend className='flex w-full items-baseline justify-between text-xs font-medium'>
             <span>
-              每条代理最多带几台机器
+              每条代理的绑定上限
               <Unsaved on={dirtyKeys.includes('bind_limit')} />
             </span>
-            <span className='text-muted-foreground tabular-nums'>
-              总共能带 {proxies.length} × {draft.bind_limit} ={' '}
-              <b className='font-semibold text-foreground'>
-                {proxies.length * draft.bind_limit}
-              </b>
-            </span>
           </legend>
+          <p className='mt-1 text-xs text-muted-foreground'>
+            Claude 和 Codex 共用 {draft.bind_limit} 个名额，Gemini 另有{' '}
+            {draft.bind_limit} 个名额。
+          </p>
           <div className='mt-2 flex items-center gap-3'>
             <span className='inline-flex w-14 items-baseline gap-0.5 tabular-nums'>
               <span className='text-2xl leading-none font-[620] tracking-[-0.03em]'>
@@ -215,7 +215,7 @@ export function ProxyManagePanel({
             />
           </div>
           <Segmented
-            label='每条代理最多带几台机器'
+            label='每条代理的绑定上限'
             options={BIND_LIMITS}
             value={draft.bind_limit}
             disabled={busy}
@@ -224,9 +224,9 @@ export function ProxyManagePanel({
           />
           <p className='mt-1.5 text-[11px] text-muted-foreground'>
             {over.length
-              ? `有 ${over.length} 条代理已经带超过 ${draft.bind_limit} 台：已经带着的不会被踢掉，只是不再接新的。`
+              ? `有 ${over.length} 条代理的占用超过 ${draft.bind_limit}，保留原绑定，已满的那份不能再新增。`
               : maxUsed
-                ? `亮起来的格子是目前带得最多的那条（${maxUsed} 台）。`
+                ? `单份名额最高已用 ${maxUsed} 个。`
                 : '改小不会踢掉已经带着的机器。'}
           </p>
         </fieldset>

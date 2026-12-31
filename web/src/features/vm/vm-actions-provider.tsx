@@ -323,7 +323,11 @@ export function VmActionsProvider({
         await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       }
       await invalidate(vm)
-      toast.success(`已启用并复测 ${vm.name || vm.id}`)
+      toast.success(
+        updated?.proxy_ready === false && !updated.proxy_id
+          ? `已启用 ${vm.name || vm.id}，请绑定代理后再复测`
+          : `已启用并复测 ${vm.name || vm.id}`
+      )
     },
     onError: onToastError,
   })

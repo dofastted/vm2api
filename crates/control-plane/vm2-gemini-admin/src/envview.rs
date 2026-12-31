@@ -1620,10 +1620,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let (Some(id), Some(auth_state)) = (id, auth_state) else {
         return Err(PanelError::protocol());
     };
-    // A disabled environment can outlive its proxy binding.
     let proxy_id = match value.get("proxy_id") {
         Some(Value::String(s)) if valid_id(s) => Some(s.as_str()),
-        None | Some(Value::Null) if auth_state == "disabled" => None,
+        None | Some(Value::Null) if auth_state == "disabled" || o.with_proxy_ready => None,
         _ => return Err(PanelError::protocol()),
     };
     if o.id.is_some_and(|want| want != id) || o.proxy_id.is_some_and(|want| Some(want) != proxy_id)
@@ -1825,8 +1824,10 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let cred = &live_node["health_verdict"]["credential"];
     let cred_kind = cred["kind"].as_str();
     let cred_action = cred["action"].as_str();
-    let proxy_missing =
-        proxy_id.is_some() && o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none();
+    let proxy_missing = match proxy_id {
+        None => auth_state != "disabled",
+        Some(_) => o.with_proxy_ready && o.proxy_pool.is_some() && proxy_url.is_none(),
+    };
     let reason =
         resolve_unschedulable_reason(value, o, auth_state, retired, operator_off, proxy_missing);
     let raw_google_status = health["status"].as_str().unwrap_or("initializing");
@@ -1851,6 +1852,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     };
     let available = !operator_off
         && !retired
+        && proxy_id.is_some()
         && live_node["schedulable"] == true
         && live_node["availability_state"] != "unavailable";
     let env_status = if operator_off || retired {

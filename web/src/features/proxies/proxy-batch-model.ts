@@ -1,12 +1,16 @@
 import type { PanelRole } from '@/types/panel-auth'
-import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
+import type { ProxyPoolRow } from '@/types/panel-proxy'
+import type { ProxyAnthropicProbe, VmProxySnap, Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
+import { isCodexVm } from '@/lib/vm-kind'
+import type { GeminiSeats } from '@/features/import/gemini-operations'
 import { anthropicFailureText } from '@/features/proxies/proxy-anthropic'
 import {
   proxyBoundIds,
   proxyIsLocal,
   proxyLabel,
 } from '@/features/proxies/proxy-sort'
+import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
 
 export type ProxyBatchAction =
   'probe' | 'anthropic' | 'geo' | 'enable' | 'disable' | 'delete'
@@ -58,8 +62,16 @@ export function isProxyFailedOrDead(proxy: VmProxySnap): boolean {
   return false
 }
 
-export function isProxyIdleExternal(proxy: VmProxySnap): boolean {
-  return !proxyIsLocal(proxy) && proxyBoundIds(proxy).length === 0
+export function isProxyIdleExternal(
+  proxy: VmProxySnap,
+  gemini?: GeminiSeats | null
+): boolean {
+  return (
+    !proxyIsLocal(proxy) &&
+    proxyBoundIds(proxy).length === 0 &&
+    (gemini !== null || !proxyTakesGemini(proxy)) &&
+    geminiReferences(proxy.id || '', gemini).length === 0
+  )
 }
 
 export type ProxyBatchPartition = {
@@ -119,27 +131,58 @@ export function partitionProxyBatchTargets(
 export type ProxyBatchImpact = {
   boundProxies: number
   totalBoundVms: number
+  accounts: string[]
   localCount: number
 }
 
-/** 汇总批量禁用 / 批量删除对现有绑定槽位与本机直连出口的影响，用于确认弹窗风险提示。 */
+export function codexIds(
+  proxy: ProxyPoolRow,
+  vmById?: ReadonlyMap<string, Vm>
+) {
+  return new Set(
+    proxy.bound_codex_vm_ids ??
+      proxyBoundIds(proxy).filter((id) => {
+        const vm = vmById?.get(id)
+        return vm && isCodexVm(vm)
+      })
+  )
+}
+
 export function summarizeProxyBatchImpact(
-  targets: readonly VmProxySnap[]
+  targets: readonly VmProxySnap[],
+  gemini?: GeminiSeats | null,
+  vmById?: ReadonlyMap<string, Vm>
 ): ProxyBatchImpact {
   let boundProxies = 0
   let localCount = 0
-  const boundVmIds = new Set<string>()
+  const vms = new Map<string, string>()
+  const environments = new Map<string, string>()
   for (const proxy of targets) {
     if (proxyIsLocal(proxy)) localCount += 1
     const ids = proxyBoundIds(proxy)
-    if (ids.length > 0) {
-      boundProxies += 1
-      for (const vmId of ids) boundVmIds.add(vmId)
+    const codex = codexIds(proxy, vmById)
+    const envs = geminiReferences(proxy.id || '', gemini)
+    if (ids.length || envs.length) boundProxies += 1
+    for (const id of ids) {
+      const name = vmById?.get(id)?.name
+      vms.set(
+        id,
+        `${codex.has(id) ? 'Codex' : 'Claude'} · ${name && name !== id ? `${name} (${id})` : id}`
+      )
+    }
+    for (const id of envs) {
+      const name = gemini?.names.get(id)
+      const inactive = gemini?.inactive.get(proxy.id || '')?.includes(id)
+      environments.set(
+        id,
+        `Gemini · ${name && name !== id ? `${name} (${id})` : id}${inactive ? '（已停用，保留绑定）' : ''}`
+      )
     }
   }
   return {
     boundProxies,
-    totalBoundVms: boundVmIds.size,
+    totalBoundVms: vms.size,
+    accounts: [...vms.values(), ...environments.values()],
     localCount,
   }
 }
@@ -174,12 +217,17 @@ export function toggleProxyRangeSelection(
 /** 快捷勾选：返回当前可见列表中「失败/失效」或「空闲外部代理」的 ID。 */
 export function quickSelectProxyIds(
   visible: readonly VmProxySnap[],
-  kind: 'failed' | 'idle'
+  kind: 'failed' | 'idle',
+  gemini?: GeminiSeats | null
 ): string[] {
-  const predicate =
-    kind === 'failed' ? isProxyFailedOrDead : isProxyIdleExternal
   return visible
-    .filter((proxy) => Boolean(proxy.id) && predicate(proxy))
+    .filter(
+      (proxy) =>
+        Boolean(proxy.id) &&
+        (kind === 'failed'
+          ? isProxyFailedOrDead(proxy)
+          : isProxyIdleExternal(proxy, gemini))
+    )
     .map((proxy) => proxy.id as string)
 }
 

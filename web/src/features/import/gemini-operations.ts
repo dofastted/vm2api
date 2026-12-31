@@ -143,7 +143,7 @@ export function geminiProxyAddress(
  * Shows label (if set), `host:port`, distinct probed exit IP, region, latency,
  * and proxy ID so unlabeled `px-*` entries remain immediately identifiable.
  */
-export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
+export function geminiProxyOptionLabel(proxy: Partial<GeminiProxy>): string {
   const parts: string[] = []
   const id = String(proxy.id || '').trim()
   const label = String(proxy.label || '').trim()
@@ -177,6 +177,7 @@ export type GeminiSeats = {
   limit: number
   /** proxy id -> ids of the Gemini environments on that row */
   use: ReadonlyMap<string, string[]>
+  inactive: ReadonlyMap<string, string[]>
   /** environment id -> display name */
   names: ReadonlyMap<string, string>
 }
@@ -199,15 +200,16 @@ export function geminiSeats(
     return null
   }
   const use = new Map<string, string[]>()
+  const inactive = new Map<string, string[]>()
   const names = new Map<string, string>()
   for (const env of environments) {
-    if (env.auth_state === 'disabled') continue
     if (env.name) names.set(env.id, env.name)
     const proxyId = env.proxy_id?.trim()
     if (!proxyId) continue
-    use.set(proxyId, [...(use.get(proxyId) ?? []), env.id])
+    const group = env.auth_state === 'disabled' ? inactive : use
+    group.set(proxyId, [...(group.get(proxyId) ?? []), env.id])
   }
-  return { limit: cap, use, names }
+  return { limit: cap, use, inactive, names }
 }
 
 /** One row's Gemini seats: the environments on it, the cap, and what is left. */

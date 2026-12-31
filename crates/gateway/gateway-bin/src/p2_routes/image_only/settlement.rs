@@ -277,13 +277,17 @@ impl Settlement {
         deadline: Instant,
     ) -> bytes::Bytes {
         let length = data.len();
-        let (bytes, receipt) = connection.track(data, deadline);
+        let start = data.as_ptr() as usize;
+        let connection = connection.clone();
+        let (bytes, mut receipt) = connection.track(data, deadline);
         tokio::spawn(async move {
-            let written = tokio::time::timeout_at(deadline, receipt)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(0);
+            let written = match tokio::time::timeout_at(deadline, &mut receipt).await {
+                Ok(count) => count.unwrap_or(0),
+                Err(_) => {
+                    let pending = connection.written(start);
+                    receipt.try_recv().ok().or(pending).unwrap_or(0)
+                }
+            };
             let delivered = boundaries.partition_point(|end| *end <= written) as u32;
             self.outcome = if written == length {
                 "success"
@@ -371,5 +375,82 @@ impl Drop for Settlement {
     fn drop(&mut self) {
         self.dropped.get_or_insert_with(Instant::now);
         self.finish(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_transport::GatewayListener;
+    use axum::serve::Listener;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn deadline_charges_only_complete_images_even_with_a_pending_receipt() {
+        let mut listener = GatewayListener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut socket, _) = listener.accept().await;
+        let catalog = gateway_upstream::PriceCatalog::new();
+        let model = gateway_ir::resolve_image_model("gpt-image-2.6-flare").unwrap();
+        for (mode, written, delivered, cost) in [
+            ("per_image", 8, 2, 0.08),
+            ("per_request", 8, 2, 0.04),
+            ("per_image", 3, 0, 0.0),
+            ("per_image", 4, 1, 0.04),
+            ("per_request", 5, 1, 0.04),
+            ("actual", 4, 1, 0.00305),
+            ("actual", 8, 2, 0.00305),
+        ] {
+            let mut policy = json!({"mode":mode});
+            if mode != "actual" {
+                policy["unit_price_usd"] = json!(0.04);
+            }
+            let key = ApiKeyAuthRecord {
+                image_billing: Some(serde_json::from_value(policy).unwrap()),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            };
+            let (tx, rx) = oneshot::channel();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let bill = Settlement {
+                quote: catalog.image_quote(&key, model, 2, 0).unwrap(),
+                row: UsageLogRow {
+                    image_billing_snapshot: Some(json!({})),
+                    ..Default::default()
+                },
+                usage: (mode == "actual").then_some(ImageTokens {
+                    input: 10,
+                    image_input: Some(0),
+                    output: 100,
+                    image_output: 100,
+                    cached_image: Some(0),
+                    ..Default::default()
+                }),
+                reserved: None,
+                terminal: Some(tx),
+                outcome: "cancelled",
+                started: Instant::now(),
+                deadline,
+                dropped: None,
+            };
+            let bytes = bill.track(socket.connection(), vec![0; 8], vec![4, 8], deadline);
+            socket.write_all(&bytes[..written]).await.unwrap();
+            let pending = (written != bytes.len()).then(|| bytes.clone());
+            drop(bytes);
+            tokio::time::pause();
+            let row = tokio::time::timeout(Duration::from_secs(11), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::resume();
+            drop(pending);
+            let snapshot = row.image_billing_snapshot.unwrap();
+            assert_eq!(row.actual_cost, Some(cost), "{mode} {written} {snapshot}");
+            assert_eq!(snapshot["delivered_images"], delivered);
+            assert_eq!(snapshot["charged_requests"], delivered.min(1));
+        }
     }
 }
