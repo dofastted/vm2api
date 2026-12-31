@@ -23,7 +23,7 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 
 /** 只要台数、不看细节时隔多久刷新一次。 */
-const BACKGROUND_POLL_MS = 60_000
+export const BACKGROUND_POLL_MS = 60_000
 
 /**
  * 当前账号的全部槽位：虚拟机列表，管理员再接上 Gemini 环境和所在分组池。列表页、
