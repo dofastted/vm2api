@@ -43,7 +43,6 @@ RECORD = "/var/lib/vm2api-gemini/host-sync.json"
 BUNDLES = "/usr/local/lib/vm2api-gemini-maintenance/bundles"
 OLD, NEW, NEXT, BROKEN = "2.0.301", "2.0.302", "2.0.303", "2.0.304"
 
-# Serves /fixture/releases and nothing else; a path listed in /fixture/missing is a 404.
 GITHUB = """
 import http.server, os, pathlib, ssl
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -71,8 +70,6 @@ server.socket = context.wrap_socket(server.socket, server_side=True)
 server.serve_forever()
 """
 
-# The runtime service: one request that stays open for the whole test and a stream of short
-# ones, all admitted by the real gemini-host.py.
 REQUESTS = """
 import importlib.util, json, os, pathlib, threading, time
 spec = importlib.util.spec_from_file_location('gemini_host', '/fixture/host/scripts/gemini-host.py')
@@ -155,7 +152,6 @@ class Fixture(base.Fixture):
         )
         self.installer = (REPO / "deploy/install.sh").read_text()
         files = {
-            # /run does not survive a power cut; the volume behind it would.
             "/fixture/init.sh": base.INIT.replace(
                 "mountpoint -q /run ||", "find /run -mindepth 1 -delete; mountpoint -q /run ||"
             ),
@@ -194,7 +190,6 @@ class Fixture(base.Fixture):
             files[root + relative] = (REPO / relative).read_bytes()
         daemon = files[root + "scripts/gemini-maintenance.py"].decode()
         if broken or version == BROKEN:
-            # Loads and passes --check, then dies while systemd waits for it.
             daemon = daemon.replace("def serve(daemon,", "def serve(*_, **__):\n    raise OSError\n\n\ndef _serve(daemon,")
         files[root + "scripts/gemini-maintenance.py"] = daemon + f"# release {version}\n"
         return files
@@ -272,7 +267,6 @@ class Fixture(base.Fixture):
             self.sh(f"tail -n 1 {script}") == f"# release {version}",
             f"{what}: {script} is not the {version} code",
         )
-        # The configuration names the running bundle, so a reboot starts the same code.
         config = json.loads(self.sh(f"cat {CONFIG}"))
         require(script.startswith(config["bundle_dir"] + "/"), f"{what}: {config}")
 
@@ -290,7 +284,6 @@ class Fixture(base.Fixture):
 
     def exercise(self):
         self.boot()
-        # The last manual sync: the installer of a release that knows `sync_host`.
         self.sh(
             f"VM2API_GITHUB_REPO=someone/fork bash /fixture/releases/{OLD}/deploy/install.sh sync-gemini-maintenance "
             f"--version v{OLD} --dir {INSTALL} >/fixture/manual.log 2>&1 "
@@ -349,7 +342,6 @@ class Fixture(base.Fixture):
         self.expect("new daemon does not start", NEW, "failed", "sync_apply_failed")
         require(BROKEN not in self.sh(f"ls {BUNDLES}"), "the failed bundle was left behind")
 
-        # The scripts next to bundles/ are new by then, the unit and the configuration are not.
         halfway = 'atomic_maintenance_file "$bundle/deploy/gemini-maintenance.service.example" "$unit" 644 &&'
         self.publish(NEXT, pause_before(self.installer, halfway))
         self.sync(NEXT)

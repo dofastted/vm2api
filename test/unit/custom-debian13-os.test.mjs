@@ -153,7 +153,6 @@ test('verify-os-image-secrets fails closed on plaintext core, private keys, cred
   assert.ok(codes.has('forbidden_managed_claude_md'))
   assert.ok(codes.has('managed_settings_self_probe_conflict'))
 
-  // Same negative validation via real tar archive + CLI non-zero exit
   const badTarPath = path.join(tmp, 'bad.tar')
   fs.writeFileSync(
     badTarPath,

@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-#
-# vm2api 一键安装 / 更新
-# 更新流程：
-#   查 GitHub Release → 停服务 → 换版本 → 保留配置 → 拉起。
-#
-# 安装:
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash
-# 更新:
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
-# 检查:
-#   sudo bash /opt/vm2api/deploy/install.sh check
-#
 set -euo pipefail
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -28,8 +16,6 @@ NC='\033[0m'
 GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
 SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
-# Releases after LAST_NODE_RELEASE ship no Node, so they cannot run the SQLite migrator: an
-# unmigrated host migrates at SQLITE_MIGRATE_TAG first, then upgrades.
 LAST_NODE_RELEASE="v2.0.253"
 SQLITE_MIGRATE_TAG="v2.0.251"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
@@ -84,7 +70,6 @@ ok() { echo -e "${GREEN}[成功]${NC} $*"; }
 warn() { echo -e "${YELLOW}[警告]${NC} $*"; }
 err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
-# Open it: without a controlling terminal /dev/tty still exists with rw bits, only open() fails.
 is_interactive() {
   (: <>/dev/tty) 2>/dev/null
 }

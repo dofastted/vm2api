@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-// Keep the Bun bundle offsets intact. Refuse changes to the upstream reader
-// until its decoder bindings and framing semantics have been reviewed.
 const file = process.argv[2];
 const image = readFileSync(file);
 const marker = "async function* readNdjsonLines(input) {";

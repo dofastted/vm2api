@@ -1,24 +1,3 @@
-// 蓝绿迁移护栏：判断新镜像带来的 PostgreSQL 18 迁移是不是「只加不改」，是的话允许照常蓝绿。
-//
-// 蓝绿重叠期间，新颜色以 standby 启动时就会执行迁移，旧颜色还在用同一个库服务。
-// 只有满足下面条件，旧代码才不受影响，迁移也不会长时间占住写锁：
-//   - CREATE TABLE（不能是 AS SELECT）
-//   - ALTER TABLE … ADD COLUMN：默认值是不可变字面量常量（PG 11+ 不重写表）；
-//     NOT NULL 必须带非 NULL 常量默认值；不带 PRIMARY KEY / UNIQUE / CHECK / REFERENCES / GENERATED / COLLATE；
-//     不支持逗号分隔多动作 ALTER TABLE（防止夹带 DROP/ALTER）
-//   - CREATE INDEX：
-//     - 建在本批新建的表上：直接放行（含 UNIQUE 索引）
-//     - 已有表上的 UNIQUE 索引：一律拒绝
-//     - PostgreSQL `*_notx.sql` 中的非唯一 `CREATE INDEX CONCURRENTLY`：不阻塞写入，直接放行
-//     - 普通 `CREATE INDEX`（无 CONCURRENTLY）：仅在已有表行数不超过上限时放行
-// 其余语句（DROP、RENAME、UPDATE/INSERT/DELETE、触发器、视图、函数等）一律视为不安全。
-// PostgreSQL 迁移执行器已启用 `SET LOCAL lock_timeout` + `55P03` 有界重试，避免 ADD COLUMN 的
-// ACCESS EXCLUSIVE 锁排在长查询后面把旧颜色的读写请求一起堵死。
-//
-// bg-deploy.sh 把本文件经 stdin 交给新镜像的一次性容器执行（同一份 compose 配置，能看到同一个库）：
-//   BG_MIGRATION_GUARD_CLI=1 node --input-type=module - <新增迁移文件名...>
-// 输出一行 JSON；退出码 0 = 只加不改，3 = 需要停机重启，1 = 检查本身出错。
-
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -28,7 +7,6 @@ export const DEFAULT_INDEX_MAX_ROWS = 100000
 const IDENT = String.raw`(?:"(?:[^"]|"")+"|\x60[^\x60]+\x60|\[[^\]]+\]|[A-Za-z_][\w$]*)`
 const QNAME = String.raw`(?:${IDENT}\s*\.\s*)?${IDENT}`
 
-/** 去掉引号和 schema 前缀，统一小写 */
 export function normalizeIdent(raw) {
   const last = String(raw)
     .trim()
@@ -39,7 +17,6 @@ export function normalizeIdent(raw) {
   return unquoted.toLowerCase()
 }
 
-/** 去注释、按分号拆语句（跳过引号、PG dollar-quote 块内的分号和注释符） */
 export function splitStatements(sql) {
   const out = []
   let cur = ''
@@ -111,10 +88,6 @@ const RE_CREATE_INDEX = new RegExp(
 const RE_LITERAL_DEFAULT =
   /\bDEFAULT\s+(?:'(?:[^']|'')*'|[+-]?\d+(?:\.\d+)?|NULL|TRUE|FALSE)(?:::[A-Za-z_][\w$]*(?:\[\])?)?(?=\s|$)/i
 
-/**
- * 给一条语句分类。
- * @returns {{ kind: 'create_table' | 'add_column' | 'create_index', table: string, unique?: boolean, concurrently?: boolean } | { kind: 'unsafe', reason: string }}
- */
 export function classifyStatement(stmt) {
   const s = String(stmt).trim().replace(/\s+/g, ' ')
   let m = s.match(RE_CREATE_TABLE)
@@ -130,7 +103,6 @@ export function classifyStatement(stmt) {
     const defNoStrings = def.replace(/'(?:[^']|'')*'/g, "''")
     const bad = defNoStrings.match(/\b(PRIMARY|UNIQUE|CHECK|REFERENCES|GENERATED|COLLATE|AS)\b/i)
     if (bad) return { kind: 'unsafe', reason: `ADD COLUMN with ${bad[1].toUpperCase()}` }
-    // Strip parenthesized type modifiers like NUMERIC(10, 2) before checking for multi-action commas.
     const defNoParens = defNoStrings.replace(/\([^()]*\)/g, '')
     if (/,/.test(defNoParens)) {
       return { kind: 'unsafe', reason: 'multi-action ALTER TABLE is not allowed' }
@@ -150,10 +122,6 @@ export function classifyStatement(stmt) {
   return { kind: 'unsafe', reason: `statement not allowed: ${s.slice(0, 80)}` }
 }
 
-/**
- * 判断一批 PostgreSQL 迁移是否只加不改。
- * @param {{ engine: 'postgres', files: { name: string, sql: string }[], rowCount?: (table: string, limit: number) => number, tableExists?: (table: string) => boolean, indexMaxRows?: number }} opts
- */
 export function checkAdditive({
   engine,
   files,
@@ -190,7 +158,6 @@ export function checkAdditive({
         continue
       }
       if (c.kind === 'add_column') continue
-      // CREATE INDEX 分类判定
       if (c.concurrently) {
         if (!isNoTx) {
           fileReasons.push(`CREATE INDEX CONCURRENTLY on ${c.table} must live in a *_notx.sql migration`)
@@ -221,8 +188,6 @@ export function checkAdditive({
   return { additive: reasons.length === 0, engine, reasons, files: report }
 }
 
-// The legacy/ path only exists inside images up to v2.0.253, which bg-deploy.sh still compares
-// against. Delete it once upgrades from those releases are no longer supported.
 function resolvePgConfigModule(root) {
   const primary = path.join(root, 'legacy/node/src/lib/db/pg/config.mjs')
   if (fs.existsSync(primary)) return primary

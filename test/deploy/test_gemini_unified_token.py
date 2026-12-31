@@ -25,12 +25,10 @@ def _load(name, rel):
 
 
 host = _load("gemini_host_under_test", "scripts/gemini-host.py")
-# Baseline has no TOKEN_NAME_UNIFIED; name it here so pre-fix runs FAIL on behavior.
 if not hasattr(host, "TOKEN_NAME_UNIFIED"):
     host.TOKEN_NAME_UNIFIED = f"{host.TOKEN_NAME}-unified"
 account = _load("gemini_host_account_under_test", "scripts/gemini_host_account.py")
 
-# Fabricated, structurally valid values (never real credentials).
 FAKE_ACCESS = "ya29.synthetic-access-token-for-tests"
 FAKE_REFRESH = "1//synthetic-refresh-token-for-tests"
 CONSUMER_ID = "111111111111-consumer.apps.googleusercontent.com"
@@ -61,8 +59,6 @@ def legacy_doc(access=FAKE_ACCESS):
     }
 
 
-# `profile_secrets` requires a root-owned profile root (uid 0, no group/other write),
-# so the discovery tests need euid 0 — e.g. `unshare -r python3 -m unittest ...`.
 NEEDS_ROOT = os.geteuid() != 0
 
 
@@ -387,7 +383,7 @@ class AccountTokenIoTests(unittest.TestCase):
             fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
             missing = Path(tmp) / "gone"
             self.assertFalse(account._write_token(missing, unified_doc()))
-            if os.geteuid() != 0:  # root ignores directory permissions
+            if os.geteuid() != 0:
                 os.chmod(fx.token_dir, 0o500)
                 try:
                     self.assertFalse(account._write_token(fx.dir, unified_doc()))
@@ -630,7 +626,6 @@ class AuthMethodPreservationTests(unittest.TestCase):
         existing["oauth_client_id"] = CONSUMER_ID
         refreshed = {
             "token": {"access_token": "ya29.synthetic-rotated", "refresh_token": FAKE_REFRESH},
-            # The cloud client accepted the refresh and reports its own tag.
             "auth_method": "gcp",
             "oauth_client_id": CLOUD_ID,
             "oauth_client_key": "cloud",
@@ -642,7 +637,6 @@ class AuthMethodPreservationTests(unittest.TestCase):
             "refreshing via the cloud client must not turn a consumer account into gcp",
         )
         self.assertTrue(merged["unified"], "unified must survive the refresh")
-        # The OAuth client identity is still recorded, just kept separate from the type.
         self.assertEqual(merged["oauth_client_key"], "cloud")
         self.assertEqual(merged["oauth_client_id"], CLOUD_ID)
         self.assertEqual(merged["token"]["access_token"], "ya29.synthetic-rotated")
@@ -718,7 +712,6 @@ class ImportCredentialUnifiedTests(unittest.TestCase):
         calls = []
 
         def fake_refresh(*_a, **_k):
-            # The *cloud* client is the one that accepts this refresh and tags itself `gcp`.
             return {
                 "state": "ok",
                 "token_doc": {
@@ -767,7 +760,6 @@ class ImportCredentialUnifiedTests(unittest.TestCase):
         self.assertNotIn(
             "unified", stored, "a bare refresh token must not gain an invented unified marker"
         )
-
 
 
 class BareRefreshImportTests(unittest.TestCase):

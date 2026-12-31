@@ -13,7 +13,6 @@ from verify_p13 import report as check_long, trace
 
 
 def in_slot(send, start, burst, windows=False, width=6000):
-    # A minute with 500 sends can still hide IDs that crossed a boundary.
     due = send["due"] - start
     if windows:
         end = 12000 if due < 12000 else 12000 + ((due - 12000) // width + 1) * width
@@ -54,8 +53,6 @@ def dispatch_deadline(cohort, start, end):
         last = at["upstream"] if last is None else max(last, at["upstream"])
     if last is None:
         raise ValueError("empty dispatch cohort")
-    # Compare only after observing the full cohort. Its minimum is descriptive,
-    # not a latency floor or a reason to exempt a miss from the deadline.
     for entry in late:
         entry["below_batch_min"] = entry["remaining_ms"] < fastest
     return {
@@ -68,7 +65,6 @@ def dispatch_deadline(cohort, start, end):
 
 
 def window_counts(table, lo, hi, width=6000):
-    # Include carry-in in event throughput, but never in same-cohort success.
     rows = list(table)
     result = []
     for start in range(lo, hi, width):

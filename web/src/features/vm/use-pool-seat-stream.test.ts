@@ -17,9 +17,15 @@ import type {
   GeminiEnvironment,
   GeminiInventory,
 } from '@/features/import/gemini-environments'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
-import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
+  GEMINI_AUTH_POLL_MS,
+  geminiInventoryOptions,
+  geminiInventoryRefetchInterval,
+} from '@/features/import/gemini-operations'
+import { vmsListQueryOptions } from '@/features/vm/queries'
+import { vmSlotsPollIntervals } from '@/features/vm/use-vm-slots'
+import {
+  POOL_STREAM_WATCHDOG_MS,
   mergeGeminiEnvironmentSeat,
   mergeQuotaVm,
   mergePoolQueue,
@@ -36,12 +42,21 @@ import {
 const hook = vi.hoisted(() => ({
   client: undefined as unknown,
   effects: [] as Array<() => void | (() => void)>,
+  deps: [] as Array<readonly unknown[] | undefined>,
+  refs: [] as Array<{ current: unknown }>,
+  refIndex: 0,
 }))
 
 vi.mock('react', async (importOriginal) => ({
   ...(await importOriginal<typeof import('react')>()),
-  useEffect: (effect: () => void | (() => void)) => {
+  useRef: <T>(initial: T) => {
+    const idx = hook.refIndex++
+    if (!hook.refs[idx]) hook.refs[idx] = { current: initial }
+    return hook.refs[idx] as { current: T }
+  },
+  useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
     hook.effects.push(effect)
+    hook.deps.push(deps)
   },
 }))
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
@@ -1201,5 +1216,215 @@ describe('the seat stream and the list it writes into', () => {
     expect(writes).toBe(3)
     await frames()
     expect(writes).toBe(3)
+  })
+
+  it('reports SSE connection status only after first byte and drops back to false on close', async () => {
+    vi.stubGlobal('window', globalThis)
+    const transitions: boolean[] = []
+    hook.effects.length = 0
+    hook.deps.length = 0
+    hook.refs.length = 0
+    hook.refIndex = 0
+    usePoolSeatStream(true, (connected) => transitions.push(connected))
+    const stop = hook.effects.pop()?.()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(transitions).toEqual([])
+    out.enqueue(new TextEncoder().encode(': ping\n\n'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(transitions).toEqual([true])
+    out.close()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(transitions).toEqual([true, false])
+    stop?.()
+  })
+
+  it('aborts hung SSE stream after watchdog timeout, clears stale liveSnap, and reconnects', async () => {
+    vi.stubGlobal('window', globalThis)
+    close()
+    const transitions: boolean[] = []
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = []
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start: (c) => {
+              controllers.push(c)
+              out = c
+            },
+          })
+        )
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    let used = 20
+    const list = watch(async () => ({ items: [row({ utilization_5h: used })] }))
+    hook.effects.length = 0
+    hook.deps.length = 0
+    hook.refs.length = 0
+    hook.refIndex = 0
+    usePoolSeatStream(true, (connected) => transitions.push(connected))
+    const stop = hook.effects.pop()?.()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      await send('seats', seats(3))
+      await send('quota', { 'vm-1': { utilization_5h: 95 } })
+      expect(transitions).toEqual([true])
+      expect(list().data?.items[0].utilization_5h).toBe(95)
+
+      used = 12
+      await vi.advanceTimersByTimeAsync(POOL_STREAM_WATCHDOG_MS)
+      expect(transitions).toEqual([true, false])
+
+      void client.invalidateQueries({ queryKey: listKey })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(list().data?.items[0].utilization_5h).toBe(12)
+
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      stop?.()
+    }
+  })
+
+  it('aborts hung response headers after watchdog timeout and retries', async () => {
+    vi.stubGlobal('window', globalThis)
+    close()
+    let aborted = 0
+    const fetchMock = vi.fn(
+      (_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            aborted += 1
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const transitions: boolean[] = []
+    hook.effects.length = 0
+    hook.deps.length = 0
+    hook.refs.length = 0
+    hook.refIndex = 0
+    usePoolSeatStream(true, (connected) => transitions.push(connected))
+    const stop = hook.effects.pop()?.()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(POOL_STREAM_WATCHDOG_MS)
+      expect(aborted).toBe(1)
+      expect(transitions).toEqual([])
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      stop?.()
+    }
+  })
+
+  it('keeps SSE alive across >40s when backend sends 15s : ping heartbeats', async () => {
+    vi.stubGlobal('window', globalThis)
+    close()
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start: (c) => {
+              out = c
+            },
+          })
+        )
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const transitions: boolean[] = []
+    hook.effects.length = 0
+    hook.deps.length = 0
+    hook.refs.length = 0
+    hook.refIndex = 0
+    usePoolSeatStream(true, (connected) => transitions.push(connected))
+    const stop = hook.effects.pop()?.()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      for (let i = 0; i < 4; i++) {
+        out.enqueue(new TextEncoder().encode(': ping\n\n'))
+        await vi.advanceTimersByTimeAsync(15_000)
+      }
+      expect(transitions).toEqual([true])
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      stop?.()
+    }
+  })
+
+  it('holds onStatusChange in a ref without adding it to useEffect dependencies', async () => {
+    vi.stubGlobal('window', globalThis)
+    close()
+    const first = vi.fn()
+    const second = vi.fn()
+    hook.effects.length = 0
+    hook.deps.length = 0
+    hook.refs.length = 0
+    hook.refIndex = 0
+    usePoolSeatStream(true, first)
+    const firstDeps = hook.deps[0]
+    const stop = hook.effects[0]?.()
+
+    hook.refIndex = 0
+    usePoolSeatStream(true, second)
+    const secondDeps = hook.deps[1]
+
+    expect(firstDeps).toEqual([client, true])
+    expect(secondDeps).toEqual([client, true])
+
+    await vi.advanceTimersByTimeAsync(0)
+    out.enqueue(new TextEncoder().encode(': ping\n\n'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(first).not.toHaveBeenCalled()
+    expect(second).toHaveBeenCalledWith(true)
+    stop?.()
+  })
+})
+
+describe('slot polling intervals with SSE backoff', () => {
+  it('relaxes polling to 30s when SSE is live, falls back to 5s when disconnected, and 60s in background', () => {
+    expect(vmSlotsPollIntervals({ live: true, streamConnected: true })).toEqual(
+      {
+        vmsPollMs: 30_000,
+        geminiPollMs: 30_000,
+      }
+    )
+    expect(
+      vmSlotsPollIntervals({ live: true, streamConnected: false })
+    ).toEqual({
+      vmsPollMs: 5000,
+      geminiPollMs: 5000,
+    })
+    expect(
+      vmSlotsPollIntervals({ live: false, streamConnected: false })
+    ).toEqual({
+      vmsPollMs: 60_000,
+      geminiPollMs: 60_000,
+    })
+  })
+
+  it('honors custom normalPollMs in geminiInventoryRefetchInterval while keeping 1.5s during authorizing', () => {
+    expect(
+      geminiInventoryRefetchInterval(
+        'success',
+        { available: true, environments: [] },
+        30_000
+      )
+    ).toBe(30_000)
+    expect(
+      geminiInventoryRefetchInterval(
+        'success',
+        {
+          available: true,
+          environments: [
+            { id: 'g-1', auth_state: 'authorizing' } as GeminiEnvironment,
+          ],
+        },
+        30_000
+      )
+    ).toBe(GEMINI_AUTH_POLL_MS)
   })
 })

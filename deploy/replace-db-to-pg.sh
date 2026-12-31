@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-#
-# vm2api 的旧 SQLite 部署工具：查看状态、回滚到迁移前的 SQLite。
-#
-# 本版不含迁移器（v2.0.253 之后的版本没有 Node）。仍在用 SQLite 的部署分两步升级：
-#   1. 先升到 v2.0.251 并迁移到 PostgreSQL（那一版用它自带的同名脚本）；
-#   2. 再升到最新版。
-# 除 --status / --rollback 以外的调用只打印这两步，不停服务、不改任何文件。
-#
-# 回滚的保证：只在原 SQLite 与迁移时的备份核对一致后才切回，不碰 kin-* 槽容器和 vms/。
-#
-# 用法：
-#   sudo bash deploy/replace-db-to-pg.sh --status
-#   sudo bash deploy/replace-db-to-pg.sh --rollback [--sqlite /实际路径/kin.db]
-#
 set -euo pipefail
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -33,7 +19,7 @@ err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
 GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
-DEPLOY_MODE="auto"        # auto | docker | systemd
+DEPLOY_MODE="auto"
 SERVICE_NAME="vm2api"
 SYSTEMD_UNIT="${VM2API_SYSTEMD_UNIT:-vm2api.service}"
 SQLITE_PATH=""
@@ -59,8 +45,6 @@ usage() {
 EOF
 }
 
-# Older installers and docs still pass the migration options. Accept them, values included, so the
-# caller gets the two-step commands instead of "unknown option".
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) INSTALL_DIR="$2"; shift 2 ;;

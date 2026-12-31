@@ -44,7 +44,6 @@ def check_interval(rows, lease, start, end):
     errors = sum(row["leases"] != [lease] or row.get("owned") != lease for row in samples)
     cache_errors = sum(row.get("cache_held") is not True for row in samples)
     invalid = sum(bool(row.get("blocked")) for row in samples)
-    # A scheduler queue does not prove a compiler ran. Count raw Cargo separately.
     covered = (len(samples) >= 2 and start < end and min(gaps) >= 0
                and max(gaps) <= 1500 and len(set(times[1:-1])) == len(samples))
     return dict(samples=len(samples), max_gap_ms=max(gaps), lease_errors=errors,
@@ -87,8 +86,6 @@ def audit(root, prestart):
     gate_start = gates[-18]["t"] - 5000
     if not begin <= gate_start < gates[-1]["t"] <= start < finish <= end:
         raise ValueError("reservation does not cover the qualified window")
-    # Include the quiet period, startup, warm-up and drain. Exclude builds that
-    # finished before the final 18 checks, and work after the last response.
     window = check_interval(rows, lease, gate_start, finish)
     report["window"] = window
     probes = [r for r in records(root / "lease-details.jsonl")

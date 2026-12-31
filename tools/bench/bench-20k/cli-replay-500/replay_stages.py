@@ -25,7 +25,6 @@ def timings(out, table):
                 fields = dict(re.findall(r"(\w+)=([^ ]+)", line.strip()))
                 rid = fields["request_id"]
                 if stage == "pg_connected":
-                    # Shared receipts have no independent checkout or poll.
                     if "wait_us" in fields:
                         if rid in checkout or rid not in table:
                             raise ValueError("unexpected PG checkout")
@@ -44,8 +43,6 @@ def timings(out, table):
 
 
 def ingress_breakdown(ids, http, ingress, checkout):
-    # Historical captures have only the complete ingress clock. Do not
-    # estimate router arrival from client wall time or add auth twice.
     times = {}
     route = [int(http[i]["route_to_http_us"]) for i in ids if "route_to_http_us" in http[i]]
     if route:

@@ -1,21 +1,13 @@
 #!/usr/bin/env node
-/**
- * Repo-level contract guard. Compares shared contract files against their byte-identical vendored
- * copies embedded by the Rust gateway. Exit 1 on any drift.
- *
- *   node tools/ci/check-contracts.mjs
- */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-// [source of truth, vendored copy].
 export const COPY_PAIRS = [['contracts/routes.json', 'crates/gateway/gateway-bin/assets/routes.json']]
 const SOURCE = 'contracts/extensions'
 const ASSETS = 'crates/gateway/gateway-bin/assets/extensions'
-// Keep in sync with CONTROL_PLANE_GROUPS and Compiled in route_manifest.rs.
 const CONTROL_PLANE_GROUPS = new Set(['panel', 'oauth', 'vm_cluster', 'gemini_host', 'billing_shop', 'integration'])
 
 function routeKey(method, pattern) {
@@ -108,13 +100,11 @@ function stripRustCommentsAndCfgTest(source) {
   while (i < n) {
     const ch = source[i]
     const next = source[i + 1]
-    // Line comment
     if (ch === '/' && next === '/') {
       i += 2
       while (i < n && source[i] !== '\n') i++
       continue
     }
-    // Nested block comment
     if (ch === '/' && next === '*') {
       let depth = 1
       i += 2
@@ -132,7 +122,6 @@ function stripRustCommentsAndCfgTest(source) {
       tokens.push(' ')
       continue
     }
-    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
     if (
       (ch === 'r' || ((ch === 'b' || ch === 'c') && next === 'r')) &&
       (source[ch === 'r' ? i + 1 : i + 2] === '"' || source[ch === 'r' ? i + 1 : i + 2] === '#')
@@ -153,7 +142,6 @@ function stripRustCommentsAndCfgTest(source) {
         continue
       }
     }
-    // Normal / byte / c string literal
     if (ch === '"' || ((ch === 'b' || ch === 'c') && next === '"')) {
       const start = i
       i += ch === '"' ? 1 : 2
@@ -170,7 +158,6 @@ function stripRustCommentsAndCfgTest(source) {
       tokens.push(source.slice(start, i))
       continue
     }
-    // Char literal (avoid lifetimes like 'a / 'static)
     if (ch === "'" || (ch === 'b' && next === "'")) {
       const quotePos = ch === "'" ? i : i + 1
       if (source[quotePos + 1] === '\\') {
@@ -187,7 +174,6 @@ function stripRustCommentsAndCfgTest(source) {
         continue
       }
     }
-    // #[cfg(test)] attribute -> skip attached item (until matching '}' or ';')
     if (ch === '#' && next === '[') {
       let j = i + 2
       let bracketDepth = 1
@@ -199,7 +185,6 @@ function stripRustCommentsAndCfgTest(source) {
       const attr = source.slice(i, j).replace(/\s+/g, '')
       if (attr === '#[cfg(test)]') {
         i = j
-        // Skip chained attributes & whitespace before the item
         while (i < n) {
           if (/\s/.test(source[i])) {
             i++
@@ -229,7 +214,6 @@ function stripRustCommentsAndCfgTest(source) {
             break
           }
         }
-        // Skip the item itself (up to ';' or balanced '{ ... }')
         let braceDepth = 0
         let enteredBlock = false
         while (i < n) {
