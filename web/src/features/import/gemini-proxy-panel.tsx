@@ -4,13 +4,13 @@ import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+  PROXY_RANDOM,
+  geminiProxyChoices,
+  resolveAccountProxy,
+} from '@/features/proxies/account-proxy'
+import { AccountProxySelect } from '@/features/proxies/account-proxy-select'
 import { Field } from '@/features/vm/detail-section-primitives'
 import type { GeminiEnvironment } from './gemini-environments'
 import {
@@ -18,7 +18,6 @@ import {
   geminiError,
   geminiProxyAddress,
   geminiProxyHasSeat,
-  geminiProxyOptionLabel,
   geminiProxyOptions,
   geminiResource,
   type GeminiSeats,
@@ -44,7 +43,8 @@ export function GeminiProxyPanel({
   const client = useQueryClient()
   const busy = useGeminiBusy()
   const pickerId = useId()
-  const [selection, setSelection] = useState('')
+  const [selection, setSelection] = useState(PROXY_RANDOM)
+  const [next, setNext] = useState('')
   const resource = geminiResource(environment.id)
   const proxies = useQuery({ ...geminiProxyOptions, enabled: active })
   const pool = proxies.data?.proxies ?? []
@@ -58,7 +58,15 @@ export function GeminiProxyPanel({
   const candidates = eligible.filter((proxy) =>
     geminiProxyHasSeat(proxy.id, seats, environment.id)
   )
-  const selected = candidates.find((proxy) => proxy.id === selection)
+  const options = geminiProxyChoices(
+    candidates,
+    seats,
+    proxies.data?.config?.degraded_pool_ids
+  )
+  const selected = options.some((option) =>
+    selection === PROXY_RANDOM ? option.random : option.id === selection
+  )
+  const target = options.find((option) => option.id === next)
   const probe = useGeminiMutation({
     mutationFn: (proxyId: string) =>
       api<Probe>(`${resource}/proxy/probe`, { method: 'POST' }).then(
@@ -80,7 +88,7 @@ export function GeminiProxyPanel({
       // The test panel is keyed by the current binding, so no pulled model or
       // selection from the previous proxy survives the change.
       await syncGeminiEnvironment(client, updated)
-      setSelection('')
+      setSelection(PROXY_RANDOM)
     },
   })
   const lastProbe = probe.data?.proxyId === boundId ? probe.data : null
@@ -172,22 +180,14 @@ export function GeminiProxyPanel({
             <Label htmlFor={pickerId}>
               {envOwnerId ? '可用代理（平台 / 租户）' : '平台代理'}
             </Label>
-            <Select
-              value={selected?.id ?? ''}
-              onValueChange={setSelection}
-              disabled={busy || !candidates.length}
-            >
-              <SelectTrigger id={pickerId} className='w-full'>
-                <SelectValue placeholder='选择 SOCKS5 / HTTP 代理' />
-              </SelectTrigger>
-              <SelectContent>
-                {candidates.map((proxy) => (
-                  <SelectItem key={proxy.id} value={proxy.id}>
-                    {geminiProxyOptionLabel(proxy)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <AccountProxySelect
+              id={pickerId}
+              value={selection}
+              onChange={setSelection}
+              options={options}
+              gemini
+              disabled={busy || !options.length}
+            />
           </div>
           {proxies.isError ? (
             <p role='alert' className='text-sm text-destructive'>
@@ -209,15 +209,26 @@ export function GeminiProxyPanel({
             size='sm'
             loading={rebind.isPending}
             disabled={busy || proxies.isError || !selected}
-            onClick={() => {
-              if (selected) {
-                probe.reset()
-                rebind.mutate(selected.id)
-              }
-            }}
+            onClick={() => setNext(resolveAccountProxy(selection, options))}
           >
             更换代理
           </Button>
+          {target && (
+            <ConfirmDialog
+              open
+              onOpenChange={(open) => {
+                if (!open) setNext('')
+              }}
+              title='确认更换代理'
+              desc={`Gemini · ${environment.name || environment.id} 将改用 ${target.label}，原模型和账号数据快照将刷新。`}
+              confirmText='更换代理'
+              handleConfirm={() => {
+                probe.reset()
+                rebind.mutate(target.id)
+                setNext('')
+              }}
+            />
+          )}
           {bindError ? (
             <p role='alert' className='text-sm text-destructive'>
               {bindError.message}

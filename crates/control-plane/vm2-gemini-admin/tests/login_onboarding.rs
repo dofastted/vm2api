@@ -2067,3 +2067,257 @@ async fn check_models_holds_off_ban_suspected_until_next_probe_then_probes() {
     );
     assert!(*sched.passed.lock());
 }
+
+mod enable_seats {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vm2_gemini_admin::answer::PanelAnswer;
+
+    const OTHER: &str = "gemini-bbbbbbbbbbbbbbbbbbbbbbbb";
+
+    struct Host {
+        envs: Mutex<[Value; 2]>,
+        enables: Mutex<Vec<String>>,
+        lists: AtomicUsize,
+        fail_once: AtomicBool,
+        delay_second_list: AtomicBool,
+        subnet: AtomicBool,
+    }
+
+    impl ProxyPoolView for Host {
+        fn proxies(&self, _: Option<&str>) -> Vec<Value> {
+            let mut proxy =
+                json!({"id":"px-1", "enabled":true, "status":"ok", "bound_vm_ids":["vm-a"]});
+            if self.subnet.load(Ordering::SeqCst) {
+                proxy["host"] = json!(url::Url::parse(PROXY_URL).unwrap().host_str());
+            }
+            vec![proxy]
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            Pool.with_auth(id)
+        }
+        fn bind_limit_gemini(&self) -> Option<f64> {
+            Some(1.0)
+        }
+    }
+
+    #[async_trait]
+    impl HostApi for Host {
+        async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+            if op == "list" {
+                let snapshot = json!({"environments": *self.envs.lock()});
+                if self.lists.fetch_add(1, Ordering::SeqCst) == 1
+                    && self.delay_second_list.load(Ordering::SeqCst)
+                {
+                    tokio::task::yield_now().await;
+                }
+                return Ok(snapshot);
+            }
+            let id = payload["id"].as_str().unwrap();
+            let index = match id {
+                ENV => 0,
+                OTHER => 1,
+                _ => panic!("unexpected environment {id}"),
+            };
+            if op == "get" {
+                return Ok(self.envs.lock()[index].clone());
+            }
+            assert_eq!(op, "enable");
+            assert_eq!(payload, json!({"id":id}));
+            self.enables.lock().push(id.to_owned());
+            tokio::task::yield_now().await;
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(PanelError::host("gemini_environment_conflict", 409));
+            }
+            let mut envs = self.envs.lock();
+            let env = &mut envs[index];
+            let already = env["auth_state"] != "disabled";
+            env["auth_state"] = json!("authorized");
+            Ok(json!({"enabled":true, "already_enabled":already, "environment":env}))
+        }
+    }
+
+    #[async_trait]
+    impl LoopbackPost for Host {
+        async fn post(
+            &self,
+            _: &str,
+            _: Vec<(String, String)>,
+            _: String,
+        ) -> Result<LoopbackResponse, String> {
+            assert!(
+                self.envs
+                    .lock()
+                    .iter()
+                    .any(|env| env["auth_state"] == "authorized" && env["proxy_id"] == "px-1")
+            );
+            let (tx, chunks) = tokio::sync::mpsc::channel(1);
+            tx.send(Ok(br#"{"candidates":[{"finishReason":"STOP"}]}"#.to_vec()))
+                .await
+                .unwrap();
+            Ok(LoopbackResponse {
+                status: 200,
+                content_type: "application/json".into(),
+                chunks,
+                evidence: None,
+            })
+        }
+    }
+
+    fn fixture(a: &str, b: &str) -> (Arc<GeminiPanel>, Arc<Host>) {
+        let mut envs = [base_env(a), base_env(b)];
+        envs[1]["id"] = json!(OTHER);
+        for env in &mut envs {
+            env["models"] = json!(["gemini-3-flash"]);
+            env["models_discovered"] = json!(true);
+        }
+        let host = Arc::new(Host {
+            envs: Mutex::new(envs),
+            enables: Mutex::default(),
+            lists: AtomicUsize::new(0),
+            fail_once: AtomicBool::new(false),
+            delay_second_list: AtomicBool::new(false),
+            subnet: AtomicBool::new(false),
+        });
+        let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+        deps.proxy_pool = Some(host.clone());
+        deps.loopback_post = Some(host.clone());
+        deps.loopback = Some(LoopbackTarget {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+        });
+        deps.test_chat_models = Some(Arc::new(Models));
+        (Arc::new(GeminiPanel::new(deps)), host)
+    }
+
+    async fn enable(panel: &Arc<GeminiPanel>, id: &str) -> PanelAnswer {
+        let path = format!("/api/panel/gemini/environments/{id}/enable");
+        panel
+            .handle(&PanelRequest::new("POST", &path))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn full_proxy_keeps_both_environments_unchanged() {
+        let (panel, host) = fixture("disabled", "authorized");
+        let before = host.envs.lock().clone();
+        let answer = enable(&panel, ENV).await;
+        assert_eq!(answer.status, 409);
+        let error = &answer.body.unwrap()["error"];
+        assert_eq!(error["code"], "gemini_proxy_seat_taken");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("已满") && message.contains("换"));
+        assert!(host.enables.lock().is_empty());
+        assert_eq!(*host.envs.lock(), before);
+    }
+
+    #[tokio::test]
+    async fn subnet_exclusivity_keeps_its_existing_error_code() {
+        let (panel, host) = fixture("disabled", "authorized");
+        host.subnet.store(true, Ordering::SeqCst);
+        let answer = enable(&panel, ENV).await;
+        assert_eq!(answer.status, 409);
+        let error = &answer.body.unwrap()["error"];
+        assert_eq!(error["code"], "gemini_proxy_slash24_conflict");
+        assert!(error["message"].as_str().unwrap().contains("腾出名额"));
+        assert!(host.enables.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn free_gemini_seat_is_independent_of_vm_occupancy() {
+        let (panel, host) = fixture("disabled", "disabled");
+        let answer = enable(&panel, ENV).await;
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        assert_eq!(answer.body.unwrap()["data"]["already_enabled"], false);
+        assert_eq!(host.envs.lock()[0]["proxy_id"], "px-1");
+        assert_eq!(host.envs.lock()[0]["auth_state"], "authorized");
+    }
+
+    #[tokio::test]
+    async fn already_enabled_over_limit_does_not_reclaim() {
+        let (panel, host) = fixture("authorized", "authorized");
+        let before = host.envs.lock().clone();
+        let answer = enable(&panel, ENV).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body.unwrap()["data"]["already_enabled"], true);
+        assert_eq!(*host.envs.lock(), before);
+        assert_eq!(host.lists.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unbound_environment_does_not_claim_or_rebind() {
+        let (panel, host) = fixture("disabled", "disabled");
+        host.envs.lock()[0]["proxy_id"] = Value::Null;
+        let answer = enable(&panel, ENV).await;
+        assert_eq!(host.lists.load(Ordering::SeqCst), 0);
+        assert_eq!(host.envs.lock()[0]["auth_state"], "authorized");
+        assert!(host.envs.lock()[0]["proxy_id"].is_null());
+        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        let env = &answer.body.unwrap()["data"]["environment"];
+        assert_eq!(env["proxy_ready"], false);
+        assert_eq!(env["schedulable"], false);
+        let detail = PanelRequest::new("GET", &format!("/api/panel/gemini/environments/{ENV}"));
+        assert_eq!(panel.handle(&detail).await.unwrap().status, 200);
+        assert_eq!(enable(&panel, ENV).await.status, 200);
+        assert_eq!(host.lists.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_enables_share_the_last_seat() {
+        check_race(false).await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_enable_reserves_against_a_concurrent_proxy_bind() {
+        let (panel, host) = fixture("disabled", "disabled");
+        host.envs.lock()[1]["proxy_id"] = Value::Null;
+        let mut enabling = std::pin::pin!(enable(&panel, ENV));
+        assert!(futures_util::poll!(&mut enabling).is_pending());
+        assert_eq!(*host.enables.lock(), [ENV]);
+        assert_eq!(host.envs.lock()[0]["auth_state"], "disabled");
+        let path = format!("/api/panel/gemini/environments/{OTHER}/proxy");
+        let bind = PanelRequest::new("PUT", &path).with_body(r#"{"proxy_id":"px-1"}"#);
+        let answer = panel.handle(&bind).await.unwrap();
+        assert_eq!(answer.status, 409);
+        assert_eq!(
+            answer.body.unwrap()["error"]["code"],
+            "gemini_proxy_seat_taken"
+        );
+        assert_eq!(enabling.await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn late_inventory_response_cannot_double_spend_the_last_seat() {
+        check_race(true).await;
+    }
+
+    async fn check_race(delay: bool) {
+        let (panel, host) = fixture("disabled", "disabled");
+        host.delay_second_list.store(delay, Ordering::SeqCst);
+        let (a, b) = tokio::join!(biased; enable(&panel, ENV), enable(&panel, OTHER));
+        assert_eq!((a.status, b.status), (200, 409));
+        assert_eq!(b.body.unwrap()["error"]["code"], "gemini_proxy_seat_taken");
+        assert_eq!(*host.enables.lock(), [ENV]);
+        let envs = host.envs.lock();
+        assert_eq!(envs[0]["auth_state"], "authorized");
+        assert_eq!(envs[1]["auth_state"], "disabled");
+        assert!(envs.iter().all(|e| e["proxy_id"] == "px-1"));
+    }
+
+    #[tokio::test]
+    async fn host_enable_failure_frees_the_claim_for_another_environment() {
+        let (panel, host) = fixture("disabled", "disabled");
+        host.fail_once.store(true, Ordering::SeqCst);
+        let failed = enable(&panel, ENV).await;
+        assert_eq!(failed.status, 409);
+        assert_eq!(
+            failed.body.unwrap()["error"]["code"],
+            "gemini_environment_conflict"
+        );
+        assert_eq!(host.envs.lock()[0]["auth_state"], "disabled");
+        assert_eq!(enable(&panel, OTHER).await.status, 200);
+        assert_eq!(*host.enables.lock(), [ENV, OTHER]);
+        assert_eq!(host.envs.lock()[1]["auth_state"], "authorized");
+    }
+}

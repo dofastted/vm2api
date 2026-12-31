@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tracing::warn;
 use url::Url;
 use zeroize::Zeroize;
@@ -1446,10 +1446,16 @@ impl GoogleAiPlanStore {
             let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
             tokio::pin!(deadline);
             let mut cancel_rx = cancel_rx;
+            let done_notify = Arc::new(Notify::new());
+            let done_notified = done_notify.notified();
+            tokio::pin!(done_notified);
 
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => {
+                        break;
+                    }
+                    _ = &mut done_notified => {
                         break;
                     }
                     _ = &mut deadline => {
@@ -1470,77 +1476,87 @@ impl GoogleAiPlanStore {
                         let env_for_req = env_owned.clone();
                         let sid_for_req = session_id_owned.clone();
                         let builder_for_req = Arc::clone(&http_builder);
+                        let done_notify_conn = Arc::clone(&done_notify);
                         let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let done_for_req = Arc::clone(&done_flag);
 
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let store_req = Arc::clone(&store_for_req);
-                            let env_req = env_for_req.clone();
-                            let sid_req = sid_for_req.clone();
-                            let builder_req = Arc::clone(&builder_for_req);
-                            let done_req = Arc::clone(&done_for_req);
-                            async move {
-                                let uri_path = req.uri().path();
-                                if uri_path != OAUTH_CALLBACK_PATH {
-                                    return Ok::<_, Infallible>(
-                                        Response::builder()
-                                            .status(StatusCode::NOT_FOUND)
-                                            .header("content-type", "text/plain; charset=utf-8")
-                                            .body(Full::new(Bytes::from("Not found")))
-                                            .unwrap(),
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let store_req = Arc::clone(&store_for_req);
+                                let env_req = env_for_req.clone();
+                                let sid_req = sid_for_req.clone();
+                                let builder_req = Arc::clone(&builder_for_req);
+                                let done_req = Arc::clone(&done_for_req);
+                                async move {
+                                    let uri_path = req.uri().path();
+                                    if uri_path != OAUTH_CALLBACK_PATH {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .header("content-type", "text/plain; charset=utf-8")
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from("Not found")))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    let full_url = format!(
+                                        "http://127.0.0.1{}",
+                                        req.uri().path_and_query().map_or(OAUTH_CALLBACK_PATH, |pq| pq.as_str())
                                     );
-                                }
-                                let full_url = format!(
-                                    "http://127.0.0.1{}",
-                                    req.uri().path_and_query().map_or(OAUTH_CALLBACK_PATH, |pq| pq.as_str())
-                                );
-                                match store_req
-                                    .complete_oauth_callback_internal(
-                                        &env_req,
-                                        Some(&sid_req),
-                                        &full_url,
-                                        |p| builder_req(p),
-                                    )
-                                    .await
-                                {
-                                    Ok(view) => {
-                                        done_req.store(true, std::sync::atomic::Ordering::Release);
-                                        let email_note = view
-                                            .email
-                                            .as_deref()
-                                            .map(|e| format!(" ({})", html_escape(e)))
-                                            .unwrap_or_default();
-                                        let html = format!(
-                                            "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Signed in to Google AI Ultra plan{email_note}</h2><p>You can close this window and return to vm2api.</p></body></html>"
-                                        );
-                                        Ok(Response::builder()
-                                            .status(StatusCode::OK)
-                                            .header("content-type", "text/html; charset=utf-8")
-                                            .body(Full::new(Bytes::from(html)))
-                                            .unwrap())
-                                    }
-                                    Err(err) => {
-                                        done_req.store(true, std::sync::atomic::Ordering::Release);
-                                        let escaped = html_escape(&err.to_string());
-                                        let html = format!(
-                                            "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Google sign-in failed</h2><p>{escaped}</p></body></html>"
-                                        );
-                                        Ok(Response::builder()
-                                            .status(StatusCode::BAD_REQUEST)
-                                            .header("content-type", "text/html; charset=utf-8")
-                                            .body(Full::new(Bytes::from(html)))
-                                            .unwrap())
+                                    match store_req
+                                        .complete_oauth_callback_internal(
+                                            &env_req,
+                                            Some(&sid_req),
+                                            &full_url,
+                                            |p| builder_req(p),
+                                        )
+                                        .await
+                                    {
+                                        Ok(view) => {
+                                            done_req.store(true, std::sync::atomic::Ordering::Release);
+                                            let email_note = view
+                                                .email
+                                                .as_deref()
+                                                .map(|e| format!(" ({})", html_escape(e)))
+                                                .unwrap_or_default();
+                                            let html = format!(
+                                                "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Signed in to Google AI Ultra plan{email_note}</h2><p>You can close this window and return to vm2api.</p></body></html>"
+                                            );
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "text/html; charset=utf-8")
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from(html)))
+                                                .unwrap())
+                                        }
+                                        Err(err) => {
+                                            done_req.store(true, std::sync::atomic::Ordering::Release);
+                                            let escaped = html_escape(&err.to_string());
+                                            let html = format!(
+                                                "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Google sign-in failed</h2><p>{escaped}</p></body></html>"
+                                            );
+                                            Ok(Response::builder()
+                                                .status(StatusCode::BAD_REQUEST)
+                                                .header("content-type", "text/html; charset=utf-8")
+                                                .header("connection", "close")
+                                                .body(Full::new(Bytes::from(html)))
+                                                .unwrap())
+                                        }
                                     }
                                 }
+                            });
+
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(30),
+                                http1::Builder::new()
+                                    .keep_alive(false)
+                                    .serve_connection(TokioIo::new(stream), svc),
+                            )
+                            .await;
+                            if done_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                done_notify_conn.notify_one();
                             }
                         });
-
-                        let _ = http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .await;
-                        if done_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            break;
-                        }
                     }
                 }
             }
@@ -3170,6 +3186,127 @@ mod tests {
             .await
             .expect("IPv4 proxy must pass");
         assert_eq!(ok.as_deref(), Some("socks5h://127.0.0.1:1080"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_s4_oauth_callback_not_blocked_by_keepalive_favicon() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = temp_data_dir("oauth-ka");
+        let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+
+        let expected_nonce_holder: Arc<parking_lot::Mutex<String>> =
+            Arc::new(parking_lot::Mutex::new(String::new()));
+        let nonce_for_srv = Arc::clone(&expected_nonce_holder);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let nh = Arc::clone(&nonce_for_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let nh = Arc::clone(&nh);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let nonce = nh.lock().clone();
+                            let claims = json!({
+                                "iss": "https://accounts.google.com",
+                                "aud": "test-cid",
+                                "nonce": nonce,
+                                "exp": current_unix_secs() + 3600,
+                                "email": "keepalive@ultra.test",
+                                "sub": "sub-ka"
+                            });
+                            let id_token = format!(
+                                "{}.{}.sig",
+                                URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+                                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+                            );
+                            let body = json!({
+                                "access_token": "tok-ka",
+                                "refresh_token": "rt-ka",
+                                "expires_in": 3599,
+                                "scope": GOOGLE_AI_PLAN_OAUTH_SCOPES,
+                                "id_token": id_token
+                            })
+                            .to_string();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        store.set_token_url_override(Some(format!("http://127.0.0.1:{port}/token")));
+        let cfg = GoogleAiPlanConfig::default()
+            .apply_validated_patch(&json!({
+                "enabled": true,
+                "oauth_client_id": "test-cid",
+                "oauth_client_secret": "test-csec"
+            }))
+            .unwrap();
+
+        let session = store
+            .start_oauth_login("env-ka", &cfg, |_| Ok(reqwest::Client::new()), None)
+            .await
+            .unwrap();
+        let parsed = Url::parse(&session.auth_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let nonce = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        *expected_nonce_holder.lock() = nonce;
+
+        let redirect = Url::parse(&session.redirect_uri).unwrap();
+        let cb_port = redirect.port().unwrap();
+
+        let mut keepalive_conn = TcpStream::connect(("127.0.0.1", cb_port)).await.unwrap();
+        keepalive_conn
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), keepalive_conn.read(&mut resp_buf))
+            .await
+            .expect("timed out reading /favicon.ico 404")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp_buf[..n]).contains("404"),
+            "expected 404 for /favicon.ico"
+        );
+
+        let cb_url = format!("{}?state={}&code=4%2F0Agood", session.redirect_uri, state);
+        let cb_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            reqwest::Client::new().get(&cb_url).send(),
+        )
+        .await
+        .expect("keep-alive /favicon.ico socket must not block /oauth2callback")
+        .unwrap();
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+        assert!(store.get_credential_status("env-ka").ready);
+
+        drop(keepalive_conn);
+        token_srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

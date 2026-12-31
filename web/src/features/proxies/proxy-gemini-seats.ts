@@ -12,11 +12,6 @@ import {
   proxyMatchesQuery,
 } from './proxy-sort'
 
-/**
- * Gemini seats for the proxy page, or `null` when the Gemini table stays hidden:
- * not an admin (the Gemini inventory is admin-only), an older server that does
- * not report `bind_limit`, or no Gemini host.
- */
 export function proxyPageGeminiSeats(
   canManage: boolean,
   bindLimit: unknown,
@@ -27,6 +22,7 @@ export function proxyPageGeminiSeats(
           id: string
           name?: string | null
           proxy_id?: string | null
+          auth_state?: string
         }[]
       }
     | null
@@ -38,12 +34,32 @@ export function proxyPageGeminiSeats(
   return geminiSeats(Number(bindLimit), inventory.environments)
 }
 
-/** The Gemini table's rows: every row except local egress, which Gemini does not use. */
 export function proxyTakesGemini(prx: VmProxySnap): boolean {
-  return !proxyIsLocal(prx)
+  return (
+    !proxyIsLocal(prx) &&
+    prx.address_family !== 6 &&
+    ['socks5', 'socks5h', 'http'].includes(prx.kind || prx.scheme || 'socks5')
+  )
 }
 
-/** List filter for the Gemini table: 「有空位 / 已满」 count Gemini seats; health filters as usual. */
+export function geminiNotConfigured(status?: {
+  available: boolean
+  host_installed?: boolean | null
+  host_syncing?: boolean
+  service?: { installed: boolean }
+  payload?: { state: string }
+  job?: { status: string } | null
+}): boolean {
+  if (!status) return false
+  if (!status.available)
+    return status.host_installed === false && !status.host_syncing
+  return (
+    status.service?.installed === false &&
+    status.payload?.state === 'not_configured' &&
+    status.job?.status !== 'running'
+  )
+}
+
 export function proxyInGeminiFilter(
   prx: VmProxySnap,
   filter: ProxyFilter,
@@ -51,43 +67,31 @@ export function proxyInGeminiFilter(
 ): boolean {
   if (filter === 'all') return true
   const { used, limit } = geminiSeatsOf(prx.id || '', seats)
-  if (filter === 'open') return proxyBindable(prx) && used < limit
+  if (filter === 'open')
+    return (
+      proxyTakesGemini(prx) &&
+      proxyBindable(prx) &&
+      prx.status !== 'fail' &&
+      used < limit
+    )
   if (filter === 'full') return used >= limit
   return proxyHealthKey(prx) === filter
 }
 
-/**
- * Rows of the Gemini table, in the main list's order. Region, health and seat
- * filters apply as selected; a search respects the active filter instead of
- * hiding full, disabled or dead proxies, and also matches the names of the
- * Gemini environments on a row. `query` must be trimmed and lower-case.
- */
-export function proxyGeminiRows(
-  sorted: VmProxySnap[],
-  seats: GeminiSeats,
-  {
-    filter,
-    query,
-    inRegion,
-    vmName,
-  }: {
-    filter: ProxyFilter
-    query: string
-    inRegion: (prx: VmProxySnap) => boolean
-    vmName: (id: string) => string
-  }
-): VmProxySnap[] {
-  return sorted.filter((prx) => {
-    if (!proxyTakesGemini(prx) || !inRegion(prx)) return false
-    if (!proxyInGeminiFilter(prx, filter, seats)) return false
-    if (!query) return true
-    return (
-      proxyMatchesQuery(prx, query, vmName) ||
-      geminiSeatsOf(prx.id || '', seats).ids.some((id) =>
-        [id, seats.names.get(id)].some(
-          (s) => !!s && s.toLowerCase().includes(query)
-        )
-      )
+export function geminiReferences(id: string, seats?: GeminiSeats | null) {
+  return [...(seats?.use.get(id) ?? []), ...(seats?.inactive.get(id) ?? [])]
+}
+
+export function proxyMatchesAccount(
+  prx: VmProxySnap,
+  query: string,
+  vmName: (id: string) => string,
+  seats?: GeminiSeats | null
+) {
+  return (
+    proxyMatchesQuery(prx, query, vmName) ||
+    geminiReferences(prx.id || '', seats).some((id) =>
+      [id, seats?.names.get(id)].some((s) => s?.toLowerCase().includes(query))
     )
-  })
+  )
 }

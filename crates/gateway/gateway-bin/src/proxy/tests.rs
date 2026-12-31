@@ -1524,6 +1524,50 @@ fn agent_session_extra_billing_extracts_cache_ttl_speed_tier_and_web_search() {
     );
 }
 
+#[test]
+fn agent_session_model_usage_counts_each_cache_write_once() {
+    let nested = json!({"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":2000});
+    let catalog = PriceCatalog::new();
+    for models in [
+        json!({"a":{"cache_creation":nested}}),
+        json!({"a":{"cacheCreation5mTokens":1000,"cacheCreation1hTokens":2000}}),
+        json!({"a":{"cache_creation":nested,"cache_creation_5m_tokens":1000,"cache_creation_1h_tokens":2000}}),
+        json!({"a":{"cacheCreation":{"ephemeral5mInputTokens":600},"cacheCreation5mTokens":500},
+               "b":{"cache_creation_5m_tokens":400,"cacheCreation":{"ephemeral1hInputTokens":500},"cacheCreation1hTokens":2000}}),
+    ] {
+        let response = json!({"type":"result","modelUsage":models});
+        let mut observer = AgentSessionExtraBillingObserver::default();
+        for chunk in format!("data: {response}\n\n").as_bytes().chunks(17) {
+            observer.observe_bytes(chunk);
+        }
+        observer.finish();
+        for extra in [
+            AgentSessionExtraBilling::from_response_json(&response),
+            observer.extra,
+        ] {
+            let cost = catalog.calculate_cost(
+                "claude-sonnet-4-6",
+                &gateway_upstream::UnifiedPricingInput {
+                    cache_creation_tokens: 3000,
+                    cache_creation_5m_tokens: extra.cache_creation_5m_tokens,
+                    cache_creation_1h_tokens: extra.cache_creation_1h_tokens,
+                    ..Default::default()
+                },
+                1.0,
+                0,
+            );
+            assert_eq!(cost.actual_cost, 0.01575, "{models}");
+            assert_eq!(
+                (
+                    extra.cache_creation_5m_tokens,
+                    extra.cache_creation_1h_tokens
+                ),
+                (1000, 2000)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpriced() {
     use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
@@ -1750,8 +1794,50 @@ async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpr
         assert_eq!(deltas.len(), before + 1);
         assert_eq!(deltas.last().unwrap().requests, 1);
     }
+    assert_eq!(sink.rows.lock().unwrap().len(), 4);
+    let mut priced = ctx_priced;
+    let mut usage = AgentSessionTerminalUsage {
+        cache_creation_tokens: 3000,
+        model: Some(priced.requested_model.clone()),
+        ..Default::default()
+    };
+    let extra = AgentSessionExtraBilling::from_response_json(&json!({"modelUsage":{"a":{
+        "cache_creation":{"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":2000},
+        "cache_creation_5m_tokens":1000,"cache_creation_1h_tokens":2000
+    }}}));
+    for (i, (rate, official, expected)) in [
+        (1.0, Some(0.50), 0.50),
+        (1.5, Some(0.50), 0.75),
+        (0.0, Some(0.50), 0.50),
+        (0.0, None, 0.01575),
+        (1.5, None, 0.023625),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        priced.api_key.rate_multiplier = rate;
+        priced.request_id = format!("priced-{i}").into();
+        usage.official_cost_usd = official;
+        let count = auth.deltas.lock().unwrap().len();
+        priced
+            .record_outcome(200, Some(&usage), Some(&extra), None, None, None)
+            .await;
+        let deltas = auth.deltas.lock().unwrap();
+        let rows = sink.rows.lock().unwrap();
+        assert_eq!(deltas.len(), count + 1);
+        assert_eq!(rows.len(), 5 + i);
+        let row = rows.last().unwrap();
+        assert_eq!(deltas[count].requests, 1);
+        assert_eq!(deltas[count].cost_usd, expected, "{rate} {official:?}");
+        assert_eq!(row.actual_cost, Some(expected));
+        assert_eq!(row.total_cost, Some(official.unwrap_or(0.01575)));
+        assert_eq!(
+            row.rate_multiplier,
+            Some(if rate == 0.0 { 1.0 } else { rate })
+        );
+    }
     let rows = sink.rows.lock().unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 9);
     assert_eq!(rows[2].status, Some(502));
     assert_eq!(rows[3].status, Some(200));
 

@@ -1,8 +1,10 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useIsMobile } from '@/hooks/use-mobile'
+import type { GeminiSeats } from '../import/gemini-operations'
+import { proxyTakesGemini } from './proxy-gemini-seats'
 import {
   type ProxyHover,
   useProxyHoverId,
@@ -42,6 +44,7 @@ const MAX_ROWS = 10
  * 列和表格行双向联动（悬停同亮，点列滚到那一行）。
  */
 export function ProxyOverview({
+  gemini,
   proxies,
   vms,
   ownerOf,
@@ -65,6 +68,7 @@ export function ProxyOverview({
   vms: Vm[]
   ownerOf: Map<string, VmProxySnap>
   poolLimit: number
+  gemini?: GeminiSeats | null
   slotsUsed: number
   slotsCap: number
   probeMin: number
@@ -83,6 +87,7 @@ export function ProxyOverview({
   canBind?: boolean
 }) {
   const isMobile = useIsMobile()
+  const [expanded, setExpanded] = useState(false)
   const counts = useMemo(() => {
     const out = Object.fromEntries(
       PROXY_HEALTH_KEYS.map((k) => [k, 0])
@@ -149,7 +154,7 @@ export function ProxyOverview({
             id='proxy-seat-title'
             className='flex items-baseline gap-2 text-sm font-semibold tracking-[-0.01em]'
           >
-            槽位绑定
+            Claude / Codex 共用名额
             <span className='text-xs font-normal text-muted-foreground tabular-nums'>
               <span className='text-base font-[620] tracking-[-0.02em] text-foreground'>
                 {slotsUsed}
@@ -157,17 +162,43 @@ export function ProxyOverview({
               / {slotsCap || '—'} 已绑
             </span>
           </h3>
-          <dl className='flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs'>
-            <Figure label='空余可绑槽位' value={freeSeats} />
-            <Figure label='代理' value={proxies.length} />
-            <Figure
-              label='池外槽位'
-              value={loose.length}
-              tone={stranded ? 'bad' : undefined}
-            />
-          </dl>
+          {gemini && (
+            <div className='flex items-baseline gap-2 text-sm font-semibold'>
+              Gemini 独立名额
+              <span className='text-xs font-normal text-muted-foreground tabular-nums'>
+                <b className='text-base text-foreground'>
+                  {proxies.reduce(
+                    (n, p) => n + (gemini.use.get(p.id || '')?.length ?? 0),
+                    0
+                  )}
+                </b>{' '}
+                / {proxies.filter(proxyTakesGemini).length * gemini.limit} 已绑
+              </span>
+            </div>
+          )}
+          {isMobile && (
+            <button
+              type='button'
+              aria-expanded={expanded}
+              className='min-h-11 text-xs font-medium text-primary underline-offset-4 hover:underline'
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? '收起概览' : '展开状态与地区'}
+            </button>
+          )}
+          {(!isMobile || expanded) && (
+            <dl className='flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs'>
+              <Figure label='VM 空余' value={freeSeats} />
+              <Figure label='代理' value={proxies.length} />
+              <Figure
+                label='池外槽位'
+                value={loose.length}
+                tone={stranded ? 'bad' : undefined}
+              />
+            </dl>
+          )}
         </div>
-        {proxies.length ? (
+        {proxies.length && (!isMobile || expanded) ? (
           <div
             role='group'
             aria-label='按健康筛选'
@@ -208,78 +239,80 @@ export function ProxyOverview({
       </div>
 
       {proxies.length ? (
-        <>
-          <p className='sr-only'>
-            共 {proxies.length} 条代理，已绑 {slotsUsed} 个槽位，空余{' '}
-            {freeSeats} 个。
-          </p>
-          <div className='mt-3 flex flex-wrap items-end gap-x-6 gap-y-3'>
-            {clusters.map((c) => {
-              const on = region.country === c.country
-              return (
-                <div key={c.country} className='min-w-0'>
-                  <button
-                    type='button'
-                    aria-pressed={on}
-                    onClick={() =>
-                      onRegion(
-                        on && !region.city
-                          ? REGION_ANY
-                          : { country: c.country, city: '' }
-                      )
-                    }
-                    title={`${c.label}：${c.proxies.length} 条代理，当前筛选下空位 ${c.free}。点击筛选该地区`}
-                    className={cn(
-                      'relative -mx-1 mb-1.5 flex min-h-6 items-baseline gap-1.5 rounded px-1 text-[11px] whitespace-nowrap transition-colors hover:bg-accent/60 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
-                      on ? 'text-primary' : 'text-muted-foreground'
-                    )}
-                  >
-                    <span
+        (!isMobile || expanded) && (
+          <>
+            <p className='sr-only'>
+              共 {proxies.length} 条代理，已绑 {slotsUsed} 个槽位，空余{' '}
+              {freeSeats} 个。
+            </p>
+            <div className='mt-3 flex flex-wrap items-end gap-x-6 gap-y-3'>
+              {clusters.map((c) => {
+                const on = region.country === c.country
+                return (
+                  <div key={c.country} className='min-w-0'>
+                    <button
+                      type='button'
+                      aria-pressed={on}
+                      onClick={() =>
+                        onRegion(
+                          on && !region.city
+                            ? REGION_ANY
+                            : { country: c.country, city: '' }
+                        )
+                      }
+                      title={`${c.label}：${c.proxies.length} 条代理，当前筛选下空位 ${c.free}。点击筛选该地区`}
                       className={cn(
-                        'font-medium',
-                        on ? 'text-primary' : 'text-foreground/85'
+                        'relative -mx-1 mb-1.5 flex min-h-6 items-baseline gap-1.5 rounded px-1 text-[11px] whitespace-nowrap transition-colors hover:bg-accent/60 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                        on ? 'text-primary' : 'text-muted-foreground'
                       )}
                     >
-                      {c.label}
-                    </span>
-                    <span
-                      className={cn(
-                        'tabular-nums',
-                        c.free
-                          ? 'text-[color:var(--status-ok)]'
-                          : 'text-muted-foreground/70'
-                      )}
+                      <span
+                        className={cn(
+                          'font-medium',
+                          on ? 'text-primary' : 'text-foreground/85'
+                        )}
+                      >
+                        {c.label}
+                      </span>
+                      <span
+                        className={cn(
+                          'tabular-nums',
+                          c.free
+                            ? 'text-[color:var(--status-ok)]'
+                            : 'text-muted-foreground/70'
+                        )}
+                      >
+                        空 {c.free}
+                      </span>
+                    </button>
+                    <div
+                      className='flex flex-wrap items-end'
+                      style={{ gap: `${GAP + 2}px` }}
                     >
-                      空 {c.free}
-                    </span>
-                  </button>
-                  <div
-                    className='flex flex-wrap items-end'
-                    style={{ gap: `${GAP + 2}px` }}
-                  >
-                    {c.proxies.map((p) => (
-                      <ProxyDots
-                        key={p.id}
-                        proxy={p}
-                        limit={proxyBindLimit(p, poolLimit)}
-                        rows={rows}
-                        dim={!visible(p)}
-                        hover={hover}
-                        onLocate={onLocate}
-                      />
-                    ))}
+                      {c.proxies.map((p) => (
+                        <ProxyDots
+                          key={p.id}
+                          proxy={p}
+                          limit={proxyBindLimit(p, poolLimit)}
+                          rows={rows}
+                          dim={!visible(p)}
+                          hover={hover}
+                          onLocate={onLocate}
+                        />
+                      ))}
+                    </div>
                   </div>
-                </div>
-              )
-            })}
-          </div>
-          <SeatReadout
-            hover={hover}
-            byId={byId}
-            poolLimit={poolLimit}
-            idle={`${lastProbe ? `最近探测 ${fmtAgo(lastProbe)}` : '还没有探测记录'} · 每 ${probeMin} 分钟自动探测 · 一个点一个槽位，点地区名筛选${isMobile ? '' : '，点一列定位到表格行'}`}
-          />
-        </>
+                )
+              })}
+            </div>
+            <SeatReadout
+              hover={hover}
+              byId={byId}
+              poolLimit={poolLimit}
+              idle={`${lastProbe ? `最近探测 ${fmtAgo(lastProbe)}` : '还没有探测记录'} · 每 ${probeMin} 分钟自动探测 · 一个点代表一个 Claude / Codex 名额，点地区名筛选${isMobile ? '' : '，点一列定位到表格行'}`}
+            />
+          </>
+        )
       ) : (
         <p className='mt-2 text-xs text-muted-foreground'>
           池里还没有代理。导入后每条代理在这里占一列，点数即它的绑定上限。
@@ -324,7 +357,7 @@ export function ProxyOverview({
             </p>
           ) : null}
         </div>
-      ) : vms.length ? (
+      ) : vms.length && (!isMobile || expanded) ? (
         <p className='mt-2 border-t pt-2 text-[11px] text-muted-foreground'>
           {vms.length} 台槽位都已接代理。
         </p>

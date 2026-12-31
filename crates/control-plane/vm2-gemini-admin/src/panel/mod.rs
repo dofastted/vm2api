@@ -364,14 +364,7 @@ impl GeminiPanel {
             return out;
         }
         let (id, sub) = resource.unwrap_or_default();
-        let lock = self
-            .env_locks
-            .lock()
-            .entry(id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let out = {
-            let _guard = lock.lock().await;
+        self.with_mutation_lock(&id, async {
             let out = self.handle_unlocked(req).await;
             self.invalidate_inventory_cache(Some(&id));
             if out.as_ref().is_some_and(|answer| answer.status == 200) {
@@ -382,11 +375,25 @@ impl GeminiPanel {
                 }
             }
             out
+        })
+        .await
+    }
+
+    async fn with_mutation_lock<T>(&self, key: &str, work: impl Future<Output = T>) -> T {
+        let lock = self
+            .env_locks
+            .lock()
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let out = {
+            let _guard = lock.lock().await;
+            work.await
         };
         let mut locks = self.env_locks.lock();
         // Only this map and our clone hold it: nobody is waiting, drop the entry.
         if Arc::strong_count(&lock) == 2 {
-            locks.remove(&id);
+            locks.remove(key);
         }
         out
     }

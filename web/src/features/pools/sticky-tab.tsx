@@ -204,7 +204,8 @@ export function PoolStickyTab({
   const selectOverflowPolicy = (val: SessionOverflowPolicy) => {
     setOverflowPolicy(val)
     if (val === 'spill_immediately') setBusyWaitMs(0)
-    else if (busyWaitMs === 0) setBusyWaitMs(3000)
+    else if (busyWaitMs === 0)
+      setBusyWaitMs(POOL_LOCKED_DEFAULTS.session_busy_wait_ms)
   }
 
   const dirty =
