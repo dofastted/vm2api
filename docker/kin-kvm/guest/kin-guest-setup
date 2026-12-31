@@ -1,15 +1,4 @@
 #!/bin/sh
-# Every boot: slot user, 9p mounts, payload links, identity, DNS.
-# Params come from guest.env on the NoCloud seed ISO (volid cidata),
-# regenerated each runner start; cloud-init itself runs once per overlay.
-#
-# The on-disk copy at /usr/local/sbin/kin-guest-setup is installed only by
-# install-guest.sh (cloud-init runcmd, first boot). mount_9p below keeps an
-# existing mount and does not change cache=; applying new mount options on an
-# already-provisioned guest requires a rebuilt kin-kvm runner image (new
-# seed), reinstalling this script from cidata, then a full guest reboot — not
-# panel stop/start or kin-guest-setup.service restart while 9p stays mounted.
-# See docs/crag-kvm.md «Guest 启动脚本升级».
 set -eu
 
 log() { echo "kin-guest-setup: $*" >&2; }
@@ -72,7 +61,6 @@ ensure_user() {
   elif getent passwd "$KIN_KVM_UID" >/dev/null 2>&1; then
     existing=$(getent passwd "$KIN_KVM_UID" | cut -d: -f1)
     if [ "$existing" != "$SLOT_USER" ]; then
-      # Backward-compatible upgrade when an existing guest overlay has kincli at KIN_KVM_UID.
       if [ "$existing" = kincli ]; then
         usermod -l "$SLOT_USER" -d "$SLOT_HOME" -s /bin/bash kincli
       else
@@ -80,7 +68,6 @@ ensure_user() {
       fi
     fi
   else
-    # -M: home is the 9p mount; dotfiles are seeded idempotently after mount_9p below.
     useradd -u "$KIN_KVM_UID" -g "$KIN_KVM_GID" -d "$SLOT_HOME" -M -s /bin/bash "$SLOT_USER"
   fi
   KIN_KVM_GNAME=$gname
@@ -118,8 +105,6 @@ mount_9p() {
   dest=$2
   cache=$3
   mkdir -p "$dest"
-  # Keep steady-state mounts across kin-guest-setup.service re-runs (e.g. slot.env
-  # restore); changing cache= on existing guests needs a reboot so this branch is cold.
   if mountpoint -q "$dest" 2>/dev/null; then
     return 0
   fi
@@ -160,7 +145,6 @@ apply_identity() {
   if [ -n "$mid" ]; then
     printf '%s\n' "$mid" > /etc/machine-id
     mkdir -p /var/lib/dbus
-    # Ubuntu's dbus machine-id is a symlink to /etc/machine-id; don't cp onto itself.
     if [ ! -L /var/lib/dbus/machine-id ]; then
       printf '%s\n' "$mid" > /var/lib/dbus/machine-id
     fi
@@ -205,7 +189,6 @@ apply_identity() {
 }
 
 apply_resolv() {
-  # systemd-resolved's stub plus slirp UDP DNS is flaky; spec pins 8.8.8.8 + use-vc.
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now systemd-resolved 2>/dev/null || true
     systemctl mask systemd-resolved 2>/dev/null || true
@@ -257,7 +240,6 @@ EOF
 }
 
 relax_selinux() {
-  # 9p + Fedora SELinux otherwise denies home/run writes from virtio.
   if [ -d /sys/fs/selinux ]; then
     if command -v setenforce >/dev/null 2>&1; then
       setenforce 0 2>/dev/null || true
@@ -279,7 +261,6 @@ ensure_user
 load_9p
 
 if has_share home; then
-  # cache=mmap writeback wedges fchmod/stat during atomic .claude.json saves (#1877).
   mount_9p kinhome "$SLOT_HOME" none
 fi
 if has_share claude; then

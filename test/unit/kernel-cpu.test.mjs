@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url'
 
 const guestDir = fileURLToPath(new URL('../../docker/kin-kvm/guest/', import.meta.url))
 const script = fs.readFileSync(path.join(guestDir, 'kin-kernel-cpu'), 'utf8')
-// The argv every launcher builds around the guest script.
 const kernelCpuCommand = (argv) => ['/bin/sh', '-c', script, 'kin-kernel-cpu', ...argv]
 const unixTest = process.platform === 'win32' ? test.skip : test
 

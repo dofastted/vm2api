@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
 import test from 'node:test'
 
-// Supply the same decoder binding as the embedded Bun module.
 const source = readFileSync(new URL('../../deploy/read-ndjson.js', import.meta.url), 'utf8')
 const readLines = new Function('StringDecoder3', source + '\nreturn readNdjsonLines')(StringDecoder)
 

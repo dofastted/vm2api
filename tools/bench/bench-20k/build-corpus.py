@@ -24,8 +24,6 @@ DEFAULT_OMP_DIR = Path("/home/mci777/.omp/agent/sessions")
 DEFAULT_CLAUDE_DIR = Path("/home/mci777/.claude/projects")
 DEFAULT_MODEL = "claude-sonnet-4-5-20250929"
 
-# Official Claude models enabled in vm2api seedDefaultPolicy() with >= 200K context window
-# and full pricing coverage in builtin-rates.mjs.
 OFFICIAL_CLAUDE_MODELS = frozenset(
     {
         "claude-sonnet-4-5-20250929",
@@ -143,7 +141,6 @@ class RedactionTracker:
         bucket = self.probes_by_session.setdefault(session_tag, [])
         if len(bucket) >= self.max_probes_per_session:
             return
-        # Extract meaningful non-hex plaintext slices that cannot collide with masked [0-9a-f] text.
         text = raw.strip()
         if not text:
             return
@@ -401,7 +398,6 @@ def canonicalize_turns(
     if not raw_turns:
         return []
 
-    # 1. Merge consecutive turns with the same role.
     merged: list[dict[str, Any]] = []
     for turn in raw_turns:
         role = turn.get("role")
@@ -424,19 +420,11 @@ def canonicalize_turns(
                 }
             )
 
-    # 2. Must start with a user turn.
     while merged and merged[0]["role"] != "user":
         merged.pop(0)
     if not merged:
         return []
 
-    # 3. Redact and strictly pair tool_use (in assistant[i]) with tool_result (in user[i+1]).
-    #    Anthropic requires:
-    #    - U_0 has no tool_result blocks.
-    #    - Every tool_use in A_k has a matching tool_result in U_{k+1}.
-    #    - Every tool_result in U_{k+1} matches a tool_use in A_k.
-    #    - Assistant block order: thinking -> text -> tool_use.
-    #    - User block order: tool_result -> text.
     canonical: list[dict[str, Any]] = []
     tool_seq = 0
 
@@ -451,11 +439,8 @@ def canonicalize_turns(
                         out.append({"type": "text", "text": masked})
         return out
 
-    # Process U_0 (drop any orphan tool_result on first user message)
     u0_texts = redact_user_text_blocks(merged[0]["blocks"], 0)
     if not u0_texts:
-        # If U_0 only had tool_results (e.g. post-compaction slice), convert its first tool_result into text
-        # so the conversation still starts cleanly with a valid user text turn.
         for bidx, blk in enumerate(merged[0]["blocks"]):
             if blk.get("type") == "tool_result":
                 rc = blk.get("raw_content")
@@ -482,7 +467,6 @@ def canonicalize_turns(
         return []
     canonical.append({"role": "user", "content": u0_texts, "usage": None, "model": None})
 
-    # Process subsequent (assistant, user) pairs.
     idx = 1
     while idx + 1 < len(merged):
         a_turn = merged[idx]
@@ -490,7 +474,6 @@ def canonicalize_turns(
         if a_turn["role"] != "assistant" or u_turn["role"] != "user":
             break
 
-        # Collect available tool_results in u_turn indexed by raw_tool_use_id (deduped in order).
         available_results: dict[str, dict[str, Any]] = {}
         for blk in u_turn["blocks"]:
             if blk.get("type") == "tool_result":
@@ -530,7 +513,6 @@ def canonicalize_turns(
                 if not isinstance(raw_tid, str) or not raw_tid or raw_tid in seen_raw_tids:
                     continue
                 if raw_tid not in available_results:
-                    # Drop unmatched tool_use so tool_use -> tool_result pairing remains 100% valid.
                     continue
                 seen_raw_tids.add(raw_tid)
                 tracker.record_probe(session_tag, raw_tid)
@@ -562,9 +544,7 @@ def canonicalize_turns(
         u_texts = redact_user_text_blocks(u_turn["blocks"], u_msg_idx)
         u_content = u_tool_results + u_texts
 
-        # Both assistant and user must be non-empty; also assistant cannot contain ONLY thinking blocks.
         if not (a_texts or a_tool_uses) or not u_content:
-            # Skip broken exchange without corrupting prior valid prefix.
             idx += 2
             continue
 
@@ -618,7 +598,6 @@ def parse_omp_file(
                 leaf_id = eid
             linear_rows.append(row)
 
-    # Walk parentId chain from leaf to root (exact replay-history.py branch model).
     if leaf_id and entries:
         chain: list[dict[str, Any]] = []
         cur: str | None = leaf_id
@@ -632,7 +611,6 @@ def parse_omp_file(
     else:
         chain = linear_rows
 
-    # Split at compaction boundaries so each segment is a contiguous context window.
     raw_segments: list[list[dict[str, Any]]] = [[]]
     for row in chain:
         if row.get("type") == "compaction":
@@ -741,7 +719,6 @@ def parse_omp_file(
             )
 
     segments_out: list[dict[str, Any]] = []
-    # Prefer the richest segments first so a multi-compaction OMP file yields strong candidates quickly.
     for seg_idx, raw_turns in enumerate(raw_segments):
         if len(raw_turns) < 3:
             continue
@@ -808,7 +785,6 @@ def parse_claude_file(
                     last_main_uuid = uid
                 ordered_rows.append(row)
 
-    # Walk parentUuid chain if present and substantial; otherwise use linear order.
     selected_rows: list[dict[str, Any]]
     if last_main_uuid and uuid_rows:
         chain: list[dict[str, Any]] = []
@@ -921,7 +897,6 @@ def parse_claude_file(
     if len(canonical) < 3:
         return []
 
-    # Redact system blocks (preserving exact UTF-8 byte lengths).
     redacted_system: list[dict[str, Any]] | None = None
     if shape_system:
         sys_blocks: list[dict[str, Any]] = []
@@ -943,7 +918,6 @@ def parse_claude_file(
         if sys_blocks:
             redacted_system = sys_blocks
 
-    # Redact tools from api-request-shape, keeping mapped names consistent with messages.
     redacted_tools_by_name: dict[str, dict[str, Any]] = {}
     if shape_tools:
         for tidx, tdef in enumerate(shape_tools):
@@ -964,7 +938,6 @@ def parse_claude_file(
             )
             redacted_tools_by_name[mapped_name] = t_out
 
-    # Ensure every tool_use name present in canonical messages is declared in tools.
     for mapped in tool_names.values():
         if mapped not in redacted_tools_by_name:
             redacted_tools_by_name[mapped] = {"name": mapped, "input_schema": {"type": "object"}}
@@ -1017,8 +990,6 @@ def cap_tools_for_budget(
 ) -> list[dict[str, Any]] | None:
     if not tools:
         return None
-    # Always keep tools actually referenced by messages first, then add remaining real tool schemas
-    # up to max_tools_bytes so multi-turn messages remain the primary context payload.
     required = [t for t in tools if t["name"] in used_tool_names]
     optional = [t for t in tools if t["name"] not in used_tool_names]
     kept = list(required)
@@ -1074,7 +1045,6 @@ def build_request_body(
             breakpoints += 1
         body["tools"] = tools_copy
 
-    # Place up to 2 sliding cache_control breakpoints on recent user turns (total <= 4).
     if len(msgs) >= 3 and breakpoints < 3:
         if set_last_non_thinking_cache_control(msgs[-3]):
             breakpoints += 1
@@ -1101,7 +1071,6 @@ def compute_expected_usage(
         )
         raw_out = raw_usage["output_tokens"]
         out_tokens = raw_out if 16 <= raw_out <= 16384 else max(64, min(4096, round(next_asst_bytes / 4)))
-        # Use real recorded prompt usage directly when consistent with ~3.2-4.8 bytes/token.
         if (body_bytes / 4.8) <= raw_prompt <= (body_bytes / 3.2) and raw_out > 0:
             return raw_prompt, {
                 "input_tokens": raw_usage["input_tokens"],
@@ -1109,7 +1078,6 @@ def compute_expected_usage(
                 "cache_read_input_tokens": raw_usage["cache_read_input_tokens"],
                 "cache_creation_input_tokens": raw_usage["cache_creation_input_tokens"],
             }
-        # Otherwise preserve the real session's cache hit/write proportions scaled to est_tokens.
         if raw_prompt > 0:
             scale = est_tokens / raw_prompt
             cache_read = int(round(raw_usage["cache_read_input_tokens"] * scale))
@@ -1170,7 +1138,6 @@ def extract_window_candidates(
     system = segment["system"]
     tools = segment["tools"]
 
-    # Fast approximate byte lengths per message to quickly locate the [min_bytes, max_bytes] band.
     base_approx = (
         (len(compact_json_bytes(system)) if system else 0)
         + (min(len(compact_json_bytes(tools)), int(max_bytes * 0.55)) if tools else 0)
@@ -1182,16 +1149,13 @@ def extract_window_candidates(
     cum = base_approx
 
     for end_idx in range(0, len(messages), 2):
-        # Prefix is messages[0 : end_idx + 1] (always ends on role == "user").
         if end_idx == 0:
             cum += msg_lens[0]
         else:
             cum += msg_lens[end_idx - 1] + msg_lens[end_idx]
 
-        # Skip prefixes clearly below the band (with generous margin for cache_control/tools overhead).
         if cum < int(min_bytes * 0.85):
             continue
-        # Stop once clearly past max_bytes (strict turn-boundary truncation).
         if cum > int(max_bytes * 1.25):
             break
 
@@ -1209,9 +1173,6 @@ def extract_window_candidates(
     if not in_band:
         return []
 
-    # When a session has more in-band turns than max_turns_per_session, pick a deterministic
-    # contiguous slice so corpus byte lengths span [min_bytes, max_bytes] evenly while preserving
-    # strict multi-turn prefix continuity.
     if len(in_band) > max_turns_per_session:
         start = rng.randint(0, len(in_band) - max_turns_per_session)
         selected = in_band[start : start + max_turns_per_session]
@@ -1270,7 +1231,6 @@ def collect_source_chains(
     """Lazily scan shuffled source files until we have enough multi-turn chains to fill target_records."""
     if root is None or not root.exists() or target_records <= 0:
         return []
-    # A valid session yielding >= min_bytes JSON body needs at least ~min_bytes/2 raw jsonl bytes.
     files = discover_jsonl_files(root, min_file_bytes=max(256, min_bytes // 2))
     if not files:
         return []
@@ -1278,7 +1238,6 @@ def collect_source_chains(
     rng.shuffle(files)
     chains: list[list[dict[str, Any]]] = []
     total_records = 0
-    # Aim to collect slight headroom so multi-turn chains can be prioritized cleanly.
     desired_records = max(target_records + max_turns_per_session * 4, int(target_records * 1.25))
 
     for fpath in files:
@@ -1316,7 +1275,6 @@ def select_balanced_records(
     target_count: int,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Select up to target_count records balanced across OMP and Claude, preserving multi-turn chains."""
-    # Prefer multi-turn chains (>= 2 turns) before single-turn chains while preserving deterministic order.
     omp_sorted = sorted(omp_chains, key=lambda c: (0 if len(c) >= 2 else 1, -len(c)))
     claude_sorted = sorted(claude_chains, key=lambda c: (0 if len(c) >= 2 else 1, -len(c)))
 
@@ -1458,7 +1416,6 @@ def audit_corpus(
         if actual_bytes != rec["body_bytes"] or not (min_bytes <= actual_bytes <= max_bytes):
             size_violations += 1
 
-        # Count cache_control breakpoints across system, tools, messages.
         cc_count = 0
         declared_tools: set[str] = set()
         for t in body.get("tools") or []:
@@ -1616,7 +1573,6 @@ def compile_corpus(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("--target-count must be positive")
 
     tracker = RedactionTracker()
-    # Derive independent RNG streams per source so presence/size of one source does not perturb the other.
     omp_rng = random.Random(args.seed ^ 0x5F3759DF)
     claude_rng = random.Random(args.seed ^ 0x9E3779B9)
 

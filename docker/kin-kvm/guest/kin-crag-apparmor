@@ -27,21 +27,12 @@ DROPIN = (MARKER + '\n'
           '[Service]\n'
           'AppArmorProfile=' + PROFILE_NAME + '\n').encode()
 RESTART = ['systemctl', 'restart', 'kin-kernel.service']
-# Guest images built before v1.4.133 declare RuntimeDirectory=kin-guest in kin-kernel.service, so every kernel stop
-# removed /run/kin-guest/slot.env and the CRAG license projection then waited for guest setup forever. Only new images
-# carry the fixed unit; this helper is inlined on every start, so it neutralises the old declaration in place.
 RUNTIME_DROPIN_PATH = '/etc/systemd/system/kin-kernel.service.d/40-vm2api-guest-runtime.conf'
 RUNTIME_DROPIN = (MARKER + '\n'
                   '# kin-guest-setup owns /run/kin-guest; kernel stops must not remove slot.env.\n'
                   '[Service]\n'
                   'RuntimeDirectory=\n').encode()
 SLOT_ENV = '/run/kin-guest/slot.env'
-# CRAG v2 appends each session's tap.jsonl under /run/kin/work while the CLI keeps stat()ing it. /run/kin is the
-# host 9p share; on guest kernels whose v9fs getattr starts writeback of dirty pages (filemap_fdatawrite), a stat
-# that lands mid-writeback can wait on that folio forever. The CLI threads then sit in D state, the process never
-# finishes exiting and CRAG keeps the session slot busy, so every later request on the slot hangs until the
-# gateway times out. Keep the work directory on guest tmpfs so the hot tap files never go through 9p. "-+" runs the
-# mount as root and never blocks the kernel: if it fails, the kernel starts on the 9p directory as before.
 WORK_DROPIN_PATH = '/etc/systemd/system/kin-kernel.service.d/45-vm2api-crag-work.conf'
 WORK_DROPIN = (MARKER + '\n'
                '# CRAG tap files stay on guest tmpfs: stat during 9p writeback can wedge a session.\n'
@@ -50,15 +41,6 @@ WORK_DROPIN = (MARKER + '\n'
                "{ mkdir -p /run/kin/work && [ ! -L /run/kin/work ] && "
                "mount -t tmpfs -o mode=0700,uid=$(id -u kincli),gid=$(id -g kincli),size=256m,nosuid,nodev "
                "vm2api-crag-work /run/kin/work; }; }'\n").encode()
-# ~/.claude/.claude.json atomic saves (temp siblings + fchmod) still go through the kinhome/kinclaude 9p mounts; kin-guest-setup
-# uses cache=none there (#1877) only after the on-disk script is updated from cidata and the guest reboots — restarting
-# kin-guest-setup.service here (slot.env restore below) does not remount 9p or change cache=. The work directory is not the only other hot file on 9p. CRAG starts the CLI in /run/kin/work with --resume, so every
-# request also writes a resume transcript under ~/.claude/projects/-run-kin-work/ and the CLI appends to and stat()s
-# it for the whole turn. ~ is the kinhome 9p share, so the same writeback wait still wedged sessions on a guest that
-# already had the work directory on tmpfs (zombie CLI, threads in folio_wait_bit_common). The transcripts only serve the
-# request that wrote them (CRAG >= 3.1.20 reclaims leftovers, #1726), so they move to guest tmpfs as well; a guest
-# reboot drops them. Paths stay literal (systemd expands ${NAME} in the command line); ~/.claude is created as kincli
-# only when missing, so a mount failure leaves the CLI on a writable 9p directory as before.
 TRANSCRIPT_DIR = '/home/kincli/.claude/projects'
 TRANSCRIPT_DROPIN_PATH = '/etc/systemd/system/kin-kernel.service.d/46-vm2api-crag-transcripts.conf'
 TRANSCRIPT_DROPIN = (MARKER + '\n'
@@ -73,11 +55,6 @@ TRANSCRIPT_DROPIN = (MARKER + '\n'
                      "vm2api-crag-transcripts " + TRANSCRIPT_DIR + "; }; }'\n").encode()
 
 
-# Guest disks created before #1924 keep the first-boot copy of kin-guest-setup, which mounts kinhome/kinclaude with
-# cache=mmap; cloud-init never reinstalls it, so the cache=none fix only reached new overlays and existing CRAG slots
-# kept collecting zombie claude processes wedged in v9fs getattr writeback. This helper runs before every kernel
-# start, so it upgrades exactly those two mount lines in place. The running mounts keep their options until the guest
-# boots again (slot stop/start, 恢复服务); kin-guest-setup then mounts them with cache=none.
 GUEST_SETUP_PATH = '/usr/local/sbin/kin-guest-setup'
 GUEST_SETUP_9P = (
     (b'mount_9p kinhome /home/kincli mmap\n', b'mount_9p kinhome /home/kincli none\n'),
@@ -189,10 +166,8 @@ def preserve_guest_runtime(root):
     setup = run([systemctl, 'show', 'kin-guest-setup.service', '--property=ActiveState', '--value'],
                 'guest setup inspection')
     if setup != 'active':
-        # First boot: setup has not finished yet and writes slot.env itself.
         state['guest_setup'] = 'pending'
         return state
-    # Restores slot.env only; does not refresh 9p cache= (see kin-guest-setup mount_9p).
     run([systemctl, 'restart', 'kin-guest-setup.service'], 'guest setup restore')
     if not slot_env.is_file():
         raise RuntimeError('kin-guest-setup did not restore ' + SLOT_ENV)
@@ -270,7 +245,6 @@ def remove_binding(dropin):
         restore(dropin, previous)
         run([systemctl, 'daemon-reload'], 'systemd rollback reload')
         raise
-    # A still-running CRAG process may use this profile until the caller restarts it.
     return result('removed', 'not-crag-v2')
 
 
@@ -378,7 +352,6 @@ def bind_profile(root, dropin):
                 run([systemctl, 'daemon-reload'], 'systemd rollback reload')
             except Exception as rollback_error:
                 rollback_errors.append(str(rollback_error))
-        # Keep a newly loaded, unattached profile: unloading may unconfine live tasks.
         if rollback_errors:
             raise RuntimeError(str(error) + '; rollback: ' + '; '.join(rollback_errors)) from error
         raise

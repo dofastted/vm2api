@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
-# Reproducible builder for the pinned Linux 6.12 LTS custom KVM guest kernel
-# (vmlinuz-custom + minimal initrd.img-custom with conf/conf.d/99-kin-init).
-#
-# - Pins Debian Trixie linux-source-6.12 & linux-config-6.12 (6.12.118-1) with
-#   fail-closed SHA-256 verification on both source tarball and base Kconfig.
-# - Applies patches/kernel-6.12/0001-uts-prctl-write-once.patch with --fuzz=0.
-# - Builds all required KVM/FS/VirtIO/VSOCK/Overlay/nftables drivers built-in (=y)
-#   so vmlinuz-custom is 100% decoupled from EROFS /usr/lib/modules vermagic.
-# - Always compiles on container-local ext4 (/tmp), never expanding source under /mnt/x.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
-# Pinned Debian Trixie 6.12 LTS package & artifact digests (fail-closed SSOT).
 KERNEL_PKG_VER="6.12.118-1"
 KERNEL_SOURCE_PKG="linux-source-6.12"
 KERNEL_CONFIG_PKG="linux-config-6.12"
@@ -182,8 +172,6 @@ xzcat "$CFG_XZ" > "${SRC_DIR}/.config"
 
 cd "$SRC_DIR"
 
-# Built-in (=y) required filesystems, VirtIO, VSOCK, OverlayFS, and nftables drivers
-# so vmlinuz-custom boots with zero external module dependency against any EROFS rootfs.
 BUILTIN_Y_OPTS=(
   EROFS_FS
   EROFS_FS_ZIP
@@ -242,7 +230,6 @@ for opt in "${BUILTIN_Y_OPTS[@]}"; do
   scripts/config --file .config --enable "$opt"
 done
 
-# De-virtualization & fast reproducible build hardening.
 DISABLED_N_OPTS=(
   FW_CFG_SYSFS
   DEBUG_INFO
@@ -267,7 +254,6 @@ scripts/config --file .config --set-str SYSTEM_REVOCATION_KEYS ""
 
 make olddefconfig >/dev/null
 
-# Fail-closed verification of every required Kconfig symbol after dependency resolution.
 log "verifying resolved .config invariants..."
 for opt in "${BUILTIN_Y_OPTS[@]}"; do
   if ! grep -qx "CONFIG_${opt}=y" .config; then
@@ -286,7 +272,6 @@ BZIMAGE="${SRC_DIR}/arch/x86/boot/bzImage"
 [ -f "$BZIMAGE" ] || die "bzImage missing after build: $BZIMAGE"
 
 log "building minimal initrd.img-custom with conf/conf.d/99-kin-init..."
-# Stage minimal /lib/modules/${KREL} metadata and /boot/config-${KREL} so mkinitramfs runs cleanly with zero warnings.
 MOD_DIR="/lib/modules/${KREL}"
 rm -rf "$MOD_DIR"
 mkdir -p "$MOD_DIR" /boot
@@ -311,9 +296,6 @@ RESUME=none
 EOF
 : > "${INITRAMFS_CONF}/modules"
 
-# Zero-invasive initramfs-tools default init override:
-# /usr/share/initramfs-tools/init sources /conf/conf.d/* right after `export init=/sbin/init`
-# and before parsing /proc/cmdline, eliminating `init=/usr/local/sbin/kin-guest-init` from cmdline.
 cat > "${INITRAMFS_CONF}/conf.d/99-kin-init" <<'EOF'
 init=/usr/local/sbin/kin-guest-init
 RESUME=none
@@ -328,7 +310,6 @@ mkinitramfs -d "$INITRAMFS_CONF" -o "$INITRD_OUT" "$KREL"
 install -m 0644 "$BZIMAGE" "$KERNEL_OUT"
 chmod 0644 "$INITRD_OUT"
 
-# Fail-closed verification of initrd.img-custom contents (handles single and multi-archive cpio).
 log "verifying initrd.img-custom contains conf/conf.d/99-kin-init and /init..."
 INITRD_CHECK="${WORK_DIR}/initrd-check"
 mkdir -p "$INITRD_CHECK"

@@ -18,7 +18,6 @@ import urllib.parse
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
-# Paths nobody registered: answered 404 and counted as unregistered.
 UNREGISTERED_PROBES = [('POST', '/api/__unregistered_probe__'), ('DELETE', '/api/panel/__unregistered_probe__/x'), ('PUT', '/v1/__unregistered_probe__')]
 REQUIRED_REGISTERED_PROBES = [
     ('GET', '/api/panel/siwc/terms'),
@@ -105,9 +104,6 @@ def main():
         print(f'{g:13s} {n}')
     failures = [f'probe failed: {e}' for e in errors]
 
-    # Taken after every manifest route was probed and before the unregistered probes below. A request
-    # that fell through to the 404 fallback is counted `registered` when the manifest lists it, so zero
-    # is the proof that every listed route has a Rust handler.
     first = routes_snapshot(base, args.internal_token)
     registered = first['forwarded']['registered']
     before = first['forwarded']['unregistered']
@@ -145,7 +141,6 @@ def main():
     if not (before == 0 and got == len(UNREGISTERED_PROBES) and set(snap['unregistered_samples']) == expected_samples):
         failures.append(f"unregistered samples: {snap['unregistered_samples']}")
 
-    # A WebSocket upgrade nobody registered: same answer, counted as `WS <path>`.
     status, _, body = request(base, args.key, 'GET', UNREGISTERED_WS_PROBE, {
         'Connection': 'Upgrade', 'Upgrade': 'websocket', 'Sec-WebSocket-Version': '13',
         'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',

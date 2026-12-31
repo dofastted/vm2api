@@ -1,22 +1,4 @@
 #!/usr/bin/env node
-/**
- * Slot payloads (closed-source kernels, wrap CLIs, glibc shim) live in a GitHub
- * release, not in git. deploy/payload.json pins every file by size and sha256.
- * Plaintext `crag_debian13_release` OS base assets (`kin-kvm-debian-13.erofs`,
- * `vmlinuz`, `initrd.img`) and optional `custom_kernel` assets (`vmlinuz-custom`,
- * `initrd.img-custom`) are verified strictly by size + sha256 (no extra
- * encryption or signature layer).
- *
- *   node scripts/fetch-payload.mjs [--dest DIR] [--crag-debian13 [--if-pinned] | --skip-os]
- *   node scripts/fetch-payload.mjs --check [--crag-debian13 [--if-pinned] | --skip-os]
- *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13 [--if-pinned] | --skip-os]
- *   node scripts/fetch-payload.mjs --pin TAG
- *   node scripts/fetch-payload.mjs --pin-crag-arm64 STAGE1_OUTPUT_DIR
- *   node scripts/fetch-payload.mjs --pin-crag-debian13 TAG
- *   node scripts/fetch-payload.mjs --pin-crag-debian13-custom-kernel TAG
- *
- * VM2API_PAYLOAD_BASE_URL overrides https://github.com/<repo>/releases/download.
- */
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -179,8 +161,6 @@ function matches(buf, file) {
   return buf !== null && buf.length === file.size && sha256(buf) === file.sha256
 }
 
-// OS-only installs copy this script alone. Load the bounded tar reader and
-// signature/ELF verifier only for releases that actually contain CRAG.
 async function verifyCragArchives(manifest, files, source) {
   const trees = new Map()
   for (const arch of ['amd64', 'arm64']) {
@@ -294,8 +274,6 @@ async function pinArmCrag(manifest, dir) {
   manifest.files.push(...files)
 }
 
-// POSIX rename cannot replace a populated directory. Exchange siblings in one
-// syscall so readers always see a complete generation, even during upgrades.
 function publishTree(stage, target) {
   if (!fs.existsSync(target)) return fs.renameSync(stage, target)
   execFileSync('python3', [
@@ -321,14 +299,11 @@ function siblingStage(target) {
   return stage
 }
 
-// The project checkout and installed /opt tree contain live data and bind mounts.
-// In those roots the replaceable units are individual factory trees and assets.
 function publishPayload(stage, dest, changed, onlyOs, trees) {
   const exists = fs.existsSync(dest)
   const inPlace =
     dest === root || fs.existsSync(path.join(dest, '.git')) || fs.existsSync(path.join(dest, 'deploy/payload.json'))
   if (exists && !onlyOs && !inPlace) {
-    // Preserve other component payloads in a dedicated destination on a partial refresh.
     fs.cpSync(dest, stage, {
       recursive: true,
       force: false,
@@ -361,7 +336,6 @@ function publishPayload(stage, dest, changed, onlyOs, trees) {
       const next = path.join(temp, 'next')
       const entry = { temp, next, target, exists: fs.existsSync(target), published: false }
       pending.push(entry)
-      // The control plane may mount share/, bin/ and the project on different devices.
       if (fs.statSync(temp).dev === fs.statSync(src).dev) fs.renameSync(src, next)
       else fs.cpSync(src, next, { recursive: true })
       if (trees.has(rel) && !trees.get(rel)(next)) throw new Error(`Invalid staged CRAG tree: ${rel}`)
@@ -541,7 +515,6 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
       for (const file of targetFiles) {
         const buf = readLocal(opts.dest, file)
         if (!matches(buf, file)) throw new Error(`${file.path} does not match the manifest; run --pin first`)
-        // One asset may back several paths (bin/kin-kernel = share/wrap-cli/kin-kernel.bin).
         if (staged.has(file.asset)) {
           if (staged.get(file.asset) !== file.sha256) throw new Error(`asset ${file.asset} maps to different files`)
           continue
@@ -602,7 +575,6 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
         }
       }
       const trees = await verifyCragArchives(manifest, targetFiles, (f) => path.join(stage, f.path))
-      // A previous partial upgrade may have left unlisted files even when every pin matches.
       for (const [tree, verify] of trees) {
         const marker = `${tree}/manifest.json`
         if (!changed.has(marker) && !verify(path.join(dest, tree))) changed.add(marker)

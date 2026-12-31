@@ -29,8 +29,6 @@ def redis_sample(row, run, container):
         row["aof"] = {k: int(data["aof_" + k]) for k in (
             "enabled", "rewrites", "rewrite_in_progress", "pending_bio_fsync",
             "current_size", "delayed_fsync")}
-        # Redis returns last occurrence per event, not a histogram. Keep its
-        # server timestamp to avoid counting a stale sample multiple times.
         row["latency"] = {name: [int(at), int(ms), int(peak)]
                           for name, at, ms, peak in json.loads(run(*cmd, "--json", "latency", "latest"))
                           if name.startswith(("aof-", "fork", "command"))}

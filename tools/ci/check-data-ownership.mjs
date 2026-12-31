@@ -1,18 +1,4 @@
 #!/usr/bin/env node
-/**
- * Which PostgreSQL tables the services write. The list is declared in contracts/data-ownership.json and this
- * script compares it with what the code does: it fails when the code starts (or stops) writing a table
- * without the declaration changing.
- *
- *   node tools/ci/check-data-ownership.mjs            check
- *   node tools/ci/check-data-ownership.mjs --print    print the observed writers as JSON
- *
- * Limits, by design: it reads source text, so it sees INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE
- * with a literal table name that exists in migrations/, and nothing assembled at run time, except
- * the call sites of Rust's build_unnest_insert_sql("<table>", ..) (see SIDE_WRITE_PATTERNS). Scanned:
- * crates. Not scanned: scripts (tooling), Rust test code (tests.rs, tests/, everything after the first
- * #[cfg(test)] line, so SQL placed after a test module is invisible).
- */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,9 +13,6 @@ const WRITE_PATTERNS = [
   /\bdelete\s+from\s+(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
   /\btruncate\s+(?:table\s+)?(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
 ]
-// The one write path whose table name is assembled at run time and that we know of: gateway-store's
-// log sink builds `INSERT INTO {table} ... UNNEST(...)` and is called with a literal table name (usage_logs,
-// request_attempts, request_log_debug). The call site is where the table is named.
 const SIDE_WRITE_PATTERNS = {
   rust: [/\bbuild_unnest_insert_sql\(\s*"([a-z_][a-z0-9_]*)"/g],
 }
@@ -63,20 +46,15 @@ function isTestFile(side, rel) {
 export function productionText(side, text) {
   let body = text
   if (side === 'rust') {
-    // Anchor at column 0: an indented `#[cfg(test)]` can be a test-only fn parameter or an inner
-    // statement attribute (gateway-store `auth.rs`/`cache.rs`), and cutting there would hide the
-    // production SQL that follows it.
     const cut = body.search(/^#\[cfg\(test\)\]/m)
     if (cut >= 0) body = body.slice(0, cut)
   }
-  // Whole-line comments only: SQL is often written inside template strings and block comments are rare.
   return body
     .split('\n')
     .filter((line) => !/^\s*(\/\/|\/\*|\*|--)/.test(line))
     .join('\n')
 }
 
-/** { table: Set<side> } for every known table the code writes. */
 export function observedWriters(root = REPO_ROOT, known = tablesFromMigrations(root)) {
   const writers = new Map()
   for (const [side, { dir, ext }] of Object.entries(SIDES)) {

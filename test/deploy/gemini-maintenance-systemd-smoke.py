@@ -38,8 +38,6 @@ UNAVAILABLE = {
     "code": "gemini_maintenance_unavailable",
 }
 
-# The fixture boots an empty target, never the image's default target. Mask
-# these as defense in depth; in particular do not run sysctl or set up devices.
 MASKS = (
     "systemd-sysctl.service",
     "procps.service",
@@ -87,7 +85,6 @@ export SYSTEMD_ENVIRONMENT_GENERATOR_PATH=/fixture/no-generators
 exec /lib/systemd/systemd --unit="$2" --log-target=console --show-status=no
 """
 
-# Stands in for the control plane: the same socket request, mapped to what the panel would report.
 GATEWAY = f"""import http from 'node:http'
 
 const unavailable = {json.dumps(UNAVAILABLE)}
@@ -221,7 +218,6 @@ def preflight(*images):
             not json.loads(volumes),
             f"{image} declares anonymous volumes; use a clean base image",
         )
-    # Docker's default AppArmor profile denies mount(2) even with SYS_ADMIN.
     if any("name=apparmor" in option for option in security):
         return ["--security-opt=apparmor=unconfined"]
     return []
@@ -251,7 +247,6 @@ class Fixture:
             "--label",
             f"vm2api.gemini-systemd-smoke={self.prefix}",
         ]
-        # Do not inherit injected Docker client proxy settings (which can have credentials).
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY"):
             self.common.extend(["--env", key + "=", "--env", key.lower() + "="])
 
@@ -330,8 +325,6 @@ class Fixture:
 
     def launch_gateway(self, phase):
         gateway = self.prefix + "-" + phase
-        # Mount the CHILD into the gateway, not /run. The broker has a parent
-        # mount and can unlink the child; the gateway stays pinned to its inode.
         self.create(
             gateway,
             f"--user=1000:{GID}",
@@ -358,7 +351,6 @@ class Fixture:
 
     @staticmethod
     def http_get(gateway, path):
-        # The exec is just the loopback HTTP driver: PID 1 runs the actual client.
         return docker(
             "exec",
             gateway,
@@ -460,8 +452,6 @@ class Fixture:
         docker("rm", "--force", gateway)
         self.containers.remove(gateway)
 
-        # Remount once between phases to recover from the deliberately stale mount.
-        # This is the last create/start of a gateway in the whole smoke.
         docker("exec", self.broker, "/usr/bin/rm", NO_PRESERVE)
         self.systemctl("daemon-reload")
         gateway = self.launch_gateway("fixed")

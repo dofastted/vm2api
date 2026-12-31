@@ -50,7 +50,6 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-# Internal workspace crates
 credential-health = { path = "crates/scheduler/credential-health" }
 scheduler-proto = { path = "crates/scheduler/scheduler-proto" }
 scheduler-core = { path = "crates/scheduler/scheduler-core" }
@@ -88,7 +87,6 @@ vm2-monitors = { path = "crates/control-plane/vm2-monitors" }
 vm2-notify = { path = "crates/control-plane/vm2-notify" }
 vm2-proxyprobe = { path = "crates/control-plane/vm2-proxyprobe" }
 
-# Existing shared dependencies
 arc-swap = "1.7"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws"] }
 bytes = "1"
@@ -111,7 +109,6 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 
-# Phase 1 gateway dependencies (Rust 1.98.0 MSRV, pure Rust / zero OpenSSL)
 aes-gcm = "0.10"
 async-trait = "0.1"
 base64 = "0.22"
@@ -142,7 +139,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1.8"
 zstd = "0.14"
 
-# vm2 scheduler-topology & risk/review crates (M1-M2)
 aho-corasick = "1.1"
 memchr = "2"
 getrandom = "0.2"
@@ -152,29 +148,14 @@ regex-syntax = "0.8"
 ryu-js = "1"
 unicode-normalization = "0.1"
 
-# gateway-translation: Chinese script conversion (Simplified <-> Traditional) for the built-in
-# `claude-translation` plugin. `default-features = false` drops the GPL MediaWiki tables: only the
-# Apache-2.0 OpenCC dictionaries are bundled, so the MIT binary ships no dictionary files. Only the
-# two targets the plugin needs are compiled in (`tw` = s2twp, `cn` = tw2sp). No `compress`: it
-# would add a C build dependency (zstd-sys) to cross builds for ~4 MB of binary size.
+# default-features = false drops GPL MediaWiki tables (Apache-2.0 OpenCC only, no zstd-sys C dep).
 zhconv = { version = "0.4.2", default-features = false, features = ["opencc-cn", "opencc-tw", "opencc-twp"] }
 
-# vm2 control-plane foundation crates (M3/M4 Wave 3.1)
-# httparse: vm2-crag Node-fetch-compatible HTTPS client, vm2-slot/vm2-cluster Docker Engine API answers.
 httparse = "1.10"
-# sha1: vm2-slot / vm2-cluster `slotEgressNames` (SHA-1 of the VM id).
 sha1 = "0.10"
-# vm2-cluster: SSH links to cluster nodes (exec, SFTP, direct-tcpip, direct-streamlocal) with pinned host keys.
-# `ring` backend only (no aws-lc-rs / C toolchain); RSA kept for nodes that only offer ssh-rsa. Needs rustc >= 1.87
-# (ctutils 0.4.9), satisfied by the workspace 1.98 MSRV.
 russh = { version = "=0.63.1", default-features = false, features = ["ring", "rsa"] }
-# vm2-panel: Node panel-users.mjs scrypt password hashes.
 scrypt = { version = "0.11", default-features = false }
 
-# Rust 1.86 -> 1.98: clippy lints that are new (or newly triggered) under 1.98 on code that was
-# clean under 1.86. Allowed workspace-wide so the toolchain bump does not rewrite ~2000 lines in
-# every crate (and conflict with parallel branches); a dedicated cleanup PR can drop them one by
-# one. Do not add unrelated lints here.
 [workspace.lints.clippy]
 byte_char_slices = "allow"
 chunks_exact_to_as_chunks = "allow"

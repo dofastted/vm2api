@@ -1,38 +1,4 @@
 #!/usr/bin/env node
-/**
- * WSL benchmark runner for vm2api panel read-path P0 optimizations (audit §5).
- *
- * Benchmarks four endpoints with real PG panel session auth:
- *   1. GET /api/panel/me
- *   2. GET /api/panel/api-keys (fresh hit + stale window)
- *   3. GET /api/panel/risk/aggregated-logs?since=2026-12-19T00:00:00.000Z&limit=50
- *   4. GET /api/panel/request-logs/req-perf-missing-debug-1  (missing from request_log_debug)
- *
- * Records p50/p95 latency (ms), error rate, cache status counts, and isolated
- * pg_stat_statements calls/req. Exits non-zero if any case breaches its error-rate
- * threshold or SQL isolation invariants.
- *
- * Recommended gateway env during benchmarking (stops background writers/dumps):
- *   KIN_BACKUP_DISABLED=1
- *   VM2API_DASHBOARD_AGGREGATOR_DISABLED=1
- *   KIN_RATE_CAP=100000
- *   DATABASE_URL=postgres://<dedicated_app_user>:<pass>@127.0.0.1:<port>/<db>
- *
- * Usage:
- *   node tools/bench/perf/pg-redis-inheritance/run.mjs \
- *     --base-url http://127.0.0.1:13809 \
- *     --pg-container vm2api-perf-pg \
- *     --pg-db vm2api \
- *     --pg-user vm2api \
- *     --pg-app-user vm2api_bench \
- *     --pg-app-name vm2api-gateway,vm2api-gateway-listen \
- *     --admin-user admin \
- *     --admin-pass testpass \
- *     --commit 7b38f1086 \
- *     --label baseline-pool24 \
- *     --out-dir /tmp/vm2api-pg-redis-perf/7b38f1086/pool24
- */
-
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
@@ -204,8 +170,6 @@ function parseArgs(argv) {
         throw new Error(`Unknown argument: ${k}`)
     }
   }
-  // Keep the Docker socket out of a network-isolated benchmark container.
-  // The runner resets SQL statistics, so never infer this mode from the environment.
   if (args.pgLoopbackPort) {
     const interfaces = Object.values(networkInterfaces()).flat()
     if (
@@ -502,7 +466,6 @@ async function main() {
     )
   }
 
-  // Verify pg_stat_statements is ready and target role exists.
   psql(args, 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;')
   const roleExists = psql(args, `SELECT 1 FROM pg_roles WHERE rolname = ${sqlLiteral(effectiveAppUser)};`)
   if (roleExists !== '1') {
@@ -510,8 +473,6 @@ async function main() {
   }
 
   const token = await loginPanelSession(args)
-  // Bind the 500 seeded admin keys to the logged-in admin's real users.id so
-  // /api/panel/api-keys returns 500 enriched keys + pool bindings (not an empty list).
   psql(
     args,
     `UPDATE api_keys
@@ -523,8 +484,6 @@ async function main() {
   const activityAudit = auditPgActivity(args, effectiveAppUser, allowedAppNames, 'pre-calibration')
   isolationViolations.push(...activityAudit.violations)
 
-  // Calibrate server-internal idle background queries (e.g., rust_topology_syncer,
-  // JobRunner settings pollers) that share the same PG role/pool inside kin-gateway.
   const idleBgMap = new Map()
   const idleBgList = []
   if (args.idleCalibrateMs > 0) {
@@ -593,7 +552,6 @@ async function main() {
   for (const c of cases) {
     for (const concurrency of c.concurrencies) {
       const caseLabel = `${c.name}|${c.mode}|${concurrency}`
-      // Warmup (and prime fresh cache for hot-cache cases so the measured window starts fresh)
       await runFixedPool(args.baseUrl, c.path, token, Math.min(8, concurrency * 2), concurrency)
       if (c.primePath) {
         const prime = await fetchOne(args.baseUrl, c.primePath, token)
@@ -623,13 +581,11 @@ async function main() {
     }
   }
 
-  // Stale-window benchmark for /api/panel/api-keys (5s fresh TTL, 15s hard TTL).
   for (const concurrency of args.fastConcurrencies) {
     const caseLabel = `api-keys-stale|stale|${concurrency}`
     const staleSamples = []
     const waveRowLists = []
     let totalWaveElapsedMs = 0
-    // Prime fresh cache once before timing waves.
     const prime = await fetchOne(args.baseUrl, '/api/panel/api-keys?refresh=1', token)
     if (!prime.ok) {
       throw new Error(`api-keys prime request failed with status ${prime.status}: ${prime.errMsg || ''}`)
@@ -644,7 +600,6 @@ async function main() {
         Array.from({ length: concurrency }, () => fetchOne(args.baseUrl, '/api/panel/api-keys', token)),
       )
       staleSamples.push(...waveSamples)
-      // Give background refresh time to settle so its SQL calls are captured accurately.
       if (args.staleSettleMs > 0) {
         await sleep(args.staleSettleMs)
       }
