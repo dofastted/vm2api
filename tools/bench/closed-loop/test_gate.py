@@ -15,6 +15,20 @@ from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_background_wal_sync_alone_does_not_prove_gateway_wait(self):
+        background = "75|walwriter|WalSync"
+        client = "111|client backend|WALWrite"
+        runner = Mock()
+        runner.pg_cmd.side_effect = ["", "75 1000", "", "75 1000 4010 0"]
+        runner.sql.side_effect = [background, background + "\n" + client]
+        runner.ask.side_effect = [{"sent": True}, {"pending": True, "calls": 0}, {"arrived": True}]
+        evidence = {}
+        with patch.object(faults.time, "sleep"):
+            faults.send_while_blocked(runner, "slow-disk", None, evidence)
+        self.assertEqual(evidence["wal_waiters"], [background, client])
+        self.assertEqual(evidence["wal_samples"], [[background], [background, client]])
+        self.assertEqual(runner.ask.call_count, 3)
+
     def test_multiarch_tag_keeps_runnable_index_id(self):
         with patch.object(run, "docker", side_effect=["index", "child amd64"]) as inspect:
             self.assertEqual(run.resolve_image("image:tag", "amd64"), ("index", "child", "amd64"))

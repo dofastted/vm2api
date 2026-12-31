@@ -57,6 +57,7 @@ def send_while_blocked(lab, case, docker, evidence):
         lab.pg_cmd("touch", "/tmp/loop-delay")
         try:
             lab.ask({"case": case})
+            deadline = time.monotonic() + 2
             marker = wait_for(
                 lambda: lab.pg_cmd("sh", "-c", "if test -s /tmp/loop-blocked; then cat /tmp/loop-blocked; fi"),
                 bool,
@@ -65,15 +66,23 @@ def send_while_blocked(lab, case, docker, evidence):
             )
             pid, begin = map(int, marker.splitlines()[0].split())
             evidence["sync_pid"] = pid
-            evidence["wal_waiters"] = lab.sql(
-                "SELECT pid,backend_type,wait_event FROM pg_stat_activity WHERE lower(wait_event) IN ('walsync','walwrite') OR pid="
-                + str(pid)
-                + ";"
-            ).splitlines()
-            require_injection(
-                any(row.startswith(f"{pid}|") for row in evidence["wal_waiters"])
-                and any("|client backend|wal" in row.lower() for row in evidence["wal_waiters"]),
-                "no PG client waiting on WAL",
+            samples = evidence["wal_samples"] = []
+
+            def sample():
+                rows = lab.sql(
+                    "SELECT pid,backend_type,wait_event FROM pg_stat_activity "
+                    "WHERE lower(wait_event) IN ('walsync','walwrite') "
+                    f"AND (pid={pid} OR client_addr IS NOT NULL) ORDER BY pid;"
+                ).splitlines()
+                samples.append(rows)
+                return rows
+
+            evidence["wal_waiters"] = wait_for(
+                sample,
+                lambda rows: any(row.startswith(f"{pid}|") for row in rows)
+                and any("|client backend|wal" in row.lower() for row in rows),
+                "no overlapping WAL sync and gateway wait",
+                deadline - time.monotonic(),
             )
             time.sleep(max(0, begin / 1000 + 3 - time.monotonic()))
             evidence["blocked"] = lab.ask("blocked")
