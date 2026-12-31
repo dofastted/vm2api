@@ -1388,6 +1388,7 @@ impl GatewaySlotCredRuntime {
         SiwcRuntime {
             project_root: self.project_root.clone(),
             vm_store: Arc::clone(&self.vm_store),
+            engine: Arc::clone(&self.engine),
             routing: Arc::clone(&self.routing),
             gateway_store: Arc::clone(&self.gateway_store),
             resync_wake: self.resync_wake.clone(),
@@ -3274,6 +3275,33 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
                 "token_expires_at": token_expires_at,
             }
         }))
+    }
+}
+
+#[async_trait]
+impl gateway_upstream::CodexIdentitySync for GatewaySlotCredRuntime {
+    async fn sync_identity(&self, vm_id: &str, generation: u64) -> Option<u64> {
+        if self.codex_supervisor.mode() != CodexKernelMode::Shared
+            || !vm2_slot::vm_file::is_valid_vm_id(vm_id)
+        {
+            return None;
+        }
+        let _guard = self.lock_grant(vm_id).await?;
+        let vm = JsValue::Object(self.vm_store.read(vm_id).ok()??);
+        if !vm2_slot::kind::is_codex_vm(&vm)
+            || vm.get("id").and_then(JsValue::as_str) != Some(vm_id)
+            || self
+                .engine
+                .identity_drift_locked(&format!("codex_vm:{vm_id}"))
+            || self.codex_supervisor.live_shared_generation(vm_id).await? != generation
+        {
+            return None;
+        }
+        self.codex_supervisor
+            .upsert_shared_codex_account(&to_serde(&vm), &self.routing.current())
+            .await
+            .inspect_err(|_| tracing::warn!(vm_id, "shared codex identity sync failed"))
+            .ok()
     }
 }
 

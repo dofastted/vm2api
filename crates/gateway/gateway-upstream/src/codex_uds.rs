@@ -1028,6 +1028,18 @@ fn body_has_account_error(body: &[u8], codes: &[&str]) -> bool {
     code.is_some_and(|code| codes.contains(&code))
 }
 
+pub(crate) fn installation_id_mismatch(headers: &HeaderMap, error: &serde_json::Value) -> bool {
+    header_upstream_sent_is_zero(headers)
+        && error["code"] == "account_generation_mismatch"
+        && error["message"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("account "))
+            .and_then(|s| {
+                s.strip_suffix(": request installation_id differs from the registered account")
+            })
+            .is_some_and(|account| !account.is_empty() && !account.contains(char::is_whitespace))
+}
+
 fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
     body_has_account_error(body, &["account_generation_mismatch"])
 }
@@ -1112,6 +1124,18 @@ struct PooledUdsSender {
     returned_at: Instant,
 }
 
+#[async_trait::async_trait]
+pub trait CodexIdentitySync: Send + Sync {
+    async fn sync_identity(&self, vm_id: &str, generation: u64) -> Option<u64>;
+}
+
+fn identity_sync_pending() -> GatewayError {
+    GatewayError::from(UpstreamStreamError::new(
+        UpstreamTransportKind::Connect,
+        "shared codex kernel identity sync pending (pre-send)",
+    ))
+}
+
 pub struct CodexUdsClient {
     shared_run_dir: Option<PathBuf>,
     project_root: PathBuf,
@@ -1123,6 +1147,7 @@ pub struct CodexUdsClient {
     shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
     shared_takeover: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    identity_sync: parking_lot::RwLock<Option<Arc<dyn CodexIdentitySync>>>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -1145,6 +1170,7 @@ impl CodexUdsClient {
             shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
             shared_takeover: None,
+            identity_sync: Default::default(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
@@ -1154,6 +1180,10 @@ impl CodexUdsClient {
     pub fn with_shared_run_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.shared_run_dir = dir;
         self
+    }
+
+    pub fn set_identity_sync(&self, sync: Arc<dyn CodexIdentitySync>) {
+        *self.identity_sync.write() = Some(sync);
     }
 
     pub fn with_shared_takeover_check(
@@ -1862,6 +1892,7 @@ impl CodexUdsClient {
             };
         }
         let mut retried = false;
+        let mut identity_synced = false;
         loop {
             // Never rebase a continuation onto a newly discovered generation; re-verify owner & binding after async lookup.
             let payload = serde_json::to_vec(prepared_envelope)
@@ -1938,11 +1969,83 @@ impl CodexUdsClient {
             }
             let mismatch = resp.status == StatusCode::CONFLICT
                 && body_is_account_generation_mismatch(&err_bytes);
+            let installation_mismatch = mismatch
+                && serde_json::from_slice::<serde_json::Value>(&err_bytes)
+                    .is_ok_and(|body| installation_id_mismatch(&resp.headers, &body["error"]));
             let unregistered = resp.status == StatusCode::NOT_FOUND
                 && body_is_shared_account_unregistered(&err_bytes);
             resp.body = CodexBodyStream::Buffered(Some(err_bytes));
             if !mismatch && !unregistered {
                 return Ok(resp);
+            }
+            if installation_mismatch {
+                if account_ref != vm.vm_id.as_str() {
+                    return Err(identity_sync_pending());
+                }
+                let current = prepared_envelope
+                    .account
+                    .as_ref()
+                    .ok_or_else(identity_sync_pending)?;
+                let mut next = lookup_account(true)
+                    .await
+                    .ok_or_else(identity_sync_pending)?;
+                if next.binding_generation != binding {
+                    return Err(if file.is_some() {
+                        stale_file_owner()
+                    } else {
+                        identity_sync_pending()
+                    });
+                }
+                if retried {
+                    let sent = prepared_envelope
+                        .options
+                        .as_ref()
+                        .and_then(|opts| opts.installation_id.as_deref());
+                    let local = resolve_codex_slot_identity(&self.project_root, &account_ref)
+                        .and_then(|id| id.device_id);
+                    if identity_synced
+                        && next == *current
+                        && sent.is_some()
+                        && local.as_deref() == sent
+                    {
+                        return Ok(resp);
+                    }
+                    return Err(identity_sync_pending());
+                }
+                if current.env_generation == next.env_generation {
+                    let sync = self
+                        .identity_sync
+                        .read()
+                        .clone()
+                        .ok_or_else(identity_sync_pending)?;
+                    let generation = tokio::time::timeout(
+                        first_byte_timeout.min(self.connect_timeout),
+                        sync.sync_identity(&account_ref, current.env_generation),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(identity_sync_pending)?;
+                    next = lookup_account(true)
+                        .await
+                        .ok_or_else(identity_sync_pending)?;
+                    if next.binding_generation != binding || next.env_generation != generation {
+                        return Err(identity_sync_pending());
+                    }
+                    identity_synced = true;
+                }
+                let identity = resolve_codex_slot_identity(&self.project_root, &account_ref)
+                    .filter(|id| id.device_id.is_some())
+                    .ok_or_else(identity_sync_pending)?;
+                identity_synced &= prepared_envelope
+                    .options
+                    .as_ref()
+                    .and_then(|opts| opts.installation_id.as_ref())
+                    == identity.device_id.as_ref();
+                inject_codex_identity_options(prepared_envelope, &identity);
+                prepared_envelope.account = Some(next);
+                retried = true;
+                continue;
             }
             if unregistered {
                 if retried {

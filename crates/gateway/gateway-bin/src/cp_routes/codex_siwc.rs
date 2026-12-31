@@ -502,6 +502,7 @@ struct Account {
 pub(crate) struct SiwcRuntime {
     pub(super) project_root: PathBuf,
     pub(super) vm_store: Arc<VmStore>,
+    pub(super) engine: Arc<scheduler_core::SchedulerEngine>,
     pub(super) routing: Arc<RoutingRuntime>,
     pub(super) gateway_store: Arc<gateway_store::GatewayStore>,
     pub(super) resync_wake: Option<Arc<Notify>>,
@@ -958,7 +959,7 @@ impl SiwcRuntime {
                 "登录的 ChatGPT 账号与该槽已有账号不一致，请先清除凭证",
             ));
         }
-        self.save(
+        let answer = self.save(
             vm_id,
             &Credential {
                 schema_version: SCHEMA_VERSION,
@@ -976,7 +977,11 @@ impl SiwcRuntime {
                 earliest_refresh_at: grant.earliest_refresh_at,
                 refreshed_at: now_ms,
             },
-        )
+            true,
+        )?;
+        self.engine
+            .clear_identity_drift_after_reauth(format!("codex_vm:{vm_id}").into());
+        Ok(answer)
     }
 
     pub(super) async fn refresh(&self, vm_id: &str) -> Result<Value, CodexCredError> {
@@ -1023,7 +1028,7 @@ impl SiwcRuntime {
         let http = Self::http(&vm)?;
         match self.rotate(&http, cred).await {
             Ok(next) => {
-                let mut out = self.save(vm_id, &next)?;
+                let mut out = self.save(vm_id, &next, false)?;
                 out["refreshed"] = json!(true);
                 Ok(out)
             }
@@ -1101,7 +1106,12 @@ impl SiwcRuntime {
         })
     }
 
-    fn save(&self, vm_id: &str, cred: &Credential) -> Result<Value, CodexCredError> {
+    fn save(
+        &self,
+        vm_id: &str,
+        cred: &Credential,
+        reauthorized: bool,
+    ) -> Result<Value, CodexCredError> {
         let write = || -> std::io::Result<()> {
             let dir = self.slot_dir(vm_id);
             std::fs::create_dir_all(&dir)?;
@@ -1139,7 +1149,7 @@ impl SiwcRuntime {
                         matches!(
                             *reason,
                             "oauth_revoked" | "subscription_sharing_user_not_eligible"
-                        )
+                        ) || (reauthorized && *reason == "identity_drift")
                     });
                 if stop_reason.is_none() {
                     return Patch::Skip;
