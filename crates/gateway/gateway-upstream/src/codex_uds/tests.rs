@@ -694,8 +694,9 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
                             && req.uri().path() == "/internal/v1/accounts"
                         {
                             let g = lg.load(Ordering::SeqCst);
+                            let binding = if g >= 8 { 8 } else { 7 };
                             let body = serde_json::json!({
-                                "accounts": [{"ref": "vm-01", "env_generation": g, "binding_generation": 7}]
+                                "accounts": [{"ref": "vm-01", "env_generation": g, "binding_generation": binding}]
                             })
                             .to_string();
                             return Ok::<_, Infallible>(
@@ -852,7 +853,7 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
         async fn sync_identity(&self, vm_id: &str, generation: u64) -> Option<u64> {
             assert_eq!(vm_id, "vm-01");
             assert_eq!(self.0.load(Ordering::SeqCst) as u64, generation);
-            if generation >= 6 {
+            if generation == 6 {
                 return None;
             }
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -919,13 +920,24 @@ async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_
     assert_eq!(class.error_class, scheduler_proto::ErrorClass::AuthError);
     assert!(class.retryable && !class.retry_same_account && !class.auth_dead);
 
-    assert!(
-        client
-            .dispatch_responses(&vm, &env, false, timeout, timeout)
-            .await
-            .is_err()
-    );
+    let unavailable = client
+        .dispatch_responses(&vm, &env, false, timeout, timeout)
+        .await;
+    assert!(matches!(unavailable, Err(GatewayError::Upstream(_))));
     assert_eq!(post_attempts.load(Ordering::SeqCst), 11);
+
+    live_gen.store(7, Ordering::SeqCst);
+    env.account = Some(CodexKernelAccount {
+        account_ref: "vm-01".into(),
+        env_generation: 7,
+        binding_generation: Some(7),
+    });
+    let rebound = client
+        .dispatch_responses(&vm, &env, false, timeout, timeout)
+        .await;
+    assert!(matches!(rebound, Err(GatewayError::Upstream(_))));
+    assert_eq!(live_gen.load(Ordering::SeqCst), 8);
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 12);
 
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&project_root);
