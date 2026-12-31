@@ -501,6 +501,8 @@ pub(super) async fn encode_stream_events(
     mut defer_stop: Option<&mut Option<FlatStreamEvent>>,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
+    let mut masked = Vec::new();
+    let mut filtered = Vec::new();
 
     for mut event in raw_events {
         if limiter
@@ -516,26 +518,24 @@ pub(super) async fn encode_stream_events(
         };
         let mut pre_flushed = Vec::new();
         restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
-        let mut masked = Vec::new();
         for flushed in pre_flushed {
             mask_state.process_event(flushed, &mut masked);
         }
         mask_state.process_event(event, &mut masked);
         let ready = if let Some(lim) = limiter.as_mut() {
-            let mut filtered = Vec::new();
-            for ev in masked {
+            for ev in masked.drain(..) {
                 lim.push_event(ev, &mut filtered);
             }
             // 限额可能截掉待译原文的一部分，不能把完整译文补回去。
             if lim.is_triggered() && matches!(display, Some(ReplyDisplay::Suffix { .. })) {
                 display = None;
             }
-            filtered
+            &mut filtered
         } else {
-            masked
+            &mut masked
         };
         // 先排出上一块尚未发完的英文，再发译文，最后才允许新块或 Stop 关闭它。
-        for ev in ready {
+        for ev in ready.drain(..) {
             if let Some(stream) = reply_stream.as_deref_mut() {
                 if let Some(extra) = display.take_if(|extra| !extra.follows(&ev)) {
                     encode_display(
@@ -1163,6 +1163,7 @@ pub(super) async fn collect_full_response_from_upstream(
                       collector: &mut FlatResultCollector,
                       explicit_stream_err: &mut Option<CanonicalStreamError>,
                       cancel_state: &mut ClientCancelDropState| {
+        let mut filtered = Vec::new();
         for mut ev in events {
             if limiter
                 .as_ref()
@@ -1181,12 +1182,11 @@ pub(super) async fn collect_full_response_from_upstream(
                 cancel_state.observe_usage(u);
             }
             if let Some(lim) = limiter.as_mut() {
-                let mut filtered = Vec::new();
                 for pf in pre_flushed {
                     lim.push_event(pf, &mut filtered);
                 }
                 lim.push_event(ev, &mut filtered);
-                for fev in filtered {
+                for fev in filtered.drain(..) {
                     if let FlatStreamEvent::Error(ref ce) = fev {
                         *explicit_stream_err = Some(ce.clone());
                     }
