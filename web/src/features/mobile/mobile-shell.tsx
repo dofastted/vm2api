@@ -13,8 +13,6 @@ import {
 import { useAuthStore } from '@/stores/auth-store'
 import { cn } from '@/lib/utils'
 import { useThemeColor } from '@/hooks/use-theme-color'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
-import { dashboardQueryOptions } from '@/features/overview/queries'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { useVmSlots } from '@/features/vm/use-vm-slots'
 import '@/features/vm/vm-editorial.css'
@@ -22,6 +20,7 @@ import { useHeaderSlot } from './header-slot'
 import {
   activeTab,
   badgeText,
+  dashboardTodoQueries,
   MOBILE_TABS,
   mobileTabs,
   shouldReuseDashboardForTodoBadge,
@@ -85,12 +84,9 @@ function TodoCountMark({ slots }: { slots: readonly Vm[] }) {
 }
 
 export function DashboardTodoBadge({ isAdmin }: { isAdmin: boolean }) {
-  const dash = useQuery(dashboardQueryOptions())
-  const gemini = useQuery({
-    ...geminiInventoryOptions(),
-    enabled: isAdmin,
-    refetchInterval: false,
-  })
+  const queries = dashboardTodoQueries(isAdmin)
+  const dash = useQuery(queries.dashboard)
+  const gemini = useQuery(queries.gemini)
   const vms = dash.data?.vms ?? EMPTY_VMS
   const slots = useMemo(() => {
     if (!isAdmin || !gemini.data?.available) return vms
