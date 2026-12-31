@@ -130,6 +130,12 @@ async fn kernel_busy_never_contributes_to_two_node_503_poison_abort() {
 }
 
 #[tokio::test]
+async fn dead_codex_credential_stays_out_across_restart_until_reimport() {
+    cooldown_sink_and_probe_one::dead_codex_credential_stays_out_across_restart_until_reimport()
+        .await;
+}
+
+#[tokio::test]
 async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_success() {
     cooldown_sink_and_probe_one::all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_success().await;
 }

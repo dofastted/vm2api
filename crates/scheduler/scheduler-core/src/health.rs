@@ -25,6 +25,11 @@ pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
 pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD: u32 = 3;
+/// How long a Codex account whose credential was declared dead stays out of the pool across a
+/// restart. The hard lock lives in this process only, so without a persisted cooldown every
+/// blue/green switch offered all recently dead accounts to live requests again. The penalty is
+/// bound to the credential grant: importing a new credential voids it at once.
+pub const CODEX_DEAD_CREDENTIAL_COOLDOWN_MS: u64 = 1_800_000;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 pub const KERNEL_BUSY_LIGHT_BACKOFF_MS: u64 = 10_000;
@@ -1395,6 +1400,8 @@ pub fn apply_failure(
                         .unwrap_or(ladder_ms);
                     let dur_ms = if durable {
                         dur_ms.max(ladder_ms)
+                    } else if codex_dead_credential(lease.node_type, failure) {
+                        dur_ms.max(CODEX_DEAD_CREDENTIAL_COOLDOWN_MS)
                     } else {
                         dur_ms
                     };
@@ -2104,6 +2111,14 @@ fn gemini_durable_auth_penalty(node_type: NodeType, failure: &FailureReport) -> 
                     matches!(code, "upstream_403" | "upstream_403_empty")
                         || credential_health::adapters::gemini::is_auth_rejection(code)
                 })))
+}
+
+/// A Codex 401 the upstream classifier called final (`reauth_required`, a revoked grant). An
+/// expired access token reports `oauth_refresh_required` instead and keeps the short ladder.
+fn codex_dead_credential(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::CodexVm
+        && failure.http_status == 401
+        && failure.error_signature.as_deref() == Some("auth_dead")
 }
 
 fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {
