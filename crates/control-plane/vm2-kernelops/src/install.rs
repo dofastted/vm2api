@@ -1,27 +1,3 @@
-//! `installKernelTargets` (vm/kernel-install.mjs:397-1001) with its cancel registry
-//! (`cancelKernelInstall` :363, `cancelAllKernelInstalls` :373, `listActiveKernelInstalls` :386),
-//! the installer safety holds (:58-101), `validateKernelTargets` (:324), `placementFailure` (:281),
-//! `markRunning` (:130), `installLicenseFailure` (:113) and the kernel-cache reservation of
-//! admin/kernel-catalog.mjs:523 `reserveKernelInstallCache`.
-//!
-//! Every target runs as one job on the slot's serial queue (vm2-slot `SlotExecutor`, Node's
-//! `withVmLock`). Record writes go through `SlotLifecycle::patch_record` (vm.json + PG
-//! write-through); the journal `kernel_operation` uses vm2-slot's [`kernel_op`] functions (the same
-//! journal `resume_decision` reads). The execution layer (stop, start, layout,
-//! seed, kernel config, health, rollback, catalogue, license, subscription) is [`InstallOps`].
-//!
-//! Hard rules kept here:
-//! * the image-outdated rebuild (`recreate: true` on the start) is only asked for when
-//!   [`InstallOps::image_outdated`] says so, which vm2d answers with
-//!   `vm2_slot::naming::slot_container_image_mismatch` (never true for a KVM runner, D10);
-//!   recreating a runner goes through vm2-slot's start path (`runner_image::resolve_runner_image`,
-//!   D11);
-//! * the exit is never touched (no exit call exists here);
-//! * a cancelled install stops at its next checkpoint and leaves the journal consistent
-//!   (`failed` + hold when the slot is stopped, `pending` only for lost acknowledgements).
-//!
-//! [`kernel_op`]: vm2_slot::lifecycle::kernel_op
-
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -59,7 +35,6 @@ fn interrupted_command(code: &str) -> bool {
     )
 }
 
-/// `ADMISSION_ERRORS`.
 fn admission_message(code: &str) -> Option<&'static str> {
     Some(match code {
         "crag_subscription_unavailable" => {
@@ -79,7 +54,6 @@ fn admission_message(code: &str) -> Option<&'static str> {
     })
 }
 
-/// `authorizeInstall` refusal messages (:633-643).
 fn authorize_message(code: &str) -> String {
     match code {
         "host_subscription_inactive" => {
@@ -100,8 +74,6 @@ fn authorize_message(code: &str) -> String {
         other => format!("未能为下载包签发本槽许可（{other}）。"),
     }
 }
-
-// ---------------------------------------------------------------------------- JSON helpers
 
 fn truthy(v: Option<&Value>) -> bool {
     match v {
@@ -129,9 +101,6 @@ fn to_value(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
 }
 
-// ---------------------------------------------------------------------------- results
-
-/// `failure(target, code, error, stopped)`.
 fn failure(target: &Value, code: &str, error: &str, stopped: bool) -> Value {
     let mut m = Map::new();
     if let Some(id) = target.get("id") {
@@ -147,7 +116,6 @@ fn failure(target: &Value, code: &str, error: &str, stopped: bool) -> Value {
     Value::Object(m)
 }
 
-/// `report(items)`.
 pub fn report(items: Vec<Value>) -> Value {
     let failed = items.iter().filter(|i| !is_true(i, "ok")).count();
     json!({
@@ -189,7 +157,6 @@ fn js_string(v: &Value) -> String {
     }
 }
 
-/// `healthy(boot)`.
 pub fn healthy(boot: &Value) -> bool {
     truthy(boot.get("ok"))
         && boot.get("rust_ok") != Some(&Value::Bool(false))
@@ -197,12 +164,10 @@ pub fn healthy(boot: &Value) -> bool {
         && boot.get("kernel").and_then(|r| r.get("ok")) != Some(&Value::Bool(false))
 }
 
-/// `isReleaseTag(value)`.
 fn is_release_tag(v: &str) -> bool {
     vm2_crag::kernel_catalog::is_release_tag(v)
 }
 
-/// `isCragPayloadTag(tag)` (string only).
 fn is_crag_payload_tag(v: &Value) -> bool {
     v.as_str()
         .is_some_and(vm2_crag::kernel_catalog::is_crag_payload_tag)
@@ -212,44 +177,25 @@ fn is_valid_vm_id(id: &str) -> bool {
     vm2_slot::vm_file::is_valid_vm_id(id)
 }
 
-// ---------------------------------------------------------------------------- ops
-
-/// The execution layer of one install (Node's `ops.*` and the module functions it falls back
-/// to). Every value is Node's object.
 pub trait InstallOps: Send + Sync {
-    /// `process.platform === 'linux'`.
     fn linux(&self) -> bool {
         cfg!(target_os = "linux")
     }
-    /// `resolveKernelDataplane(vm, routing)` (`''` → `None`).
     fn dataplane(&self, vm: &Value) -> Option<String>;
-    /// `isKvmRuntime(vm)`.
     fn is_kvm(&self, vm: &Value) -> bool {
         vm2_slot::kind::is_kvm_runtime(&js(vm))
     }
-    /// `isCustomKvmMode({ vm })`.
     fn is_custom_kvm(&self, vm: &Value) -> bool;
-    /// `describeKernelCatalog(projectRoot[, catalogOpts])` for the desired slot.
     fn catalog(&self, desired: &Value) -> Vec<Value>;
-    /// The CRAG package check of the production catalogue path (:493-525): `Some(failure)`
-    /// when the slot's arch has no verified package. Only called when the catalogue is the
-    /// real one (`!ops.describeKernelCatalog`).
     fn crag_package_check(&self, desired: &Value) -> Option<(String, String)> {
         let _ = desired;
         None
     }
-    /// `checkCragLicense(projectRoot, vm, routing, { preferInstalled })`.
     fn check_license(&self, vm: &Value, prefer_installed: bool) -> Value;
-    /// `waitForSlotDrain(poolScheduler, [id])` → `{ ok }`.
     fn wait_drain<'a>(&'a self, id: &'a str) -> BoxFut<'a, Value>;
-    /// `rustKernelHealth(slotExec(projectRoot, vm), { timeoutMs: 3000 })`.
     fn kernel_health<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `checkNativeSlotDrained({ projectRoot, vm, routing })`.
     fn native_drained<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `prepareCragRollback(projectRoot, vm, routing, licenseCheck)`: `Ok(None)` = no rollback
-    /// source, `Err(code)` = throws (`crag_rollback_unverified`).
     fn prepare_rollback(&self, vm: &Value) -> Result<Option<Rollback>, String>;
-    /// `restoreCragRollback({...})` → the running record, or `None`.
     fn restore_rollback<'a>(
         &'a self,
         vm: &'a Value,
@@ -257,81 +203,54 @@ pub trait InstallOps: Send + Sync {
         boot_attempted: bool,
         hot_reload: bool,
     ) -> BoxFut<'a, Option<Value>>;
-    /// Remove the rollback copy (`fs.rmSync(rollback.backup, ...)`).
     fn remove_rollback(&self, rollback: &Rollback) {
         let _ = std::fs::remove_dir_all(&rollback.backup);
     }
-    /// `inspectContainer(containerName(id))` of a running local KVM slot.
     fn inspect_container(&self, vm: &Value) -> Option<Value>;
-    /// `slotContainerImageMismatch(runningContainer, vm) === true` (vm2d: D10 rule).
     fn image_outdated(&self, container: Option<&Value>, vm: &Value) -> bool;
-    /// `stopSlot(vm)`.
     fn stop<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `suspendVmRuntimeRestart(vm)`.
     fn suspend_restart<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `materializeResolvedKernel(projectRoot, vm, { uid, gid, routing })`.
     fn materialize<'a>(&'a self, vm: &'a Value, uid: f64, gid: f64) -> BoxFut<'a, Value>;
-    /// `pushKernelSelection(vm, projectRoot, kernel)` (node slots; errors already mapped).
     fn deploy_baked<'a>(&'a self, vm: &'a Value, kernel: &'a str) -> BoxFut<'a, Value>;
-    /// `slotHost(vm).native`.
     fn host_native(&self, vm: &Value) -> bool {
         let _ = vm;
         false
     }
-    /// `initializeSlotSeedFiles(projectRoot, vm, slotHost(vm), { routing, cragNativeTelemetry })`.
     fn seed<'a>(&'a self, vm: &'a Value, native_telemetry: bool) -> BoxFut<'a, Result<(), String>>;
-    /// `writeKernelConfig(projectRoot, vm, { routing, timezone, publish: false })` →
-    /// `(configPath, runDir)`; `Err` = throws.
     fn write_kernel_config(&self, vm: &Value) -> Result<Option<(String, String)>, String>;
-    /// `prepareNativeDirectories(runDir, owner)`; `Err(code)` = throws.
     fn prepare_native_dirs(&self, run_dir: &str, uid: f64, gid: f64) -> Result<(), String>;
-    /// `activeCragManifestForSlot(projectRoot, vm, vmCliHomePath(...))`.
     fn active_manifest(&self, vm: &Value) -> Option<Value>;
-    /// `startSlotReady(vm, projectRoot, { routing, recreate?, allowMissingCredential?, useInstalledCrag? })`.
     fn start<'a>(&'a self, vm: &'a Value, opts: StartOpts) -> BoxFut<'a, Value>;
-    /// `restartRustKernel(slotExec(projectRoot, vm), { allowMissingCredential: true })`.
     fn restart_kernel<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Value>;
-    /// `cancelRustKernelStart(vmId)`.
     fn cancel_kernel_start(&self, id: &str);
-    /// `vmHasSchedulableCredential(record, projectRoot)`.
     fn has_schedulable_credential(&self, vm: &Value) -> bool;
-    /// `withCragRuntimeAdmission(desired, projectRoot, { routing, install: true }, run)`.
     fn runtime_admission<'a>(
         &'a self,
         desired: &'a Value,
         run: BoxFut<'a, Value>,
     ) -> BoxFut<'a, Value>;
-    /// `cragSubscription.authorizeInstall(desired, { allowLegacyReissue })` when the caller may
-    /// bind; `None` = no subscription passed.
     fn authorize_install<'a>(
         &'a self,
         desired: &'a Value,
         allow_legacy_reissue: bool,
     ) -> Option<BoxFut<'a, Result<(), String>>>;
-    /// `releaseStoppedBinding(selected)`; `None` = not configured.
     fn release_stopped_binding<'a>(
         &'a self,
         vm: &'a Value,
     ) -> Option<BoxFut<'a, Result<Value, String>>>;
-    /// Watchdog `hold(id, owner)` / `release(id, owner)` / `reset(id)`.
     fn watchdog_hold<'a>(&'a self, id: &'a str, owner: &'a str) -> BoxFut<'a, ()>;
     fn watchdog_release(&self, id: &str, owner: &str);
     fn watchdog_reset(&self, id: &str);
-    /// Whether a watchdog is configured (`typeof watchdog?.hold === 'function'`).
     fn has_watchdog(&self) -> bool {
         true
     }
-    /// `clearRustHealthCache(id)`, `poolScheduler.healthCache.delete(id)`,
-    /// `poolScheduler.unrestVmNode(id)`.
     fn reset_health(&self, id: &str);
-    /// A fresh UUID (`randomUUID()`).
     fn uuid(&self) -> String {
         vm2_slot::lifecycle::power::uuid_v4()
     }
     fn now_ms(&self) -> i64;
 }
 
-/// `startSlotReady` options the installer passes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StartOpts {
     pub recreate: bool,
@@ -339,14 +258,11 @@ pub struct StartOpts {
     pub use_installed_crag: bool,
 }
 
-/// `prepareCragRollback` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rollback {
     pub backup: PathBuf,
     pub digest: String,
 }
-
-// ---------------------------------------------------------------------------- registry
 
 struct Active {
     kernel: Value,
@@ -358,9 +274,7 @@ struct Active {
     token: u64,
 }
 
-/// One kernel-cache reservation (`reserveKernelInstallCache`): multiple concurrent installs of
-/// the same kernel share the cache while blocking `pull` from overwriting it until every holder
-/// has released.
+/// Shared cache lock: concurrent installs read in parallel while blocking `pull` overwrites.
 pub struct CacheReservation {
     caches: Arc<Mutex<HashMap<PathBuf, HashSet<u64>>>>,
     key: PathBuf,
@@ -385,8 +299,6 @@ impl Drop for CacheReservation {
     }
 }
 
-/// The installer's process-wide state: active installs (`activeInstalls`), cache reservations
-/// (`installingCaches`) and safety holds (`safetyHolds`).
 #[derive(Default)]
 pub struct InstallRegistry {
     active: Mutex<HashMap<String, Arc<Active>>>,
@@ -404,9 +316,6 @@ impl InstallRegistry {
         self.next.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// `reserveKernelInstallCache(projectRoot, kernel)`: registers a shared install holder on
-    /// this kernel's cache directory so concurrent slot installs can read the cached package
-    /// in parallel while `cache_installing` blocks `pull` until the last holder releases.
     pub fn reserve_cache(&self, project_root: &std::path::Path, kernel: &str) -> CacheReservation {
         let key = cache_base(project_root, kernel);
         let token = self.token();
@@ -422,14 +331,12 @@ impl InstallRegistry {
         }
     }
 
-    /// `ensureKernelCacheNotInstalling(base)` (the pull checks it).
     pub fn cache_installing(&self, project_root: &std::path::Path, kernel: &str) -> bool {
         self.caches
             .lock()
             .contains_key(&cache_base(project_root, kernel))
     }
 
-    /// `cancelKernelInstall(vmId, { batch })`.
     pub fn cancel(&self, id: &str, batch: bool, ops: &dyn InstallOps) -> Value {
         let Some(a) = self.active.lock().get(id).cloned() else {
             return json!({ "ok": false, "code": "kernel_install_not_running", "error": "该虚拟机没有进行中的安装" });
@@ -449,7 +356,6 @@ impl InstallRegistry {
         o
     }
 
-    /// `cancelAllKernelInstalls({ allow })`.
     pub fn cancel_all(
         &self,
         allow: &(dyn Fn(&str) -> bool + Sync),
@@ -477,7 +383,6 @@ impl InstallRegistry {
         out
     }
 
-    /// `listActiveKernelInstalls()`.
     pub fn list(&self) -> Vec<Value> {
         let mut v: Vec<(u64, Value)> = self
             .active
@@ -496,13 +401,11 @@ impl InstallRegistry {
                 )
             })
             .collect();
-        // Map insertion order.
         v.sort_by_key(|(t, _)| *t);
         v.into_iter().map(|(_, x)| x).collect()
     }
 }
 
-/// `baseFor(root, kernel)` resolved.
 fn cache_base(root: &std::path::Path, kernel: &str) -> PathBuf {
     let base = if kernel == "crag" {
         root.join("share/crag/kernels/v2")
@@ -512,9 +415,6 @@ fn cache_base(root: &std::path::Path, kernel: &str) -> PathBuf {
     vm2_crag::fsx::resolve(&base)
 }
 
-// ---------------------------------------------------------------------------- validation
-
-/// `validateKernelTargets(projectRoot, targets)` → `Err((status, code, error))`.
 pub fn validate_targets(
     lifecycle: &SlotLifecycle,
     targets: &Value,
@@ -602,7 +502,6 @@ fn placement_failure(
     None
 }
 
-/// `markRunning(record, boot, projectRoot)`.
 pub fn mark_running(record: &mut JsObject, boot: &Value, has_cred: bool, now: i64) {
     record.set("status", "running");
     let mut rt = record
@@ -641,9 +540,6 @@ pub fn mark_running(record: &mut JsObject, boot: &Value, has_cred: bool, now: i6
     record.remove("kernel_restart_pending");
 }
 
-// ---------------------------------------------------------------------------- installer
-
-/// Inputs of one `installKernelTargets` call.
 #[derive(Clone, Debug, Default)]
 pub struct InstallReq {
     pub targets: Value,
@@ -651,14 +547,12 @@ pub struct InstallReq {
     pub resume_id: Option<String>,
 }
 
-/// The installer: one per control plane.
 pub struct Installer {
     pub lifecycle: Arc<SlotLifecycle>,
     pub registry: Arc<InstallRegistry>,
     pub project_root: PathBuf,
 }
 
-/// Mutable state of one target's install (`let held, stopped, ...` in Node).
 struct Run {
     target: Value,
     id: String,
@@ -681,7 +575,6 @@ struct Run {
 }
 
 impl Run {
-    /// An empty run sharing the same phase / cancel cells (kept while the real one is lent out).
     fn placeholder(from: &Run) -> Run {
         Run {
             target: from.target.clone(),
@@ -704,7 +597,6 @@ impl Run {
             hot_reload: from.hot_reload,
         }
     }
-    /// A copy of the state (the cache reservation stays with the original).
     fn snapshot(&self) -> Run {
         Run::placeholder(self)
     }
@@ -721,7 +613,6 @@ impl Run {
     }
 }
 
-/// The outcome of `switchKernel`: a result object, or a thrown error code.
 type Switched = Result<Value, String>;
 
 impl Installer {
@@ -748,7 +639,6 @@ impl Installer {
         self.lifecycle.read_record(id).map(|r| to_value(&r))
     }
 
-    /// `installKernelTargets({ targets, preserveSelection, resumeId, ... })`.
     pub async fn install(self: &Arc<Self>, ops: Arc<dyn InstallOps>, req: InstallReq) -> Value {
         if let Err((status, code, error)) = validate_targets(&self.lifecycle, &req.targets) {
             let items: Vec<Value> = req
@@ -777,7 +667,6 @@ impl Installer {
             let t2 = target.clone();
             let resume = req.resume_id.clone();
             let preserve = req.preserve_selection;
-            // `withVmLock(file, ...)`: the slot's serial queue.
             let r = self
                 .lifecycle
                 .exec
@@ -866,7 +755,6 @@ impl Installer {
                 failure(&target, &phase, &msg, run.stopped)
             }
         };
-        // finally
         {
             let mut m = self.registry.active.lock();
             if m.get(&id).is_some_and(|a| Arc::ptr_eq(a, &active)) {
@@ -903,7 +791,6 @@ impl Installer {
                         .and_then(JsValue::as_str)
                         == Some(opid.as_str());
                     if !same {
-                        // `return` without a value: Node still writes the record.
                         return Patch::Mutated;
                     }
                     if let Some(JsValue::Object(mut op)) = r.get("kernel_operation").cloned() {
@@ -937,7 +824,6 @@ impl Installer {
         result
     }
 
-    /// The `try` block of the per-target closure. `Err(code)` = thrown.
     async fn body(
         &self,
         ops: &Arc<dyn InstallOps>,
@@ -1080,8 +966,7 @@ impl Installer {
             }
         }
 
-        // The switch owns the run state while it executes (inside the admission wrapper) and
-        // hands it back for the `finally` bookkeeping.
+        // Move run state into the admission closure and reclaim it for `finally` bookkeeping.
         let taken = std::mem::replace(run, Run::placeholder(run));
         let cell = Arc::new(tokio::sync::Mutex::new(taken));
         let cell2 = cell.clone();
@@ -1143,7 +1028,6 @@ impl Installer {
         Ok(failure(&target, &code, &msg, run.stopped))
     }
 
-    /// `run()`: `switchKernel()` plus the CRAG rollback of a failed switch.
     #[allow(clippy::too_many_arguments)]
     async fn run_switch(
         &self,
@@ -1215,7 +1099,6 @@ impl Installer {
         ops.reset_health(rid);
     }
 
-    /// `switchKernel()`.
     #[allow(clippy::too_many_arguments)]
     async fn switch_kernel(
         &self,
@@ -1531,8 +1414,7 @@ impl Installer {
                             run.stopped,
                         ));
                     };
-                    // Replacing the preinstalled CRAG package can replace its trust key.
-                    // Revoke the old permit while that verified package is still present.
+                    // Replacing the preinstalled CRAG package can replace its trust key; revoke the old permit first.
                     run.set_phase("crag_subscription_release_failed");
                     if let Some(fut) = ops.release_stopped_binding(&selected) {
                         match fut.await {
@@ -1791,7 +1673,6 @@ fn current_product(ops: &dyn InstallOps, desired: &Value, kernel: &str) -> Value
         .unwrap_or(Value::Null)
 }
 
-/// `checkPin(entry, stopped)`.
 fn check_pin(target: &Value, entry: &Value, stopped: bool) -> Option<Value> {
     if let Some(tag) = target.get("expected_tag").filter(|v| truthy(Some(v))) {
         if entry.get("release_tag") != Some(tag) {
@@ -1816,9 +1697,6 @@ fn check_pin(target: &Value, entry: &Value, stopped: bool) -> Option<Value> {
     None
 }
 
-/// The journal written before the switch (kernel-install.mjs:587-605): vm2-slot's
-/// `begin_journal` (the same journal `resume_decision` reads), after Node's
-/// `migrateScheduleRecord`.
 fn begin_journal_node(
     record: &mut JsObject,
     operation_id: &str,
@@ -1855,7 +1733,6 @@ mod tests {
         assert!(!reg.cache_installing(root, "cli-node"));
         assert!(reg.cache_installing(root, "crag"));
 
-        // Dropping without explicit release() also clears the holder.
         drop(other);
         assert!(!reg.cache_installing(root, "crag"));
     }

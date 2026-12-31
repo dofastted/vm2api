@@ -1,9 +1,4 @@
-//! Streams to Unix sockets on a node (`ssh-link.mjs:162-430`): the SSH `direct-streamlocal`
-//! channel first; sshd builds that refuse it fall back to an exec channel bridging the socket
-//! with a tool the node has (`docker system dial-stdio` for the Docker socket, else socat,
-//! else `nc -N -U`). The working transport is remembered per connection, purpose and path.
-//! Exec bridges hold one SSH session each, so they are rationed per connection (sshd's
-//! MaxSessions is 10): at most 6 bridges, long-lived ones (relays) at most 5, 6 waiters, 10 s.
+//! Exec bridges hold one SSH session each, so they are rationed below sshd's MaxSessions (10).
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -32,7 +27,6 @@ const BRIDGE_WAIT_CODES: [&str; 4] = [
     "bridge_link_closed",
 ];
 
-/// RFC 4254 §5.1 names (`openFailureReason`).
 pub fn open_failure_reason_code(code: u32) -> Option<&'static str> {
     match code {
         1 => Some("ADMINISTRATIVELY_PROHIBITED"),
@@ -43,7 +37,6 @@ pub fn open_failure_reason_code(code: u32) -> Option<&'static str> {
     }
 }
 
-/// `forwardOutStreamLocal(client, socketPath)`.
 pub async fn forward_out_stream_local(
     s: &dyn SshSession,
     socket_path: &str,
@@ -58,7 +51,6 @@ pub async fn forward_out_stream_local(
     })
 }
 
-/// `forwardOut(client, host, port)` (jump hosts).
 pub async fn forward_out(s: &dyn SshSession, host: &str, port: u16) -> ClusterResult<BoxIo> {
     s.direct_tcpip(host, port).await.map_err(|e| {
         ClusterError::new(
@@ -69,7 +61,6 @@ pub async fn forward_out(s: &dyn SshSession, host: &str, port: u16) -> ClusterRe
     })
 }
 
-/// Which bridge tool carries a socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Streamlocal,
@@ -87,7 +78,6 @@ impl Transport {
             Transport::Nc => "nc",
         }
     }
-    /// The exec command of a bridge (`execUnixStream`).
     pub fn command(self, socket_path: &str) -> String {
         let q = shell_quote(socket_path);
         match self {
@@ -98,7 +88,6 @@ impl Transport {
     }
 }
 
-/// `probeBridgeTools` answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BridgeTools {
     pub docker: bool,
@@ -108,7 +97,6 @@ pub struct BridgeTools {
 
 pub const PROBE_TOOLS_COMMAND: &str = "command -v docker socat nc 2>/dev/null; if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -e \" -N\"; then echo nc-N; fi";
 
-/// `has(n)`: a line equal to `n` or ending in `/n`.
 pub fn parse_bridge_tools(out: &str) -> BridgeTools {
     let has = |n: &str| {
         out.split('\n')
@@ -120,9 +108,6 @@ pub fn parse_bridge_tools(out: &str) -> BridgeTools {
         nc: has("nc-N"),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bridge slots
 
 struct Waiter {
     id: u64,
@@ -145,8 +130,6 @@ impl SlotState {
     }
 }
 
-/// Per-connection bridge bookkeeping (`bridgeSlots`, `unixTransport`, `bridgeTools`).
-/// A new connection gets a new `Bridges` (Node: fresh `Client` per connect).
 #[derive(Default)]
 pub struct Bridges {
     slots: Arc<Mutex<SlotState>>,
@@ -154,7 +137,6 @@ pub struct Bridges {
     tools: tokio::sync::Mutex<Option<BridgeTools>>,
 }
 
-/// A held bridge slot; released on drop (Node: on the channel's `close`).
 pub struct SlotGuard {
     slots: Option<Arc<Mutex<SlotState>>>,
     long: bool,
@@ -220,20 +202,17 @@ impl Bridges {
         Self::default()
     }
 
-    /// Fail every waiter: the connection is gone (`onClose`).
     pub fn close(&self) {
         let mut st = self.slots.lock();
         st.closed = true;
         st.waiters.clear(); // dropping the senders fails the receivers with `bridge_link_closed`
     }
 
-    /// `(active, long, waiters)` for tests and the health view.
     pub fn usage(&self) -> (usize, usize, usize) {
         let st = self.slots.lock();
         (st.active, st.long, st.waiters.len())
     }
 
-    /// `acquireBridgeSlot(client, { long, deadlineAt })`.
     pub async fn acquire(&self, long: bool, deadline: Instant) -> ClusterResult<SlotGuard> {
         let (id, rx) = {
             let mut st = self.slots.lock();
@@ -278,7 +257,6 @@ impl Bridges {
             .copied()
     }
 
-    /// `probeBridgeTools(client)`: one answer per connection; a failed probe is asked again.
     pub async fn probe_tools(&self, s: &dyn SshSession) -> BridgeTools {
         let mut g = self.tools.lock().await;
         if let Some(t) = *g {
@@ -299,7 +277,6 @@ fn link_closed() -> ClusterError {
     ClusterError::new(503, "bridge_link_closed", "SSH 连接已断开，桥接请求已取消")
 }
 
-/// Options of `connectUnixSocket`.
 #[derive(Clone, Copy, Debug)]
 pub struct UnixOpts {
     pub docker: bool,
@@ -317,7 +294,6 @@ impl Default for UnixOpts {
     }
 }
 
-/// `connectUnixSocket(client, socketPath, { docker, long, waitMs })`.
 pub async fn connect_unix_socket(
     s: &dyn SshSession,
     b: &Bridges,
@@ -376,7 +352,6 @@ pub async fn connect_unix_socket(
     Err(err)
 }
 
-/// An exec bridge's stream; holds the bridge slot until dropped.
 struct Bridged {
     io: BoxIo,
     _slot: SlotGuard,

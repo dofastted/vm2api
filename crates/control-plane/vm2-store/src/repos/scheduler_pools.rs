@@ -1,15 +1,3 @@
-//! Scheduler center: `scheduler_pools`, `scheduler_pool_members`, `api_key_pool_bindings`
-//! (+ `api_keys.default_pool_id` / `pool_binding_mode`), `scheduler_sticky_bindings`,
-//! `scheduler_node_penalties`, and the leader-only legacy backfill.
-//! Port of `src/lib/db/repos/scheduler-pools-repo.mjs` (the SQLite-dialect statements as
-//! translated by `pg/sql-compat.mjs`, plus the `*PgAsync` loaders).
-//!
-//! Node ran the multi-statement writes (`setMembers`, `forceRemove`, `setKeyBindings`,
-//! `bootstrapSchedulerPools`) through the synchronous worker's single transaction; here each is
-//! one explicit transaction. `update` read the row and wrote it back without a lock; here the
-//! read is `SELECT … FOR UPDATE` in the same transaction so two concurrent patches cannot lose
-//! each other's fields.
-
 use super::{Committed, committed, committed_if};
 use crate::Store;
 use crate::error::{Result, StoreError};
@@ -32,7 +20,6 @@ pub const DEFAULT_POOL_ROLE: &str = "standard";
 pub const DEFAULT_PROMPT_MASK_MODE: &str = "inherit";
 pub const DEFAULT_THINKING_SIGNATURE_REPLACE_MODE: &str = "inherit";
 
-/// `normalizePromptMaskMode` (`on` | `off` | `inherit`, default `inherit`).
 pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
     let s = match raw {
         None | Some(Value::Null) => String::new(),
@@ -44,7 +31,6 @@ pub fn normalize_prompt_mask_mode(raw: Option<&Value>) -> String {
     }
 }
 
-/// Normalize pool-level zero-inject thinking signature replacement mode (`on` | `off` | `inherit`).
 pub fn normalize_thinking_signature_replace_mode(raw: Option<&Value>) -> String {
     let s = match raw {
         None | Some(Value::Null) => String::new(),
@@ -56,7 +42,6 @@ pub fn normalize_thinking_signature_replace_mode(raw: Option<&Value>) -> String 
     }
 }
 
-/// `normalizePromptMaskOverride` (`on` | `off` | `None`).
 pub fn normalize_prompt_mask_override(raw: Option<&Value>) -> Option<String> {
     let s = match raw {
         None | Some(Value::Null) => return None,
@@ -68,8 +53,6 @@ pub fn normalize_prompt_mask_override(raw: Option<&Value>) -> Option<String> {
     }
 }
 
-/// PG 037 `scheduler_pools.claude_client_policy` CHECK constraint validation
-/// (`NULL` follows the panel default).
 pub fn normalize_claude_client_policy(raw: Option<&Value>) -> Result<Option<String>> {
     let Some(v) = raw else {
         return Ok(None);
@@ -91,7 +74,6 @@ pub fn normalize_claude_client_policy(raw: Option<&Value>) -> Result<Option<Stri
     }
 }
 
-/// `normalizeProviderScope`.
 pub fn normalize_provider_scope(scope: Option<&Value>) -> String {
     let raw = match scope {
         None | Some(Value::Null) => DEFAULT_PROVIDER_SCOPE.to_string(),
@@ -107,13 +89,11 @@ pub fn normalize_provider_scope(scope: Option<&Value>) -> String {
     }
 }
 
-/// `isPromptLockedProvider`.
 pub fn is_prompt_locked_provider(scope: &str) -> bool {
     let s = normalize_provider_scope(Some(&Value::String(scope.to_string())));
     s == "openai" || s == "google"
 }
 
-/// `defaultSystemPromptModeForProvider`.
 pub fn default_system_prompt_mode_for_provider(scope: &str) -> &'static str {
     if is_prompt_locked_provider(scope) {
         "passthrough"
@@ -141,7 +121,6 @@ fn replace_runs(s: &str, keep: impl Fn(char) -> bool) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// `slugifyPoolName(name, fallbackId)`.
 pub fn slugify_pool_name(name: &str, fallback_id: &str) -> String {
     let base = replace_runs(&js_trim(name).to_lowercase(), |c| {
         c.is_ascii_lowercase() || c.is_ascii_digit()
@@ -168,7 +147,6 @@ fn assert_prompt_policy(provider_scope: &str, mode: &str) -> Result<()> {
     Ok(())
 }
 
-/// `parseJsonArray`.
 pub fn parse_json_array(raw: Option<&str>) -> Vec<Value> {
     let Some(raw) = raw else { return Vec::new() };
     if js_trim(raw).is_empty() {
@@ -180,7 +158,6 @@ pub fn parse_json_array(raw: Option<&str>) -> Vec<Value> {
     }
 }
 
-/// `encodeJsonStringArray(values, jsonFallback)`.
 fn encode_json_string_array(values: Option<&Value>, fallback: Option<&Value>) -> String {
     if let Some(Value::Array(a)) = values {
         let strs: Vec<Value> = a.iter().map(|t| Value::String(to_js_string(t))).collect();
@@ -192,7 +169,6 @@ fn encode_json_string_array(values: Option<&Value>, fallback: Option<&Value>) ->
     "[]".to_string()
 }
 
-/// `normalizeNullableIdleFirstWindow`.
 fn normalize_idle_first_window(raw: Option<&Value>) -> Option<f64> {
     match raw {
         None | Some(Value::Null) => None,
@@ -505,7 +481,6 @@ impl NodePenalty {
     }
 }
 
-/// One row of PG 034 `scheduler_credential_health_states` (`listCredentialHealthStatesPgAsync`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialHealthState {
     pub node_key: String,
@@ -564,7 +539,6 @@ impl CredentialHealthState {
     }
 }
 
-/// Filter of `queryStickyBindings` / `deleteStickyBindings` (`nowMs` defaults to the clock).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct StickyFilter {
@@ -589,7 +563,6 @@ fn nonempty(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| !s.is_empty())
 }
 
-/// Result of [`SchedulerPoolsRepo::bootstrap`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapReport {
     pub skipped: bool,
@@ -609,7 +582,6 @@ const BOUND_KEY_SUMMARY_SELECT: &str = "SELECT b.api_key_id, b.pool_id, b.is_def
 const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
 const POOL_TABLES: &[&str] = &["scheduler_pools", "scheduler_pool_members"];
 
-/// `mapConstraint(error, { op })`.
 fn map_constraint(e: StoreError, op_remove: bool) -> StoreError {
     let detail = e.constraint_detail().to_lowercase();
     if e.is_unique_violation() {
@@ -652,8 +624,7 @@ async fn lock_standard_key(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Re
     Ok(())
 }
 
-/// The caller holds the pool row FOR UPDATE so a concurrent binding cannot appear
-/// between the reference check and deletion (including the legacy VM pool mirror).
+/// Caller must hold pool row `FOR UPDATE` to prevent concurrent binding races.
 pub async fn check_image_pool_delete(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Result<()> {
     if tx.query_opt("SELECT 1 FROM api_keys k WHERE to_jsonb(k)->>'key_mode'='image_only' AND (k.default_pool_id=$1 OR k.vm_pool_id=$1 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id=k.id AND b.pool_id=$1)) LIMIT 1", &[&id]).await?.is_some() {
         return Err(image_binding_conflict());
@@ -680,7 +651,6 @@ pub(super) async fn replace_bindings(
     Ok(())
 }
 
-/// `/^pool_[a-f0-9]{8}$/`: a legacy vm_pools id mirrored into `api_keys.vm_pool_id`.
 fn legacy_pool_id(pid: Option<&str>) -> Option<String> {
     let p = pid?;
     let hex = p.strip_prefix("pool_")?;
@@ -736,10 +706,7 @@ impl SchedulerPoolsRepo {
         Self { store }
     }
 
-    // ------------------------------------------------------------------ pools
-
-    /// An inherited value on a mixed pool has no single owner after migration.
-    /// A conditional update keeps explicit edits, including concurrent ones.
+    /// Conditional update preserves explicit and concurrent edits.
     pub async fn freeze_mixed_defaults(&self, defaults: &Value) -> Result<u64> {
         let Some(strategy) = defaults["strategy"].as_str() else {
             return Ok(0);
@@ -752,7 +719,6 @@ impl SchedulerPoolsRepo {
         Ok(count)
     }
 
-    /// `listSchedulerPoolsPgAsync` / `list()`.
     pub async fn list(&self) -> Result<Vec<SchedulerPool>> {
         let c = self.store.db().heavy().await?;
         let pools = c
@@ -803,7 +769,6 @@ impl SchedulerPoolsRepo {
         Self::get_on(&**c, id).await
     }
 
-    /// `insert(input)` (loose JS input object).
     pub async fn insert(
         &self,
         input: &Map<String, Value>,
@@ -922,7 +887,6 @@ impl SchedulerPoolsRepo {
         Ok(committed(self.get(&id).await?, &["scheduler_pools"]))
     }
 
-    /// `update(id, patch)`: read under `FOR UPDATE`, merge like Node, write, bump `config_version`.
     pub async fn update(
         &self,
         id: &str,
@@ -947,7 +911,6 @@ impl SchedulerPoolsRepo {
         } else {
             ex.provider_scope.clone()
         };
-        // `patch.x !== undefined ? String(patch.x) : existing.x` (String(null) is "null").
         let s_def = |k: &str, cur: &str| -> String {
             match p.get(k) {
                 Some(v) => to_js_string(v),
@@ -1101,7 +1064,6 @@ impl SchedulerPoolsRepo {
         Ok(committed(out, &["scheduler_pools"]))
     }
 
-    /// Update PG 037 `scheduler_pools.claude_client_policy` (`None` inherits the panel default).
     pub async fn set_client_policy(
         &self,
         id: &str,
@@ -1124,7 +1086,6 @@ impl SchedulerPoolsRepo {
         Ok(committed(self.get(id).await?, &["scheduler_pools"]))
     }
 
-    /// `remove(id)` (FK RESTRICT on bindings → `scheduler_pool_in_use`).
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
@@ -1148,7 +1109,6 @@ impl SchedulerPoolsRepo {
         Ok(rows.iter().map(PoolMember::from_row).collect())
     }
 
-    /// `setMembers(poolId, members)`: replace membership and bump the pool version atomically.
     pub async fn set_members(
         &self,
         pool_id: &str,
@@ -1212,8 +1172,6 @@ impl SchedulerPoolsRepo {
         tx.commit().await?;
         Ok(committed(out, POOL_TABLES))
     }
-
-    // ------------------------------------------------------------------ key bindings
 
     async fn bindings(&self, sql: &str, arg: Option<&str>) -> Result<Vec<KeyPoolBinding>> {
         let c = self.store.db().hot().await?;
@@ -1286,7 +1244,6 @@ impl SchedulerPoolsRepo {
     }
 
     pub async fn count_bound_keys(&self, pool_id: &str) -> Result<i64> {
-        // Older keys can reference a pool directly without a binding row.
         self.count(
             "SELECT COUNT(DISTINCT k.id) AS n FROM api_keys k \
              WHERE k.deleted_at IS NULL \
@@ -1328,8 +1285,7 @@ impl SchedulerPoolsRepo {
         Ok(committed_if(n, n > 0, &["api_key_pool_bindings"]))
     }
 
-    /// Apply only the requested delta under the key lock. Replacing a previously
-    /// read list can resurrect a binding removed by a concurrent editor.
+    /// Apply delta under key lock; replacing a stale list would resurrect concurrently removed bindings.
     pub async fn change_resource_binding(
         &self,
         key: &str,
@@ -1368,8 +1324,7 @@ impl SchedulerPoolsRepo {
         ))
     }
 
-    /// The single-pool panel edit must not replace a stale snapshot of the other bindings.
-    /// Serialize with deletion before locking the key, then update its legacy mirror in this tx.
+    /// Serialize with pool deletion before locking key, then update legacy mirror in-tx.
     pub async fn change_legacy_binding(
         &self,
         key: &str,
@@ -1456,7 +1411,6 @@ impl SchedulerPoolsRepo {
         ))
     }
 
-    /// `forceRemove(id, { migrateToPoolId })` — forced pool deletion / migration.
     pub async fn force_remove(
         &self,
         id: &str,
@@ -1465,7 +1419,6 @@ impl SchedulerPoolsRepo {
         self.remove_with_options(id, true, migrate_to).await
     }
 
-    /// Recheck references under the pool and key locks to close the gap after the panel preflight.
     pub async fn remove_with_options(
         &self,
         id: &str,
@@ -1497,15 +1450,13 @@ impl SchedulerPoolsRepo {
         loop {
             attempt += 1;
             let tx = conn.transaction().await?;
-            // Level 1: Acquire sorted `vm2api:vm_pool_ref` advisory locks BEFORE any `api_keys`
-            // or `api_key_pool_bindings` row lock so concurrent `bind`/`unbind`/`PATCH` can never
-            // invert lock order with pool removal.
+            // Level 1: Acquire sorted `vm_pool_ref` advisory locks BEFORE `api_keys`/`bindings` row locks.
             self.store
                 .api_keys()
                 .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
                 .await?;
 
-            // VM pool PATCH locks its legacy row before updating the scheduler mirror.
+            // Match VM pool PATCH lock order: legacy `vm_pools` row before scheduler mirror.
             tx.query_opt("SELECT id FROM vm_pools WHERE id=$1 FOR UPDATE", &[&id])
                 .await?;
             let locked = tx
@@ -1528,8 +1479,6 @@ impl SchedulerPoolsRepo {
                 }
             }
 
-            // Collect EVERY affected `api_key_id` (bindings OR legacy/default column pointers)
-            // in deterministic sorted order, then acquire Level-2 `api_keys FOR UPDATE` locks!
             let affected_rows = tx
                 .query(
                     "SELECT DISTINCT api_key_id FROM ( \
@@ -1553,8 +1502,7 @@ impl SchedulerPoolsRepo {
             }
             check_image_pool_delete(&tx, id).await?;
             if !affected_key_ids.is_empty() {
-                // Level 2: Lock ALL affected `api_keys` rows in sorted `id ASC` order BEFORE
-                // touching `api_key_pool_bindings` or `api_keys`!
+                // Level 2: Lock all affected `api_keys` in sorted `id ASC` order before mutating bindings/keys.
                 let _ = tx
                     .query(
                         "SELECT id FROM api_keys WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE",
@@ -1563,9 +1511,6 @@ impl SchedulerPoolsRepo {
                     .await?;
             }
 
-            // P1-7 (N3): Under Level-1 pool lock + Level-2 `api_keys FOR UPDATE`, enforce
-            // ordinary (`!force && target.is_none()`) deletion conflict check across BOTH
-            // `api_key_pool_bindings` AND direct `vm_pool_id`/`default_pool_id` references!
             if !force && target.is_none() {
                 let ref_row = tx
                     .query_one(
@@ -1594,8 +1539,7 @@ impl SchedulerPoolsRepo {
                 }
             }
 
-            // Check if any affected key has another binding that will be promoted to default/vm_pool_id
-            // and isn't yet in Level-1 `pre_locked_pools`; if so, rollback and retry in sorted order!
+            // If promoting another binding whose pool wasn't pre-locked at Level 1, retry with sorted locks.
             if target.is_none() && !affected_key_ids.is_empty() {
                 let other_pools = tx
                     .query(
@@ -1625,8 +1569,7 @@ impl SchedulerPoolsRepo {
                 }
             }
 
-            // Migration is a new grant. Scoped keys lose only the source binding and must
-            // never enter the legacy migration or default promotion below.
+            // Migration is a new grant; scoped keys lose only the source binding.
             tx.execute(
                 "UPDATE api_keys k SET default_pool_id = NULL WHERE default_pool_id = $1 \
                  AND to_jsonb(k)->>'access_mode' IS NOT NULL",
@@ -1661,9 +1604,6 @@ impl SchedulerPoolsRepo {
                         tx.execute(promote, &[&b.api_key_id, t]).await?;
                         tx.execute(UPDATE_KEY_DEFAULT_AND_VM_POOL, &[t, &legacy, &b.api_key_id])
                             .await?;
-                        // P1-8 (N4): If a Gemini key explicitly bound to `id` also had legacy
-                        // `vm_pool_id = id`, clear the dangling pointer to the deleted source pool
-                        // while leaving any unrelated Gemini `vm_pool_id` untouched.
                         tx.execute(
                             "UPDATE api_keys SET vm_pool_id = NULL \
                              WHERE id = $1 AND LOWER(TRIM(COALESCE(group_type, ''))) = 'gemini' AND vm_pool_id = $2",
@@ -1678,14 +1618,7 @@ impl SchedulerPoolsRepo {
                     &[&id],
                 )
                 .await?;
-                // P1-8 (N4): Migrate any locked key pointing directly to `id` via `default_pool_id`
-                // or legacy `vm_pool_id` — respecting `group_type`!
-                // - Non-Gemini keys with legacy `vm_pool_id = id` only (no explicit binding)
-                //   materialize `(kid, t, is_default=1)` and set `default_pool_id = t` BEFORE
-                //   updating/clearing `vm_pool_id`.
-                // - Gemini keys (`group_type = 'gemini'`) ignore legacy `vm_pool_id` fallback in
-                //   both `bootstrap` and `auth/pg.rs`: NEVER promote a legacy-only Gemini key to
-                //   a spurious scheduler binding on `t`, and clear dangling `vm_pool_id = id`!
+                // Gemini keys ignore legacy `vm_pool_id` fallback; never promote them to a target binding, only clear dangling `vm_pool_id`.
                 for kid in &affected_key_ids {
                     if updated_keys.contains(kid) {
                         continue;
@@ -1794,7 +1727,6 @@ impl SchedulerPoolsRepo {
                     .await?;
                     updated_keys.insert(b.api_key_id.clone());
                 }
-                // Clear any remaining legacy/default column references to `id` on locked keys.
                 for kid in &affected_key_ids {
                     if !updated_keys.contains(kid) {
                         tx.execute(
@@ -1822,7 +1754,7 @@ impl SchedulerPoolsRepo {
                 .execute("DELETE FROM scheduler_pools WHERE id = $1", &[&id])
                 .await
                 .map_err(|e| map_constraint(e.into(), true))?;
-            // A key writer could otherwise find the legacy mirror after the advisory lock drops.
+            // Delete legacy mirror before advisory lock drops so key writers cannot observe it.
             tx.execute("DELETE FROM vm_pools WHERE id = $1", &[&id])
                 .await?;
             tx.commit().await?;
@@ -1840,8 +1772,6 @@ impl SchedulerPoolsRepo {
             ));
         }
     }
-
-    // ------------------------------------------------------------------ sticky bindings
 
     fn sticky_clauses(f: &StickyFilter, params: &mut Vec<String>, with_node: bool) -> Vec<String> {
         let mut clauses = Vec::new();
@@ -1889,7 +1819,6 @@ impl SchedulerPoolsRepo {
         clauses
     }
 
-    /// `queryStickyBindings(filter)`: newest first, capped at 1–2000 (default 500).
     pub async fn query_sticky_bindings(&self, f: &StickyFilter) -> Result<Vec<StickyBinding>> {
         let now = f.now_ms.unwrap_or_else(|| self.store.now_ms());
         let mut text: Vec<String> = Vec::new();
@@ -1899,7 +1828,6 @@ impl SchedulerPoolsRepo {
         }
         let offset = usize::from(!f.include_expired);
         let mut rest = Self::sticky_clauses(f, &mut text, false);
-        // Renumber the text placeholders after the optional `$1` (now).
         if offset == 1 {
             for c in rest.iter_mut() {
                 *c = renumber(c, 1);
@@ -1945,8 +1873,7 @@ impl SchedulerPoolsRepo {
         let now = now_ms.unwrap_or_else(|| self.store.now_ms());
         let c = self.store.db().write().await?;
         let mut total = 0;
-        // Commit each batch separately. Skip renewals and competing cleaners, and use
-        // the locked rows' ctids only within the statement that selected them.
+        // Commit per batch; `SKIP LOCKED` ctids are valid only within the same statement.
         for _ in 0..MAX_BATCHES {
             let deleted = c
                 .execute(
@@ -1966,8 +1893,6 @@ impl SchedulerPoolsRepo {
         }
         Ok(total)
     }
-
-    // ------------------------------------------------------------------ node penalties
 
     pub async fn list_active_node_penalties(
         &self,
@@ -2039,9 +1964,6 @@ impl SchedulerPoolsRepo {
         Ok(deleted)
     }
 
-    // ------------------------------------------------------------------ credential health states (PG 034)
-
-    /// `listCredentialHealthStatesPgAsync(pgPool, nowMs)` (PG 034).
     pub async fn list_credential_health_states(
         &self,
         now_ms: Option<i64>,
@@ -2061,10 +1983,6 @@ impl SchedulerPoolsRepo {
         Ok(rows.iter().map(CredentialHealthState::from_row).collect())
     }
 
-    // ------------------------------------------------------------------ bootstrap
-
-    /// `bootstrapSchedulerPools({ isStandby })`: idempotent leader-only backfill from `vm_pools`,
-    /// `vm_pool_members` and `api_keys.vm_pool_id` (fork: Gemini members are not mirrored).
     pub async fn bootstrap(&self, is_standby: bool) -> Result<Committed<BootstrapReport>> {
         if is_standby {
             return Ok(Committed::new(
@@ -2240,7 +2158,6 @@ impl SchedulerPoolsRepo {
     }
 }
 
-/// Shift every `$n` placeholder in `sql` by `by`.
 fn renumber(sql: &str, by: usize) -> String {
     let mut out = String::with_capacity(sql.len() + 4);
     let b = sql.as_bytes();
@@ -2266,7 +2183,6 @@ fn renumber(sql: &str, by: usize) -> String {
     out
 }
 
-/// `allocateUniqueLower(base, existingLowerSet, disambiguator)`.
 fn allocate_unique_lower(base: &str, used: &mut HashSet<String>, disambiguator: &str) -> String {
     if used.insert(base.to_lowercase()) {
         return base.to_string();

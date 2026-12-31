@@ -1,9 +1,3 @@
-//! Signed CRAG tokens, verified exactly as `vm/crag-license.mjs` does:
-//! `CRAGL1` device registration (:310), `CRAGU1` installation grant (:916), `CRAGH1`/`CRAGH2`
-//! host entitlement (:594-650) and `CRAGS1` slot permit (:815-871), with the strict subscription
-//! JSON reader (`subscriptionJson`, :478-546), `decodeLicenseBytes`, `calendarExpiry` and the
-//! X25519 / HKDF / AES-256-GCM key unwrap (:364).
-
 use crate::js;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 pub use ed25519_dalek::VerifyingKey;
@@ -18,7 +12,6 @@ const UNIVERSAL_DOMAIN: &[u8] = b"CRAG-UNIVERSAL-LICENSE-V1\0";
 const UNIVERSAL_WRAP: &[u8] = b"CRAG-UNIVERSAL-WRAP-V1\0";
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 
-/// `MESSAGES`.
 pub fn message(code: &str) -> &'static str {
     match code {
         "license_required" => "Activate a CRAG registration code for this VM before using CRAG.",
@@ -59,7 +52,6 @@ pub fn message(code: &str) -> &'static str {
     }
 }
 
-/// Codes `MESSAGES` knows (`new CragLicenseError(code)` keeps only these).
 pub fn known_code(code: &str) -> bool {
     matches!(
         code,
@@ -82,7 +74,6 @@ pub fn known_code(code: &str) -> bool {
     )
 }
 
-/// `STATES`.
 pub fn state_of(code: &str) -> Option<&'static str> {
     Some(match code {
         "license_required" => "unlicensed",
@@ -97,7 +88,6 @@ pub fn state_of(code: &str) -> Option<&'static str> {
     })
 }
 
-/// `CragLicenseError`: unknown codes become `license_invalid`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LicenseError {
     pub code: String,
@@ -144,20 +134,17 @@ pub fn sha_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// `hex(value)`: 64 lower-case hex.
 pub fn is_hex64(v: &str) -> bool {
     v.len() == 64
         && v.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `text(value)`: 1..512 UTF-16 units, no NUL.
 pub fn is_text(v: &str) -> bool {
     let n = v.encode_utf16().count();
     n > 0 && n <= 512 && !v.contains('\0')
 }
 
-/// `decodeLicenseBytes(value, length)`.
 pub fn decode_license_bytes(value: &str, length: Option<usize>) -> LResult<Vec<u8>> {
     if value.is_empty()
         || !value
@@ -182,8 +169,6 @@ fn verify_sig(public_key: &VerifyingKey, domain: &[u8], raw: &[u8], sig_b64: &st
         .verify(&msg, &sig)
         .map_err(|_| LicenseError::invalid())
 }
-
-// ------------------------------------------------------------------ civil time (UTC)
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -213,8 +198,6 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)
 }
 
-/// `calendarExpiry(issued, term)`: same day-of-month `term` months later, clamped to the
-/// month's last day, same time of day.
 pub fn calendar_expiry(issued: i64, term: &str) -> Option<i64> {
     let months = match term {
         "1m" => 1,
@@ -232,10 +215,6 @@ pub fn calendar_expiry(issued: i64, term: &str) -> Option<i64> {
     Some(days_from_civil(ny, nm, nd) * 86_400 + secs)
 }
 
-// ------------------------------------------------------------------ strict subscription JSON
-
-/// A value of `subscriptionJson`: objects, arrays (depth 1 only), strings, unsigned integers
-/// (above 2^53-1 Node yields a BigInt — kept here as `big = true`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SJson {
     Obj(Vec<(String, SJson)>),
@@ -272,9 +251,8 @@ impl SJson {
     }
 }
 
-/// `subscriptionJson(raw, maxArrayLength)`.
 pub fn subscription_json(raw: &[u8], max_array: usize) -> LResult<SJson> {
-    // TextDecoder({ fatal: true, ignoreBOM: true }): a BOM stays and then fails the parse.
+    // Keep any leading BOM so the strict parser rejects it.
     let source = std::str::from_utf8(raw).map_err(|_| LicenseError::invalid())?;
     let chars: Vec<char> = source.chars().collect();
     let mut p = Parser {
@@ -386,8 +364,6 @@ impl Parser<'_> {
                         self.o += 1;
                     } else if c == '"' {
                         let lit: String = self.s[start..self.o.min(self.s.len())].iter().collect();
-                        // JSON.parse of the literal, then `Buffer.from(s).toString() === s`
-                        // (serde rejects lone surrogates, which is exactly that check).
                         return match serde_json::from_str::<String>(&lit) {
                             Ok(s) => Ok(SJson::Str(s)),
                             Err(_) => fail(),
@@ -397,7 +373,6 @@ impl Parser<'_> {
                 fail()
             }
             _ => {
-                // /(?:0|[1-9][0-9]{0,18})/y
                 let mut end = self.o;
                 match self.peek() {
                     Some('0') => end += 1,
@@ -423,7 +398,6 @@ impl Parser<'_> {
     }
 }
 
-/// `subscriptionInteger(value, min, max)`.
 fn sub_int(v: Option<&SJson>, min: u64, max: u64) -> LResult<u64> {
     match v {
         Some(SJson::Int(n)) if *n >= min && *n <= max => Ok(*n),
@@ -431,7 +405,6 @@ fn sub_int(v: Option<&SJson>, min: u64, max: u64) -> LResult<u64> {
     }
 }
 
-/// `authenticateSubscription(code, prefix, publicKey)`.
 pub fn authenticate_subscription(code: &str, prefix: &str, key: &VerifyingKey) -> LResult<SJson> {
     let max = if prefix == "CRAGH2" {
         MAX_CRAG_HOST_ENTITLEMENT_BYTES
@@ -470,7 +443,6 @@ impl SlotLimit {
             SlotLimit::Count(n) => Value::from(n),
         }
     }
-    /// `Math.min(limit === 'unlimited' ? 10000 : limit, 10000)`.
     pub fn h2_cap(self) -> u64 {
         match self {
             SlotLimit::Unlimited => 10_000,
@@ -485,7 +457,6 @@ pub struct RosterEntry {
     pub permit_sha256: String,
 }
 
-/// Verified `CRAGH1` / `CRAGH2` claims. Integers above 2^53-1 are BigInts in Node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostClaims {
     pub version: u64,
@@ -495,11 +466,9 @@ pub struct HostClaims {
     pub issued_at: u64,
     pub expires_at: u64,
     pub slot_limit: SlotLimit,
-    /// `Some` for CRAGH2.
     pub roster: Option<Vec<RosterEntry>>,
 }
 
-/// A Node `Number` (not a BigInt) equal to a JSON value from the Authority.
 pub fn int_eq_json(n: u64, v: Option<&Value>) -> bool {
     if n > MAX_SAFE {
         return false;
@@ -522,7 +491,6 @@ impl HostClaims {
     }
 }
 
-/// `hostEntitlement(code, hostId, publicKey)`.
 pub fn host_entitlement(code: &str, host_id: &str, key: &VerifyingKey) -> LResult<HostClaims> {
     let roster_required = code.starts_with("CRAGH2.");
     let claims =
@@ -599,7 +567,6 @@ pub fn host_entitlement(code: &str, host_id: &str, key: &VerifyingKey) -> LResul
     })
 }
 
-/// `hostTimeError(claims)`.
 pub fn host_time_error(claims: &HostClaims, now_s: i64) -> Option<&'static str> {
     let now = now_s.max(0) as u64;
     if now_s < 0 || now < claims.issued_at {
@@ -611,7 +578,6 @@ pub fn host_time_error(claims: &HostClaims, now_s: i64) -> Option<&'static str> 
     None
 }
 
-/// `verifyCragHostEntitlement` minus package trust (the caller resolved the public key).
 pub fn verify_host_entitlement(
     code: &str,
     host_id: &str,
@@ -628,7 +594,6 @@ pub fn verify_host_entitlement(
     Ok(claims)
 }
 
-/// The device record of `device.json` (and its in-memory form).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceRecord {
     pub vm_id: String,
@@ -637,7 +602,6 @@ pub struct DeviceRecord {
     pub public_key: String,
 }
 
-/// `unwrapDeviceKey(wrapped, device, privateKey, keyId)`.
 pub fn unwrap_device_key(wrapped: &WrappedKey, device: &DeviceRecord, key_id: &str) -> LResult<()> {
     let sk = decode_license_bytes(&device.private_key, Some(32))?;
     let mut sk32 = [0u8; 32];
@@ -681,7 +645,6 @@ fn gcm_open(key: &[u8; 32], nonce: &[u8], aad: &[u8], ct: &[u8], tag: &[u8]) -> 
         .map_err(|_| LicenseError::invalid())
 }
 
-/// `wrapped_key` of a permit / registration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrappedKey {
     pub ephemeral_public_key: String,
@@ -690,7 +653,6 @@ pub struct WrappedKey {
     pub tag: String,
 }
 
-/// The verified `CRAGS1` permit fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotPermit {
     pub host_id: String,
@@ -702,8 +664,6 @@ pub struct SlotPermit {
     pub wrapped_key: WrappedKey,
 }
 
-/// The structural part of the permit check in `subscriptionBinding` (signature, exact keys,
-/// string fields, version/product, seat range).
 pub fn parse_slot_permit(permit: &str, key: &VerifyingKey) -> LResult<SlotPermit> {
     let p = authenticate_subscription(permit, "CRAGS1", key)?;
     p.exact_keys(&[
@@ -757,15 +717,12 @@ pub fn parse_slot_permit(permit: &str, key: &VerifyingKey) -> LResult<SlotPermit
     })
 }
 
-/// Options of the permit-binding checks (`subscriptionBinding`).
 #[derive(Clone, Debug, Default)]
 pub struct PermitCheck<'a> {
     pub seat: Option<u64>,
     pub verified_rights: Option<&'a HostClaims>,
 }
 
-/// Everything `subscriptionBinding` checks between the permit, the entitlement and the device,
-/// in Node's order.
 pub fn check_permit_binding(
     permit_code: &str,
     permit: &SlotPermit,
@@ -870,7 +827,6 @@ fn as_str<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     m.get(k).and_then(Value::as_str)
 }
 
-/// `verifyCragRegistration(code, { device, privateKey, publicKey, keyId, now })`.
 pub fn verify_registration(
     code: &str,
     device: &DeviceRecord,
@@ -951,12 +907,10 @@ pub fn verify_registration(
     Ok(time_status(status, now, issued, not_before, expires))
 }
 
-/// `UNIVERSAL_ID`: lower-case UUID.
 fn is_universal_id(s: &str) -> bool {
     crate::host_id::is_lower_uuid(s)
 }
 
-/// `verifyCragUniversal(code, { publicKey, keyId, now })`.
 pub fn verify_universal(code: &str, key: &VerifyingKey, key_id: &str, now: i64) -> LResult<Value> {
     if code.encode_utf16().count() > 4096 {
         return fail();
@@ -1044,7 +998,6 @@ pub fn verify_universal(code: &str, key: &VerifyingKey, key_id: &str, now: i64) 
     Ok(time_status(status, now, issued, issued, expires))
 }
 
-/// Ed25519 public key from an SPKI PEM (`crypto.createPublicKey(pem)` for Ed25519 keys).
 pub fn ed25519_from_pem(pem: &str) -> Option<VerifyingKey> {
     let body: String = pem
         .lines()
@@ -1066,12 +1019,10 @@ pub fn ed25519_from_pem(pem: &str) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&k).ok()
 }
 
-/// `sha256(raw public key)` = issuer id.
 pub fn public_key_id(key: &VerifyingKey) -> String {
     sha_hex(key.as_bytes())
 }
 
-/// Verify an Ed25519 signature over `msg` using `key`.
 pub fn verify_ed25519(key: &VerifyingKey, msg: &[u8], sig: &[u8]) -> bool {
     let Ok(signature) = ed25519_dalek::Signature::from_slice(sig) else {
         return false;
@@ -1079,7 +1030,6 @@ pub fn verify_ed25519(key: &VerifyingKey, msg: &[u8], sig: &[u8]) -> bool {
     key.verify_strict(msg, &signature).is_ok()
 }
 
-/// The X25519 public key of a private scalar (device keypair consistency check).
 pub fn x25519_public(private_key: &[u8; 32]) -> [u8; 32] {
     let s = x25519_dalek::StaticSecret::from(*private_key);
     *x25519_dalek::PublicKey::from(&s).as_bytes()

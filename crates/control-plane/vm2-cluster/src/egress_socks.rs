@@ -1,11 +1,4 @@
-//! Loopback SOCKS5 front for a node's own exit (`cluster/node-egress-socks.mjs`).
-//!
-//! A node slot bound to node-local egress leaves from the node's IP; requests the control
-//! plane makes for that slot (OAuth exchange / refresh, test chat, geo lookup) must leave from
-//! the same IP, so every CONNECT becomes a `direct-tcpip` channel on the node's SSH link (the
-//! node's sshd resolves and dials). A link that is not ready fails the CONNECT; there is no
-//! fallback to the control plane's own route. Username = node id, password = a per-process
-//! secret (other local users can reach 127.0.0.1 but cannot borrow a node's exit).
+//! Loopback SOCKS5 front forwarding via node SSH direct-tcpip; never falls back to controller egress.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -32,7 +25,6 @@ pub const REPLY_REFUSED: u8 = 0x05;
 pub const REPLY_CMD_UNSUPPORTED: u8 = 0x07;
 pub const REPLY_ATYP_UNSUPPORTED: u8 = 0x08;
 
-/// `resolveNodeEgressMaxConnections(env)`.
 pub fn resolve_max_connections(raw: Option<&str>) -> usize {
     let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return MAX_CONNECTIONS;
@@ -43,7 +35,6 @@ pub fn resolve_max_connections(raw: Option<&str>) -> usize {
     }
 }
 
-/// `replyFor(err)`.
 pub fn reply_for(err: &ClusterError) -> u8 {
     let t = err.message.to_lowercase();
     if t.contains("prohibited") {
@@ -61,12 +52,10 @@ pub fn reply_for(err: &ClusterError) -> u8 {
     REPLY_HOST_UNREACHABLE
 }
 
-/// `[5, code, 0, 1, 0,0,0,0, 0,0]`.
 pub fn reply_bytes(code: u8) -> [u8; 10] {
     [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
 }
 
-/// Opens `direct-tcpip` from a node (`openNodeChannel(clientFor(nodeId), host, port)`).
 pub type OpenChannel = Arc<
     dyn Fn(String, String, u16) -> Pin<Box<dyn Future<Output = Result<BoxIo, ClusterError>> + Send>>
         + Send
@@ -87,7 +76,6 @@ impl Drop for NodeEgressSocks {
 }
 
 impl NodeEgressSocks {
-    /// `createNodeEgressSocks({ openChannel, host, maxConnections }).listen()`.
     pub async fn start(open: OpenChannel, max_connections: usize) -> std::io::Result<Self> {
         let host = "127.0.0.1".to_string();
         let secret = vm2_slot::util::random_hex(24)?;
@@ -131,7 +119,6 @@ impl NodeEgressSocks {
         self.port
     }
 
-    /// `nodeEgressProxyUrl(nodeId)`: `socks5h://<node>:<secret>@127.0.0.1:<port>`.
     pub fn url(&self, node_id: &str) -> String {
         format!(
             "socks5h://{}:{}@{}:{}",
@@ -166,7 +153,6 @@ async fn serve(mut sock: TcpStream, open: OpenChannel, secret: String) {
     splice(sock, ch).await;
 }
 
-/// The SOCKS5 greeting, user/password auth and CONNECT request; `Ok(None)` = answered and done.
 async fn handshake(
     sock: &mut TcpStream,
     secret: &str,

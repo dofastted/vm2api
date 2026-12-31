@@ -1,9 +1,3 @@
-//! Remote KVM migration primitives (`cluster/slot-migration-remote.mjs`): no disk or account
-//! data is staged on the controller. The slot tree streams node → node through the controller's
-//! two SSH exec channels running `slot-transfer.py` (shipped verbatim, `assets/`), which paces
-//! itself to 1 MiB/s, skips holes, refuses special files and ends with a SHA-256 the receiver
-//! checks; both ends run under `timeout -k 5s 1800s nice -n 19`.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +9,11 @@ use crate::error::ClusterResult;
 use crate::migration::{MigrationPlan, migration_error};
 use crate::ssh::session::{SshSession, shell_quote};
 
-/// `slot-transfer.py` (Node's file, byte for byte).
 pub const TRANSFER_HELPER: &str = include_str!("../assets/slot-transfer.py");
 pub const RESERVE: f64 = 1024.0 * 1024.0 * 1024.0;
 pub const OVERHEAD: f64 = 512.0 * 1024.0 * 1024.0;
-/// `send` / `receive` limit (30 min), other actions 15 s.
 pub const TRANSFER_LIMIT_SECS: u64 = 1800;
 
-/// `command(action, ...args)`.
 pub fn transfer_command(action: &str, args: &[&str]) -> String {
     let limit = if action == "send" || action == "receive" {
         TRANSFER_LIMIT_SECS
@@ -38,9 +29,6 @@ pub fn transfer_command(action: &str, args: &[&str]) -> String {
     )
 }
 
-/// `assertMigrationProxy(vm)`: node-local / loopback exits belong to the source node; moving
-/// must never silently change the exit. `ipv6_enabled` = the configured IPv6 exit policy
-/// (`boundProxyUrl` refuses an IPv6 proxy while it is off, which reads as "no usable exit").
 pub fn assert_migration_proxy(proxy: &Value, ipv6_enabled: bool) -> ClusterResult<()> {
     let p = crate::js::to_js(proxy);
     let pv = (!proxy.is_null()).then_some(&p);
@@ -79,7 +67,6 @@ pub fn assert_migration_proxy(proxy: &Value, ipv6_enabled: bool) -> ClusterResul
     Ok(())
 }
 
-/// `assertMigrationCapacity({ total, available, reserved, current, requested })`.
 pub fn assert_migration_capacity(
     total: f64,
     available: f64,
@@ -109,17 +96,13 @@ pub fn assert_migration_capacity(
     Ok(())
 }
 
-/// The transfer receipt (`{ copied_bytes, sha256 }` from the receiver).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Receipt {
     pub copied_bytes: f64,
     pub sha256: String,
 }
 
-/// `copyMigrationTree(plan)`: receiver first (so the sender never blocks), sender's stdout piped
-/// into the receiver's stdin with backpressure, both exits must be 0, then the receipt. Like
-/// Node's `pipeline` + `Promise.all`, the first failure (either process exiting non-zero, or
-/// the pipe breaking) ends the copy at once: both channels are closed, nothing keeps running.
+/// Starts receiver before sender so sender never blocks; first failure closes both channels.
 pub async fn copy_tree(
     source: &Arc<dyn SshSession>,
     target: &Arc<dyn SshSession>,
@@ -187,7 +170,7 @@ pub async fn copy_tree(
         r
     };
     let work = async move { tokio::join!(pipe, receipt) };
-    // Boxed so dropping it really drops the future (and with it both channel ends).
+    // Boxed so dropping it drops the future and both channel ends.
     let mut work = Box::pin(work);
     let mut s_exit = sender.exit;
     let mut r_exit = receiver.exit;
@@ -225,7 +208,7 @@ pub async fn copy_tree(
             _ = &mut deadline => break Err(fail("远程传输超时".into())),
         }
     };
-    // Dropping the pinned work closes both channels (an early failure stops the other side).
+    // Drop pinned work to close both channels immediately on early failure.
     drop(work);
     s_err_task.abort();
     r_err_task.abort();
@@ -242,7 +225,6 @@ pub async fn copy_tree(
     })
 }
 
-/// Node-side facts of one migration (the opaque part of [`MigrationPlan`]).
 pub struct RemotePlan {
     pub vm_id: String,
     pub name: String,
@@ -259,7 +241,6 @@ pub struct RemotePlan {
     pub source_root: String,
 }
 
-/// `remove` / `unmark` / `publish` helper calls (15 s each).
 pub async fn helper_call(s: &dyn SshSession, action: &str, args: &[&str]) -> ClusterResult<String> {
     crate::remote_fs::run_remote(
         s,
@@ -270,7 +251,6 @@ pub async fn helper_call(s: &dyn SshSession, action: &str, args: &[&str]) -> Clu
     .await
 }
 
-/// `finishMigration` source-tree backup step.
 pub fn backup_script(root: &str, from: &str, backup_dir: &str) -> String {
     format!(
         "umask 077; mkdir -p {} && test ! -e {} && mv -T {} {}",
@@ -281,12 +261,10 @@ pub fn backup_script(root: &str, from: &str, backup_dir: &str) -> String {
     )
 }
 
-/// Downcast helper for implementations that keep a [`RemotePlan`] in [`MigrationPlan::state`].
 pub fn remote_plan(plan: &MigrationPlan) -> Option<&RemotePlan> {
     plan.state.downcast_ref::<RemotePlan>()
 }
 
-/// A summary object for the job (`plan.summary`).
 pub fn summary(
     source: &str,
     target: &str,

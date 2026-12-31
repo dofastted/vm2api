@@ -1,10 +1,3 @@
-//! Browser OAuth link (PKCE paste-code), CAI and Setup Token flavors.
-//!
-//! Ports oauth/oauth-auth-url.mjs: `normalizeOauthFlavor` (:85), `buildAuthorizationURL` (:113),
-//! `generateAuthUrl` (:120), `parseAuthCode` (:166), `linkCredentialFromToken` (:239) and the session checks of
-//! `exchangeAuthCode` (:269). The exchange itself is `kin-oauth-auth exchange_code` ([`crate::oauth_auth`]).
-//! Sessions live in memory only (30 min, at most 1000), like Node.
-
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
 
@@ -41,7 +34,6 @@ impl Flavor {
     }
 }
 
-/// `oauthFlavorSpec(normalizeOauthFlavor(raw))`; Claude Code flavor must use the native terminal.
 pub fn flavor_spec(raw: Option<&str>) -> Result<Flavor, CodedError> {
     let key = raw.unwrap_or("cai").trim().to_lowercase().replace('-', "_");
     let key = if key.is_empty() {
@@ -59,7 +51,6 @@ pub fn flavor_spec(raw: Option<&str>) -> Result<Flavor, CodedError> {
     }
 }
 
-/// `encodeURIComponent`.
 pub fn encode_uri_component(s: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
@@ -74,7 +65,6 @@ pub fn encode_uri_component(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, SET).to_string()
 }
 
-/// `buildAuthorizationURL(state, codeChallenge, scope, flavor)` (both flavors share the CAI consent page).
 pub fn build_authorization_url(state: &str, code_challenge: &str, scope: &str) -> String {
     let redirect = encode_uri_component(REDIRECT_URI);
     let scope = encode_uri_component(if scope.is_empty() {
@@ -92,7 +82,6 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// S256 challenge of a verifier.
 pub fn code_challenge(verifier: &str) -> String {
     b64url(&Sha256::digest(verifier.as_bytes()))
 }
@@ -104,7 +93,6 @@ fn random_bytes(n: usize) -> Vec<u8> {
         .and_then(|mut f| f.read_exact(&mut buf))
         .is_err()
     {
-        // /dev/urandom always exists on the supported hosts; uuid v4 (getrandom) as a fallback.
         for chunk in buf.chunks_mut(16) {
             let u = uuid::Uuid::new_v4();
             chunk.copy_from_slice(&u.as_bytes()[..chunk.len()]);
@@ -122,13 +110,11 @@ pub struct AuthSession {
     pub scope: String,
     pub redirect_uri: String,
     pub source: String,
-    /// Exit at authorize time (audit only; the exchange resolves its own exit).
     pub proxy_url: String,
     pub vm_id: String,
     pub created_at: i64,
 }
 
-/// `generateAuthUrl` result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthLink {
     pub auth_url: String,
@@ -138,7 +124,6 @@ pub struct AuthLink {
     pub flavor: &'static str,
 }
 
-/// The in-memory PKCE session table.
 #[derive(Default)]
 pub struct AuthUrlSessions {
     sessions: Mutex<VecDeque<AuthSession>>,
@@ -153,7 +138,6 @@ impl AuthUrlSessions {
         list.retain(|s| now - s.created_at <= SESSION_TTL_MS);
     }
 
-    /// `generateAuthUrl({ vmId, proxyUrl, flavor })`; `proxy_url: None` = no bound exit (refused).
     pub fn generate(
         &self,
         vm_id: &str,
@@ -169,7 +153,6 @@ impl AuthUrlSessions {
         )
     }
 
-    /// `generate` with fixed randomness (golden tests).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_with(
         &self,
@@ -228,8 +211,6 @@ impl AuthUrlSessions {
         list.iter().find(|s| s.session_id == session_id).cloned()
     }
 
-    /// The checks of `exchangeAuthCode` before the helper runs. Returns the session (still stored) and the
-    /// `exchange_code` inputs `(code, code_verifier, state, redirect_uri, runtime_mode)`.
     pub fn begin_exchange(
         &self,
         session_id: &str,
@@ -313,7 +294,6 @@ impl AuthUrlSessions {
         Ok((session, input))
     }
 
-    /// The exchange finished (either way Node deletes the session only after a successful helper run).
     pub fn finish(&self, session_id: &str) {
         let mut list = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         list.retain(|s| s.session_id != session_id);
@@ -356,7 +336,6 @@ fn safe_decode(part: &str) -> String {
         .unwrap_or_else(|_| part.to_string())
 }
 
-/// `parseAuthCode(fullCode)`.
 pub fn parse_auth_code(full: &str) -> ParsedCode {
     let raw = PASTE_KEYS.replace_all(full, "").trim().to_string();
     let none = |reason| ParsedCode {
@@ -466,7 +445,6 @@ pub fn parse_auth_code(full: &str) -> ParsedCode {
     }
 }
 
-/// `linkCredentialFromToken(token, session)`: the credential handed to the import commit.
 pub fn link_credential_from_token(
     token: &Value,
     flavor: Flavor,
@@ -484,7 +462,6 @@ pub fn link_credential_from_token(
         }
     };
     let set = |m: &mut serde_json::Map<String, Value>, k: &str, v: Value| {
-        // `undefined` values vanish from JSON.
         if token.get(k).is_none() && v.is_null() && !matches!(k, "access_token") {
             m.shift_remove(k);
         } else {

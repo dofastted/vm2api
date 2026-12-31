@@ -1,8 +1,3 @@
-//! Exit geolocation through the proxy — `lookupProxyGeo` / `lookupProxyGeoV6` / `normalizeGeoPayload`
-//! (vm/proxy-geo.mjs). The request leaves through the proxy (`socks5h`: the exit resolves the
-//! name), so the answer describes the exit IP the upstream sees. Production endpoints are the
-//! defaults below; tests run them against loopback fakes (the dialer refuses anything else).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +15,6 @@ pub const DEFAULT_GEO_TIMEOUT_MS: u64 = 8000;
 pub const DEFAULT_GEO_V6_IP_ENDPOINT: &str = "https://ipv6.icanhazip.com";
 pub const DEFAULT_GEO_V6_LOOKUP_ENDPOINT: &str = "http://ip-api.com/json/{ip}?fields=status,message,query,country,countryCode,regionName,city,timezone,isp";
 
-/// `{ ok: true, geo }` / `{ ok: false, error }` as a JSON value (Node's shape).
 pub type GeoResult = Value;
 
 fn ok_geo(geo: Value) -> Value {
@@ -30,8 +24,6 @@ fn err(e: impl Into<String>) -> Value {
     json!({ "ok": false, "error": e.into() })
 }
 
-/// The env overrides `lookupProxyGeo*` read (`KIN_PROXY_GEO_URL`, `KIN_PROXY_GEO_V6_IP_URL`,
-/// `KIN_PROXY_GEO_V6_URL`, `KIN_PROXY_GEO_V6_LOOKUP_MODE`).
 #[derive(Clone, Debug, Default)]
 pub struct GeoEnv {
     pub geo_url: Option<String>,
@@ -52,14 +44,12 @@ impl GeoEnv {
     }
 }
 
-/// `geoLookup` / `geoV6Lookup` (injectable like Node's constructor options).
 #[async_trait]
 pub trait GeoLookup: Send + Sync {
     async fn v4(&self, proxy_url: &str, timeout_ms: Option<f64>) -> GeoResult;
     async fn v6(&self, proxy_url: &str, timeout_ms: Option<f64>) -> GeoResult;
 }
 
-/// The production lookups.
 pub struct HttpGeo {
     pub dialer: Arc<dyn Dialer>,
     pub trust: Trust,
@@ -76,7 +66,6 @@ impl GeoLookup for HttpGeo {
     }
 }
 
-/// `text(value)`: `String(value ?? '').trim() || null` (JSON values stringified like JS).
 fn text(v: Option<&Value>) -> Option<String> {
     let s = match v {
         None | Some(Value::Null) => String::new(),
@@ -106,7 +95,6 @@ fn js_truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `a || b || c` over JSON values.
 fn first<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     let mut last = None;
     for k in keys {
@@ -119,7 +107,6 @@ fn first<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     last
 }
 
-/// `normalizeGeoPayload(payload)`: `None` = no usable answer, `Some(Err(msg))` = provider error.
 pub fn normalize_geo_payload(payload: &Value) -> Option<Result<Value, String>> {
     let o = payload.as_object()?;
     if text(o.get("status"))
@@ -158,7 +145,6 @@ pub fn normalize_geo_payload(payload: &Value) -> Option<Result<Value, String>> {
     })))
 }
 
-/// `parsePlaintextIp(body)`.
 pub fn parse_plaintext_ip(body: &str) -> Option<String> {
     let t = vm2_slot::jscompat_local::json::js_trim(body);
     if t.is_empty() {
@@ -170,16 +156,12 @@ pub fn parse_plaintext_ip(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A fetched response: status, ok, body (only read when the caller asks).
 struct Fetched {
     head: Head,
     body: Result<Vec<u8>, String>,
     url: String,
 }
 
-/// `fetchThroughProxy(url, proxyUrl, { timeoutMs, accept })`: node-fetch GET (redirect follow, up
-/// to 20, compress) through `createProxyAgent(socks5→socks5h)`; transport failures come back as
-/// `geo_transport_error:<message 120>`.
 async fn fetch_through_proxy(
     g: &HttpGeo,
     url: &str,
@@ -198,7 +180,6 @@ async fn fetch_through_proxy(
         let geo_url = replace_socks5(proxy_url);
         match ProxyUrl::parse(&geo_url) {
             Some(p) => Some(p),
-            // `createProxyAgent` throws inside fetchThroughProxy, before the try: the lookup rejects.
             None => {
                 return Err(format!(
                     "geo_transport_error:{}",
@@ -237,7 +218,6 @@ fn geo_transport(msg: &str) -> String {
     )
 }
 
-/// `String(proxyUrl).replace(/^socks5:/i, 'socks5h:')`.
 fn replace_socks5(u: &str) -> String {
     if u.as_bytes()
         .get(..7)
@@ -269,7 +249,6 @@ async fn fetch_once(
     let port = u
         .port_or_known_default()
         .unwrap_or(if https { 443 } else { 80 });
-    // node-fetch reports `request.url` (the parsed, serialised URL: `https://host/`).
     let href = u.as_str().to_string();
     let failed = |reason: &str| format!("request to {href} failed, reason: {reason}");
     let tcp = match proxy {
@@ -332,7 +311,6 @@ fn v6_mode(explicit: Option<&str>, env: &GeoEnv) -> String {
         .unwrap_or_else(|| "proxy".into())
 }
 
-/// `lookupGeoOnce(url, proxyUrl, ...)` → `(result, terminal)`.
 async fn lookup_geo_once(
     g: &HttpGeo,
     url: &str,
@@ -404,7 +382,6 @@ async fn lookup_geo_once(
     }
 }
 
-/// `lookupProxyGeo(proxyUrl, { endpoint, timeoutMs, ipv6Mode })`.
 pub async fn lookup_proxy_geo(
     g: &HttpGeo,
     proxy_url: &str,
@@ -451,7 +428,6 @@ fn same_ipv6(a: &str, b: &str) -> bool {
     }
 }
 
-/// `encodeURIComponent` for an IP literal.
 fn enc(s: &str) -> String {
     vm2_slot::socks::encode_uri_component(s)
 }
@@ -471,7 +447,6 @@ fn geo_lookup_endpoint_for_ip(ip: &str, template: &str) -> String {
     format!("{base}/{}{fields}", enc(ip))
 }
 
-/// `lookupProxyGeoV6(proxyUrl, { lookupMode })`.
 pub async fn lookup_proxy_geo_v6(
     g: &HttpGeo,
     proxy_url: &str,

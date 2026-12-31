@@ -1,10 +1,5 @@
-//! `Date.parse` for the ISO shapes vm2 writes (vm2-slot `lifecycle::parse_iso_ms`) and
-//! `toISOString` (vm2-slot `util::iso_from_ms`).
-
 pub use crate::slot::jscompat_local::time::iso_from_ms;
 
-/// `Date.parse` for `YYYY-MM-DDTHH:MM:SS(.fff)Z` / `±HH:MM` and `YYYY-MM-DD`
-/// (the shapes vm2 writes; DIFFERENCES.md S6-5).
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<i64> {

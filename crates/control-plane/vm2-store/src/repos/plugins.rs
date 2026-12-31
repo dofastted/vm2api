@@ -1,5 +1,3 @@
-//! Built-in plugin persistence (`plugins`, `plugin_slot_states`, `plugin_runs` — PG migration `039`).
-
 use super::{Committed, committed};
 use crate::Store;
 use crate::error::Result;
@@ -23,11 +21,9 @@ pub struct PluginRecord {
 pub struct PluginSlotStateRecord {
     pub plugin_id: String,
     pub vm_id: String,
-    /// `'unknown' | 'normal' | 'degraded'`
     pub status: String,
     pub consecutive_degraded: i32,
     pub last_probe_at: Option<String>,
-    /// `'normal' | 'degraded' | 'error'`
     pub last_probe_result: Option<String>,
     pub last_probe_detail: Option<String>,
     pub last_error: Option<String>,
@@ -36,11 +32,8 @@ pub struct PluginSlotStateRecord {
     pub last_action: Option<String>,
     pub tried_proxies: Vec<String>,
     pub switches: Vec<Value>,
-    /// `'passive' | 'audio_probe' | 'manual_recover'`
     pub detection_source: Option<String>,
-    /// Structured last-observed signal payload (e.g. `safety_buffering_enabled`, `top_p`, `transport`).
     pub last_signals: Option<Value>,
-    /// Whether the plugin has placed this slot into scheduling restriction (`openai_degraded`).
     pub restricted: bool,
     pub restricted_at: Option<String>,
     pub restricted_reason: Option<String>,
@@ -321,8 +314,7 @@ impl PluginsRepo {
         self.write_slot_state(rec, false, None).await
     }
 
-    /// A probe may overlap a manual recovery or an observation on another gateway.
-    /// `None` expects the slot to still have no row.
+    /// CAS against expected revision (`None` expects no existing row).
     pub async fn save_probe_state(
         &self,
         rec: &PluginSlotStateRecord,
@@ -355,8 +347,7 @@ impl PluginsRepo {
         let last_action = clean_opt_str(rec.last_action.as_deref());
         let detection_source = clean_opt_str(rec.detection_source.as_deref());
         let last_signals_json = rec.last_signals.as_ref().map(|v| v.to_string());
-        // An OK observed on a different gateway must not put back an older decision. The
-        // revision also disambiguates probe conflicts with equal millisecond timestamps.
+        // Passive OK must not overwrite a newer decision; revision breaks equal-ms probe ties.
         let passive_ok = detection_source.as_deref() == Some("passive")
             && last_probe_result.as_deref() == Some("normal");
         let expected_decision = if passive_ok { Some(rec) } else { expected }
@@ -504,7 +495,6 @@ impl PluginsRepo {
         )
         .await?;
 
-        // Retain at most MAX_PLUGIN_RUNS_PER_PLUGIN recent runs per plugin.
         let _ = c
             .execute(
                 "DELETE FROM plugin_runs \

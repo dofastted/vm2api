@@ -1,24 +1,11 @@
-//! ECMAScript regular expressions with `String#replace` / `RegExp#test` semantics.
-//!
-//! The Gemini prompt pipeline is a chain of JS regexes (lookbehind, `\p{…}`, lazy quantifiers,
-//! `/i` without `/u`). They are compiled from the *verbatim* JS source with
-//! `vm2_jscompat::regexp` (the workspace ECMAScript engine, checked against V8 on 488k cases), so
-//! the port does not re-express each pattern. The engine matches on UTF-16 code units like V8;
-//! this wrapper keeps a `&str` API with UTF-8 byte offsets (callers compare offsets only against
-//! other byte offsets of the same text). A match boundary inside a surrogate pair (possible only
-//! for a non-`u` pattern counting code units) is widened to the whole character.
-
 use std::borrow::Cow;
 
 use vm2_jscompat::regexp::Regex;
 
-/// A compiled JS regex (`new RegExp(source, flags)`); the `g` flag is implied by the replace/iter
-/// helpers that want it.
 pub struct JsRegex {
     re: Regex,
 }
 
-/// One match: whole-match byte range plus capture groups (`None` = did not participate).
 pub struct JsMatch<'t> {
     pub text: &'t str,
     pub start: usize,
@@ -30,7 +17,6 @@ impl<'t> JsMatch<'t> {
     pub fn as_str(&self) -> &'t str {
         &self.text[self.start..self.end]
     }
-    /// Capture `i` (1-based) or `""` when it did not participate (JS gives `undefined`).
     pub fn group(&self, i: usize) -> Option<&'t str> {
         self.groups
             .get(i.wrapping_sub(1))
@@ -40,11 +26,9 @@ impl<'t> JsMatch<'t> {
     }
 }
 
-/// A text as UTF-16 units plus the unit -> byte offset map (none for ASCII, where they agree).
 struct Units {
     units: Vec<u16>,
-    /// `byte[i]` = byte offset of unit `i`; a low surrogate maps to its pair's start. Length
-    /// `units.len() + 1`.
+    /// Byte offset per UTF-16 unit (low surrogates map to pair start); length `units.len() + 1`.
     byte: Option<Vec<usize>>,
 }
 
@@ -68,12 +52,10 @@ impl Units {
         }
     }
 
-    /// Byte offset of a match start (inside a pair: the pair's start).
     fn start(&self, u: usize) -> usize {
         self.byte.as_ref().map_or(u, |b| b[u])
     }
 
-    /// Byte offset of a match end (inside a pair: the pair's end).
     fn end(&self, text: &str, u: usize) -> usize {
         let Some(b) = &self.byte else { return u };
         let off = b[u];
@@ -85,7 +67,6 @@ impl Units {
         }
     }
 
-    /// UTF-16 index of a byte offset (a char boundary).
     fn unit_of(&self, text: &str, byte: usize) -> usize {
         match &self.byte {
             None => byte,
@@ -106,7 +87,6 @@ impl Units {
 }
 
 impl JsRegex {
-    /// Panics on an invalid pattern: every pattern here is a constant copied from Node.
     pub fn new(source: &str, flags: &str) -> Self {
         let f: String = flags.chars().filter(|c| *c != 'g' && *c != 'y').collect();
         match Regex::new(source, &f) {
@@ -115,23 +95,19 @@ impl JsRegex {
         }
     }
 
-    /// `/re/.test(text)` (non-global).
     pub fn test(&self, text: &str) -> bool {
         self.re.is_match(&Units::new(text).units)
     }
 
-    /// First match (`re.exec(text)` for a non-global regex).
     pub fn exec<'t>(&self, text: &'t str) -> Option<JsMatch<'t>> {
         let u = Units::new(text);
         self.re.find(&u.units).map(|m| u.to_match(text, &m))
     }
 
-    /// All matches of a global regex (`text.matchAll(re)` from `lastIndex = 0`).
     pub fn find_iter<'t>(&self, text: &'t str) -> Vec<JsMatch<'t>> {
         self.find_iter_from(text, 0)
     }
 
-    /// All matches starting the scan at byte `start` (`lastIndex = start`).
     pub fn find_iter_from<'t>(&self, text: &'t str, start: usize) -> Vec<JsMatch<'t>> {
         if start > text.len() {
             return Vec::new();
@@ -159,12 +135,10 @@ impl JsRegex {
         out
     }
 
-    /// `text.replace(re /g, replacement)` with JS `GetSubstitution` (`$$ $& $\` $' $n $nn`).
     pub fn replace_all<'t>(&self, text: &'t str, replacement: &str) -> Cow<'t, str> {
         self.replace_all_with(text, |m| expand(m, replacement))
     }
 
-    /// `text.replace(re /g, fn)`.
     pub fn replace_all_with<'t, F>(&self, text: &'t str, mut f: F) -> Cow<'t, str>
     where
         F: FnMut(&JsMatch<'t>) -> String,
@@ -187,7 +161,6 @@ impl JsRegex {
         Cow::Owned(out)
     }
 
-    /// `text.replace(re, replacement)` for a non-global regex (first match only).
     pub fn replace_first<'t>(&self, text: &'t str, replacement: &str) -> Cow<'t, str> {
         match self.exec(text) {
             None => Cow::Borrowed(text),
@@ -202,7 +175,6 @@ impl JsRegex {
     }
 }
 
-/// ECMAScript GetSubstitution (no named groups: none of the ported patterns use them).
 pub fn expand(m: &JsMatch<'_>, replacement: &str) -> String {
     if !replacement.contains('$') {
         return replacement.to_owned();
@@ -249,7 +221,6 @@ pub fn expand(m: &JsMatch<'_>, replacement: &str) -> String {
     out
 }
 
-/// Lazily compiled static JS regex: `static R: Lazy = js_re!(r"...", "gi");`
 #[macro_export]
 macro_rules! js_re {
     ($src:expr, $flags:expr) => {

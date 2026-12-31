@@ -1,9 +1,3 @@
-//! vm2-slot's [`CreateEnv`] host half (`POST /vms/create` host checks) and the local KVM probe
-//! (`src/lib/vm/kvm-host.mjs` `probeLocalKvm`, 60 s cache per `allow_tcg`).
-//!
-//! Wrap it in vm2-slot's `IdentityCreateEnv { identity, host: Arc::new(HostCreateEnv { .. }) }`:
-//! the computer pack and machine draws come from S2b's `SlotIdentity`, the host checks from here.
-
 use crate::BoxFut;
 use crate::host::SlotDocker;
 use parking_lot::Mutex;
@@ -16,7 +10,6 @@ use vm2_slot::jscompat_local::json::JsObject;
 use vm2_slot::lifecycle::create::CreateEnv;
 use vm2_slot::machine_spec::MachineRandom;
 
-/// `{ ok, accel, error }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvmProbe {
     pub ok: bool,
@@ -44,16 +37,10 @@ impl KvmProbe {
     }
 }
 
-/// The host facts the probe reads (production: [`SystemKvmHost`]).
 pub trait KvmHost: Send + Sync {
-    /// `fs.existsSync('/.dockerenv')`.
     fn in_container(&self) -> bool;
-    /// `fs.accessSync('/dev/kvm', R_OK | W_OK)`.
     fn kvm_device_rw(&self) -> bool;
-    /// `fs.existsSync(DOCKER_SOCK)`.
     fn docker_socket(&self) -> bool;
-    /// Candidate names of this control plane's own container (`VM2API_CONTAINER_NAME`,
-    /// `os.hostname()`, `vm2api`).
     fn self_names(&self) -> Vec<String>;
     fn now_ms(&self) -> i64;
 }
@@ -94,11 +81,9 @@ impl KvmHost for SystemKvmHost {
 
 const CACHE_MS: i64 = 60_000;
 
-/// `probeLocalKvm({ routing })` with Node's 60 s cache per `allow_tcg`.
 pub struct LocalKvmProbe {
     pub host: Arc<dyn KvmHost>,
     pub docker: SlotDocker,
-    /// `kin-kvm-probe-<pid>-<8 hex>` (tests pin it).
     pub probe_name: Arc<dyn Fn() -> String + Send + Sync>,
     cache: Mutex<HashMap<bool, (i64, KvmProbe)>>,
 }
@@ -119,9 +104,7 @@ impl LocalKvmProbe {
         }
     }
 
-    /// `allowTcgOf(routing)` = `normalizeVmConfig(routing.vm).allow_tcg === true`.
     pub fn allow_tcg(routing: &Value) -> bool {
-        // `typeof src.allow_tcg === 'boolean' ? src.allow_tcg : false` (machine-spec.mjs:238).
         routing
             .get("vm")
             .and_then(|v| v.get("allow_tcg"))
@@ -196,7 +179,6 @@ impl LocalKvmProbe {
         }
     }
 
-    /// `selfImage(docker)`: `Config.Image || Image` of the first own-name container found.
     async fn self_image(&self) -> Result<Option<String>, String> {
         let mut seen = std::collections::HashSet::new();
         for name in self.host.self_names() {
@@ -224,8 +206,6 @@ impl LocalKvmProbe {
         Ok(None)
     }
 
-    /// `probeKvmViaDeviceContainer`: a throwaway `/bin/true` container with `/dev/kvm` mapped;
-    /// removed in every case (its name is unique to this probe).
     async fn device_container(&self, image: &str) -> Result<bool, String> {
         let name = (self.probe_name)();
         let body = json!({
@@ -265,38 +245,25 @@ fn rand_bytes4() -> [u8; 4] {
     b
 }
 
-/// `slotRegistry.ensureSlot(id, provider, displayName, createdAt)` → `(slot_code, slot_seq)`.
 pub type EnsureSlotFn =
     Arc<dyn Fn(&str, &str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
-/// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
 pub type SyncSlotDisplayNameFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
-/// `slotRegistry.markSlotInactive(rawId, provider)`.
 pub type ReleaseSlotFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
-/// A pool row by id (snapshot view).
 pub type ProxyRowFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
-/// The create route's host checks.
 pub struct HostCreateEnv {
     pub kvm: Arc<LocalKvmProbe>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
-    /// `process.platform === 'linux' && cragTargetArch(project) === 'amd64'`.
     pub crag_supported: bool,
     pub wrap: vm2_kernelops::wrap::WrapFiles,
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
-    /// `slotRegistry.ensureSlot(...)` → `(slot_code, slot_seq)` (vm2-store slot identities).
     pub ensure_slot: EnsureSlotFn,
-    /// Optional `slotRegistry.syncSlotMetadata` callback when default slot name adopts `slot_code`.
     pub sync_slot_name: Option<SyncSlotDisplayNameFn>,
-    /// `slotRegistry.markSlotInactive(id, provider)` for a create that was rolled back after
-    /// [`Self::ensure_slot`] activated its row.
     pub release_slot: Option<ReleaseSlotFn>,
-    /// Pool row of a picked exit (`proxyPool.snapshot().proxies` view with
-    /// `bound_count` / `bound_vm_ids` / `bind_limit` / `blocked_reason`).
     pub proxy_row: ProxyRowFn,
     pub random: Arc<dyn MachineRandom + Send + Sync>,
 }
 
-/// `canBindProxyToVm(proxy, { owner_user_id }, { role })` (admin/resource-owner.mjs:199).
 pub fn can_bind_proxy_to_vm(proxy_owner: Option<&str>, vm_owner: Option<&str>, role: &str) -> bool {
     let p = proxy_owner.map(str::trim).filter(|s| !s.is_empty());
     let v = vm_owner.map(str::trim).filter(|s| !s.is_empty());
@@ -322,7 +289,6 @@ impl CreateEnv for HostCreateEnv {
         self.crag_supported
     }
 
-    /// `preflightFreshClaudeKernels(projectRoot, vm)` (vm-recreate.mjs:121).
     fn preflight_kernels(&self, vm: &JsObject) -> Result<(), String> {
         let dir = self
             .wrap
@@ -365,7 +331,7 @@ impl CreateEnv for HostCreateEnv {
         _probe: &JsObject,
         _live: &[JsObject],
     ) -> Result<JsObject, (String, String)> {
-        // Supplied by vm2-slot's IdentityCreateEnv (S2b SlotIdentity); never reached through it.
+        // Supplied by IdentityCreateEnv; never reached when wrapped.
         Err((
             "computer_service_missing".into(),
             "wrap HostCreateEnv in vm2_slot::identity::source::IdentityCreateEnv".into(),
@@ -403,7 +369,6 @@ impl CreateEnv for HostCreateEnv {
         }
     }
 
-    /// The picked-exit check of the create route (panel-routes.mjs:9112-9130).
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool> {
         let row = (self.proxy_row)(proxy_id)?;
         let p_owner = row.get("owner_user_id").and_then(Value::as_str);

@@ -1,6 +1,3 @@
-//! notify/snapshot.mjs: provider / plan labels, three-platform account classification, period
-//! stats reduction, server snapshot, operational signals and expiry items.
-
 use crate::js::*;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -8,7 +5,6 @@ use std::sync::LazyLock;
 
 pub const PLATFORMS: [&str; 3] = ["anthropic", "openai", "google"];
 
-/// pool/availability.mjs `CREDENTIAL_REFRESH_FAIL`.
 pub static CREDENTIAL_REFRESH_FAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh_token_invalid|refresh token not found|oauth_revoked|oauth_no_refresh|oauth_cleared|credential_refresh_failed|worker_output_invalid|refresh_rejected|refresh_denied|token_revoked|invalidated oauth token").expect("static regex")
 });
@@ -25,7 +21,6 @@ fn label_of(v: &Value, key: &str) -> String {
     str_trim(v.get(key)).to_lowercase()
 }
 
-/// vm-kind.mjs `normalizeVmKind(vm)` → `(platform, family)`.
 pub fn normalize_vm_kind(v: &Value) -> (&'static str, &'static str) {
     let codex = |s: &str| {
         matches!(
@@ -65,7 +60,6 @@ pub fn normalize_vm_kind(v: &Value) -> (&'static str, &'static str) {
     CLAUDE
 }
 
-/// `normalizeProviderKey(raw)`.
 pub fn normalize_provider_key(raw: Js<'_>) -> &'static str {
     let s = str_trim(raw).to_lowercase();
     if s.is_empty() {
@@ -98,7 +92,6 @@ pub fn platform_display_label(p: &str) -> &'static str {
     }
 }
 
-/// `formatPlatformDisplayLabel(raw)`.
 pub fn format_platform_display_label(raw: Js<'_>) -> &'static str {
     platform_display_label(normalize_provider_key(raw))
 }
@@ -116,8 +109,6 @@ static RE_BUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)business").un
 static RE_FREE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bfree\b").unwrap());
 static RE_GO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bgo\b").unwrap());
 
-/// `normalizePlanToken(raw)`. JS `\b` is ASCII-only; Rust's `\b` is Unicode — the inputs are ASCII
-/// plan ids in practice (`regex` `(?-u:\b)` is used where it matters).
 fn normalize_plan_token(raw: Js<'_>) -> Option<String> {
     let s = str_trim(raw);
     if s.is_empty() {
@@ -175,7 +166,6 @@ fn normalize_plan_token(raw: Js<'_>) -> Option<String> {
     None
 }
 
-/// `resolveAccountPlanLabel(v)`.
 pub fn resolve_account_plan_label(v: &Value) -> Option<String> {
     if !v.is_object() {
         return None;
@@ -201,7 +191,6 @@ pub fn resolve_account_plan_label(v: &Value) -> Option<String> {
     cands.into_iter().find_map(normalize_plan_token)
 }
 
-/// `formatCompactAccountLabel(a)`.
 pub fn format_compact_account_label(a: &Value) -> String {
     let email = str_trim(a.get("email"));
     let plan = resolve_account_plan_label(a);
@@ -223,7 +212,6 @@ pub fn format_compact_account_label(a: &Value) -> String {
     }
 }
 
-/// `summarizePoolOverviewText(pool)`.
 pub fn summarize_pool_overview_text(pool: &Value) -> String {
     let accounts = arr(pool.get("accounts"));
     let total_raw = num_or(pool.get("count"), accounts.len() as f64);
@@ -254,7 +242,6 @@ pub fn summarize_pool_overview_text(pool: &Value) -> String {
     )
 }
 
-/// `resolveAccountIssueAt(v)`.
 pub fn resolve_account_issue_at(v: &Value) -> Option<String> {
     if !v.is_object() {
         return None;
@@ -294,7 +281,6 @@ pub fn resolve_account_issue_at(v: &Value) -> Option<String> {
     None
 }
 
-/// `dayStartIsoInTz(now, tz)`: midnight of `now`'s day in `tz`, as an ISO instant.
 pub fn day_start_iso_in_tz(now: f64, tz: &str) -> String {
     let day = ymd(tz, now);
     let utc_guess = date_parse(&format!("{day}T00:00:00Z"));
@@ -305,7 +291,6 @@ pub fn day_start_iso_in_tz(now: f64, tz: &str) -> String {
 }
 
 fn days_ms(y: i64, m: i64, d: i64) -> f64 {
-    // Date.UTC(y, m-1, d)
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
     let yoe = y2.rem_euclid(400);
@@ -315,13 +300,11 @@ fn days_ms(y: i64, m: i64, d: i64) -> f64 {
 }
 
 pub fn date_utc(y: i64, m0: i64, d: i64, h: i64, mi: i64, s: i64, ms: i64) -> f64 {
-    // Date.UTC with month overflow normalisation (month is 0-based).
     let y = y + m0.div_euclid(12);
     let m = m0.rem_euclid(12) + 1;
     days_ms(y, m, 1) + ((d - 1) * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1000 + ms) as f64
 }
 
-/// One slot's three-platform classification (`classifyVmForPlatform`).
 #[derive(Clone, Debug, Default)]
 pub struct VmClass {
     pub platform: &'static str,
@@ -336,11 +319,8 @@ pub struct VmClass {
     pub is_reauth_recoverable: bool,
     pub fallback_today_revoked: bool,
     pub issue_at: Option<String>,
-    /// What is wrong, as shown to the operator (`None` = derive it from the flags).
     pub label: Option<String>,
-    /// Switched off, paused or empty: counted apart from failures.
     pub is_off: bool,
-    /// Not serving although the credential is not known to be bad.
     pub is_fault: bool,
 }
 
@@ -506,7 +486,6 @@ pub fn classify_vm_for_platform(v: &Value, day_start_ms: f64) -> VmClass {
     }
 }
 
-/// The host list supplies identity. Eligibility comes from the same live node as the panel.
 pub fn classify_gemini_env(env: &Value, live: &Value) -> VmClass {
     let health = &live["health_verdict"]["gemini"];
     // Retired API key environments are off on purpose, never an account to recover.
@@ -569,7 +548,6 @@ fn gemini_notifications_follow_live_admission_over_host_metadata() {
     node["availability_state"] = json!("available");
     node["schedulable"] = json!(true);
     assert!(classify_gemini_env(&json!({"healthy":false, "quota_exhausted":true}), &node).is_valid);
-    // A retired API key environment is off, never an account to recover.
     node["health_verdict"]["gemini"]["status"] = json!("reauth_required");
     let retired = classify_gemini_env(&json!({"auth_method":"api_key"}), &node);
     assert!(retired.is_off);
@@ -592,7 +570,6 @@ fn empty_platform_counts() -> Map<String, Value> {
         "fault",
         "inactive",
         "enabled",
-        // Two-state totals the notify panel prefers: restricted accounts are still available.
         "available",
         "restricted",
         "unavailable",
@@ -644,14 +621,12 @@ fn add_class(bucket: &mut Map<String, Value>, c: &VmClass) {
     }
 }
 
-/// A host environment paired with the current scheduler snapshot.
 #[derive(Clone, Debug)]
 pub struct GeminiEnv {
     pub env: Value,
     pub live_node: Value,
 }
 
-/// `classifyPlatformAccounts({ vms, geminiEnvs, geminiScheduler, todayRevokedByPlatform, now, timeZone })`.
 pub fn classify_platform_accounts(
     vms: &[Value],
     envs: &[GeminiEnv],
@@ -680,8 +655,7 @@ pub fn classify_platform_accounts(
         for (p, bucket) in out.iter_mut() {
             if let Some(v) = nn(tr.get(*p)) {
                 let n = to_number(Some(v));
-                // The table also covers deleted slots, but gets a row only when a credential is
-                // replaced or removed: an account that died today and is still bound is not in it.
+                // DB table only records replaced/removed credentials; merge with live today_revoked.
                 let live = num0(bucket.get("today_revoked"));
                 bucket.insert("today_revoked".into(), num(if n > live { n } else { live }));
             }
@@ -694,7 +668,6 @@ pub fn classify_platform_accounts(
     Value::Object(m)
 }
 
-/// `reduceTodayRevokedRows(rows)` (`{ provider, revoked_cnt }`).
 pub fn reduce_today_revoked_rows(rows: &[Value]) -> Value {
     let mut out = json!({ "anthropic": 0, "openai": 0, "google": 0 });
     for r in rows {
@@ -705,7 +678,6 @@ pub fn reduce_today_revoked_rows(rows: &[Value]) -> Value {
     out
 }
 
-/// `makeEmptyPeriodStats(sinceIso, label)`.
 pub fn empty_period_stats(since: &str, label: &str) -> Value {
     let z = json!({ "anthropic": 0, "openai": 0, "google": 0 });
     json!({
@@ -730,7 +702,6 @@ pub fn empty_period_stats(since: &str, label: &str) -> Value {
     })
 }
 
-/// `reducePeriodStats({ sinceIso, label, usageRows, raRow })`.
 pub fn reduce_period_stats(
     since: &str,
     label: &str,
@@ -842,8 +813,6 @@ fn js_max(vals: impl Iterator<Item = f64>, init: f64) -> f64 {
     m
 }
 
-/// `collectServerSnapshot({ hostStatsFn, localDiskFn, localDisksFn, clusterManager })`. Inputs are
-/// what the functions return (`None` = no function / threw).
 pub fn collect_server_snapshot(
     local_host: Option<&Value>,
     local_disk: Option<&Value>,
@@ -956,8 +925,6 @@ pub fn collect_server_snapshot(
     json!({ "count": nodes.len(), "offline_count": offline, "nodes": nodes })
 }
 
-// ------------------------------------------------------------------------------- expiry
-
 pub const EXPIRY_DAY_MS: f64 = 86_400_000.0;
 const EXPIRY_URGENT_DAYS: f64 = 3.0;
 const EXPIRY_STALE_GRACE_DAYS: f64 = 1.0;
@@ -984,7 +951,6 @@ fn utc_parts(ms: f64) -> (i64, i64, i64) {
     (y, mo, d)
 }
 
-/// `parseExpiryTimestampMs(value, tz)`.
 pub fn parse_expiry_timestamp_ms(v: Js<'_>, tz: &str) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
@@ -1023,7 +989,6 @@ pub struct ExpiryWindow {
     pub timing_text: String,
 }
 
-/// `describeExpiryWindow(expiresAtMs, now, tz, warnDays)`.
 pub fn describe_expiry_window(exp: f64, now: f64, tz: &str, warn_days: f64) -> ExpiryWindow {
     let remaining = exp - now;
     let expired = remaining <= 0.0;
@@ -1060,8 +1025,6 @@ pub fn describe_expiry_window(exp: f64, now: f64, tz: &str, warn_days: f64) -> E
     }
 }
 
-/// `collectExpirySnapshot(...)`. `api_keys` / `crag_licenses` are the listed rows (`None` = the
-/// source is absent or skipped by the event switch).
 pub fn collect_expiry_snapshot(
     vm_list: &[Value],
     envs: &[GeminiEnv],
@@ -1124,7 +1087,6 @@ pub fn collect_expiry_snapshot(
             {
                 continue;
             }
-            // `geminiSlotPrefs` manual expiry: resolved by the caller into `subscription_expires_at`.
             let raw = nn(env.get("subscription_expires_at"));
             let Some(exp) = parse_expiry_timestamp_ms(raw, tz) else {
                 continue;
@@ -1294,7 +1256,6 @@ fn utf16_slice(s: &str, n: usize) -> String {
     vm2_core::jscompat_local::utf16_prefix(s, n).to_owned()
 }
 
-/// `String(a || b || '').trim() || null`.
 fn first_str(cands: &[Js<'_>]) -> Option<String> {
     let s = cands
         .iter()
@@ -1305,12 +1266,9 @@ fn first_str(cands: &[Js<'_>]) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-/// `String(a || b || ...)` when one is truthy.
 fn first_truthy_str(cands: &[Js<'_>]) -> Option<String> {
     cands.iter().find(|c| truthy(**c)).map(|c| to_js_string(*c))
 }
-
-// ---------------------------------------------------------------------- operational signals
 
 fn cooldown_floor(cfg: &Value) -> f64 {
     let c = cfg.get("cooldown_sec");
@@ -1318,8 +1276,6 @@ fn cooldown_floor(cfg: &Value) -> f64 {
     if v.is_nan() { f64::NAN } else { v.max(300.0) }
 }
 
-/// `detectOperationalSignals(snapshot, cfg, now)`.
-/// `pool_open`: platforms whose pool alert was sent and is not over yet.
 pub fn detect_operational_signals(
     snap: &Value,
     cfg: &Value,
@@ -1364,9 +1320,7 @@ pub fn detect_operational_signals(
         }
         // A pool with every account working is not low, however few accounts it has.
         let min_available = min_available.min(enabled);
-        // `info.valid === 0` (strict: a string "0" is not 0).
         let valid_zero = info.get("valid").and_then(Value::as_f64) == Some(0.0);
-        // One incident per pool: "low" is reported once, and once more (p0) when it empties.
         if on("pool_empty") && valid_zero {
             let issue: Vec<Value> = arr(snap.get("issue_accounts"))
                 .iter()
@@ -1438,7 +1392,6 @@ pub fn detect_operational_signals(
             },
         }));
     }
-    // #3846: per-account confirmed Codex upstream overload bursts (strict opt-in, one card per incident).
     if ev.get("account_upstream_error_burst") == Some(&Value::Bool(true)) {
         for row in arr(snap.get("account_overload_bursts")) {
             let id = to_js_string_or_empty(row.get("account_id"));
@@ -1464,7 +1417,6 @@ pub fn detect_operational_signals(
                 "debounce_sec": 0,
                 "repeat_on_cooldown": false,
                 "supports_recovery": false,
-                // Report the count in details, not as an escalation value: one card per incident.
                 "details": [
                     format!(
                         "近 {} 分钟：{} 次上游过载，涉及 {} 个请求（阈值 {} 次）。",
@@ -1488,8 +1440,7 @@ pub fn detect_operational_signals(
         if on("platform_error_spike") {
             for p in PLATFORMS {
                 let reqs = num0(r5.get("requests_by_platform").and_then(|m| m.get(p)));
-                // Failures on our side or upstream, not requests the caller got wrong. When the
-                // pool alert already says there are too few accounts, those failures are not news.
+                // Count only server/upstream faults, and suppress when a pool alert already explains them.
                 let count = |k: &str| num0(prop(r5.get(k), p));
                 let mut errs = count("fault_errors_by_platform");
                 if pool_alert.contains(&p) {
@@ -1659,7 +1610,6 @@ pub fn detect_operational_signals(
             if w.remaining_ms > key_warn * EXPIRY_DAY_MS {
                 continue;
             }
-            // A key made for less than the warning period was never going to last.
             let short_lived = item
                 .get("created_at_ms")
                 .and_then(Value::as_f64)
@@ -1754,7 +1704,6 @@ pub fn detect_operational_signals(
     out
 }
 
-/// "About to expire" and "expired" are two states, each reported once.
 fn stage(expired: bool) -> &'static str {
     if expired { ":expired" } else { "" }
 }
@@ -1770,7 +1719,6 @@ fn error_label(code: &str) -> &str {
     }
 }
 
-/// `${x}` of a JS value (undefined → "undefined").
 pub fn js_s(v: Js<'_>) -> String {
     to_js_string(v)
 }
@@ -1780,7 +1728,6 @@ static ACCOUNT_HASH_RE: LazyLock<Regex> =
 static SLOT_ALIAS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\p{L}\p{N} _.-]{1,48}$").expect("static regex"));
 
-/// errors.mjs `safeSlotAlias(value)`: a short display-safe slot label or `None`.
 pub fn safe_slot_alias(v: Js<'_>) -> Option<String> {
     let label = match v {
         Some(Value::String(s)) => s.trim(),
@@ -1794,10 +1741,7 @@ pub fn safe_slot_alias(v: Js<'_>) -> Option<String> {
     (cut == label).then(|| label.to_owned())
 }
 
-/// snapshot.mjs `queryAccountOverloadBursts` SQL (PG; `$1` since ISO, `$2` until ISO, `$3` threshold).
-/// Only confirmed Codex overloads carry this scope; the window is by completion time (a long
-/// stream may have started before it). Node writes a hashed `account_id`; Rust tags the attempt and
-/// keeps the raw id for diagnostics, so group by `overload_account` first, never the raw id.
+/// Window is by completion time; group by `overload_account` first, never raw `account_id`.
 pub const ACCOUNT_OVERLOAD_BURSTS_SQL: &str = "SELECT COALESCE(error_details_json::json->>'overload_account', account_id) AS account_id, \
      MIN(error_details_json::json->>'slot_label') AS label, MIN(vm_id) AS slot_id, \
      COUNT(DISTINCT vm_id)::bigint AS slots, COUNT(*)::bigint AS attempts, \
@@ -1807,8 +1751,6 @@ pub const ACCOUNT_OVERLOAD_BURSTS_SQL: &str = "SELECT COALESCE(error_details_jso
      GROUP BY 1 HAVING COUNT(*) >= $3 \
      ORDER BY COUNT(*) DESC, 1";
 
-/// `queryAccountOverloadBursts` row mapping: `{ ...row, slot_label: safeSlotAlias(label) ||
-/// safeSlotAlias(slot_id) }` without `label` / `slot_id`.
 pub fn reduce_account_overload_rows(rows: &[Value]) -> Vec<Value> {
     rows.iter()
         .map(|r| {

@@ -1,8 +1,3 @@
-//! `AppState`: the one shared handle every handler and job gets (replaces Node's module-level lets and
-//! the dozens of `get x()` closures, runtime.md §5-1). vm2-core cannot name the services of crates
-//! above it (store, slot, review …), so those are registered as typed extensions by vm2d at boot and
-//! looked up with [`AppState::ext`]; the set is frozen once the state is built.
-
 use crate::commit::{NoopInvalidation, SharedSink};
 use crate::config::CoreConfig;
 use crate::env::EnvMap;
@@ -61,12 +56,10 @@ impl AppState {
         }
     }
 
-    /// A service registered by vm2d at boot.
     pub fn ext<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.ext.get::<T>()
     }
 
-    /// The current normalized routing.json.
     pub fn routing(&self) -> Arc<crate::snapshot::Versioned<RoutingSnapshot>> {
         self.snapshots.routing.load()
     }

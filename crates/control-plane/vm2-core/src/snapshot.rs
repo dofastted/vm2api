@@ -1,8 +1,4 @@
-//! Configuration snapshots (architecture §4.2): each block is an `ArcSwap` cell readers load without
-//! locks; every store carries a generation drawn from one process-wide counter, so a reader can tell
-//! which publication it holds. A writer updates the source first (file / PG), then stores the new block,
-//! then publishes the invalidation. Backup restore rebuilds every block under one generation
-//! ([`Snapshots::begin_generation`]) while traffic is held back.
+//! Update source first, then store block, then publish invalidation; share one generation for restore swaps.
 
 use arc_swap::ArcSwap;
 use serde_json::Value;
@@ -10,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// A published block and the generation it was published under.
 #[derive(Debug)]
 pub struct Versioned<T> {
     pub generation: u64,
@@ -28,7 +23,6 @@ impl<T> SnapshotCell<T> {
         }
     }
 
-    /// Lock-free read of the current block.
     pub fn load(&self) -> Arc<Versioned<T>> {
         self.cell.load_full()
     }
@@ -42,7 +36,6 @@ impl<T> SnapshotCell<T> {
     }
 }
 
-/// Process-wide generation counter.
 #[derive(Debug, Default)]
 pub struct Generations(AtomicU64);
 
@@ -55,15 +48,12 @@ impl Generations {
     }
 }
 
-/// The normalized routing.json and where it came from.
 #[derive(Debug, Clone)]
 pub struct RoutingSnapshot {
     pub doc: Value,
     pub path: PathBuf,
 }
 
-/// Blocks owned by vm2-core. Other crates keep their own [`SnapshotCell`]s (users, keys, pools …)
-/// and draw generations from [`Snapshots::generations`] so one restore swap shares one number.
 pub struct Snapshots {
     pub generations: Generations,
     pub routing: SnapshotCell<RoutingSnapshot>,
@@ -79,7 +69,6 @@ impl Snapshots {
         }
     }
 
-    /// One generation for a multi-block swap (backup restore): store every rebuilt block with it.
     pub fn begin_generation(&self) -> u64 {
         self.generations.next()
     }

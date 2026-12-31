@@ -1,13 +1,3 @@
-//! CRAG subscription files on a node (`cluster/crag-subscription-files.mjs`), the cluster
-//! half of vm2-crag's `SubscriptionHost::publish_cluster_binding`.
-//!
-//! `<slot>/subscription-license/{device.json,registration.code}` (0600, slot owner on a root
-//! session) and `<slot>/subscription-host/{host_id,entitlement.code}` (0644): staged next to
-//! their targets, then swapped in one remote command under a `sync-pending` marker, so the
-//! slot sees a mixed set for milliseconds instead of four SFTP round trips. A digest per
-//! (connection, slot) skips unchanged rewrites; a fresh controller first asks the node what it
-//! already holds instead of raising `sync-pending` on a live stream.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +9,9 @@ use crate::error::ClusterResult;
 use crate::remote_fs::{NameRng, Owner, private_directories_script, run_remote, write_remote_file};
 use crate::ssh::session::{SshSession, shell_quote};
 
-/// `CRAG_HOST_MOUNT`.
 pub const CRAG_HOST_MOUNT: &str = concat!("/run", "/kin", "/crag-host");
 const SEP: &str = "--kin-subscription-file--";
 
-/// `clusterSubscriptionBinds(remoteDir)`.
 pub fn cluster_subscription_binds(remote_dir: &str) -> [String; 2] {
     [
         format!("{remote_dir}/subscription-host:{CRAG_HOST_MOUNT}:ro"),
@@ -34,14 +22,12 @@ pub fn cluster_subscription_binds(remote_dir: &str) -> [String; 2] {
     ]
 }
 
-/// `hasClusterSubscriptionBinds(container, remoteDir)`.
 pub fn has_cluster_subscription_binds(binds: &[String], remote_dir: &str) -> bool {
     cluster_subscription_binds(remote_dir)
         .iter()
         .all(|b| binds.contains(b))
 }
 
-/// `{ device, permit, hostId, entitlement }` (`readCragClusterSubscription`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionFiles {
     pub device: String,
@@ -51,7 +37,7 @@ pub struct SubscriptionFiles {
 }
 
 impl SubscriptionFiles {
-    /// `sha256(JSON.stringify(files))` with Node's key order.
+    /// Key order is fixed to match the remote node digest.
     pub fn digest(&self) -> String {
         let j = serde_json::json!({
             "device": self.device, "permit": self.permit, "hostId": self.host_id, "entitlement": self.entitlement,
@@ -60,7 +46,6 @@ impl SubscriptionFiles {
     }
 }
 
-/// The `publishedMatches` script.
 pub fn published_matches_script(host_dir: &str, license_dir: &str) -> String {
     let paths = [
         format!("{license_dir}/device.json"),
@@ -82,7 +67,6 @@ pub fn published_matches_script(host_dir: &str, license_dir: &str) -> String {
     parts.join(" && ")
 }
 
-/// `publishedMatches(client, hostDir, licenseDir, files)`: any read failure means "no".
 pub async fn published_matches(
     s: &dyn SshSession,
     host_dir: &str,
@@ -106,13 +90,11 @@ pub async fn published_matches(
     out == expected
 }
 
-/// Per (connection, slot root) publication state.
 #[derive(Default)]
 struct Record {
     digest: Option<String>,
 }
 
-/// (connection id, slot root) → publication record.
 type RecordMap = BTreeMap<(u64, String), Arc<tokio::sync::Mutex<Record>>>;
 
 #[derive(Default)]
@@ -133,9 +115,6 @@ impl Publications {
             .clone()
     }
 
-    /// `publishClusterSubscription(projectRoot, vm, session, { force })`. `files` = the slot's
-    /// subscription files (`None` → nothing to publish, `Ok(false)`). `slot_root` =
-    /// `remoteSlotDir(host, vm.id)`; `owner` = the slot owner on a root SSH session.
     #[allow(clippy::too_many_arguments)]
     pub async fn publish(
         &self,
@@ -147,7 +126,7 @@ impl Publications {
         force: bool,
     ) -> ClusterResult<bool> {
         let rec = self.record(s.conn_id(), slot_root);
-        // Publications of one slot on one connection run one after another (`record.pending`).
+        // Serialize publications per (connection, slot).
         let mut rec = rec.lock().await;
         let Some(f) = files else { return Ok(false) };
         let host_dir = format!("{slot_root}/subscription-host");

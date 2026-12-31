@@ -1,11 +1,6 @@
-//! scheduler-runtime.mjs `geminiQuotaExhaustedFromExplain`, lifted out of vm2-gemini
-//! `dispatch` so the control plane can classify a Gemini pool-exhausted explain without vm2-gemini.
-
 use scheduler_proto::{DecisionExplain, ExcludeReason};
 
-/// Exclusions that say nothing about whether a Gemini account could serve this request
-/// (it is not in this pool / key scope / tenant, not configured, or never offered the model).
-/// They neither prove nor disprove pool-wide quota exhaustion and are ignored.
+/// Structural exclusions (wrong pool/scope/model) neither prove nor disprove quota exhaustion.
 fn is_structural_exclusion(reason: ExcludeReason) -> bool {
     use ExcludeReason as R;
     matches!(
@@ -22,12 +17,7 @@ fn is_structural_exclusion(reason: ExcludeReason) -> bool {
     )
 }
 
-/// `geminiQuotaExhaustedFromExplain(explain, req)`: nothing ranked, and every excluded Gemini node
-/// that could otherwise serve the request is `quota_exhausted` (at least one). Any other exclusion
-/// (cooldown / transient ban / circuit / timeout, capacity, RPM, memory pressure, not schedulable,
-/// kernel busy, request-local `explicit_exclude`, ...) means the pool is unavailable for another
-/// reason, so the caller reports `pool_unavailable` instead of "account quota exhausted".
-/// (`req` only decides "is this a Gemini request"; callers pass Gemini explains only.)
+/// True only when nothing ranked and every eligible excluded Gemini node is `quota_exhausted`.
 pub fn gemini_quota_exhausted_from_explain(explain: &DecisionExplain) -> bool {
     if !explain.order.is_empty() || explain.excluded.is_empty() {
         return false;
@@ -68,14 +58,12 @@ mod tests {
     #[test]
     fn quota_exhausted_only_when_every_eligible_gemini_node_is_quota_exhausted() {
         use ExcludeReason as R;
-        // All eligible accounts out of quota (structural exclusions ignored).
         assert!(gemini_quota_exhausted_from_explain(&explain(&[
             ("gemini_env:a", R::QuotaExhausted),
             ("gemini_env:b", R::QuotaExhausted),
             ("gemini_env:c", R::ModelUnsupported),
             ("claude_vm:x", R::NodeCooldown),
         ])));
-        // One real 429 account + one account unavailable for any other reason: not quota.
         for other in [
             R::NodeCooldown,
             R::ModelCooldown,

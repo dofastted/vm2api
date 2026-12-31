@@ -1,8 +1,3 @@
-//! Judge usage telemetry (jev-usage.mjs): one row per HTTP attempt, no body, key, URL or provider
-//! error text. [`normalize_jev_usage`] builds the `jev_usage_events` row exactly like
-//! `normalizeJevUsage`. The gateway persists rows through `vm2_gate::usage_sink::StoreUsageSink`.
-//! [`MemoryUsageSink`] keeps rows and totals in memory for tests.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,31 +8,22 @@ use vm2_jscompat::regexp::Re;
 use vm2_jscompat::string::{JsString, lossy};
 use vm2_jscompat::time::iso_millis;
 
-/// One attempt as `classifyJev` records it (`attemptUsage`, jev-intercept.mjs:1481-1535).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttemptUsage {
-    /// `new Date(attemptStarted).toISOString()`.
     pub created_at: String,
-    /// `cfg.policy_request_id` (any JS value; only a label-shaped string survives).
     pub request_id: Option<Value>,
     pub provider: String,
     pub model: JsString,
     pub key_fingerprint: String,
-    /// `primary` | `shadow`.
     pub phase: &'static str,
     pub official_typesafe: bool,
-    /// `Number(response.status) || null`.
     pub http_status: Option<f64>,
-    /// `network_error` | `http_error` | `invalid_response` | `success` | `aborted`.
     pub outcome: &'static str,
     pub duration_ms: f64,
-    /// `responsePayload?.usage`.
     pub usage: Option<Value>,
-    /// `responsePayload?.model`.
     pub response_model: Option<Value>,
 }
 
-/// A `jev_usage_events` row (`normalizeJevUsage` output; same columns and values).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JevUsageEvent {
     pub id: String,
@@ -59,7 +45,6 @@ pub struct JevUsageEvent {
 }
 
 impl JevUsageEvent {
-    /// The row as a JS object in column order (`FIELDS` of jev-usage-repo.mjs).
     pub fn to_value(&self) -> Value {
         let mut o = vm2_jscompat::json::Object::new();
         let n = |v: Option<i64>| v.map_or(Value::Null, |x| Value::Number(x as f64));
@@ -86,7 +71,6 @@ impl JevUsageEvent {
     }
 }
 
-/// `jevKeyFingerprint(key)`: first 12 hex of SHA-256 of the key, `""` without one.
 pub fn jev_key_fingerprint(key: &[u16]) -> String {
     if key.is_empty() {
         return String::new();
@@ -94,7 +78,6 @@ pub fn jev_key_fingerprint(key: &[u16]) -> String {
     hex::encode(Sha256::digest(lossy(key).as_bytes()))[..12].to_string()
 }
 
-/// `isOfficialTypeSafeUrl(value)`: `new URL(value).origin === 'https://api.typesafe.ai'`.
 pub fn is_official_typesafe_url(value: &str) -> bool {
     match url::Url::parse(value) {
         Ok(u) => u.origin().ascii_serialization() == "https://api.typesafe.ai",
@@ -102,7 +85,6 @@ pub fn is_official_typesafe_url(value: &str) -> bool {
     }
 }
 
-/// `count(value)`: a safe integer in `[0, 1e9]`, else `None`.
 fn count(v: Option<&Value>) -> Option<i64> {
     match v {
         Some(Value::Number(n)) => count_f(*n),
@@ -122,7 +104,6 @@ static LABEL: Re = Re::new("^[a-zA-Z0-9_.:-]+$", "");
 static ISO: Re = Re::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", "");
 static FINGERPRINT: Re = Re::new("^[a-f0-9]{12}$", "");
 
-/// `label(value, max)`.
 fn label(v: Option<&Value>, max: usize) -> String {
     match v {
         Some(Value::String(s)) if s.len() <= max && LABEL.test(s) => lossy(s),
@@ -130,7 +111,6 @@ fn label(v: Option<&Value>, max: usize) -> String {
     }
 }
 
-/// `Math.round(x)`.
 fn math_round(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -139,8 +119,6 @@ fn math_round(x: f64) -> f64 {
     if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
-/// Days-in-month check `Date.parse` applies to an ISO string (V8 accepts day ≤ 31 for any month and
-/// rolls over, and hour 24 only as `24:00:00.000`).
 fn iso_parses(s: &str) -> bool {
     let b = s.as_bytes();
     let num = |a: usize, z: usize| s[a..z].parse::<u32>().unwrap_or(99);
@@ -158,8 +136,6 @@ fn iso_parses(s: &str) -> bool {
     h < 24 || (h == 24 && mi == 0 && se == 0 && ms == 0)
 }
 
-/// `normalizeJevUsage(value)` with the row id supplied (`randomUUID()` in Node) and the clock for
-/// the fallback `created_at`.
 pub fn normalize_jev_usage(value: &AttemptUsage, id: String, now_ms: i64) -> JevUsageEvent {
     let provider =
         if ["jev", "laya", "modernbert", "deepseek_fallback"].contains(&value.provider.as_str()) {
@@ -237,14 +213,11 @@ pub fn normalize_jev_usage(value: &AttemptUsage, id: String, now_ms: i64) -> Jev
     }
 }
 
-/// `shanghaiUsageDay(iso)`: the Asia/Shanghai calendar day of a timestamp.
 pub fn shanghai_usage_day(iso: &str) -> Option<String> {
     let ms = parse_iso_ms(iso)?;
     iso_millis((ms + 8 * 3_600_000) as f64).map(|s| s[..10].to_string())
 }
 
-/// `Date.parse` of the `YYYY-MM-DDTHH:mm:ss.sssZ` form (day overflow rolls into the next month,
-/// as V8 does).
 pub fn parse_iso_ms(iso: &str) -> Option<i64> {
     if !ISO.test(&vm2_jscompat::string::w(iso)) || !iso_parses(iso) {
         return None;
@@ -252,7 +225,6 @@ pub fn parse_iso_ms(iso: &str) -> Option<i64> {
     let p = |a: usize, z: usize| iso[a..z].parse::<i64>().ok();
     let (y, mo, d) = (p(0, 4)?, p(5, 7)?, p(8, 10)?);
     let (h, mi, s, ms) = (p(11, 13)?, p(14, 16)?, p(17, 19)?, p(20, 23)?);
-    // days_from_civil
     let (yy, m) = if mo <= 2 {
         (y - 1, mo + 9)
     } else {
@@ -266,18 +238,15 @@ pub fn parse_iso_ms(iso: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + s * 1000 + ms)
 }
 
-/// Where usage rows go. `record` must not block (the request path calls it); an `Err` is counted
-/// like a throwing Node recorder (`jevUsageStorageErrors`).
+/// Must not block (called on request path).
 pub trait JevUsageSink: Send + Sync {
     fn record(&self, event: JevUsageEvent) -> Result<(), String>;
 
-    /// Rows `record` accepted that could not be stored later.
     fn failed(&self) -> u64 {
         0
     }
 }
 
-/// A sink that drops everything (Node with no recorder installed).
 pub struct NoUsageSink;
 
 impl JevUsageSink for NoUsageSink {
@@ -286,7 +255,6 @@ impl JevUsageSink for NoUsageSink {
     }
 }
 
-/// `jev_usage_totals` counters (`COUNTS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UsageTotals {
     pub requests: i64,
@@ -299,7 +267,6 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
-    /// The amounts one event adds (jev-usage-repo.mjs `record`).
     pub fn of_event(e: &JevUsageEvent) -> Self {
         UsageTotals {
             requests: 1,
@@ -324,7 +291,6 @@ impl UsageTotals {
         self.unknown_cost_requests += o.unknown_cost_requests;
     }
 
-    /// As a row's counter columns (JS object in `COUNTS` order).
     pub fn to_value(&self) -> Value {
         let mut o = vm2_jscompat::json::Object::new();
         for (k, v) in [
@@ -342,11 +308,9 @@ impl UsageTotals {
     }
 }
 
-/// Rows and totals in memory, with Node's accounting (`'all'` + Shanghai day per phase).
 #[derive(Default)]
 pub struct MemoryUsageSink {
     rows: Mutex<Vec<JevUsageEvent>>,
-    /// (period, phase) → totals, in first-insert order.
     totals: Mutex<Vec<((String, String), UsageTotals)>>,
 }
 
@@ -388,8 +352,6 @@ impl JevUsageSink for MemoryUsageSink {
     }
 }
 
-/// `recordJevUsage` + `jevUsageStorageErrors`: feeds the failure watch, normalizes and hands the
-/// row to the sink.
 pub struct UsageRecorder {
     sink: Arc<dyn JevUsageSink>,
     alerts: Arc<super::alert::FailureWatch>,
@@ -405,7 +367,6 @@ impl UsageRecorder {
         }
     }
 
-    /// `recordJevUsage(value)` at `now_ms`.
     pub fn record(&self, value: &AttemptUsage, now_ms: i64) {
         self.alerts.observe(value, now_ms);
         let id = uuid::Uuid::new_v4().to_string();
@@ -415,7 +376,6 @@ impl UsageRecorder {
         }
     }
 
-    /// `jevUsageStorageErrors()`: rows the sink refused plus rows it failed to store later.
     pub fn storage_errors(&self) -> u64 {
         self.storage_errors.load(Ordering::Relaxed) + self.sink.failed()
     }

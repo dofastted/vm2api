@@ -1,15 +1,3 @@
-//! Gemini `/usage` quota probe monitor (gemini/usage-probe-monitor.mjs) and its panel wiring
-//! (`createGeminiPanelUsageProbeMonitor`, routes.mjs:2650-2740).
-//!
-//! Single flight per account (a probe already running for an id is shared), a concurrency
-//! semaphore re-read from the routing policy, exponential backoff for automatic runs (30 s
-//! doubling to 30 min; a manual probe clears it), a per-probe timeout
-//! (`gemini_usage_probe_timeout`), and one batch run at a time (`runNow`).
-//!
-//! Scheduling: Node arms a `setTimeout(interval)` on leader activation and after every run,
-//! and re-arms on routing changes. Here [`UsageProbeMonitor::tick`] is driven by a 1 s
-//! leader-only vm2-jobs job and keeps the same timeline (see DIFFERENCES.md).
-
 use crate::jsv::{iso, to_js_string, trim, truthy};
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -24,7 +12,6 @@ pub const BACKOFF_BASE_MS: i64 = 30_000;
 pub const BACKOFF_MAX_MS: i64 = 30 * 60_000;
 const HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
 
-/// `normalizeGeminiRouting(raw).pool` usage-probe policy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbePolicy {
     pub interval_secs: i64,
@@ -34,7 +21,6 @@ pub struct ProbePolicy {
 }
 
 impl ProbePolicy {
-    /// From the whole routing view (`raw?.gemini || raw`).
     pub fn from_routing(routing: &Value) -> Self {
         let raw = match routing.get("gemini") {
             Some(g) if truthy(g) => g,
@@ -77,7 +63,6 @@ impl ProbePolicy {
     }
 }
 
-/// `isGeminiUsageProbeTarget(env, { accountIds, ignoreWhitelist })`.
 pub fn is_usage_probe_target(env: &Value, account_ids: &[String], ignore_whitelist: bool) -> bool {
     if !matches!(env, Value::Object(_) | Value::Array(_)) {
         return false;
@@ -132,20 +117,17 @@ pub fn is_usage_probe_target(env: &Value, account_ids: &[String], ignore_whiteli
     true
 }
 
-/// What a probe returns (`probeOne` resolves with this; `Err` = it threw).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeError {
     pub code: String,
     pub stage: Option<String>,
 }
 
-/// The monitor's collaborators (`listEnvironments`, `getEnvironment`, `probeOne`).
 #[async_trait]
 pub trait ProbeBackend: Send + Sync {
     fn policy(&self) -> ProbePolicy;
     fn publish_usage(&self) {}
     async fn list_environments(&self) -> Result<Vec<Value>, ProbeError>;
-    /// `getEnvironment(id)`; `Ok(None)` = falsy.
     async fn get_environment(&self, id: &str) -> Result<Option<Value>, ProbeError>;
     async fn probe_one(
         &self,
@@ -309,7 +291,6 @@ impl UsageProbeMonitor {
         self.state.lock().backoff.retain(|(k, _)| k != id);
     }
 
-    /// The body shared by `runSingleProbe` and `probeAccount` once the environment is known.
     async fn execute(
         self: &Arc<Self>,
         id: String,
@@ -467,8 +448,7 @@ impl UsageProbeMonitor {
         self.track(&id, fut)
     }
 
-    /// Registers `fut` as the in-flight probe of `id` and removes it once it settles.
-    /// Runs on its own task so dropping the caller never leaves `in_flight` or the semaphore stuck.
+    /// Runs detached so dropping the caller never leaks `in_flight` or the semaphore permit.
     fn track(self: &Arc<Self>, id: &str, fut: BoxFuture<'static, Value>) -> SharedOutcome {
         let mut st = self.state.lock();
         if let Some((_, _, existing)) = st.in_flight.iter().find(|(k, _, _)| k == id) {
@@ -479,8 +459,7 @@ impl UsageProbeMonitor {
         let me = self.clone();
         let key = id.to_owned();
         let err_id = key.clone();
-        // Registered in `st.in_flight` below before dropping `st`, so `InflightProbeGuard` always
-        // observes and removes its own entry on normal exit or panic.
+        // Insert into `in_flight` before releasing lock so `InflightProbeGuard` always cleans up its entry.
         let task = vm2_panel::swr::spawn_load(async move {
             let _guard = InflightProbeGuard {
                 monitor: me,
@@ -504,7 +483,6 @@ impl UsageProbeMonitor {
         wrapped
     }
 
-    /// `probeAccount(envId, { force, reason, timeoutMs })` (no `env` option: looked up).
     pub fn probe_account(
         self: &Arc<Self>,
         env_id: &str,
@@ -569,7 +547,6 @@ impl UsageProbeMonitor {
         self.track(&id, fut)
     }
 
-    /// `resolveEnvById(id)`.
     async fn resolve_env(&self, id: &str) -> Result<Option<Value>, ProbeError> {
         if let Some(env) = self.backend.get_environment(id).await?.filter(truthy) {
             return Ok(Some(env));
@@ -580,7 +557,6 @@ impl UsageProbeMonitor {
             .find(|e| e.get("id").and_then(Value::as_str) == Some(id)))
     }
 
-    /// `runNow({ reason, manual, accountIds, ignoreWhitelist, timeoutMs })`.
     pub fn run_now(
         self: &Arc<Self>,
         reason: &str,
@@ -596,8 +572,7 @@ impl UsageProbeMonitor {
         let me = self.clone();
         let reason = reason.to_owned();
         let err_reason = reason.clone();
-        // Registered in `st.active_run` below before dropping `st`, so `ActiveRunGuard` always
-        // clears it even when the caller disconnects or the task panics.
+        // Insert into `active_run` before releasing lock so `ActiveRunGuard` always cleans up on disconnect/panic.
         let task = vm2_panel::swr::spawn_load(async move {
             let _guard = ActiveRunGuard {
                 monitor: me.clone(),
@@ -630,8 +605,7 @@ impl UsageProbeMonitor {
             let items = futures_util::future::join_all(futs).await;
             let skipped = |v: &Value| v.get("skipped").is_some_and(truthy);
             let ok = |v: &Value| v.get("ok").is_some_and(truthy);
-            // A scheduled pass reads all accounts. Publishing every successful sample
-            // separately makes the topology owner re-fetch the full host list per account.
+            // Publish once per batch so the topology owner does not re-fetch the full host list per account.
             if items.iter().any(ok) {
                 me.backend.publish_usage();
             }
@@ -679,8 +653,6 @@ impl UsageProbeMonitor {
         fut
     }
 
-    /// Leader-only 1 s tick: (re)arms the timer on activation and on interval changes, runs the
-    /// scheduled batch when due.
     pub async fn tick(self: &Arc<Self>) {
         let now = self.now();
         let policy = self.backend.policy();
@@ -716,7 +688,6 @@ impl UsageProbeMonitor {
         st.next_run_at = (interval > 0).then_some(now + interval * 1000);
     }
 
-    /// `stop()` (leader stop).
     pub fn stop(&self) {
         let mut st = self.state.lock();
         st.started = false;
@@ -724,7 +695,6 @@ impl UsageProbeMonitor {
         st.last_tick = None;
     }
 
-    /// `getStatus()`.
     pub fn status(&self) -> Map<String, Value> {
         let policy = self.backend.policy();
         let now = self.now();
@@ -851,7 +821,6 @@ async fn dropped_caller_still_finishes_probe_and_clears_inflight_and_active_run(
         }
     }
 
-    // 1. Single probe whose caller drops mid-flight must still release its sem permit and clear in_flight.
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let host = Arc::new(BlockingHost {
@@ -879,7 +848,6 @@ async fn dropped_caller_still_finishes_probe_and_clears_inflight_and_active_run(
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    // 2. Batch run_now whose caller drops mid-flight must still clear active_run.
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     *host.entered.lock() = Some(entered_tx);
     let batch_caller = {

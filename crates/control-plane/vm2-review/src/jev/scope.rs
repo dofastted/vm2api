@@ -1,8 +1,3 @@
-//! Which slots the JEV layers cover (jev-intercept.mjs:488-746): scope lists, the `platform:plan`
-//! key of an account (with the Claude tier inference of pool/claude-tier.mjs and
-//! oauth/crs-usage-probe.mjs `isInventedFableWindow`), the panel inventory and the in-scope test the
-//! gate runs. Accounts are JS objects ([`Value`]) exactly as Node passes them around.
-
 use std::cmp::Ordering;
 
 use vm2_jscompat::json::{Object, Value, to_js_string};
@@ -14,7 +9,6 @@ use crate::js::{is_true, number};
 
 pub const PLAN_TYPE_NONE: &str = "none";
 
-/// `GPT_PLAN_BUCKETS` (id, label, ids).
 const GPT_PLAN_BUCKETS: [(&str, &str, &[&str]); 9] = [
     ("free", "Free", &["free", "free_workspace", "guest"]),
     ("go", "Go", &["go"]),
@@ -46,7 +40,6 @@ const GPT_PLAN_BUCKETS: [(&str, &str, &[&str]); 9] = [
     ("edu_pro", "Edu Pro", &["edu_pro"]),
 ];
 
-/// `SCOPE_PLAN_RANK`.
 const SCOPE_PLAN_RANK: [&str; 12] = [
     "all",
     "max",
@@ -66,7 +59,6 @@ fn get<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
     v?.get(key)
 }
 
-/// `a != null` on a property read.
 fn present(v: Option<&Value>) -> bool {
     v.is_some_and(|x| !x.is_nullish())
 }
@@ -75,12 +67,10 @@ fn truthy(v: Option<&Value>) -> bool {
     v.is_some_and(Value::truthy)
 }
 
-/// `a || b`.
 fn or<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     if truthy(a) { a } else { b }
 }
 
-/// `a ?? b`.
 fn nullish<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     if present(a) { a } else { b }
 }
@@ -89,7 +79,6 @@ fn is_str(v: Option<&Value>, lit: &str) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| eq_str(s, lit))
 }
 
-/// `String(value ?? '').trim().toLowerCase()`.
 pub fn scope_text(value: Option<&Value>) -> JsString {
     match value {
         None | Some(Value::Null) => Vec::new(),
@@ -97,7 +86,6 @@ pub fn scope_text(value: Option<&Value>) -> JsString {
     }
 }
 
-/// `scopeList(raw)`: trimmed, lowercased (≤ 160 units), deduped, at most 200.
 pub fn scope_list(raw: Option<&Value>) -> Vec<JsString> {
     let Some(Value::Array(items)) = raw else {
         return Vec::new();
@@ -118,12 +106,10 @@ pub fn scope_list(raw: Option<&Value>) -> Vec<JsString> {
 
 static SCOPE_PAIR: Re = Re::new("^(claude|gpt|google):[a-z0-9_-]{1,64}$", "");
 
-/// `isScopePair(value)`.
 pub fn is_scope_pair(value: &[u16]) -> bool {
     SCOPE_PAIR.test(value)
 }
 
-/// `scopePairs(raw)`.
 pub fn scope_pairs(raw: Option<&Value>) -> Vec<JsString> {
     scope_list(raw)
         .into_iter()
@@ -133,7 +119,6 @@ pub fn scope_pairs(raw: Option<&Value>) -> Vec<JsString> {
 
 static NOT_PLAN_CHAR: Re = Re::new("[^a-z0-9_-]", "g");
 
-/// `gptPlanBucket(raw)`.
 fn gpt_plan_bucket(raw: Option<&Value>) -> JsString {
     let plan = scope_text(raw);
     gpt_plan_bucket_text(&plan)
@@ -158,7 +143,6 @@ fn gpt_plan_bucket_text(plan: &[u16]) -> JsString {
     }
 }
 
-/// `pairsFromLegacyPlans(planTypes)`.
 pub fn pairs_from_legacy_plans(plan_types: &[JsString]) -> Vec<JsString> {
     let mut out: Vec<Value> = Vec::new();
     for plan in plan_types {
@@ -176,7 +160,6 @@ pub fn pairs_from_legacy_plans(plan_types: &[JsString]) -> Vec<JsString> {
     scope_pairs(Some(&Value::Array(out)))
 }
 
-/// `GOOGLE_PLAN_LABELS`.
 const GOOGLE_PLAN_LABELS: [(&str, &str); 5] = [
     ("ultra", "Ultra"),
     ("pro", "Pro"),
@@ -185,7 +168,6 @@ const GOOGLE_PLAN_LABELS: [(&str, &str); 5] = [
     ("api_key", "API Key"),
 ];
 
-/// `googlePlanBucket(rawPlan, planId, authMethod)`.
 fn google_plan_bucket(
     raw: Option<&Value>,
     plan_id: Option<&Value>,
@@ -221,8 +203,6 @@ fn google_plan_bucket(
     }
 }
 
-/// Platform of an account: `"claude"`, `"google"`, `"gpt"`, or `"api"` for a third-party endpoint
-/// that speaks for none of the three. `api` has no scope pair, so only a named account selects it.
 pub fn scope_platform_of(account: Option<&Value>) -> &'static str {
     let platform = scope_text(get(account, "platform"));
     let family = scope_text(get(account, "family"));
@@ -255,7 +235,6 @@ pub fn scope_platform_of(account: Option<&Value>) -> &'static str {
 
 static CLAUDE_MAX_RATE: Re = Re::new("(?:^|_)claude_max(?:_|$)", "");
 
-/// `claudeSubscriptionPlan(account)`.
 fn claude_subscription_plan(account: Option<&Value>) -> Option<&'static str> {
     let tier = scope_text(get(account, "account_tier"));
     if is_str(get(account, "account_tier_source"), "profile") {
@@ -281,7 +260,6 @@ fn claude_subscription_plan(account: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-/// crs-usage-probe.mjs `normOiUtil(u)`.
 fn norm_oi_util(u: Option<&Value>) -> Option<f64> {
     match u {
         None | Some(Value::Null) => return None,
@@ -295,7 +273,6 @@ fn norm_oi_util(u: Option<&Value>) -> Option<f64> {
     Some(if n > 1.5 { n / 100.0 } else { n })
 }
 
-/// crs-usage-probe.mjs `isInventedFableWindow(fb, quota)`.
 fn is_invented_fable_window(fb: Option<&Value>, quota: &QuotaView) -> bool {
     let status = get(fb, "status");
     let st = if truthy(status) { number(status) } else { 0.0 };
@@ -316,7 +293,6 @@ fn is_invented_fable_window(fb: Option<&Value>, quota: &QuotaView) -> bool {
     oi.is_some_and(|o| o >= 1.0) && !truthy(reset)
 }
 
-/// claude-tier.mjs `quotaView(vm, quota)`.
 struct QuotaView<'a> {
     utilization_7d_oi: Option<&'a Value>,
     reset_7d_oi: Option<&'a Value>,
@@ -338,7 +314,6 @@ fn quota_view<'a>(vm: Option<&'a Value>, quota: Option<&'a Value>) -> QuotaView<
     }
 }
 
-/// claude-tier.mjs `hasClaudeFableUsage(vm, quota)`.
 fn has_claude_fable_usage(vm: Option<&Value>, quota: Option<&Value>) -> bool {
     let q = quota_view(vm, quota);
     if present(q.usage_has_fable) {
@@ -359,7 +334,6 @@ fn has_claude_fable_usage(vm: Option<&Value>, quota: Option<&Value>) -> bool {
     !is_invented_fable_window(if truthy(fb) { fb } else { None }, &q)
 }
 
-/// claude-tier.mjs `isProRateLimitTier(tier)`.
 fn is_pro_rate_limit_tier(tier: Option<&Value>) -> bool {
     let text = match tier {
         Some(v) if v.truthy() => to_lower(trim(&to_js_string(v))),
@@ -372,7 +346,6 @@ fn tier_is(v: Option<&Value>, lit: &str) -> bool {
     is_str(v, lit)
 }
 
-/// claude-tier.mjs `inferClaudeTier(vm, quota).key` where `vm` carries an explicit `has_token`.
 fn infer_claude_tier(vm: Option<&Value>, has_token: bool, quota: Option<&Value>) -> &'static str {
     let has_token = has_token || truthy(get(vm, "has_access"));
     if !has_token {
@@ -419,7 +392,6 @@ fn infer_claude_tier(vm: Option<&Value>, has_token: bool, quota: Option<&Value>)
     "pro"
 }
 
-/// `scopePlanOf(account)`.
 pub fn scope_plan_of(account: Option<&Value>) -> JsString {
     match scope_platform_of(account) {
         "google" => {
@@ -449,7 +421,6 @@ pub fn scope_plan_of(account: Option<&Value>) -> JsString {
     let has_token = truthy(get(account, "has_token"));
     let has_access = truthy(get(account, "has_access"));
     if has_usage || has_token || has_access {
-        // inferClaudeTier({ ...account, has_token: !!(has_token || has_access || hasUsage) }, account)
         let tier = infer_claude_tier(account, has_token || has_access || has_usage, account);
         if tier == "max" || tier == "pro" {
             return w(tier);
@@ -462,7 +433,6 @@ pub fn scope_plan_of(account: Option<&Value>) -> JsString {
     w(PLAN_TYPE_NONE)
 }
 
-/// `scopeKeyOf(account)`: `platform:plan`.
 pub fn scope_key_of(account: Option<&Value>) -> JsString {
     let mut key = w(scope_platform_of(account));
     key.push(b':' as u16);
@@ -470,7 +440,6 @@ pub fn scope_key_of(account: Option<&Value>) -> JsString {
     key
 }
 
-/// `scopeKeyLabel(key)`.
 pub fn scope_key_label(key: Option<&Value>) -> JsString {
     let text = scope_text(key);
     let split = text.iter().position(|&c| c == b':' as u16);
@@ -518,8 +487,6 @@ pub fn scope_key_label(key: Option<&Value>) -> JsString {
     out
 }
 
-/// ICU root collation weight of the characters a scope plan can hold (`[a-z0-9_-]`): `_` < `-` <
-/// digits < letters. Other units (unreachable here) sort after, by code unit.
 fn collation_weight(c: u16) -> u32 {
     match c {
         0x5F => 0,
@@ -530,21 +497,18 @@ fn collation_weight(c: u16) -> u32 {
     }
 }
 
-/// `a.localeCompare(b)` for scope plans.
 fn locale_compare(a: &[u16], b: &[u16]) -> Ordering {
     a.iter()
         .map(|&c| collation_weight(c))
         .cmp(b.iter().map(|&c| collation_weight(c)))
 }
 
-/// `left.split(':')` → `[platform, plan]` (plan = second piece or undefined).
 fn split2(key: &[u16]) -> (&[u16], Option<&[u16]>) {
     let mut parts = key.split(|&c| c == b':' as u16);
     let platform = parts.next().unwrap_or(&[]);
     (platform, parts.next())
 }
 
-/// `compareScopeKeys(left, right)`.
 fn compare_scope_keys(left: &[u16], right: &[u16]) -> Ordering {
     let (lp, lplan) = split2(left);
     let (rp, rplan) = split2(right);
@@ -567,7 +531,6 @@ fn compare_scope_keys(left: &[u16], right: &[u16]) -> Ordering {
     if d != 0 {
         return d.cmp(&0);
     }
-    // `lplan.localeCompare(rplan)` (a missing plan is the string "undefined").
     let undefined = w("undefined");
     locale_compare(lplan.unwrap_or(&undefined), rplan.unwrap_or(&undefined))
 }
@@ -579,8 +542,6 @@ fn obj_or_empty(v: Option<&Value>) -> Object {
     }
 }
 
-/// `{ ...a, ...b }` over object-like values (arrays/strings only contribute index keys, which
-/// nothing here reads; they are skipped).
 fn spread(a: Option<&Value>, b: Option<&Value>) -> Object {
     let mut out = obj_or_empty(a);
     if let Some(Value::Object(o)) = b {
@@ -591,7 +552,6 @@ fn spread(a: Option<&Value>, b: Option<&Value>) -> Object {
     out
 }
 
-/// oauth-credentials.mjs `hasAccessPresence(claude || {})`.
 fn has_access_presence(claude: Option<&Value>) -> bool {
     let c = if truthy(claude) { claude } else { None };
     [
@@ -620,8 +580,6 @@ fn nullish_or_null(v: Option<&Value>) -> Value {
     }
 }
 
-/// `scopeAccountFromVm(vm, quota)`: the account view the scope is matched against. `vm = None` is
-/// JS `undefined` (the `{}` default); a non-object `vm` (null, string, number) gives `None`.
 pub fn scope_account_from_vm(vm: Option<&Value>, quota: Option<&Value>) -> Option<Value> {
     let empty = Value::Object(Object::new());
     let vm_v = match vm {
@@ -762,7 +720,6 @@ pub fn scope_account_from_vm(vm: Option<&Value>, quota: Option<&Value>) -> Optio
     Some(Value::Object(out))
 }
 
-/// `scopeAccountFromGeminiEnv(env)`: a Gemini environment as the same account view.
 pub fn scope_account_from_gemini_env(env: &Value) -> Option<Value> {
     let env = Some(env);
     if !truthy(get(env, "id")) {
@@ -811,7 +768,6 @@ pub fn scope_account_from_gemini_env(env: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// `buildScopeInventory(vms, selectedKeys, geminiEnvs)`.
 pub fn build_scope_inventory(
     vms: &[Value],
     selected_keys: &[Value],
@@ -899,12 +855,10 @@ pub fn build_scope_inventory(
     Value::Object(out)
 }
 
-/// `jevScopeConfigured(jev)`.
 pub fn jev_scope_configured(jev: Option<&JevConfig>) -> bool {
     jev.is_some_and(|j| !j.account_platform_plans.is_empty() || !j.account_ids.is_empty())
 }
 
-/// Whether any account of `platform` (`claude`, `gpt`, `google`, `api`) can be in scope.
 pub fn jev_scope_waits(jev: Option<&JevConfig>, platform: &str) -> bool {
     let Some(j) = jev else {
         return platform == "claude";
@@ -926,10 +880,7 @@ pub fn jev_scope_waits(jev: Option<&JevConfig>, platform: &str) -> bool {
         .any(|k| vm2_jscompat::string::starts_with(k, &prefix))
 }
 
-/// The one account-scope decision: the gate, the upstream write-back and the panel all use it.
-/// With nothing configured only Anthropic accounts are in scope (plus the platforms switched on);
-/// a configured scope is a strict union of `platform:plan`, `platform:all` and named accounts.
-/// No account context matches nothing.
+/// Unconfigured scope matches Anthropic + enabled platforms; configured scope is a strict union only.
 pub fn jev_account_in_scope(jev: Option<&JevConfig>, account: Option<&Value>) -> bool {
     let Some(account) = account.filter(|a| a.truthy()) else {
         return false;
@@ -998,7 +949,6 @@ mod tests {
         let gpt = json!({"id": "vm-3", "platform": "gpt", "plan_type": "team"});
         let google = json!({"id": "gem-1", "platform": "google", "plan_type": "ultra"});
 
-        // The platform switches do not widen a configured scope.
         let c = cfg(json!({
             "account_platform_plans": ["claude:max"],
             "openai_platform_enabled": true,
@@ -1009,7 +959,6 @@ mod tests {
             assert!(!hits(&c, other.clone()), "{other}");
         }
 
-        // `google:all` survives normalization.
         let c = cfg(json!({"account_platform_plans": ["Google:All"]}));
         assert_eq!(c.account_platform_plans, vec![w("google:all")]);
         assert!(hits(&c, google.clone()) && !hits(&c, max.clone()) && !hits(&c, gpt.clone()));

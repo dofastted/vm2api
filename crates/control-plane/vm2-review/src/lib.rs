@@ -1,7 +1,3 @@
-//! vm2 request review, ported from the Node fork (pure computation; no network, database or
-//! judge calls). See README.md in this crate for the stage map and the interfaces the
-//! orchestration package needs, and DIFFERENCES.md for every intended deviation from Node.
-
 pub mod distill;
 pub mod document;
 pub mod hard;

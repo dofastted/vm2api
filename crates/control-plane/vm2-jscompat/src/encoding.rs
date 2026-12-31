@@ -1,9 +1,3 @@
-//! Node `Buffer` text encodings used by the review code.
-
-/// `Buffer.from(text, 'base64')`: Node's forgiving decoder. Each UTF-16 unit is read as its low
-/// byte (`static_cast<uint8_t>`, so U+4E2D '中' reads as '-' and U+202F as '/'); bytes outside the
-/// base64 and base64url alphabets are skipped, decoding stops at the first `=`, a final group of
-/// 2 or 3 characters yields 1 or 2 bytes (spare bits ignored), a single trailing one is dropped.
 pub fn base64_decode_lenient(text: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
     let mut acc: u32 = 0;
@@ -35,7 +29,6 @@ pub fn base64_decode_lenient(text: &[u16]) -> Vec<u8> {
     out
 }
 
-/// `Buffer.from(bytes).toString('base64')` (standard alphabet, padded).
 pub fn base64_encode(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -62,9 +55,6 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// UTF-8 bytes → JS string when they are valid UTF-8 (what a fatal `TextDecoder` accepts, and
-/// what `buf.toString('utf8')` round-trips); `strip_bom` drops one leading U+FEFF as
-/// `TextDecoder` does by default (`Buffer#toString` keeps it).
 pub fn utf8_decode_strict(bytes: &[u8], strip_bom: bool) -> Option<Vec<u16>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let text = if strip_bom {

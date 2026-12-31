@@ -29,7 +29,6 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
@@ -48,6 +47,7 @@ import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import {
   geminiNotConfigured,
+  proxiesGeminiInventoryQueryOptions,
   proxyMatchesAccount,
   proxyInGeminiFilter,
   proxyPageGeminiSeats,
@@ -196,10 +196,11 @@ export function ProxiesPage() {
   const slotsCap = Number(tot.slots_cap ?? total * bindLimit)
   const [geminiFilter, setGeminiFilter] = useState(false)
   const [move, setMove] = useState<{ id: string; vmId: string } | null>(null)
-  const geminiInventory = useQuery({
-    ...geminiInventoryOptions(),
-    enabled: canManage && (cfg.bind_limit != null || batchMode),
-  })
+  const geminiInventory = useQuery(
+    proxiesGeminiInventoryQueryOptions(
+      canManage && (cfg.bind_limit != null || batchMode)
+    )
+  )
   const geminiSeats = useMemo(
     () => proxyPageGeminiSeats(canManage, cfg.bind_limit, geminiInventory.data),
     [canManage, cfg.bind_limit, geminiInventory.data]

@@ -1,27 +1,15 @@
-//! notify/noise-engine.mjs: the 7-stage anti-noise engine (debounce, dedup, cooldown + escalation,
-//! quiet hours, batch coalescing, paired recovery, healthy skip) over an [`AuditStore`]
-//! (`notify_incident_state` / `notify_deliveries`).
-
 use crate::js::*;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
-/// The audit repo the engine and the monitor use (Node `NotifyAuditRepo`; errors read as `null`
-/// like the engine's `safe*` wrappers).
 #[async_trait]
 pub trait AuditStore: Send + Sync {
-    /// `getIncidentState(fp)` → the mapped row (`mapIncidentRow`).
     async fn get_incident_state(&self, fp: &str) -> Option<Value>;
-    /// `listIncidentStates()` (newest `last_seen_at` first).
     async fn list_incident_states(&self) -> Vec<Value>;
-    /// `upsertIncidentState(row)` → the stored row.
     async fn upsert_incident_state(&self, row: &Value) -> Option<Value>;
-    /// `recordDelivery(entry)` → the stored row.
     async fn record_delivery(&self, entry: &Value) -> Option<Value>;
-    /// `pruneDeliveries({ retentionDays, now })`.
     async fn prune_deliveries(&self, retention_days: f64, now: f64);
-    /// `getSummary({ range, now })` (the efficiency KPI).
     async fn get_summary(&self, range: &str, now: f64) -> Option<Value>;
 }
 
@@ -54,7 +42,6 @@ fn parse_clock_minutes(v: Js<'_>) -> Option<i64> {
     Some(h * 60 + m)
 }
 
-/// `isWithinQuietHours(nowMs, quietHours, tz)`.
 pub fn is_within_quiet_hours(now: f64, qh: Js<'_>, tz: &str) -> bool {
     if !truthy(prop(qh, "enabled")) {
         return false;
@@ -79,7 +66,6 @@ pub fn is_within_quiet_hours(now: f64, qh: Js<'_>, tz: &str) -> bool {
 
 pub struct Batch {
     pub events: Vec<Value>,
-    /// The incident rows before this message, to put back when it reaches no channel.
     pub prior: Vec<Option<Value>>,
     pub merged_count: usize,
     pub severity: String,
@@ -91,7 +77,6 @@ pub struct Evaluation {
     pub decisions: Vec<Value>,
 }
 
-/// `createNoiseEngine({ repo })`.
 pub struct NoiseEngine<'a> {
     pub store: &'a dyn AuditStore,
 }
@@ -109,12 +94,9 @@ fn obj_with(base: Option<&Value>, extra: Value) -> Value {
     Value::Object(m)
 }
 
-/// An incident is over once its signal has been gone this long. A value that crosses its threshold
-/// back and forth, or one bad reading, stays one incident: no "recovered", no second alert.
+/// Signal must stay absent this long before resolving to prevent flap re-alerts.
 pub const RECOVERY_HOLD_MS: f64 = 30.0 * 60_000.0;
 
-/// Written on incidents these rules have seen. An older row whose signal no longer exists was
-/// closed by the upgrade, not by a recovery.
 const RULES: u64 = 2;
 
 fn meta_with(existing: Option<&Value>, title: &str, supports: bool) -> Value {
@@ -133,13 +115,11 @@ impl NoiseEngine<'_> {
         }
     }
 
-    /// `getState(fp)`.
     pub async fn get_state(&self, fp: &str) -> Option<Value> {
         self.store.get_incident_state(fp).await
     }
 
-    /// `evaluate(signals, { cfg, now, unavailableEventTypes })`: incidents of an unavailable event
-    /// type (its observation failed this round) are neither resolved nor recovered.
+    /// Incidents of an unavailable event type (failed observation) are neither resolved nor recovered.
     pub async fn evaluate(
         &self,
         signals: &[Value],
@@ -228,7 +208,6 @@ impl NoiseEngine<'_> {
                 .store
                 .get_incident_state(&fp)
                 .await
-                // Another account in the same slot is another incident.
                 .filter(|e| match (account, e.pointer("/meta/account")) {
                     (Some(a), Some(b)) => !truthy(Some(b)) || a == b,
                     _ => true,
@@ -310,8 +289,7 @@ impl NoiseEngine<'_> {
                     _ => false,
                 };
                 let escalated = sev_esc || val_esc;
-                // Getting worse is confirmed like a new incident; an incident that stayed milder
-                // for the hold time can get worse again.
+                // Escalation is confirmed like a new incident; staying milder for the hold time resets it.
                 let mark = |k: &str| ex.pointer(&format!("/meta/{k}")).and_then(Value::as_f64);
                 let rise = escalated.then(|| mark("rise_since").unwrap_or(now));
                 let milder = sev_rank(sig.get("severity")) < sev_rank(ex.get("severity"));
@@ -343,7 +321,6 @@ impl NoiseEngine<'_> {
                 } else {
                     0.0
                 };
-                // `!lastSentMs` is true for 0 and NaN.
                 let cooldown_elapsed =
                     last_sent == 0.0 || last_sent.is_nan() || now - last_sent >= cooldown * 1000.0;
                 if !escalated {
@@ -582,7 +559,6 @@ impl NoiseEngine<'_> {
         }
     }
 
-    /// The message reached no channel: the next check sends it again.
     pub async fn undo_sent(&self, batch: &Batch) {
         for (sig, prior) in batch.events.iter().zip(&batch.prior) {
             let Some(row) = self
@@ -606,8 +582,6 @@ impl NoiseEngine<'_> {
         }
     }
 
-    /// Keep an incident open without a message: the account was already reported, or it was dead
-    /// long before anyone watched it.
     pub async fn adopt(&self, sig: &Value, row: Option<&Value>, now: f64) {
         let held = row.is_some_and(|r| {
             r["state"] == "firing"
@@ -634,7 +608,6 @@ impl NoiseEngine<'_> {
             .await;
     }
 
-    /// `recordDeliveryOutcome({...})`.
     pub async fn record_delivery_outcome(&self, o: &Value, now: f64) -> Option<Value> {
         let g = |k: &str, d: Value| o.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d);
         let ok = o.get("ok") != Some(&Value::Bool(false));
@@ -658,7 +631,6 @@ impl NoiseEngine<'_> {
             .await
     }
 
-    /// `recordHealthySkip({...})`.
     pub async fn record_healthy_skip(&self, o: &Value, now: f64) -> Option<Value> {
         let g = |k: &str, d: Value| o.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d);
         self.store
@@ -678,12 +650,10 @@ impl NoiseEngine<'_> {
     }
 }
 
-/// An in-process [`AuditStore`] with `NotifyAuditRepo`'s row shapes (tests, no database).
 #[derive(Default)]
 pub struct MemoryAudit {
     pub states: Mutex<Vec<Value>>,
     pub deliveries: Mutex<Vec<Value>>,
-    /// Monotonic insert order for `last_seen_at` ties (SQLite rowid order).
     seq: Mutex<u64>,
     pub ids: Mutex<u64>,
 }
@@ -718,7 +688,6 @@ fn finite_or_null(v: Js<'_>) -> Value {
     }
 }
 
-/// `mapDeliveryRow(row)` shape from a `recordDelivery` entry.
 pub fn delivery_row(e: &Value, id: String, now_iso: &str) -> Value {
     let merged = {
         let n = num0(e.get("merged_count"));
@@ -767,7 +736,6 @@ pub fn delivery_row(e: &Value, id: String, now_iso: &str) -> Value {
     })
 }
 
-/// `mapIncidentRow(upsert(state))`.
 fn incident_row(s: &Value, prev_first: Option<&Value>, now_iso: &str) -> Value {
     let t = |k: &str, d: &str| {
         if truthy(s.get(k)) {
@@ -822,7 +790,6 @@ impl AuditStore for MemoryAudit {
     }
     async fn list_incident_states(&self) -> Vec<Value> {
         let mut all: Vec<Value> = self.states.lock().clone();
-        // ORDER BY last_seen_at DESC, ties in rowid order.
         all.sort_by(|a, b| {
             let la = a["row"]["last_seen_at"].as_str().unwrap_or("");
             let lb = b["row"]["last_seen_at"].as_str().unwrap_or("");
@@ -901,7 +868,6 @@ impl AuditStore for MemoryAudit {
     }
 }
 
-/// The production store: PostgreSQL `notify_deliveries` / `notify_incident_state`.
 pub struct PgAudit {
     pub repo: vm2_store::repos::notify_audit::NotifyAuditRepo,
 }

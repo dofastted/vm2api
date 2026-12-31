@@ -1,10 +1,4 @@
-//! Node edit (`cluster/node-edit.mjs` + `cluster-manager.mjs:710-875` `_prepareEdit` /
-//! `_assertEditCurrent` / `_probeEdit` / `probeUpdate` / `update`): edits keep the node's
-//! placement identity. A connection edit authenticates a candidate connection first, checks
-//! that every existing slot container still belongs to the node under the new login, then
-//! swaps the candidate into the existing link object (relay closures keep working).
-//!
-//! The pure parts here are golden-tested (`node_edit.json`); the manager methods use them.
+//! Connection edits verify all existing slot containers under the candidate login before swapping it into the existing link.
 
 use serde_json::{Map, Value, json};
 
@@ -25,7 +19,6 @@ pub const EDIT_FIELDS: [&str; 9] = [
     "expected_updated_at",
 ];
 
-/// `nodeEditConflict()`.
 pub fn node_edit_conflict() -> ClusterError {
     ClusterError::new(
         409,
@@ -34,10 +27,6 @@ pub fn node_edit_conflict() -> ClusterError {
     )
 }
 
-/// `assertNodeEditable(nodeId)`'s verdict (server.mjs:1895): `slot_busy` = any slot on the node
-/// has requests in flight (or the scheduler snapshot is stale) or its slot lock is held;
-/// `image_build_running` = `SlotImageJobs::build_running(node_id)`. vm2d's
-/// `ManagerHooks::assert_node_editable` gathers the two and calls this.
 pub fn assert_node_editable(slot_busy: bool, image_build_running: bool) -> ClusterResult<()> {
     if slot_busy || image_build_running {
         return Err(ClusterError::new(
@@ -53,7 +42,6 @@ fn bad(msg: &str) -> ClusterError {
     ClusterError::new(400, "invalid_node_patch", msg)
 }
 
-/// `validateNodeEditPatch(node, patch)`.
 pub fn validate_node_edit_patch(node: &Value, patch: &Value) -> ClusterResult<()> {
     let Some(p) = patch.as_object() else {
         return Err(bad("节点更新包含不支持的字段"));
@@ -87,7 +75,6 @@ pub fn validate_node_edit_patch(node: &Value, patch: &Value) -> ClusterResult<()
     Ok(())
 }
 
-/// `mergeNodeEdit(node, secrets, patch)` → the merged form (input of `parseNodeInput`).
 pub fn merge_node_edit(node: &Value, secrets: &NodeSecrets, patch: &Value) -> ClusterResult<Value> {
     validate_node_edit_patch(node, patch)?;
     let p = patch.as_object().cloned().unwrap_or_default();
@@ -147,14 +134,12 @@ pub fn merge_node_edit(node: &Value, secrets: &NodeSecrets, patch: &Value) -> Cl
     Ok(Value::Object(next))
 }
 
-/// `labelOnly` edit: every key is `label` or `expected_updated_at`.
 pub fn is_label_only(patch: &Value) -> bool {
     patch
         .as_object()
         .is_some_and(|p| p.keys().all(|k| k == "label" || k == "expected_updated_at"))
 }
 
-/// The label of a label-only edit (`input.label.trim() || node.host`, max 64).
 pub fn edit_label(node: &NodeRecord, patch: &Value) -> ClusterResult<String> {
     let label = match patch.get("label").and_then(Value::as_str) {
         Some(l) => {
@@ -178,7 +163,6 @@ pub fn edit_label(node: &NodeRecord, patch: &Value) -> ClusterResult<String> {
     Ok(label)
 }
 
-/// `nodePlacementVersion(vms)`: `JSON.stringify` of `{ id, runtime, runtime_type }` sorted by id.
 pub fn node_placement_version(vms: &[Value]) -> String {
     let mut rows: Vec<Value> = vms
         .iter()
@@ -190,7 +174,6 @@ pub fn node_placement_version(vms: &[Value]) -> String {
             })
         })
         .collect();
-    // String.prototype.localeCompare on ids (ASCII slot ids: byte order is the same).
     rows.sort_by(|a, b| {
         a["id"]
             .as_str()
@@ -206,7 +189,6 @@ fn truthy(v: &Value) -> bool {
         && v.as_f64() != Some(0.0)
 }
 
-/// `runtimeMismatch()`.
 pub fn runtime_mismatch() -> ClusterError {
     ClusterError::new(
         409,
@@ -215,7 +197,6 @@ pub fn runtime_mismatch() -> ClusterError {
     )
 }
 
-/// `mountMatches(info, source, destination)`.
 pub fn mount_matches(info: &Value, source: &str, destination: &str) -> bool {
     if let Some(m) = info.get("Mounts").and_then(Value::as_array) {
         return m.iter().any(|m| {
@@ -234,7 +215,6 @@ pub fn mount_matches(info: &Value, source: &str, destination: &str) -> bool {
         .any(|b| b == exact || b.starts_with(&prefix))
 }
 
-/// What `verifyNodeRuntimes` checks against one container (`None` = no container yet).
 pub fn verify_runtime_container(
     host: &NodeHost,
     vm: &Value,
@@ -282,8 +262,6 @@ pub fn verify_runtime_container(
     Ok(())
 }
 
-/// `verifyNodeRuntimes(client, host, vms, previousHost)` (Linux nodes; macOS nodes are not
-/// supported, S10-05). `inspect` = `inspectContainerOrNull` on the candidate connection.
 pub async fn verify_node_runtimes<F, Fut>(
     s: &dyn SshSession,
     host: &NodeHost,
@@ -317,7 +295,6 @@ where
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
             });
-        // A never-started empty slot has no node-side runtime to verify.
         let Some(container) = container else { continue };
         let info = inspect(container.to_string()).await?;
         verify_runtime_container(host, vm, info.as_ref(), &slot_home(vm))?;

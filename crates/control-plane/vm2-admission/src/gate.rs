@@ -1,11 +1,4 @@
-//! The admission decision and its two call sites.
-//!
-//! * `admitClaudeClient` (claude-code-only.mjs:358) -> [`admit_claude_client`].
-//! * `/v1/messages` (handle-protocol.mjs:1826-1900) -> [`MessagesAdmission`]. Node's order there, which the
-//!   caller must keep: evaluate (this may consume a relay nonce) -> desktop-probe acknowledgement ->
-//!   `rejectKeyModel` -> claude_code_only rejection (with the health-probe-shape veto) -> blocked clients.
-//! * `/v1/messages/count_tokens` (user-count-tokens.mjs:494-505) -> [`count_tokens_rejection`], then
-//!   [`blocked_client_rejection`].
+//! `/v1/messages` order: evaluate (consumes relay nonce) -> desktop probe -> key model -> claude_code_only -> blocked.
 
 use crate::blocked::blocked_client_for;
 use crate::classify::{ClientClass, classify_allowed_claude_client};
@@ -15,8 +8,6 @@ use crate::policy::{AdmissionRouting, ClaudeClientPolicy};
 use crate::relay::RelayVerdict;
 use serde_json::{Map, Value, json};
 
-/// `req.apiKeyKind === 'master' && !!pinnedVmIdFromRequest(req)` (admin/resource-owner.mjs:168): a master key
-/// pinning a valid slot id is the panel's own diagnostics, not an inbound client.
 pub fn panel_diagnostics(is_master_key: bool, headers: &NodeHeaders) -> bool {
     if !is_master_key {
         return false;
@@ -30,7 +21,6 @@ pub fn panel_diagnostics(is_master_key: bool, headers: &NodeHeaders) -> bool {
                 .filter(|v| !v.is_empty())
         })
         .unwrap_or("");
-    // isValidVmId: filename-safe and not reserved (vm/vm-file.mjs:23-33).
     let lower = pin.to_lowercase();
     !pin.is_empty()
         && pin
@@ -40,7 +30,6 @@ pub fn panel_diagnostics(is_master_key: bool, headers: &NodeHeaders) -> bool {
         && !lower.ends_with("-chat")
 }
 
-/// `detectInboundPlatform(model).platform === 'anthropic'` (protocol/platform-detect.mjs:6).
 pub fn is_anthropic_model(model: Option<&Value>) -> bool {
     let raw = if crate::js::truthy(model) {
         crate::js::to_string(model)
@@ -51,7 +40,6 @@ pub fn is_anthropic_model(model: Option<&Value>) -> bool {
     if raw.is_empty() {
         return false;
     }
-    // raw.split('/').filter(Boolean).pop() || raw
     let id = raw.split('/').rfind(|s| !s.is_empty()).unwrap_or(raw);
     let lower = id.to_lowercase();
     const SKIP_GPT: [&str; 11] = [
@@ -70,7 +58,6 @@ pub fn is_anthropic_model(model: Option<&Value>) -> bool {
     if SKIP_GPT.iter().any(|p| lower.starts_with(p)) {
         return false;
     }
-    // isGptSeriesId(id): /^gpt/i on the trimmed id.
     if crate::js::trim(id)
         .get(..3)
         .is_some_and(|p| p.eq_ignore_ascii_case("gpt"))
@@ -87,17 +74,14 @@ pub fn is_anthropic_model(model: Option<&Value>) -> bool {
     })
 }
 
-/// `admitClaudeClient` result: `{ allowed, client, relay_reject? }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdmissionResult {
     pub allowed: bool,
     pub client: Option<ClientClass>,
-    /// A refused relay assertion ([`crate::RelayReject::as_str`]) or "missing" when a trusted relay is required.
     pub relay_reject: Option<&'static str>,
 }
 
-/// `admitClaudeClient(req, body, routing, { countTokens, verifyRelay })`. `verify_relay` runs only when the
-/// policy is not `off` (so a nonce is consumed only then), exactly once.
+/// Runs `verify_relay` at most once and only when policy is not `off` (nonce consumption).
 pub fn admit_claude_client(
     headers: &NodeHeaders,
     body: &Value,
@@ -145,51 +129,36 @@ pub fn admit_claude_client(
     }
 }
 
-/// A gate refusal: the response plus the access-log fields Node sets with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rejection {
     pub error: ErrorResult,
-    /// `logBag.final_state` ("claude_code_only" / "client_blocked").
     pub final_state: &'static str,
 }
 
 impl Rejection {
-    /// `logBag.error_code`.
     pub fn error_code(&self) -> &str {
         self.error.code()
     }
 
-    /// `logBag.error_message` (`body.error.message || null`).
     pub fn error_message(&self) -> Option<&str> {
         Some(self.error.message()).filter(|m| !m.is_empty())
     }
 }
 
-/// Inputs of the `/v1/messages` gate.
 #[derive(Clone, Copy, Debug)]
 pub struct MessagesGateInput<'a> {
     pub headers: &'a NodeHeaders,
-    /// The parsed request body (`inbound`).
     pub body: &'a Value,
-    /// The panel-wide routing (`routingNow`), before any pool override.
     pub routing: &'a AdmissionRouting,
-    /// [`crate::policy::pool_client_policy`] for the calling key.
     pub pool_policy: Option<ClaudeClientPolicy>,
-    /// Master key with a valid `x-kin-vm` pin (`pinnedVmIdFromRequest`): the panel's own test chat / health
-    /// monitor, which is never an inbound client.
     pub panel_diagnostics: bool,
-    /// `detectInboundPlatform(inbound.model).platform === 'anthropic'`.
     pub anthropic_model: bool,
 }
 
-/// The `/v1/messages` admission state for one request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MessagesAdmission {
-    /// `clientRouting`: the routing with the pool override applied.
     pub client_routing: AdmissionRouting,
-    /// `restrictedClient`.
     pub restricted: bool,
-    /// `clientAdmission` (`None` when not restricted).
     pub admission: Option<AdmissionResult>,
 }
 
@@ -217,7 +186,6 @@ impl MessagesAdmission {
         }
     }
 
-    /// `logBag.client_admission`: `{ client: client || 'unknown', allowed, relay_reject? }`.
     pub fn log(&self) -> Option<Value> {
         let a = self.admission?;
         let mut out = Map::new();
@@ -238,11 +206,7 @@ impl MessagesAdmission {
             .is_some_and(|a| a.allowed && a.client == Some(ClientClass::DesktopProbe))
     }
 
-    /// The claude_code_only refusal, if any. `health_shape` is `isHealthShape(headers, inbound, healthConfig,
-    /// 'anthropic.messages', { officialTraffic })` (admin/health-probe.mjs:852; Rust: gateway-proto
-    /// `health_probe::is_health_shape`, still to be re-checked against the fork) with `officialTraffic` from
-    /// [`crate::system::official_traffic`]; it is evaluated only for restricted requests. A health-probe shape
-    /// is refused even when its client was admitted (the CLI-banner account test, a bare "ping").
+    /// Health-probe shapes are refused even when the client was admitted.
     pub fn claude_code_only_rejection(
         &self,
         request_id: Option<&str>,
@@ -259,8 +223,6 @@ impl MessagesAdmission {
     }
 }
 
-/// The blocked-clients refusal (`blockedClientFor` + `blockedClientError`), for both endpoints. `skip` is
-/// `panelDiagnostics || !anthropicModel` on Messages and `!anthropicModel` on count_tokens.
 pub fn blocked_client_rejection(
     body: &Value,
     routing: &AdmissionRouting,
@@ -276,8 +238,6 @@ pub fn blocked_client_rejection(
     })
 }
 
-/// count_tokens: `claudeCodeOnlyFromRouting(routing) && anthropic && !admitClaudeClient(.., {countTokens:
-/// true}).allowed`. `routing` already carries the pool override; there is no panel-diagnostics exemption here.
 pub fn count_tokens_rejection(
     headers: &NodeHeaders,
     body: &Value,
@@ -295,8 +255,6 @@ pub fn count_tokens_rejection(
     Some(claude_code_only_error(routing.policy, request_id))
 }
 
-/// The local acknowledgement for an admitted Desktop sign-in probe (handle-protocol.mjs:1854): status 200.
-/// `model` is `inbound.model` (`None` = undefined, which JSON.stringify omits).
 pub fn desktop_probe_response(request_id: &str, model: Option<&Value>) -> Value {
     let mut out = Map::new();
     out.insert("id".into(), format!("msg_probe_{request_id}").into());

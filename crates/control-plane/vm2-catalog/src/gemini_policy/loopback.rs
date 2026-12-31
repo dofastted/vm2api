@@ -1,18 +1,3 @@
-//! Panel test chat: model resolution and the loopback request body (gemini/routes.mjs).
-//!
-//! - [`resolve_test_chat_model`]: the model steps of `POST /environments/:id/test-chat`
-//!   (routes.mjs:6318-6362): the environment's raw model list, the account catalog hints, the
-//!   policy-model default effort (`environment.model_efforts[base].default_effort` or
-//!   `resolveGeminiDefaultEffort`), `resolveUpstreamModel` and the `isGeminiModelEnabled` gate.
-//! - [`env_model_efforts`]: `environmentView(...).model_efforts` (the `collapseEnvModelList`
-//!   closure, routes.mjs:1262-1330), computed from the raw host value so the result does not
-//!   depend on which environment catalog the panel's view uses.
-//! - [`loopback_payload`]: `buildGeminiLoopbackPayload` (routes.mjs:2967-3018) with the
-//!   loopback's `buildThinkingConfig` calls (gemini-convert.mjs:4344).
-//!
-//! Equivalence: vm2-gemini tests/golden_loopback.rs (real Node functions) and vm2-gemini-admin
-//! tests/golden_testchat_route.rs (the real Node panel route end to end).
-
 use super::catalog::is_antigravity_policy_model_id;
 use super::catalog::{
     CatalogIndex, ResolveOpts, classify_antigravity_model, collapse_antigravity_models,
@@ -31,10 +16,8 @@ use super::policy::{
 use crate::js_re;
 use serde_json::{Map, Value, json};
 
-/// `GEMINI_LOOPBACK_SYSTEM_PROMPT`.
 pub const LOOPBACK_SYSTEM_PROMPT: &str = "You are a helpful AI assistant. Reply concisely in plain text unless the user explicitly asks to use a tool.";
 
-/// routes.mjs `MODEL` = `/^[a-z0-9][a-z0-9._-]{0,99}$/` (`modelName`).
 fn is_model_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -45,7 +28,6 @@ fn is_model_name(s: &str) -> bool {
         })
 }
 
-/// `items(value, 128, modelName)`.
 fn model_items(v: Option<&Value>) -> Vec<String> {
     match v {
         Some(Value::Array(a)) => a
@@ -57,8 +39,6 @@ fn model_items(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `rawEnv.models` when it is a non-empty array, else `rawEnv.call_models` when it is an array,
-/// else `rawEnv.models` (`rawModelsList` / `rawEnvModels`).
 fn env_models(raw_env: &Value) -> Vec<String> {
     let models = raw_env.get("models");
     let src = match models {
@@ -77,7 +57,6 @@ fn hint<'a>(idx: &'a CatalogIndex, raw: &str) -> (Option<&'static str>, Option<&
         .map_or((None, None), |(_, p, q)| (Some(*p), Some(q.as_str())))
 }
 
-/// `filterEnabledEnvModel(rawId)`.
 fn env_model_enabled(policy: &ModelPolicy, raw: &str, idx: &CatalogIndex) -> bool {
     if is_blocked_upstream_gemini_model(raw) {
         return false;
@@ -92,7 +71,6 @@ fn owned(v: Vec<&'static str>) -> Vec<String> {
     v.into_iter().map(str::to_owned).collect()
 }
 
-/// `collapseEnvModelList(rawList).modelEfforts`.
 fn collapse_efforts(
     policy: &ModelPolicy,
     raw: &[String],
@@ -106,7 +84,6 @@ fn collapse_efforts(
     let mut seen: Vec<String> = Vec::new();
     let mut out = Map::new();
     for e in collapse_antigravity_models(&enabled, idx) {
-        // `isEnabled` of collapseAntigravityModels and the loop's own check are the same gate.
         if !is_gemini_catalog_model_enabled(policy, &e.public_id) {
             continue;
         }
@@ -165,8 +142,6 @@ fn collapse_efforts(
     out
 }
 
-/// `environmentView(rawEnv).model_efforts` (`{ ...callModelEfforts, ...modelEfforts }`; empty when
-/// the view omits the field).
 pub fn env_model_efforts(policy: &ModelPolicy, raw_env: &Value) -> Map<String, Value> {
     let idx = index_account_model_catalog(raw_env.get("account"));
     let main = collapse_efforts(policy, &env_models(raw_env), &idx);
@@ -182,9 +157,7 @@ pub fn env_model_efforts(policy: &ModelPolicy, raw_env: &Value) -> Map<String, V
     out
 }
 
-/// The test-chat model resolution (routes.mjs:6318-6362): `(publicId, resolvedEffort)`, `None` =
-/// `gemini_model_unavailable` (no raw models or unresolvable). The policy switch does not count:
-/// the test decides whether the account can be scheduled, for the models still switched on too.
+/// Ignores the policy switch so test-chat probes account schedulability regardless of toggles.
 pub fn resolve_test_chat_model(
     policy: &ModelPolicy,
     model: &str,
@@ -217,7 +190,6 @@ pub fn resolve_test_chat_model(
                             .collect()
                     })
                     .or_else(|| {
-                        // The efforts above only cover models that are switched on.
                         collapse_antigravity_models(&raw_models, &idx)
                             .into_iter()
                             .find(|m| m.public_id == canonical)
@@ -255,7 +227,6 @@ static NON_CHAT_RE: LazyJsRegex = js_re!(
 );
 static IMAGE_OUTPUT_RE: LazyJsRegex = js_re!(r"-image(?:$|-)", "i");
 
-/// `resolveGeminiModelFormatProfile(model, { target: 'antigravity' }).tools.supported`.
 fn tools_supported(policy: &ModelPolicy, model: &str) -> bool {
     let r = resolve_canonical_model_id(policy, model);
     if r.provider != "google" {
@@ -276,8 +247,6 @@ fn tools_supported(policy: &ModelPolicy, model: &str) -> bool {
     !NON_CHAT_RE.test(&lower) && !image
 }
 
-/// `buildThinkingConfig({ model, requestedModel: model, thinking, thinkingDisabled }, model,
-/// { defaultEffort })` as the loopback payload calls it (`buildThinkingConfig` defaults `defaultEffort` to null = `Some("")`).
 fn loopback_thinking_config(
     policy: &ModelPolicy,
     model: &str,
@@ -294,7 +263,6 @@ fn loopback_thinking_config(
         budget_tokens: None,
         implied_effort: extract_implied_model_effort(model).map(str::to_owned),
         requested_model: model.to_owned(),
-        // `explicit.includeThoughts !== false` / `!ir.hideThinking`: true in all three calls.
         include_thoughts: true,
         hide_thinking: false,
     };
@@ -316,7 +284,6 @@ fn loopback_thinking_config(
     None
 }
 
-/// `buildGeminiLoopbackPayload({ model, prompt, effort, thinkingDisabled })`.
 pub fn loopback_payload(
     policy: &ModelPolicy,
     model: &str,

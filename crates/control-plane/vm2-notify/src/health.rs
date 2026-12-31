@@ -1,22 +1,14 @@
-//! One slot's live health for notifications: the scheduler's credential verdict plus the two-state
-//! fields `enrich_vm` puts on the slot view, read in the same order as the VM page
-//! (`web/src/lib/health-verdict.ts` `verdictPrimaryView`, `vm-status.ts` `availabilityStateOf`).
-
 use crate::js::*;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotState {
-    /// Serving, or only busy right now.
     Valid,
     Limited,
     Banned,
     Revoked,
-    /// The credential needs an operator (reauthorize, verify the account, ...).
     Invalid,
-    /// Not serving, but the credential is not known to be bad.
     Fault,
-    /// Switched off or paused by an operator, or an empty slot.
     Off,
 }
 
@@ -32,13 +24,11 @@ impl SlotHealth {
     pub fn usable(&self) -> bool {
         matches!(self.state, SlotState::Valid | SlotState::Limited)
     }
-    /// Banned accounts share the `revoked` event switch and counters.
     pub fn revoked(&self) -> bool {
         matches!(self.state, SlotState::Banned | SlotState::Revoked)
     }
 }
 
-/// Seats, concurrency and rate caps free up by themselves: a busy account is a working one.
 pub fn only_busy(reasons: Js<'_>) -> bool {
     let reasons = arr(reasons);
     !reasons.is_empty()
@@ -56,8 +46,7 @@ pub fn only_busy(reasons: Js<'_>) -> bool {
         })
 }
 
-/// Ban codes a slot record can hold. The two-state mapping knows only some of them and calls the
-/// rest a cooldown.
+/// Ban codes where the two-state mapping only knows a subset and marks the rest as cooldown.
 const BAN_REASONS: [&str; 8] = [
     "account_banned",
     "account_deactivated",
@@ -94,7 +83,6 @@ fn reason_label(reason: &str) -> &'static str {
     }
 }
 
-/// `since` of the credential finding in a `health_verdict`.
 pub fn credential_since(verdict: &Value) -> Option<String> {
     arr(verdict.get("findings"))
         .iter()
@@ -104,7 +92,6 @@ pub fn credential_since(verdict: &Value) -> Option<String> {
         .map(iso)
 }
 
-/// Label of a `reauth_required` Gemini verdict.
 pub fn gemini_reauth_label(verdict: &Value) -> &'static str {
     match verdict["credential"]["action"].as_str() {
         None => "需重新授权",
@@ -112,7 +99,6 @@ pub fn gemini_reauth_label(verdict: &Value) -> &'static str {
     }
 }
 
-/// `None` when the row has no live fields; the caller then classifies the stored record.
 pub fn slot_health(v: &Value) -> Option<SlotHealth> {
     let available = match v.get("availability_state").and_then(Value::as_str)? {
         "available" => true,
@@ -169,7 +155,6 @@ pub fn slot_health(v: &Value) -> Option<SlotHealth> {
         }
     }
 
-    // The scheduler has already dropped expired cooldowns from the verdict.
     let capacity = verdict.and_then(|h| {
         arr(h.get("capacity"))
             .iter()
@@ -220,8 +205,7 @@ pub fn slot_health(v: &Value) -> Option<SlotHealth> {
     if v["schedule_state"] == "off" {
         return of(SlotState::Off, Some("调度关".into()), None);
     }
-    // The scheduler sorts its reasons into these two by keyword. When the enforced verdict does not
-    // confirm a dead credential and the slot record has no reason either, it is only a fault.
+    // Without an enforced verdict confirming a dead credential or a local reason, treat as fault only.
     let confirmed = verdict.is_none() || !local_reason.is_empty();
     let banned = has("permanent_ban") || BAN_REASONS.contains(&local_reason.as_str());
     if banned && local_reason != "oauth_revoked" && confirmed {
@@ -253,9 +237,7 @@ mod tests {
     use crate::snapshot::{classify_platform_accounts, classify_vm_for_platform};
     use serde_json::{Value, json};
 
-    /// 2026-12-23 09:00 Asia/Shanghai, when the wrong daily report went out.
     const NOW: f64 = 1_797_987_600_000.0;
-    /// 2026-12-20T21:29:40Z.
     const BANNED_AT: i64 = 1_797_802_180_000;
     const TZ: &str = "Asia/Shanghai";
 
@@ -266,7 +248,6 @@ mod tests {
             "availability_state": "available", "restricted": false, "restrict_reasons": [],
             "unavailable_reasons": [], "schedule_state": "on", "health_mode": "enforce",
             "health_verdict": { "credential": { "kind": "valid" }, "findings": [] },
-            // Written by every refresh and probe.
             "refreshed_at": "2026-12-23T00:58:00.000Z", "updated_at": "2026-12-23T00:58:00.000Z",
         });
         for (k, x) in patch.as_object().unwrap() {
@@ -416,8 +397,6 @@ mod tests {
         (fake, m)
     }
 
-    /// Before the scheduler has hydrated, the view carries the slot record only, and maps
-    /// `account_banned` to a generic fault. Reading it as one would alert the ban again afterwards.
     #[test]
     fn a_recorded_ban_stays_a_ban_without_live_data() {
         let mut v = dead(json!({ "kind": "banned" }), "account_banned");

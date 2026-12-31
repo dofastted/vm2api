@@ -1,7 +1,3 @@
-//! At-rest encryption of credential columns, byte-compatible with `src/lib/db/secure.mjs`:
-//! AES-256-GCM, key = SHA-256(secret), value = `enc:v1:<iv_b64>:<tag_b64>:<ciphertext_b64>`.
-//! Enabled when `VM2API_DB_SECRET` (or `KIN_DB_SECRET`) is set; otherwise values pass through.
-
 use crate::error::{Result, StoreError};
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{AeadInPlace, KeyInit, OsRng};
@@ -12,10 +8,8 @@ use sha2::{Digest, Sha256};
 pub const PREFIX: &str = "enc:v1:";
 const IV_BYTES: usize = 12;
 const AUTH_TAG_BYTES: usize = 16;
-/// Node's message when GCM authentication fails (`decipher.final()`).
 pub const AUTH_FAILED_MESSAGE: &str = "Unsupported state or unable to authenticate data";
 
-/// `process.env.VM2API_DB_SECRET || process.env.KIN_DB_SECRET` (empty strings fall through).
 pub fn db_secret_from_env() -> Option<String> {
     ["VM2API_DB_SECRET", "KIN_DB_SECRET"]
         .iter()
@@ -23,7 +17,7 @@ pub fn db_secret_from_env() -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-/// `deriveKey(secret)`; Node stringifies a missing secret, so `None` hashes `"undefined"`.
+/// `None` hashes `"undefined"` to match legacy key derivation.
 pub fn derive_key(secret: Option<&str>) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&Sha256::digest(secret.unwrap_or("undefined").as_bytes()));
@@ -34,8 +28,6 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Node `Buffer.from(s, 'base64')`: accepts the standard and URL-safe alphabets, skips
-/// characters outside them, stops at the first `=`, drops a trailing partial sextet.
 pub fn node_base64_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let mut acc: u32 = 0;
@@ -60,7 +52,6 @@ pub fn node_base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// `encryptString(plain, secret)` with a caller-chosen IV (deterministic; used by tests).
 pub fn encrypt_string_with_iv(plain: &str, secret: Option<&str>, iv: [u8; IV_BYTES]) -> String {
     let key = derive_key(secret);
     let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte key");
@@ -71,19 +62,16 @@ pub fn encrypt_string_with_iv(plain: &str, secret: Option<&str>, iv: [u8; IV_BYT
     format!("{PREFIX}{}:{}:{}", b64(&iv), b64(tag.as_slice()), b64(&buf))
 }
 
-/// `encryptString(plain, secret)`: fresh random 96-bit IV per value.
 pub fn encrypt_string(plain: &str, secret: Option<&str>) -> String {
     let mut iv = [0u8; IV_BYTES];
     OsRng.fill_bytes(&mut iv);
     encrypt_string_with_iv(plain, secret, iv)
 }
 
-/// `isEncrypted(value)`.
 pub fn is_encrypted(value: &str) -> bool {
     value.starts_with(PREFIX)
 }
 
-/// `decryptString(value, secret)`: non-prefixed values are returned unchanged.
 pub fn decrypt_string(value: &str, secret: Option<&str>) -> Result<String> {
     let Some(rest) = value.strip_prefix(PREFIX) else {
         return Ok(value.to_string());
@@ -117,7 +105,6 @@ pub fn decrypt_string(value: &str, secret: Option<&str>) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Column codec bound to the configured secret (`maybeEncrypt` / `maybeDecrypt`).
 #[derive(Clone, Debug, Default)]
 pub struct SecretBox {
     secret: Option<String>,
@@ -134,12 +121,10 @@ impl SecretBox {
         Self::new(db_secret_from_env())
     }
 
-    /// `encryptionEnabled()`.
     pub fn enabled(&self) -> bool {
         self.secret.is_some()
     }
 
-    /// `maybeEncrypt(plain)`.
     pub fn maybe_encrypt(&self, plain: Option<&str>) -> Option<String> {
         let plain = plain?;
         Some(if self.enabled() {
@@ -149,7 +134,6 @@ impl SecretBox {
         })
     }
 
-    /// `maybeDecrypt(value)`.
     pub fn maybe_decrypt(&self, value: Option<&str>) -> Result<Option<String>> {
         match value {
             None => Ok(None),

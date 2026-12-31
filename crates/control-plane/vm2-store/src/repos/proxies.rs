@@ -1,11 +1,3 @@
-//! `proxies`: persistence surface of the egress proxy pool (the pool keeps its working set in
-//! memory; this is loadAll / upsertMany / deleteByIds / replaceAll + the pool config setting).
-//! Port of `src/lib/db/repos/proxies-repo.mjs` plus the multi-slot `bound_vm_id` encoding of
-//! `src/lib/vm/proxy-pool.mjs:237-280` (`parseBoundVmIds` / `encodeBoundVmIds` / `boundVmIdsOf`).
-//!
-//! Rows are returned as JSON objects exactly like Node's `rowToProxy` (`{ ...row, port, scheme,
-//! enabled: bool, … }`), so the egress actor and panel see the same shape.
-
 use super::{Committed, committed, row_json, text_param};
 use crate::Store;
 use crate::error::Result;
@@ -14,7 +6,6 @@ use serde_json::{Map, Value};
 use tokio_postgres::types::ToSql;
 
 pub const CONFIG_KEY: &str = "proxy_pool_config";
-/// `BIND_LIMIT_MAX` (proxy-pool.mjs:41): at most this many slots per proxy row.
 pub const BIND_LIMIT_MAX: usize = 32;
 
 pub const COLUMNS: &[&str] = &[
@@ -72,7 +63,6 @@ const INT_COLUMNS: &[&str] = &[
 const PG_INSERT_CHUNK_ROWS: usize = 50;
 const PG_DELETE_CHUNK_IDS: usize = 500;
 
-/// `normalizeVmIds(list)`: `String(item || '').trim()`, distinct, capped at 32.
 fn normalize_vm_ids(list: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in list {
@@ -92,7 +82,6 @@ fn normalize_vm_ids(list: &[Value]) -> Vec<String> {
     out
 }
 
-/// `parseBoundVmIds(value)`: array, `{ ids: [...] }`, JSON array text, comma list or one id.
 pub fn parse_bound_vm_ids(value: &Value) -> Vec<String> {
     match value {
         Value::Array(a) => return normalize_vm_ids(a),
@@ -112,7 +101,6 @@ pub fn parse_bound_vm_ids(value: &Value) -> Vec<String> {
     if raw.starts_with('[') {
         return match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Array(a)) => normalize_vm_ids(&a),
-            // JSON.parse succeeded on a non-array: normalizeVmIds iterates nothing useful.
             Ok(_) | Err(_) => Vec::new(),
         };
     }
@@ -126,7 +114,6 @@ pub fn parse_bound_vm_ids(value: &Value) -> Vec<String> {
     normalize_vm_ids(&[Value::String(raw)])
 }
 
-/// `encodeBoundVmIds(ids)`: `None` for none, the bare id for one, a JSON array for several.
 pub fn encode_bound_vm_ids(ids: &Value) -> Option<String> {
     let next = parse_bound_vm_ids(ids);
     match next.len() {
@@ -138,7 +125,6 @@ pub fn encode_bound_vm_ids(ids: &Value) -> Option<String> {
     }
 }
 
-/// `boundVmIdsOf(proxy)`: `bound_vm_ids` when non-empty, else `bound_vm_id`.
 pub fn bound_vm_ids_of(proxy: &Map<String, Value>) -> Vec<String> {
     if let Some(Value::Array(a)) = proxy.get("bound_vm_ids") {
         if !a.is_empty() {
@@ -148,7 +134,6 @@ pub fn bound_vm_ids_of(proxy: &Map<String, Value>) -> Vec<String> {
     parse_bound_vm_ids(proxy.get("bound_vm_id").unwrap_or(&Value::Null))
 }
 
-/// `toNullableInt(v)`.
 fn to_nullable_int(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) | Some(Value::Bool(_)) => None,
@@ -160,7 +145,6 @@ fn to_nullable_int(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// `rowToProxy(row)`.
 pub fn row_to_proxy(row: &tokio_postgres::Row) -> Map<String, Value> {
     let mut m = row_json(row);
     let port = to_nullable_int(m.get("port")).map(|n| Value::from(n as i64));
@@ -185,8 +169,6 @@ enum Param {
     Int(Option<i32>),
 }
 
-/// `proxyColumnValues(p)` as comparable text (`sameRowValues` in the pool's PG diff): one entry
-/// per [`COLUMNS`] column, `None` for NULL. `Err` when an integer column is out of range.
 pub fn proxy_column_fingerprint(p: &Map<String, Value>) -> Result<Vec<Option<String>>> {
     Ok(proxy_column_values(p)?
         .into_iter()
@@ -197,7 +179,6 @@ pub fn proxy_column_fingerprint(p: &Map<String, Value>) -> Result<Vec<Option<Str
         .collect())
 }
 
-/// `proxyColumnValues(p)`.
 fn proxy_column_values(p: &Map<String, Value>) -> Result<Vec<Param>> {
     let mut out = Vec::with_capacity(COLUMNS.len());
     for &c in COLUMNS {
@@ -263,7 +244,6 @@ fn proxy_column_values(p: &Map<String, Value>) -> Result<Vec<Param>> {
     Ok(out)
 }
 
-/// `normalizeUpsertRows`: last row per trimmed id wins, sorted by id.
 fn normalize_upsert_rows(proxies: &[Map<String, Value>]) -> Vec<&Map<String, Value>> {
     let mut by_id: Vec<(String, &Map<String, Value>)> = Vec::new();
     for p in proxies {
@@ -283,7 +263,6 @@ fn normalize_upsert_rows(proxies: &[Map<String, Value>]) -> Vec<&Map<String, Val
     by_id.into_iter().map(|(_, p)| p).collect()
 }
 
-/// `normalizeDeleteIds`.
 fn normalize_delete_ids(ids: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in ids {
@@ -317,7 +296,6 @@ impl ProxiesRepo {
         Self { store }
     }
 
-    /// `loadAllAsync()`.
     pub async fn load_all(&self) -> Result<Vec<Map<String, Value>>> {
         let c = self.store.db().heavy().await?;
         let rows = c
@@ -366,8 +344,7 @@ impl ProxiesRepo {
         Ok(())
     }
 
-    /// `upsertManyAsync(proxies)`: one transaction, 50 rows per statement, ids sorted (stable lock
-    /// order). Returns the number of distinct rows written.
+    /// Sorted by id for deterministic lock order (50 rows/stmt).
     pub async fn upsert_many(&self, proxies: &[Map<String, Value>]) -> Result<Committed<usize>> {
         let sorted = normalize_upsert_rows(proxies);
         if sorted.is_empty() {
@@ -381,7 +358,6 @@ impl ProxiesRepo {
         Ok(committed(sorted.len(), &["proxies"]))
     }
 
-    /// `deleteByIdsAsync(ids)`.
     pub async fn delete_by_ids(&self, ids: &[Value]) -> Result<Committed<usize>> {
         let sorted = normalize_delete_ids(ids);
         if sorted.is_empty() {
@@ -400,7 +376,6 @@ impl ProxiesRepo {
         Ok(committed(sorted.len(), &["proxies"]))
     }
 
-    /// `replaceAllAsync(proxies)`.
     pub async fn replace_all(&self, proxies: &[Map<String, Value>]) -> Result<Committed<()>> {
         let sorted = normalize_upsert_rows(proxies);
         let mut conn = self.store.db().write().await?;
@@ -411,12 +386,10 @@ impl ProxiesRepo {
         Ok(committed((), &["proxies"]))
     }
 
-    /// `getConfigAsync(fallback)` (settings key `proxy_pool_config`).
     pub async fn get_config(&self, fallback: Value) -> Result<Value> {
         self.store.settings().get_or(CONFIG_KEY, fallback).await
     }
 
-    /// `setConfigAsync(config)`.
     pub async fn set_config(&self, config: &Value) -> Result<Value> {
         self.store.settings().set(CONFIG_KEY, config).await
     }

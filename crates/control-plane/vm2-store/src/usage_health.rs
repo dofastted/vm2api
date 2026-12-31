@@ -1,14 +1,3 @@
-//! Slot health reads of `usage_logs` (the row detail chart of `GET /api/panel/vms/:id/health` and
-//! the Gemini environment's same chart).
-//!
-//! Ports usage-logs-repo.mjs `_healthBucketsGroupedQuery` (:2979, PostgreSQL branch),
-//! `_formatHealthBuckets` (:3017), `healthBuckets` (:3045), `topErrors` (:3052) and
-//! `vmIdMatchCond` (:449), with the shared predicates of usage-log-preds.mjs (`SLA_SUCCESS_PRED`,
-//! `SLA_ERROR_PRED`) and dashboard-aggregator.mjs (`VALID_ISO_TS_SQL`, `canonicalUsageVmIdSql`).
-//! The SQL text is Node's after `translateSqliteToPg` (`?` → `$n` in order); the row shaping is
-//! Node's `Number(...)` coercions. Production runs on PostgreSQL only, so the SQLite slot
-//! expression is not ported.
-
 use crate::Store;
 use crate::error::Result;
 use crate::jscompat_local::{iso_from_ms, number_value, string_to_number};
@@ -16,13 +5,10 @@ use serde_json::{Value, json};
 use tokio_postgres::types::ToSql;
 use vm2_core::errors::class as ec;
 
-/// `GEMINI_USAGE_VIA_LIST_SQL`.
 pub const GEMINI_USAGE_VIA_LIST_SQL: &str = "('craggemini', 'gemini_api_key', 'gemini-images')";
 
-/// `VALID_ISO_TS_SQL`.
 pub const VALID_ISO_TS_SQL: &str = "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')";
 
-/// `canonicalUsageVmIdSql(vmCol, viaCol)`.
 pub fn canonical_usage_vm_id_sql(vm: &str, via: &str) -> String {
     format!(
         "CASE WHEN LOWER(COALESCE({via}, '')) IN {GEMINI_USAGE_VIA_LIST_SQL} AND NULLIF({vm}, '') IS NOT NULL AND {vm} NOT LIKE 'gemini:%' THEN 'gemini:' || {vm} ELSE NULLIF({vm}, '') END"
@@ -50,22 +36,18 @@ fn sla_ok_pred() -> String {
     )
 }
 
-/// `SLA_SUCCESS_PRED`.
 pub fn sla_success_pred() -> String {
     format!("({} OR {})", success_pred(), sla_ok_pred())
 }
 
-/// `SLA_ERROR_PRED`.
 pub fn sla_error_pred() -> String {
     format!("({} AND NOT ({}))", error_pred(), sla_ok_pred())
 }
 
-/// `String(vmId || '').trim()` (JS whitespace).
 fn js_trim(s: &str) -> &str {
     crate::jscompat_local::js_trim(s)
 }
 
-/// `vmIdMatchCond(vmId)` with `?` placeholders numbered from `first` → `(sql, params)`.
 pub fn vm_id_match_cond(vm_id: &str, first: usize) -> (String, Vec<String>) {
     let s = js_trim(vm_id);
     if let Some(rest) = s.strip_prefix("gemini:") {
@@ -84,7 +66,6 @@ pub fn vm_id_match_cond(vm_id: &str, first: usize) -> (String, Vec<String>) {
     (format!("vm_id = ${first}"), vec![s.to_owned()])
 }
 
-/// The `_healthBucketsGroupedQuery` text for PostgreSQL (`vm_id` filter or none).
 pub fn health_buckets_sql(vm_id: Option<&str>) -> (String, Vec<String>) {
     let slot_expr = "LEAST(CAST($1 AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST($2 AS DOUBLE PRECISION)) / CAST($3 AS DOUBLE PRECISION))::int))";
     let (cond, params) = match vm_id.filter(|v| !v.is_empty()) {
@@ -114,7 +95,6 @@ pub fn health_buckets_sql(vm_id: Option<&str>) -> (String, Vec<String>) {
     (sql, params)
 }
 
-/// One grouped row of the health query (`{ account_id, vm_id, slot_idx, success, errors }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HealthRow {
     pub account_id: Option<String>,
@@ -124,9 +104,6 @@ pub struct HealthRow {
     pub errors: f64,
 }
 
-/// `_formatHealthBuckets(rows, { slots, vmId })` for the grouped query (every row carries
-/// `slot_idx`, so the `created_at` fallback never runs): `[(key, [[ok, err] × slots])]` in
-/// first-seen key order (a JS `Map`).
 pub fn format_health_buckets(
     rows: &[HealthRow],
     slots: usize,
@@ -136,7 +113,6 @@ pub fn format_health_buckets(
     for row in rows {
         let ok = row.success;
         let err = row.errors;
-        // `if (!ok && !err) continue` (NaN is falsy too).
         let falsy = |x: f64| x == 0.0 || x.is_nan();
         if falsy(ok) && falsy(err) {
             continue;
@@ -169,7 +145,6 @@ pub fn format_health_buckets(
     out
 }
 
-/// `Number(x || 0)` of a PG numeric / bigint / text column.
 fn col_num(row: &tokio_postgres::Row, idx: usize) -> f64 {
     use tokio_postgres::types::Type;
     let ty = row.columns()[idx].type_().clone();
@@ -208,7 +183,6 @@ fn col_str(row: &tokio_postgres::Row, idx: usize) -> Option<String> {
     row.try_get::<_, Option<String>>(idx).ok().flatten()
 }
 
-/// `{ [ok, err] × slots }` as JSON (`buckets[i] = [ok, err]`).
 pub fn buckets_json(b: &[[f64; 2]]) -> Value {
     Value::Array(
         b.iter()
@@ -217,7 +191,6 @@ pub fn buckets_json(b: &[[f64; 2]]) -> Value {
     )
 }
 
-/// The health reads over the store's heavy pool.
 #[derive(Clone)]
 pub struct UsageHealth {
     store: Store,
@@ -228,7 +201,6 @@ impl UsageHealth {
         Self { store }
     }
 
-    /// `healthBuckets({ now, vmId, slots, slotMin })`.
     pub async fn health_buckets(
         &self,
         now_ms: i64,
@@ -241,8 +213,6 @@ impl UsageHealth {
         let since = iso_from_ms(start);
         let until = iso_from_ms(now_ms);
         let (sql, extra) = health_buckets_sql(vm_id);
-        // node-postgres sends JS numbers as untyped text; PG infers the parameter types from the
-        // casts (`CAST($1 AS INTEGER)`, `CAST($2 AS DOUBLE PRECISION)`) and the TEXT column.
         let slots_i = slots as i32;
         let start_f = start as f64;
         let slot_ms_f = slot_ms as f64;
@@ -266,7 +236,6 @@ impl UsageHealth {
         Ok(format_health_buckets(&rows, slots as usize, vm_id))
     }
 
-    /// `topErrors({ vmId, since, limit })`.
     pub async fn top_errors(&self, vm_id: &str, since: &str, limit: f64) -> Result<Value> {
         let (cond, mut params) = vm_id_match_cond(vm_id, 1);
         let n = params.len();
@@ -282,7 +251,6 @@ impl UsageHealth {
             sla_error_pred(),
             n + 2
         );
-        // `Math.max(1, Math.min(20, Number(limit) || 5))`.
         let lim = if limit == 0.0 || limit.is_nan() {
             5.0
         } else {
@@ -290,8 +258,6 @@ impl UsageHealth {
         };
         let lim = lim.clamp(1.0, 20.0);
         params.push(since.to_owned());
-        // node-postgres sends the JS number as text; a fractional one (`2.5`) is not valid bigint
-        // input, so Node's query throws. Same error here.
         if lim.fract() != 0.0 {
             return Err(crate::StoreError::Invalid(format!(
                 "invalid input syntax for type bigint: \"{}\"",

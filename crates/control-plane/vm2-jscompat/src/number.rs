@@ -1,8 +1,3 @@
-//! `Number.prototype.toString()` (radix 10), the formatting `String(n)`, template literals and
-//! `JSON.stringify` use. Digits come from Rust's shortest round-trip formatter (the same digit
-//! string the ECMAScript algorithm selects); the layout rules are ECMA-262 Number::toString.
-
-/// `Number.prototype.toString()` (radix 10), via `ryu-js` (ECMA-262 Number::toString).
 pub fn number_to_string(x: f64) -> String {
     if x == 0.0 {
         return "0".into();
@@ -11,8 +6,6 @@ pub fn number_to_string(x: f64) -> String {
     buf.format(x).to_string()
 }
 
-/// ECMAScript `StringToNumber` (what `Number(str)` does): JS whitespace trimmed, `""` is 0,
-/// `0x`/`0o`/`0b` integers, `Infinity` with an optional sign, decimal literals; anything else NaN.
 pub fn string_to_number(s: &[u16]) -> f64 {
     let t = crate::string::trim(s);
     if t.is_empty() {
@@ -49,7 +42,6 @@ pub fn string_to_number(s: &[u16]) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // StrDecimalLiteral: [+-]? (digits [. digits?] | . digits) ([eE][+-]? digits)?
     let b = text.as_bytes();
     let mut i = 0;
     if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
@@ -90,7 +82,6 @@ pub fn string_to_number(s: &[u16]) -> f64 {
     text.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// `ToUint32` (`x >>> 0`).
 pub fn to_uint32(x: f64) -> u32 {
     if !x.is_finite() {
         return 0;
@@ -99,7 +90,6 @@ pub fn to_uint32(x: f64) -> u32 {
     (if m < 0.0 { m + 4_294_967_296.0 } else { m }) as u32
 }
 
-/// `Number.prototype.toString(radix)` for non-negative integers (e.g. `n.toString(36)`).
 pub fn uint_to_radix(mut n: u64, radix: u32) -> String {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     if n == 0 {

@@ -1,5 +1,3 @@
-//! The contract with `kin-oauth-auth`: what the control plane sends on stdin, and which answers it
-//! accepts. The helper ships as a pinned binary, so a fake executable stands in for it here.
 #![cfg(unix)]
 
 use serde_json::{Value, json};
@@ -13,7 +11,6 @@ use vm2_oauth::oauth_auth::{
 };
 use vm2_oauth::process::Captured;
 
-/// A helper that records its stdin and prints `answer` as its last line.
 struct FakeHelper {
     dir: PathBuf,
 }
@@ -59,7 +56,6 @@ async fn code_exchange_sends_the_parsed_code_and_returns_the_credential() {
     let helper = FakeHelper::new(
         r#"{"ok":true,"credential":{"access_token":"fixture-access","refresh_token":"fixture-refresh"}}"#,
     );
-    // The operator pastes the whole callback URL.
     let pasted = format!("{REDIRECT_URI}?code=the-code&state=the-state");
     let payload = exchange_code_payload(&pasted, "verifier", "", None, "setup-token", 5000);
 
@@ -145,7 +141,6 @@ fn an_answer_without_a_credential_is_never_a_login() {
             "guest: {stdout}"
         );
     }
-    // Inside a slot the exit status counts too.
     let credential = r#"{"ok":true,"credential":{"access_token":"fixture-access"}}"#;
     assert!(guest_result(&answer(Some(0), credential)).is_ok());
     assert!(guest_result(&answer(Some(1), credential)).is_err());

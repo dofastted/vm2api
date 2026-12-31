@@ -1,6 +1,3 @@
-//! The host records login, init and model discovery. The final step uses the
-//! same pinned gateway request as the panel and scheduled model tests.
-
 use crate::answer::{PanelAnswer, fail, obj, ok};
 use crate::error::PanelError;
 use crate::panel::GeminiPanel;
@@ -23,7 +20,6 @@ fn str_or_null(v: Option<&Value>, max: usize) -> Value {
     }
 }
 
-/// Removes anything that looks like a credential from a free-text field.
 pub fn redact(text: &str) -> String {
     static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -57,8 +53,6 @@ fn safe_code(v: Option<&Value>) -> Value {
     }
 }
 
-/// The client view of a host `onboarding` object: known fields only, URLs re-validated,
-/// free text redacted (`None` = no onboarding object).
 pub fn sanitized(raw: Option<&Value>) -> Option<Value> {
     let raw = raw.filter(|o| o.is_object())?;
     let mut steps = Map::new();
@@ -257,7 +251,6 @@ pub(crate) fn resumable(ob: &Value) -> bool {
                 && ob["steps"][step]["error_code"] == "gemini_onboarding_interrupted"))
 }
 
-/// Per-environment single runner (no re-entry).
 #[derive(Default)]
 pub struct OnboardingRuns {
     running: Mutex<HashSet<String>>,
@@ -280,7 +273,6 @@ impl OnboardingRuns {
     }
 }
 
-/// What `on_login_complete` / retry start in the background.
 struct Claim {
     runs: Arc<OnboardingRuns>,
     id: String,
@@ -325,8 +317,7 @@ fn non_seat_bind_error(code: &str) -> Option<(&'static str, &'static str)> {
 }
 
 impl GeminiPanel {
-    /// The bound proxy of an environment with the digest the host verifies (fail-closed: no
-    /// proxy -> `gemini_proxy_unavailable`, never a direct connection).
+    /// Fail-closed bound proxy target with host-verified digest (never falls back to direct connection).
     fn onboarding_target(&self, raw: &Value, id: &str) -> Result<Map<String, Value>, PanelError> {
         let mut target = self.model_test_proxy(id, raw)?;
         let url = target
@@ -342,10 +333,6 @@ impl GeminiPanel {
         Ok(target)
     }
 
-    /// The `onboarding-step` seat precondition of `init` in `crag_subscription` mode: an
-    /// already-valid license needs nothing; otherwise a seat is bound or `init` fails with
-    /// the real host/sandbox/bind cause (or `gemini_onboarding_seat_unavailable` when seats
-    /// are genuinely unavailable; the credential stays).
     async fn init_seat(&self, id: &str, env: &Value) -> Option<Value> {
         let crag = env.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription")
             || env.get("crag_license").and_then(|l| l.get("seat_required"))
@@ -402,8 +389,6 @@ impl GeminiPanel {
         ]))
     }
 
-    /// Runs one step or all remaining steps in order. Returns the final host answer
-    /// (`{ onboarding, environment }`) or the error that stopped the run.
     async fn drive_onboarding(&self, id: &str, single_step: bool) -> Result<Value, PanelError> {
         let mut last = self
             .deps
@@ -439,8 +424,7 @@ impl GeminiPanel {
                 break;
             }
             let raw = self.deps.host.call("get", id_payload(id)).await;
-            // The host's read-only snapshot still identifies the bound proxy if the
-            // license read failed. Persist a failed init rather than skipping the seat.
+            // Use read-only snapshot to locate bound proxy if license read failed; persist failed init instead of skipping seat.
             let env = match &raw {
                 Ok(env) => env,
                 Err(_) if step == "init" => &last["environment"],
@@ -498,7 +482,6 @@ impl GeminiPanel {
                         "appeal_url":run.evidence.as_ref().and_then(|e| crate::prefs::safe_google_appeal_url(e.get("action_url"))),
                         "model":run.model,
                     }),
-                    // The binding may disappear between preparing the step and starting the test.
                     Err(e) if e.code() == "gemini_proxy_unavailable" => return Err(e),
                     Err(e) => serde_json::json!({"ok":false,"error_code":e.code()}),
                 };
@@ -513,8 +496,7 @@ impl GeminiPanel {
                 .host
                 .call("onboarding-step", Value::Object(payload))
                 .await?;
-            // A committed init can identify the slot even when eligibility was denied.
-            // Only release_onboarded may mark the credential loaded and healthy.
+            // Committed init may identify the slot on denied eligibility; only `release_onboarded` may mark it healthy.
             if step == "init"
                 && let Some(env) = last.get("environment")
                 && env["id"] == id
@@ -555,7 +537,6 @@ impl GeminiPanel {
         Ok(last)
     }
 
-    /// Publish the completed login and discovered model catalog.
     async fn release_onboarded(&self, id: &str) {
         let Ok(env) = self.deps.host.call("get", id_payload(id)).await else {
             return;
@@ -595,7 +576,6 @@ impl GeminiPanel {
         }
     }
 
-    /// Starts the driver in the background unless one already runs for `id`.
     fn spawn_onboarding(self: &Arc<Self>, claim: Claim, single_step: bool) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -658,7 +638,6 @@ impl GeminiPanel {
         Ok(ok(Value::Object(m)))
     }
 
-    /// `POST /environments/:id/onboarding/retry` `{ from_failed?, single_step? }`.
     pub(crate) async fn onboarding_retry(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -695,8 +674,7 @@ impl GeminiPanel {
             .and_then(|o| o.get("status"))
             .and_then(Value::as_str);
         let started = if status == Some("completed") {
-            // A reset with no remaining steps merely echoes the old completion.
-            // Only a completed onboarding-step can release credential restrictions.
+            // A reset with no remaining steps echoes old completion; only a completed onboarding-step releases restrictions.
             false
         } else {
             self.sync_onboarding(id).await;
@@ -722,8 +700,6 @@ impl GeminiPanel {
     }
 }
 
-/// The terminal's `setOnLoginComplete` hook: starts the onboarding (it does not release the
-/// environment), syncs the slot so the panel sees the new credential, and answers the view.
 pub struct PanelLoginComplete(pub Weak<GeminiPanel>);
 
 #[async_trait]

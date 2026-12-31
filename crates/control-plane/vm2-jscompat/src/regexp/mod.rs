@@ -1,24 +1,3 @@
-//! A JavaScript (V8 / ECMAScript 2025) regular-expression engine over UTF-16 code units.
-//!
-//! Why not the `regex` / `fancy-regex` crates: the review code and the operator's hard rules are
-//! JavaScript regexes evaluated by V8, and the verdicts must not move. Without the `u` flag a JS
-//! regex works on UTF-16 code units (an emoji is two "characters" for `.`/`[^x]{n}`), `\s` and
-//! `\b`/`\w` have JS definitions, `/i` uses the `toUpperCase` canonicalization (ſ ≠ s, K ≠ k),
-//! lookbehind may be variable-length, and Annex B accepts syntax that Rust rejects (`]`, `{`,
-//! `\8`, octal escapes, `\c`). This engine implements those semantics directly: a parser for the
-//! Annex B grammar, case closure per the spec, and a backtracking matcher (same worst-case shape
-//! as V8's irregexp, explicit stack so deep inputs cannot overflow the Rust stack).
-//!
-//! Search speed: a prefix prefilter (the per-offset character sets of the first up to eight
-//! characters every match must start with, scanned with a constant Boyer-Moore-style skip like
-//! V8's lookahead), line-start candidates for a leading `^` under `m`, alternatives guarded by
-//! their first-character set, reusable executor buffers and inline captures. All of these only
-//! skip start positions or branches that provably cannot match, so results equal the plain
-//! backtracker's (and V8's) — checked by the regex goldens.
-//!
-//! Step budget: see [`limit`]. No limit unless the caller opens a [`with_step_limit`] scope or
-//! passes one ([`Regex::try_exec_at`], [`Regex::try_find_all`]).
-
 mod charset;
 mod engine;
 pub mod limit;
@@ -32,10 +11,8 @@ pub use parse::SyntaxError;
 use crate::string::JsString;
 use engine::{NONE, Program, Scratch, Unit, Vm, is_lt};
 
-/// Per-search state: reusable executor buffers and the step budget of the current search.
 struct Search {
     scratch: Scratch,
-    /// Steps one search may take (`u64::MAX` = unlimited).
     limit: Option<StepLimit>,
 }
 
@@ -95,7 +72,6 @@ impl Flags {
     }
 }
 
-/// Capture positions, inline for up to two groups (no allocation per match for the common case).
 #[derive(Clone)]
 enum Caps {
     Inline { n: u8, v: [usize; 6] },
@@ -151,7 +127,6 @@ impl PartialEq for Caps {
 
 impl Eq for Caps {}
 
-/// One match; positions are UTF-16 indices into the searched string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
     caps: Caps,
@@ -166,7 +141,6 @@ impl Match {
         self.caps.as_slice()[1]
     }
 
-    /// Group `i` span, `None` when the group did not participate.
     pub fn group(&self, i: usize) -> Option<(usize, usize)> {
         let caps = self.caps.as_slice();
         let (s, e) = (*caps.get(2 * i)?, *caps.get(2 * i + 1)?);
@@ -181,7 +155,6 @@ impl Match {
         self.group(i).map(|(s, e)| &input[s..e])
     }
 
-    /// `match[0]`.
     pub fn text<'s>(&self, input: &'s [u16]) -> &'s [u16] {
         &input[self.start()..self.end()]
     }
@@ -198,10 +171,8 @@ pub struct Regex {
     source: JsString,
 }
 
-/// Code-point view of a UTF-16 string for `u` patterns.
 struct Points {
     cps: Vec<u32>,
-    /// Unit index of each code point, plus the total length at the end.
     units: Vec<usize>,
 }
 
@@ -234,13 +205,11 @@ impl Points {
 }
 
 impl Regex {
-    /// `new RegExp(pattern, flags)`.
     pub fn new(pattern: &str, flags: &str) -> Result<Regex, SyntaxError> {
         let units: Vec<u16> = pattern.encode_utf16().collect();
         Self::from_units(&units, flags)
     }
 
-    /// `new RegExp(source, flags)` where the source is a JS string (may hold lone surrogates).
     pub fn from_units(pattern: &[u16], flags: &str) -> Result<Regex, SyntaxError> {
         let flags = Flags::parse(flags)?;
         let src: Vec<u32> = if flags.unicode {
@@ -272,15 +241,10 @@ impl Regex {
         self.flags
     }
 
-    /// `re.source` as given (the constructor input).
     pub fn source(&self) -> &[u16] {
         &self.source
     }
 
-    /// Where the next match attempt can start at or after `s` (`None`: no match can start in
-    /// `s..=len`). Candidates are filtered by the prefix prefilter (or the first-character set)
-    /// and, for a leading multiline `^`, by line starts. Skipped positions provably cannot start
-    /// a match, so the leftmost match is unchanged.
     fn candidate<T: Unit>(&self, input: &[T], mut s: usize, sticky: bool) -> Option<usize> {
         let prog = &self.prog;
         let len = input.len();
@@ -390,12 +354,6 @@ impl Regex {
         }
     }
 
-    /// `u` search. V8's scan loop visits every code-unit position, so a match may also start in
-    /// the middle of a surrogate pair. There every character read (forward or backward) fails,
-    /// `\b`/`^`/`$` are false and `\B` is true, so only a zero-width match can succeed; it is
-    /// run on a two-element sentinel input that reproduces exactly that. With `g`/`y` and a
-    /// `lastIndex` inside a pair, V8 first steps back to the lead surrogate
-    /// (`OptionallyStepBackToLeadSurrogate`).
     fn search_unicode(
         &self,
         s: &[u16],
@@ -405,7 +363,6 @@ impl Regex {
         search: &mut Search,
         budget: u64,
     ) -> Result<Option<Match>, StepLimitExceeded> {
-        // V8 compiles the step-back into global and sticky `u` regexes only.
         let step_back = self.flags.global || self.flags.sticky;
         let is_mid = |u: usize| {
             u > 0
@@ -413,8 +370,6 @@ impl Regex {
                 && (0xD800..=0xDBFF).contains(&s[u - 1])
                 && (0xDC00..=0xDFFF).contains(&s[u])
         };
-        // With a prefilter every match is at least one character long, so no zero-width match
-        // can start inside a surrogate pair either.
         let may_be_empty =
             self.prog.first.is_none() && !self.prog.anchored && self.prog.prefilter.is_none();
         let mut vm = Vm::with_scratch(
@@ -539,9 +494,6 @@ impl Regex {
         self.flags.unicode.then(|| Points::new(s))
     }
 
-    /// `RegExpBuiltinExec` with `lastIndex = last_index` (sticky flag honoured). Inside
-    /// [`with_step_limit`] a search that runs out of steps reports no match and poisons the
-    /// scope (the scope returns [`StepLimitExceeded`]).
     pub fn exec_at(&self, s: &[u16], last_index: usize) -> Option<Match> {
         let p = self.points(s);
         self.exec_impl(
@@ -555,8 +507,6 @@ impl Regex {
         .flatten()
     }
 
-    /// [`Regex::exec_at`] with an explicit step budget for this one search (independent of any
-    /// [`with_step_limit`] scope's limit, but a poisoned scope still fails it).
     pub fn try_exec_at(
         &self,
         s: &[u16],
@@ -569,8 +519,6 @@ impl Regex {
         self.exec_impl(s, last_index, self.flags.sticky, p.as_ref(), &mut search)
     }
 
-    /// Every match like [`Regex::iter`], each search with the step budget `limit`; stops at the
-    /// first [`StepLimitExceeded`].
     pub fn try_find_all(
         &self,
         s: &[u16],
@@ -585,7 +533,6 @@ impl Regex {
         Ok(out)
     }
 
-    /// `re.test(s)` / `re.exec(s)` on a regex whose `lastIndex` is 0.
     pub fn find(&self, s: &[u16]) -> Option<Match> {
         self.exec_at(s, 0)
     }
@@ -594,7 +541,6 @@ impl Regex {
         self.find(s).is_some()
     }
 
-    /// `s.search(re)`.
     pub fn search(&self, s: &[u16]) -> Option<usize> {
         self.exec_at(s, 0).map(|m| m.start())
     }
@@ -611,17 +557,14 @@ impl Regex {
         }
     }
 
-    /// Every match, as `s.matchAll(re)` / `s.match(re_g)` / a global replace iterate them.
     pub fn find_all(&self, s: &[u16]) -> Vec<Match> {
         self.iter(s).collect()
     }
 
-    /// `re.test(s)` for a regex without `g`/`y` (or with `lastIndex` 0).
     pub fn test(&self, s: &[u16]) -> bool {
         self.find(s).is_some()
     }
 
-    /// Lazy `s.matchAll(re)` (stop early without computing later matches).
     pub fn iter<'r, 's>(&'r self, s: &'s [u16]) -> Matches<'r, 's> {
         Matches {
             re: self,
@@ -633,7 +576,6 @@ impl Regex {
         }
     }
 
-    /// `s.replace(re, fn)`: all matches when global, else the first.
     pub fn replace_with(&self, s: &[u16], mut f: impl FnMut(&Match) -> JsString) -> JsString {
         let matches = if self.flags.global {
             self.find_all(s)
@@ -657,7 +599,6 @@ impl Regex {
         out
     }
 
-    /// `s.replace(re, replacement)` with `$` substitution patterns.
     pub fn replace(&self, s: &[u16], replacement: &[u16]) -> JsString {
         if !replacement.contains(&(b'$' as u16)) {
             return self.replace_with(s, |_| replacement.to_vec());
@@ -741,11 +682,6 @@ impl Regex {
         out
     }
 
-    /// `s.split(re)` (no limit), as V8's fast path (`RegExpPrototypeSplitBody`) runs it: repeated
-    /// non-sticky searches, an empty match at the search position advances by one code unit (one
-    /// code point with `u`). Captures are spliced in; a non-participating one is `None`. For
-    /// patterns V8 runs on the fast path this equals the spec's sticky loop except with `u`,
-    /// where the search can also stop inside a surrogate pair.
     pub fn split(&self, s: &[u16]) -> Vec<Option<JsString>> {
         let p = self.points(s);
         let mut search = Search::new();
@@ -791,7 +727,6 @@ impl Regex {
         out
     }
 
-    /// `s.split(re)` for patterns without capturing groups.
     pub fn split_plain(&self, s: &[u16]) -> Vec<JsString> {
         self.split(s)
             .into_iter()
@@ -800,7 +735,6 @@ impl Regex {
     }
 }
 
-/// Iterator returned by [`Regex::iter`] (executor buffers reused across matches).
 pub struct Matches<'r, 's> {
     re: &'r Regex,
     s: &'s [u16],
@@ -843,11 +777,9 @@ impl Iterator for Matches<'_, '_> {
     }
 }
 
-/// A Unicode property (`\p{L}`, `\p{P}`, `\p{Script=Han}` …) as a code-point set.
 pub struct CodePointSet(charset::Matcher);
 
 impl CodePointSet {
-    /// The set `\p{name}` matches in a `u` regex; `None` for an unknown property.
     pub fn unicode_property(name: &str) -> Option<Self> {
         charset::unicode_property(name, false).map(|set| Self(charset::Matcher::new(&set)))
     }
@@ -857,7 +789,6 @@ impl CodePointSet {
     }
 }
 
-/// Lazily compiled regex constant (`static X: Re = Re::new(r"…", "gi")`).
 pub struct Re {
     pattern: &'static str,
     flags: &'static str,

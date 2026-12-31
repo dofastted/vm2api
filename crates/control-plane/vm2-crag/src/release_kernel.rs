@@ -1,13 +1,3 @@
-//! Release-host metadata for the kernel routes (P8): `admin/release-kernel.mjs`
-//! `listKernelReleaseVersions` (:331), `kernelReleasePages` (:282), `fetchReleaseJson` (:268),
-//! `selectReleaseAsset` (:112) with the per-asset selectors, `isAllowedKernelUrl` (:81),
-//! `hasUniqueAssets` / `hasValidGeminiReleaseAssets` (:312-329), `parseCragPayloadTag` (:19),
-//! `kernelReleaseHttpStatus` (:56), and the GitHub API headers of `release.mjs:234`.
-//!
-//! The transport is vm2-crag's [`Fetch`] (redirects refused, as `redirect: 'manual'` + status
-//! check); tests point it at a fake release host. Downloads (`openKernelReleaseAsset`,
-//! `pullKernelRelease`) stay with the installer that owns the cache.
-
 use crate::fetch::{Fetch, FetchRequest};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -43,7 +33,6 @@ const PAGE_SIZE: usize = 30;
 const VERSION_LIST_MAX_PAGES: usize = 3;
 const META_TIMEOUT: Duration = Duration::from_millis(8000);
 
-/// `kernelReleaseHttpStatus(code)`.
 pub fn kernel_release_http_status(code: &str) -> u16 {
     if code == "github_http_404" {
         return 404;
@@ -74,7 +63,6 @@ pub fn kernel_release_http_status(code: &str) -> u16 {
     502
 }
 
-/// `parseCragPayloadTag(tag)` → (base version, legacy).
 pub fn parse_crag_payload_tag(tag: &str) -> Option<(String, bool)> {
     let t = crate::host_id::js_trim(tag);
     if !crate::kernel_catalog::is_crag_payload_tag(t) {
@@ -85,7 +73,6 @@ pub fn parse_crag_payload_tag(tag: &str) -> Option<(String, bool)> {
     Some((v.trim_end_matches("-legacy").to_string(), legacy))
 }
 
-/// `parseReleaseTag(v).tag` (`normalizeTag`): `vX.Y.Z` or `''`.
 pub fn normalize_tag(v: &str) -> String {
     let s = crate::host_id::js_trim(v);
     let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
@@ -126,7 +113,6 @@ fn release_version_segment(s: &str) -> bool {
     })
 }
 
-/// `isAllowedKernelUrl(raw, { redirect, crag })`.
 pub fn is_allowed_kernel_url(raw: &str, redirect: bool, crag: bool) -> bool {
     let Some(u) = host_path(raw) else {
         return false;
@@ -193,10 +179,8 @@ fn num(v: Option<&Value>) -> f64 {
     }
 }
 
-/// `selectReleaseAsset` result: `Ok((tag, asset name, size, url))` / `Err((code, error))`.
 pub type AssetSelection = Result<(String, String, f64, String), (String, String)>;
 
-/// `selectReleaseAsset(payload, spec)`.
 pub fn select_release_asset(
     payload: &Value,
     name: &str,
@@ -334,7 +318,6 @@ fn is_release_tag(v: &str) -> bool {
     crate::kernel_catalog::is_release_tag(v)
 }
 
-/// `githubApiHeaders(accept)` (token from `GITHUB_TOKEN` / `VM2API_GITHUB_TOKEN`).
 pub fn github_api_headers(accept: &str, token: Option<&str>) -> Vec<(String, String)> {
     let mut h = vec![
         ("Accept".to_string(), accept.to_string()),
@@ -347,16 +330,13 @@ pub fn github_api_headers(accept: &str, token: Option<&str>) -> Vec<(String, Str
     h
 }
 
-/// The release host (`api.github.com` in production, a fake in tests).
 pub struct ReleaseHost<'a> {
     pub fetch: &'a dyn Fetch,
-    /// `https://api.github.com` (tests: the fake's origin).
     pub api_origin: String,
     pub token: Option<String>,
 }
 
 impl ReleaseHost<'_> {
-    /// `fetchReleaseJson(url, fetchImpl, maxBytes)`.
     async fn release_json(&self, url: &str, max: usize) -> Result<Value, String> {
         let res = self
             .fetch
@@ -383,7 +363,6 @@ impl ReleaseHost<'_> {
             .ok_or_else(|| "github_bad_json".to_string())
     }
 
-    /// `listKernelReleaseVersions({ includeLegacy })` → `{ 'cli-node', crag, craggemini }`.
     pub async fn list_versions(&self, include_legacy: bool) -> Result<Value, String> {
         let mut cli: Vec<String> = Vec::new();
         let mut crag: Vec<String> = Vec::new();

@@ -1,9 +1,3 @@
-//! Host error / stage tables of `src/lib/gemini/routes.mjs` (RUN_ERRORS + HOST_ERRORS,
-//! AUTH_STAGE_MESSAGES, AUTH_STAGE_CODES), generated from tests/golden/host_tables.json which
-//! the recorder evaluates out of the Node source. `tests/golden_host.rs` checks they still match.
-//! The Chinese messages are what the panel shows (G4); the host client only needs the codes.
-
-/// `HOST_ERRORS`: code -> (panel status, panel message).
 pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_oauth_required",
@@ -584,7 +578,6 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     ),
 ];
 
-/// `AUTH_STAGE_MESSAGES`: authorization/egress stage -> panel message.
 pub const AUTH_STAGE_MESSAGES: &[(&str, &str)] = &[
     (
         "network_prepare",
@@ -620,7 +613,6 @@ pub const AUTH_STAGE_MESSAGES: &[(&str, &str)] = &[
     ),
 ];
 
-/// `AUTH_STAGE_CODES`: host codes whose `stage` the panel client keeps.
 pub const AUTH_STAGE_CODES: &[&str] = &[
     "gemini_authorization_unavailable",
     "gemini_egress_setup_failed",

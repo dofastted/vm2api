@@ -1,6 +1,3 @@
-//! `GET /environments/:id/package` (routes.mjs:6570-6625, export) and `POST
-//! /api/panel/gemini/package` (:4455-4851, import of a `vm2api-vm-package` Gemini package).
-
 use super::GeminiPanel;
 use super::envs::ToEnvOpts;
 use super::proxy::normalize_explicit_geo;
@@ -32,7 +29,6 @@ fn id_payload(id: &str) -> Value {
 }
 
 impl GeminiPanel {
-    /// `GET /environments/:id/package`.
     pub(super) async fn export_package(&self, id: &str) -> Result<PanelAnswer, PanelError> {
         let host_env = self.deps.host.call("get", id_payload(id)).await?;
         let exported = match self
@@ -152,7 +148,6 @@ impl GeminiPanel {
         Ok(ok(doc))
     }
 
-    /// `POST /api/panel/gemini/package`.
     pub(super) async fn import_package(
         self: &Arc<Self>,
         req: &PanelRequest,
@@ -353,10 +348,6 @@ impl GeminiPanel {
         }
     }
 
-    /// The `try` block of the import route: proxy resolution, identity, host `create`.
-    /// `Ok(Err(answer))` = an early `return fail(...)` inside the `try` (its `catch` does not
-    /// run, but Node's `finally` does; the caller also runs the created-proxy cleanup the
-    /// route does before its explicit `invalid_proxy` answer).
     #[allow(clippy::too_many_arguments)]
     async fn import_package_inner(
         self: &Arc<Self>,
@@ -375,7 +366,6 @@ impl GeminiPanel {
     ) -> Result<Result<Value, PanelAnswer>, PanelError> {
         let _ = req;
         let pool = self.deps.proxy_pool.clone();
-        // afoConfig().allow_platform_proxy_fallback is false without the AFO backend mode.
         if want_explicit_auto {
             let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
                 return Ok(Err(fail(
@@ -642,7 +632,6 @@ impl GeminiPanel {
         Ok(Ok(created))
     }
 
-    /// `buildNativeIdentity(params)` for the package import (no materialized identity).
     fn native_identity_for(
         &self,
         candidate: &str,
@@ -660,7 +649,6 @@ impl GeminiPanel {
         i.create(candidate, &args).map(Some)
     }
 
-    /// After a successful `create`: prefs, owner, supplier tag, seat, slot sync, answer 201.
     #[allow(clippy::too_many_arguments)]
     async fn finish_package_import(
         self: &Arc<Self>,
@@ -826,8 +814,6 @@ impl GeminiPanel {
     }
 }
 
-/// Mutable state of one package import (the route's `let` bindings shared by `try` / `catch` /
-/// `finally`).
 #[derive(Default)]
 struct ImportState {
     reserved_auto: Option<String>,
@@ -837,7 +823,6 @@ struct ImportState {
     fingerprint_preserved: bool,
 }
 
-/// The `accountPayload` of the import route (routes.mjs:4672-4699).
 fn account_payload(normalized: Option<&Value>, account: Option<&Value>) -> Value {
     let pick = |v: Option<&Value>| v.filter(|v| truthy(v)).cloned();
     let bool_of = |v: Option<&Value>| v.filter(|v| v.is_boolean()).cloned();

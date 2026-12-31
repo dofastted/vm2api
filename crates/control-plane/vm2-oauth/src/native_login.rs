@@ -1,9 +1,3 @@
-//! Claude Code native login terminal (`claude auth login` in the slot PTY).
-//!
-//! Ports oauth/claude-auth-login.mjs: `nativeLoginLaunch` (:207), the read-back script of
-//! `readNativeLoginOauth` (:236) and `officialLoginCredentialToOauth` (:261). The PTY, container checks and
-//! CRAG package staging belong to the slot package.
-
 use serde_json::{Map, Value, json};
 
 use crate::js::{self, or};
@@ -12,8 +6,7 @@ use crate::mode::{CodedError, flatten_oauth_identity};
 pub const AUTH_LOGIN_SOURCE: &str = "claude-auth-login";
 pub const AUTH_LOGIN_FLAVOR: &str = "claude_code";
 
-/// `nativeLoginLaunch(bin, configDir)`: `{ cmd, env }`. A private config dir keeps a cancelled login off the
-/// live grant; the login has no wall clock (the 180 s commit deadline covers the write).
+/// Private config dir isolates a cancelled login from the live grant.
 pub fn native_login_launch(bin: &str, config_dir: &str) -> (Vec<String>, Vec<String>) {
     let cmd = vec![
         "/bin/sh".to_string(),
@@ -40,7 +33,6 @@ pub fn native_login_launch(bin: &str, config_dir: &str) -> (Vec<String>, Vec<Str
     (cmd, env)
 }
 
-/// The argv `readNativeLoginOauth` runs in the slot to read the finished login back.
 pub fn native_login_read_argv(config_dir: &str) -> Vec<String> {
     vec![
         "/bin/sh".into(),
@@ -51,7 +43,6 @@ pub fn native_login_read_argv(config_dir: &str) -> Vec<String> {
     ]
 }
 
-/// Parse the read-back output (`exitCode`, `stdout`) into the import credential.
 pub fn read_native_login_result(
     exit_code: i32,
     stdout: &str,
@@ -78,7 +69,6 @@ pub fn read_native_login_result(
     official_login_credential_to_oauth(&doc, &profile, now_ms)
 }
 
-/// `officialLoginCredentialToOauth(doc, profile)`: full OAuth written by the official login.
 pub fn official_login_credential_to_oauth(
     doc: &Value,
     profile: &Value,
@@ -107,7 +97,6 @@ pub fn official_login_credential_to_oauth(
         _ => {
             let text = js::str_or_empty(oauth.get("scope"));
             let t = text.trim();
-            // `''.split(/\s+/)` is `['']`.
             if t.is_empty() {
                 vec![json!("")]
             } else {
