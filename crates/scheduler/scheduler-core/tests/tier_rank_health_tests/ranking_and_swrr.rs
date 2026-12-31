@@ -1958,19 +1958,28 @@ fn subagent_req(rid: &str) -> AcquireRequest {
     r
 }
 
-pub(super) async fn selection_probe_budget_caps_at_64() {
-    assert_eq!(scheduler_core::engine::SELECTION_PROBE_LIMIT, 64);
-
-    let eng = probe_budget_engine(63).await;
-    let ok = eng.acquire(subagent_req("b63")).await.unwrap();
-    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
-    release_ok(&eng, &ok.lease_id);
-
-    let eng = probe_budget_engine(64).await;
-    match eng.acquire(subagent_req("b64")).await {
-        Err(ScheduleError::PoolExhausted { .. }) => {}
-        other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
+pub(super) async fn selection_probe_budget_covers_each_distinct_candidate() {
+    let mut exhausted = Vec::new();
+    for size in [64, 65, 512, 1000] {
+        let eng = probe_budget_engine(size - 1).await;
+        let request = subagent_req("tail");
+        let start = std::time::Instant::now();
+        let result = eng.acquire(request).await;
+        eprintln!("size={size} acquire={:?}", start.elapsed());
+        match result {
+            Ok(ok) => {
+                assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+                assert_eq!(ok.explain.probe_budget_used as usize, size);
+                release_ok(&eng, &ok.lease_id);
+            }
+            Err(ScheduleError::PoolExhausted { explain, .. }) => {
+                exhausted.push((size, explain.probe_budget_used));
+            }
+            Err(e) => panic!("unexpected selection error: {e:?}"),
+        }
     }
+    assert!(exhausted.is_empty(), "missed available tail: {exhausted:?}");
+    let eng = probe_budget_engine(64).await;
     let mut direct = subagent_req("b64-direct");
     direct.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:ok")];
     let ok = eng.acquire(direct).await.unwrap();
