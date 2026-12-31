@@ -1,10 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { GeminiListNotice } from './gemini-list-notice'
 import { allowedAction } from './vm-brief-model'
 import { SlotActionButton } from './vm-brief-parts'
 import { VmDrawerHead } from './vm-drawer'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+}))
 
 const harness = vi.hoisted(() => ({
   openDetail: vi.fn(),
@@ -185,5 +191,29 @@ describe('Gemini regular reauth direct entries on VM list views', () => {
     expect(reauthBtn).toBeDefined()
     reauthBtn?.onClick?.({ currentTarget: null })
     expect(harness.openReauth).toHaveBeenCalledWith(vm, null)
+  })
+
+  it('explains why the Gemini maintenance link appears on all-platform VM views and keeps .ve-head wrappable', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(['panel', 'me'], { role: 'admin', user: 'admin' })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <GeminiListNotice
+          kind='all'
+          isAdmin
+          failed={false}
+          inventory={undefined}
+          needsMaintenance
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('Google 宿主组件需要同步或维护')
+    expect(html).toContain('设置 › Google › 宿主')
+
+    const css = readFileSync(
+      new URL('./vm-editorial.css', import.meta.url),
+      'utf8'
+    )
+    expect(css).toMatch(/\.ve-head\s*\{[^}]*flex-wrap:\s*wrap/s)
   })
 })

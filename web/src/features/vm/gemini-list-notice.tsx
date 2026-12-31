@@ -44,7 +44,11 @@ export function GeminiListNotice({
   }
   if (!isAdmin || !needsMaintenance) return null
   return (
-    <div className='mt-3'>
+    <div
+      role='status'
+      className='mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-[color:var(--status-caution-border)] bg-[color:var(--status-caution-bg)] px-3 py-2 text-sm text-foreground'
+    >
+      <span>Google 宿主组件需要同步或维护，部分 Gemini 操作受限。</span>
       <GeminiMaintenanceLink />
     </div>
   )
