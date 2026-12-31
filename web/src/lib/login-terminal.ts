@@ -10,7 +10,7 @@ export function isGeminiOfficialLogin(
 const AUTH_URL =
   /https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
 const GEMINI_AUTH_URL =
-  /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?[^\s\p{Cc}<>"']+/gu
+  /https:\/\/accounts\.google\.com\/o\/oauth2(?:\/v2)?\/auth\?[^\s\p{Cc}<>"']+/gu
 // eslint-disable-next-line no-control-regex
 const OSC8_LINK = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)/g
 // eslint-disable-next-line no-control-regex
@@ -31,7 +31,8 @@ function isAllowedAuthOriginPath(
   if (provider === 'gemini') {
     return (
       parsed.origin === 'https://accounts.google.com' &&
-      parsed.pathname === '/o/oauth2/auth'
+      (parsed.pathname === '/o/oauth2/auth' ||
+        parsed.pathname === '/o/oauth2/v2/auth')
     )
   }
   if (
