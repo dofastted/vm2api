@@ -1261,6 +1261,7 @@ async fn check_standard_image_billing(
         ("gpt", "openai", "[]", "oauth"),
         ("direct", "all", "[]", "api"),
         ("bound-api", "all", "[]", "api"),
+        ("bound-chat", "all", r#"["gpt-6.2-sol"]"#, "api"),
         ("free", "openai", "[]", "oauth"),
         ("limited", "all", "[]", "oauth"),
         ("bound", "all", "[]", "oauth"),
@@ -1274,8 +1275,9 @@ async fn check_standard_image_billing(
     }
     db.batch_execute(
         "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default)
-        VALUES ('limited','chat-pool',1), ('bound','__virtual_gemini__',1), ('bound-api','__virtual_codex__',1);
-        UPDATE api_keys SET pool_binding_mode='strict_pool' WHERE id IN ('limited','bound','bound-api');
+        VALUES ('limited','chat-pool',1), ('bound','__virtual_gemini__',1),
+               ('bound-api','__virtual_codex__',1), ('bound-chat','__virtual_codex__',1);
+        UPDATE api_keys SET pool_binding_mode='strict_pool' WHERE id IN ('limited','bound','bound-api','bound-chat');
         UPDATE api_keys SET allowed_vms='[\"cvm_free\"]' WHERE id='free'",
     )
     .await
@@ -1509,7 +1511,8 @@ async fn check_standard_image_billing(
         ("gpt", "gemini-2.5-pro", "gemini_key_required"),
         ("direct", "gpt-6.2-sol", "image_generation_unavailable"),
         ("direct", "gemini-2.5-pro", "image_generation_unavailable"),
-        ("bound-api", "gpt-6.2-sol", "image_generation_unavailable"),
+        ("bound-chat", GPT, "model_not_allowed"),
+        ("bound-chat", "gpt-6.2-sol", "model_not_allowed"),
         ("limited", "gemini-2.5-pro", "gemini_key_required"),
         ("free", "gpt-6.2-sol", "image_generation_unavailable"),
     ] {
@@ -1549,42 +1552,65 @@ async fn check_standard_image_billing(
         )
         .await;
     }
+    let generation = async |key: &str, model: Option<&str>, expected: &str, price: i64| {
+        let mut body = json!({"prompt":"draw"});
+        if let Some(id) = model {
+            body["model"] = json!(id);
+        }
+        let via = if expected.starts_with("gemini-") {
+            "gemini-images"
+        } else {
+            "codex-images"
+        };
+        check(
+            key,
+            request(key, "generations", body),
+            model,
+            expected,
+            expected,
+            price,
+            (via, false),
+        )
+        .await;
+    };
+    for (model, expected) in [
+        (None, GPT),
+        (Some("   "), GPT),
+        (Some("gpt-image-2"), "gpt-image-2"),
+        (Some(GPT), GPT),
+        (Some("gpt-6.2-sol"), GPT),
+    ] {
+        generation("bound-api", model, expected, 325000).await;
+    }
     db.batch_execute(
         r#"INSERT INTO settings (key,value) VALUES
         ('gpt_model_policy','{"image_tools":{"gpt-image-2.6-flare":false}}'),
-        ('gemini_model_policy','{"models":{"nano-banana-3":{"enabled":false}}}')"#,
+        ('gemini_model_policy','{"models":{"gemini-nano-banana-3":{"enabled":false}}}')"#,
     )
     .await
     .unwrap();
-    for (key, disabled, next, price) in [
-        ("draw", GPT, "gpt-image-2.6-sunburst", 325000),
-        ("banana", GEM, FLASH, 481000),
-    ] {
-        denied(key, disabled, StatusCode::BAD_REQUEST, "model_disabled").await;
-        let via = if key == "draw" {
-            "codex-images"
-        } else {
-            "gemini-images"
-        };
-        for model in [None, Some("unknown-model")] {
-            let mut body = json!({"prompt":"draw"});
-            if let Some(id) = model {
-                body["model"] = json!(id);
-            }
-            check(
-                key,
-                request(key, "generations", body),
-                model,
-                next,
-                next,
-                price,
-                (via, false),
-            )
-            .await;
-        }
+    denied("draw", GPT, StatusCode::BAD_REQUEST, "model_disabled").await;
+    for model in [None, Some("unknown-model")] {
+        generation("draw", model, "gpt-image-2.6-sunburst", 325000).await;
     }
+    let gemini_direct = async || {
+        for model in [Some(GEM), Some("nano-banana-3"), None, Some("   ")] {
+            generation("banana", model, GEM, 243000).await;
+        }
+    };
+    gemini_direct().await;
+    generation("banana", Some("gemini-2.5-pro"), FLASH, 481000).await;
+    generation("banana", Some("unknown-model"), FLASH, 481000).await;
     db.batch_execute(r#"UPDATE settings SET value='{"image_tools":{"gpt-image-2.6-flare":false,"gpt-image-2.6-sunburst":false,"gpt-image-2.5-flare":false,"gpt-image-2.5-sunburst":false,"gpt-image-2":false}}' WHERE key='gpt_model_policy';
         UPDATE settings SET value='{"models":{"nano-banana-2":false,"nano-banana-3":false}}' WHERE key='gemini_model_policy'"#).await.unwrap();
+    gemini_direct().await;
+    denied(
+        "banana",
+        "gemini-2.5-pro",
+        StatusCode::BAD_REQUEST,
+        "model_disabled",
+    )
+    .await;
     for key in ["draw", "banana"] {
         denied(
             key,

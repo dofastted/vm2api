@@ -460,10 +460,9 @@ async fn handle_images_inner(
     image_keepalive::respond(keepalive, None, String::new(), run).await
 }
 
-async fn standard_image_model(
+async fn select_default_image_model(
     dp: &GatewayDataPlane,
     key: &ApiKeyAuthRecord,
-    requested: &str,
     provider: ImageProvider,
     deadline: tokio::time::Instant,
     proto: WireProtocol,
@@ -490,20 +489,6 @@ async fn standard_image_model(
             disabled_models(google, provider).map_err(IntoResponse::into_response)?
         }
     };
-    if let Some(spec) = resolve_image_model(requested) {
-        if disabled.contains(spec.id) {
-            return Err(localized_error_response(
-                proto,
-                400,
-                "model_disabled",
-                format!("image model '{}' is disabled by gateway policy", spec.id),
-            ));
-        }
-        return Ok(match provider {
-            ImageProvider::Openai => requested.to_owned(),
-            ImageProvider::Google => canonicalize_gemini_image_model(requested),
-        });
-    }
     let selected = IMAGE_MODELS
         .iter()
         .filter(|m| m.provider == provider && !disabled.contains(m.id))
@@ -557,9 +542,8 @@ async fn execute_images_authorized(
     } else {
         ImageProvider::Openai
     };
-    let registered = resolve_image_model(raw_model);
     let needs_default = direct_images
-        && registered.is_none()
+        && resolve_image_model(raw_model).is_none()
         && !dp
             .price_catalog
             .has_custom_image_price(raw_model, requested_provider);
@@ -635,10 +619,7 @@ async fn execute_images_authorized(
     };
     let mut conc = Some(conc_permit);
 
-    if !api_key.is_master_session()
-        && api_key.effective_category() == "api"
-        && (!has_pool_binding || needs_default)
-    {
+    if !api_key.is_master_session() && api_key.effective_category() == "api" && !has_pool_binding {
         return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
             error_proto,
             403,
@@ -668,31 +649,22 @@ async fn execute_images_authorized(
         ));
     }
 
-    let effective_model =
-        if needs_default || (direct_images && wants_gemini_images && registered.is_some()) {
-            let provider = if wants_gemini_images {
-                ImageProvider::Google
-            } else {
-                ImageProvider::Openai
-            };
-            match standard_image_model(
-                dp,
-                &api_key,
-                raw_model,
-                provider,
-                action_deadline,
-                error_proto,
-            )
-            .await
-            {
-                Ok(model) => model,
-                Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
-            }
-        } else if wants_gemini_images {
-            canonicalize_gemini_image_model(raw_model)
+    let effective_model = if wants_gemini_images && (!needs_default || raw_model.is_empty()) {
+        canonicalize_gemini_image_model(raw_model)
+    } else if needs_default {
+        let provider = if wants_gemini_images {
+            ImageProvider::Google
         } else {
-            raw_model.to_owned()
+            ImageProvider::Openai
         };
+        match select_default_image_model(dp, &api_key, provider, action_deadline, error_proto).await
+        {
+            Ok(model) => model,
+            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+        }
+    } else {
+        raw_model.to_owned()
+    };
 
     // P0-12: Materialize remote `http(s):` URLs in `image` / `images` / `mask` through
     // `gateway_upstream::media_materialize` (SSRF + 20 MiB + dimension validation).

@@ -58,7 +58,11 @@ x-api-key: sk-vm-…
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
 OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
 
-普通密钥调用 `/v1/images/generations`（JSON）或 `/v1/images/edits`（JSON 或 multipart）时，传入对话模型、未知名称、空白或省略 `model`，网关会在对应平台选用启用的生图模型。GPT 默认用 `gpt-image-2.6-flare`，Gemini 默认用 `gemini-nano-banana-3`。默认模型被关闭时按目录顺序选下一个启用项。该平台全部关闭，或明确指定了已关闭的生图模型，返回 `400 model_disabled`。原请求和实际模型仍受密钥、号池与平台权限限制。精确配置了图片费率的自定义模型保留原名。Gemini Images 对 `stream: true` 仍返回 JSON。
+普通密钥调用 `/v1/images/generations`（JSON）或 `/v1/images/edits`（JSON 或 multipart）时，若传入非空的对话模型名或未知名称，网关会在对应平台选用生图模型。默认模型关闭时按目录顺序选下一个启用项，该平台全部关闭时返回 `400 model_disabled`。精确配置了图片费率的自定义模型保留原名。
+
+- **GPT** 默认用 `gpt-image-2.6-flare`。此前省略 `model` 或传空白时，网关原样转发，未检查 `image_tools`。现在这两种请求也按 `image_tools` 选择并明确发送启用的模型。点名已关闭的 GPT 生图模型仍返回 `400 model_disabled`。
+- **Gemini** 默认用 `gemini-nano-banana-3`。直接生图时，点名已注册的生图模型或其别名、省略 `model` 或传空白，均不受面板模型开关影响。只有替换非空的非生图名时才跳过已关闭的模型。`stream: true` 仍返回 JSON。
+- 密钥的可用模型、号池和平台限制仍然生效。未绑定号池的 API-only 密钥不能调用 OAuth 生图。绑定号池后，替换模型与直接点名该生图模型受相同的授权限制，原请求名也须符合密钥的可用模型规则。
 
 使用记录的 `requested_model` 保留传入的名称，`upstream_model` 记录实际发出的模型，`pricing_model` 和 `actual_cost` 记录计价依据与实扣金额。出图后缺少足以核价的用量时仍计一次请求，标记 `unpriced` 和 `image_usage_incomplete`，金额留空。生图专用密钥仍按其独立的授权和计价方式处理。
 
