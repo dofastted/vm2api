@@ -1,10 +1,3 @@
-//! `kin-gateway vm-maintain`: native port of `legacy/scripts/vm-maintain.mjs`.
-//!
-//! With the gateway up, every record and disk change happens inside it (one
-//! `POST /api/panel/vms/:id/maintain` per slot, fleet components through
-//! `POST /api/panel/fleet/reconcile`); this process only asks and reports. `--offline` repairs
-//! slot records directly and leaves disks and runners to the gateway.
-
 use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt as _;
@@ -21,14 +14,10 @@ use vm2_slot::vm_file::{Patch, VmStore, is_valid_vm_id, scan_vm_records};
 
 use super::panel_client::{ApiError, Gateway, millis, with_dotenv};
 
-/// One slot request: drain (120 s) + state disk expansion (180 s) + stop + boot, plus whatever
-/// is ahead of it on the slot's queue.
 const SLOT_TIMEOUT_MS: u64 = 20 * 60_000;
-/// Fleet components stream CRAG packages to nodes.
 const FLEET_TIMEOUT_MS: u64 = 30 * 60_000;
 const READY_WAIT_MS: u64 = 120_000;
 const POLL_MS: u64 = 2_000;
-/// Deferral reasons the lifecycle records as findings.
 const DEFER_CODES: [&str; 3] = [
     "maintain_boot_refused",
     "slot_drain_timeout",
@@ -95,7 +84,6 @@ fn csv(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// `parseMaintainArgs`.
 fn parse(args: &[String], env: &SlotEnv) -> Result<Cli, String> {
     const VALUES: [&str; 6] = [
         "root",
@@ -211,7 +199,6 @@ fn parse(args: &[String], env: &SlotEnv) -> Result<Cli, String> {
     Ok(cli)
 }
 
-/// Keys the CLI reads beyond the slot layer's own ([`SlotEnv::from_process`] drops them).
 const CLI_ENV_KEYS: [&str; 11] = [
     "KIN_PROJECT_ROOT",
     "KIN_AUTO_SYNC_BASE",
@@ -235,7 +222,6 @@ fn cli_env(read: impl Fn(&str) -> Option<String>) -> SlotEnv {
         })
 }
 
-/// The report row of a slot the gateway did not report on.
 fn failed_item(record: &JsObject, env: &SlotEnv, error: String) -> Value {
     let mut item = Item::of(&JsValue::Object(record.clone()), env);
     item.error = Some(error);
@@ -243,14 +229,12 @@ fn failed_item(record: &JsObject, env: &SlotEnv, error: String) -> Value {
 }
 
 fn unanswered(env: &SlotEnv, cli: &Cli, id: &str, why: &str) -> String {
-    // A preview: it changes nothing and queues behind the job that may still be running.
     format!(
         "{why}; the gateway may still be working on it. Check later with: {}",
         rerun_command(env, &cli.components.join(","), id).replace(" --apply ", " --dry-run ")
     )
 }
 
-/// One slot through the gateway. `None`: it was deleted meanwhile.
 async fn ask_slot(
     gateway: &Gateway,
     env: &SlotEnv,
@@ -273,7 +257,6 @@ async fn ask_slot(
         match gateway.post(&path, &body, timeout).await {
             Ok(item) => return Some(item),
             Err(ApiError::Refused { code, .. }) if code == "vm_not_found" => return None,
-            // Refused at the door while the slot layer starts: nothing was queued.
             Err(ApiError::Refused { code, .. })
                 if code == "slot_runtime_unwired" && tokio::time::Instant::now() < deadline =>
             {
@@ -312,7 +295,6 @@ fn text<'a>(v: &'a Value, keys: &[&str], default: &'a str) -> &'a str {
         .unwrap_or(default)
 }
 
-/// Fold the CRAG / telemetry report into the slot rows (`maintainFleet` step 5).
 fn merge_reconcile(items: &mut [Value], report: &Value, apply: bool) {
     let row = |items: &mut [Value], id: &Value| items.iter().position(|i| &i["id"] == id);
     for entry in report["items"].as_array().into_iter().flatten() {
@@ -404,7 +386,6 @@ async fn ask_reconcile(gateway: &Gateway, env: &SlotEnv, cli: &Cli) -> Value {
     json!({ "ok": false, "code": code, "error": error, "summary": { "failed": 1 }, "items": [] })
 }
 
-/// Record repairs without a gateway: what `--offline` may write safely.
 fn offline_slot(
     store: &VmStore,
     env: &SlotEnv,
@@ -493,7 +474,6 @@ fn offline_slot(
     item.to_json()
 }
 
-/// Outcome of every row and the totals (Node order: failed, remediated, deferred, warn, planned).
 fn summarize(items: &mut [Value], reconcile: &Value) -> Value {
     let mut counts = [0_u64; 6];
     let mut drift = 0_u64;
@@ -551,7 +531,6 @@ fn summarize(items: &mut [Value], reconcile: &Value) -> Value {
     })
 }
 
-/// Why a deferred row waits: the recorded code, else what it needs.
 fn deferral(item: &Value) -> (String, String) {
     let recorded = item["findings"].as_array().into_iter().flatten().find(|f| {
         let code = text(f, &["code"], "");
@@ -681,7 +660,6 @@ fn table(report: &Value) -> String {
     lines.join("\n")
 }
 
-/// One line per deferred slot, with what to do about it (stderr: stdout may be JSON).
 fn deferred_lines(report: &Value, env: &SlotEnv, cli: &Cli) -> Vec<String> {
     report["items"]
         .as_array()

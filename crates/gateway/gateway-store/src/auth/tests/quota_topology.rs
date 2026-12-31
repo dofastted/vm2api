@@ -1,5 +1,3 @@
-//! Two independent PG pools and caches. Only the test-owned loopback relays
-//! disconnect; servers, their configuration and other clients are untouched.
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,7 +23,6 @@ fn redis_port(name: &str) -> u16 {
         .expect("test requires a numeric loopback port and DB 0")
 }
 
-// The watch generation also invalidates sockets accepted just before a cut.
 async fn relay(target: u16, mut offline: watch::Receiver<bool>) -> String {
     let server = listen().await;
     let url = format!("redis://127.0.0.1:{}/0", port(&server));
@@ -44,7 +41,6 @@ async fn relay(target: u16, mut offline: watch::Receiver<bool>) -> String {
                             _ = state.changed() => {},
                             _ = async {
                                 let mut remote = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
-                                // Reset/broken pipe is expected when the test partitions the relay.
                                 let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                             } => {}
                         }
@@ -206,7 +202,6 @@ async fn scenario(topology: u8) {
     let prefix = format!("topology:{}:", uuid::Uuid::new_v4().simple());
     let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", TEST, "--nocapture"])
-        // Its own result line must not count as another passed case.
         .stdout(std::process::Stdio::null())
         .env(PEER, port(&server).to_string())
         .env(PREFIX, &prefix)

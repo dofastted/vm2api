@@ -64,7 +64,6 @@ fn node(id: &str, plan: Option<&str>) -> BackendNodeConfig {
     }
 }
 
-/// Bootstraps all four accounts, with only `members` in the pool every key uses.
 fn topology(engine: &SchedulerEngine, version: u64, members: &[&str]) {
     let members = members.iter().enumerate().map(|(i, id)| PoolMemberConfig {
         node_key: format!("codex_vm:{id}").into(),
@@ -95,13 +94,10 @@ fn topology(engine: &SchedulerEngine, version: u64, members: &[&str]) {
     });
 }
 
-/// Upstream task `n`.
 fn task(n: u32) -> String {
     format!("ag_{n:032x}")
 }
 
-/// Sound runs on paid accounts only, is never sent twice, stays with the key and login that
-/// started it, and charges a task once.
 pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     let Some(pg) = TestPg::open("codex_sound").await else {
         return;
@@ -112,7 +108,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     fs::create_dir_all(&run_dir).unwrap();
     fs::create_dir_all(tmp.path.join("data")).unwrap();
     fs::write(run_dir.join("codex-shared-kernel.token"), "tok\n").unwrap();
-    // 0.02 USD to generate, extending is unpriced.
     let write_routing = |media: Value| {
         let doc = json!({"claude_code_only": false,
             "failover": {"first_byte_timeout_ms": 1500, "max_account_switches": 3},
@@ -121,17 +116,14 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     };
     write_routing(json!({}));
     for (id, plan) in ACCOUNTS {
-        // The plan of a login whose usage was never refreshed.
         let vm = json!({"id": id, "account_type": "codex",
             "codex": {"chatgpt_account_id": format!("acct-{id}"), "chatgpt_plan_type": plan}});
         fs::write(tmp.path.join(format!("vms/{id}.json")), vm.to_string()).unwrap();
     }
 
-    // Kernel: the JSON-RPC id picks the reply. (op, account, id) of everything it received.
     type Hits = Arc<Mutex<Vec<(String, String, String)>>>;
     let hits: Hits = Arc::default();
     let has_sound = Arc::new(AtomicBool::new(false));
-    // Every account's login; a changed value is another one.
     let binding = Arc::new(AtomicU64::new(7));
     let resume = Arc::new(Notify::new());
     let ops = {
@@ -332,7 +324,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
             row.get::<_, i64>(2),
         )
     };
-    // Charges and refunds settle in the background.
     let settles_at = |requests: i64, usd: f64| async move {
         let want = (requests, usd, 0);
         let mut seen = usage().await;
@@ -346,7 +337,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         assert_eq!(seen, want, "(requests, usd, held)");
     };
 
-    // 1. Off by default: not listed, and nothing Sound reaches the kernel.
     let (status, list) = mcp(key, method("list-1", "tools/list")).await;
     assert_eq!((status, list["id"].as_str()), (200, Some("list-1")));
     assert_eq!(
@@ -367,7 +357,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     }
     assert_eq!(sent(), before);
 
-    // 2. A kernel without Sound: 501 for Sound alone, video goes on.
     set_media(json!({"sound": true}));
     for (path, body) in [("ps/mcp", generate("old")), ("files", upload_dat())] {
         assert_eq!(
@@ -384,7 +373,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     let client = wired.dataplane.failover.codex_client();
     client.invalidate_capability_cache();
 
-    // Both on: one list. Either alone: that kind.
     let (_, list) = mcp(key, method("list-3", "tools/list")).await;
     assert_eq!(
         list["result"]["tools"],
@@ -405,7 +393,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     set_media(json!({"sound": true}));
     settles_at(0, 0.0).await;
 
-    // 4. Making audio is sent once, whatever happens; nothing is charged for a failure.
     let extend_voice = |id: &str| extend(id, voice());
     for body in [&generate as &dyn Fn(&str) -> Value, &extend_voice] {
         for (id, want) in [
@@ -420,7 +407,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
             assert_eq!(since(before).len(), 1, "{id} was sent again");
         }
     }
-    // The other tools may move on, but never to an account that is not known to be paid.
     let before = sent();
     assert_eq!(mcp(key, voices("status-500")).await.0, 500);
     let mut tried: Vec<_> = since(before).into_iter().map(|hit| hit.1).collect();
@@ -428,7 +414,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(tried, ["paid-a", "paid-b"]);
     settles_at(0, 0.0).await;
 
-    // A tool that refuses starts no task, even if it names one.
     let (status, reply) = mcp(key, generate("refused-9")).await;
     assert_eq!((status, &reply["result"]["isError"]), (200, &json!(true)));
     assert_eq!(
@@ -437,7 +422,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     );
     settles_at(0, 0.0).await;
 
-    // 8. 0.02 USD at 1.5 once per task: polling and a retry that returns it are free.
     assert_eq!(mcp(key, generate("task-1")).await.0, 200);
     settles_at(1, 0.03).await;
     let owner = hits.lock().unwrap().last().unwrap().1.clone();
@@ -447,14 +431,11 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     }
     assert!(since(before).iter().all(|hit| hit.1 == owner));
     settles_at(1, 0.03).await;
-    // A retry that starts another task is a new one.
     assert_eq!(mcp(key, retry("task-2", 1)).await.0, 200);
     settles_at(2, 0.06).await;
-    // Unpriced, extending still uses a request.
     assert_eq!(mcp(key, extend("task-3", voice())).await.0, 200);
     settles_at(3, 0.06).await;
 
-    // The client leaves before the reply: no charge, so a retry of that task pays for it.
     let leave = |body: Value| {
         let id = body["id"].as_str().unwrap().to_owned();
         let leaving = tokio::spawn(mcp(key, body));
@@ -488,13 +469,10 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(mcp(key, retry("same", 4)).await.0, 200);
     settles_at(4, 0.09).await;
 
-    // Only the task named in `retry_task_id` is free. A paid one that turns up in the reply to a
-    // new call, or to the retry of another task, is charged.
     assert_eq!(mcp(key, generate("task-1")).await.0, 200);
     settles_at(5, 0.12).await;
     assert_eq!(mcp(key, retry("task-1", 2)).await.0, 200);
     settles_at(6, 0.15).await;
-    // Leaving such a call takes nothing back from what was paid before.
     leave(generate("slow-1")).await;
     settles_at(6, 0.15).await;
     let left = "SELECT count(*) FROM usage_logs WHERE status=499";
@@ -508,7 +486,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(mcp(key, retry("same", 1)).await.0, 200);
     settles_at(6, 0.15).await;
 
-    // 5, 7. Files: each kind with its own tools, once confirmed, by its key.
     assert_eq!(send(key, "files", upload_dat()).await.0, 200);
     let mp4 = json!({"file_name": "a.mp4", "file_size": 9, "use_case": "codex"});
     assert_eq!(send(key, "files", mp4).await.0, 200);
@@ -549,7 +526,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
             "{body}"
         );
     }
-    // Another key's task and one that never was look the same.
     let mut foreign = mcp(other, result("poll", 1)).await;
     let mut missing = mcp(other, result("poll", 999)).await;
     assert_eq!(code(&foreign), refused(404, "sound_task_unavailable"));
@@ -566,7 +542,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(mcp(key, extend("task-5", source("file_dat"))).await.0, 200);
     settles_at(8, 0.15).await;
 
-    // A key that used up its quota still collects what it paid for, and nothing else.
     let set_key = |columns: &'static str| {
         let (db, cache) = (&db, &wired.store.cache);
         async move {
@@ -587,7 +562,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         set_key(used_up).await;
         assert_eq!(code(&mcp(key, generate("broke")).await), refused(429, want));
         assert_eq!(mcp(key, result("poll", 1)).await.0, 200);
-        // Another key's task, and one nobody has.
         let before = sent();
         for n in [20, 999] {
             assert_eq!(code(&mcp(key, result("poll", n)).await), unavailable());
@@ -610,7 +584,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         code(&mcp(other, result("poll", 1)).await),
         refused(404, "sound_task_unavailable")
     );
-    // Marked as used up, a key is reported so before its expiry is looked at.
     set_key("status='quota_exhausted'").await;
     assert_eq!(mcp(key, result("poll", 1)).await.0, 200);
     let before = before + 1;
@@ -627,7 +600,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         code(&mcp(key, result("poll", 1)).await),
         refused(403, "api_key_disabled")
     );
-    // One request a minute. The minute may turn once in between.
     set_key("status='active', rpm=1").await;
     let mut limited = Vec::new();
     for _ in 0..3 {
@@ -641,7 +613,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(sent(), before);
     set_key("rpm=0, quota_requests=50").await;
 
-    // 6. The slots switch logins: what the old one made is gone.
     binding.fetch_add(1, Ordering::SeqCst);
     let before = sent();
     for (body, want) in [
@@ -655,7 +626,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     assert_eq!(mcp(key, generate("task-6")).await.0, 200);
     settles_at(9, 0.18).await;
 
-    // A rejected login cools the account, and still sends nothing twice.
     let before = sent();
     assert_eq!(
         code(&mcp(key, generate("status-401")).await),
@@ -663,13 +633,11 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
     );
     assert_eq!(sent(), before + 1);
 
-    // 3. Free and unknown accounts were in the pool all along.
     let sound = |hit: &(String, String, String)| hit.0.starts_with("sound");
     let used = since(0);
     let used: Vec<_> = used.iter().filter(|hit| sound(hit)).collect();
     assert!(used.len() > 20);
     assert!(used.iter().all(|hit| hit.1.starts_with("paid")), "{used:?}");
-    // With only those left, Sound says so and video still works.
     topology(&engine, 2, &["free", "unknown"]);
     let before = sent();
     for (path, body) in [
@@ -689,7 +657,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         json!([{"name": "video_understanding.a"}])
     );
 
-    // Rows: one channel, the tool as model, no signed URL anywhere.
     let mut rows = Vec::new();
     for _ in 0..100 {
         let _ = wired.store.logs.flush_one_batch().await;
@@ -727,7 +694,6 @@ pub(crate) async fn codex_sound_isolation_single_dispatch_and_charges_e2e() {
         ("files.confirm", 200, None, 0.0, 0.0, 1),
         ("files.create", 200, None, 0.0, 0.0, 1),
         ("sound.extend_audio", 200, None, 0.0, 0.0, 2),
-        // Seven charged calls, four free retries.
         ("sound.generate_audio", 200, None, 0.14, 0.21, 11),
         (
             "sound.generate_audio",

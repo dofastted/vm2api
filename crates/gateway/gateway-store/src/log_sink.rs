@@ -29,14 +29,9 @@ use pg_batch::flush_batch_pg;
 pub const DEFAULT_LOG_BATCH_SIZE: usize = 256;
 pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
 pub const DEFAULT_PG_FLUSH_INTERVAL_MS: u64 = 200;
-/// Hard upper bound (50 MiB) for `VM2API_PG_LOG_MAX_DEBUG_BYTES`, matching `PgLogWriter` (`#3233`).
 pub const MAX_CONFIGURABLE_DEBUG_RECORD_BYTES: usize = 50 * 1024 * 1024;
-/// Maximum Gemini local tool-continuation entries folded onto a single parent debug record
-/// (matches `pg-log-writer.mjs` / `usage-logs-repo.mjs` cap of 64).
 pub const MAX_TOOL_CONTINUATIONS_PER_PARENT: usize = 64;
 
-/// Parse and clamp an optional `VM2API_PG_LOG_MAX_DEBUG_BYTES` override (`0..=50 MiB`),
-/// falling back to `MAX_DEBUG_RECORD_BYTES` (`4 MiB`) when unset, empty, or non-numeric.
 pub fn resolve_max_debug_record_bytes_from_str(raw: Option<&str>) -> usize {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return MAX_DEBUG_RECORD_BYTES;
@@ -74,8 +69,7 @@ const LIVE_SESS_CONC_TTL_SEC: u64 = 3_600;
 const LIVE_FLUSH_INTERVAL_MS: u64 = 50;
 const LIVE_BATCH_SIZE: usize = 64;
 
-// Same state index as legacy/node/src/lib/cache/live-log-cache.mjs. The owner
-// survives expiry of the cache payload, even across separate Redis instances.
+// Owner survives cache payload expiry even across separate Redis instances.
 const SESSION_BATCH_LUA: &str = r#"
 local expiry, owners = KEYS[1], KEYS[2]
 local now, ttl = tonumber(ARGV[1]), tonumber(ARGV[2])
@@ -176,7 +170,6 @@ fn prune_inflight(pipe: &mut redis::Pipeline, key: &str, now_ms: u64) {
     pipe.cmd("PEXPIRE").arg(key).arg(LIVE_REQ_TTL_MS * 2);
 }
 
-/// Keep the legacy column order, appending the image settlement snapshot.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("id", "text"),
     ("request_id", "text"),
@@ -259,7 +252,6 @@ pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("image_billing_snapshot", "jsonb"),
 ];
 
-/// Exact 29 columns matching `REQUEST_ATTEMPT_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
 pub const REQUEST_ATTEMPT_COLUMNS: &[(&str, &str)] = &[
     ("request_id", "text"),
     ("attempt_no", "integer"),
@@ -292,7 +284,6 @@ pub const REQUEST_ATTEMPT_COLUMNS: &[(&str, &str)] = &[
     ("provider_request_id", "text"),
 ];
 
-/// Exact 3 columns matching `REQUEST_DEBUG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
 pub const REQUEST_DEBUG_COLUMNS: &[(&str, &str)] = &[
     ("request_id", "text"),
     ("ts", "text"),
@@ -336,7 +327,6 @@ const DEBUG_CONFLICT_PG: &str = r#"ON CONFLICT (request_id) DO UPDATE SET
   ts = EXCLUDED.ts,
   record_json = EXCLUDED.record_json"#;
 
-/// Build fixed-parameter PG `UNNEST($1::type[], ...)` INSERT SQL for any spec list.
 pub fn build_unnest_insert_sql(
     table: &str,
     specs: &[(&str, &str)],
@@ -382,13 +372,10 @@ fn debug_unnest_sql() -> &'static str {
     })
 }
 
-/// Strip NUL bytes (PostgreSQL TEXT rejects `0x00`).
 pub fn strip_nul(s: &str) -> String {
     pg_text(s).into_owned()
 }
 
-// The source rows outlive the UNNEST parameters. Only sanitized values need
-// their own storage while the driver encodes the batch.
 fn pg_text(s: &str) -> Cow<'_, str> {
     if s.contains('\0') {
         Cow::Owned(s.replace('\0', ""))
@@ -477,9 +464,6 @@ fn strip_nul_json_value(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Truncate a debug JSON payload to at most `max_bytes` UTF-8 bytes while always
-/// producing valid JSON (matching `normalizeDebugRecord` in `pg-log-writer.mjs`),
-/// retaining compact scalar metadata and `headers` (<= 8 KiB) when they fit.
 pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
     let cleaned = strip_nul(raw);
     if max_bytes == 0 || cleaned.len() <= max_bytes {
@@ -506,8 +490,7 @@ pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
         serde_json::to_string(&probe).is_ok_and(|s| s.len() < max_bytes)
     };
     if let Some(meta) = parse_truncated_debug_meta(&cleaned) {
-        // Reserve compact `headers` (<= 8 KiB) first so a single large scalar (e.g. `path`)
-        // that fits alone under `max_bytes` cannot crowd out inbound header diagnostics.
+        // Reserve compact `headers` (<= 8 KiB) first so large scalars cannot crowd them out.
         if let Some(hdr) = meta.headers.filter(serde_json::Value::is_object) {
             let sanitized_headers = strip_nul_json_value(hdr);
             if serde_json::to_string(&sanitized_headers)
@@ -580,10 +563,6 @@ pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
     }
 }
 
-/// Append a Gemini local tool-continuation entry onto an existing `request_log_debug.record_json`
-/// payload (adding `delta_ms` to `duration_ms` and pushing onto `hop_meta.tool_continuations`
-/// up to `MAX_TOOL_CONTINUATIONS_PER_PARENT`). Returns `None` if `raw_json` is not a JSON object
-/// or was already truncated (`_truncated: true`), matching `pg-log-writer.mjs::mergeToolContinuationInQueue`.
 pub fn apply_tool_continuation_to_debug_json(
     raw_json: &str,
     delta_ms: i64,
@@ -630,8 +609,6 @@ pub fn apply_tool_continuation_to_debug_json(
     Some(truncate_debug_record_json(&serialized, max_debug_bytes))
 }
 
-/// Build a compact `request_log_debug.record_json` row carrying `hop_meta.tool_continuations`
-/// for a normal-mode parent request that had no prior debug record.
 pub fn build_compact_tool_continuation_debug_json(
     parent_request_id: &str,
     ts: &str,
@@ -651,8 +628,6 @@ pub fn build_compact_tool_continuation_debug_json(
     truncate_debug_record_json(&raw, max_debug_bytes)
 }
 
-/// Merge two `RequestAttemptRow`s for the same `(request_id, attempt_no)`,
-/// preserving `GREATEST(downstream_committed)` and non-regressing `terminal_state`.
 pub fn merge_attempt_rows(prev: RequestAttemptRow, next: RequestAttemptRow) -> RequestAttemptRow {
     let committed = prev
         .downstream_committed
@@ -695,8 +670,7 @@ pub fn merge_attempt_rows(prev: RequestAttemptRow, next: RequestAttemptRow) -> R
     }
 }
 
-/// Deduplicate and merge attempt rows by `(request_id, attempt_no)`, then sort deterministically
-/// to prevent PG `21000` errors and cross-channel `ON CONFLICT DO UPDATE` deadlocks.
+/// Dedup and sort attempts to prevent PG `21000` and `ON CONFLICT` deadlocks.
 pub fn prepare_attempt_batch(items: Vec<RequestAttemptRow>) -> Vec<RequestAttemptRow> {
     let mut by_key: BTreeMap<(String, i32), RequestAttemptRow> = BTreeMap::new();
     for item in items {
@@ -790,8 +764,6 @@ struct PendingToolContinuationMerge {
 
 struct QueuedDebugRow {
     row: RequestDebugRow,
-    /// Set when a queued `merge_tool_continuation` wrote or updated this debug row so committing
-    /// it in a later batch still notifies observers of the parent `request_id`.
     notify_parent: bool,
 }
 
@@ -809,8 +781,6 @@ impl Queues {
     }
 }
 
-/// Batch of request IDs (and primary-key `row_ids` for rows committed with `request_id IS NULL`)
-/// confirmed committed to PostgreSQL in a single `COMMIT`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedLogBatch {
     pub request_ids: Vec<String>,
@@ -818,7 +788,6 @@ pub struct CommittedLogBatch {
     pub committed_at_ms: u64,
 }
 
-/// Non-blocking local live-request lifecycle event emitted by [`GatewayLogSink`].
 #[derive(Clone, Debug)]
 pub enum LocalLogLifecycleEvent {
     Inflight {
@@ -837,9 +806,6 @@ pub enum LocalLogLifecycleEvent {
     },
 }
 
-/// Coarse event kind passed to an optional lifecycle observer interest gate so hot-path
-/// callers (`mark_inflight` / `clear_inflight` / `record_live_recent`) can skip JSON
-/// serialization, cloning, and observer dispatch when no consumer is interested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleEventKind {
     Inflight,
@@ -1060,10 +1026,6 @@ fn schedule_stale_finishes(
     }
 }
 
-/// Concrete async `LogSink` supporting PG18 (`UNNEST` with `SET LOCAL synchronous_commit = off`,
-/// debug `SAVEPOINT` isolation, and poison-row fallback) and optional micro-batched Redis
-/// `live:inflight` / `live:req:*` / `live:recent` (`redis-cache`) + `live:sess:conc:*`
-/// (`redis-state`) synchronization aligned with Node.
 pub struct GatewayLogSink {
     weak_self: std::sync::Weak<Self>,
     db: StoreDatabase,
@@ -1199,14 +1161,10 @@ impl GatewayLogSink {
         sink
     }
 
-    /// Attach a non-blocking observer invoked after a PG `COMMIT` succeeds with the exact set of
-    /// request IDs that became visible in PostgreSQL.
     pub fn attach_commit_observer(&self, observer: LogCommitObserver) {
         self.commit_observers.write().push(observer);
     }
 
-    /// Attach a non-blocking observer for local `mark_inflight` / `clear_inflight` /
-    /// `record_live_recent` lifecycle events.
     pub fn attach_lifecycle_observer(&self, observer: LogLifecycleObserver) {
         self.lifecycle_observers
             .write()
@@ -1216,8 +1174,6 @@ impl GatewayLogSink {
             });
     }
 
-    /// Attach a non-blocking lifecycle observer guarded by a fast interest gate checked before
-    /// serializing payloads or cloning `InflightMeta`.
     pub fn attach_lifecycle_observer_with_gate(
         &self,
         should_emit: LifecycleInterestGate,
@@ -1417,8 +1373,6 @@ impl GatewayLogSink {
                     gap_retry_failures = 0;
                 }
             } else if gap_flag {
-                // Independent gap retry backoff: notify remote subscribers without waiting for
-                // subsequent traffic after a failed last-batch publish.
                 if cache
                     .publish_usage_logs_event(&[], &[], current_time_ms() as i64, false, true)
                     .await
@@ -1461,9 +1415,6 @@ impl GatewayLogSink {
         }
     }
 
-    /// Flush all coalesced live request operations to Redis in micro-batched pipelines.
-    /// Session membership and counters share the state pipeline in split Redis mode.
-    /// Fail-open: returns 0 without blocking when Redis is absent or circuit breaker is open.
     pub async fn flush_live_inflight(&self) -> usize {
         let _guard = self.live_flush_lock.lock().await;
         let Some(ref cache) = self.cache else {
@@ -1476,9 +1427,7 @@ impl GatewayLogSink {
             return self.flush_live_inflight_split(cache).await;
         }
         let Some(mut conn) = cache.redis_connection() else {
-            // Redis unavailable / circuit open: drop pending Start/recent ops to prevent unbounded
-            // memory growth during an outage, but preserve `flushed_in_redis` + `flushed_sessions`
-            // so any request that ALREADY succeeded `ZADD` gets atomic `ZREM`+`DEL`+`DECR` on recovery.
+            // On outage drop pending starts for bounded memory, but keep `flushed_in_redis` for recovery cleanup.
             let mut state = self.live_sync.lock();
             let dropped_notify_hint =
                 state.pending.values().any(|op| {
@@ -1505,8 +1454,6 @@ impl GatewayLogSink {
         let (ops, last_trim_ms, prev_recent_writes) = {
             let mut state = self.live_sync.lock();
             let mut ops = std::mem::take(&mut state.pending);
-            // Re-schedule Finish for any ID previously flushed to Redis that is no longer
-            // locally in-flight (e.g. completed while Redis was restarting / circuit was open).
             let LiveSyncState {
                 ref flushed_in_redis,
                 ref flushed_sessions,
@@ -1658,7 +1605,6 @@ impl GatewayLogSink {
                 if self.inflight.contains_key(id.as_str()) {
                     state.flushed_in_redis.insert(id);
                 } else {
-                    // Cleared concurrently while Start pipeline was in flight: schedule Finish so 0 residual!
                     let tracked_sess = state.flushed_sessions.get(&id).cloned();
                     let recent = state.pending_recent.remove(&id);
                     state.flushed_in_redis.insert(id.clone());
@@ -1718,9 +1664,7 @@ impl GatewayLogSink {
             if !notify_recent_ids.is_empty() {
                 self.mark_redis_hint_gap();
             }
-            // Pipeline failed (e.g. Redis mid-restart): preserve `flushed_in_redis` and record
-            // uncertain `started_ids` (bounded by circuit-breaker threshold) so idempotent
-            // ZREM+DEL+DECR cleans up any half-committed ZADD once Redis reconnects.
+            // Keep uncertain `started_ids` in `flushed_in_redis` so reconnect emits idempotent ZREM+DEL+DECR.
             for (id, incremented_sess) in started_ids {
                 state.flushed_in_redis.insert(id.clone());
                 if let Some(sk) = incremented_sess {
@@ -2179,10 +2123,8 @@ impl GatewayLogSink {
     ) {
         let mut q = self.queues.lock();
         q.in_flight = 0;
-        // Restore highest-priority billing/usage rows first at the front (FIFO order preserved).
         for row in usage_batch.into_iter().rev() {
             if q.total_len() >= self.max_pending {
-                // Merge entries are accounted as debug drops, like the other eviction paths.
                 if q.debug.pop_back().is_some() || q.merges.pop_back().is_some() {
                     self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
                 } else if q.attempts.pop_back().is_some() {
@@ -2229,15 +2171,11 @@ impl GatewayLogSink {
         }
     }
 
-    /// Flush a single micro-batch across usage/attempts/debug queues (and any queued tool-continuation merges).
-    /// Returns `(usage_flushed, attempts_flushed, debug_flushed, errors)`.
     pub async fn flush_one_batch(&self) -> (usize, usize, usize, usize) {
         let (u, a, d, _m, e, _ids) = self.flush_one_batch_inner().await;
         (u, a, d, e)
     }
 
-    /// Flush a single micro-batch and also return the deduplicated list of `request_id`s
-    /// confirmed committed to PostgreSQL in this batch.
     pub async fn flush_one_batch_with_ids(&self) -> (usize, usize, usize, usize, Vec<String>) {
         let (u, a, d, _m, e, ids) = self.flush_one_batch_inner().await;
         (u, a, d, e, ids)
@@ -2349,7 +2287,6 @@ impl GatewayLogSink {
             committed_ids,
         )
     }
-    /// Total `live:recent` entries enqueued into this sink's single-writer Redis bridge.
     pub fn live_recent_enqueued_count(&self) -> usize {
         self.counters.live_recent_enqueued.load(Ordering::Relaxed)
     }
@@ -2419,7 +2356,6 @@ impl LogSink for GatewayLogSink {
         let should_wake = {
             let mut q = self.queues.lock();
             if q.total_len() >= self.max_pending {
-                // Backpressure: shed low-value debug rows before dropping usage rows.
                 if q.debug.pop_front().is_some() {
                     self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -2448,14 +2384,11 @@ impl LogSink for GatewayLogSink {
             return;
         }
         let (req_id, entry_ts, summary) = live_recent_row_with_mode(row, completed_at_ms, true);
-        // 1. Publish to `panel_recent` / Redis queue FIRST so concurrent first-subscriber
-        //    snapshots observe the entry before checking lifecycle/SSE observer interest.
+        // Publish before checking lifecycle interest so first-subscriber snapshots never miss entries.
         if self.cache.is_some() || self.panel_recent.get().is_some() {
-            // Two-phase ordering: publish Redis Pub/Sub hint ONLY after `flush_live_inflight`
-            // successfully commits `live:recent:req:{id}` to Redis.
+            // Emit Pub/Sub hint only after `live:recent:req:{id}` commits to Redis.
             self.enqueue_live_recent_entry(req_id.clone(), entry_ts, &summary, true);
         }
-        // 2. Check lifecycle interest STRICTLY AFTER publishing.
         if self.has_lifecycle_interest(LifecycleEventKind::LiveRecentOnly) {
             let payload_json = serde_json::Value::Object(summary).to_string();
             self.emit_lifecycle_event(
@@ -2479,7 +2412,6 @@ impl LogSink for GatewayLogSink {
         let should_wake = {
             let mut q = self.queues.lock();
             if q.total_len() >= self.max_pending {
-                // Backpressure: shed low-value debug rows before dropping attempt rows.
                 if q.debug.pop_front().is_some() {
                     self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -2544,8 +2476,6 @@ impl LogSink for GatewayLogSink {
                     .iter()
                     .rposition(|item| item.row.request_id == target_id);
                 let is_debug_parent = q.usage[u_idx].log_mode.as_deref() == Some("debug");
-                // If parent was logged in debug mode but its debug row already left the queue,
-                // fall back to the queued DB merge path so debug continuation is not lost.
                 if !(is_debug_parent && debug_idx.is_none()) {
                     if delta_ms > 0 {
                         let prev = q.usage[u_idx].duration_ms.unwrap_or(0);
@@ -2612,8 +2542,6 @@ impl LogSink for GatewayLogSink {
         if req_id.is_empty() {
             return;
         }
-        // Redis orphan pruning uses the last update; duration and pagination
-        // keep using the original start time carried in the payload.
         let updated_at_ms = current_time_ms();
         let started_at_ms = if meta.started_at_ms > 0 {
             meta.started_at_ms
@@ -2624,9 +2552,7 @@ impl LogSink for GatewayLogSink {
             meta: meta.clone(),
             updated_at_ms,
         };
-        // 1. Make the entry visible in `self.inflight` (and enqueue Redis sync if enabled)
-        //    STRICTLY BEFORE checking lifecycle/SSE interest so a concurrent first `subscribe()`
-        //    + snapshot can never miss the entry while this producer reads an old zero-sub flag.
+        // Publish into `inflight` before checking lifecycle interest so first `subscribe()` cannot miss it.
         let cached_payload = if self.cache.is_some() {
             let redis_payload = format_live_inflight_json(req_id, meta, updated_at_ms);
             let session_key = normalize_session_key(meta.session_id.as_deref());
@@ -2651,7 +2577,6 @@ impl LogSink for GatewayLogSink {
             self.inflight.insert(CompactString::from(req_id), stored);
             None
         };
-        // 2. Check lifecycle observer interest STRICTLY AFTER `self.inflight` is published.
         if self.has_lifecycle_interest(LifecycleEventKind::Inflight) {
             let entry_json = cached_payload
                 .unwrap_or_else(|| format_live_inflight_json(req_id, meta, updated_at_ms));
@@ -2680,8 +2605,6 @@ impl LogSink for GatewayLogSink {
                 let recent = state.pending_recent.remove(req_id);
                 let prev_op = state.pending.remove(req_id);
                 if !was_flushed && matches!(prev_op, Some(LiveInflightOp::Start { .. })) {
-                    // Coalesce start + finish within the same micro-batch window (zero inflight/session churn);
-                    // keep recent bridge write if usage was recorded.
                     if let Some((completed_at_ms, payload_json, notify_hint)) = recent {
                         state.pending.insert(
                             req_id.to_string(),
@@ -2696,8 +2619,6 @@ impl LogSink for GatewayLogSink {
                         false
                     }
                 } else if !was_inflight && !was_flushed {
-                    // Idempotent duplicate clear or clear after un-marked `record_live_recent`:
-                    // preserve any already-queued Finish/RecentOnly payload without spurious EVAL.
                     match prev_op {
                         Some(LiveInflightOp::Finish {
                             session_key: prev_sess,
@@ -2750,8 +2671,6 @@ impl LogSink for GatewayLogSink {
                         }
                     }
                 } else {
-                    // Only DECR a session key that was actually INCR'd in Redis; if a Start
-                    // pipeline is currently in flight, its completion handler patches `session_key`.
                     let (prev_sess, prev_recent) = match prev_op {
                         Some(LiveInflightOp::Finish {
                             session_key,
@@ -2810,9 +2729,7 @@ impl LogSink for GatewayLogSink {
 }
 
 impl GatewayLogSink {
-    // Acquire before spawning so concurrent timeouts cannot accumulate detached writers.
-    // Once started, the writer owns the lock through COMMIT or requeue, even if the
-    // handover deadline drops the JoinHandle. Replaying a merge could add its duration twice.
+    // Acquire `flush_lock` before spawning so timeouts cannot stack writers or replay non-idempotent merges.
     async fn flush_drain_batch(&self) -> Result<(usize, usize), StoreError> {
         let guard = Arc::clone(&self.flush_lock).lock_owned().await;
         if self.queues.lock().total_len() == 0 {
@@ -2830,8 +2747,6 @@ impl GatewayLogSink {
         .map_err(|err| StoreError::Database(format!("log drain writer failed: {err}")))
     }
 
-    /// Write out the queued usage/attempt/debug rows and pending Redis live removals within
-    /// `timeout`, without closing the sink.
     async fn flush_queued(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let before = self.stats();
@@ -2839,8 +2754,7 @@ impl GatewayLogSink {
 
         let mut consecutive_failures: u32 = 0;
         loop {
-            // An empty queue is conclusive only under flush_lock: the previous writer may
-            // still be committing, or may put its whole batch back before releasing it.
+            // Empty queue is conclusive only under `flush_lock` (active writer may requeue on error).
             if tokio::time::Instant::now() >= deadline {
                 timed_out = match self.flush_lock.try_lock() {
                     Ok(_guard) => self.queues.lock().total_len() != 0,
@@ -2877,7 +2791,6 @@ impl GatewayLogSink {
             }
         }
 
-        // Include commits, isolated row failures and queue evictions by concurrent writers.
         let unconfirmed = if timed_out {
             let q = self.queues.lock();
             q.total_len() + q.in_flight
@@ -2897,7 +2810,6 @@ impl GatewayLogSink {
             timed_out,
         };
 
-        // Flush any pending Redis `live:inflight` / `live:sess:conc:*` removals before exit.
         if self.cache.is_some() {
             {
                 let mut state = self.live_sync.lock();
@@ -2969,7 +2881,6 @@ mod tests {
             },
         );
 
-        // Simulate a request whose Start was previously ZADD'd to Redis before a Redis restart.
         sink.mark_inflight(
             "req_pre_restart",
             &InflightMeta {
@@ -2984,13 +2895,9 @@ mod tests {
             state.flushed_in_redis.insert("req_pre_restart".to_string());
         }
 
-        // Request completes while Redis is unavailable (`cache.redis_connection()` is `None`),
-        // and a brand-new request also starts during the outage.
         sink.clear_inflight("req_pre_restart");
         sink.mark_inflight("req_during_outage", &InflightMeta::default());
 
-        // Flush while Redis is disconnected must fail-open, clear `pending` (bounded memory),
-        // AND preserve `req_pre_restart` in `flushed_in_redis` so Redis recovery emits ZREM+DEL.
         assert_eq!(sink.flush_live_inflight().await, 0);
         {
             let state = sink.live_sync.lock();
@@ -3084,7 +2991,6 @@ mod tests {
                 ..LogSinkConfig::default()
             },
         );
-        // Queue the non-idempotent duration update separately from its parent row.
         sink.merge_tool_continuation("parent", 7, ToolContinuationRecord::default());
         for id in ["parent", "second", "third"] {
             sink.enqueue_usage(usage_row(id));
@@ -3116,7 +3022,6 @@ mod tests {
         let recovered = sink.flush_pending(Duration::from_secs(5)).await.unwrap();
         assert!(!recovered.timed_out);
         assert_eq!(recovered.errors, 0);
-        // The only other pooled connection must now commit an unrelated write on its own.
         let reused = pg.pool.get().await.unwrap();
         let pid: i32 = reused
             .query_one(
@@ -3145,8 +3050,6 @@ mod tests {
         assert_eq!(sink.stats().flushed_usage, 3);
         drop(reused);
 
-        // The handed-over sink still accepts writes. SIGTERM must count queued and
-        // in-flight entries even if the process cannot stay up to see their commit.
         let lock = admin.transaction().await.unwrap();
         lock.batch_execute("LOCK TABLE usage_logs IN ACCESS EXCLUSIVE MODE")
             .await
@@ -3176,7 +3079,6 @@ mod tests {
     #[tokio::test]
     async fn drain_waits_for_dequeued_batch_and_retries_after_requeue() {
         let StoreDatabase::Postgres(pool) = lazy_test_pg_db();
-        // Block the writer at pool acquisition, after dequeue and before BEGIN.
         pool.resize(0);
         let sink = GatewayLogSink::new(
             StoreDatabase::Postgres(pool.clone()),
@@ -3211,8 +3113,6 @@ mod tests {
         assert_eq!(sink.stats().pending_usage, 1);
     }
 
-    // Blue/green SIGUSR1: the handed-over instance keeps finishing in-flight streams, so a flush
-    // at handover must leave the sink open; only SIGTERM's `drain` closes it.
     #[tokio::test]
     async fn flush_pending_keeps_sink_open_but_drain_closes_it() {
         let cfg = || LogSinkConfig {
@@ -3270,7 +3170,6 @@ mod tests {
         assert_eq!(parsed["headers"]["content-type"], "application/json");
         assert!(parsed["preview"].is_string());
 
-        // Empty object headers `{}` is preserved to distinguish headerless callers from dropped snapshots.
         let empty_hdr_raw = serde_json::json!({
             "request_id": "req_empty_hdr",
             "headers": {},
@@ -3282,7 +3181,6 @@ mod tests {
         let parsed_empty: serde_json::Value = serde_json::from_str(&empty_hdr).unwrap();
         assert_eq!(parsed_empty["headers"], serde_json::json!({}));
 
-        // Oversized headers (> 8 KiB) are dropped cleanly while keeping record valid and bounded.
         let huge_hdr_raw = serde_json::json!({
             "request_id": "req_trunc_hdr_2",
             "status": 200,
@@ -3296,7 +3194,6 @@ mod tests {
         assert!(parsed_huge.get("headers").is_none());
         assert_eq!(parsed_huge["request_id"], "req_trunc_hdr_2");
 
-        // Non-object headers (array) and non-scalar metadata (object model) are skipped.
         let non_obj_raw = serde_json::json!({
             "model": { "nested": true },
             "headers": ["not-an-object"],
@@ -3308,7 +3205,6 @@ mod tests {
         assert!(parsed_non_obj.get("headers").is_none());
         assert!(parsed_non_obj.get("model").is_none());
 
-        // Raw NUL bytes and JSON-escaped `\u0000` in header keys/values and scalar metadata are stripped.
         let nul_raw = format!(
             "{{\"request_id\":\"req_\\u00003\",\"headers\":{{\"x-k\\u0000ey\":\"v\\u0000al\",\"x-r\0aw\":\"a\0b\"}},\"inbound_body\":\"{}\"}}",
             "x".repeat(4000)
@@ -3326,7 +3222,6 @@ mod tests {
                 .contains("\\u0000")
         );
 
-        // Oversized scalar field does not crowd out compact headers.
         let big_path_raw = serde_json::json!({
             "request_id": "req_big_path",
             "path": "/".repeat(2000),
@@ -3343,7 +3238,6 @@ mod tests {
             "Go-http-client/1.1"
         );
 
-        // A scalar field that fits under `max_bytes` alone (385 bytes under cap=512) must not evict compact headers.
         let med_path_raw = serde_json::json!({
             "request_id": "req_med_path",
             "path": "/".repeat(385),
@@ -3360,7 +3254,6 @@ mod tests {
             "Go-http-client/1.1"
         );
 
-        // `RequestDebugRow::with_truncated_json` reuses `truncate_debug_record_json` (valid JSON + headers).
         let huge_row_raw = serde_json::json!({
             "request_id": "req_row_helper",
             "headers": { "user-agent": "Go-http-client/1.1" },
@@ -3377,7 +3270,6 @@ mod tests {
         assert_eq!(parsed_row["_truncated"], serde_json::Value::Bool(true));
         assert_eq!(parsed_row["headers"]["user-agent"], "Go-http-client/1.1");
 
-        // Tight cap boundary around `base + headers + preview:""` never overflows `max_bytes`.
         let tight_hdr = serde_json::json!({ "user-agent": "Go-http-client/1.1" });
         let tight_raw = serde_json::json!({
             "headers": tight_hdr,
@@ -3408,7 +3300,6 @@ mod tests {
             assert_eq!(parsed_tight["_truncated"], serde_json::Value::Bool(true));
         }
 
-        // Duplicate top-level keys (last wins) and tiny caps degrade gracefully.
         let dup_raw = format!(
             r#"{{"model":"old","model":"new","headers":{{"a":"1"}},"body":"{}"}}"#,
             "z".repeat(4000)
@@ -3443,7 +3334,6 @@ mod tests {
             ..UsageLogRow::default()
         };
 
-        // 1. Un-marked `record_live_recent` followed by `clear_inflight` keeps RecentOnly.
         sink.record_live_recent(&mk_row("req-unmarked"), 1_796_612_400_000);
         sink.clear_inflight("req-unmarked");
         {
@@ -3457,7 +3347,6 @@ mod tests {
             );
         }
 
-        // 2. Coalesced same-batch mark -> clear -> enqueue_usage -> duplicate clear keeps RecentOnly.
         sink.mark_inflight("req-fast-idem", &InflightMeta::default());
         sink.clear_inflight("req-fast-idem");
         sink.enqueue_usage(mk_row("req-fast-idem"));
@@ -3473,7 +3362,6 @@ mod tests {
             );
         }
 
-        // 3. Flushed Start (with session) -> clear -> enqueue_usage -> duplicate clear keeps Finish{sess, Some(recent)}.
         sink.mark_inflight(
             "req-flushed-idem",
             &InflightMeta {
@@ -3508,7 +3396,6 @@ mod tests {
             );
         }
 
-        // 4. Clearing an unknown/never-marked request is a no-op (no spurious Finish op).
         sink.clear_inflight("req-never-seen");
         {
             let state = sink.live_sync.lock();
@@ -3603,7 +3490,6 @@ mod tests {
             50 * 1024 * 1024
         );
 
-        // 600 KiB multi-turn payload must stay intact (untruncated) under the 4 MiB default cap.
         let medium = serde_json::json!({
             "id": "log_medium",
             "request_id": "req-medium",
@@ -3630,8 +3516,6 @@ mod tests {
             },
         );
 
-        // 1. Normal-mode parent still in queue -> adds duration_ms and synthesizes compact debug row;
-        //    second continuation appends onto the same hop_meta.tool_continuations list.
         sink.enqueue_usage(UsageLogRow {
             id: "log_parent_norm".to_string(),
             request_id: "req_parent_norm".to_string(),
@@ -3681,7 +3565,6 @@ mod tests {
             assert_eq!(list[1]["tools"], serde_json::json!(["Grep"]));
         }
 
-        // 2. Debug-mode parent in queue WITH debug row -> preserves existing debug fields + appends continuation.
         sink.enqueue_usage(UsageLogRow {
             id: "log_parent_dbg".to_string(),
             request_id: "req_parent_dbg".to_string(),
@@ -3737,7 +3620,6 @@ mod tests {
             assert!(q.merges.is_empty());
         }
 
-        // 3. Debug-mode parent in queue whose debug row already left queue -> falls back to `merges` queue.
         sink.enqueue_usage(UsageLogRow {
             id: "log_parent_dbg_flushed".to_string(),
             request_id: "req_parent_dbg_flushed".to_string(),
@@ -3769,7 +3651,6 @@ mod tests {
             assert_eq!(q.merges[0].duration_ms, 120);
         }
 
-        // 4. Parent already flushed (absent from `q.usage`) -> queued in `merges`.
         sink.merge_tool_continuation(
             "req_parent_already_in_pg",
             80,
@@ -3787,7 +3668,6 @@ mod tests {
             assert_eq!(q.merges[1].parent_request_id, "req_parent_already_in_pg");
         }
 
-        // 5. Truncated debug record is untouched, and cap at 64 entries is enforced.
         let truncated_raw = r#"{"_truncated":true,"_original_bytes":999999}"#;
         assert!(
             apply_tool_continuation_to_debug_json(
@@ -3853,7 +3733,6 @@ mod tests {
             record_json: "{}".to_string(),
         });
 
-        // PG is unreachable (127.0.0.1:1): batch must NOT be dropped; all rows return to front.
         let (u, a, d, e) = sink.flush_one_batch().await;
         assert_eq!((u, a, d), (0, 0, 0));
         assert!(e >= 1);
@@ -3864,7 +3743,6 @@ mod tests {
         assert_eq!(st.pending_debug, 1);
         assert!(st.errors >= 1);
 
-        // New row enqueued after failure goes behind restored rows; another failed flush keeps FIFO order.
         sink.enqueue_usage(usage_row("req_fail_3"));
         let _ = sink.flush_one_batch().await;
         {
@@ -3873,7 +3751,6 @@ mod tests {
             assert_eq!(ids, vec!["req_fail_1", "req_fail_2", "req_fail_3"]);
         }
 
-        // Strict `max_pending` bound: requeue sheds debug rows before dropping usage rows and never exceeds cap.
         let bounded = GatewayLogSink::new(
             lazy_test_pg_db(),
             LogSinkConfig {
@@ -4006,7 +3883,6 @@ mod tests {
             shut_rx,
         );
 
-        // Wait for Connected.
         let conn_ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("connected timeout")
@@ -4016,7 +3892,6 @@ mod tests {
             crate::cache::RedisUsageLogsEvent::Connected { reconnected: false }
         );
 
-        // Publish a hint and verify subscriber receives it.
         let payload = serde_json::json!({
             "source": "peer-instance",
             "ts": 1_796_612_400_123i64,
@@ -4131,7 +4006,6 @@ mod tests {
             current_time_ms(),
         );
 
-        // The instant the Pub/Sub hint arrives, MGET MUST already see the written live:recent key!
         let hint_ev = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match rx.recv().await {
@@ -4215,7 +4089,6 @@ mod tests {
             status: Some(200),
             ..UsageLogRow::default()
         });
-        // Fill batch 1 of q.debug with 2 unrelated rows so parent's continuation debug lands in batch 2!
         sink.enqueue_debug(RequestDebugRow {
             request_id: "req-other-1".into(),
             ts: "2026-12-19T09:22:00.001Z".into(),
@@ -4241,7 +4114,6 @@ mod tests {
         assert_eq!((u1, d1, e1), (1, 2, 0));
         assert!(ids1.contains(&"req-p22-parent".to_owned()));
 
-        // Batch 2 commits parent's continuation debug row -> MUST emit parent request_id again!
         let (u2, _, d2, e2, ids2) = sink.flush_one_batch_with_ids().await;
         assert_eq!((u2, d2, e2), (0, 1, 0));
         assert!(

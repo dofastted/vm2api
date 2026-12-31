@@ -18,7 +18,6 @@ use Input::*;
 
 impl Input {
     fn extra(self, weekly: bool, pct: u32) -> Value {
-        // With the other role explicitly assigned, the implicit role flips.
         let (role, other) = if weekly == matches!(self, Occupied) {
             ("secondary", "primary")
         } else {

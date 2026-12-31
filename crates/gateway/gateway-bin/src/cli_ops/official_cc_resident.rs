@@ -1,9 +1,3 @@
-//! Hidden `kin-gateway official-cc-resident exec …`: keep the slot CLI attached after init hello.
-//!
-//! The arguments are those of `docker`, which runs on a new PTY as its controlling terminal so the
-//! CLI stays in an interactive session. Output is drained and dropped; this exits with `docker`.
-//! Ending this process closes the terminal, which hangs `docker` up.
-
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -39,13 +33,11 @@ fn run_in_pty(program: &str, args: &[String]) -> io::Result<i32> {
     let mut child = cmd.spawn()?;
     // `cmd` still holds our copies of the terminal side; the read below only ends without them.
     drop(cmd);
-    // Ends with EOF or `EIO` once the child's side is closed.
     let _ = io::copy(&mut File::from(master), &mut io::sink());
     Ok(child.wait()?.code().unwrap_or(1))
 }
 
-/// Master and slave of a new terminal, neither inherited across `exec`: a child holding the master
-/// would never be hung up.
+/// Set FD_CLOEXEC on master/slave so a child holding master never blocks hangup.
 fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: two out-parameters; name, termios and window size are optional.
@@ -86,8 +78,6 @@ mod tests {
     #[test]
     fn child_gets_a_controlling_terminal_that_is_drained() {
         let _gate = crate::codex_supervisor::TEST_FORK_LISTENER_GATE.blocking_read();
-        // More output than a terminal buffers, so it only finishes if somebody reads it. Exit 9 if
-        // the master leaked into the child.
         let script = r#"[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && : </dev/tty || exit 3
 head -c 200000 /dev/zero
 for fd in /proc/$$/fd/*; do case "$(readlink "$fd")" in *ptmx*) exit 9 ;; esac; done

@@ -1,14 +1,3 @@
-//! Online GitHub release & changelog checker, Docker Compose one-click host self-upgrade
-//! (`GitHubReleaseSource`), and live Redis L2 cache metrics provider
-//! (`GatewayCacheMetricsProvider`) for `/api/panel/database/metrics`.
-//!
-//! - `GitHubReleaseSource` implements `vm2_panel::handlers::release::ReleaseSource`, matching
-//!   `legacy/node/src/lib/admin/release.mjs` (`fetchLatestRelease` with 5-minute TTL cache and 8s
-//!   timeout, plus `hostUpgradeDeployment`, `readHostUpgradeStatus`, and `startHostUpgrade`).
-//! - `GatewayCacheMetricsProvider` implements `vm2_panel::swr::CacheMetricsProvider`, merging
-//!   `gateway_store.cache.metrics_snapshot(true)` + live `ping_redis()` with `PanelCache` SWR
-//!   counters so `GET /api/panel/database/metrics` reports authoritative Redis L2 status/counters.
-
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{Map, Value, json};
@@ -188,8 +177,7 @@ impl HostUpgradeDeployment {
     fn helper_args(&self, target: &str, host_arch: &str, upgrade_script: String) -> Vec<String> {
         let mut run_args: Vec<String> = vec![
             "run".to_owned(),
-            // The slot runtime may set DOCKER_DEFAULT_PLATFORM=linux/amd64 even
-            // on ARM hosts. Use the same host arch as panel-upgrade.sh.
+            // Override DOCKER_DEFAULT_PLATFORM (may be linux/amd64 on ARM hosts) to match host arch.
             "--platform".to_owned(),
             format!("linux/{host_arch}"),
             "--detach".to_owned(),
@@ -227,9 +215,6 @@ struct ReleaseCache {
     error: Option<String>,
 }
 
-/// Online GitHub Releases checker (`legacy/node/src/lib/admin/release.mjs` `fetchLatestRelease`)
-/// with 5-minute TTL cache and Docker Compose host one-click self-upgrade (`hostUpgradeDeployment`,
-/// `readHostUpgradeStatus`, `startHostUpgrade`).
 pub struct GitHubReleaseSource {
     client: Client,
     api_url: String,
@@ -336,7 +321,6 @@ impl GitHubReleaseSource {
             .unwrap_or_else(system_hostname)
     }
 
-    /// `hostUpgradeDeployment` (`legacy/node/src/lib/admin/release.mjs:405-450`).
     async fn host_upgrade_deployment(&self) -> Option<HostUpgradeDeployment> {
         if !self.is_containerized() || !self.docker_sock.exists() {
             return None;
@@ -422,7 +406,6 @@ impl GitHubReleaseSource {
         None
     }
 
-    /// `readHostUpgradeStatus` (`legacy/node/src/lib/admin/release.mjs:452-472`).
     async fn read_upgrade_status_for(&self, deployment: &HostUpgradeDeployment) -> Option<Value> {
         let container = inspect_container(&deployment.docker_bin, &deployment.helper)
             .await
@@ -463,7 +446,6 @@ impl GitHubReleaseSource {
         }))
     }
 
-    /// `publicRelease(payload)` (`legacy/node/src/lib/admin/release.mjs:249-262`).
     fn public_release(payload: &Value) -> Option<Value> {
         let obj = payload.as_object()?;
         let tag_raw = obj
@@ -659,8 +641,6 @@ impl ReleaseSource for GitHubReleaseSource {
     }
 }
 
-/// Live cache metrics provider reading `GatewayCache` (single or dual Redis L2) and merging
-/// `PanelCache` SWR metrics for `GET /api/panel/database/metrics`.
 pub struct GatewayCacheMetricsProvider {
     pub cache: Arc<gateway_store::GatewayCache>,
     pub pg_notify_active: bool,

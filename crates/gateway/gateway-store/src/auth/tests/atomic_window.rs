@@ -92,7 +92,6 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
             .unwrap();
     }
 
-    // Two completely independent GatewayAuthStore instances without Redis (simulating Rust + sibling writer)
     let db_a = pg.db();
     let pool_b = build_pg_pool(&pg.url, 8).unwrap();
     let db_b = StoreDatabase::Postgres(pool_b.clone());
@@ -151,7 +150,6 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
         .get(0);
     assert_eq!(ops, 40);
 
-    // Verify 40 concurrent dual-instance writes produced ZERO lost updates!
     let check_row = |pool: deadpool_postgres::Pool| async move {
         let client = pool.get().await.unwrap();
         let r = client
@@ -188,7 +186,6 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
     assert!((u7d - 10.0).abs() < 1e-9);
     let initial_w5_ms = parse_iso_to_ms(w5_start.as_deref().unwrap()).unwrap();
 
-    // 1ms BEFORE 5h window expiry -> still accumulates into `usage_5h`!
     let before_5h_iso = ms_to_iso(initial_w5_ms + WINDOW_5H_MS - 1);
     let tbl_ready_before = AtomicBool::new(false);
     commit_billing_ops_pg(
@@ -216,7 +213,6 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
     assert_eq!(w5_before, w5_start);
     assert!((u1d_before - 11.5).abs() < 1e-9);
 
-    // Exact 5h boundary (`+18_000_000 ms`) -> `usage_5h` resets to `2.0`, while `usage_1d` & `usage_7d` accumulate to `13.5`!
     let at_5h_iso = ms_to_iso(initial_w5_ms + WINDOW_5H_MS);
     let at_5h_expected = at_5h_iso.clone();
     let tbl_ready = AtomicBool::new(false);
@@ -299,7 +295,6 @@ async fn p2_key_gate_expires_requests_rpm_and_user_concurrency_parity() {
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let auth = GatewayAuthStore::new(pg.db(), cache, AuthStoreConfig::default());
 
-    // 1. Expired key check
     let rec_exp = auth
         .authenticate_api_key("sk-p2-expired")
         .await
@@ -312,7 +307,6 @@ async fn p2_key_gate_expires_requests_rpm_and_user_concurrency_parity() {
     assert_eq!(rec_exp.effective_owner_max_concurrency(), 1);
     assert_eq!(rec_exp.key_prefix.as_deref(), Some("sk-vm-aa"));
 
-    // 2. Admin owner is never capped by `users.concurrency`
     let rec_adm = auth
         .authenticate_api_key("sk-p2-admin")
         .await
@@ -320,7 +314,6 @@ async fn p2_key_gate_expires_requests_rpm_and_user_concurrency_parity() {
         .unwrap();
     assert_eq!(rec_adm.effective_owner_max_concurrency(), 0);
 
-    // 3. Request quota tracking & cap hit flip to `quota_exhausted`
     let rec_req = auth
         .authenticate_api_key("sk-p2-req")
         .await
@@ -352,7 +345,6 @@ async fn p2_key_gate_expires_requests_rpm_and_user_concurrency_parity() {
         QuotaCheckVerdict::RequestsQuotaExhausted { limit: 2, used: 2 }
     ));
 
-    // 4. RPM sliding/minute bucket check without inflating rejected counter
     let r1 = auth.check_and_incr_rpm("ak_req", 2, base_ms).await.unwrap();
     assert!(r1.allowed && r1.current == 1);
     let r2 = auth
@@ -384,7 +376,6 @@ async fn p2_key_gate_expires_requests_rpm_and_user_concurrency_parity() {
         .unwrap();
     assert!(r4.allowed && r4.current == 1);
 
-    // 5. User concurrency cap shared across two keys + key-slot rollback on user-cap hit
     let p1 = auth
         .acquire_key_and_user_concurrency("ak_req", 4, Some("u_tenant"), 1)
         .await
@@ -519,7 +510,6 @@ async fn local_rpm_peek_does_not_burn_slots_and_rollback_restores_exact_bucket()
         .unwrap();
     assert!(!blocked.allowed && blocked.current == 1 && blocked.retry_after_sec >= 1);
 
-    // Rollback via `reset_at_ms` targets the exact bucket even if called after minute rollover.
     auth.rollback_rpm("ak_local_1", acq.reset_at_ms).await;
     assert_eq!(auth.peek_rpm_count("ak_local_1", base_ms + 59_500).await, 0);
     let re_peek = auth
@@ -583,7 +573,6 @@ async fn stage_billing_overlay_exposes_cap_hit_before_async_db_flush_without_dou
     };
     assert!(auth.stage_billing_overlay(&delta));
 
-    // Immediately visible BEFORE async DB persistence finishes!
     let staged_view = auth
         .authenticate_api_key("sk-stage-cap-test")
         .await
@@ -593,7 +582,6 @@ async fn stage_billing_overlay_exposes_cap_hit_before_async_db_flush_without_dou
     assert!((staged_view.quota_used - 1.25).abs() < 1e-9);
     assert_eq!(staged_view.status.as_str(), "quota_exhausted");
 
-    // Persisting with `already_staged == true` must flush once to DB and clear overlay with ZERO double count!
     auth.record_billing_delta_with_stage(delta, true)
         .await
         .unwrap();
@@ -722,7 +710,6 @@ async fn stage_billing_overlay_drained_on_shutdown_without_double_charge_when_re
     assert!(auth.stage_billing_overlay(&delta));
     assert_eq!(auth.pending_local_dirty_count(), 1);
 
-    // Simulate shutdown drain running BEFORE delayed `record_billing_delta_with_stage` starts.
     let drained = auth
         .drain_billing_with_timeout(Duration::from_secs(5))
         .await
@@ -745,7 +732,6 @@ async fn stage_billing_overlay_drained_on_shutdown_without_double_charge_when_re
     assert_eq!(row.get::<_, i64>(0), 1);
     assert!((row.get::<_, f64>(1) - 1.25).abs() < 1e-9);
 
-    // Now let the late async task run `record_billing_delta_with_stage(..., true)`: ZERO double charge!
     auth.record_billing_delta_with_stage(delta, true)
         .await
         .unwrap();
@@ -805,7 +791,6 @@ async fn post_commit_refresh_failure_does_not_requeue_or_double_charge() {
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let auth = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
 
-    // Warm L1 cache + key_snapshots for both keys while `users` table still exists.
     assert!(
         auth.authenticate_api_key("sk-sync-postcommit")
             .await
@@ -823,14 +808,11 @@ async fn post_commit_refresh_failure_does_not_requeue_or_double_charge() {
     assert!(cache.get_l1_raw(&l1_sync_key).is_some());
     assert!(cache.get_l1_raw(&l1_async_key).is_some());
 
-    // Drop `users` so `APPLY_BILLING_BATCH_PG_SQL` commits on `api_keys` while post-commit
-    // `load_api_key_pg_with_client` fails.
     {
         let client = pg.pool.get().await.unwrap();
         client.batch_execute("DROP TABLE users").await.unwrap();
     }
 
-    // 1. Sync immediate-flush path.
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("ak_sync_postcommit"),
         requests: 1,
@@ -846,7 +828,6 @@ async fn post_commit_refresh_failure_does_not_requeue_or_double_charge() {
     assert!(cache.get_l1_raw(&l1_sync_key).is_none());
     assert_eq!(auth.flush_pending_billing(50).await.unwrap().flushed, 0);
 
-    // 2. Async batch-flush path.
     auth.record_billing_delta(BillingDelta {
         api_key_id: CompactString::const_new("ak_async_postcommit"),
         requests: 1,
@@ -921,9 +902,7 @@ async fn cancelled_flush_completes_uncancellably_without_losing_local_billing() 
         ..Default::default()
     }));
 
-    // Drop/cancel caller future via an ultra-short 1us timeout after local claim starts.
     let _ = tokio::time::timeout(Duration::from_micros(1), auth.flush_pending_billing(50)).await;
-    // Shutdown drain waits for any in-flight uncancellable flush and ensures zero loss & 1x commit.
     let _ = auth
         .drain_billing_with_timeout(Duration::from_secs(5))
         .await
@@ -1005,7 +984,6 @@ async fn redis_timeout_duplicate_fallback_and_unacked_expired_lease_replay_never
         },
     );
 
-    // 1. Ambiguous Redis timeout fallback: same op_id exists in BOTH Redis and local_dirty_queue.
     let dup_acc = AccumulatedBillingDelta {
         key_id: "ak_dup_op".to_string(),
         requests: 1,
@@ -1021,7 +999,6 @@ async fn redis_timeout_duplicate_fallback_and_unacked_expired_lease_replay_never
     let rep1 = auth_a.flush_pending_billing(50).await.unwrap();
     assert_eq!(rep1.flushed, 1);
 
-    // 2. PG committed while Redis ACK was lost -> expired lease replayed by peer worker `auth_b`.
     let unack_acc = AccumulatedBillingDelta {
         key_id: "ak_unacked_op".to_string(),
         requests: 1,
@@ -1040,7 +1017,6 @@ async fn redis_timeout_duplicate_fallback_and_unacked_expired_lease_replay_never
         .await
         .unwrap();
     assert_eq!(committed, vec!["ak_unacked_op".to_string()]);
-    // Intentionally SKIP ack_claimed_billing_entries! Wait past 120ms lease so `auth_b` reclaims & replays.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let rep2 = auth_b.flush_pending_billing(50).await.unwrap();
     assert_eq!(rep2.flushed, 1);
@@ -1140,7 +1116,6 @@ async fn foreign_redis_flush_does_not_erase_newly_staged_local_overlay() {
         GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
     let auth_local = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
 
-    // Foreign worker accumulates a Redis delta directly.
     auth_foreign
         .accumulate_dirty_usage_with_op(
             "foreign-op-1",
@@ -1155,7 +1130,6 @@ async fn foreign_redis_flush_does_not_erase_newly_staged_local_overlay() {
         )
         .await;
 
-    // Meanwhile local worker stages a brand-new request delta that has NOT been flushed yet.
     assert!(auth_local.stage_billing_overlay(&BillingDelta {
         api_key_id: CompactString::const_new("ak_fo"),
         requests: 1,
@@ -1164,7 +1138,6 @@ async fn foreign_redis_flush_does_not_erase_newly_staged_local_overlay() {
         ..Default::default()
     }));
 
-    // Local worker claims & commits ONLY foreign Redis op (simulating foreign delta claimed before local).
     let foreign_claim = auth_foreign.claim_dirty_billing_entries(50).await;
     assert_eq!(foreign_claim.entries.len(), 1);
     let ops = vec![("foreign-op-1".to_string(), foreign_claim.entries[0].clone())];
@@ -1179,7 +1152,6 @@ async fn foreign_redis_flush_does_not_erase_newly_staged_local_overlay() {
         .apply_cache_and_retire_after_commit(&["ak_fo".to_string()], &ops, base_ms + 500, false)
         .await;
 
-    // Local overlay must STILL retain the 0.75 / 1-req unpersisted local op -> total view = 2 reqs, 2.75 USD!
     let map = auth_local
         .pending_overlay
         .get("ak_fo")
@@ -1248,8 +1220,6 @@ async fn l2_invalidation_failure_bypasses_stale_l2_and_seqlock_prevents_stale_ba
             .unwrap();
     }
 
-    // Configure Redis to an unreachable port so `is_redis_configured() == true` and L2 ops fail -> false,
-    // forcing `mark_l2_stale` bypass path cleanly.
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
         redis_url: Some("redis://127.0.0.1:1".to_string()),
         ..GatewayCacheConfig::default()
@@ -1260,9 +1230,6 @@ async fn l2_invalidation_failure_bypasses_stale_l2_and_seqlock_prevents_stale_ba
     assert_eq!(initial.status.as_str(), "active");
     assert_eq!(initial.effective_quota_requests_used(), 0);
 
-    // Stage overlay BEFORE spawning readers so EVERY concurrent read during flush
-    // must ALWAYS see used >= 1 (quota_exhausted) and NEVER observe stale baseline (used == 0)
-    // with empty overlay across PG commit -> L1/L2 invalidation -> overlay retirement.
     let delta = BillingDelta {
         api_key_id: CompactString::const_new("ak_l2s"),
         requests: 1,
@@ -1348,7 +1315,6 @@ async fn p1_1_redis_lua_claim_and_reclaim_prevent_duplicate_counter_amplificatio
     );
     let auth = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
 
-    // 1. Seed mixed legacy counters (raw HINCRBYFLOAT without `_op:`) + per-op `op-a` into delta hash.
     let delta_key = cache.redis_key(&format!("{BILLING_DELTA_HASH_PREFIX}ak_p11"));
     let dirty_key = cache.redis_key(BILLING_DIRTY_SET_KEY);
     let inflight_key = cache.redis_key(&format!("{BILLING_INFLIGHT_PREFIX}ak_p11"));
@@ -1393,14 +1359,12 @@ async fn p1_1_redis_lua_claim_and_reclaim_prevent_duplicate_counter_amplificatio
     };
     auth.accumulate_dirty_usage_with_op("op-a", &op_a).await;
 
-    // 2. Claim into inflight, then simulate timed-out ACCUMULATE retry for `op-a` (must return 2, NOT add counters).
     let (ops1, lease1) = auth
         .claim_single_key_ops_from_redis("ak_p11", base_ms)
         .await
         .unwrap();
     auth.accumulate_dirty_usage_with_op("op-a", &op_a).await;
 
-    // Commit ops1 to PG WITHOUT acking Redis, then force-expire lease1 so reclaim + re-claim runs!
     auth.commit_billing_ops_to_db(&ops1, &ms_to_iso(base_ms), false)
         .await
         .unwrap();
@@ -1419,7 +1383,6 @@ async fn p1_1_redis_lua_claim_and_reclaim_prevent_duplicate_counter_amplificatio
     let rep = auth.flush_pending_billing(50).await.unwrap();
     assert_eq!(rep.failed, 0);
 
-    // PG must reflect exact 1 legacy + 1 op-a = 2 requests, 3.5 USD (ZERO double charge!).
     let client = pg.pool.get().await.unwrap();
     let row = client
         .query_one(
@@ -1514,7 +1477,6 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
             .is_some()
     );
 
-    // Case A: Worker A writes op1 -> hands off to Redis. Worker B flushes op1. NO pub/sub delivered to A yet!
     auth_a
         .record_billing_delta(BillingDelta {
             api_key_id: CompactString::const_new("ak_p12"),
@@ -1528,7 +1490,6 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
         .unwrap();
     assert_eq!(auth_b.flush_pending_billing(50).await.unwrap().flushed, 1);
 
-    // Meanwhile Worker A also stages local uncommitted op2 (1 req, 0.50 USD).
     assert!(auth_a.stage_billing_overlay(&BillingDelta {
         api_key_id: CompactString::const_new("ak_p12"),
         requests: 1,
@@ -1538,8 +1499,6 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
         ..Default::default()
     }));
 
-    // Even with ZERO pub/sub delivered, auth_a reconciles via REPEATABLE READ PG snapshot:
-    // op1 is retired (present in billing_applied_ops), op2 stays staged -> total = 2 reqs, 2.50 USD (NOT 3 reqs / 4.50)!
     let rec_a = auth_a.authenticate_api_key(raw_key).await.unwrap().unwrap();
     assert_eq!(rec_a.effective_quota_requests_used(), 2);
     assert!((rec_a.quota_used - 2.5).abs() < 1e-9);
@@ -1548,7 +1507,6 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
         Some(1)
     );
 
-    // Case B: Eager retirement via `apply_remote_invalidation` payload carrying `committed_billing_ops`.
     let op2_id = auth_a
         .pending_overlay
         .get("ak_p12")
@@ -1622,7 +1580,6 @@ async fn p1_3_mixed_duplicate_and_new_key_batch_invalidates_both_keys() {
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let auth = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
 
-    // Populate stale L1 for ak_p13_dup and pre-commit op-dup-already-in-pg.
     assert!(
         auth.authenticate_api_key("sk-p13-dup")
             .await
@@ -1656,13 +1613,11 @@ async fn p1_3_mixed_duplicate_and_new_key_batch_invalidates_both_keys() {
     .await
     .unwrap();
 
-    // Now flush a mixed batch containing the already-committed dup op + new op.
     auth.accumulate_local_dirty_with_op("op-dup-already", &dup_acc);
     auth.accumulate_local_dirty_with_op("op-new-fresh", &new_acc);
     let rep = auth.flush_pending_billing(50).await.unwrap();
     assert_eq!(rep.flushed, 2);
 
-    // Stale L1 for `ak_p13_dup` MUST have been invalidated even though PG `RETURNING` omitted it!
     assert!(cache.get_l1_raw(&l1_dup_key).is_none());
     let rec_dup = auth
         .authenticate_api_key("sk-p13-dup")
@@ -1715,7 +1670,6 @@ async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l
     }
 
     let prefix = format!("test_r9_p15_{}:", uuid::Uuid::new_v4().simple());
-    // Worker B has live Redis; warm stale `used=0, active` into BOTH Worker B's L1 and Redis L2!
     let cache_b = Arc::new(
         GatewayCache::connect(GatewayCacheConfig {
             key_prefix: prefix.clone(),
@@ -1733,7 +1687,6 @@ async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let listener_handle =
         crate::cache::spawn_pg_notify_listener(pg_url, Arc::clone(&cache_b), shutdown_rx);
-    // Wait until Worker B's PG LISTEN connection is active (`ping` notify roundtrip).
     {
         let client = pg.pool.get().await.unwrap();
         let mut connected = false;
@@ -1768,8 +1721,6 @@ async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l
         );
     }
 
-    // Worker A's Redis is broken, so Worker A commits exhaustion to PG and fails L2 DEL,
-    // automatically propagating `bypass_l2_keys` over real PG NOTIFY to Worker B.
     let cache_a = Arc::new(GatewayCache::new(GatewayCacheConfig {
         key_prefix: prefix,
         redis_url: Some("redis://127.0.0.1:1".to_string()),
@@ -1789,7 +1740,6 @@ async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l
         .unwrap();
     assert!(auth_a.is_l2_bypassed(&key_hash));
 
-    // Poll up to 2s for Worker B's real PG LISTEN task to receive A's `bypass_l2_keys` while L2 Redis STILL holds stale `used=0`.
     let cache_key = format!("{APIKEY_AUTH_PREFIX}{key_hash}");
     let mut peer_bypassed = false;
     for _ in 0..200 {
@@ -1855,7 +1805,6 @@ async fn direct_pg_flush_marks_ops_in_flight_so_mvcc_auth_never_double_counts() 
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let auth = GatewayAuthStore::new(pg.db(), cache, AuthStoreConfig::default());
 
-    // 1. Locally stage an op (starts with handed_off = false).
     let delta = BillingDelta {
         api_key_id: CompactString::from(key_id),
         requests: 1,
@@ -1878,16 +1827,12 @@ async fn direct_pg_flush_marks_ops_in_flight_so_mvcc_auth_never_double_counts() 
         .unwrap_or_default();
     assert_eq!(staged_ops.len(), 1);
 
-    // 2. Simulate the exact commit-before-retire window in direct PG flush:
-    //    `mark_ops_in_flight_for_commit` + `commit_billing_ops_to_db` WITHOUT `retire_local_overlay_ops`.
     auth.mark_ops_in_flight_for_commit(&staged_ops);
     auth.commit_billing_ops_to_db(&staged_ops, &now_iso, true)
         .await
         .unwrap();
 
-    // 3. Cold auth read between PG commit and overlay retirement must reconcile via MVCC and read 1 (not 2!).
     let rec = auth.authenticate_api_key(raw_key).await.unwrap().unwrap();
-    // The binding survives even when the legacy schema has no scheduler_pools.
     assert_eq!(
         rec.policy_str("default_pool_id"),
         Some("__virtual_claude__")
@@ -1939,7 +1884,6 @@ async fn acquire_key_and_user_concurrency_cancel_mid_user_slot_releases_key_slot
         "key slot must be held while paused before user slot"
     );
 
-    // Cancel/drop the in-flight concurrency future without opening the gate.
     drop(fut);
 
     assert_eq!(
@@ -2056,8 +2000,6 @@ async fn redis_slot_release_retries_after_disconnect_and_preserves_other_tokens(
         .arg(cache.redis_key("conc:slot:user:u"));
 
     for (permit, remaining) in [(pair.unwrap(), vec![survivor]), (single, vec![])] {
-        // QUIT closes only this manager's socket. The first release discovers the
-        // disconnect and triggers reconnection. Observe from a separate socket.
         let errors = cache.state_l2_error_count();
         redis::cmd("QUIT")
             .query_async::<()>(&mut conn)
@@ -2180,9 +2122,6 @@ async fn ingress_timeout_charges_local_rpm_and_releases_both_slots() {
         ..Default::default()
     };
 
-    // Stall only this multiplexed connection, past both the admission and the
-    // read that settles its nonce. Redis can still run the queued admission
-    // after the caller gave up, before SlotLease's release.
     let mut conn = cache.state_redis_connection().unwrap();
     let mut observer = redis::Client::open(url)
         .unwrap()
@@ -2203,14 +2142,12 @@ async fn ingress_timeout_charges_local_rpm_and_releases_both_slots() {
     assert!(rpm.allowed);
     assert_eq!(rpm.current, 1);
     assert_eq!(rpm.reservation.unwrap().backend, RpmChargeBackend::Local);
-    // A missing permit would make the gateway issue a second token.
     let permit = permit.expect("unknown fate keeps the original token");
     let held = vec![permit.slot_token.to_string()];
     for scope in ["key:a", "user:u"] {
         assert_eq!(local_tokens(&auth, scope), held);
     }
 
-    // The original lands late. It must be the only token in either scope.
     let mut slots = redis::pipe();
     for scope in ["key:a", "user:u"] {
         slots
@@ -2335,7 +2272,6 @@ async fn local_scopes_are_all_or_nothing_and_reclaimed_on_drop() {
         .unwrap_or_else(|_| panic!("empty scopes"));
     assert_eq!(local_tokens(&auth, "key:a"), ["first"]);
     assert_eq!(local_tokens(&auth, "user:u"), ["first"]);
-    // The index names the full scope. A full user scope gives the key back.
     assert_eq!(
         auth.try_local_scopes(&pair("a"), [1, 2], "second").err(),
         Some(0)
@@ -2347,7 +2283,6 @@ async fn local_scopes_are_all_or_nothing_and_reclaimed_on_drop() {
     assert!(local_tokens(&auth, "key:b").is_empty());
     assert_eq!(local_tokens(&auth, "user:u"), ["first"]);
 
-    // A waiter takes the slot as soon as the holder is dropped.
     let scopes = pair("a");
     let (next, ()) = tokio::join!(
         auth.acquire_local_scopes(&scopes, [1, 1], "second"),
@@ -2385,7 +2320,6 @@ async fn ingress_timeout_adopts_the_original_grant_without_a_second_permit() {
         .get_multiplexed_async_connection()
         .await
         .unwrap();
-    // Load the script first. A NOSCRIPT reply after the timeout runs nothing.
     let warm = ApiKeyAuthRecord {
         id: "warm".into(),
         rpm: 10,
@@ -2397,7 +2331,6 @@ async fn ingress_timeout_adopts_the_original_grant_without_a_second_permit() {
         .await
         .unwrap();
     assert!(primed.is_some());
-    // The admission times out, then runs before the read that settles it.
     let mut block = redis::cmd("BLPOP");
     block
         .arg(cache.redis_key("empty"))
@@ -2488,7 +2421,6 @@ async fn voided_admission_refuses_its_late_original_without_writes() {
         .await
         .unwrap();
     assert_eq!(untouched, 0);
-    // Voiding one nonce affects nobody else, and a grant is never voided.
     let other: Reply = admit("other").invoke_async(&mut c).await.unwrap();
     assert_eq!((other.0, other.1), (1, 1));
     for _ in 0..2 {
@@ -2506,8 +2438,6 @@ async fn voided_admission_refuses_its_late_original_without_writes() {
         .await
         .unwrap();
     assert_eq!(voids, (true, false));
-    // A partial or mismatched pair is no grant, but it still occupies a slot.
-    // -3 must remove it before the caller may use another token.
     for (token, stamps) in [("partial", vec![now]), ("mismatched", vec![now, now - 1])] {
         for (slot, stamp) in slots.iter().zip(stamps) {
             let _: i32 = redis::cmd("ZADD")
@@ -2616,7 +2546,6 @@ async fn ingress_lease_renews_live_pairs_but_never_restores_expired_or_replaced_
         .acquire_key_and_user_concurrency("other", 1, Some("gone"), 1)
         .await
         .unwrap();
-    // An expired second scope must prevent even the first score being refreshed.
     tokio::time::sleep(Duration::from_secs(11)).await;
     let after_renewal: u64 = redis::cmd("PEXPIRETIME")
         .arg(&live_scope)
@@ -2875,7 +2804,6 @@ async fn ingress_cached_script_charges_exactly_once_after_a_cache_miss() {
         .await
         .unwrap();
     assert_eq!(exists, [true]);
-    // Force a NOSCRIPT without flushing any other client's script cache.
     let mut missed = false;
     let reply = admission::admission_command(
         &mut conn,
@@ -2994,7 +2922,6 @@ async fn ingress_pair_has_one_winner_no_half_slot_and_exact_rpm_rollback() {
             .unwrap();
         assert_eq!(n, 0);
     }
-    // The transport may dispose of the body outside the original runtime.
     std::thread::spawn(move || drop(permit)).join().unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while counts()
@@ -3051,7 +2978,6 @@ async fn two_redis_clients_share_one_rpm_charge_even_with_skew() {
             b.check_and_incr_rpm(id, 1, current_time_ms()),
         );
         let (first, second) = (first.unwrap(), second.unwrap());
-        // Distinct Redis minutes legitimately allow one charge each.
         if first.reset_at_ms != second.reset_at_ms {
             assert!(first.allowed && second.allowed);
             continue;
@@ -3084,7 +3010,6 @@ async fn redis_rpm_uses_server_minute_for_skewed_charges_peeks_and_rollback() {
     let id = "window";
     let key = |bucket| cache.redis_key(&format!("rpm:key:{id}:{bucket}"));
     let stale = key(0);
-    // A speculative request for minute zero must neither read nor write its value.
     let _: () = redis::cmd("SET")
         .arg(&stale)
         .arg(7)
@@ -3115,8 +3040,6 @@ async fn redis_rpm_uses_server_minute_for_skewed_charges_peeks_and_rollback() {
             .await
             .unwrap();
         auth.rollback_rpm_reservation(id, reservation).await;
-        // If real Redis time crossed the boundary, undo both distinct charges
-        // and verify the full sequence in the new minute.
         if first.reset_at_ms != next.reset_at_ms {
             auth.rollback_rpm_reservation(id, next.reservation_for_rollback().unwrap())
                 .await;
@@ -3170,14 +3093,12 @@ async fn rpm_rollback_targets_charging_backend_when_redis_recovers() {
     let now_ms = current_time_ms();
     let key_id = "ak_rpm_recover";
 
-    // 1. Redis unavailable -> charges local counter & returns Local reservation.
     let local_charge = auth.check_and_incr_rpm(key_id, 5, now_ms).await.unwrap();
     assert!(local_charge.allowed);
     let local_res = local_charge.reservation_for_rollback().unwrap();
     assert_eq!(local_res.backend, RpmChargeBackend::Local);
     assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 1);
 
-    // 2. Redis recovers -> next charge hits Redis & returns Redis reservation.
     cache.connect_state_redis(&redis_url).await.unwrap();
     let redis_charge = auth.check_and_incr_rpm(key_id, 5, now_ms).await.unwrap();
     assert!(redis_charge.allowed);
@@ -3186,14 +3107,11 @@ async fn rpm_rollback_targets_charging_backend_when_redis_recovers() {
     assert_eq!(redis_charge.current, 1);
     assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 1);
 
-    // 3. Roll back the earlier Local reservation AFTER Redis recovered:
-    //    must decrement ONLY local_rpm (to 0) and leave Redis count at 1!
     auth.rollback_rpm_reservation(key_id, local_res).await;
     assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 1);
     let local_key = format!("key:{key_id}:{}", local_res.bucket);
     assert_eq!(auth.local_rpm.get(&local_key).map(|e| e.0), Some(0));
 
-    // 4. Roll back the Redis reservation -> decrements Redis count cleanly to 0.
     auth.rollback_rpm_reservation(key_id, redis_res).await;
     assert_eq!(auth.peek_rpm_count(key_id, now_ms).await, 0);
 }

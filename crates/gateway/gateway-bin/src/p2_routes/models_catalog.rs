@@ -1,5 +1,3 @@
-//! Model catalog endpoints (`GET /v1/models`, `/models`, `/v1beta/models`, and single-model `GET`).
-
 use super::percent_decode;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, authenticate_and_peek_quota, localized_error_response,
@@ -16,10 +14,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_sched_helpers::dataplane::catalog::build_parity_entry;
-
-// ============================================================================
-// Models Catalog (`GET /v1/models`, `/models`, `/v1beta/models`, single-model)
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelsEndpointRoute {
@@ -539,14 +533,12 @@ fn is_openai_catalog_model(model_id: &str) -> bool {
         || lower.starts_with("o4")
 }
 
-/// The model policy laid over what a set of Google accounts was probed to offer.
 pub(crate) struct ProbedGeminiAccounts {
     pub(crate) catalog: vm2_catalog::gemini::ProbedCatalog,
     nodes: Vec<NodeKey>,
 }
 
 impl ProbedGeminiAccounts {
-    /// Lower-cased model ids by account.
     fn by_node(&self) -> HashMap<NodeKey, HashSet<String>> {
         let ids = |ids: &Vec<String>| ids.iter().map(|id| id.to_lowercase()).collect();
         self.nodes
@@ -557,8 +549,6 @@ impl ProbedGeminiAccounts {
     }
 }
 
-/// Collect the probe results of the accounts among `nodes` that are switched on and pass the health
-/// verdict. `None` = nothing usable was probed; callers then list the policy as it is.
 pub(crate) fn probed_gemini_accounts<'a>(
     engine: &scheduler_core::SchedulerEngine,
     fleet: &dyn gateway_store::FleetSnapshotStore,
@@ -572,7 +562,6 @@ pub(crate) fn probed_gemini_accounts<'a>(
                 && engine.is_gemini_account_verified(&n.node_key)
         })
         .filter_map(|n| {
-            // Google AI Plan accounts are not probed; their node carries the plan's fixed models.
             let raw = match fleet.gemini_models(&n.node_key) {
                 Some(models) => models.as_ref().clone(),
                 None => n.supported_models.iter().map(|m| m.to_string()).collect(),
@@ -728,10 +717,6 @@ fn is_official_gemini_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
         .eq_ignore_ascii_case("https://generativelanguage.googleapis.com")
 }
 
-/// Build `(gpt_public_models, gpt_image_models)` from a `gpt_model_policy` document:
-/// - `gpt_public_models`: enabled GPT models + generated `<id>-fast` aliases (excluding collisions
-///   with actual policy ids or `codex.model_mappings` keys);
-/// - `gpt_image_models`: enabled `gpt-image-2*` tool models.
 pub(super) fn build_gpt_public_and_image_models(
     gpt_doc: &Value,
     mapping_keys: &[String],
@@ -765,10 +750,6 @@ pub(super) fn build_gpt_public_and_image_models(
     (public_models, image_models)
 }
 
-/// Mirrors `modelIdsForEndpoint(ep, { forcePrefix })` (`legacy/node/src/lib/pool/api-scheduler.mjs:60-98`):
-/// - Emits `<alias>` (unless `force_prefix && !prefix.is_empty()`) and `<prefix>/<alias>` (when `prefix` is non-empty);
-/// - Expands full Claude / GPT / Gemini public model catalogs ONLY for official endpoints, never for
-///   third-party endpoints sharing the same wire protocol.
 pub(super) fn model_ids_for_api_endpoint(
     ep: &gateway_store::ApiEndpointRecord,
     claude_models: &[Value],
@@ -827,7 +808,6 @@ pub(super) fn model_ids_for_api_endpoint(
     ids
 }
 
-/// Mirrors `ApiScheduler.catalog(...)` (`legacy/node/src/lib/pool/api-scheduler.mjs:272-291`).
 pub(super) fn build_api_endpoints_catalog(
     endpoints: &[Arc<gateway_store::ApiEndpointRecord>],
     group_type: &str,
@@ -897,8 +877,7 @@ pub(super) fn build_api_endpoints_catalog(
 
 fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
     let id = &item["id"];
-    // Only policy rows and their generated -fast aliases own this metadata. An API
-    // endpoint can publish an unrelated model under the same public id.
+    // Only gpt-model-policy rows own this metadata; API endpoints may reuse the same public id.
     let meta = if item["source"] == "gpt-model-policy" {
         let base = item.get("alias_of").unwrap_or(id);
         base.as_str()
@@ -907,8 +886,7 @@ fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
     } else {
         &Value::Null
     };
-    // Sync stores just the effort names. Codex requires a description on every
-    // reasoning preset and service tier, and rejects unknown input modalities.
+    // Codex requires a description on every reasoning preset/tier and rejects unknown input modalities.
     let levels: Vec<_> = meta["supported_reasoning_levels"]
         .as_array()
         .into_iter()
@@ -981,7 +959,6 @@ fn openai_models_list(uri: &Uri, catalog: Vec<Value>, gpt_policy: Option<&Value>
     if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .any(|(name, value)| name == "client_version" && !value.is_empty())
     {
-        // Derive both formats from the same authorized rows, including an empty list.
         let policy = gpt_policy.unwrap_or(&Value::Null);
         body["models"] = catalog
             .iter()
@@ -1163,8 +1140,6 @@ pub async fn handle_models_route(
             "No authorized Gemini accounts",
         );
     }
-    // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
-    // matching `src/lib/gemini/routes.mjs:8469-8496`.
     if is_gemini_sessions {
         let group = api_key.effective_group_type();
         let pool_grants_gemini = pool_bound
@@ -1259,7 +1234,6 @@ pub async fn handle_models_route(
             list
         }
     };
-    // What this key's Google accounts really offer. API endpoints keep the policy list above.
     let probed_gemini = {
         let nodes: Vec<&BackendNodeConfig> = if api_key.has_resource_scope() {
             routes
@@ -1441,9 +1415,7 @@ pub async fn handle_models_route(
             }
         }
     } else if pool_bound {
-        // Pool-bound keys authorize via resolved pool membership (aligned with pre_dispatch.rs);
-        // start from the full candidate set so stale group_type never masks pool members, then
-        // `filterModelsForPoolAccess` below retains only models served by enabled pool members.
+        // Start pool-bound keys from full candidates so stale group_type never masks pool members.
         for m in &gpt_public_models {
             push_unique(m.clone());
         }
@@ -1509,7 +1481,6 @@ pub async fn handle_models_route(
         }
     }
 
-    // 1. Key `allowed_models` filter (`filterModelCatalogForKey`)
     if !api_key.is_master_session() && !api_key.allowed_models.is_empty() {
         catalog.retain(|item| {
             item.get("id")
@@ -1518,9 +1489,6 @@ pub async fn handle_models_route(
         });
     }
 
-    // 1b. Unbound legacy-scope resource / VM pin filtering:
-    // - For `permission_tier = "resource"`, restrict families to pinned VMs / Gemini envs / endpoints.
-    // - For pinned OpenAI VMs, if every pinned VM resolves to a known Free-plan CodexVm, omit `gpt-image-*`.
     if !pool_bound && !api_key.is_master_session() && !backend_api && !is_gemini_sessions {
         let vm_pins = api_key.constrained_vm_pins();
         let gem_pins = api_key.constrained_gemini_env_pins();
@@ -1599,7 +1567,6 @@ pub async fn handle_models_route(
             })
         });
     }
-    // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
     if api_key.has_resource_scope() {
         catalog.retain(|item| {
             item["id"].as_str().is_some_and(|id| {

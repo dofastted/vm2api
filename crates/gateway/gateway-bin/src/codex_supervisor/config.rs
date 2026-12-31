@@ -131,9 +131,6 @@ pub(super) struct CodexResolvedIdentity {
     pub(super) telemetry_runtime: Option<Value>,
 }
 
-/// Resolve Codex slot identity (`device_id`, `client_environment`, `telemetry_runtime`)
-/// from `<project_root>/data/computers/<vm_id>/computer-profile.json` via `vm2-slot` SSOT
-/// (`codex-kernel-supervisor.mjs:resolveCodexIdentity`).
 pub(super) fn resolve_codex_identity(
     project_root: &Path,
     vm: &Value,
@@ -268,11 +265,6 @@ fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
     }))
 }
 
-/// The error code of a `kin-codex-kernel` answer: `{"error":{"code":...}}` (0.5.9 `ErrorBody`),
-/// falling back to a top-level `code` or string `error`. Only an identifier-shaped value
-/// ([`is_error_code`]) is a code: a free-text string `error` can echo the upstream body, and the
-/// code is shown and persisted unmasked (`Display`, `refresh_error`), #4635 review P2-3. That
-/// text still reaches the (masked) message.
 pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
     let json = resp.json.as_ref()?;
     json.get("error")
@@ -285,16 +277,13 @@ pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A short machine code (`account_not_found`, `invalid_grant`, `kernel.busy`): ASCII letters,
-/// digits and `_` `-` `.` only. A colon can introduce a credential value.
+/// Reject free-text strings and colons: error codes are persisted/shown unmasked and may echo upstream credentials.
 fn is_error_code(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// The kernel's error text with credential-shaped substrings masked: it reaches logs and the
-/// panel (`GPT OAuth 刷新失败: {message}`), and a kernel may echo the upstream OAuth error.
 fn kernel_error_message(resp: &CodexUdsJsonResponse) -> String {
     let raw = resp
         .json
@@ -312,10 +301,8 @@ fn kernel_error_message(resp: &CodexUdsJsonResponse) -> String {
     crate::cp_wire::diagnose::redact_secrets(&raw)
 }
 
-/// A failed `kin-codex-kernel` account command (credential import / forced refresh).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexKernelOpError {
-    /// Kernel HTTP status; `0` = transport failure (result unknown).
     pub status: u16,
     pub code: String,
     pub message: String,
@@ -351,25 +338,20 @@ impl std::fmt::Display for CodexKernelOpError {
     }
 }
 
-/// `CredentialAck` of `PUT /internal/v1/accounts/{ref}/credential`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialPushAck {
     pub env_generation: u64,
     pub credential_generation: u64,
 }
 
-/// `RefreshAck` of `POST /internal/v1/accounts/{ref}/ops/refresh` (no token is returned).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefreshPushAck {
     pub env_generation: u64,
     pub credential_generation: u64,
-    /// Unix milliseconds of the new access token, when the kernel could read it.
     pub expires_at: Option<u64>,
 }
 
-/// `credential.expires_at` for `CredentialPut`: the kernel only takes integer Unix milliseconds
-/// (`crates/credentials/src/stored.rs` `import`); seconds are scaled, ISO strings parsed, anything
-/// else dropped (the kernel then derives it from the JWT `exp`).
+/// Kernel requires integer Unix ms; unrecognized values are dropped so it falls back to JWT `exp`.
 pub fn normalize_credential_expires_at_ms(raw: Option<&Value>) -> Option<u64> {
     let scale = |n: f64| -> Option<u64> {
         (n.is_finite() && n > 0.0).then_some(if n > 1e11 {
@@ -396,8 +378,6 @@ pub fn normalize_credential_expires_at_ms(raw: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// Build the `CredentialPut.credential` map (the kernel's `accounts[0]`) from a flat account row:
-/// token / identity fields only, `expires_at` as integer milliseconds.
 pub fn credential_put_payload(account: &Map<String, Value>) -> Map<String, Value> {
     const KEYS: [&str; 9] = [
         "access_token",
@@ -426,12 +406,8 @@ pub fn credential_put_payload(account: &Map<String, Value>) -> Map<String, Value
     out
 }
 
-/// Slot statuses that do not keep a registration in the shared daemon (`HARD_DOWN_CODEX`,
-/// `src/server.mjs` startup reconcile).
 const HARD_DOWN_CODEX: [&str; 4] = ["stopped", "dead", "error", "disabled"];
 
-/// Local (non-node) Codex slot records under `<project_root>/vms`, optionally without the
-/// hard-down ones (startup / registry-empty reconcile, `server.mjs:3761`).
 pub fn local_codex_vm_records(project_root: &Path, include_down: bool) -> Vec<Value> {
     let dir = project_root.join("vms");
     vm2_slot::vm_file::scan_vm_records(&dir.to_string_lossy())
@@ -459,9 +435,6 @@ pub fn local_codex_vm_records(project_root: &Path, include_down: bool) -> Vec<Va
         .collect()
 }
 
-/// Deployment proxy behind a host-local egress slot (`localEgressProxyUrl`): the kernel runs
-/// with ambient proxy variables stripped (`codex_kernel_env`), so the slot's exit must be passed
-/// explicitly as its `proxy_url`.
 pub(super) fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> String {
     for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         if let Some(v) = lookup(key)
@@ -479,12 +452,6 @@ pub(super) fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String
     String::new()
 }
 
-/// `resolveSlotProxy` for a local Codex slot: `(proxy_url, proxy_required)`.
-///
-/// A host-local egress binding exits through the deployment proxy and requires it when one is
-/// configured; a bound proxy is the slot's exit and is always required (fail closed instead of
-/// going direct). No binding at all registers a direct account — callers unbinding a running
-/// slot remove its account instead (`rebind_exit`).
 pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
     let local_exit = crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
     if local_exit && vm2_hostports::host::node_id(vm).is_none() {
@@ -506,7 +473,7 @@ pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
     map.insert("proxy_retries_per_second".into(), json!(8u64));
     map.insert("proxy_connections".into(), json!(0u64));
     map.insert("fallback_after_ms".into(), json!(800u64));
-    // A single high-effort Codex step can stay silent for well over five minutes.
+    // High-effort Codex steps can stay silent for well over five minutes.
     map.insert("read_idle_ms".into(), json!(1_200_000u64));
     map.insert("max_age_ms".into(), json!(3_300_000u64));
     map.insert("idle_ttl_ms".into(), json!(240_000u64));
@@ -591,8 +558,6 @@ pub(super) fn warm_settings(routing: &Value) -> Map<String, Value> {
     ws
 }
 
-/// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
-/// the kernel honours it only with `test_endpoints` on, which also forces it here.
 pub fn build_shared_kernel_config_doc_with_routing(
     sock_path: &Path,
     token: &str,
@@ -616,8 +581,7 @@ pub fn build_shared_kernel_config_doc_with_routing(
     doc
 }
 
-/// Build clean environment for `kin-codex-kernel` (strips ambient proxy env vars so outbound
-/// egress strictly follows per-account `proxy_url` / direct config).
+/// Strip ambient proxy env vars so outbound egress strictly follows per-account `proxy_url`.
 pub fn codex_kernel_env() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(k, _)| {
@@ -632,8 +596,6 @@ pub fn codex_kernel_env() -> Vec<(String, String)> {
 #[cfg(test)]
 mod kernel_error_redaction_tests {
 
-    /// P2-3 (#4649 review): a string `error` shaped like `<short field>:<value>` passes the
-    /// identifier check (`:` is allowed) and reaches `code` and `Display` unmasked.
     #[test]
     fn a_short_field_colon_value_error_is_not_taken_as_a_code() {
         for raw in [
@@ -662,9 +624,6 @@ mod kernel_error_redaction_tests {
     }
     use super::*;
 
-    /// A kernel error body that echoes credential material (an upstream OAuth error carrying the
-    /// bearer, a token field) must not reach logs (`warn!(error = %e)`) or the panel response
-    /// (`GPT OAuth 刷新失败: {message}`) verbatim.
     #[test]
     fn kernel_error_message_never_carries_credentials() {
         let resp = CodexUdsJsonResponse {
@@ -696,8 +655,6 @@ mod kernel_error_redaction_tests {
         );
     }
 
-    /// The kernel often embeds the upstream body as an escaped JSON string, and a Cookie header
-    /// carries several `name=value` pairs: every credential value is masked, not only the first.
     #[test]
     fn round5_kernel_display_masks_compound_values() {
         let mut leaked = Vec::new();
@@ -753,9 +710,6 @@ mod kernel_error_redaction_tests {
         assert!(err.message.contains("invalid_request"), "{}", err.message);
     }
 
-    /// P2-3 (#4635 review): a kernel answer whose `error` is a plain string becomes the error's
-    /// `code`, which `Display` prints next to the message. The string can echo the upstream body:
-    /// neither the code nor the Display may carry its credential values.
     #[test]
     fn a_string_kernel_error_does_not_reach_display_verbatim() {
         let resp = CodexUdsJsonResponse {

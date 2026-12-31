@@ -6,9 +6,6 @@ use vm2_schedcfg::codex::{
 };
 
 const SAMPLE: &str = "2027-01-15T08:00:00.000Z";
-// Captured at CodexRuntimeStore.put after persistCodexQuotaSnapshot with an empty
-// cache. Both constructors report 20%, primary 300m +60s or secondary 10080m
-// +120s. Rate absolute uses epoch seconds; noTop omits the file's 5h reset.
 const SINGLE: &str = include_str!("round19_single_window.json");
 pub(super) const SINGLE_CASES: [&str; 7] = [
     "primary_relative",
@@ -74,7 +71,6 @@ fn review4745_single_window_materializes_once() {
 
 type State = ((f32, f32), bool);
 
-// A successful check must give its seat back before the next simulated tick.
 async fn state(engine: &Arc<SchedulerEngine>) -> State {
     let id = format!("fake-check-{}", uuid::Uuid::new_v4());
     let request = serde_json::from_value(json!({
@@ -218,8 +214,6 @@ single_case!(review4745_primary_headers, "primary_headers");
 single_case!(review4745_secondary_headers, "secondary_headers");
 single_case!(review4745_primary_without_file_reset, "primary_noTop");
 
-// Node retained the normalized 20% from T-5s, but extraFromCodexHeaders
-// explicitly cleared the role percentage. Only the other window gets a frame.
 const MISSING: &str = include_str!("round19_missing_usage.json");
 
 #[test]

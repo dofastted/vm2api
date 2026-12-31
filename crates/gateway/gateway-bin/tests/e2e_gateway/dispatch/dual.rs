@@ -1,4 +1,3 @@
-//! Actual child gateways. Only the upstream and test-only timing headers are synthetic.
 use super::*;
 use axum::middleware::{self, Next};
 use serde_json::Value;
@@ -72,13 +71,9 @@ struct Counters {
     count: AtomicUsize,
     suppressed: AtomicUsize,
     full: AtomicUsize,
-    // acquire_with_deadline is awaited inline by the measured HTTP/1 request.
-    // Match the two markers on the same task, even across worker migrations.
     active: Mutex<HashMap<tokio::task::Id, Attempts>>,
     finished: Mutex<HashMap<String, Attempts>>,
     releases: Mutex<Vec<[u64; 3]>>,
-    // Only the two test endpoints publish here. Relays may reuse a previous
-    // notification, so this is the latest local notice age, not network RTT.
     notices: Mutex<HashMap<String, Instant>>,
 }
 
@@ -269,8 +264,6 @@ pub(in super::super) fn instrument(app: Router, engine: Arc<SchedulerEngine>) ->
                         "gate_identity":us(m["risk_refusal"],m["risk_identity"]),
                         "gate_refusal":us(m["risk_hard"],m["risk_refusal"]),
                         "gate_hard":us(m["risk_review"],m["risk_hard"]),
-                        // The review runs after the synchronous admission checks
-                        // marked by `gated`, not inside them.
                         "gate_review":us(
                             m.get("gate_done").copied().unwrap_or(m["risk_review"]),
                             m["risk_review"],
@@ -532,14 +525,12 @@ async fn two_gateways() {
             while tasks.len() >= 12 {
                 rows.push(tasks.join_next().await.unwrap().unwrap());
             }
-            // Same fixed sequence in both arms, never load-aware client routing.
             let idx = if balanced {
                 j % 2
             } else {
                 usize::from(j % 4 == 3)
             };
             if offset == 0 && j == 0 {
-                // One isolated unrestricted request before applying any contention.
                 let row = send(
                     http.clone(),
                     urls[idx].clone(),
@@ -572,8 +563,6 @@ async fn two_gateways() {
             .max()
             .unwrap();
         check_capacity(&rows);
-        // One sample after the last response. Avoid a competing periodic PG
-        // workload in the measured interval. This is not a high-water mark.
         let expected = (offset + count) as i64;
         let pending = pg
             .pool
@@ -666,8 +655,6 @@ async fn metric(http: &reqwest::Client, url: &str, key: &str) -> usize {
         .unwrap()
 }
 
-// Only the runner can stop its own containers. The test synchronizes at known
-// request boundaries without Docker access or timing guesses.
 async fn checkpoint(dir: &std::path::Path, name: &str) {
     fs::write(dir.join(name), b"").unwrap();
     timeout(Duration::from_secs(12), async {
@@ -692,8 +679,6 @@ async fn repeated_caller_id() {
     held_case("shared", true).await;
 }
 
-// Keep both primary streams open. The third request must be dispatched
-// on the secondary before there is a release, timeout or retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=live"]
 async fn live_overflow_before_eof() {
@@ -747,7 +732,6 @@ async fn overflow_before_eof(peer_notice: bool) {
     let mut held = Vec::new();
     for (i, ep) in [1, 1, 2].into_iter().enumerate() {
         if peer_notice && i == 2 {
-            // Isolate routing after delivery from pubsub network latency.
             timeout(Duration::from_secs(2), async {
                 while metric(&http, &urls[0], "/test-full").await == 0 {
                     tokio::task::yield_now().await;
@@ -756,8 +740,6 @@ async fn overflow_before_eof(peer_notice: bool) {
             .await
             .expect("peer's full notice");
         }
-        // For the reply-only case, B wins the last slot while A is still
-        // serving. Send the third request to B without a notification barrier.
         let gateway = if peer_notice { i % 2 } else { i.min(1) };
         let response = request(&http, &urls[gateway], &format!("live-{i}"))
             .send()
@@ -797,10 +779,6 @@ async fn overflow_before_eof(peer_notice: bool) {
     pg.cleanup().await;
 }
 
-// Every unit of both endpoints is taken by a stream that ends only on command.
-// Two gateways then queue for them: nothing is dispatched while the board is
-// full, each release serves the oldest waiter wherever it was admitted, and a
-// client that leaves the line neither keeps its place nor its reservation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "isolated PG and state Redis, KIN_EXECUTION_MATCH=queue"]
 async fn saturated_board_serves_one_line_across_gateways() {
@@ -875,7 +853,6 @@ async fn saturated_board_serves_one_line_across_gateways() {
     for ep in ["ep1", "ep2"] {
         assert_eq!(place.values().filter(|p| *p == ep).count(), 2);
     }
-    // One at a time, so the order in the line is known: A, B, A, B.
     for i in 4..8 {
         work.push(start(i));
         timeout(Duration::from_secs(5), async {
@@ -903,8 +880,6 @@ async fn saturated_board_serves_one_line_across_gateways() {
         metric(&http, &urls[0], "/test-claims").await,
         metric(&http, &urls[1], "/test-claims").await,
     ];
-    // 5 leaves the line. Each release is on the gateway that did not admit the
-    // next waiter: 1 (B) serves 4 (A), 3 (B) serves 6 (A), 2 (A) serves 7 (B).
     let gone = work.remove(5);
     gone.abort();
     let _ = gone.await;
@@ -1037,8 +1012,6 @@ async fn held_case(mode: &str, repeat: bool) {
         .await
         .unwrap();
     if faults.is_some() {
-        // A reconnect intentionally triggers a rescan. Establish a quiet window
-        // after both subscriptions recover before counting capacity probes.
         let began = Instant::now();
         let topic = format!("{}:{{execution}}:v1:available", pg.schema);
         timeout(Duration::from_secs(3), async {
@@ -1059,8 +1032,6 @@ async fn held_case(mode: &str, repeat: bool) {
         .expect("both gateways must resubscribe after Redis restart");
         eprintln!("both subscribed after readiness {:?}", began.elapsed());
     }
-    // A second HTTP ingress may echo the same caller ID while the first
-    // stream is open. It still needs a new reservation, lease and log row.
     let third = start(0, if repeat { "hold-1" } else { "hold-3" });
     if shared {
         timeout(Duration::from_secs(3), async {
@@ -1126,7 +1097,6 @@ async fn held_case(mode: &str, repeat: bool) {
         assert_eq!(third.headers()["x-request-id"], "hold-1");
         assert_ne!(ids[0], ids[2]);
     }
-    // Only gateway B has finished. A cannot be woken by its own completion.
     keep_local.send_replace(true);
     for r in [first, second, third] {
         assert_eq!(r.status(), StatusCode::OK);

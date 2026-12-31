@@ -1,5 +1,3 @@
-//! `refusal_device_blocks` + `risk_device_aliases` adapter over `GatewayStore`'s PG pool.
-
 use super::js_compat::{iso_from_ms, js_trim, parse_date_ms, utf16_prefix};
 use super::{
     RISK_BANS_DEVICE_PREFIX, Vm2Result, Vm2RiskStore, clamp_limit, map_pg_err, retry_conflicts,

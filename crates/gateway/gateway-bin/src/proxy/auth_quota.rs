@@ -28,13 +28,6 @@ struct RateBucket {
     last: Instant,
 }
 
-/// Global token-bucket rate limiter matching `src/lib/core/security.mjs:61-94` (`createRateLimiter`)
-/// and `src/server.mjs` (`requireAuthAsync`):
-/// - `capacity <= 0 || refill_per_sec <= 0` disables limiting.
-/// - Bounded to `10_000` buckets (sweeps refilled buckets first, then evicts oldest).
-/// - Panel sessions (`__panel:<user>__`) are always bucketed under `panel:<user>`.
-/// - Master Key (`__master__`) is unlimited unless `rate_capacity_explicit == true` (`KIN_RATE_CAP` set).
-/// - Managed API keys follow their own panel limits (quota/window/concurrency).
 #[derive(Clone, Debug)]
 pub struct GatewayRateLimiter {
     capacity: f64,
@@ -60,7 +53,6 @@ impl GatewayRateLimiter {
             && self.refill_per_sec > 0.0
     }
 
-    /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
     pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
         if !self.is_enabled() {
             return Ok(());
@@ -113,7 +105,6 @@ impl GatewayRateLimiter {
         Ok(())
     }
 
-    /// Apply Node `requireAuthAsync` rate-limit semantics to an authenticated key record.
     pub fn check_authenticated(&self, api_key: &ApiKeyAuthRecord) -> Result<(), u64> {
         if !self.is_enabled() {
             return Ok(());
@@ -243,10 +234,6 @@ pub(crate) fn extract_device_id(
         .map(CompactString::from)
 }
 
-/// Resolve `origin_pool_id` for `/v1/agent/sessions`:
-/// Only master/admin-panel sessions (`api_key.is_master_session()`) may pick an arbitrary pool via
-/// `x-vm2api-pool` when unbound; managed keys may ONLY select pools explicitly authorized in
-/// `allowed_pool_ids` / `default_pool_id`, falling back to their bound default or `__virtual_claude__`.
 pub fn resolve_origin_pool_id(
     headers: &http::HeaderMap,
     api_key: &ApiKeyAuthRecord,
@@ -273,8 +260,7 @@ pub(crate) fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<S
 }
 
 impl GatewayDataPlane {
-    /// Bind the final billing handle before the first scheduler attempt. Retries and
-    /// streaming tails must clone this handle, never reserve another unit.
+    /// Bind the billing handle before the first attempt; retries and streaming tails must clone it, never reserve again.
     pub(crate) async fn for_billable_dispatch(
         &self,
         key: &ApiKeyAuthRecord,
@@ -363,9 +349,6 @@ pub(crate) async fn authenticate_and_peek_quota(
     .map(|(rec, _, _)| rec)
 }
 
-/// Admits a request that steers the open Live call `call_id`. The call was paid for when it
-/// started, so its own key may still join it and hang up after that used up the quota. Every other
-/// check stays, and so does the quota for any call this key did not start.
 pub(crate) async fn authenticate_call_control(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
@@ -391,23 +374,18 @@ pub(crate) async fn authenticate_call_control(
     .map(|(rec, _, _)| rec)
 }
 
-/// What a key that used up its quota may still be let in for.
 #[derive(Clone, Copy)]
 pub(crate) enum PaidWork<'a> {
-    /// Steering this Live call, if the key started it.
     Call(&'a str),
-    /// Only the body tells. The caller must ask [`used_up_refusal`] once it has read that.
     Unread,
 }
 
-/// The refusal [`PaidWork::Unread`] put off.
 pub(crate) fn used_up_refusal(api_key: &ApiKeyAuthRecord, proto: WireProtocol) -> Option<Response> {
     let now_ms = current_time_ms();
     quota_refusal(proto, check_api_key_quota(api_key, now_ms), now_ms)
 }
 
-/// The quota verdict on a key that is let in for work it already paid for. A used-up key is
-/// reported as such before its expiry is looked at, so that is checked here.
+/// Check quota exhaustion before expiry so used-up keys report exhaustion first.
 fn paid_work_verdict(
     api_key: &ApiKeyAuthRecord,
     verdict: QuotaCheckVerdict,
@@ -482,8 +460,7 @@ impl Drop for PendingRpmChargeGuard {
         let inflight = self.handover.track_request();
         let auth_store = Arc::clone(&self.auth_store);
         let key_id = self.key_id.clone();
-        // Cancellation transfers the already-polled future, never a fresh
-        // admission. Keep the handover guard until rollback has finished.
+        // Transfer the already-polled future on cancel; keep handover guard alive until rollback finishes.
         self.runtime.spawn(async move {
             let _inflight = inflight;
             if let Ok((Ok((res, permit)), _)) = task.await {
@@ -553,7 +530,6 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
     .map(|(key, rpm, _)| (key, rpm))
 }
 
-/// `None` when the key may go on.
 fn quota_refusal(proto: WireProtocol, verdict: QuotaCheckVerdict, now_ms: u64) -> Option<Response> {
     let (status, code, message) = match verdict {
         QuotaCheckVerdict::Allowed => return None,
@@ -771,8 +747,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 let auth_store = Arc::clone(&dp.auth_store);
                 let key_id = api_key.id.clone();
                 let ordinary = ingress.map(|id| {
-                    // A lost Redis reply can leave the original permit in use. Apply the
-                    // watermark before issuing it, keeping the authenticated record intact.
+                    // Apply concurrency watermark on a clone before issuing the permit, leaving the auth record intact.
                     let mut key = api_key.clone();
                     key.max_concurrency = effective_key_concurrency(
                         &dp.fleet_store.routing().raw,
@@ -783,8 +758,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                     (key, id.to_owned())
                 });
                 let submitted = Instant::now();
-                // Drive Redis in the ingress task. Only cancellation needs a
-                // separate drain task, so success has no spawn/join queue.
+                // Drive Redis inline on ingress; only cancellation spawns a separate drain task.
                 let rpm_task = std::panic::AssertUnwindSafe(async move {
                     let result = if let Some((key, request_id)) = ordinary {
                         tracing::debug!(target:"gateway_dispatch::admission_task", %request_id,
@@ -900,7 +874,6 @@ pub(super) async fn authenticate_and_gate_quota_inner(
                 return Err(resp);
             }
             Err(e) => {
-                // Unconfirmed admission already did its bounded slot wait.
                 if let Some(resp) = concurrency_refusal(proto, &e) {
                     return Err(resp);
                 }
@@ -918,7 +891,6 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     Ok((api_key, rpm_reservation, ingress_permit))
 }
 
-/// The 429 for a full key or user scope. Any other store error is not a refusal.
 fn concurrency_refusal(proto: WireProtocol, err: &StoreError) -> Option<Response> {
     let (code, message) = match err {
         StoreError::ConcurrencyLimitExceeded { max, .. } => (
@@ -937,8 +909,6 @@ fn concurrency_refusal(proto: WireProtocol, err: &StoreError) -> Option<Response
     Some(resp)
 }
 
-/// `concurrency.small_pool_key_cap` (off by default) shrinks a key's concurrency while its bound
-/// Claude pools are short of usable accounts.
 fn effective_key_concurrency(
     routing: &serde_json::Value,
     engine: &scheduler_core::SchedulerEngine,

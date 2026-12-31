@@ -1,4 +1,3 @@
-//! Dedicated credentials terminate here for all four HTTP dialects.
 pub(super) mod delivery;
 mod settlement;
 
@@ -34,8 +33,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Upstream identity of the selected image node. Host-managed Gemini environments have no VM
-/// record, so the environment id doubles as the VM and account id, as in the standard path.
 pub(super) struct ImageTarget {
     vm_id: String,
     account_id: String,
@@ -47,8 +44,7 @@ enum CodexReauth {
     NoReplay,
 }
 
-// Only a shared-kernel credential rejection can establish that a refresh is impossible.
-// Its send receipt is a separate requirement for switching a billable operation.
+// Only a shared-kernel credential rejection proves refresh is impossible; send receipt is checked separately.
 async fn codex_reauth(headers: &HeaderMap, body: &mut CodexBodyStream) -> Option<CodexReauth> {
     const LIMIT: usize = 8192;
     let raw = tokio::time::timeout(Duration::from_secs(1), body.collect_bounded(LIMIT + 1))
@@ -249,7 +245,6 @@ impl ImageRequest {
         }) {
             return Err(ImageRouteError::Unavailable.into_response());
         }
-        // Only host-managed Gemini environments on all_resources can lack a VM record.
         let vm = dp.fleet_store.get_vm(&node.node_id);
         if vm.is_none()
             && !(self.model.provider == ImageProvider::Google
@@ -350,8 +345,6 @@ impl ImageRequest {
             scope.body(&mut self.body);
         }
         let (first, idle, max_attempts) = action_timeouts_for_codex(dp);
-        // Keep the original pool, model, key scope and node allowlist. A switch can
-        // take a free slot but cannot start a second queue wait or reserve again.
         let mut spare =
             (!google && max_attempts > 1 && acquire.api_key_scope.allowed_node_keys.len() > 1)
                 .then(|| scheduler_proto::AcquireRequest {
@@ -453,7 +446,6 @@ impl ImageRequest {
                         generation,
                         Some(id),
                         Some(&self.body),
-                        // `validate_references` only lets inline images through.
                         None,
                         &headers,
                         first,
@@ -485,8 +477,7 @@ impl ImageRequest {
                     None,
                     None,
                 );
-                // The old lease proves the grant. Switching attributes the failure
-                // to that credential generation before waking any waiters.
+                // Attribute failure to the old lease's credential generation before waking waiters.
                 let (next, guard) = lease
                     .switch_to_before(failure, attempt, deadline)
                     .await

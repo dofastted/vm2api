@@ -71,7 +71,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     );
 
     let mut keys = HashMap::new();
-    // Strict-pool key bound to custom Gemini pool `pool-gem-no-gap` whose CRAGGemini member lacks Google AI Plan OAuth
     keys.insert(
         "sk-strict-no-gap".to_owned(),
         ApiKeyAuthRecord {
@@ -87,7 +86,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
             ..Default::default()
         },
     );
-    // Strict-pool key bound to custom Gemini pool `pool-gem-ready-gap` whose member DOES have ready Google AI Plan OAuth
     keys.insert(
         "sk-strict-ready-gap".to_owned(),
         ApiKeyAuthRecord {
@@ -103,7 +101,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
             ..Default::default()
         },
     );
-    // Strict-pool key bound to custom Gemini pool `pool-gem-cooldown` (exhausted non-google-ai-plan route boundary)
     keys.insert(
         "sk-strict-non-gap-exhausted".to_owned(),
         ApiKeyAuthRecord {
@@ -119,7 +116,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
             ..Default::default()
         },
     );
-    // Legacy-scope key pinned to CRAGGemini member without Google AI Plan OAuth (non-strict_pool boundary)
     keys.insert(
         "sk-legacy-pinned-no-gap".to_owned(),
         ApiKeyAuthRecord {
@@ -134,7 +130,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
             ..Default::default()
         },
     );
-    // Legacy-scope unbound key (can schedule standalone Google AI Plan account via built-in virtual pool)
     keys.insert(
         "sk-legacy-unbound".to_owned(),
         ApiKeyAuthRecord {
@@ -266,8 +261,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         last_error: None,
         updated_at_ms: current_time_ms(),
     };
-    // Bind Google AI Plan OAuth on `env-crag-ready-gap`, then mark it temporarily unschedulable (cooldown)
-    // so `pool-gem-ready-gap` exhausts despite having a ready Google AI Plan member.
     gap_store
         .save_credential("env-crag-ready-gap", make_cred("tok-ready-gap"))
         .await
@@ -342,8 +335,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
 
     let _ = PoolBindingMode::StrictPool;
 
-    // Boundary 1: BEFORE any standalone Google AI Plan account exists, `strict_pool` on `pool-gem-no-gap`
-    // MUST get the plain pool-busy `429` without falsely claiming standalone accounts exist.
     let no_standalone_resp = app
         .clone()
         .oneshot(
@@ -372,7 +363,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "号池负载过高，稍后再试"
     );
 
-    // Now add a ready standalone Google AI Plan account and sync it to built-in virtual pools.
     gap_store
         .upsert_standalone_env(StandaloneGoogleAiPlanEnv {
             id: "gap-solo-1".to_owned(),
@@ -394,8 +384,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         .unwrap();
     gap_store.sync_standalone_envs_to_scheduler(&engine);
 
-    // Positive 1: Anthropic Messages on `/v1/google-ai-plan/v1/messages` with `strict_pool` key ->
-    // STILL 503 + `pool_exhausted`, with clear actionable hint!
     let msg_resp = app
         .clone()
         .oneshot(
@@ -434,8 +422,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "expected actionable standalone Google AI Plan hint, got: {msg_text}"
     );
 
-    // Positive 2: OpenAI Chat on `/v1/google-ai-plan/v1/chat/completions` with `strict_pool` key ->
-    // STILL 503 + `pool_exhausted`, with actionable hint!
     let chat_resp = app
         .clone()
         .oneshot(
@@ -467,8 +453,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "expected actionable hint on OpenAI Chat, got: {chat_text}"
     );
 
-    // Positive 2b: OpenAI Responses on `/v1/google-ai-plan/v1/responses` & Gemini v1beta on
-    // `/v1/google-ai-plan/v1beta/models/gemini-4-neon:generateContent` -> STILL 503 with actionable hint!
     let resp_api_resp = app
         .clone()
         .oneshot(
@@ -530,8 +514,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "expected actionable hint on Gemini v1beta, got: {gemini_v1b_text}"
     );
 
-    // Positive 3: Native Interactions on `/v1/google-ai-plan/v1beta/interactions:createPerUserQuota` ->
-    // preserves 503 Gemini `UNAVAILABLE` (`schedule_unavailable` branch) AND includes actionable hint + summary!
     let inter_resp = app
         .clone()
         .oneshot(
@@ -565,8 +547,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "expected actionable hint + summary on native interactions, got: {inter_text}"
     );
 
-    // Boundary 2: Non-`google-ai-plan` route (`/v1/chat/completions`) with `strict_pool` exhausted pool ->
-    // no Google AI Plan hint there, so it gets the plain pool-busy `429`.
     let non_gap_resp = app
         .clone()
         .oneshot(
@@ -608,8 +588,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "{leaked}"
     );
 
-    // Boundary 3: Non-`strict_pool` (`legacy_scope`) key on `/v1/google-ai-plan/v1/messages` ->
-    // no configuration hint, plain pool-busy `429`.
     let legacy_pin_resp = app
         .clone()
         .oneshot(
@@ -638,8 +616,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "号池负载过高，稍后再试"
     );
 
-    // Boundary 4: `strict_pool` key whose custom pool DOES have a ready Google AI Plan member
-    // (temporarily in cooldown) -> no configuration hint, plain pool-busy `429`.
     let ready_pool_resp = app
         .clone()
         .oneshot(
@@ -668,7 +644,6 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
         "号池负载过高，稍后再试"
     );
 
-    // Sanity check (#4162): `legacy_scope` unbound key succeeds 200 on the standalone account.
     let legacy_ok_resp = app
         .oneshot(
             Request::builder()
@@ -704,15 +679,9 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #4162 (option 2): standalone Google AI Plan accounts join CUSTOM Gemini group pools via
-/// the explicit `pool_ids` field, not automatically. A `strict_pool` key whose default pool
-/// is a custom Gemini group can then schedule onto them; accounts without explicit
-/// memberships stay in the virtual pools only (actionable-hint 503 boundary unchanged).
 pub(crate) async fn standalone_accounts_join_custom_gemini_pools() {
     use gateway_upstream::StandaloneGoogleAiPlanEnv;
     let engine = bootstrap_gemini_engine(&["env-a"]);
-    // Add two custom Gemini group pools, each with one CRAGGemini member. Only `team-gemini`
-    // is opted into below; `other-gemini` must NOT receive the standalone account.
     {
         let mut snap = engine.config_snapshot().raw.clone();
         snap.config_version += 1;
@@ -751,7 +720,6 @@ pub(crate) async fn standalone_accounts_join_custom_gemini_pools() {
             schedulable: true,
             schedule_level: Some(5),
             weight: 10,
-            // Explicit membership; the bogus id exercises the skip-unknown-pool guard.
             pool_ids: vec!["team-gemini".to_owned(), "no-such-pool".to_owned()],
             created_at_ms: current_time_ms(),
             updated_at_ms: current_time_ms(),
@@ -793,8 +761,6 @@ pub(crate) async fn standalone_accounts_join_custom_gemini_pools() {
         "standalone account must join the opted-in custom Gemini group pool: {:?}",
         custom.members
     );
-    // Pools that were NOT opted into must not receive the account (no auto-join), and the
-    // bogus pool id must have been skipped silently.
     let other = snap
         .raw
         .pools
@@ -816,7 +782,6 @@ pub(crate) async fn standalone_accounts_join_custom_gemini_pools() {
             .any(|p| p.id.as_str() == "no-such-pool"),
         "unknown pool ids must be skipped, never invented"
     );
-    // The built-in virtual pools keep it as well.
     let virtual_gemini = snap
         .raw
         .pools

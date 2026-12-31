@@ -170,7 +170,6 @@ pub(crate) async fn spawn_mock_craggemini_uds(sock_path: &Path) -> Arc<AtomicUsi
                     async move {
                         let inference = req.uri().path().ends_with("/messages");
                         let _ = req.into_body().collect().await;
-                        // Zero mode also probes worker capabilities before dispatch.
                         if inference {
                             h.fetch_add(1, Ordering::SeqCst);
                         }

@@ -1,22 +1,3 @@
-//! PANELPERF: the per-slot live credential cache of `collectLivePanelCredentials`
-//! (admin/panel-live-credentials.mjs:13-212).
-//!
-//! Keeps, per `${projectRoot}\0${vmId}`:
-//! * a result cache (`perVmCache`, :19) — a hit younger than `cacheMs` (default
-//!   `LIVE_CREDENTIAL_CACHE_MS` = 6000, :14) is returned without probing; `cacheMs <= 0` bypasses
-//!   it; at most `MAX_PER_VM_CACHE_ENTRIES` = 2048 entries, a re-store moves the key to the end
-//!   and a new key past the cap evicts the oldest (`storePerVmCache`, :27);
-//! * single-flight (`perVmInflight`, :20) — a concurrent collect for the same key awaits the
-//!   running probe instead of starting another; with `cacheMs <= 0` the previous probe is marked
-//!   invalidated (its result is not stored) and a new one runs;
-//! * an epoch (`perVmCacheEpoch`, :21) — `invalidateLiveCredentialCache()` (:37) clears both maps
-//!   and marks every running probe invalidated, so a probe that started before the invalidation
-//!   never repopulates the cache.
-//!
-//! The cached value here is the raw probe (`rustKernelHealth` answer, credential file identity);
-//! P6's view projects it with `publicLiveCredential` at build time as before. Read-only like the
-//! callers (`mirror: false`).
-
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
@@ -25,26 +6,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// `LIVE_CREDENTIAL_CACHE_MS`: longer than the panel's 5 s poll, so consecutive list builds
-/// share one probe round instead of re-probing every slot.
+/// Exceeds the 5 s panel poll so consecutive list builds share one probe round.
 pub const LIVE_CREDENTIAL_CACHE_MS: f64 = 6000.0;
-/// `MAX_PER_VM_CACHE_ENTRIES`.
 pub const MAX_PER_VM_CACHE_ENTRIES: usize = 2048;
-/// `collectLivePanelCredentials` default `concurrency`.
-///
-/// PANELPERF: raised from Node's 10. The admin `/vms` build probes every slot on each cold
-/// build; with 41 slots the old cap split them into 5 serial waves whose per-wave slowest
-/// probe (a cluster slot's socket round-trip, ~0.2-0.3 s over the cluster bridge) stacked
-/// into a p50 of ~1 s for the `live_creds` phase alone — the dominant cost of the panel's
-/// 1.1-1.4 s list endpoint. One wave that fits every slot cuts the phase to the latency of
-/// its single slowest probe. Probes are independent unix-socket reads; a higher cap adds no
-/// load beyond the sockets themselves.
+/// Sized to probe all slots in one wave instead of stacking serial cluster-bridge RTTs.
 pub const DEFAULT_CONCURRENCY: usize = 32;
 
-/// One slot's raw probe: kernel health and credential file identity.
 pub type Probe = (Value, Option<Value>);
 type Flight = Shared<BoxFuture<'static, Probe>>;
-/// The probe of one slot record (`probeSingleVmCredential` minus the projection).
 pub type ProbeFn = Arc<dyn Fn(Value) -> BoxFuture<'static, Probe> + Send + Sync>;
 
 struct Inflight {
@@ -56,7 +25,6 @@ struct Inflight {
 #[derive(Default)]
 struct State {
     cache: HashMap<String, (f64, Probe)>,
-    /// Insertion order of `cache` (JS `Map` order).
     order: VecDeque<String>,
     inflight: HashMap<String, Inflight>,
     epoch: u64,
@@ -64,7 +32,6 @@ struct State {
 }
 
 impl State {
-    /// `storePerVmCache(key, live, at)`.
     fn store(&mut self, key: &str, probe: Probe, at: f64) {
         if self.cache.remove(key).is_some() {
             self.order.retain(|k| k != key);
@@ -78,13 +45,11 @@ impl State {
     }
 }
 
-/// The process-wide cache (Node's module-level maps).
 pub struct LiveCredCache {
     state: Arc<Mutex<State>>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
 
-/// `vmCacheKey(projectRoot, vmId)`.
 pub fn cache_key(project_root: &str, vm_id: &str) -> String {
     format!("{project_root}\0{vm_id}")
 }
@@ -105,7 +70,6 @@ impl LiveCredCache {
         }
     }
 
-    /// `invalidateLiveCredentialCache()` (no vm id: everything).
     pub fn invalidate_all(&self) {
         let mut g = self.state.lock();
         g.epoch += 1;
@@ -117,7 +81,6 @@ impl LiveCredCache {
         g.inflight.clear();
     }
 
-    /// `invalidateLiveCredentialCache(vmId, projectRoot)`.
     pub fn invalidate(&self, project_root: &str, vm_id: &str) {
         let key = cache_key(project_root, vm_id);
         let mut g = self.state.lock();
@@ -129,7 +92,6 @@ impl LiveCredCache {
         }
     }
 
-    /// Cached entries (metrics).
     pub fn len(&self) -> usize {
         self.state.lock().cache.len()
     }
@@ -138,8 +100,6 @@ impl LiveCredCache {
         self.len() == 0
     }
 
-    /// `collectLivePanelCredentials(projectRoot, vms, { concurrency, cacheMs, mirror: false })`:
-    /// `(vm id, probe)` for every record with an id, from the cache when fresh.
     pub async fn collect(
         &self,
         project_root: &str,
@@ -181,18 +141,11 @@ impl LiveCredCache {
         out
     }
 
-    /// One stale slot: join a running probe, or run one and store it unless invalidated.
-    ///
-    /// rev69 PANEL-1: the flight itself removes its inflight entry when it completes (Node's
-    /// `finally`, panel-live-credentials.mjs:205), so a collect dropped mid-probe (client abort,
-    /// `list_cache.invalidate()`) cannot leave a dead entry that later collects keep joining.
     async fn one(&self, vm: Value, key: String, cache_ms: f64, probe: ProbeFn) -> Probe {
         self.flight(vm, &key, cache_ms, probe).await
     }
 
-    /// The running probe to join, or a new one registered under `key`. A registered flight that
-    /// already completed (its entry somehow outlived it) counts as absent: joining it would hand
-    /// back its old answer without probing or storing.
+    /// Treat an already-completed inflight entry as absent so callers never reuse a stale answer.
     fn flight(&self, vm: Value, key: &str, cache_ms: f64, probe: ProbeFn) -> Flight {
         let mut g = self.state.lock();
         if cache_ms > 0.0 {
@@ -215,8 +168,7 @@ impl LiveCredCache {
             key.to_owned(),
         );
         let run = probe(vm);
-        // The probe runs on its own task, like Node's promise: it finishes, stores its answer and
-        // removes its inflight entry even when every collect awaiting it was dropped.
+        // Run on a detached task so dropped callers cannot leave a dead inflight entry.
         let task_state = state.clone();
         let task_key = k.clone();
         let task = vm2_panel::swr::spawn_load(async move {
@@ -225,7 +177,6 @@ impl LiveCredCache {
             if !inv.load(Ordering::SeqCst) && start_epoch == g.epoch {
                 g.store(&task_key, live.clone(), clock());
             }
-            // `if (perVmInflight.get(key) === token) perVmInflight.delete(key)`.
             if g.inflight.get(&task_key).is_some_and(|f| f.seq == seq) {
                 g.inflight.remove(&task_key);
             }
@@ -261,7 +212,6 @@ impl LiveCredCache {
     }
 }
 
-/// The process-wide cache.
 pub fn global() -> &'static LiveCredCache {
     static CACHE: OnceLock<LiveCredCache> = OnceLock::new();
     CACHE.get_or_init(|| LiveCredCache::new(Arc::new(|| vm2_jscompat::time::now_millis() as f64)))
@@ -290,7 +240,6 @@ mod tests {
             Box::pin(async move {
                 begin.notify_one();
                 gate.notified().await;
-                // The probe exits while its blocking child is still active.
                 drop(spawn_blocking_load(move || {
                     begin.notify_one();
                     blocked.lock().recv_timeout(Duration::from_secs(5)).unwrap();
@@ -389,7 +338,6 @@ mod tests {
         let stopped_entry = got.iter().find(|(id, _)| id == "vm-off").unwrap();
         assert_eq!(stopped_entry.1.0["ok"], false);
         assert!(stopped_entry.1.1.is_some());
-        // The next 5 s panel poll is served from the cache for both slots.
         *now.lock() += 5_000.0;
         cache
             .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe)

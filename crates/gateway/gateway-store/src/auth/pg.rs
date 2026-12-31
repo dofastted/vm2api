@@ -40,15 +40,8 @@ fn positive_limit(v: f64) -> Option<f64> {
     }
 }
 
-// Inside the lateral SELECT, unqualified policy columns resolve against api_keys
-// first. Only a missing column binds to the outer legacy row. A present NULL
-// key_mode must still fail validation. Avoid converting the entire key to JSON.
-//
-// Read `api_keys`, `api_key_pool_bindings`, and `scheduler_pools.jev_profile` in
-// one single SQL statement so every table shares one atomic MVCC snapshot even in
-// autocommit / READ COMMITTED calls. Concurrent billing updates advancing `xmin`
-// or concurrent admin key+binding transactions can never lose bindings or mix two
-// policy generations.
+// Single SQL statement shares one atomic MVCC snapshot across api_keys, bindings, and profiles
+// so concurrent billing updates or admin writes never drop bindings or mix policy generations.
 macro_rules! load_api_key_sql {
     ($predicate:literal, $bindings_select:literal, $bindings_join:literal, $profiles_select:literal, $profiles_join:literal) => {
         concat!(
@@ -263,8 +256,7 @@ load_api_key_sql_variants!(
     LOAD_API_KEY_FULL_BY_ID_SQL
 );
 
-// Catalog check never errors on missing optional relations, so it is safe even
-// inside an open REPEATABLE READ or READ COMMITTED transaction.
+// Catalog probe never errors on missing tables, safe inside open transactions.
 const PROBE_KEY_READ_SCHEMA_SQL: &str = "SELECT \
     to_regclass('api_key_pool_bindings') IS NOT NULL, \
     EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools') \
@@ -453,7 +445,7 @@ pub(super) async fn load_api_key_pg_with_client_schema(
         .get::<_, Option<String>>(29)
         .filter(|s| !s.is_empty())
         .map(|s| crate::canonical_key_owner(&s).to_owned());
-    // An explicit malformed tenant must never become a platform key through trimming.
+    // Explicit malformed tenant must never fall back to platform key via trimming.
     if key_owner_id
         .as_deref()
         .is_some_and(crate::is_reserved_key_owner)
@@ -753,9 +745,6 @@ pub(super) async fn load_api_key_pg_with_client_schema(
     Ok(Some(record))
 }
 
-// 1:1 parity with `src/lib/admin/api-keys.mjs` `_applyUsageBatchToPg`, hardened with per-op
-// idempotent ledger deduplication (`billing_applied_ops`) so duplicate Redis fallback/lease replay
-// never double-charges PostgreSQL.
 pub(super) const APPLY_BILLING_OPS_PG_SQL: &str = r#"
   WITH incoming AS (
     SELECT * FROM UNNEST(
@@ -900,8 +889,7 @@ pub(super) async fn ensure_billing_ops_table_pg(
     Ok(())
 }
 
-// Unproven while a commit is running or after it failed. Only a confirmed
-// commit proves the client again, so an unproven one is never passed on.
+// Unproven until accounting COMMIT succeeds; never hand off an unproven client.
 pub(super) struct BillingCheckout {
     client: Option<deadpool_postgres::Client>,
     proven: bool,
@@ -932,7 +920,6 @@ impl BillingCheckout {
         })
     }
 
-    // The journal and the accounting transaction share one client in turn.
     fn begin(&mut self) -> Result<&mut deadpool_postgres::Client, CommitError> {
         self.proven = false;
         self.client.as_mut().ok_or_else(|| {
@@ -940,17 +927,13 @@ impl BillingCheckout {
         })
     }
 
-    /// After a cancelled commit PG may still be busy with it. Close the
-    /// connection instead of handing it to the next borrower.
+    /// Close cancelled-commit connection instead of returning a busy client to pool.
     pub(super) fn discard(self) {
         if let Some(client) = self.client {
             crate::db::abandon(client);
         }
     }
 
-    /// Read the committed keys on the client which committed them, then hand
-    /// it on. A second pool queue here would delay overlay retirement and send
-    /// more authentications through PG while the pool is already busy.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn refresh(
         self,
@@ -975,7 +958,6 @@ impl BillingCheckout {
             return applied;
         };
         if client.is_closed() && !applied.refresh_failed_ids.is_empty() {
-            // The bill is durable. Only this read is repeated elsewhere.
             drop(client);
             return refresh_api_keys_pg_with_schema(pool, key_ids, full_schema).await;
         }
@@ -984,7 +966,6 @@ impl BillingCheckout {
         applied
     }
 
-    /// Offer the client to a same-key waiter, or return it to the pool.
     pub(super) fn release(mut self) {
         if !self.proven {
             return;
@@ -995,23 +976,12 @@ impl BillingCheckout {
     }
 }
 
-/// Why nothing of a batch was charged.
 #[derive(Debug)]
 pub(super) enum CommitError {
-    /// PG named a data or constraint problem and rolled back. One operation
-    /// may be the cause for all of them, so the batch can be halved.
     Refused(StoreError),
-    /// A lock or statement timeout, rolled back. Somebody else holds a key, so
-    /// halving helps only between keys.
     Busy(StoreError),
-    /// These operations, or their stored evidence, can never be charged as they
-    /// are. The rest of the batch is fine without them.
     Invalid(Vec<String>),
-    /// Any other error PG named, with its SQLSTATE, and rolled back. It may pass
-    /// by itself. If it stays the same, treat it as `Refused`.
     Reported(String, StoreError),
-    /// No connection, a deadlock, an unknown COMMIT, or a server which is
-    /// closing or out of resources. No operation is at fault: repeat the same ids.
     Retry(StoreError),
 }
 
@@ -1025,8 +995,6 @@ impl From<tokio_postgres::Error> for CommitError {
         match (code.as_str(), code.get(..2).unwrap_or_default()) {
             ("55P03" | "57014", _) => Self::Busy(err),
             (_, "22" | "23") => Self::Refused(err),
-            // The server, its schema or the session is at fault, never one operation.
-            // 25 has the read-only server after a failover and transaction timeouts.
             (_, "08" | "0A" | "25" | "26" | "40" | "42" | "53" | "57" | "58") => Self::Retry(err),
             _ => Self::Reported(code, err),
         }
@@ -1050,11 +1018,9 @@ impl From<CommitError> for StoreError {
 #[derive(Debug, Default)]
 pub(super) struct Committed {
     pub(super) keys: Vec<String>,
-    /// Reserved operations with neither a usable hold nor a ledger entry.
     pub(super) unresolved: Vec<String>,
 }
 
-/// Checked before an operation may share a batch, and again on stored evidence.
 pub(super) fn valid_operation(op: &str, delta: &AccumulatedBillingDelta) -> bool {
     !delta.key_id.is_empty()
         && !delta.key_id.contains('\0')
@@ -1063,9 +1029,7 @@ pub(super) fn valid_operation(op: &str, delta: &AccumulatedBillingDelta) -> bool
         && (!op.starts_with("req:") || (delta.requests == 1 && delta.quota_requests_used == 1))
 }
 
-/// Commit terminal evidence on its own and return every operation whose hold
-/// carries evidence. A failed accounting transaction must not erase its own
-/// replay source, and concurrent replays cannot replace it.
+/// Commit terminal evidence separately so failed accounting never erases its replay source.
 pub(super) async fn journal_billing_ops_pg(
     ops: &[(String, AccumulatedBillingDelta)],
     checkout: &mut BillingCheckout,
@@ -1103,7 +1067,7 @@ pub(super) async fn journal_billing_ops_pg(
          SET LOCAL statement_timeout='3s'",
     );
     let write = async {
-        // Holds are always locked in op_id order, here and in the accounting.
+        // Always lock holds in op_id order across journal and accounting.
         let stmt = journal
             .prepare_cached(
                 "WITH due AS MATERIALIZED (
@@ -1119,8 +1083,6 @@ pub(super) async fn journal_billing_ops_pg(
             )
             .await?;
         let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
-        // Only a complete set of newly journaled pairs proves the whole batch.
-        // Await the write first: a lock timeout must never queue another command.
         let updated = journal.query(&stmt, params).await?;
         if updated.len() == reserved.len()
             && updated.iter().all(|row| {
@@ -1132,7 +1094,6 @@ pub(super) async fn journal_billing_ops_pg(
         {
             return Ok(updated);
         }
-        // Evidence from an earlier attempt with an unknown COMMIT counts too.
         let recorded = journal
             .prepare_cached(
                 "SELECT h.op_id FROM request_quota_holds h
@@ -1150,8 +1111,6 @@ pub(super) async fn journal_billing_ops_pg(
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
-/// Consume the journaled holds, write the ledger and debit the keys in one
-/// transaction. [`journal_billing_ops_pg`] must have committed before.
 pub(super) async fn commit_billing_ops_pg(
     pool: &deadpool_postgres::Pool,
     ops: &[(String, AccumulatedBillingDelta)],
@@ -1160,8 +1119,7 @@ pub(super) async fn commit_billing_ops_pg(
     table_ready: &AtomicBool,
     checkout: Option<&mut BillingCheckout>,
 ) -> Result<Committed, CommitError> {
-    // Deduplicate by op_id in sorted order so each op_id appears at most once in `incoming`
-    // and `billing_applied_ops` row locks are acquired deterministically.
+    // Sort/dedup op_ids so `billing_applied_ops` row locks acquire deterministically.
     let mut deduped: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
     for (op_id, entry) in ops {
         if entry.is_empty() {
@@ -1175,9 +1133,7 @@ pub(super) async fn commit_billing_ops_pg(
         return Ok(Committed::default());
     }
 
-    // A release racing settlement must have one winner. Consume only the exact
-    // (op, key) pairs still held, in the same transaction as the op ledger,
-    // usage counters and money. A replay after release cannot debit the key.
+    // Consume holds and debit ledger/keys in one tx so replay after release cannot double-charge.
     let (reserved_ops, reserved_keys): (Vec<String>, Vec<String>) = deduped
         .iter()
         .filter(|(op, _)| op.starts_with("req:"))
@@ -1200,17 +1156,14 @@ pub(super) async fn commit_billing_ops_pg(
 
     tracing::debug!(target:"gateway_dispatch::settlement_pool", wait_us=waited.as_micros() as u64, size=deduped.len());
     let tx = client.transaction().await?;
-    // One locked key must not hold up a whole batch for long.
     let setup = tx.batch_execute(if strong_commit || !reserved_ops.is_empty() {
         "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s';
          SET LOCAL statement_timeout='3s'"
     } else {
         "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='3s'"
     });
-    // Prepare the accounting statements before locking any terminal rows.
-    // Keep the journal's separate synchronous commit as the replay boundary.
     let prepare = tx.prepare_cached(APPLY_BILLING_OPS_PG_SQL);
-    // The accounting UPDATE itself guarantees no lock order.
+    // Lock api_keys in id order before accounting UPDATE (which guarantees no lock order).
     let lock = tx.prepare_cached(
         "SELECT 1 FROM api_keys WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
     );
@@ -1251,13 +1204,9 @@ pub(super) async fn commit_billing_ops_pg(
         }
     }
     if !invalid.is_empty() {
-        // Rolls back. The bad evidence stays with its hold for inspection.
         return Err(CommitError::Invalid(invalid));
     }
     if accepted.len() < reserved_ops.len() {
-        // Another settlement deletes the hold and writes the ledger in one
-        // commit. The DELETE above waited for it, so this later snapshot
-        // tells a duplicate from an operation which was never charged.
         let stmt = tx
             .prepare_cached(
                 "SELECT a.op_id FROM billing_applied_ops a
@@ -1321,7 +1270,6 @@ pub(super) async fn commit_billing_ops_pg(
         &last_used_ats,
     ];
 
-    // Only send the accounting statement once every key lock succeeded.
     let started = std::time::Instant::now();
     let keys: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids];
     tx.query(&lock, keys).await?;
@@ -1338,15 +1286,13 @@ pub(super) async fn commit_billing_ops_pg(
             .collect()
     };
     if !unpaid.is_empty() {
-        // Rolls back. A consumed hold without a debit would lose the charge.
+        // Roll back: a consumed hold without a debit would lose the charge.
         tracing::error!(?unpaid, "consumed holds did not debit their keys");
         return Err(CommitError::Invalid(unpaid));
     }
     tx.commit().await?;
     tracing::debug!(target:"gateway_dispatch::settlement_pg", update_us=(updated-started).as_micros() as u64,commit_us=updated.elapsed().as_micros() as u64);
 
-    // Only a confirmed accounting commit may service the key refresh and a
-    // same-key waiter. An ambiguous commit or the journal alone never does.
     checkout.proven = true;
     Ok(Committed {
         keys: debited,
@@ -1382,8 +1328,6 @@ pub(super) async fn refresh_api_keys_pg_with_schema(
     }
 }
 
-/// Begins or ends the transaction which carries the limit for PG. COMMIT also
-/// ends a transaction which has failed.
 async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreError> {
     client
         .batch_execute(sql)
@@ -1391,10 +1335,7 @@ async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreE
         .map_err(|e| StoreError::Database(e.to_string()))
 }
 
-/// One limit for all keys. After it, or after a panic, the client is closed and
-/// not returned: the pool would hand on its open transaction.
-/// Keys which were read in time still count: a key without a known hash makes
-/// the caller drop the cached records of every key.
+/// Close client on timeout/panic instead of returning an open transaction to the pool.
 async fn refresh_with_client(
     client: deadpool_postgres::Client,
     key_ids: &[String],
@@ -1422,11 +1363,9 @@ async fn refresh_with_client(
                 }
                 run(open, &begin).await
             };
-            // Sent together, so the limit costs no round trip of its own.
             let load = load_api_key_pg_with_client_schema(open, id, true, full_schema);
             let read = tokio::try_join!(biased; limit, load);
             if read.is_err() {
-                // PG refuses everything else in a failed transaction.
                 run(open, "COMMIT").await?;
             }
             read.map(|((), record)| record)
@@ -1458,7 +1397,6 @@ async fn refresh_with_client(
     if begun && let Some(open) = client.as_deref() {
         let ended = tokio::time::timeout_at(deadline, run(open, "COMMIT")).await;
         if !matches!(ended, Ok(Ok(()))) {
-            // Every key is read. Only the connection is in doubt.
             drop(client.take());
         }
     }
