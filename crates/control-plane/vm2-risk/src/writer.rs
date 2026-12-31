@@ -389,8 +389,29 @@ impl RiskWriter {
     /// Subscribe the index to invalidations from peer processes (NOTIFY): a risk prefix from a
     /// peer reloads that table. Local invalidations are ignored (the lane already patched it).
     pub fn listen_for_peers(&self) {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        const DEV: u8 = 1 << 0;
+        const GUARD: u8 = 1 << 1;
+        const SESS: u8 = 1 << 2;
+        const COOL: u8 = 1 << 3;
+        const ALL: u8 = DEV | GUARD | SESS | COOL;
+
+        struct RunningGuard {
+            running: Arc<AtomicBool>,
+            active: bool,
+        }
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    self.running.store(false, Ordering::Release);
+                }
+            }
+        }
+
         let ctx = self.ctx.clone();
         let handle = tokio::runtime::Handle::try_current().ok();
+        let pending = Arc::new(AtomicU8::new(0));
+        let running = Arc::new(AtomicBool::new(false));
         self.ctx
             .store
             .cache()
@@ -407,40 +428,71 @@ impl RiskWriter {
                         .iter()
                         .any(|x| p.starts_with(x.as_str()) || x.starts_with(p))
                 };
-                let (dev, guard, sess, cool) = (
-                    hit(RISK_BANS_DEVICE_PREFIX),
-                    hit(RISK_GUARDS_PREFIX),
-                    hit(RISK_BANS_SESSION_PREFIX),
-                    hit(RISK_COOLDOWNS_PREFIX),
-                );
-                if !(dev || guard || sess || cool) {
+                let mut bits = 0u8;
+                if hit(RISK_BANS_DEVICE_PREFIX) {
+                    bits |= DEV;
+                }
+                if hit(RISK_GUARDS_PREFIX) {
+                    bits |= GUARD;
+                }
+                if hit(RISK_BANS_SESSION_PREFIX) {
+                    bits |= SESS;
+                }
+                if hit(RISK_COOLDOWNS_PREFIX) {
+                    bits |= COOL;
+                }
+                if bits == 0 {
+                    return;
+                }
+                pending.fetch_or(bits, Ordering::AcqRel);
+                if running.swap(true, Ordering::AcqRel) {
                     return;
                 }
                 let c = ctx.clone();
+                let pending = Arc::clone(&pending);
+                let running = Arc::clone(&running);
                 handle.spawn(async move {
-                    let r = async {
-                        if dev && guard && sess && cool {
-                            // A full reload (reconnect purge) is a load: it also ends a pending
-                            // start-up retry (`index::load_until_ready`).
-                            return c.index.load(&c.store).await;
+                    let mut guard = RunningGuard {
+                        running: Arc::clone(&running),
+                        active: true,
+                    };
+                    loop {
+                        let work = pending.swap(0, Ordering::AcqRel);
+                        if work == 0 {
+                            guard.active = false;
+                            running.store(false, Ordering::Release);
+                            if pending.load(Ordering::Acquire) != 0
+                                && !running.swap(true, Ordering::AcqRel)
+                            {
+                                guard.active = true;
+                                continue;
+                            }
+                            return;
                         }
-                        if dev {
-                            c.index.reload_devices(&c.store).await?;
+                        let r = async {
+                            if work == ALL {
+                                // A full reload (reconnect purge) is a load: it also ends a pending
+                                // start-up retry (`index::load_until_ready`).
+                                return c.index.load(&c.store).await;
+                            }
+                            if work & DEV != 0 {
+                                c.index.reload_devices(&c.store).await?;
+                            }
+                            if work & GUARD != 0 {
+                                c.index.reload_guards(&c.store).await?;
+                            }
+                            if work & SESS != 0 {
+                                c.index.reload_sessions(&c.store).await?;
+                            }
+                            if work & COOL != 0 {
+                                c.index.reload_cooldowns(&c.store).await?;
+                            }
+                            Ok::<(), StoreError>(())
                         }
-                        if guard {
-                            c.index.reload_guards(&c.store).await?;
+                        .await;
+                        if let Err(e) = r {
+                            tracing::warn!(error = %e, "risk index: peer reload failed");
                         }
-                        if sess {
-                            c.index.reload_sessions(&c.store).await?;
-                        }
-                        if cool {
-                            c.index.reload_cooldowns(&c.store).await?;
-                        }
-                        Ok::<(), StoreError>(())
-                    }
-                    .await;
-                    if let Err(e) = r {
-                        tracing::warn!(error = %e, "risk index: peer reload failed");
                     }
                 });
             });

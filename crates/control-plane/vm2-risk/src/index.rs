@@ -284,6 +284,7 @@ pub struct RiskIndex {
     sessions: RwLock<HashMap<String, SessionBlockRecord>>,
     cooldowns: RwLock<HashMap<String, CooldownRecord>>,
     guards: RwLock<Guards>,
+    reload_lock: tokio::sync::Mutex<()>,
     /// Every table loaded in full at least once ([`Self::load`]).
     loaded: std::sync::atomic::AtomicBool,
 }
@@ -392,6 +393,7 @@ impl RiskIndex {
     }
 
     pub async fn reload_devices(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
+        let _guard = self.reload_lock.lock().await;
         let c = store.get_conn().await?;
         let rows = c
             .query("SELECT * FROM refusal_device_blocks", &[])
@@ -416,6 +418,7 @@ impl RiskIndex {
     }
 
     pub async fn reload_sessions(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
+        let _guard = self.reload_lock.lock().await;
         let c = store.get_conn().await?;
         let rows = c
             .query("SELECT * FROM refusal_session_blocks", &[])
@@ -432,6 +435,7 @@ impl RiskIndex {
     }
 
     pub async fn reload_cooldowns(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
+        let _guard = self.reload_lock.lock().await;
         let c = store.get_conn().await?;
         let rows = c
             .query("SELECT * FROM policy_device_cooldowns", &[])
@@ -449,6 +453,7 @@ impl RiskIndex {
 
     /// The Node snapshot query: rows not yet expired at `now`, in table order.
     pub async fn reload_guards(&self, store: &Vm2RiskStore) -> Vm2Result<()> {
+        let _guard = self.reload_lock.lock().await;
         let now = store.now_ms();
         let c = store.get_conn().await?;
         let rows = c

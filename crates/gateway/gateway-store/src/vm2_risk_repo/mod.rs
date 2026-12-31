@@ -91,6 +91,7 @@ struct Vm2RiskStoreInner {
     pool_policies: RwLock<HashMap<String, Option<String>>>,
     pool_policies_loaded: AtomicBool,
     pool_policy_missing_col_warned: AtomicBool,
+    pool_policies_refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl Vm2RiskStore {
@@ -103,6 +104,7 @@ impl Vm2RiskStore {
                 pool_policies: RwLock::new(HashMap::new()),
                 pool_policies_loaded: AtomicBool::new(false),
                 pool_policy_missing_col_warned: AtomicBool::new(false),
+                pool_policies_refresh_lock: tokio::sync::Mutex::new(()),
             }),
         };
 
@@ -177,16 +179,26 @@ impl Vm2RiskStore {
     }
 
     pub async fn refresh_pool_client_policies(&self) -> Vm2Result<usize> {
-        let conn = self.get_conn().await?;
-        let res = conn
-            .query(
-                "SELECT COALESCE(sp.id, vp.id) AS id,
-                        COALESCE(sp.claude_client_policy, vp.claude_client_policy) AS claude_client_policy
-                 FROM scheduler_pools sp
-                 FULL OUTER JOIN vm_pools vp ON vp.id = sp.id",
-                &[],
-            )
-            .await;
+        let _refresh_guard = self.inner.pool_policies_refresh_lock.lock().await;
+        let conn = crate::db::InUse::new(self.get_conn().await?);
+        let query = conn.query(
+            "SELECT COALESCE(sp.id, vp.id) AS id,
+                    COALESCE(sp.claude_client_policy, vp.claude_client_policy) AS claude_client_policy
+             FROM scheduler_pools sp
+             FULL OUTER JOIN vm_pools vp ON vp.id = sp.id",
+            &[],
+        );
+        let res = match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, query).await {
+            Ok(res) => {
+                let _ = conn.release();
+                res
+            }
+            Err(_) => {
+                return Err(StoreError::Timeout(
+                    "refresh_pool_client_policies timed out".to_owned(),
+                ));
+            }
+        };
         match res {
             Ok(rows) => {
                 let mut map = HashMap::with_capacity(rows.len());
@@ -256,5 +268,142 @@ impl Vm2RiskStore {
 
     pub fn jev_usage(&self) -> jev_usage::JevUsageRepo {
         jev_usage::JevUsageRepo::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::GatewayCacheConfig;
+    use crate::db::test_pg::IsolatedPgSchema;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn v2_p6_pool_policy_concurrent_refresh_does_not_overwrite_with_stale() {
+        let Some(pg) = IsolatedPgSchema::open("risk_pol_race", 4).await else {
+            return;
+        };
+        let admin = pg.pool.get().await.unwrap();
+        admin
+            .batch_execute(
+                r#"
+                CREATE TABLE scheduler_pools (
+                    id TEXT PRIMARY KEY,
+                    claude_client_policy TEXT
+                );
+                CREATE TABLE vm_pools (
+                    id TEXT PRIMARY KEY,
+                    claude_client_policy TEXT
+                );
+                INSERT INTO scheduler_pools (id, claude_client_policy)
+                VALUES ('p1', 'old_policy');
+                "#,
+            )
+            .await
+            .unwrap();
+
+        let mut relay_url = url::Url::parse(&pg.url).unwrap();
+        let target = (
+            relay_url.host_str().unwrap().to_owned(),
+            relay_url.port().unwrap_or(5432),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = listener.local_addr().unwrap().port();
+        relay_url.set_host(Some("127.0.0.1")).unwrap();
+        relay_url.set_port(Some(relay_port)).unwrap();
+        relay_url
+            .query_pairs_mut()
+            .append_pair("sslmode", "disable");
+
+        let held_once = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let relay_task = tokio::spawn({
+            let held_once = Arc::clone(&held_once);
+            let held = Arc::clone(&held);
+            let release = Arc::clone(&release);
+            async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    let target = target.clone();
+                    let held_once = Arc::clone(&held_once);
+                    let held = Arc::clone(&held);
+                    let release = Arc::clone(&release);
+                    tokio::spawn(async move {
+                        let Ok(mut server) = TcpStream::connect(target).await else {
+                            return;
+                        };
+                        let (mut cr, mut cw) = client.split();
+                        let (mut sr, mut sw) = server.split();
+                        let c2s = tokio::io::copy(&mut cr, &mut sw);
+                        let s2c = async {
+                            let mut buf = [0u8; 8192];
+                            while let Ok(n) = sr.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                let chunk = &buf[..n];
+                                if chunk.windows(10).any(|w| w == b"old_policy")
+                                    && !held_once.swap(true, Ordering::AcqRel)
+                                {
+                                    held.notify_one();
+                                    release.notified().await;
+                                }
+                                if cw.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let _ = tokio::join!(c2s, s2c);
+                    });
+                }
+            }
+        });
+
+        let relay_pool = crate::db::build_pg_pool(relay_url.as_str(), 4).unwrap();
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = Vm2RiskStore::new(StoreDatabase::Postgres(relay_pool), cache);
+
+        let store_r1 = store.clone();
+        let refresh1 = tokio::spawn(async move { store_r1.refresh_pool_client_policies().await });
+        tokio::time::timeout(Duration::from_secs(5), held.notified())
+            .await
+            .expect("refresh1 did not receive old_policy from PG");
+
+        admin
+            .execute(
+                "UPDATE scheduler_pools SET claude_client_policy = 'new_policy' WHERE id = 'p1'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let store_r2 = store.clone();
+        let mut refresh2 =
+            tokio::spawn(async move { store_r2.refresh_pool_client_policies().await });
+        let r2_done = tokio::time::timeout(Duration::from_millis(200), &mut refresh2).await;
+
+        release.notify_one();
+        refresh1.await.unwrap().unwrap();
+        match r2_done {
+            Ok(res) => {
+                res.unwrap().unwrap();
+            }
+            Err(_) => {
+                refresh2.await.unwrap().unwrap();
+            }
+        }
+
+        assert_eq!(
+            store.pool_claude_client_policy("p1").as_deref(),
+            Some("new_policy"),
+            "stale concurrent refresh must not overwrite newer pool policy"
+        );
+
+        relay_task.abort();
+        drop(admin);
+        pg.cleanup().await;
     }
 }
