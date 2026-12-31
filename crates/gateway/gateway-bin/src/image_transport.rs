@@ -221,6 +221,11 @@ impl AsyncRead for GatewaySocket {
 }
 
 impl GatewaySocket {
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &GatewayConnection {
+        &self.connection
+    }
+
     fn check_peer(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if let Some(timer) = &mut self.recheck
             && timer.as_mut().poll(cx).is_pending()

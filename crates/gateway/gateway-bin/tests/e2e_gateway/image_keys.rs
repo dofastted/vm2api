@@ -2501,6 +2501,20 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         }
         let usage = json!({"input_tokens":10,"output_tokens":100,"input_tokens_details":{"text_tokens":10,"image_tokens":0},"output_tokens_details":{"image_tokens":100}});
         if body["stream"] == true && prompt != "wrong model" {
+            if matches!(prompt, "usage" | "usage then null") {
+                let frame =
+                    json!({"type":"image_generation.completed","b64_json":PNG,"usage":usage});
+                let tail = if prompt == "usage then null" {
+                    "data: {\"type\":\"image_generation.in_progress\",\"usage\":null}\n\n"
+                } else {
+                    ""
+                };
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {frame}\n\n{tail}data: [DONE]\n\n"),
+                )
+                    .into_response();
+            }
             if prompt == "empty stream" {
                 return ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
                     .into_response();
@@ -2899,6 +2913,26 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
         assert_eq!(log["delivered_images"], u32::from(stream));
         assert_eq!(log["charged_requests"], u32::from(stream));
         assert_eq!(log["actual_usd"], expected);
+    }
+    for prompt in ["usage", "usage then null"] {
+        let before = used().await;
+        let response = request(json!({"model":gpt,"prompt":prompt,"stream":true}))
+            .send()
+            .await
+            .unwrap();
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        let log = wait_log(&id).await;
+        assert_eq!(status, 200, "{prompt} {body} {log}");
+        assert!(body.contains("image_generation.completed"));
+        assert_eq!(log["delivered_images"], 1);
+        assert_eq!(log["charged_requests"], 1);
+        assert_eq!(log["actual_usd"], 0.00305);
+        assert_eq!(((used().await - before) * 1e8).round(), 305_000.0);
     }
     db.batch_execute("UPDATE api_keys SET quota=quota_used+0.001 WHERE id='images'")
         .await

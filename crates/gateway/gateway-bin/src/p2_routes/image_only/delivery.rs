@@ -404,7 +404,7 @@ impl ImageEvents {
             return Err(reject("event_name_mismatch"));
         }
         self.record_event(kind);
-        if let Some(usage) = v.get("usage") {
+        if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
             self.usage = Some(usage.clone());
         }
         if matches!(kind, "image_generation.completed" | "image_edit.completed") {
@@ -490,11 +490,15 @@ impl EventReader {
         for frame in frames {
             self.events
                 .push(&frame, bill.quote.model, bill.quote.requested_n)?;
-            bill.usage = self
+            if let Some(usage) = self
                 .events
                 .usage
+                .take()
                 .as_ref()
-                .and_then(gateway_upstream::ImageTokens::openai);
+                .and_then(gateway_upstream::ImageTokens::openai)
+            {
+                bill.usage = Some(usage);
+            }
         }
         if eof && self.events.slots.is_empty() {
             return Err("eof_without_image".into());
