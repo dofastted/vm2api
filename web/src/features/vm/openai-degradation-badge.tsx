@@ -11,6 +11,7 @@ import {
   DEGRADATION_LABEL,
   DEGRADATION_TONE,
   RESTRICTED_CLEARED_TEXT,
+  activeRecoveryWarmup,
   degradationKey,
 } from './openai-degradation-state'
 import { degradationTooltip } from './openai-degradation-tooltip'
@@ -37,6 +38,7 @@ export function OpenAiDegradationBadge({
     threshold != null &&
     (count > 0 || key === 'restricted' || key === 'degraded')
   const restrictedCleared = key === 'restricted' && count === 0
+  const warmup = activeRecoveryWarmup(deg)
 
   return (
     <>
@@ -84,6 +86,20 @@ export function OpenAiDegradationBadge({
         >
           <ImageIcon className='size-3' aria-hidden='true' />
           生图可用
+        </span>
+      ) : null}
+      {warmup ? (
+        <span
+          data-openai-recovery-warmup='true'
+          title={`恢复预热中（并发 ${warmup.maxConcurrency}，剩余 ${warmup.remainingLabel}），到期自动恢复原并发`}
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 font-medium whitespace-nowrap text-sky-800 tabular-nums dark:text-sky-300',
+            compact
+              ? 'px-1.5 py-0 text-[10.5px] leading-[1.5]'
+              : 'px-2 py-0.5 text-[11px]'
+          )}
+        >
+          预热限 {warmup.maxConcurrency} 并发 · 剩 {warmup.remainingLabel}
         </span>
       ) : null}
       {restrictedCleared && !compact ? (

@@ -194,9 +194,11 @@ pub(crate) async fn retract_upstream_marker(
     let tx = conn.transaction().await.map_err(map_pg_err)?;
     tx.execute(LOCK_SQL, &[&id]).await.map_err(map_pg_err)?;
     let Some(current) = get_raw(&tx, id).await? else {
+        tx.rollback().await.map_err(map_pg_err)?;
         return Ok(false);
     };
     if !current.entries().iter().any(|e| receipt.is_own_marker(e)) {
+        tx.rollback().await.map_err(map_pg_err)?;
         return Ok(false);
     }
     let restored = if same_penalty(&current, &receipt.written) {
