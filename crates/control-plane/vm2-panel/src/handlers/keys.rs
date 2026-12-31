@@ -18,7 +18,7 @@ use http::{HeaderValue, StatusCode, header};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite};
+use vm2_store::repos::api_keys::{ApiKeyRecord, ImageWrite, KeyScopePhase};
 
 pub mod image;
 mod resources;
@@ -1895,24 +1895,6 @@ async fn apply_update(
             set(&mut rec, "expires_at", json!(iso));
         }
     }
-    if p("reset_quota") == Some(&Value::Bool(true)) {
-        set(&mut rec, "quota_requests_used", json!(0));
-        set(&mut rec, "quota_used", json!(0));
-    }
-    let n = |rec: &Map<String, Value>, k: &str| -> f64 {
-        match rec.get(k) {
-            None | Some(Value::Null) => 0.0,
-            v => to_number(v),
-        }
-    };
-    if rec.get("status") == Some(&json!("quota_exhausted")) {
-        let usd_cap = n(&rec, "quota") > 0.0 && n(&rec, "quota_used") >= n(&rec, "quota");
-        let req_cap = to_number(rec.get("quota_requests")) > 0.0
-            && n(&rec, "quota_requests_used") >= to_number(rec.get("quota_requests"));
-        if !usd_cap && !req_cap {
-            set(&mut rec, "status", json!("active"));
-        }
-    }
     if current["key_mode"] == "image_only" {
         let record = coerce_record(&Value::Object(rec))?;
         let updated = data
@@ -2041,13 +2023,19 @@ async fn update_key(
         }
         snapshot_data = data.clone();
         snapshot_data.store = data.store.with_key_edit_snapshot(key, ids.clone());
-        (&snapshot_data, current, Some(ids))
+        (&snapshot_data, current, ids)
     } else {
+        // Read before the row, so that a later change to either is noticed under the lock.
+        let pools = data.store.scheduler_pools().list_bindings_by_key(&id).await;
+        let Ok(pools) = pools else {
+            return crate::response::internal_error();
+        };
         let current = match owned(data, &auth, &id).await {
             Ok(r) => r,
             Err(r) => return *r,
         };
-        (data, current, None)
+        let ids = pools.into_iter().map(|b| b.pool_id).collect();
+        (data, current, ids)
     };
     let mut body = match image::read_body(body).await {
         Ok(body) => body,
@@ -2130,7 +2118,7 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
+    match update_inner(data, &auth, admin, &id, &current, &body, bound).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2143,11 +2131,10 @@ async fn update_inner(
     id: &str,
     current: &Value,
     body: &Value,
-    bound: Option<&[String]>,
+    bound: Vec<String>,
 ) -> Result<Response, KeyError> {
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
-    let pools = data.store.scheduler_pools();
     let touches_binding = has_own(body, "pool_binding_mode")
         || has_own(body, "default_pool_id")
         || has_own(body, "allowed_pool_ids");
@@ -2171,24 +2158,9 @@ async fn update_inner(
         ]
         .iter()
         .any(|key| has_own(body, key));
-    let read_bindings;
-    let ids: &[String] = if let Some(bound) = bound {
-        bound
-    } else if (resource_edit && touches_scope) || (admin && touches_binding) {
-        read_bindings = pools
-            .list_bindings_by_key(id)
-            .await
-            .map_err(store_err)?
-            .into_iter()
-            .map(|b| b.pool_id)
-            .collect::<Vec<_>>();
-        &read_bindings
-    } else {
-        &[]
-    };
     let body = if resource_edit && touches_scope {
         prepared = body.clone();
-        resources::normalize(&mut prepared, admin, current, ids, &sched_ids, false)?;
+        resources::normalize(&mut prepared, admin, current, &bound, &sched_ids, false)?;
         &prepared
     } else {
         body
@@ -2198,7 +2170,7 @@ async fn update_inner(
             .then(|| resources::binding(body))
             .transpose()?
     } else if admin && touches_binding {
-        ks::normalize_key_pool_binding_input(body, Some(current), ids, true, &sched_exists)?
+        ks::normalize_key_pool_binding_input(body, Some(current), &bound, true, &sched_exists)?
     } else {
         None
     };
@@ -2424,6 +2396,23 @@ async fn update_inner(
             || truthy(get(current, "default_pool_id"))
             || truthy(get(current, "vm_pool_id"));
         (manual_change && bound).then(|| resources::legacy_binding(None, "legacy_scope"))
+    };
+    // The pools are written as one list. Do not undo what another edit made of it in between.
+    let mut checked;
+    let data = match &binding {
+        Some(new) if !is_delegated(auth) => {
+            let new = new.allowed_pool_ids.clone();
+            let is = |now: &[String], ids: &[String]| {
+                now.len() == ids.len() && now.iter().all(|id| ids.contains(id))
+            };
+            let guard = move |phase: KeyScopePhase, _: &ApiKeyRecord, now: &[String]| {
+                !matches!(phase, KeyScopePhase::Locked) || is(now, &bound) || is(now, &new)
+            };
+            checked = data.clone();
+            checked.store = data.store.with_key_scope_guard(std::sync::Arc::new(guard));
+            &checked
+        }
+        _ => data,
     };
     let Some(latest) = apply_update(data, current, &input, binding.as_ref()).await? else {
         return Ok(not_found());
@@ -3067,6 +3056,189 @@ mod p0_keys_cache_tests {
         .await;
         assert_eq!(cs_b2, "hit");
         assert_eq!(body_b2["keys"][0]["id"], "b-v1");
+    }
+
+    /// Every request has read the key before any of them writes it.
+    #[tokio::test]
+    async fn concurrent_edits_keep_each_change_and_reject_the_same_setting() {
+        use crate::config::{Env, PanelConfig};
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use axum::body::Body;
+        use tower::ServiceExt as _;
+
+        let Some(url) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let schema = format!("p0_keys_race_{}_{nanos}", std::process::id());
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        let pool = gateway_store::build_pg_pool(&url, 8).unwrap();
+        let db = pool.get().await.unwrap();
+        db.batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let app = crate::app::panel_app(
+            PanelStateBuilder::new(
+                PanelConfig::from_env(Env::from_pairs([("KIN_API_KEY", "sk-p0-keys-master")])),
+                Arc::new(MemorySettings::new()),
+                Arc::new(MemoryUsers::new()),
+                Arc::new(MemorySessions::new()),
+            )
+            .data(PanelData::new(store.clone(), Arc::new(NoSlots)))
+            .build(),
+        );
+        let patch = |body: Value| ("PATCH", "", body);
+        let disable = || patch(json!({"status":"disabled"}));
+        let rename = |name: &str| patch(json!({"name":name}));
+        let race = async |seed: &str, meanwhile: &str, requests: Vec<(&str, &str, Value)>| {
+            db.batch_execute(&format!(
+                "DELETE FROM api_key_pool_bindings; DELETE FROM api_keys;
+                 INSERT INTO api_keys(id,name,key,key_hash,status,quota,quota_used,updated_at)
+                 VALUES ('k','before','hmac:fixture','fixture','active',10,4,'2020-01-01');
+                 {seed}"
+            ))
+            .await
+            .unwrap();
+            let holder = pool.get().await.unwrap();
+            holder
+                .batch_execute("BEGIN; SELECT 1 FROM api_keys WHERE id='k' FOR UPDATE")
+                .await
+                .unwrap();
+            let pid = holder.query_one("SELECT pg_backend_pid()", &[]).await;
+            let pid: i32 = pid.unwrap().get(0);
+            let mut replies = Vec::new();
+            for (method, action, body) in requests {
+                let request = http::Request::builder()
+                    .method(method)
+                    .uri(format!("/api/panel/api-keys/k{action}"))
+                    .header("authorization", "Bearer sk-p0-keys-master")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                replies.push(tokio::spawn(app.clone().oneshot(request)));
+                // Queue it behind the ones before, so that they are served in this order.
+                let queued = async || {
+                    let sql = "WITH RECURSIVE queue(pid) AS (SELECT $1::int UNION
+                                 SELECT a.pid FROM pg_stat_activity a
+                                 JOIN queue q ON q.pid = ANY(pg_blocking_pids(a.pid)))
+                               SELECT count(*) - 1 FROM queue";
+                    let row = db.query_one(sql, &[&pid]).await.unwrap();
+                    row.get::<_, i64>(0) as usize
+                };
+                while !replies.last().unwrap().is_finished() && queued().await < replies.len() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            holder
+                .batch_execute(&format!("{meanwhile}; COMMIT"))
+                .await
+                .unwrap();
+            let mut results = Vec::new();
+            for reply in replies {
+                let (status, _, _, body) = read_res(reply.await.unwrap().unwrap()).await;
+                results.push((status.as_u16(), body["error"]["code"].clone()));
+            }
+            let key = store.api_keys().get_by_id("k").await.unwrap().unwrap();
+            (results, key)
+        };
+        let ok = || (200, Value::Null);
+        let conflict = || (409, json!("key_config_conflict"));
+
+        // The key stays disabled, whichever of the two is written last.
+        for requests in [
+            vec![disable(), rename("new")],
+            vec![rename("new"), disable()],
+        ] {
+            let (results, key) = race("", "", requests).await;
+            assert_eq!(results, [ok(), ok()]);
+            assert_eq!(key.name.as_deref(), Some("new"));
+            assert_eq!(key.status.as_deref(), Some("disabled"));
+        }
+        // Both change the name: the second is told, instead of undoing the first.
+        let (results, key) = race("", "", vec![rename("a"), rename("b")]).await;
+        assert_eq!(results, [ok(), conflict()]);
+        assert_eq!(key.name.as_deref(), Some("a"));
+        // Who may use the key for what is checked as a whole, and edited as a whole.
+        let requests = vec![
+            patch(json!({"group_type":"gemini"})),
+            patch(json!({"permission_tier":"tenant","owner_id":"u-b"})),
+            rename("new"),
+        ];
+        let (results, key) = race("", "", requests).await;
+        assert_eq!(results, [ok(), conflict(), ok()]);
+        assert_eq!(key.group_type.as_deref(), Some("gemini"));
+        assert_eq!(key.owner_id, None);
+        assert_eq!(key.name.as_deref(), Some("new"));
+        // So are its pools, although they are stored elsewhere.
+        db.batch_execute(
+            "INSERT INTO scheduler_pools(id,slug,name,created_at,updated_at)
+             SELECT p,p,p,'2020-01-01','2020-01-01' FROM unnest(ARRAY['a','b','c']) p",
+        )
+        .await
+        .unwrap();
+        let pools = |ids: [&str; 2]| patch(json!({"allowed_pool_ids":ids}));
+        let bound = "UPDATE api_keys SET default_pool_id='a', pool_binding_mode='strict_pool';
+                     INSERT INTO api_key_pool_bindings(api_key_id,pool_id,is_default,created_at)
+                     VALUES ('k','a',1,'2020-01-01')";
+        let requests = vec![pools(["a", "b"]), pools(["a", "c"]), rename("new")];
+        let (results, key) = race(bound, "", requests).await;
+        assert_eq!(results, [ok(), conflict(), ok()]);
+        assert_eq!(key.name.as_deref(), Some("new"));
+        let kept = store.scheduler_pools().list_bindings_by_key("k").await;
+        let kept: Vec<_> = kept.unwrap().into_iter().map(|b| b.pool_id).collect();
+        assert_eq!(kept, ["a", "b"]);
+        // Raising the limit frees an exhausted key, but not one disabled at the same time.
+        let raise = || patch(json!({"quota_usd":100}));
+        let exhausted = "UPDATE api_keys SET status='quota_exhausted', quota_used=12";
+        let (results, key) = race(exhausted, "", vec![disable(), raise()]).await;
+        assert_eq!(results, [ok(), ok()]);
+        assert_eq!(key.status.as_deref(), Some("disabled"));
+        assert_eq!(key.quota, Some(100.0));
+        // A settlement in between exhausts the key. It must not refuse the edit nor lose usage.
+        let settle = "UPDATE api_keys SET status='quota_exhausted', quota_used=12, requests=1,
+                      updated_at='2999-01-01'";
+        let reset = || ("POST", "/reset-quota", json!({}));
+        for (request, status, used) in [
+            (disable(), "disabled", 12.0),
+            (rename("new"), "quota_exhausted", 12.0),
+            (raise(), "active", 12.0),
+            (reset(), "active", 0.0),
+        ] {
+            let (results, key) = race("", settle, vec![request]).await;
+            assert_eq!(results, [ok()], "{status}");
+            assert_eq!(key.status.as_deref(), Some(status));
+            assert_eq!(key.quota_used, Some(used), "{status}");
+            assert_eq!(key.requests, Some(1));
+            assert_eq!(key.updated_at.as_deref(), Some("2999-01-01"));
+        }
+        db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
