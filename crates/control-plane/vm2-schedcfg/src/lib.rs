@@ -526,6 +526,8 @@ pub struct TopologyInput {
     /// Slots awaiting recovery, mapped to the independent admission restriction bit.
     /// An unavailable schema must not clear either live decision.
     pub openai_degraded: Option<std::collections::HashMap<String, bool>>,
+    pub openai_recovery_warmup:
+        Option<std::collections::HashMap<String, scheduler_proto::RecoveryWarmupTelemetry>>,
     /// The config version to stamp.
     pub config_version: u64,
     /// `Date.now()`.

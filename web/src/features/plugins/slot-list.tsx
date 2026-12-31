@@ -23,6 +23,7 @@ import {
   DEGRADATION_EN,
   DEGRADATION_LABEL,
   DEGRADATION_TONE,
+  activeRecoveryWarmup,
   degradationKey,
 } from '@/features/vm/openai-degradation-state'
 import {
@@ -81,9 +82,18 @@ function StatusPill({ slot }: { slot: PluginSlotState }) {
 }
 
 /** 降智信号 x/阈值，受限时加「生图可用」。 */
-function Signals({ slot, max }: { slot: PluginSlotState; max: number }) {
+function Signals({
+  slot,
+  max,
+  now,
+}: {
+  slot: PluginSlotState
+  max: number
+  now: number
+}) {
   const count = slot.consecutive_degraded
   const label = `降智信号 ${count}/${max}`
+  const warmup = activeRecoveryWarmup(slot, now)
   return (
     <>
       <div className='w-[5.5rem] space-y-1' data-slot='signal-progress'>
@@ -105,6 +115,18 @@ function Signals({ slot, max }: { slot: PluginSlotState; max: number }) {
           />
         ) : null}
       </div>
+      {warmup ? (
+        <span
+          data-slot-recovery-warmup='true'
+          className={cn(
+            NOTE,
+            'block font-medium text-sky-700 tabular-nums dark:text-sky-300'
+          )}
+        >
+          恢复预热中（并发 {warmup.maxConcurrency}，剩余 {warmup.remainingLabel}
+          ）
+        </span>
+      ) : null}
       {slot.restricted && slot.image_key_available === true ? (
         <span
           data-slot-image-key='true'
@@ -255,7 +277,7 @@ function SlotRow({
 
         <div className='hidden space-y-1 @4xl/slots:block' data-cell='verdict'>
           <StatusPill slot={slot} />
-          <Signals slot={slot} max={max} />
+          <Signals slot={slot} max={max} now={p.now} />
         </div>
 
         <Evidence vmId={id} probe={probe} />
@@ -294,7 +316,7 @@ function SlotRow({
         </div>
 
         <div className='flex items-end gap-4 @4xl/slots:hidden'>
-          <Signals slot={slot} max={max} />
+          <Signals slot={slot} max={max} now={p.now} />
         </div>
         <div
           className='flex gap-1.5 @4xl/slots:flex-col @4xl/slots:gap-0.5'

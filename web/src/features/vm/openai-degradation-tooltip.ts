@@ -4,6 +4,7 @@ import {
   DEGRADATION_EN,
   DEGRADATION_LABEL,
   RESTRICTED_CLEARED_TEXT,
+  activeRecoveryWarmup,
   degradationKey,
 } from './openai-degradation-state'
 
@@ -74,6 +75,12 @@ export function degradationTooltip(
     lines.push('常规密钥暂停调度，同轮通过音频和答题后自动解除，也可手动恢复')
     lines.push(
       deg.image_key_available === true ? '生图专属密钥仍可用' : '生图可用性未知'
+    )
+  }
+  const warmup = activeRecoveryWarmup(deg, now)
+  if (warmup) {
+    lines.push(
+      `恢复预热中：临时并发上限 ${warmup.maxConcurrency}，剩余 ${warmup.remainingLabel}（不改写槽位并发）`
     )
   }
   if (deg.scheduled_eligible === false) {

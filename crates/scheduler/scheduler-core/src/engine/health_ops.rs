@@ -892,6 +892,14 @@ impl SchedulerEngine {
         }
         for nk in &due {
             self.resolve_transient_ban(nk, now);
+            if let Some(rt) = self.nodes.get(nk) {
+                let mut st = rt.inner.lock();
+                if st.recovery_warmup_until_ms > 0 && st.recovery_warmup_until_ms <= now {
+                    st.recovery_warmup_max_concurrency = None;
+                    st.recovery_warmup_until_ms = 0;
+                    st.sync_fast(&rt.fast);
+                }
+            }
             self.try_handoff_for_node(nk);
             self.schedule_node_wakeup_if_needed(nk, now);
         }
