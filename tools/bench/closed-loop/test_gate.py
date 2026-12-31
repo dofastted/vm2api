@@ -9,12 +9,27 @@ from unittest.mock import Mock, patch
 import cases
 import faults
 import gate
+import impact
 import lab
 import run
 from gate import check_state, client_checks, compare, decode
 
 
 class GateTests(unittest.TestCase):
+    def test_lease_observations_are_ordered_by_redis_time_across_boards(self):
+        delayed = [
+            (mode, {"case": "lease", "clock": {"now": start, "oldest": start, "key_ms": 359000}})
+            for mode, start in (("local", 1000), ("redis", 1005))
+        ]
+        plan = impact.ttl_schedule(delayed)
+        self.assertEqual(
+            [(mode, phase) for _, mode, _, phase in plan],
+            [("local", "before-lease"), ("redis", "before-lease"), ("local", "after-lease"), ("redis", "after-lease")],
+        )
+        self.assertTrue(
+            all(at + 4 < row["clock"]["oldest"] + 300 for at, _, row, phase in plan if phase == "before-lease")
+        )
+
     def test_background_wal_sync_alone_does_not_prove_gateway_wait(self):
         background = "75|walwriter|WalSync"
         client = "111|client backend|WALWrite"

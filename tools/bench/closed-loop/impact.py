@@ -156,20 +156,34 @@ def probe(lab, row, phase):
     )
 
 
-def observe_ttl(lab, row):
+def ttl_schedule(delayed):
+    steps = []
+    for lab, row in delayed:
+        first = row["clock"]
+        require_injection(first["key_ms"] > 0 and "oldest" in first, "no live concurrency lease")
+        if row["case"] == "lease":
+            steps.append((first["oldest"] + 288, lab, row, "before-lease"))
+            steps.append((first["oldest"] + 301, lab, row, "after-lease"))
+        else:
+            target = first["now"] + first["key_ms"] / 1000 + 2
+            phase = "quota-later" if row["case"] == "quota" else "after-" + row["case"]
+            steps.append((target, lab, row, phase))
+    return sorted(steps, key=lambda step: step[0])
+
+
+def observe_ttl(target, lab, row, phase):
     first = row["clock"]
-    require_injection(first["key_ms"] > 0 and "oldest" in first, "no live concurrency lease")
-    lease = row["case"] == "lease"
-    target = first["oldest"] + 301 if lease else first["now"] + first["key_ms"] / 1000 + 2
     remaining = target - clock(lab)["now"]
     require_injection(remaining <= 420, "unexpected key lease duration")
-    if lease:
-        time.sleep(max(0, remaining - 7))
-        probe(lab, row, "before-lease")
-        remaining = target - clock(lab)["now"]
     time.sleep(max(0, remaining))
     current = clock(lab)
-    if lease:
+    if phase == "before-lease":
+        require_injection(current["now"] + 4 < first["oldest"] + 300, "no time for a pre-expiry admission window")
+        probe(lab, row, phase)
+        row["before_end"] = clock(lab)
+        require_injection(row["before_end"]["now"] < first["oldest"] + 300, "probe crossed lease expiry")
+        return
+    if phase == "after-lease":
         require_injection(
             current["now"] - first["oldest"] >= 300
             and current.get("oldest") == first["oldest"]
@@ -179,7 +193,7 @@ def observe_ttl(lab, row):
     elif row["case"] == "expiry":
         require_injection(current["key_ms"] == -2 and "oldest" not in current, "key not expired")
     row["expiry"] = current
-    probe(lab, row, "quota-later" if row["case"] == "quota" else "after-" + row["case"])
+    probe(lab, row, phase)
 
 
 def measure(args, command, target, architecture, identity, lab_type):
@@ -204,9 +218,10 @@ def measure(args, command, target, architecture, identity, lab_type):
                         pending.enter_context(stack.pop_all())
                     else:
                         lab.close()
-        for lab, row in delayed:
-            observe_ttl(lab, row)
-            lab.close()
+        for scheduled_time, lab, row, phase in ttl_schedule(delayed):
+            observe_ttl(scheduled_time, lab, row, phase)
+            if phase != "before-lease":
+                lab.close()
     for row in rows:
         row["residual"] = check_state(row["probes"][-1]["after"])
     report = dict(
