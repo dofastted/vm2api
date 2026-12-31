@@ -39,7 +39,7 @@ import { geminiSeatsOf, type GeminiSeats } from '../import/gemini-operations'
 import { anthropicBadgeView } from './proxy-anthropic'
 import { codexIds } from './proxy-batch-model'
 import { ProxyBindPicker } from './proxy-bind-picker'
-import { proxyTakesGemini } from './proxy-gemini-seats'
+import { geminiReferences, proxyTakesGemini } from './proxy-gemini-seats'
 import { type ProxyHover, useProxyHovered } from './proxy-hover'
 import { proxySchemeText } from './proxy-scheme'
 import {
@@ -500,24 +500,10 @@ export function ProxyRow({
       {open ? (
         <div role='row'>
           <div role='cell'>
-            {env?.ids.length ? (
-              <div className='mx-4 mb-2 flex flex-wrap gap-2 text-xs'>
-                Gemini{' '}
-                {env.ids.map((e) => (
-                  <Link
-                    key={e}
-                    to='/import'
-                    search={{ tab: 'gemini' }}
-                    className='break-all underline'
-                  >
-                    {gemini?.names.get(e) || e}
-                  </Link>
-                ))}
-              </div>
-            ) : null}
             <ProxyDetail
               id={detailId}
               proxy={proxy}
+              gemini={gemini}
               vms={vms}
               vmById={vmById}
               ownerOf={ownerOf}
@@ -676,6 +662,7 @@ function RowMenu({
 export function ProxyDetail({
   id,
   proxy,
+  gemini,
   vms,
   vmById,
   ownerOf,
@@ -690,6 +677,7 @@ export function ProxyDetail({
 }: {
   id: string
   proxy: VmProxySnap
+  gemini?: GeminiSeats | null
   vms: Vm[]
   vmById: Map<string, Vm>
   ownerOf: Map<string, VmProxySnap>
@@ -703,6 +691,8 @@ export function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
+  const environments = geminiReferences(pxId, gemini)
+  const inactive = new Set(gemini?.inactive.get(pxId))
   const { onBind, onUnbind, onGeo, onAnthropicProbe } = actions
   const geo = proxy.geo
   const anthropic = anthropicBadgeView(proxy)
@@ -727,6 +717,28 @@ export function ProxyDetail({
       className='mx-4 mb-2.5 space-y-3 rounded-lg border bg-background/60 px-4 py-3 text-xs'
     >
       <dl className='grid gap-x-6 gap-y-2.5 sm:grid-cols-[auto_minmax(0,1fr)]'>
+        {environments.length > 0 && (
+          <DetailField label='Gemini'>
+            <ul className='flex flex-wrap gap-x-4 gap-y-1'>
+              {environments.map((envId) => (
+                <li key={envId} className='break-all'>
+                  <Link
+                    to='/import'
+                    search={{ tab: 'gemini' }}
+                    className='underline'
+                  >
+                    {gemini?.names.get(envId) || envId}
+                  </Link>
+                  {inactive.has(envId) && (
+                    <span className='text-muted-foreground'>
+                      （已停用，不占名额）
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </DetailField>
+        )}
         <DetailField label='地址'>
           <span className='field-host'>{proxyHostText(proxy)}</span>
           {local ? (

@@ -8,6 +8,7 @@ import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
 import { ProxyEditDialog } from './proxy-edit-dialog'
+import { proxyMatchesAccount } from './proxy-gemini-seats'
 import { createProxyHover } from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
@@ -101,6 +102,49 @@ const emptyPending = {
 }
 
 describe('Proxy batch UI components', () => {
+  it.each([false, true])(
+    'shows a searchable disabled reference in expanded details (active sibling: %s)',
+    (active) => {
+      const proxy = sampleProxies[1]
+      const gemini = geminiSeats(2, [
+        {
+          id: 'env-a',
+          name: 'Old account',
+          proxy_id: proxy.id,
+          auth_state: 'disabled',
+        },
+        ...(active
+          ? [{ id: 'env-b', name: 'Active account', proxy_id: proxy.id }]
+          : []),
+      ])!
+      expect(proxyMatchesAccount(proxy, 'old account', () => '', gemini)).toBe(
+        true
+      )
+      expect(gemini.use.get(proxy.id!) ?? []).toEqual(active ? ['env-b'] : [])
+      const html = wrap(
+        <ProxyDetail
+          id='detail'
+          proxy={proxy}
+          gemini={gemini}
+          vms={[]}
+          vmById={new Map()}
+          ownerOf={new Map()}
+          ids={[]}
+          free={2}
+          bindable
+          dead={false}
+          local={false}
+          error=''
+          pending={emptyPending}
+          actions={noopActions}
+        />
+      )
+      expect(html).toContain('Old account')
+      expect(html).toContain('已停用，不占名额')
+      expect(html.includes('Active account')).toBe(active)
+    }
+  )
+
   it('shows only exportable count and disables copy while pending or local-only', () => {
     const render = (selected: VmProxySnap[], copying = false) =>
       wrap(
